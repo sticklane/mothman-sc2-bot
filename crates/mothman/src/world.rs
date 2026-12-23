@@ -444,6 +444,7 @@ pub struct MapInfo {
     pub height: u32,
     pub start_locations: Vec<(f32, f32)>,
     pathing: Grid,
+    terrain: Option<Vec<u8>>,
 }
 
 impl MapInfo {
@@ -465,12 +466,34 @@ impl MapInfo {
             pathing.flip_y = placement.flip_y;
             pathing.lsb_first = placement.lsb_first;
         }
+        let terrain = raw
+            .terrain
+            .and_then(|img| Grid::from_wire(img).ok())
+            .filter(|g| !g.packed && (g.width, g.height) == (pathing.width, pathing.height))
+            .map(|g| g.pixels);
         Ok(Self {
+            terrain,
             width: pathing.width as u32,
             height: pathing.height as u32,
             start_locations,
             pathing,
         })
+    }
+
+    /// SC2 terrain sample, for comparing elevations within this map.
+    pub fn elevation(&self, x: f32, y: f32) -> Option<u8> {
+        if !(0.0..self.width as f32).contains(&x) || !(0.0..self.height as f32).contains(&y) {
+            return None;
+        }
+        let row = if self.pathing.flip_y {
+            self.height - 1 - y as u32
+        } else {
+            y as u32
+        };
+        self.terrain
+            .as_ref()?
+            .get(row as usize * self.width as usize + x as usize)
+            .copied()
     }
 
     pub fn pathable(&self, x: f32, y: f32) -> bool {
@@ -616,12 +639,24 @@ mod tests {
                         }),
                         pixels: vec![0b1000_0100],
                     }),
+                    terrain: Some(wire::Image {
+                        bits_per_pixel: 8,
+                        size: Some(wire::Size {
+                            width: 4,
+                            height: 2,
+                        }),
+                        pixels: vec![0, 1, 1, 1, 2, 2, 2, 3],
+                    }),
                     ..wire::StartRaw::default()
                 }),
             }),
             ..wire::Response::default()
         };
         let map = MapInfo::decode(&info.encode_to_vec()).unwrap();
+        assert_eq!(map.elevation(0.5, 0.5), Some(0));
+        assert_eq!(map.elevation(3.9, 1.5), Some(3));
+        assert_eq!(map.elevation(-0.1, 0.5), None);
+        assert_eq!(map.elevation(0., f32::NAN), None);
         assert!(map.pathable(0.5, 0.5));
         assert!(map.pathable(1.9, 1.5));
         assert!(!map.pathable(1.0, 0.5));

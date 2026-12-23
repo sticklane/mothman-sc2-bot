@@ -135,7 +135,14 @@ impl Scenario {
                 }
                 let spawns = if let Some(spec) = &self.formation {
                     let units = spec.translated(x, y);
+                    // Two pathable spawn sites can lie on opposite sides of
+                    // a cliff. Avoid introducing high ground into a fixture
+                    // that only records relative positions.
+                    let level = map.elevation(x, y);
                     if !units.iter().all(|u| {
+                        if map.elevation(u.x, u.y) != level {
+                            return false;
+                        }
                         (-1..=1).all(|dx| {
                             (-1..=1).all(|dy| map.pathable(u.x + dx as f32, u.y + dy as f32))
                         })

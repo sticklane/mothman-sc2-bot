@@ -303,6 +303,8 @@ pub(super) struct GameInfo {
 pub(super) struct StartRaw {
     #[prost(message, optional, tag = "2")]
     pub pathing: Option<Image>,
+    #[prost(message, optional, tag = "3")]
+    pub terrain: Option<Image>,
     #[prost(message, optional, tag = "4")]
     pub placement: Option<Image>,
     #[prost(message, repeated, tag = "6")]
