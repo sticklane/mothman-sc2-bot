@@ -138,15 +138,26 @@ impl FirstBuilding {
             building.needs_addon_space(),
             &mut self.placements_checked,
         )?;
-        let site = if route_expansion {
-            let legal = top_legal_per_group(&site_groups, &answers);
-            let paths = game.path_distances(builder.0, &legal)?;
-            shortest_reachable(&legal, &paths)
-        } else {
+        // A legal site can become occupied while the builder walks. Compare
+        // actual routes to all legal home sites, but preserve resource-line
+        // centering for town halls and the opening drill's scripted expansion.
+        let site = if expansion && !compare_routes {
             points
                 .into_iter()
                 .zip(answers)
-                .find_map(|(point, ok)| ok.then_some(point))
+                .find_map(|(p, ok)| ok.then_some(p))
+        } else {
+            let legal = if expansion {
+                top_legal_per_group(&site_groups, &answers)
+            } else {
+                points
+                    .into_iter()
+                    .zip(answers)
+                    .filter_map(|(p, ok)| ok.then_some(p))
+                    .collect()
+            };
+            let paths = game.path_distances(builder.0, &legal)?;
+            shortest_reachable(&legal, &paths)
         };
         let Some((x, y)) = site else {
             return Ok(None);
@@ -1170,6 +1181,22 @@ mod tests {
             first_reachable_per_line(&points, &[15., 3., 10.], [0..2, 2..3]),
             Some((15., 1., 10.))
         );
+    }
+
+    #[test]
+    fn shortest_walk_beats_the_first_legal_home_site() {
+        let hall = Unit {
+            x: 21.5,
+            y: 21.5,
+            ..Default::default()
+        };
+        let sites = home_sites(&hall, &World::default());
+        let mut paths = vec![0.; sites.len()];
+        paths[0] = 10.;
+        paths[2] = 3.;
+        assert_eq!(shortest_reachable(&sites, &paths), Some(sites[2]));
+        paths[0] = 3.;
+        assert_eq!(shortest_reachable(&sites, &paths), Some(sites[0]));
     }
 
     #[test]

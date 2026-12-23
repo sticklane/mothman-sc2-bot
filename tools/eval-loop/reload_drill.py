@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from assault_study import frames, replay, score
+from construction_contact import construction
 from native_duel import run_duel, validate_front_evidence
 from native_match import resolve_map
 from native_opening import sha256
@@ -211,7 +212,7 @@ def raid_window(samples, squad, kills, side, spec, start):
     }
 
 
-def review(path, limit=480, start=40):
+def review(path, limit=480, start=40, *, track_build=False):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
     spec = scenario(path.stem, start)
@@ -235,9 +236,11 @@ def review(path, limit=480, start=40):
         or host["loop_limit"] != limit
     ):
         raise ValueError("unexpected scenario or match settings")
-    for key in ("rejected", "delayed_errors"):
-        if host["stats"][key]:
-            raise ValueError(f"{path}: {key} {host['stats'][key]}")
+    stats = host["stats"]
+    if stats["rejected"] or (stats["delayed_errors"] and not track_build):
+        raise ValueError(
+            f"{path}: rejected {stats['rejected']}, delayed {stats['delayed_errors']}"
+        )
     validate_front_evidence(guest["raid"], spec["front"])
     game = replay(host)
     side = host["player_id"]
@@ -254,6 +257,10 @@ def review(path, limit=480, start=40):
         raise ValueError("missing friendly units after spawn")
     name = path.stem.split("-")[0]
     metrics = {}
+    if track_build:
+        metrics["construction"] = construction(
+            samples, host["race"], stats["delayed_errors"]
+        )
     if name in RAIDS:
         metrics["defense"] = defense(samples, spec)
         window = raid_window(samples, squad, game["kills"], side, spec, start)
@@ -297,7 +304,7 @@ def review(path, limit=480, start=40):
     }
 
 
-def run(binary, raider, arena, out, key, limit, start):
+def run(binary, raider, arena, out, key, limit, start, *, track_build=False):
     spec = scenario(key, start)
     out.mkdir(parents=True, exist_ok=True)
     raid = out / f"{key}.raid"
@@ -320,7 +327,7 @@ def run(binary, raider, arena, out, key, limit, start):
         replay=path.with_suffix(".SC2Replay"),
     )
     path.write_text(json.dumps(match))
-    return review(path, limit, start)
+    return review(path, limit, start, track_build=track_build)
 
 
 if __name__ == "__main__":
@@ -329,10 +336,17 @@ if __name__ == "__main__":
         parser.add_argument(arg, type=Path)
     parser.add_argument("case")
     parser.add_argument("--loops", type=int, choices=(480, 1344), default=480)
-    parser.add_argument("--start", type=int, choices=(40, 896), default=40)
+    parser.add_argument("--start", type=int, default=40)
+    parser.add_argument(
+        "--track-build",
+        action="store_true",
+        help="score the first production site and retain invalid-site or unreachable-site failures",
+    )
     args = parser.parse_args()
-    if args.start >= args.loops:
-        parser.error("a later fight needs --loops 1344")
+    if args.start < 4 or args.start % 4 or args.start + 440 > args.loops:
+        parser.error("use a positive multiple of four with 440 loops left to observe")
+    if args.track_build and args.loops != 1344:
+        parser.error("construction drills need --loops 1344")
     root = args.output.resolve()
     if not root.is_relative_to(args.arena.resolve()):
         parser.error("use an output directory under the arena")
@@ -345,6 +359,7 @@ if __name__ == "__main__":
             args.case,
             args.loops,
             args.start,
+            track_build=args.track_build,
         )
         for arm, binary in (("control", args.control), ("candidate", args.candidate))
     ]

@@ -1051,6 +1051,34 @@ dropped none. Null means the trace lacks coverage. A worker withheld by
 the planner, including a builder reserved for production, never reaches
 the scheduler. Check rejected commands separately.
 
+### Check construction during builder travel
+
+For ordinary home production the planner asks SC2 for the chosen
+worker's route to each legal site in one batch. A shorter walk gives
+raiders less time to occupy the site. Ties keep the original order.
+Town halls retain their resource line centering. Explicit shelter plans
+still prefer positions outside observed enemy reach.
+
+```bash
+for trial in home:856 probes:808 drones:704 roadraid:896; do
+  for corner in nw se; do
+    python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+      "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/builds" "${trial%:*}-$corner" \
+      --loops 1344 --start "${trial#*:}" --track-build
+  done
+done
+```
+
+The start sets the remote spawn time. Raiders appear 56 loops later.
+Compare the first Barracks, Gateway or Spawning Pool foundation at the
+ordered position. A null foundation means none was seen before the cutoff.
+Delay runs from the first accepted command, including any retries. The
+review records when an enemy center enters the three by three site.
+This is a position check. Unit radii and path obstructions can affect
+construction even when that check is clear. Only construction review
+retains delayed invalid location and unreachable target errors for the
+selected structure. All other command errors still fail review.
+
 ### Regroup after losing the front
 
 Run the same drill on the parent and candidate binaries. A forward group
