@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+mod supply;
 mod workers;
+pub use supply::*;
 pub use workers::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -95,6 +97,7 @@ pub struct ResourceLedger {
     producers: HashMap<ProducerTag, ProducerUse>,
     upgrades: HashSet<UpgradeId>,
     admitted_workers: [u32; 3],
+    first_supply_committed: bool,
 }
 
 impl ResourceLedger {
@@ -117,6 +120,7 @@ impl ResourceLedger {
                 .collect(),
             upgrades: unavailable_upgrades.into_iter().collect(),
             admitted_workers: [0; 3],
+            first_supply_committed: false,
         }
     }
 

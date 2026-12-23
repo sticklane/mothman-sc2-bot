@@ -47,7 +47,10 @@ def run_opening(
     observe_until=0,
     formation=None,
     study=None,
+    first_supply=False,
 ):
+    if first_supply and (fronts or study is not None or formation is not None):
+        raise ValueError("first supply requires a normal starting army")
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"expected an executable frozen binary at {binary}")
     if not map_path.is_file():
@@ -92,6 +95,7 @@ def run_opening(
             if study is not None
             else []
         ),
+        *(["--first-supply"] if first_supply else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
         *(["--active-site", str(active)] if active else []),
@@ -144,6 +148,11 @@ def main():
     )
     parser.add_argument(
         "--timeout", type=int, default=180, help="maximum run time in seconds"
+    )
+    parser.add_argument(
+        "--first-supply",
+        action="store_true",
+        help="Complete the first provider and a worker beyond the starting cap",
     )
     parser.add_argument("--fronts", type=int, choices=range(6), default=0)
     parser.add_argument(
@@ -222,6 +231,7 @@ def main():
             args.forces,
             args.observe_until,
             json.loads(args.formation.read_text()) if args.formation else None,
+            first_supply=args.first_supply,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native opening: {error}\n")

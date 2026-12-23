@@ -33,7 +33,10 @@ the Lean models as independent references while migrating each controller.
   and any commands still awaiting confirmation.
 * `features`, `neural` and `owm` port the Goal Cortex inputs, its forward
   pass, and the opponent predictor with its physical decoder. Tests export
-  the existing trained parameters from Racket. Belief reconciliation
+  the existing trained parameters from Racket. `OwmObservation` maps
+  typed scouting evidence to the 32 network inputs, including the causal
+  estimate of resources still unaccounted for. `predict_observation`
+  evaluates these inputs and applies direct evidence. Belief reconciliation
   blends scouting, economic and combat evidence with the network prediction.
   The caller still needs to track evidence, estimate the analytic inputs
   and translate predictions into live directives.
@@ -90,8 +93,10 @@ cargo xtask verify
 
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The
-decision, acknowledgement, release and queue checks cover each combination
-of inputs to those finite Rust functions. Release applies per unit. An
+decision, acknowledgement, release, queue and supply checks cover each
+combination of inputs to those finite Rust functions. The supply model
+requires acceptance, an observed start and an increase in capacity, in
+order. The caller must associate the observations with the right order. Release applies per unit. An
 unsent or rejected withdrawal leaves that unit under control. The window
 lemmas assume that
 prior usage respects its cap and the batch fits the remaining allowance. The budget lemmas assume a funded reservation and a valid
@@ -119,6 +124,7 @@ cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/opening" "$RUN/opening"
 for race in Terran Zerg Protoss Random
 do
     drill=(cargo xtask drill opening "$RUN/opening" --seed 789 --race "$race" --caps 540 260 900)
+    "${drill[@]}" --first-supply > "$RUN/$race-supply.json"
     "${drill[@]}" --fronts 5 > "$RUN/$race-all.json"
     for site in 1 2 3 4 5
     do
@@ -128,7 +134,18 @@ do
 done
 ```
 
-Omit `--fronts` for just the worker and camera check. Use `--fronts 1 --site 2`
+Use `--first-supply` to follow the first supply step in the checked-in
+macro builds. Zerg starts an Overlord at 13 supply. Protoss and Terran
+start a Pylon or Depot at 14. The game checks candidate home sites away
+from the mineral line in one placement query. This drill tests legal
+construction and spending. Wall design, placement for later buildings and
+recovery after cancellation remain open. It stops when the observed cap
+has grown and a worker beyond the starting cap has completed. The report
+separates the order receipt, first observed egg or foundation and cap
+increase. Run this with a normal starting army because debug spawns
+consume supply.
+
+Omit both flags for just the worker and camera check. Use `--fronts 1 --site 2`
 to spawn only the second site. Removing other units can change starting
 positions, health and auto-targets. For an attention comparison, keep the
 full roster and use `--active-site` to let SC2 handle the other fights.

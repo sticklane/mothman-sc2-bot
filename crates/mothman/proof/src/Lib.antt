@@ -140,3 +140,39 @@ releaseOnce = refl
 releasePersists : (selected funded ok : Bool) → released true selected funded ok ≡ true
 unfolding released
 releasePersists selected funded ok = refl
+
+-- One provider. The observation layer must identify the matching order.
+data SupplyPhase : Type 0 where
+  planned : SupplyPhase
+  acceptedSupply : SupplyPhase
+  startedSupply : SupplyPhase
+  finishedSupply : SupplyPhase
+
+data SupplyEvent : Type 0 where
+  acceptedOrder : SupplyEvent
+  observedStart : SupplyEvent
+  capacityGrew : SupplyEvent
+
+advanceSupply : SupplyPhase → SupplyEvent → SupplyPhase
+advanceSupply planned acceptedOrder = acceptedSupply
+advanceSupply planned observedStart = planned
+advanceSupply planned capacityGrew = planned
+advanceSupply acceptedSupply acceptedOrder = acceptedSupply
+advanceSupply acceptedSupply observedStart = startedSupply
+advanceSupply acceptedSupply capacityGrew = acceptedSupply
+advanceSupply startedSupply acceptedOrder = startedSupply
+advanceSupply startedSupply observedStart = startedSupply
+advanceSupply startedSupply capacityGrew = finishedSupply
+advanceSupply finishedSupply e = finishedSupply
+
+noEarlyCredit : advanceSupply (advanceSupply planned acceptedOrder) capacityGrew ≡ acceptedSupply
+unfolding advanceSupply
+noEarlyCredit = refl
+
+supplyComplete : advanceSupply (advanceSupply (advanceSupply planned acceptedOrder) observedStart) capacityGrew ≡ finishedSupply
+unfolding advanceSupply
+supplyComplete = refl
+
+supplyStable : (e : SupplyEvent) → advanceSupply finishedSupply e ≡ finishedSupply
+unfolding advanceSupply
+supplyStable e = refl

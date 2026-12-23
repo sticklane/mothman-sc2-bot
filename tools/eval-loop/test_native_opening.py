@@ -35,6 +35,20 @@ class Launcher(unittest.TestCase):
         )
         self.assertEqual(len(result["binary_sha256"]), 64)
 
+    def test_first_supply_uses_normal_starting_supply(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Random", 456, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout=json.dumps({"status": "verified"})),
+        ) as run:
+            run_opening(*args, first_supply=True)
+            self.assertEqual(run.call_args.args[0][-1], "--first-supply")
+            with self.assertRaises(ValueError):
+                run_opening(*args, first_supply=True, fronts=1)
+            self.assertEqual(run.call_count, 1)
+
     def test_timeout_cleans_only_named_game(self):
         import sys
 

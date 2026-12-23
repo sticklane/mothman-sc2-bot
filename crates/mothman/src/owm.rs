@@ -113,6 +113,10 @@ impl OwmStateNet {
         decode(&z, &x, evidence)
     }
 
+    pub fn predict_observation(&self, observation: &OwmObservation) -> OwmPrediction {
+        self.predict(&observation.features(), observation.direct_evidence())
+    }
+
     fn forward(&self, x: &[f64; OWM_FEATURES]) -> [f64; OWM_HEADS] {
         let h1 = self.hidden_1.apply(x).map(gelu);
         let h2 = self.hidden_2.apply(&h1).map(gelu);
@@ -250,6 +254,9 @@ fn gelu(x: f64) -> f64 {
 }
 
 mod belief;
+mod observations;
+
+pub use observations::OwmObservation;
 
 pub use belief::{
     AnalyticArmy, AnalyticEconomy, AttritionEvidence, BaseWorkerScouting, BeliefInput,

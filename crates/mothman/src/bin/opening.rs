@@ -1,4 +1,7 @@
-//! Native local SC2 smoke drill. Train one worker while cycling the camera.
+//! Native local SC2 opening and combat drills.
+#[path = "opening/production.rs"]
+mod production;
+use production::{FirstSupply, PurchasePlan};
 #[path = "opening/formation.rs"]
 mod formation;
 #[path = "opening/fronts.rs"]
@@ -32,14 +35,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--first-supply | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
+    let mut first_supply = false;
     let mut formation = None;
     let mut study = None;
     let mut options = options.iter().map(String::as_str);
     while let Some(flag) = options.next() {
+        if flag == "--first-supply" {
+            first_supply = true;
+            continue;
+        }
         let arg = options.next().ok_or("missing option argument")?;
         match flag {
             "--study" => study = Some(serde_json::from_str::<Vec<Formation>>(arg)?),
@@ -67,6 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         || horizon > 560
         || !horizon.is_multiple_of(4)
         || n > 5
+        || (first_supply && n != 0)
         || (n == 0 && (policy != "defend" || gap != 4 || forces != [2, 3]))
         || site.is_some_and(|s| n != 1 || !(1..=5).contains(&s) || active.is_some())
         || active.is_some_and(|s| s == 0 || s > n)
@@ -95,6 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         active,
         skip,
         horizon,
+        first_supply,
     };
     let report = if let Some(formations) = study {
         if n == 0
@@ -146,6 +156,7 @@ struct Trial<'a> {
     active: Option<usize>,
     skip: usize,
     horizon: u32,
+    first_supply: bool,
 }
 
 fn run(
@@ -162,6 +173,7 @@ fn run(
         active,
         skip,
         horizon,
+        first_supply,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
     let mut runtime = Runtime::new(Caps {
@@ -205,6 +217,16 @@ fn run(
     let mut groups = vec![];
     let mut deployed = false;
     let start = count(&world);
+    let mut supply = if first_supply {
+        let provider =
+            SupplyProduction::observe(&world, &data, race).ok_or("missing supply data")?;
+        Some(FirstSupply::new(race, world.food_cap, &provider))
+    } else {
+        None
+    };
+    let target = supply.as_ref().map_or(start + 1, |s| s.start_cap + 1);
+    let limit = if first_supply { 1800 } else { 560 };
+    let mut workers_accepted = 0u32;
     let mut issued = None;
     let mut completed = None;
     let mut moves = 0;
@@ -213,7 +235,7 @@ fn run(
     let initial_score = world.score.clone();
     let mut charged_effective = 0;
     let mut exited = std::collections::HashSet::<u64>::new();
-    while world.tick - start_tick <= 560 {
+    while world.tick - start_tick <= limit {
         if !world.action_errors.is_empty() {
             return Err(format!("deferred SC2 error {:?}", world.action_errors).into());
         }
@@ -237,13 +259,28 @@ fn run(
         for f in &mut fronts {
             f.observe(&world);
         }
-        if count(&world) == start + 1 && issued.is_some() {
+        let provider = if let Some(state) = supply.as_mut() {
+            let current =
+                SupplyProduction::observe(&world, &data, race).ok_or("missing supply data")?;
+            state.observe(&world, current.ability());
+            Some(current)
+        } else {
+            None
+        };
+        if count(&world) == target
+            && issued.is_some()
+            && supply.as_ref().is_none_or(FirstSupply::finished)
+        {
             completed.get_or_insert(world.tick);
         }
         if completed.is_some() && world.tick >= horizon && moves > 0 {
             if fronts.len() != n
                 || fronts.iter().any(|f| f.camera_visits == 0)
-                || charged != 1 + fronts.iter().map(|f| f.commands).sum::<u32>()
+                || workers_accepted != target - start
+                || charged
+                    != workers_accepted
+                        + u32::from(first_supply)
+                        + fronts.iter().map(|f| f.commands).sum::<u32>()
             {
                 return Err(format!(
                     "incomplete front or inconsistent budget {}",
@@ -254,7 +291,7 @@ fn run(
             return Ok(
                 json!({"status":"verified","race":format!("{race:?}"),"requested":requested,
                 "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,"end_tick":world.tick,"initial_score":initial_score,"score":world.score,
-                "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
+                "first_supply":supply,"food_cap":world.food_cap,"worker_orders":workers_accepted, "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":issued,"completed":completed,"camera_moves":moves,"charged_events":charged}),
             );
         }
@@ -267,25 +304,53 @@ fn run(
                 gas: world.vespene,
                 supply_halves: world.food_cap.saturating_sub(world.food_used) * 2,
             },
-            production.open_slots(),
+            production
+                .open_slots()
+                .chain(provider.iter().flat_map(SupplyProduction::open_slots)),
             production.occupied_producers(),
             [],
         );
-        let reservation = production.reserve_workers(
-            &mut ledger,
-            WorkerPlan {
-                target: start + 1,
-                priority: if issued.is_some() {
-                    WorkerPriority::Paused
-                } else {
-                    WorkerPriority::Normal
-                },
-                home_under_attack: false,
-                below_army_safety_floor: false,
-                keep_available: Resources::default(),
-                preserve_bare_command_centers: false,
-            },
-        );
+        // While the first provider is due, save for it. Only an accepted
+        // order releases that hold. Pending capacity never funds a worker.
+        let due = supply.as_ref().is_some_and(|state| state.due(&world));
+        let reservation = if due {
+            let provider = provider.as_ref().ok_or("missing provider")?;
+            let cost = provider.price();
+            if world.minerals < cost.minerals
+                || world.vespene < cost.gas
+                || provider.observed_pending()
+            {
+                None
+            } else {
+                supply
+                    .as_mut()
+                    .ok_or("missing opening state")?
+                    .target(game, &world, race, provider)?
+                    .and_then(|target| provider.reserve(&mut ledger, target))
+                    .map(PurchasePlan::Supply)
+            }
+        } else {
+            production
+                .reserve_workers(
+                    &mut ledger,
+                    WorkerPlan {
+                        target,
+                        priority: if production.workers_including_orders()
+                            < start + workers_accepted
+                            || start + workers_accepted >= target
+                        {
+                            WorkerPriority::Paused
+                        } else {
+                            WorkerPriority::Normal
+                        },
+                        home_under_attack: false,
+                        below_army_safety_floor: false,
+                        keep_available: Resources::default(),
+                        preserve_bare_command_centers: false,
+                    },
+                )
+                .map(PurchasePlan::Workers)
+        };
         let mut slots = vec![];
         let mut external = vec![];
         if let Some(order) = &reservation {
@@ -348,11 +413,6 @@ fn run(
             .filter(|origin| origin.source == 1)
             .map(|origin| slots[origin.candidate])
             .collect();
-        if let Some(reservation) = reservation {
-            reservation
-                .commit(&admitted)
-                .map_err(|_| "invalid production receipt")?;
-        }
         if !batch.actions().is_empty() {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
             for (action, receipt) in batch.actions().iter().zip(&ack.results) {
@@ -379,7 +439,15 @@ fn run(
                 return Err(format!("rejected at loop {} {:?}", world.tick, ack.results).into());
             }
             if !admitted.is_empty() {
-                issued = Some(world.tick);
+                if due {
+                    supply
+                        .as_mut()
+                        .ok_or("missing supply admission")?
+                        .record(SupplyEvent::AcceptedOrder, world.tick);
+                } else {
+                    workers_accepted += admitted.len() as u32;
+                    issued.get_or_insert(world.tick);
+                }
             }
             moves += batch
                 .origins()
@@ -388,6 +456,9 @@ fn run(
                 .count();
             charged_effective += batch.spent.effective_events;
             charged += batch.spent.events;
+        }
+        if let Some(reservation) = reservation {
+            reservation.settle(&admitted)?;
         }
         for (front, group) in fronts.iter_mut().zip(&groups) {
             front.record(world.tick, group, &batch, &traces);
@@ -405,7 +476,7 @@ fn run(
         world = next;
     }
     Err(format!(
-        "worker not completed from {issued:?}, {moves} camera moves and {charged} charged events"
+        "opening incomplete from {issued:?}, {moves} camera moves, {charged} charged events, {workers_accepted} workers admitted, {} complete, {supply:?}",count(&world)
     )
     .into())
 }

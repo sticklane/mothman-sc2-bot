@@ -1,6 +1,6 @@
 //! Local game lifecycle. SC2 protobuf tags follow s2clientprotocol/sc2api.proto.
 use super::{Client, Result};
-use crate::actions::{Action, encode_request};
+use crate::actions::{Action, ActionResult, encode_request};
 use crate::world::{MapInfo, UnitData, World};
 use prost::Message;
 
@@ -8,7 +8,7 @@ use prost::Message;
 struct Request {
     #[prost(uint32, required, tag = "97")]
     id: u32,
-    #[prost(oneof = "Call", tags = "1,2,3,9,10,12,13,20")]
+    #[prost(oneof = "Call", tags = "1,2,3,9,10,12,13,14,20")]
     call: Option<Call>,
 }
 
@@ -28,6 +28,8 @@ enum Call {
     Step(Step),
     #[prost(message, tag = "13")]
     Data(Data),
+    #[prost(message, tag = "14")]
+    Query(Query),
     #[prost(message, tag = "20")]
     Debug(Debug),
 }
@@ -82,6 +84,22 @@ struct Step {
     count: u32,
 }
 #[derive(Message)]
+struct Query {
+    #[prost(message, repeated, tag = "3")]
+    placements: Vec<Placement>,
+    #[prost(bool, required, tag = "4")]
+    ignore_resource_requirements: bool,
+}
+#[derive(Message)]
+struct Placement {
+    #[prost(int32, required, tag = "1")]
+    ability: i32,
+    #[prost(message, required, tag = "2")]
+    position: Point2D,
+    #[prost(uint64, required, tag = "3")]
+    builder: u64,
+}
+#[derive(Message)]
 struct Debug {
     #[prost(message, repeated, tag = "1")]
     commands: Vec<DebugCommand>,
@@ -123,8 +141,20 @@ struct Response {
     restart: Option<Restarted>,
     #[prost(message, optional, tag = "12")]
     step: Option<()>,
+    #[prost(message, optional, tag = "14")]
+    query: Option<QueryResponse>,
     #[prost(message, optional, tag = "20")]
     debug: Option<()>,
+}
+#[derive(Message)]
+struct QueryResponse {
+    #[prost(message, repeated, tag = "3")]
+    placements: Vec<PlacementResult>,
+}
+#[derive(Message)]
+struct PlacementResult {
+    #[prost(int32, optional, tag = "1")]
+    result: Option<i32>,
 }
 #[derive(Message)]
 struct Restarted {
@@ -195,6 +225,55 @@ fn spawn_call(units: &[Spawn]) -> Result<Call> {
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Call::Debug(Debug { commands }))
+}
+
+fn placement_call(ability: u32, builder: u64, points: &[(f32, f32)]) -> Result<Call> {
+    let ability = i32::try_from(ability)
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or("invalid SC2 placement ability")?;
+    if builder == 0
+        || points
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Err("invalid SC2 placement builder or position".into());
+    }
+    Ok(Call::Query(Query {
+        placements: points
+            .iter()
+            .map(|&(x, y)| Placement {
+                ability,
+                position: Point2D { x, y },
+                builder,
+            })
+            .collect(),
+        ignore_resource_requirements: true,
+    }))
+}
+
+fn placement_results(response: Response, count: usize) -> Result<Vec<bool>> {
+    let query = response.query.ok_or("no SC2 query response")?;
+    if query.placements.len() != count {
+        return Err(format!(
+            "SC2 returned {} placement results, expected {count}",
+            query.placements.len()
+        )
+        .into());
+    }
+    query
+        .placements
+        .into_iter()
+        .enumerate()
+        .map(|(index, placement)| {
+            // The local protocol defines ActionResult values 1 through 214.
+            let code = placement
+                .result
+                .filter(|code| (1..=214).contains(code))
+                .ok_or_else(|| format!("invalid SC2 placement result at index {index}"))?;
+            Ok(ActionResult(code).accepted())
+        })
+        .collect()
 }
 
 impl LocalGame {
@@ -323,6 +402,21 @@ impl LocalGame {
         Ok(())
     }
 
+    /// Check candidate building locations in one query, in the same order as
+    /// `points`. Resource affordability remains with the caller.
+    pub fn placements(
+        &mut self,
+        ability: u32,
+        builder: u64,
+        points: &[(f32, f32)],
+    ) -> Result<Vec<bool>> {
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, response) = self.call(placement_call(ability, builder, points)?)?;
+        placement_results(response, points.len())
+    }
+
     /// The runtime validates the action response and consumes it exactly once.
     pub fn send(&mut self, actions: &[Action]) -> Result<Vec<u8>> {
         self.id = self.next_id()?;
@@ -417,6 +511,55 @@ mod tests {
             },
         ] {
             assert!(spawn_call(&[REAPERS, invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn placement_batch_matches_python_sc2_descriptor() {
+        let request = Request {
+            id: 7,
+            call: Some(placement_call(319, 0x1_2345_6789, &[(0.0, 6.5), (9.5, 0.0)]).unwrap()),
+        };
+        // Python s2clientprotocol Request(query=...).SerializeToString().
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                114, 48, 26, 21, 8, 191, 2, 18, 10, 13, 0, 0, 0, 0, 21, 0, 0, 208, 64, 24, 137,
+                207, 149, 154, 18, 26, 21, 8, 191, 2, 18, 10, 13, 0, 0, 24, 65, 21, 0, 0, 0, 0, 24,
+                137, 207, 149, 154, 18, 32, 1, 136, 6, 7,
+            ],
+        );
+        let response =
+            Response::decode([114, 8, 26, 2, 8, 1, 26, 2, 8, 44, 136, 6, 7].as_slice()).unwrap();
+        assert_eq!(placement_results(response, 2).unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn rejects_invalid_placement_parameters() {
+        for (ability, builder, point) in [
+            (0, 1, (0.0, 0.0)),
+            (u32::MAX, 1, (0.0, 0.0)),
+            (319, 0, (0.0, 0.0)),
+            (319, 1, (f32::NAN, 0.0)),
+            (319, 1, (0.0, f32::INFINITY)),
+        ] {
+            assert!(placement_call(ability, builder, &[point]).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_missing_query_wrong_count_and_invalid_placement_results() {
+        assert!(placement_results(Response::default(), 1).is_err());
+        let reply = |result| Response {
+            query: Some(QueryResponse {
+                placements: vec![PlacementResult { result }],
+            }),
+            ..Response::default()
+        };
+        assert!(placement_results(reply(Some(1)), 2).is_err());
+        assert!(placement_results(reply(Some(1)), 0).is_err());
+        for code in [None, Some(0), Some(215)] {
+            assert!(placement_results(reply(code), 1).is_err());
         }
     }
 }

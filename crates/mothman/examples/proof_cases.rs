@@ -48,4 +48,29 @@ fn main() {
         println!("\nexit{i} : released {prior} {selected} {funded} {ok} ≡ {result}");
         println!("unfolding released\nexit{i} = refl");
     }
+    use mothman::economy::{SupplyEvent as Event, SupplyPhase as Phase};
+    let label = |phase| match phase {
+        Phase::Planned => "planned",
+        Phase::Accepted => "acceptedSupply",
+        Phase::Started => "startedSupply",
+        Phase::Finished => "finishedSupply",
+    };
+    let mut n = 0;
+    for phase in [
+        Phase::Planned,
+        Phase::Accepted,
+        Phase::Started,
+        Phase::Finished,
+    ] {
+        for (event, term) in [
+            (Event::AcceptedOrder, "acceptedOrder"),
+            (Event::ObservedStart, "observedStart"),
+            (Event::CapacityGrew, "capacityGrew"),
+        ] {
+            let (start, result) = (label(phase), label(phase.advance(event)));
+            println!("\nsupply{n} : advanceSupply {start} {term} ≡ {result}");
+            println!("unfolding advanceSupply\nsupply{n} = refl");
+            n += 1;
+        }
+    }
 }
