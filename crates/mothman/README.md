@@ -1107,6 +1107,30 @@ controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
 
+### Check whether the defenders get a swing
+
+An assigned worker blocked behind another melee unit can hit a raider
+already in range if the original target is beyond reach. To keep focus
+on weakened enemies, the alternative must have at most the original
+target's remaining health plus shields. This only applies to ready
+weapons on an active, unqueued defense assignment. It preserves brief
+assists and the worker's original patch. The runtime waits for acceptance
+before recording a switch.
+
+Compare `defense.worker_contact.initial_workers` with `first_swings`.
+The latter records the first observed cooldown rise for each member
+strictly before the first home death, or through the end of the drill
+if nobody died there. A swing can be against a different target.
+`redirects` records accepted changes between visible enemies throughout
+the raid, with both distances measured before the command. Null means
+the trace lacks target information. Neither an accepted command nor a
+cooldown rise proves damage. Check replay deaths and units left alive.
+
+Run `roadlings-nw` with `--start 440` to catch a Zergling wave while
+the squad fights elsewhere. Repeat with `roadraid-nw` to check that
+defenders can still finish a wounded Zealot. Use a fresh output folder
+for each repeat.
+
 ### Check when a wounded defender steps out of a fight
 
 The mineral line controller can release an assigned attacker after a hit

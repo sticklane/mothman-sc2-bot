@@ -98,6 +98,43 @@ pub fn rotate_defender(attacking: bool, brief: bool, hit: bool, reloading: bool)
     attacking && !brief && hit && reloading
 }
 
+pub fn may_redirect(attacking: bool, brief: bool, ready: bool, in_range: bool) -> bool {
+    attacking && !brief && ready && !in_range
+}
+
+// An assigned defender can spend its entire attack chasing a raider
+// through other melee units. Take a swing now, keeping a reachable target
+// even when another one is weaker. Only an acknowledgement changes ownership.
+fn contact_instead(
+    world: &World,
+    data: &UnitData,
+    worker: &Unit,
+    assignment: &Assignment,
+    enemies: &[&Unit],
+) -> Option<u64> {
+    let kind = data.units.get(&worker.kind)?;
+    let current = world.enemies.get(&assignment.target)?;
+    if !may_redirect(
+        !worker.orders.is_empty(),
+        assignment.brief,
+        worker.cooldown <= 0.,
+        in_reach(worker, kind, current),
+    ) {
+        return None;
+    }
+    enemies
+        .iter()
+        .copied()
+        .filter(|e| in_reach(worker, kind, e))
+        .filter(|e| e.health + e.shield <= current.health + current.shield)
+        .min_by(|a, b| {
+            (a.health + a.shield)
+                .total_cmp(&(b.health + b.shield))
+                .then_with(|| by_distance(xy(worker), a, b))
+        })
+        .map(|e| e.tag)
+}
+
 fn harvesting(world: &World, worker: &Unit) -> Option<u64> {
     let [order] = worker.orders.as_slice() else {
         return None;
@@ -297,6 +334,12 @@ impl MineralSupport {
                 && opens_hazards(xy(u), xy(&world.neutral[&exit]), u, &hazards)
             {
                 out.push(harvest(tag, exit, Intent::Escape));
+                return true;
+            }
+            if self.line_only && !overlapping(u, &hazards)
+                && let Some(contact) = contact_instead(world, data, u, assignment, &enemies)
+            {
+                switches.entry(contact).or_default().push(tag);
                 return true;
             }
             let keep = enemies.iter().any(|e| {

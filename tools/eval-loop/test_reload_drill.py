@@ -9,6 +9,7 @@ from reload_drill import (
     host_race,
     raid_window,
     scenario,
+    worker_contact,
     worker_reloads,
 )
 
@@ -188,6 +189,48 @@ class ReloadDrillTest(unittest.TestCase):
         self.assertEqual(
             first_front_exchange(rows, 40), {"loss_after": 40, "kill_after": 40}
         )
+
+    def test_worker_contact_uses_accepted_orders_and_strict_home_deadline(self):
+        def frame(tick, a, b, *orders):
+            return {
+                "tick": tick,
+                "commands": orders,
+                "units": [
+                    [1, False, 45, 3, 4, 45, a, 11],
+                    [2, False, 84, 3, 5, 40, b, 12],
+                    [11, True, 105, 6, 8, 35, 0, None],
+                    [12, True, 105, 3, 4.75, 35, 0, None],
+                ],
+            }
+
+        first = command(23, 1, 2, source=7) | {"target": 11}
+        switch = command(23, 1, source=7) | {"target": 12}
+        samples = [
+            frame(96, 0, 0),
+            frame(100, 0, 0, first),
+            frame(104, 0, 0, switch | {"code": 3}, switch | {"source": 2}),
+            frame(108, 0, 0, switch),
+            frame(112, 10, 0),
+            frame(116, 6, 10),
+        ]
+        samples[1]["units"][1][7] = None
+        deaths = [{"location": "front", "tick": 101}, {"location": "home", "tick": 116}]
+        result = worker_contact(samples, 100, deaths)
+        self.assertEqual(result["initial_workers"], [1, 2])
+        self.assertEqual(result["first_swings"], [{"worker": 1, "tick": 112}])
+        self.assertEqual(len(result["redirects"]), 1)
+        change = result["redirects"][0]
+        self.assertEqual(
+            (change["old_hp_and_shields"], change["new_hp_and_shields"]), (35, 35)
+        )
+        self.assertEqual(
+            (change["tick"], change["old_distance"], change["new_distance"]),
+            (108, 5, 0.75),
+        )
+        self.assertEqual(len(worker_contact(samples, 100, [])["first_swings"]), 2)
+        self.assertEqual(worker_contact(samples, None, [])["initial_workers"], [])
+        samples[1]["units"][0].pop()
+        self.assertIsNone(worker_contact(samples, 100, [])["redirects"])
 
     def test_late_reserve_attack_does_not_change_the_comparison_window(self):
         spec = scenario("reserve-nw")

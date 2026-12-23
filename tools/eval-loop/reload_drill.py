@@ -330,6 +330,68 @@ def first_worker_targets(support, tick):
     return sorted(counts.values(), reverse=True)
 
 
+def worker_contact(samples, first_attack, deaths):
+    """Did the initial group get a swing before either side lost a unit at home?"""
+    stop = min(
+        (
+            row["tick"]
+            for row in deaths
+            if row["location"] == "home" and row["tick"] >= samples[0]["tick"]
+        ),
+        default=None,
+    )
+    assigned = set()
+    swings = {}
+    previous = {}
+    redirects = []
+    known_targets = True
+    for frame in samples:
+        tick = frame["tick"]
+        if first_attack is None or tick < first_attack:
+            continue
+        units = {u[0]: u for u in frame.get("units", ())}
+        for cmd in frame["commands"]:
+            if cmd["source"] != 7 or cmd["code"] != 1 or cmd["ability"] != 23:
+                continue
+            for tag in cmd["tags"]:
+                worker = units.get(tag)
+                if not worker or worker[1] or worker[2] not in (45, 84, 104):
+                    continue
+                if tick == first_attack:
+                    assigned.add(tag)
+                if len(worker) < 8 or "target" not in cmd:
+                    known_targets = False
+                    continue
+                old, new = units.get(worker[7]), units.get(cmd.get("target"))
+                if old and new and old[1] and new[1] and old[0] != new[0]:
+                    redirects.append(
+                        {
+                            "tick": tick,
+                            "worker": tag,
+                            "from": old[0],
+                            "to": new[0],
+                            "old_hp_and_shields": old[5],
+                            "new_hp_and_shields": new[5],
+                            "old_distance": math.dist(worker[3:5], old[3:5]),
+                            "new_distance": math.dist(worker[3:5], new[3:5]),
+                            "cooldown": worker[6],
+                        }
+                    )
+        if stop is None or tick < stop:
+            for tag in assigned & units.keys() & previous.keys():
+                if units[tag][6] > previous[tag][6] + 0.5:
+                    swings.setdefault(tag, tick)
+        previous = units
+    return {
+        "first_home_death": stop,
+        "initial_workers": sorted(assigned),
+        "first_swings": [
+            {"worker": tag, "tick": swings[tag]} for tag in sorted(swings)
+        ],
+        "redirects": redirects if known_targets else None,
+    }
+
+
 def defense(samples, spec):
     wave = spec["front"][-1]
     index = wave["tick"] // 4 + 1
@@ -450,8 +512,13 @@ def review(path, limit=480, start=40, *, track_build=False):
         metrics["construction"] = construction(
             samples, host["race"], stats["delayed_errors"], supply=supply
         )
+    rows = exchanges(samples, game["kills"], spec, side)
     if name in RAIDS:
         metrics["defense"] = defense(samples, spec)
+        start_index = metrics["defense"]["contact"] // 4
+        metrics["defense"]["worker_contact"] = worker_contact(
+            samples[start_index:], metrics["defense"]["first_attack"], rows
+        )
         window = raid_window(samples, squad, game["kills"], side, spec, start)
         first_fire = window["first_squad_cooldown"]
         if (
@@ -461,7 +528,6 @@ def review(path, limit=480, start=40, *, track_build=False):
         ):
             raise ValueError("reserve fired inside the comparison window")
         metrics["window"] = window
-    rows = exchanges(samples, game["kills"], spec, side)
     if not supply and name not in HOME and name != "reserve":
         metrics["first_front_exchange"] = first_front_exchange(rows, start)
         metrics.update(cycles(samples[index:], kind, squad))

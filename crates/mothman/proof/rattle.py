@@ -37,6 +37,11 @@ CONTRACTS = (
     ),
     (
         "defense/mineral_support.rs",
+        "may_redirect",
+        "not (not attacking || brief || not ready || in_range)",
+    ),
+    (
+        "defense/mineral_support.rs",
         "rotate_defender",
         "not (brief || not attacking || not reloading || not hit)",
     ),

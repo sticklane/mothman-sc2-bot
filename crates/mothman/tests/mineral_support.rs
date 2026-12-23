@@ -615,3 +615,82 @@ fn approach_can_finish_a_reload_without_issuing_a_premature_melee_attack() {
             .is_empty()
     );
 }
+
+#[test]
+fn blocked_defenders_strike_a_reachable_raider_and_keep_their_patch() {
+    let (mut world, mut data) = fixture();
+    let foe = data.units.get_mut(&REAPER).unwrap();
+    foe.ground_range = 0.1;
+    foe.weapons[0].range = 0.1;
+    // Relative positions in the Acropolis roadlings-nw capture at loop
+    // 532, translated to this fixture. A second adjacent raider and a
+    // distant wounded one exercise target choice separately.
+    world.allies.retain(|&tag, _| tag == 1);
+    let w = &world.allies[&1];
+    let current = world.enemies.get_mut(&RAIDER).unwrap();
+    current.x = w.x + 1.5769;
+    current.y = w.y - 0.2297;
+    for (tag, dx, dy, health) in [
+        (21, -0.65, 0.45, 9.),
+        (22, 0.5466, -0.4185, 6.),
+        (23, 0., 1.2, 1.),
+    ] {
+        let mut enemy = world.enemies[&RAIDER].clone();
+        enemy.tag = tag;
+        enemy.x = w.x + dx;
+        enemy.y = w.y + dy;
+        enemy.health = health;
+        world.enemies.insert(tag, enemy);
+    }
+    let mut support = MineralSupport::line_defense();
+    support.accepted(&world, ATTACK, 1, RAIDER);
+    world.allies.get_mut(&1).unwrap().orders = vec![order(ATTACK, RAIDER)];
+    let plan = |s: &mut MineralSupport, w: &World| s.plan(w, &data, &[], &Pressure::default());
+
+    // Preserve a wounded target against healthier alternatives. The
+    // equally weak target must still be within reach to qualify.
+    world.enemies.get_mut(&RAIDER).unwrap().health = 5.;
+    assert!(plan(&mut support, &world).is_empty());
+    world.enemies.get_mut(&RAIDER).unwrap().health = 6.;
+    // Retry an unacknowledged proposal. Prefer the weaker adjacent enemy,
+    // leaving the still weaker but distant one alone.
+    for _ in 0..2 {
+        let actions = plan(&mut support, &world);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].tags, [1]);
+        assert_eq!(actions[0].order, order(ATTACK, 22));
+    }
+    world.allies.get_mut(&1).unwrap().cooldown = 0.5;
+    assert!(plan(&mut support, &world).is_empty());
+    world.allies.get_mut(&1).unwrap().cooldown = 0.;
+    support.accepted(&world, ATTACK, 1, 22);
+    world.allies.get_mut(&1).unwrap().orders = vec![order(ATTACK, 22)];
+    world.enemies.get_mut(&21).unwrap().health = 2.;
+    assert!(plan(&mut support, &world).is_empty());
+    world.enemies.clear();
+    assert_eq!(plan(&mut support, &world)[0].order, order(GATHER, PATCH));
+}
+
+#[test]
+fn a_second_order_ends_ownership_even_when_a_redirect_is_available() {
+    let (mut world, mut data) = fixture();
+    let foe = data.units.get_mut(&REAPER).unwrap();
+    foe.ground_range = 0.1;
+    foe.weapons[0].range = 0.1;
+    world.allies.retain(|&tag, _| tag == 1);
+    let mut other = world.enemies[&RAIDER].clone();
+    other.tag = 21;
+    world.enemies.insert(21, other);
+    world.enemies.get_mut(&RAIDER).unwrap().x = 8.;
+    let mut support = MineralSupport::line_defense();
+    support.accepted(&world, ATTACK, 1, RAIDER);
+    world.allies.get_mut(&1).unwrap().orders = vec![order(ATTACK, RAIDER), order(GATHER, PATCH)];
+    for _ in 0..2 {
+        assert!(
+            support
+                .plan(&world, &data, &[], &Pressure::default())
+                .is_empty()
+        );
+        world.allies.get_mut(&1).unwrap().orders.truncate(1);
+    }
+}
