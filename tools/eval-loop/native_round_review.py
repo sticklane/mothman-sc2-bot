@@ -57,24 +57,23 @@ def before_worker_loss(game):
     }
 
 
-def confirmed_clock(row, path, game):
-    end = game["end"]
-    if row["game_steps"] == end:
-        return True
-    # A terminal controller tick can follow the final game observation.
-    # Only accept that exact offset with independent player evidence.
-    result = {"Win": "Victory", "Loss": "Defeat"}.get(row["outcome"])
-    if row["game_steps"] != end + 1 or not result or not row.get("our_log_path"):
+def confirmed_exit(row, path, game):
+    """A saved replay at the proxy time limit does not confirm a clean client exit."""
+    results = {"Win": ("Victory",), "Loss": ("Defeat",), "Tie": ("Tie", "Limit")}
+    if not row.get("our_log_path"):
         return False
     log = Path(row["our_log_path"]).resolve()
     expected = path.parent.parent / "logs" / f"{path.stem}_{row['bot1']}.log"
     if log != expected or not log.is_file():
         return False
-    report = json.loads(log.read_text())
+    try:
+        report = json.loads(log.read_text())
+    except (ValueError, OSError):
+        return False
     return (
         isinstance(report, dict)
-        and report.get("end_tick") == end
-        and report.get("result") == result
+        and report.get("end_tick") == game["end"]
+        and report.get("result") in results.get(row["outcome"], ())
         and report.get("player_id") == 1
         and report.get("race")
         == {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(game["bases"]["1"][0])
@@ -87,9 +86,15 @@ def review_match(row, folder, limit):
         raise ValueError("replay outside this run")
     game = parse_losses(path)
     slot = row["bot1"]
+    confirmed = confirmed_exit(row, path, game)
+    # An extra controller tick requires independent evidence of a decisive finish.
+    offset = row["game_steps"] - game["end"]
     if (
         game["names"] != [slot, row["bot2"]]
-        or not confirmed_clock(row, path, game)
+        or (
+            offset != 0
+            and not (offset == 1 and confirmed and row["outcome"] in ("Win", "Loss"))
+        )
         or game["map"].replace(" ", "") != row["map"].replace(" ", "")
         or check_commands(path)
     ):
@@ -116,6 +121,7 @@ def review_match(row, folder, limit):
         "outcome": "capped" if row["outcome"] == "Tie" else row["outcome"],
         "loops": game["end"],
         "controller_loops": row["game_steps"],
+        "rust_exit_verified": confirmed,
         "before_rust_worker_loss": before_worker_loss(game),
         "rust": score(game["kills"], 1),
         "racket": score(game["kills"], 2),
@@ -175,6 +181,8 @@ def paired_game(before, after, games):
     """Keep different Random draws and starts visible but out of the paired totals."""
     result = {"outcomes": [before["outcome"], after["outcome"]]}
     differences = [k for k in ("matchup", "starts") if before[k] != after[k]]
+    if not before.get("rust_exit_verified") or not after.get("rust_exit_verified"):
+        differences.append("unverified Rust exit")
     if differences:
         return result | {"unmatched": differences}
     if any(games[0][k] != games[1][k] for k in ("patch", "build")):

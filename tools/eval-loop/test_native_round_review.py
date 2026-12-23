@@ -101,14 +101,48 @@ class NativeRound(unittest.TestCase):
         (self.folder / "results.json").write_text(json.dumps(self.results))
         return review(self.folder)
 
+    def add_terminal_logs(self):
+        (self.folder / "logs").mkdir()
+        for row in self.results["matches"]:
+            name = row["bot1"]
+            log = self.folder / "logs" / f"{name}_{name}.log"
+            race = self.games[Path(row["replay_path"])]["bases"]["1"][0]
+            log.write_text(
+                json.dumps(
+                    {
+                        "player_id": 1,
+                        "end_tick": 200,
+                        "result": "Limit",
+                        "race": {"P": "Protoss", "T": "Terran", "Z": "Zerg"}[race],
+                    }
+                )
+            )
+            row["our_log_path"] = str(log)
+
+    def test_saved_replay_does_not_hide_a_failed_exit_at_the_cap(self):
+        self.add_terminal_logs()
+        before = self.run_review()["games"]["Mothman-Z"]
+        self.assertTrue(before["rust_exit_verified"])
+        Path(self.results["matches"][2]["our_log_path"]).write_text(
+            'Error: "expected a binary SC2 response"'
+        )
+        after = self.run_review()["games"]["Mothman-Z"]
+        self.assertEqual(after["outcome"], "capped")
+        self.assertFalse(after["rust_exit_verified"])
+        self.assertEqual(
+            paired_game(before, after, [])["unmatched"], ["unverified Rust exit"]
+        )
+
     def test_comparison_excludes_changes_in_spawn_or_draw(self):
         row = {"starts": [[0, 0], [1, 1]], "matchup": "TvZ", "outcome": "Loss"}
+        row["rust_exit_verified"] = True
         for key, value in (("starts", [[1, 1], [0, 0]]), ("matchup", "TvP")):
             out = paired_game(row, row | {key: value}, [])
             self.assertEqual(out["unmatched"], [key])
             self.assertNotIn("shared_end", out)
 
     def test_common_cutoffs_and_identity_checks(self):
+        self.add_terminal_logs()
         self.run_review()
         root = self.folder.parents[1]
         second = root / "new"
@@ -129,6 +163,7 @@ class NativeRound(unittest.TestCase):
             old = Path(row["replay_path"])
             new = current / "replays" / row["bot1"]
             row["replay_path"] = str(new)
+            row["our_log_path"] = str(current / "logs" / Path(row["our_log_path"]).name)
             self.games[old].update(patch="same", build=44)
             self.games[new] = self.games[old] | {
                 "kills": [

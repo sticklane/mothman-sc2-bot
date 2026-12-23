@@ -936,7 +936,8 @@ To compare two rounds, pass the previous run as `--baseline` to
 `native_round_review.py`. The review checks the actual Rust payloads,
 control hashes, launch settings, map, seeds and game limit. Different
 spawn positions and Random race draws remain in the report as
-unmatched games. Compare trades through the earlier first Rust worker
+unmatched games. A missing or invalid final Rust report also excludes
+the pair, even if the controller saved the replay at the time limit. Compare trades through the earlier first Rust worker
 loss, the 11200-loop drill cutoff and the earlier game end. A shared
 schedule does not guarantee the same opening or enemy response.
 
