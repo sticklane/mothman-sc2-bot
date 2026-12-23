@@ -1,0 +1,241 @@
+"""Run a frozen native match against the local SC2 computer."""
+
+import argparse
+import json
+import os
+import subprocess
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from native_opening import (
+    IMAGE,
+    MAP,
+    PORT,
+    RUN_OPENING,
+    SC2,
+    SC2_HOME,
+    resolve_map,
+    sha256,
+)
+
+RACES = ("Terran", "Zerg", "Protoss", "Random")
+RESULTS = ("Victory", "Defeat", "Tie", "Undecided", "Limit")
+BINARY = "/matchplay"
+RUN_MATCH = RUN_OPENING.replace("/opening", BINARY)
+
+
+def run_match(
+    binary,
+    map_path,
+    race,
+    seed,
+    caps,
+    opponent,
+    difficulty,
+    loop_limit,
+    timeout=180,
+    *,
+    replay=None,
+    counterattack=False,
+):
+    if race not in RACES or opponent not in RACES:
+        raise ValueError("invalid match race")
+    if (
+        type(seed) is not int
+        or not 0 < seed < 2**32
+        or len(caps) != 3
+        or any(type(cap) is not int or not 0 < cap < 2**32 for cap in caps)
+        or type(difficulty) is not int
+        or not 1 <= difficulty <= 10
+        or type(loop_limit) is not int
+        or not 0 < loop_limit < 2**32
+        or loop_limit % 4
+        or type(timeout) is not int
+        or timeout <= 0
+    ):
+        raise ValueError("invalid match seed, caps, difficulty, loop limit or timeout")
+
+    map_path = Path(map_path)
+    arena = map_path.parent.parent.resolve()
+    binary, map_path = Path(binary).resolve(), map_path.resolve()
+    if replay is not None:
+        replay = Path(replay)
+        parent = replay.parent.resolve()
+        if not parent.is_relative_to(arena) or ":" in str(parent):
+            raise ValueError(
+                "replay output parent must be under the arena and contain no colon"
+            )
+        replay = parent / replay.name
+        if os.path.lexists(replay):
+            raise FileExistsError(f"replay already exists: {replay}")
+
+    if any(":" in str(path) for path in (binary, map_path)):
+        raise ValueError("mount source paths cannot contain colons")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"expected an executable frozen binary at {binary}")
+    if not map_path.is_file():
+        raise ValueError(f"missing SC2 map {map_path}")
+    binary_digest, map_digest = sha256(binary), sha256(map_path)
+    name = f"mothman-match-{uuid.uuid4().hex}"
+    command = [
+        "podman",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--pull=never",
+        "--workdir",
+        SC2_HOME,
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{binary}:{BINARY}:ro",
+        "-v",
+        f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
+        IMAGE,
+        "-c",
+        RUN_MATCH,
+        "native-match",
+        SC2,
+        PORT,
+        map_path.name,
+        race,
+        str(seed),
+        *map(str, caps),
+        opponent,
+        str(difficulty),
+        str(loop_limit),
+        *(["--counterattack"] if counterattack else []),
+    ]
+    with ExitStack() as stack:
+        if replay is not None:
+            captures = stack.enter_context(
+                TemporaryDirectory(prefix=".match-capture-", dir=replay.parent)
+            )
+            command[command.index(IMAGE) : command.index(IMAGE)] = [
+                "-v",
+                f"{captures}:/captures:rw",
+                "--env",
+                "MOTHMAN_REPLAY=/captures/match.SC2Replay",
+            ]
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                timeout=timeout,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                subprocess.run(
+                    ["podman", "rm", "--force", name],
+                    timeout=15,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise
+
+        report = json.loads(result.stdout)
+        if not isinstance(report, dict):
+            raise TypeError("native match must report a JSON object")
+        expected = {
+            "requested": race,
+            "seed": seed,
+            "opponent": opponent,
+            "difficulty": difficulty,
+            "loop_limit": loop_limit,
+            "counterattack": counterattack,
+        }
+        if any(
+            type(report.get(key)) is not type(value) or report[key] != value
+            for key, value in expected.items()
+        ):
+            raise ValueError("native match report does not match requested settings")
+        actual_race, result, end = (
+            report.get("race"),
+            report.get("result"),
+            report.get("end_tick"),
+        )
+        if (
+            actual_race not in RACES[:-1]
+            or (race != "Random" and actual_race != race)
+            or result not in RESULTS
+            or type(end) is not int
+            or not 0 <= end <= loop_limit
+            or (result == "Limit" and end != loop_limit)
+        ):
+            raise ValueError("invalid native match race, end tick or result")
+        if sha256(binary) != binary_digest or sha256(map_path) != map_digest:
+            raise ValueError("frozen binary or SC2 map changed while the match ran")
+        if replay is not None:
+            capture = Path(captures) / "match.SC2Replay"
+            if capture.is_symlink() or not capture.is_file():
+                raise ValueError("native match did not produce a regular replay")
+            with capture.open("rb") as stream:
+                if stream.read(3) != b"MPQ":
+                    raise ValueError("native match replay is missing the MPQ header")
+            replay_digest = sha256(capture)
+            os.link(capture, replay)
+            report.update(replay_path=str(replay), replay_sha256=replay_digest)
+        return {
+            **report,
+            "binary_sha256": binary_digest,
+            "map": map_path.name,
+            "map_sha256": map_digest,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--arena-dir", type=Path, default=Path.home() / "sc2-local-arena"
+    )
+    parser.add_argument("--map", default=MAP, help="SC2Map basename within arena/maps")
+    parser.add_argument("--race", choices=RACES, required=True)
+    parser.add_argument("--opponent", choices=RACES, required=True)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument(
+        "--caps", nargs=3, type=int, required=True, metavar=("APM", "EPM", "BURST_APM")
+    )
+    parser.add_argument("--difficulty", type=int, choices=range(1, 11), required=True)
+    parser.add_argument("--loop-limit", type=int, required=True)
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument(
+        "--replay", type=Path, help="Publish an SC2 replay under the arena"
+    )
+    parser.add_argument(
+        "--counterattack",
+        action="store_true",
+        help="Let assault groups close on ranged defenders near unarmed buildings",
+    )
+    args = parser.parse_args()
+    try:
+        report = run_match(
+            args.binary,
+            resolve_map(args.arena_dir, args.map),
+            args.race,
+            args.seed,
+            args.caps,
+            args.opponent,
+            args.difficulty,
+            args.loop_limit,
+            args.timeout,
+            replay=args.replay,
+            counterattack=args.counterattack,
+        )
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"native match: {error}\n")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

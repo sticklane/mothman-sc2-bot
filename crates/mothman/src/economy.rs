@@ -11,7 +11,7 @@ mod supply;
 mod survival;
 mod workers;
 pub use combat_production::*;
-pub use harvest::{MiningDisruption, idle_mining_orders};
+pub use harvest::{MiningDisruption, idle_mining_orders, mineral_target};
 pub use larva::*;
 pub use production_building::*;
 pub use supply::*;

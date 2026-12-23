@@ -379,3 +379,40 @@ fn one_surviving_ling_leaves_only_half_a_point_for_the_next_purchase() {
     let marine = CombatProduction::observe(&terran, &data, WorkerRace::Terran).unwrap();
     assert_eq!(Resources::opening_bank(&w, Some(&marine)).supply_halves, 2);
 }
+
+#[test]
+fn idle_training_uses_another_lane_but_respects_the_shared_ledger() {
+    let world = world([
+        Unit {
+            orders: vec![order(560)],
+            ..unit(1, 21)
+        },
+        unit(2, 21),
+        unit(3, 21),
+        unit(4, 48),
+    ]);
+    let plan = CombatProduction::observe(&world, &catalog(), WorkerRace::Terran).unwrap();
+    assert!(plan.observed_pending());
+    assert_eq!(
+        plan.occupied_producers().collect::<Vec<_>>(),
+        [ProducerTag(1)]
+    );
+    assert!(
+        plan.reserve_idle(&mut ledger(&plan, funds(100, 1)))
+            .is_none()
+    );
+
+    let mut ledger = ledger(&plan, funds(100, 4));
+    assert!(plan.reserve(&mut ledger).is_none());
+    assert!(plan.reserve_next(&mut ledger).is_none());
+    let reserved = plan.reserve_idle(&mut ledger).unwrap();
+    assert_eq!(reserved.slot().producer, ProducerTag(2));
+    reserved.commit(false);
+    assert_eq!(ledger.available(), funds(100, 4));
+
+    let reserved = plan.reserve_idle(&mut ledger).unwrap();
+    assert_eq!(reserved.slot().producer, ProducerTag(2));
+    reserved.commit(true);
+    assert_eq!(ledger.available(), funds(50, 2));
+    assert!(plan.reserve_idle(&mut ledger).is_none());
+}

@@ -1,5 +1,5 @@
 //! Measure mining gaps and route idle worker proposals through the scheduler.
-use mothman::{
+use crate::{
     actions::{Action, Target},
     arbitration::Intent,
     economy::{ProductionSlot, WorkerRace, idle_mining_orders},

@@ -176,7 +176,7 @@ impl CombatProduction {
     /// complete. Between observations the caller accounts for accepted
     /// commands that have not appeared in the world yet.
     pub fn reserve<'a>(&self, ledger: &'a mut ResourceLedger) -> Option<CombatReservation<'a>> {
-        self.reserve_batch(ledger, false)
+        self.reserve_batch(ledger, false, self.observed_pending)
     }
 
     /// Reserve another train command with the same pending and admission
@@ -185,18 +185,29 @@ impl CombatProduction {
         &self,
         ledger: &'a mut ResourceLedger,
     ) -> Option<CombatReservation<'a>> {
-        self.reserve_batch(ledger, true)
+        self.reserve_batch(ledger, true, self.observed_pending)
+    }
+
+    /// Train on an idle producer even when another producer is training
+    /// this unit. The ledger still admits at most one command of this type
+    /// per frame. Keep accepted orders protected until they are observable.
+    pub fn reserve_idle<'a>(
+        &self,
+        ledger: &'a mut ResourceLedger,
+    ) -> Option<CombatReservation<'a>> {
+        self.reserve_batch(ledger, true, false)
     }
 
     fn reserve_batch<'a>(
         &self,
         ledger: &'a mut ResourceLedger,
         repeat: bool,
+        pending_blocks: bool,
     ) -> Option<CombatReservation<'a>> {
         if !can_train_batch(
             repeat,
             !self.completed_tags.is_empty(),
-            self.observed_pending,
+            pending_blocks,
             ledger.opening_combat_committed.contains(&self.kind),
         ) {
             return None;

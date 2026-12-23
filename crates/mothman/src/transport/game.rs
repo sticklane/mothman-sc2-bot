@@ -1,14 +1,15 @@
 //! Local game lifecycle. SC2 protobuf tags follow s2clientprotocol/sc2api.proto.
 use super::{Client, Result};
 use crate::actions::{Action, ActionResult, encode_request};
-use crate::world::{MapInfo, UnitData, World};
+use crate::world::{DecodeError, MapInfo, UnitData, World};
 use prost::Message;
+use std::str::FromStr;
 
 #[derive(Message)]
 struct Request {
     #[prost(uint32, required, tag = "97")]
     id: u32,
-    #[prost(oneof = "Call", tags = "1,2,3,9,10,12,13,14,20")]
+    #[prost(oneof = "Call", tags = "1,2,3,9,10,12,13,14,15,20")]
     call: Option<Call>,
 }
 
@@ -30,6 +31,8 @@ enum Call {
     Data(Data),
     #[prost(message, tag = "14")]
     Query(Query),
+    #[prost(message, tag = "15")]
+    SaveReplay(()),
     #[prost(message, tag = "20")]
     Debug(Debug),
 }
@@ -133,19 +136,61 @@ struct Response {
     id: Option<u32>,
     #[prost(string, repeated, tag = "98")]
     errors: Vec<String>,
+    #[prost(enumeration = "GameStatus", optional, tag = "99")]
+    status: Option<i32>,
     #[prost(message, optional, tag = "1")]
     create: Option<Created>,
     #[prost(message, optional, tag = "2")]
     join: Option<Joined>,
     #[prost(message, optional, tag = "3")]
     restart: Option<Restarted>,
+    #[prost(message, optional, tag = "10")]
+    observation: Option<ObservationResponse>,
     #[prost(message, optional, tag = "12")]
     step: Option<()>,
     #[prost(message, optional, tag = "14")]
     query: Option<QueryResponse>,
+    #[prost(message, optional, tag = "15")]
+    replay: Option<SavedReplay>,
     #[prost(message, optional, tag = "20")]
     debug: Option<()>,
 }
+#[derive(Message)]
+struct SavedReplay {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    data: Option<Vec<u8>>,
+}
+
+fn replay_data(response: Response) -> Result<Vec<u8>> {
+    response
+        .replay
+        .and_then(|replay| replay.data)
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| "missing or empty SC2 replay data".into())
+}
+
+#[derive(Message)]
+struct ObservationResponse {
+    #[prost(message, optional, tag = "3")]
+    observation: Option<ObservationHeader>,
+    #[prost(message, repeated, tag = "4")]
+    results: Vec<WirePlayerResult>,
+}
+
+#[derive(Message)]
+struct ObservationHeader {
+    #[prost(uint32, optional, tag = "9")]
+    tick: Option<u32>,
+}
+
+#[derive(Message)]
+struct WirePlayerResult {
+    #[prost(uint32, optional, tag = "1")]
+    player_id: Option<u32>,
+    #[prost(enumeration = "Outcome", optional, tag = "2")]
+    outcome: Option<i32>,
+}
+
 #[derive(Message)]
 struct QueryResponse {
     #[prost(message, repeated, tag = "3")]
@@ -180,6 +225,108 @@ struct Joined {
     error: Option<i32>,
     #[prost(string, tag = "3")]
     details: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Sc2Race {
+    Terran = 1,
+    Zerg = 2,
+    Protoss = 3,
+    Random = 4,
+}
+
+impl FromStr for Sc2Race {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "Terran" => Ok(Self::Terran),
+            "Zerg" => Ok(Self::Zerg),
+            "Protoss" => Ok(Self::Protoss),
+            "Random" => Ok(Self::Random),
+            _ => Err("unknown SC2 race"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Difficulty {
+    VeryEasy = 1,
+    Easy = 2,
+    Medium = 3,
+    MediumHard = 4,
+    Hard = 5,
+    Harder = 6,
+    VeryHard = 7,
+    CheatVision = 8,
+    CheatMoney = 9,
+    CheatInsane = 10,
+}
+
+impl FromStr for Difficulty {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let code = value
+            .parse::<i32>()
+            .map_err(|_| "SC2 difficulty must be 1 through 10")?;
+        Self::try_from(code).map_err(|_| "SC2 difficulty must be 1 through 10")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, prost::Enumeration)]
+#[repr(i32)]
+pub enum GameStatus {
+    Launched = 1,
+    InitGame = 2,
+    InGame = 3,
+    InReplay = 4,
+    Ended = 5,
+    Quit = 6,
+    Unknown = 99,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, prost::Enumeration)]
+#[repr(i32)]
+pub enum Outcome {
+    Victory = 1,
+    Defeat = 2,
+    Tie = 3,
+    Undecided = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PlayerResult {
+    pub player_id: u32,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug)]
+pub struct MatchEnd {
+    pub player_id: u32,
+    pub status: Option<GameStatus>,
+    pub results: Vec<PlayerResult>,
+    /// The terminal observation's game loop, if SC2 reports one.
+    pub final_tick: Option<u32>,
+    /// SC2 can send a terminal response without raw observation data.
+    pub final_world: Option<Box<World>>,
+}
+
+impl MatchEnd {
+    pub fn own_result(&self) -> Option<Outcome> {
+        self.results
+            .iter()
+            .find(|result| result.player_id == self.player_id)
+            .map(|result| result.outcome)
+    }
+}
+
+#[derive(Debug)]
+pub enum MatchObservation {
+    Playing(Box<World>),
+    Ended(MatchEnd),
 }
 
 pub struct LocalGame {
@@ -276,45 +423,109 @@ fn placement_results(response: Response, count: usize) -> Result<Vec<bool>> {
         .collect()
 }
 
+fn create_game(
+    map: &str,
+    race: Sc2Race,
+    seed: u32,
+    opponent_race: Sc2Race,
+    difficulty: Difficulty,
+) -> Create {
+    Create {
+        map: LocalMap {
+            path: map.to_owned(),
+        },
+        players: vec![
+            Player {
+                kind: 1,
+                race: race as u32,
+                difficulty: None,
+            },
+            Player {
+                kind: 2,
+                race: opponent_race as u32,
+                difficulty: Some(difficulty as u32),
+            },
+        ],
+        seed,
+    }
+}
+
+fn match_observation(bytes: &[u8], response: Response, player_id: u32) -> Result<MatchObservation> {
+    let status = response.status.map(GameStatus::try_from).transpose()?;
+    let observation = response.observation;
+    let ended = matches!(status, Some(GameStatus::Ended | GameStatus::Quit))
+        || observation
+            .as_ref()
+            .is_some_and(|observation| !observation.results.is_empty());
+    if !ended {
+        return Ok(MatchObservation::Playing(Box::new(World::decode(
+            bytes, player_id,
+        )?)));
+    }
+
+    let mut results = Vec::new();
+    let mut final_tick = None;
+    if let Some(observation) = observation {
+        final_tick = observation.observation.and_then(|header| header.tick);
+        for result in observation.results {
+            let id = result
+                .player_id
+                .filter(|&id| id != 0)
+                .ok_or("invalid SC2 result player ID")?;
+            let outcome = Outcome::try_from(result.outcome.ok_or("missing SC2 player outcome")?)?;
+            if results
+                .iter()
+                .any(|prior: &PlayerResult| prior.player_id == id)
+            {
+                return Err("duplicate SC2 player result".into());
+            }
+            results.push(PlayerResult {
+                player_id: id,
+                outcome,
+            });
+        }
+    }
+    let final_world = match World::decode(bytes, player_id) {
+        Ok(world) => Some(Box::new(world)),
+        Err(DecodeError::Missing("observation" | "raw observation")) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(MatchObservation::Ended(MatchEnd {
+        player_id,
+        status,
+        results,
+        final_tick,
+        final_world,
+    }))
+}
+
 impl LocalGame {
     pub fn start(port: u16, map: &str, race: &str, seed: u32) -> Result<Self> {
-        let race = match race {
-            "Terran" => 1,
-            "Zerg" => 2,
-            "Protoss" => 3,
-            "Random" => 4,
-            _ => return Err("unknown SC2 race".into()),
-        };
+        Self::start_with_opponent(port, map, race, seed, Sc2Race::Random, Difficulty::VeryEasy)
+    }
+
+    pub fn start_with_opponent(
+        port: u16,
+        map: &str,
+        race: &str,
+        seed: u32,
+        opponent_race: Sc2Race,
+        difficulty: Difficulty,
+    ) -> Result<Self> {
+        let race: Sc2Race = race.parse()?;
         let mut game = Self {
             client: Client::connect(port)?,
             id: 0,
             owner: 0,
         };
-        let create = Create {
-            map: LocalMap {
-                path: map.to_owned(),
-            },
-            players: vec![
-                Player {
-                    kind: 1,
-                    race,
-                    difficulty: None,
-                },
-                Player {
-                    kind: 2,
-                    race: 4,
-                    difficulty: Some(1),
-                },
-            ],
-            seed,
-        };
+        let create = create_game(map, race, seed, opponent_race, difficulty);
         let (_, response) = game.call(Call::Create(create))?;
         let created = response.create.ok_or("no SC2 create response")?;
         if let Some(code) = created.error {
             return Err(format!("SC2 create error {code} {}", created.details).into());
         }
         let (_, response) = game.call(Call::Join(Join {
-            race,
+            race: race as u32,
             options: Options {
                 raw: true,
                 score: true,
@@ -381,16 +592,31 @@ impl LocalGame {
         Ok(())
     }
 
+    pub fn player_id(&self) -> u32 {
+        self.owner
+    }
+
+    /// Read a playing or terminal frame without requiring raw data after the game ends.
+    pub fn observe_match(&mut self) -> Result<MatchObservation> {
+        let (bytes, response) = self.call(Call::Observe(()))?;
+        match_observation(&bytes, response, self.owner)
+    }
+
     pub fn observe(&mut self) -> Result<World> {
         Ok(World::decode(&self.call(Call::Observe(()))?.0, self.owner)?)
     }
 
     pub fn advance(&mut self, count: u32) -> Result<()> {
-        self.call(Call::Step(Step { count }))?
-            .1
-            .step
-            .ok_or("no SC2 step response")?;
-        Ok(())
+        let response = self.call(Call::Step(Step { count }))?.1;
+        if response.step.is_some()
+            || matches!(
+                response.status.and_then(|s| GameStatus::try_from(s).ok()),
+                Some(GameStatus::Ended | GameStatus::Quit)
+            )
+        {
+            return Ok(());
+        }
+        Err("no SC2 step response".into())
     }
 
     /// Create units in a local debug game and require the debug acknowledgement.
@@ -424,6 +650,11 @@ impl LocalGame {
             .exchange(encode_request(actions, Some(self.id))?)
     }
 
+    /// Retrieve SC2's replay bytes while the game connection remains open.
+    pub fn save_replay(&mut self) -> Result<Vec<u8>> {
+        replay_data(self.call(Call::SaveReplay(()))?.1)
+    }
+
     pub fn close(self) -> Result<()> {
         self.client.close()
     }
@@ -440,6 +671,111 @@ mod tests {
         y: 7.5,
         count: 3,
     };
+
+    #[test]
+    fn save_replay_protocol_preserves_payload_and_rejects_missing_data() {
+        let request = Request {
+            id: 7,
+            call: Some(Call::SaveReplay(())),
+        };
+        assert_eq!(request.encode_to_vec(), [122, 0, 136, 6, 7]);
+
+        let response = [122, 6, 10, 4, 0x4d, 0x50, 0, 0xff, 136, 6, 7];
+        let response = Response::decode(response.as_slice()).unwrap();
+        assert_eq!(replay_data(response).unwrap(), [0x4d, 0x50, 0, 0xff]);
+
+        for missing in [&[][..], &[122, 0], &[122, 2, 10, 0]] {
+            assert!(replay_data(Response::decode(missing).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn local_opponent_configuration_matches_create_game_wire_fields() {
+        assert_eq!("Protoss".parse(), Ok(Sc2Race::Protoss));
+        assert_eq!(
+            "Easy".parse::<Difficulty>(),
+            Err("SC2 difficulty must be 1 through 10")
+        );
+        assert!("11".parse::<Difficulty>().is_err());
+        for difficulty in 1..=10 {
+            assert_eq!(
+                difficulty.to_string().parse::<Difficulty>().unwrap() as i32,
+                difficulty
+            );
+        }
+        let request = Request {
+            id: 7,
+            call: Some(Call::Create(create_game(
+                "x.SC2Map",
+                Sc2Race::Protoss,
+                21,
+                Sc2Race::Zerg,
+                Difficulty::MediumHard,
+            ))),
+        };
+        // RequestCreateGame: participant Protoss, computer Zerg at difficulty 4.
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                10, 28, 10, 10, 10, 8, 120, 46, 83, 67, 50, 77, 97, 112, 26, 4, 8, 1, 16, 3, 26, 6,
+                8, 2, 16, 2, 24, 4, 40, 21, 136, 6, 7,
+            ]
+        );
+    }
+
+    fn decode_frame(bytes: &[u8], player_id: u32) -> Result<MatchObservation> {
+        match_observation(bytes, Response::decode(bytes)?, player_id)
+    }
+
+    #[test]
+    fn match_observation_reads_results_when_terminal_raw_data_is_missing() {
+        // game_loop=300, Victory for player 1, Defeat for player 2, status ended.
+        let bytes = [
+            82, 17, 26, 3, 72, 172, 2, 34, 4, 8, 1, 16, 1, 34, 4, 8, 2, 16, 2, 152, 6, 5,
+        ];
+        let MatchObservation::Ended(end) = decode_frame(&bytes, 2).unwrap() else {
+            panic!("expected a terminal frame");
+        };
+        assert_eq!(end.player_id, 2);
+        assert_eq!(end.status, Some(GameStatus::Ended));
+        assert_eq!(end.results.len(), 2);
+        assert_eq!(end.own_result(), Some(Outcome::Defeat));
+        assert_eq!(end.final_tick, Some(300));
+        assert!(end.final_world.is_none());
+    }
+
+    #[test]
+    fn match_observation_preserves_raw_world_for_playing_or_ended_frames() {
+        let mut bytes = [82, 6, 26, 4, 72, 12, 42, 0, 152, 6, 3];
+        let MatchObservation::Playing(world) = decode_frame(&bytes, 1).unwrap() else {
+            panic!("expected a playing frame");
+        };
+        assert_eq!(world.tick, 12);
+        bytes[10] = 5;
+        let MatchObservation::Ended(end) = decode_frame(&bytes, 1).unwrap() else {
+            panic!("expected a terminal frame");
+        };
+        assert_eq!(end.final_world.as_ref().unwrap().tick, 12);
+        assert_eq!(end.own_result(), None);
+    }
+
+    #[test]
+    fn match_observation_handles_quit_without_observation_and_rejects_missing_live_data() {
+        let MatchObservation::Ended(end) = decode_frame(&[152, 6, 6], 1).unwrap() else {
+            panic!("expected a terminal frame");
+        };
+        assert_eq!(end.status, Some(GameStatus::Quit));
+        assert_eq!(end.final_tick, None);
+        assert!(end.final_world.is_none());
+        assert!(decode_frame(&[152, 6, 3], 1).is_err());
+
+        // A supplied player result is terminal evidence even if status is absent.
+        let MatchObservation::Ended(end) = decode_frame(&[82, 6, 34, 4, 8, 1, 16, 3], 1).unwrap()
+        else {
+            panic!("expected a terminal frame");
+        };
+        assert_eq!(end.own_result(), Some(Outcome::Tie));
+    }
 
     #[test]
     fn join_options_request_raw_observation_and_scores() {

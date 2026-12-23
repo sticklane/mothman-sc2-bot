@@ -1,5 +1,5 @@
 //! Native exercise for the first production structure in each macro opening.
-use mothman::{
+use crate::{
     economy::*,
     transport::game::LocalGame,
     world::{Unit, UnitData, World},
@@ -56,7 +56,7 @@ impl FirstBuilding {
         Ok(())
     }
 
-    pub(super) fn settled(&self, allow_foundation: bool) -> bool {
+    pub fn settled(&self, allow_foundation: bool) -> bool {
         self.completed.is_some()
             || (allow_foundation && self.accepted.is_some() && self.started.is_some())
     }
@@ -105,11 +105,9 @@ impl FirstBuilding {
         };
         let answers = game.placements(building.ability(), builder.0, &points)?;
         self.placements_checked += points.len();
-        let ((x, y), _) = points
-            .into_iter()
-            .zip(answers)
-            .find(|(_, ok)| *ok)
-            .ok_or("no legal production site at a resource base")?;
+        let Some(((x, y), _)) = points.into_iter().zip(answers).find(|(_, ok)| *ok) else {
+            return Ok(None);
+        };
         let reservation = building.reserve(ledger, BuildingPlacement { builder, x, y });
         if reservation.is_some() {
             self.builder = Some(builder.0);
@@ -199,7 +197,7 @@ fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mothman::world::UnitType;
+    use crate::world::UnitType;
 
     #[test]
     fn natural_uses_a_distinct_resource_line_even_with_fogged_contents() {

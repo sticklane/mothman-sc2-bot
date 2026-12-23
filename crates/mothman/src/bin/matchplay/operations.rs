@@ -1,0 +1,379 @@
+//! Assign the native army to local combat and a persistent strategic objective.
+use mothman::{
+    actions::Target,
+    arbitration::Intent,
+    perception::enemy_visible,
+    runtime::Group,
+    scheduler::Candidate,
+    world::{MapInfo, Unit, UnitData, World},
+};
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+pub(super) const ARMY: u32 = 2;
+const ATTACK: u32 = 23;
+const DEPARTURE_SUPPLY: f32 = 4.0;
+const ARRIVAL_RADIUS: f32 = 4.0;
+type Point = (f32, f32);
+
+#[derive(Clone, Copy)]
+struct Structure {
+    position: Point,
+    flying: bool,
+}
+
+#[derive(Default)]
+pub struct Operations {
+    home: Option<Point>,
+    departed: bool,
+    structures: BTreeMap<u64, Structure>,
+    objective: Option<Point>,
+    visited: Vec<Point>,
+}
+
+/// Surviving units can continue their operation below the launch
+/// threshold. A replacement force must assemble again after a wipe.
+pub fn continue_assault(active: bool, alive: bool, assembled: bool) -> bool {
+    (active || assembled) && alive
+}
+
+impl Operations {
+    pub fn plan(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        army: &[u64],
+        external: &mut Vec<Candidate>,
+    ) -> Vec<Group> {
+        self.home = self.home.or_else(|| home(world));
+        self.observe_structures(world, data);
+        let mut force: Vec<_> = army
+            .iter()
+            .filter_map(|tag| world.allies.get(tag))
+            .filter(|u| {
+                u.tag != 0
+                    && u.health > 0.0
+                    && u.progress >= 1.0
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && data.units.get(&u.kind).is_some_and(|kind| {
+                        !kind.structure && (kind.ground_range > 0.0 || kind.air_range > 0.0)
+                    })
+            })
+            .collect();
+        force.sort_unstable_by_key(|u| u.tag);
+        force.dedup_by_key(|u| u.tag);
+        let supply = force
+            .iter()
+            .map(|u| data.units[&u.kind].food_required)
+            .sum::<f32>();
+        self.departed =
+            continue_assault(self.departed, !force.is_empty(), supply >= DEPARTURE_SUPPLY);
+        if force.is_empty() {
+            return Vec::new();
+        }
+        let groups = vec![Group {
+            id: ARMY,
+            value: 2,
+            tags: force.iter().map(|u| u.tag).collect(),
+        }];
+        if !self.departed {
+            return groups;
+        }
+
+        let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
+        let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
+        let ground_force = force.iter().any(|u| !u.flying);
+        let origin = self.home.unwrap_or_else(|| xy(force[0]));
+        let visible: Vec<_> = world
+            .enemies
+            .values()
+            .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
+            .collect();
+
+        let target = self
+            .structures
+            .iter()
+            .filter(|(_, site)| {
+                if site.flying {
+                    can_attack_air
+                } else {
+                    can_attack_ground
+                }
+            })
+            .min_by(|(atag, a), (btag, b)| {
+                let before = self.objective;
+                (before == Some(b.position))
+                    .cmp(&(before == Some(a.position)))
+                    .then_with(|| {
+                        distance(origin, a.position).total_cmp(&distance(origin, b.position))
+                    })
+                    .then_with(|| atag.cmp(btag))
+            })
+            .map(|(_, site)| site.position)
+            .or_else(|| {
+                visible
+                    .iter()
+                    .filter(|u| {
+                        if u.flying {
+                            can_attack_air
+                        } else {
+                            can_attack_ground
+                        }
+                    })
+                    .min_by(|a, b| {
+                        distance(origin, xy(a))
+                            .total_cmp(&distance(origin, xy(b)))
+                            .then_with(|| a.tag.cmp(&b.tag))
+                    })
+                    .map(|u| xy(u))
+            })
+            .or_else(|| self.scout_target(world, map, &force, origin, ground_force));
+        self.objective = target;
+        let Some((x, y)) = target.and_then(|point| approach(map, point, ground_force)) else {
+            return groups;
+        };
+
+        let tags = force
+            .into_iter()
+            .filter(|unit| ready_for_route(unit, (x, y)) && !in_local_combat(unit, data, &visible))
+            .map(|unit| unit.tag)
+            .collect::<Vec<_>>();
+        if !tags.is_empty() {
+            external.push(Candidate {
+                source: ARMY,
+                intent: Intent::Routine,
+                ability: ATTACK,
+                target: Target::Point { x, y },
+                tags,
+                value: 1,
+                events: NonZeroU32::MIN,
+            });
+        }
+        groups
+    }
+
+    fn observe_structures(&mut self, world: &World, data: &UnitData) {
+        self.structures.retain(|tag, site| {
+            !world.dead_units.contains(tag)
+                && (world.visibility(site.position.0, site.position.1) != Some(2)
+                    || world.enemies.contains_key(tag))
+        });
+        for enemy in world.enemies.values() {
+            if enemy.health > 0.0
+                && !enemy.hallucination
+                && enemy_visible(world, enemy)
+                && data
+                    .units
+                    .get(&enemy.kind)
+                    .is_some_and(|kind| kind.structure)
+            {
+                self.structures.insert(
+                    enemy.tag,
+                    Structure {
+                        position: xy(enemy),
+                        flying: enemy.flying,
+                    },
+                );
+            }
+        }
+    }
+
+    fn scout_target(
+        &mut self,
+        world: &World,
+        map: &MapInfo,
+        force: &[&Unit],
+        home: Point,
+        ground: bool,
+    ) -> Option<Point> {
+        let mut starts = map.start_locations.iter().copied();
+        let mut sweep = (8..map.height).step_by(16).flat_map(|y| {
+            (8..map.width)
+                .step_by(16)
+                .map(move |x| (x as f32, y as f32))
+        });
+        if let Some(point) = self.objective
+            && let Some(entry) = approach(map, point, ground)
+            && force
+                .iter()
+                .any(|unit| distance(xy(unit), entry) <= ARRIVAL_RADIUS)
+            && !matches!(world.visibility(point.0, point.1), Some(0 | 1))
+        {
+            self.visited.push(point);
+        }
+        let choose = |points: &mut dyn Iterator<Item = Point>| {
+            points
+                .filter(|&point| {
+                    distance(home, point) > ARRIVAL_RADIUS * 2.0
+                        && !self.visited.contains(&point)
+                        && approach(map, point, ground).is_some()
+                })
+                .min_by(|&a, &b| {
+                    (self.objective == Some(b))
+                        .cmp(&(self.objective == Some(a)))
+                        .then_with(|| distance(home, a).total_cmp(&distance(home, b)))
+                        .then_with(|| a.0.total_cmp(&b.0))
+                        .then_with(|| a.1.total_cmp(&b.1))
+                })
+        };
+        choose(&mut starts).or_else(|| choose(&mut sweep))
+    }
+}
+
+fn xy(unit: &Unit) -> Point {
+    (unit.x, unit.y)
+}
+
+fn distance(a: Point, b: Point) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn home(world: &World) -> Option<Point> {
+    world
+        .allies
+        .values()
+        .filter(|u| matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132))
+        .min_by_key(|u| u.tag)
+        .or_else(|| world.allies.values().min_by_key(|u| u.tag))
+        .map(xy)
+}
+
+fn approach(map: &MapInfo, point: Point, ground: bool) -> Option<Point> {
+    if !point.0.is_finite()
+        || !point.1.is_finite()
+        || point.0 < 0.0
+        || point.1 < 0.0
+        || point.0 >= map.width as f32
+        || point.1 >= map.height as f32
+    {
+        return None;
+    }
+    if !ground || map.pathable(point.0, point.1) {
+        return Some(point);
+    }
+    (-4..=4)
+        .flat_map(|dy| (-4..=4).map(move |dx| (point.0 + dx as f32, point.1 + dy as f32)))
+        .filter(|&(x, y)| map.pathable(x, y))
+        .min_by(|&a, &b| distance(point, a).total_cmp(&distance(point, b)))
+}
+
+fn ready_for_route(unit: &Unit, goal: Point) -> bool {
+    // Strategic movement waits for the current order to finish. An issued
+    // point attack is also left alone while the runtime handles local micro.
+    unit.orders.is_empty() && distance(xy(unit), goal) > 0.25
+}
+
+fn in_local_combat(unit: &Unit, data: &UnitData, enemies: &[&Unit]) -> bool {
+    let kind = &data.units[&unit.kind];
+    enemies.iter().any(|enemy| {
+        let ours = if enemy.flying {
+            kind.air_range
+        } else {
+            kind.ground_range
+        };
+        ours > 0.0 && distance(xy(unit), xy(enemy)) <= ours + unit.radius + enemy.radius
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::{Order, UnitType};
+
+    fn unit(tag: u64, kind: u32, x: f32, y: f32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            x,
+            y,
+            progress: 1.0,
+            health: 50.0,
+            ..Unit::default()
+        }
+    }
+
+    fn fixture() -> (World, UnitData, MapInfo) {
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 18, 1.0, 1.0));
+        for tag in 2..=5 {
+            world.allies.insert(tag, unit(tag, 48, 2.0, tag as f32));
+        }
+        let data = UnitData {
+            units: [
+                (
+                    18,
+                    UnitType {
+                        structure: true,
+                        ..UnitType::default()
+                    },
+                ),
+                (
+                    48,
+                    UnitType {
+                        ground_range: 5.0,
+                        air_range: 5.0,
+                        food_required: 1.0,
+                        ..UnitType::default()
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let mut map = MapInfo::decode(&raw).unwrap();
+        map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
+        (world, data, map)
+    }
+
+    #[test]
+    fn holds_small_force_then_issues_one_owned_point_order() {
+        let (world, data, map) = fixture();
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        let groups = ops.plan(&world, &data, &map, &[3, 2, 2, 100], &mut orders);
+        assert_eq!(groups[0].tags, [2, 3]);
+        assert!(orders.is_empty());
+
+        let groups = ops.plan(&world, &data, &map, &[5, 4, 3, 2], &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].source, groups[0].id);
+        assert_eq!(orders[0].tags, [2, 3, 4, 5]);
+        assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
+    }
+
+    #[test]
+    fn remembers_structures_and_leaves_current_and_local_attacks_to_runtime() {
+        let (mut world, data, map) = fixture();
+        world.enemies.insert(10, unit(10, 18, 14.0, 12.0));
+        world.enemies.insert(11, unit(11, 48, 7.0, 2.0));
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 11,
+            point: None,
+        });
+        world.allies.get_mut(&4).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((11.0, 14.0)),
+        });
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(orders[0].tags, [5]);
+        assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 12.0 });
+
+        world.enemies.clear();
+        orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 12.0 });
+
+        world.dead_units.push(10);
+        orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
+    }
+}

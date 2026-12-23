@@ -1,0 +1,5 @@
+//! Shared local game services. Both the opening drills and full games
+//! use the same producer reservations, placement queries and worker recovery.
+pub mod building;
+pub mod mining;
+pub mod production;

@@ -1,7 +1,7 @@
 # Mothman Rust migration
 
-This crate runs offline comparisons, paired SC2 defense drills and native
-local openings with up to five simultaneous fights. The
+This crate runs offline comparisons, paired SC2 defense drills, native
+openings with up to five simultaneous fights and complete local games. The
 ladder builds still run Racket. Keep the Racket code, its test fixtures and
 the Lean models as independent references while migrating each controller.
 
@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts ten current Rust functions whose syntax is shared with Rattle
+extracts eleven current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -158,12 +158,62 @@ Two additional contracts check the conditions for limiting a Drone batch
 and for requesting a guard when a Drone purchase is denied.
 A tenth checks admission for a brief worker attack when a guard has
 engaged the same target and the miner can survive the projected volley.
+The eleventh checks that an assault continues with surviving forces and
+requires a fresh group to assemble after a wipe.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
 caller correctly derived the inputs, including target reach and estimated
 splash. They do not prove the Rust compiler, the ladder executable, the
 scheduler as a whole or any improvement in combat outcomes.
+
+## Complete native games
+
+Use a small number of full games to check transfer from drills. The local
+player runs with ordinary player vision. It creates a single computer
+opponent and plays until SC2 reports a result or the loop limit is reached.
+No debug spawns, restarts or scripted income enter this path. Keep the
+frozen executable, report and optional replay in the arena directory.
+
+```bash
+ARENA="$HOME/sc2-local-arena"
+RUN=$(mktemp -d "$ARENA/native-match.XXXXXX")
+export CARGO_TARGET_DIR="$ARENA/native-target"
+cargo +nightly-2026-08-15 build --release --locked --bin matchplay \
+    --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/matchplay" "$RUN/"
+python3 -B tools/eval-loop/native_match.py "$RUN/matchplay" \
+    --race Zerg --opponent Protoss --difficulty 1 --seed 647 \
+    --caps 540 260 900 --map PersephoneAIE_v4.SC2Map --loop-limit 20160 \
+    --replay "$RUN/game.SC2Replay" > "$RUN/game.json"
+python3 -B tools/eval-loop/native_match_review.py "$RUN/game.json"
+```
+
+The launcher accepts Terran, Protoss, Zerg or Random for either side.
+Difficulty 1 is Very Easy. Limit is an unfinished game. The review accepts
+completed duels only and checks the replay hash, actual races, outcomes
+for both players and terminal loop. Use its loss and damage records to
+locate bursts of casualties in both wins and losses. The replay filename
+must be new and its parent must exist under the arena.
+
+The current plan mines one base, produces Marines, Zealots or Zergling
+pairs and uses a Queen for defense and injections. It shares placement,
+mining recovery, resource claims and action receipts with the drills.
+An idle producer can train while a separate producer is busy. A standing
+force attacks after assembling four army supply. It uses visible targets,
+remembered structures and possible starting positions. The report includes
+production receipts, SC2 errors, contact time, army counts and bank samples
+every 448 loops. An inject order and an observed timer are counted separately.
+
+Use `--counterattack` to test closing on a ranged defender when the army
+could hit an unarmed structure but has no armed target in reach. The
+approach must be short, walkable and clear of known hazards. Compare
+casualties and mining at the same clock as well as the final outcome.
+The default keeps the original target selection.
+
+This is a local baseline. It lacks gas, upgrades, expansion management,
+adaptive builds, full neural strategy control and ladder joining.
+A win against a computer opponent establishes no ladder rating.
 
 ## Native opening and simultaneous fights
 
@@ -383,6 +433,15 @@ If a structure blocks the step and there are no observed hazards, a point
 attack lets SC2 route to the fight without following a retreating target.
 The intercept respects active casts, queued commands and existing point
 attacks. Ready shots and emergency escapes still have priority.
+
+### Test yielding ground under pressure
+
+Pair a raid using `--policy assist` with the same setup using
+`--policy assist-skirmish`. Both arms let workers help. The second allows
+guards under pressure to step back while reloading if the exchange looks
+unfavorable. Inspect `first_guard_order_change`, then compare worker deaths,
+mining, guard survival and known kills. An empty order list in one arm
+means it gave no new guard command on that loop.
 
 ### Test a brief worker attack
 

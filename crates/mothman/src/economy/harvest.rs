@@ -371,3 +371,28 @@ fn collection_score(world: &World) -> (Option<(u32, i32)>, [Option<f32>; 2]) {
             .map(|value| value.filter(|&counter| counter.is_finite() && counter >= 0.0)),
     )
 }
+
+/// Two miners per accessible mineral patch. Count each visible, nonempty
+/// patch once even if two finished town halls share a mineral line.
+pub fn mineral_target(world: &World) -> u32 {
+    let bases: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            matches!(u.kind, 18 | 130 | 132 | 59 | 86 | 100 | 101)
+                && ready_ground_unit(u)
+                && !world.dead_units.contains(&u.tag)
+        })
+        .collect();
+    let patches = world
+        .neutral
+        .values()
+        .filter(|patch| {
+            patch.mineral_contents > 0
+                && bases.iter().any(|hall| {
+                    f64::from((hall.x - patch.x).hypot(hall.y - patch.y)) <= MINERAL_RADIUS
+                })
+        })
+        .count();
+    (patches.min(bases.len() * PATCHES_PER_BASE) * 2) as u32
+}

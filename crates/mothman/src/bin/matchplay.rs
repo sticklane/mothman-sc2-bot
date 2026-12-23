@@ -1,0 +1,290 @@
+//! Native player-vision match against a built-in SC2 opponent.
+//! No scenario setup, unit creation or restart commands.
+#[path = "matchplay/inject.rs"]
+mod inject;
+#[path = "matchplay/macro_plan.rs"]
+mod macro_plan;
+#[path = "matchplay/operations.rs"]
+mod operations;
+
+use mothman::{
+    actions::Action,
+    camera::CameraTour,
+    economy::WorkerRace,
+    local::{
+        mining::Mining,
+        production::{self, Admission},
+    },
+    runtime::{FrameInput, Runtime},
+    scheduler::Caps,
+    transport::game::{LocalGame, MatchObservation},
+    world::World,
+};
+use serde::Serialize;
+use serde_json::json;
+use std::{collections::BTreeMap, env, error::Error, fs::File, io::Write};
+
+#[derive(Default, Serialize)]
+struct Stats {
+    first_contact: Option<u32>,
+    first_army: Option<u32>,
+    peak_army: usize,
+    workers_ordered: u32,
+    providers_ordered: u32,
+    buildings_ordered: u32,
+    army_orders: u32,
+    queens_ordered: u32,
+    inject_orders: u32,
+    inject_buffs: u32,
+    first_army_order: Option<u32>,
+    last_army_order: Option<u32>,
+    last_worker_order: Option<u32>,
+    last_supply_order: Option<u32>,
+    combat_actions: u32,
+    camera_moves: u32,
+    charged_events: u32,
+    rejected: BTreeMap<String, u32>,
+    delayed_errors: BTreeMap<String, u32>,
+}
+
+impl Stats {
+    fn record(&mut self, tick: u32, receipt: Admission) {
+        match receipt {
+            Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
+            Admission::Army { .. } => {
+                self.army_orders += 1;
+                self.first_army_order.get_or_insert(tick);
+                self.last_army_order = Some(tick);
+            }
+            Admission::Workers(n) => {
+                self.workers_ordered += n;
+                self.last_worker_order = Some(tick);
+            }
+            Admission::Supply(_) => {
+                self.providers_ordered += 1;
+                self.last_supply_order = Some(tick);
+            }
+            Admission::Building(_) => self.buildings_ordered += 1,
+        }
+    }
+}
+
+fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
+    world
+        .allies
+        .values()
+        .find_map(|u| match u.kind {
+            18 => Some(WorkerRace::Terran),
+            59 => Some(WorkerRace::Protoss),
+            86 => Some(WorkerRace::Zerg),
+            _ => None,
+        })
+        .ok_or("no starting hall")
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let counterattack = args.last().is_some_and(|s| s == "--counterattack");
+    if counterattack {
+        args.pop();
+    }
+    let directives =
+        counterattack.then_some((operations::ARMY, mothman::defense::Directive::Assault));
+    let [
+        port,
+        map_path,
+        requested,
+        seed,
+        apm,
+        epm,
+        burst,
+        opponent,
+        difficulty,
+        limit,
+    ] = args.as_slice()
+    else {
+        return Err(
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--counterattack]"
+                .into(),
+        );
+    };
+    let seed = seed.parse::<u32>()?;
+    let limit = limit.parse::<u32>()?;
+    if limit == 0 || !limit.is_multiple_of(4) || seed == 0 {
+        return Err("invalid seed or loop limit".into());
+    }
+    let caps = Caps {
+        apm: apm.parse()?,
+        epm: epm.parse()?,
+        burst_apm: burst.parse()?,
+    };
+    let mut runtime = Runtime::new(caps)?;
+    let mut game = LocalGame::start_with_opponent(
+        port.parse()?,
+        map_path,
+        requested,
+        seed,
+        opponent.parse()?,
+        difficulty.parse()?,
+    )?;
+    let (map, data) = game.load()?;
+    let mut operations = operations::Operations::default();
+    let mut camera = CameraTour::default();
+    let mining = Mining::default();
+    let mut stats = Stats::default();
+    let mut expected = 0u32;
+    let mut race = None;
+    let mut checkpoints = vec![];
+    let mut final_score = None;
+    let mut last_buffs = std::collections::HashSet::new();
+    let (result, end_tick, results) = loop {
+        let world = match game.observe_match()? {
+            MatchObservation::Playing(w) => w,
+            MatchObservation::Ended(end) => {
+                let result = end
+                    .own_result()
+                    .ok_or("terminal observation lacks own SC2 result")?;
+                let tick = end
+                    .final_tick
+                    .ok_or("terminal observation lacks game loop")?;
+                if tick > expected || tick < expected.saturating_sub(4) {
+                    return Err("unexpected terminal clock".into());
+                }
+                if let Some(last) = end.final_world {
+                    final_score = last.score;
+                }
+                break (format!("{result:?}"), tick, end.results);
+            }
+        };
+        if expected != world.tick {
+            return Err("unexpected SC2 clock".into());
+        }
+        if race.is_none() {
+            race = Some(starting_race(&world)?);
+        }
+        let race = race.ok_or("missing initial race")?;
+        if requested != "Random" && format!("{race:?}") != *requested {
+            return Err("unexpected starting race".into());
+        }
+        if !world.enemies.is_empty() {
+            stats.first_contact.get_or_insert(world.tick);
+        }
+        for err in &world.action_errors {
+            *stats
+                .delayed_errors
+                .entry(format!("{:?}/{:?}", err.ability, err.result))
+                .or_default() += 1;
+        }
+        final_score = world.score.clone();
+        let frame = macro_plan::Frame::observe(&world, &data, race)?;
+        let army = frame.combat.completed_tags();
+        let queens = frame.queen.as_ref().map_or(&[][..], |q| q.completed_tags());
+        let buffs = world
+            .allies
+            .values()
+            .filter(|u| matches!(u.kind, 86 | 100 | 101) && u.buffs.contains(&11))
+            .map(|u| u.tag)
+            .collect::<std::collections::HashSet<_>>();
+        stats.inject_buffs += buffs.difference(&last_buffs).count() as u32;
+        last_buffs = buffs;
+        if !army.is_empty() {
+            stats.first_army.get_or_insert(world.tick);
+        }
+        stats.peak_army = stats.peak_army.max(army.len());
+        if world.tick % 448 == 0 || world.tick == limit {
+            checkpoints.push(json!({
+                "tick":world.tick, "used":world.food_used, "cap":world.food_cap,
+                "minerals":world.minerals, "army":army.len(), "enemy":world.enemies.len(),
+                "orders":stats.army_orders,"queens":queens.len(),
+                "workers":world.allies.values().filter(|u|matches!(u.kind,45|84|104) && u.progress>=1.0 && u.health>0.).count(),
+                "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86) && u.health>0.).count()
+            }));
+        }
+        if world.tick == limit {
+            break ("Limit".to_owned(), world.tick, vec![]);
+        }
+        let mut ledger = frame.ledger(&world);
+        let plan = frame.reserve(&mut game, &world, &data, &mut ledger)?;
+        let (slots, mut external) = production::proposals(plan.as_ref())?;
+        mining.propose(&world, race, &slots, &mut external);
+        let mut groups = operations.plan(&world, &data, &map, army, &mut external);
+        if !queens.is_empty() {
+            inject::propose(&world, queens, &mut external);
+            groups.push(mothman::runtime::Group {
+                id: 3,
+                value: 1,
+                tags: queens.to_vec(),
+            });
+        }
+        let batch = runtime.step_with_directives(
+            FrameInput {
+                world: &world,
+                data: &data,
+                map: &map,
+                groups: &groups,
+                external: &external,
+                camera: camera.step(&world),
+                request_id: game.next_id()?,
+            },
+            directives.as_slice(),
+        )?;
+        let mut admitted = production::receipts(&batch, &slots)?;
+        if !batch.actions().is_empty() {
+            let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
+            for ((action, origin), result) in batch
+                .actions()
+                .iter()
+                .zip(batch.origins())
+                .zip(&ack.results)
+            {
+                if !result.accepted() {
+                    if let Action::UnitCommand { ability, tags, .. } = action {
+                        if origin.is_some_and(|o| o.source == 1) {
+                            admitted.retain(|s| !tags.contains(&s.producer.0));
+                        }
+                        *stats
+                            .rejected
+                            .entry(format!("{ability}/{}", result.0))
+                            .or_default() += 1;
+                    }
+                } else if origin.is_none() {
+                    stats.camera_moves += 1
+                } else if origin.is_some_and(|o| o.source == 2) {
+                    stats.combat_actions += 1
+                } else if origin.is_some_and(|o| o.source == 3) {
+                    if matches!(action, Action::UnitCommand { ability: 251, .. }) {
+                        stats.inject_orders += 1;
+                    } else {
+                        stats.combat_actions += 1;
+                    }
+                }
+            }
+            stats.charged_events += batch.spent.events;
+        }
+        if let Some(order) = plan
+            && let Some(receipt) = order.settle(&admitted)?
+        {
+            stats.record(world.tick, receipt);
+        }
+        game.advance(4)?;
+        expected += 4;
+    };
+    let race = race.ok_or("no playable frame")?;
+    let player_id = game.player_id();
+    if let Some(path) = env::var_os("MOTHMAN_REPLAY") {
+        let replay = game.save_replay()?;
+        File::create_new(path)?.write_all(&replay)?;
+    }
+    game.close()?;
+    let report = json!({
+        "requested":requested,"race":format!("{race:?}"),"seed":seed,
+        "opponent":opponent,"difficulty":difficulty.parse::<u32>()?,
+        "counterattack":counterattack,
+        "caps":[caps.apm,caps.epm,caps.burst_apm],
+        "loop_limit":limit,"end_tick":end_tick,"result":result,
+        "player_id":player_id,"player_results":results,"stats":stats,
+        "checkpoints":checkpoints,"score":final_score,
+    });
+    println!("{report}");
+    Ok(())
+}

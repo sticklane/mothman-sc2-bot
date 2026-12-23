@@ -595,3 +595,22 @@ class SecondArmyLauncher(unittest.TestCase):
             run.return_value = SimpleNamespace(stdout="{}")
             with self.assertRaisesRegex(ValueError, "shadow list"):
                 run_opening(*args, second_army=True, shadow_models=folder)
+
+    def test_assist_skirmish_is_only_forwarded_for_raids(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 790, [540, 260, 900], 90)
+        with patch(
+            "native_opening.subprocess.run", return_value=SimpleNamespace(stdout="{}")
+        ) as run:
+            with self.assertRaisesRegex(ValueError, "assist-skirmish requires --raid"):
+                run_opening(*args, fronts=1, policy="assist-skirmish")
+            run.assert_not_called()
+            run_opening(
+                *args, second_army=True, raid=[311, 3], policy="assist-skirmish"
+            )
+            command = run.call_args.args[0]
+            self.assertIn("--second-army", command)
+            self.assertEqual(
+                command[-5:], ["--raid", "311", "3", "--policy", "assist-skirmish"]
+            )

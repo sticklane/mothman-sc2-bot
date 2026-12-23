@@ -16,9 +16,9 @@ def support_count(report, tick, raiders):
         type(count) is not int
         or not isinstance(orders, list)
         or count != len(orders)
-        or (report["policy"] != "assist" and count)
+        or (report["policy"] not in ("assist", "assist-skirmish") and count)
         or (
-            report["policy"] == "assist"
+            report["policy"] in ("assist", "assist-skirmish")
             and not {"support_commands", "support_orders"} <= raid.keys()
         )
     ):
@@ -196,19 +196,61 @@ def validate_queen(report):
     return observed_tags
 
 
-def first_support_order_change(control, treatment):
+def first_order_change(control, treatment, order_key, treatment_label):
     by_frame = []
     for report in (control, treatment):
         frames = {}
-        for order in report["raid"].get("support_orders", []):
+        for order in report["raid"].get(order_key, []):
             frames.setdefault(order[0], []).append(order)
         by_frame.append(frames)
     before, after = by_frame
     for tick in sorted(before.keys() | after.keys()):
         left, right = before.get(tick, []), after.get(tick, [])
         if left != right:
-            return {"tick": tick, "assist": left, "contact_assist": right}
+            return {"tick": tick, "assist": left, treatment_label: right}
     return None
+
+
+def first_support_order_change(control, treatment):
+    return first_order_change(control, treatment, "support_orders", "contact_assist")
+
+
+def validate_guard_orders(report):
+    raid = report["raid"]
+    start = raid["started_tick"]
+    guards = tags(raid["guards_completed"])
+    orders = raid["orders"]
+    if (
+        not isinstance(orders, list)
+        or type(raid["commands"]) is not int
+        or raid["commands"] != len(orders)
+    ):
+        raise ValueError("unverified guard command count")
+    previous = start
+    for order in orders:
+        if not isinstance(order, list) or len(order) != 5:
+            raise ValueError("malformed guard order")
+        tick, ability, members, target, queue = order
+        point = (
+            isinstance(target, list)
+            and len(target) == 2
+            and all(
+                type(value) in (int, float) and math.isfinite(value) for value in target
+            )
+        )
+        if (
+            type(tick) is not int
+            or not previous <= tick < report["end_tick"]
+            or (tick - start) % 4
+            or type(ability) is not int
+            or ability <= 0
+            or not members
+            or not tags(members) <= guards
+            or not (target is None or (type(target) is int and target > 0) or point)
+            or type(queue) is not bool
+        ):
+            raise ValueError("unverified guard order")
+        previous = tick
 
 
 def supply_completion(supply, earliest, latest):
@@ -875,11 +917,12 @@ def compare(control, treatment):
             ("passive", "defend"),
             ("passive", "assist"),
             ("defend", "assist"),
+            ("assist", "assist-skirmish"),
         )
         or (baseline == "passive" and control["raid"]["commands"])
     ):
         raise ValueError(
-            "expected passive vs defend, passive vs assist, or defend vs assist"
+            "expected passive vs defend, passive vs assist, defend vs assist, or assist vs assist-skirmish"
         )
     models = control.get("model_sha256")
     if models != treatment.get("model_sha256") or (
@@ -949,6 +992,13 @@ def compare(control, treatment):
         "minimum_worker_clearance"
     ):
         raise ValueError("unmatched initial worker clearance")
+    skirmish = (baseline, policy) == ("assist", "assist-skirmish")
+    if skirmish:
+        for key in ("gap", "forces", "fixture", "active_site", "shadow_scope"):
+            if control.get(key) != treatment.get(key):
+                raise ValueError(f"unmatched {key}")
+        for arm in (control, treatment):
+            validate_guard_orders(arm)
     before, after = outcomes(control), outcomes(treatment)
     if contact:
         baseline, policy = "assist", "contact_assist"
@@ -970,6 +1020,18 @@ def compare(control, treatment):
                 )
             }
             if contact
+            else {}
+        ),
+        **(
+            {
+                "first_guard_order_change": first_order_change(
+                    control,
+                    treatment,
+                    "orders",
+                    "assist-skirmish",
+                )
+            }
+            if skirmish
             else {}
         ),
         **({"queen": treatment["queen"]} if queen else {}),

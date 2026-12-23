@@ -41,7 +41,7 @@ def report(policy):
             "orders": [],
             **(
                 {"support_commands": 0, "support_orders": []}
-                if policy == "assist"
+                if policy in ("assist", "assist-skirmish")
                 else {}
             ),
             "first_contact": 2404,
@@ -852,3 +852,44 @@ class RaidComparison(unittest.TestCase):
             compare(before, after)
         before["raid_at"] = 2400
         self.assertEqual(compare(before, after)["raid_at"], 2400)
+
+    def test_assist_skirmish_reports_first_guard_order_change_including_missing_order(
+        self,
+    ):
+        common = [2404, 23, [7], 10, False]
+        move = [2408, 16, [7], [22.0, 24.0], False]
+        follow = [2412, 23, [7], 10, False]
+        before, after = report("assist"), report("assist-skirmish")
+        before["raid"].update(orders=[common, follow], commands=2)
+        after["raid"].update(orders=[common, move, follow], commands=3)
+        result = compare(before, after)
+        self.assertEqual(
+            result["first_guard_order_change"],
+            {"tick": 2408, "assist": [], "assist-skirmish": [move]},
+        )
+        self.assertEqual(result["assist-skirmish_minus_assist"]["combat_commands"], 1)
+        before["raid"].update(orders=[common, move, follow], commands=3)
+        self.assertIsNone(compare(before, after)["first_guard_order_change"])
+        after["raid"].update(orders=[common], commands=1)
+        self.assertEqual(
+            compare(before, after)["first_guard_order_change"],
+            {"tick": 2408, "assist": [move], "assist-skirmish": []},
+        )
+
+    def test_assist_skirmish_rejects_unlike_setup_and_bad_guard_trace(self):
+        for field, value in (
+            ("policy", "defend"),
+            ("seed", 3428),
+            ("raid_at", 2400),
+            ("forces", [3, 4]),
+            ("forecast_supply", True),
+            ("model_sha256", {"owm": "b"}),
+        ):
+            before, after = report("assist"), report("assist-skirmish")
+            after[field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                compare(before, after)
+        before, after = report("assist"), report("assist-skirmish")
+        after["raid"].update(orders=[[2404, 23, [2], 10, False]], commands=1)
+        with self.assertRaisesRegex(ValueError, "guard order"):
+            compare(before, after)

@@ -3,16 +3,10 @@
 mod army;
 #[path = "opening/build_order.rs"]
 mod build_order;
-#[path = "opening/building.rs"]
-mod building;
 #[path = "opening/formation.rs"]
 mod formation;
 #[path = "opening/fronts.rs"]
 mod fronts;
-#[path = "opening/mining.rs"]
-mod mining;
-#[path = "opening/production.rs"]
-mod production;
 #[path = "opening/raid.rs"]
 mod raid;
 #[path = "opening/shadow.rs"]
@@ -22,9 +16,9 @@ mod withdraw;
 use build_order::{BuildOrder, Goal};
 use formation::{Formation, Scenario};
 use fronts::Front;
+use mothman::local::{building, mining, production};
 use mothman::{
     actions::Action,
-    arbitration::Intent,
     camera::CameraTour,
     defense::Directive,
     economy::*,
@@ -165,6 +159,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         policy,
         "defend"
             | "assist"
+            | "assist-skirmish"
             | "withdraw"
             | "volley-exit"
             | "passive"
@@ -182,7 +177,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "assess" | "skirmish" | "reinforce" | "passive" | "split-fire" | "focus-fire"
                 )
         })
-        || ((policy == "assist" || approach) && raid_spec.is_none())
+        || ((matches!(policy, "assist" | "assist-skirmish") || approach) && raid_spec.is_none())
         || (raid_at.is_some()
             && (requested != "Zerg"
                 || goal != Goal::SecondArmy
@@ -206,7 +201,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         || n > 5
         || (goal != Goal::Worker && n != 0)
         || (raid_spec.is_some()
-            && (horizon != 0 || !matches!(policy, "passive" | "defend" | "assist")))
+            && (horizon != 0
+                || !matches!(policy, "passive" | "defend" | "assist" | "assist-skirmish")))
         || (n == 0 && ((raid_spec.is_none() && policy != "defend") || gap != 4 || forces != [2, 3]))
         || site.is_some_and(|s| n != 1 || !(1..=5).contains(&s) || active.is_some())
         || active.is_some_and(|s| s == 0 || s > n)
@@ -642,37 +638,13 @@ fn run(
         }
         let mut ledger = frame.ledger(&world);
         let reservation = build.reserve(&frame, game, &world, &data, &mut ledger)?;
-        let mut slots = vec![];
-        let mut external = vec![];
-        if let Some(order) = &reservation {
-            for (slot, action) in order.commands() {
-                let Action::UnitCommand {
-                    ability,
-                    tags,
-                    target,
-                    ..
-                } = action
-                else {
-                    return Err("invalid reservation".into());
-                };
-                slots.push(slot);
-                external.push(Candidate {
-                    source: 1,
-                    intent: Intent::Routine,
-                    ability,
-                    tags,
-                    target,
-                    value: 1,
-                    events: NonZeroU32::MIN,
-                });
-            }
-        }
+        let (slots, mut external) = production::proposals(reservation.as_ref())?;
         let mut planned = groups.clone();
         if let Some(attack) = &raid
-            && matches!(policy, "defend" | "assist")
+            && matches!(policy, "defend" | "assist" | "assist-skirmish")
         {
             let guards = attack.guards(&world);
-            if policy == "assist" {
+            if matches!(policy, "assist" | "assist-skirmish") {
                 for order in support.plan(&world, &data, &guards, &pressure) {
                     external.push(Candidate {
                         source: 3,
@@ -720,7 +692,7 @@ fn run(
             .filter_map(|group| match policy {
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
-                "skirmish" => Some((group.id, Directive::Yield)),
+                "skirmish" | "assist-skirmish" => Some((group.id, Directive::Yield)),
                 "reinforce" => Some((group.id, Directive::Reinforce)),
                 _ => None,
             })
@@ -827,7 +799,10 @@ fn run(
         if next.tick != world.tick + 4 {
             return Err("SC2 clock changed unexpectedly".into());
         }
-        if matches!(policy, "skirmish" | "reinforce" | "assist") {
+        if matches!(
+            policy,
+            "skirmish" | "reinforce" | "assist" | "assist-skirmish"
+        ) {
             pressure = mothman::engagement::Pressure::between(&world, &next);
         }
         world = next;

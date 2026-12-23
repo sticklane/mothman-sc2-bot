@@ -7,6 +7,7 @@ pub mod defense;
 pub mod economy;
 pub mod engagement;
 pub mod features;
+pub mod local;
 pub mod neural;
 pub mod owm;
 pub mod perception;

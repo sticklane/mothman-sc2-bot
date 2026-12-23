@@ -160,8 +160,8 @@ def run_opening(
         raise ValueError("a native study alternative requires --study")
     if approach and raid is None:
         raise ValueError("approach requires --raid")
-    if policy == "assist" and raid is None:
-        raise ValueError("assist requires --raid")
+    if policy in ("assist", "assist-skirmish") and raid is None:
+        raise ValueError(f"{policy} requires --raid")
     if raid is not None:
         if (
             len(raid) != 2
@@ -169,7 +169,7 @@ def run_opening(
             or not 0 < raid[0] < 2**32
             or not 1 <= raid[1] <= 5
             or observe_until
-            or policy not in ("defend", "passive", "assist")
+            or policy not in ("defend", "passive", "assist", "assist-skirmish")
         ):
             raise ValueError(
                 "raid requires a ground attacker type, 1 to 5 units and a fixed horizon"
@@ -434,7 +434,14 @@ def main():
     )
     parser.add_argument(
         "--policy",
-        choices=("defend", "assist", "withdraw", "volley-exit", *STUDY_ALTERNATIVES),
+        choices=(
+            "defend",
+            "assist",
+            "assist-skirmish",
+            "withdraw",
+            "volley-exit",
+            *STUDY_ALTERNATIVES,
+        ),
         default="defend",
     )
     parser.add_argument(

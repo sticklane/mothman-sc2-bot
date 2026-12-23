@@ -1,0 +1,222 @@
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from native_match import SC2_HOME, main, run_match
+
+
+class NativeMatch(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.arena = Path(temp.name)
+        maps = self.arena / "maps"
+        maps.mkdir()
+        self.map = maps / "Alternate Map.SC2Map"
+        self.map.write_bytes(b"test map")
+        self.binary = Path(sys.executable).resolve()
+        self.expected = {
+            "requested": "Random",
+            "race": "Zerg",
+            "opponent": "Random",
+            "difficulty": 10,
+            "seed": 790,
+            "loop_limit": 256,
+            "end_tick": 256,
+            "result": "Limit",
+            "counterattack": False,
+            "workers": 17,
+        }
+
+    def arguments(self):
+        return self.binary, self.map, "Random", 790, [540, 260, 900], "Random", 10, 256
+
+    def response(self, **changes):
+        return SimpleNamespace(stdout=json.dumps({**self.expected, **changes}))
+
+    def test_mounts_hashes_and_exact_binary_arguments(self):
+        with patch(
+            "native_match.subprocess.run", return_value=self.response()
+        ) as launch:
+            report = run_match(*self.arguments())
+        command = launch.call_args.args[0]
+        self.assertEqual(
+            command[-10:],
+            [
+                "5001",
+                self.map.name,
+                "Random",
+                "790",
+                "540",
+                "260",
+                "900",
+                "Random",
+                "10",
+                "256",
+            ],
+        )
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertIn("--pull=never", command)
+        self.assertEqual(
+            [x for x in command if x.endswith(":ro")],
+            [
+                f"{self.binary}:/matchplay:ro",
+                f"{self.map}:{SC2_HOME}/Maps/{self.map.name}:ro",
+            ],
+        )
+        self.assertIn('/matchplay "$@"', command[command.index("-c") + 1])
+        self.assertEqual(report["map"], self.map.name)
+        self.assertEqual(len(report["map_sha256"]), 64)
+        self.assertEqual(len(report["binary_sha256"]), 64)
+        self.assertEqual(report["workers"], 17)
+
+    def test_counterattack_is_explicit_and_reported(self):
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response()
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), counterattack=True)
+            launch.return_value = self.response(counterattack=True)
+            run_match(*self.arguments(), counterattack=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--counterattack")
+
+    def test_rejects_invalid_match_setup_and_bad_reports(self):
+        with patch("native_match.subprocess.run") as launch:
+            for index, bad in (
+                (2, "Invalid"),
+                (3, 0),
+                (4, [0, 2, 3]),
+                (5, "Invalid"),
+                (6, 11),
+                (7, 255),
+            ):
+                args = list(self.arguments())
+                args[index] = bad
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    run_match(*args)
+            launch.assert_not_called()
+            for bad in (
+                {"seed": 1},
+                {"difficulty": "10"},
+                {"opponent": "Zerg"},
+                {"result": "Lost"},
+                {"race": "Random"},
+                {"end_tick": 252},
+                {"end_tick": 260},
+            ):
+                launch.return_value = self.response(**bad)
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    run_match(*self.arguments())
+            launch.return_value = self.response(result="Victory", end_tick=148)
+            self.assertEqual(run_match(*self.arguments())["result"], "Victory")
+
+    def test_timeout_removes_container_and_map_mutation_rejects_report(self):
+        error = subprocess.TimeoutExpired("podman", 1)
+        with (
+            patch("native_match.subprocess.run", side_effect=[error, None]) as launch,
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            run_match(*self.arguments(), timeout=1)
+        start, cleanup = launch.call_args_list
+        command = start.args[0]
+        self.assertEqual(
+            cleanup.args[0],
+            ["podman", "rm", "--force", command[command.index("--name") + 1]],
+        )
+
+        def change_map(*args, **kwargs):
+            self.map.write_bytes(b"changed")
+            return self.response()
+
+        with (
+            patch("native_match.subprocess.run", side_effect=change_map),
+            self.assertRaisesRegex(ValueError, "changed"),
+        ):
+            run_match(*self.arguments())
+
+    def test_cli_resolves_custom_map_under_arena(self):
+        argv = [
+            "native_match",
+            str(self.binary),
+            "--arena-dir",
+            str(self.arena),
+            "--map",
+            self.map.name,
+            "--race",
+            "Random",
+            "--opponent",
+            "Random",
+            "--seed",
+            "790",
+            "--caps",
+            "540",
+            "260",
+            "900",
+            "--difficulty",
+            "10",
+            "--loop-limit",
+            "256",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("native_match.run_match", return_value=self.expected) as run,
+            patch("builtins.print"),
+        ):
+            main()
+        self.assertEqual(run.call_args.args[:8], self.arguments())
+
+    def test_replay_capture_is_mounted_privately_and_published(self):
+        output = self.arena / "result.SC2Replay"
+        staged = []
+        content = b"MPQ\x1bfixture"
+
+        def capture(command, **_):
+            self.assertIn("MOTHMAN_REPLAY=/captures/match.SC2Replay", command)
+            mount = next(s for s in command if s.endswith(":/captures:rw"))
+            parent = Path(mount.removesuffix(":/captures:rw"))
+            self.assertEqual(parent.parent, output.parent)
+            self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+            staged.append(parent)
+            (parent / "match.SC2Replay").write_bytes(content)
+            return self.response()
+
+        with patch("native_match.subprocess.run", side_effect=capture) as run:
+            result = run_match(*self.arguments(), replay=output)
+            with self.assertRaises(FileExistsError):
+                run_match(*self.arguments(), replay=output)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(output.read_bytes(), content)
+        self.assertEqual(result["replay_path"], str(output))
+        self.assertEqual(len(result["replay_sha256"]), 64)
+        self.assertFalse(staged[0].exists())
+
+    def test_bad_replay_and_racing_output_are_not_published(self):
+        output = self.arena / "result.SC2Replay"
+        staged = []
+        payload = b"not a replay"
+        race = False
+
+        def capture(command, **_):
+            mount = next(s for s in command if s.endswith(":/captures:rw"))
+            parent = Path(mount.removesuffix(":/captures:rw"))
+            staged.append(parent)
+            (parent / "match.SC2Replay").write_bytes(payload)
+            if race:
+                output.write_bytes(b"keep me")
+            return self.response()
+
+        with patch("native_match.subprocess.run", side_effect=capture):
+            with self.assertRaisesRegex(ValueError, "MPQ header"):
+                run_match(*self.arguments(), replay=output)
+            self.assertFalse(output.exists())
+            payload = b"MPQ\x1a"
+            race = True
+            with self.assertRaises(FileExistsError):
+                run_match(*self.arguments(), replay=output)
+
+        self.assertEqual(output.read_bytes(), b"keep me")
+        self.assertTrue(all(not path.exists() for path in staged))

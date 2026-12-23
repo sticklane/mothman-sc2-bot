@@ -64,6 +64,7 @@ impl OpeningBuilding {
 
     fn matches_structure(self, kind: u32) -> bool {
         match self {
+            Self::Barracks => matches!(kind, 21 | 46), // Barracks and BarracksFlying
             Self::Gateway => matches!(kind, 62 | 133),
             Self::Hatchery => matches!(kind, 86 | 100 | 101),
             _ => kind == self.kind(),
@@ -113,6 +114,22 @@ pub struct ProductionBuilding {
 
 impl ProductionBuilding {
     pub fn observe(world: &World, data: &UnitData, building: OpeningBuilding) -> Option<Self> {
+        let goal = if building == OpeningBuilding::Hatchery {
+            2
+        } else {
+            1
+        };
+        Self::observe_goal(world, data, building, goal)
+    }
+
+    /// Plan toward a total completed structure count, including existing
+    /// structures. Keep one building of this type in flight at a time.
+    pub fn observe_goal(
+        world: &World,
+        data: &UnitData,
+        building: OpeningBuilding,
+        goal: u32,
+    ) -> Option<Self> {
         let kind = data.units.get(&building.kind())?;
         if !kind.structure || kind.ability == 0 || kind.ability > i32::MAX as u32 {
             return None;
@@ -146,7 +163,7 @@ impl ProductionBuilding {
             let ready = unit.progress >= COMPLETE_PROGRESS && !unit.flying;
             prerequisites_ready |= ready && building.prerequisite(unit);
             if building.matches_structure(unit.kind) {
-                if ready {
+                if unit.progress.is_finite() && unit.progress >= COMPLETE_PROGRESS {
                     complete += 1;
                 } else if unit.progress < COMPLETE_PROGRESS {
                     observed_pending = true;
@@ -166,8 +183,6 @@ impl ProductionBuilding {
             }
         }
         producers.sort_unstable_by_key(|s| s.producer.0);
-        // The opening starts with one Hatchery. Its second one is the target.
-        let goal_already_complete = complete > u32::from(building == OpeningBuilding::Hatchery);
         Some(Self {
             building,
             ability: kind.ability,
@@ -178,7 +193,7 @@ impl ProductionBuilding {
             },
             prerequisites_ready,
             observed_pending,
-            goal_already_complete,
+            goal_already_complete: complete >= goal,
             producers,
         })
     }

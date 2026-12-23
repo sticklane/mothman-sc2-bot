@@ -119,6 +119,15 @@ impl Runtime {
         self.step_inner::<false>(input, &[]).map(|(batch, _)| batch)
     }
 
+    /// Apply the operation's local directives without collecting traces.
+    pub fn step_with_directives(
+        &mut self,
+        input: FrameInput<'_>,
+        directives: &[(u32, defense::Directive)],
+    ) -> Result<Batch, RuntimeError> {
+        Ok(self.step_inner::<false>(input, directives)?.0)
+    }
+
     /// Schedule the same batch as step and report each proposal's dispatch
     /// outcome. This excludes SC2 acknowledgements and deferred errors.
     pub fn step_traced(

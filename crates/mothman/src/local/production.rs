@@ -1,9 +1,11 @@
 //! One build step shared by the three native opening drills. The scenario
 //! owns the build timing and the stop condition. Prices and slots come from
 //! the same frame ledger as workers.
-use mothman::{
+use crate::{
     actions::Action,
+    arbitration::Intent,
     economy::*,
+    scheduler::Candidate,
     transport::game::LocalGame,
     world::{Unit, World},
 };
@@ -16,7 +18,7 @@ pub struct FirstSupply {
     due_at: u32,
     provider: u32,
     pub capacity: u32,
-    pub(super) accepted: Option<u32>,
+    pub accepted: Option<u32>,
     observed: Option<u32>,
     completed: Option<u32>,
     pub placements_checked: usize,
@@ -150,13 +152,18 @@ impl FirstSupply {
             return Ok(None);
         };
         let points = home_sites(hall, world);
-        let answers = game.placements(supply.ability(), builder.0, &points)?;
-        self.placements_checked += points.len();
-        let Some(((x, y), _)) = points.into_iter().zip(answers).find(|(_, ok)| *ok) else {
-            return Err("no legal first supply site near starting hall".into());
-        };
-        self.placement = Some((x, y));
-        Ok(Some(SupplyTarget::Placement { builder, x, y }))
+        // Query the original inner ring first, then look farther out when
+        // repeated production has filled the starting area. A temporarily
+        // blocked base must not terminate a live game.
+        for candidates in points.chunks(96) {
+            let answers = game.placements(supply.ability(), builder.0, candidates)?;
+            self.placements_checked += candidates.len();
+            if let Some((&(x, y), _)) = candidates.iter().zip(answers).find(|(_, ok)| *ok) {
+                self.placement = Some((x, y));
+                return Ok(Some(SupplyTarget::Placement { builder, x, y }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -170,12 +177,12 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
         .filter(|u| u.mineral_contents > 0 || u.vespene_contents > 0)
         .collect();
     let mut sites = vec![];
-    for dx in -7..=7 {
-        for dy in -7..=7 {
+    for dx in -14..=14 {
+        for dy in -14..=14 {
             let x = hall.x.round() + dx as f32;
             let y = hall.y.round() + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
-            if (4.5..=7.).contains(&d) && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.) {
+            if (4.5..=14.).contains(&d) && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.) {
                 sites.push((x, y));
             }
         }
@@ -187,10 +194,41 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     sites
 }
 
+/// One producer per reservation slot. Production shares the command
+/// scheduler with the local tactical groups and mining recovery.
+pub fn proposals(
+    plan: Option<&PurchasePlan<'_>>,
+) -> Result<(Vec<ProductionSlot>, Vec<Candidate>), &'static str> {
+    let mut slots = vec![];
+    let mut external = vec![];
+    for (slot, action) in plan.into_iter().flat_map(PurchasePlan::commands) {
+        let Action::UnitCommand {
+            ability,
+            tags,
+            target,
+            queue: false,
+        } = action
+        else {
+            return Err("invalid reservation");
+        };
+        slots.push(slot);
+        external.push(Candidate {
+            source: 1,
+            intent: Intent::Routine,
+            ability,
+            tags,
+            target,
+            value: 1,
+            events: std::num::NonZeroU32::MIN,
+        });
+    }
+    Ok((slots, external))
+}
+
 /// Scheduler proposal indices also include tactical orders. Resolve a
 /// production receipt from the actual producing tag on the wire instead.
 pub fn receipts(
-    batch: &mothman::scheduler::Batch,
+    batch: &crate::scheduler::Batch,
     slots: &[ProductionSlot],
 ) -> Result<Vec<ProductionSlot>, &'static str> {
     let mut admitted = vec![];
@@ -298,7 +336,11 @@ mod tests {
             },
             &w,
         );
-        assert!(!sites.is_empty());
+        assert!(sites.iter().any(|&(x, y)| (x - 10.5).hypot(y - 10.5) > 7.));
+        assert!(sites.windows(2).all(|pair| {
+            let distance = |(x, y): (f32, f32)| (x - 10.5).hypot(y - 10.5);
+            distance(pair[0]) <= distance(pair[1])
+        }));
         assert!(
             sites.iter().all(|&(x, y)| x.fract() == 0.
                 && y.fract() == 0.
@@ -307,7 +349,7 @@ mod tests {
     }
     #[test]
     fn receipts_match_the_producer_with_tactical_commands_in_front() {
-        use mothman::{
+        use crate::{
             actions::Target,
             arbitration::Intent,
             scheduler::{Candidate, Caps, Scheduler},
@@ -349,7 +391,7 @@ mod tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    use mothman::world::{UnitData, UnitType};
+    use crate::world::{UnitData, UnitType};
 
     #[test]
     fn combat_requires_the_exact_reserved_producer_and_refunds_omissions() {

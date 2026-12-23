@@ -39,6 +39,7 @@ pub struct Proposal {
 pub enum Directive {
     #[default]
     Hold,
+    Assault,
     Yield,
     Reinforce,
     SplitFire,
@@ -121,6 +122,31 @@ pub(crate) fn plan_frame(
         }
     }
 
+    if directive == Directive::Assault {
+        // Do not keep hitting an unarmed structure while a nearby defender
+        // has a free volley. Leave ready shots to the usual focus assignment.
+        let mut close = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+        shooters.retain(|&(unit, kind)| {
+            let Some(target) = counterattack(data, map, unit, kind, &enemies, &hazards) else {
+                return true;
+            };
+            if !already_attacking(world, &[unit.tag], target) {
+                close.entry(target).or_default().push(unit.tag);
+            }
+            false
+        });
+        for (target, tags) in close {
+            proposals.push(Proposal {
+                tags,
+                order: Order {
+                    ability: ATTACK,
+                    target,
+                    point: None,
+                },
+                intent: Intent::Routine,
+            });
+        }
+    }
     let split_fire = directive == Directive::SplitFire;
     let collateral = (!matches!(directive, Directive::FocusFire | Directive::SplitFire)
         && shooters.iter().any(|(unit, _)| unit.kind == 32))
@@ -219,6 +245,68 @@ pub(crate) fn plan_frame(
         ));
     }
     proposals
+}
+
+fn counterattack(
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    kind: &UnitType,
+    enemies: &[&Unit],
+    hazards: &[Hazard],
+) -> Option<u64> {
+    if unit.flying
+        || kind.movement_speed <= 0.
+        || unit.orders.len() > 1
+        || unit
+            .orders
+            .first()
+            .is_some_and(|o| !matches!(o.ability, ATTACK | 3674))
+    {
+        return None;
+    }
+    let mut building = false;
+    for &enemy in enemies {
+        if !targetable(enemy) || !in_reach(unit, kind, enemy) {
+            continue;
+        }
+        let foe = data.units.get(&enemy.kind)?;
+        if foe.ground_range > 0. || foe.air_range > 0. {
+            return None;
+        }
+        building |= foe.structure;
+    }
+    if !building {
+        return None;
+    }
+    let start = xy(unit);
+    enemies
+        .iter()
+        .copied()
+        .filter(|enemy| {
+            let Some(foe) = data.units.get(&enemy.kind) else {
+                return false;
+            };
+            let reach = weapon_range(kind, enemy);
+            if !targetable(enemy) || foe.structure || reach <= 0. || !in_reach(enemy, foe, unit) {
+                return false;
+            }
+            // Tiny differences in melee reach can flip the choice every
+            // step. Require a range advantage beyond a ready unit's closing
+            // distance during the normal attack window.
+            if foe.ground_range <= reach + kind.movement_speed * READY_COOLDOWN / 22.4 {
+                return false;
+            }
+            let gap = distance_sq(start, xy(enemy)).sqrt()
+                - f64::from(unit.radius + enemy.radius + reach);
+            let end = step(start, direction(start, xy(enemy)), gap);
+            gap > 0.
+                && gap <= 2. * STRIDE
+                && walkable(map, start, end)
+                && opens_hazards(start, end, unit, hazards)
+        })
+        .min_by(|a, b| by_distance(start, a, b))
+        .map(|e| e.tag)
 }
 
 /// Two idle defenders can agree on a target before either fires. Require
@@ -772,5 +860,88 @@ mod tests {
         assert!(in_reach(&tank, &deployed, &target));
         target.x = 14.26;
         assert!(!in_reach(&tank, &deployed, &target));
+    }
+}
+
+#[cfg(test)]
+mod assault_tests {
+    use super::*;
+
+    fn terrain(passable: bool) -> MapInfo {
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([if passable { 255 } else { 0 }; 32]);
+        MapInfo::decode(&raw).unwrap()
+    }
+
+    #[test]
+    fn close_on_a_ranged_defender_without_abandoning_a_ready_shot() {
+        let mut attacker = Unit {
+            tag: 1,
+            x: 4.,
+            y: 4.,
+            health: 90.,
+            radius: 0.5,
+            orders: vec![Order {
+                ability: ATTACK,
+                target: 2,
+                point: None,
+            }],
+            ..Unit::default()
+        };
+        let building = Unit {
+            tag: 2,
+            kind: 2,
+            x: 4.,
+            y: 5.,
+            radius: 1.,
+            health: 240.,
+            ..Unit::default()
+        };
+        let mut enemy = Unit {
+            tag: 3,
+            kind: 3,
+            x: 8.8,
+            y: 4.,
+            radius: 0.375,
+            health: 45.,
+            ..Unit::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            2,
+            UnitType {
+                structure: true,
+                ..UnitType::default()
+            },
+        );
+        data.units.insert(
+            3,
+            UnitType {
+                ground_range: 5.,
+                ..UnitType::default()
+            },
+        );
+        let kind = UnitType {
+            ground_range: 0.1,
+            movement_speed: 3.15,
+            ..UnitType::default()
+        };
+        let map = terrain(true);
+        let choose = |u: &Unit, e: &Unit, d: &UnitData, m: &MapInfo| {
+            counterattack(d, m, u, &kind, &[&building, e], &[])
+        };
+        assert_eq!(choose(&attacker, &enemy, &data, &map), Some(3));
+        assert_eq!(choose(&attacker, &enemy, &data, &terrain(false)), None);
+        attacker.orders.push(attacker.orders[0].clone());
+        assert_eq!(choose(&attacker, &enemy, &data, &map), None);
+        attacker.orders.pop();
+        enemy.x = 4.9;
+        assert_eq!(choose(&attacker, &enemy, &data, &map), None);
+        // A small melee range difference must not cause a chase.
+        enemy.x = 5.05;
+        data.units.get_mut(&3).unwrap().ground_range = 0.2;
+        assert_eq!(choose(&attacker, &enemy, &data, &map), None);
     }
 }

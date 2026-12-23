@@ -280,3 +280,49 @@ fn captured_game_data_prices_incremental_zerg_costs_and_ground_builds() {
         assert_eq!(plan.price(), resources(minerals, 0));
     }
 }
+
+#[test]
+fn repeat_structure_goal_counts_existing_buildings_and_preserves_pending_claims() {
+    let data = catalog();
+    let kind = OpeningBuilding::Barracks;
+    let mut observation = world([
+        unit(1, 45, 1.0, 24.0, 26.0),
+        unit(2, 45, 1.0, 24.0, 27.0),
+        unit(3, 19, 1.0, 16.0, 17.0),
+        Unit {
+            flying: true,
+            ..unit(4, 46, 1.0, 20.0, 21.0)
+        },
+    ]);
+    for goal in [0, 1] {
+        let plan = ProductionBuilding::observe_goal(&observation, &data, kind, goal).unwrap();
+        assert!(plan.reserve(&mut ledger(&plan, 300), site(1)).is_none());
+    }
+
+    let plan = ProductionBuilding::observe_goal(&observation, &data, kind, 2).unwrap();
+    let mut funds = ledger(&plan, 300);
+    plan.reserve(&mut funds, site(1)).unwrap().commit(false);
+    assert_eq!(funds.available(), resources(300, 4));
+    plan.reserve(&mut funds, site(2)).unwrap().commit(true);
+    assert_eq!(funds.available(), resources(150, 4));
+    assert!(plan.reserve(&mut funds, site(1)).is_none());
+
+    observation.allies.insert(5, unit(5, 21, 0.5, 25.5, 30.5));
+    let pending = ProductionBuilding::observe_goal(&observation, &data, kind, 3).unwrap();
+    assert!(pending.observed_pending());
+    assert!(
+        pending
+            .reserve(&mut ledger(&pending, 300), site(1))
+            .is_none()
+    );
+
+    observation.allies.get_mut(&5).unwrap().progress = 1.0;
+    let complete = ProductionBuilding::observe_goal(&observation, &data, kind, 2).unwrap();
+    assert!(
+        complete
+            .reserve(&mut ledger(&complete, 300), site(1))
+            .is_none()
+    );
+    let next = ProductionBuilding::observe_goal(&observation, &data, kind, 3).unwrap();
+    assert!(next.reserve(&mut ledger(&next, 300), site(1)).is_some());
+}

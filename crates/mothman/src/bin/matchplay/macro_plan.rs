@@ -1,0 +1,205 @@
+//! A continuous mineral-only production plan. Re-evaluate from the latest
+//! observation each step. The shared ledger owns all physical purchases.
+use mothman::{
+    economy::*,
+    local::{
+        building::FirstBuilding,
+        production::{FirstSupply, PurchasePlan},
+    },
+    transport::game::LocalGame,
+    world::{UnitData, World},
+};
+use std::error::Error;
+
+pub struct Frame {
+    race: WorkerRace,
+    workers: WorkerProduction,
+    supply: SupplyProduction,
+    tech: OpeningBuilding,
+    building: ProductionBuilding,
+    pub combat: CombatProduction,
+    pub queen: Option<CombatProduction>,
+    sites: u32,
+    workers_wanted: u32,
+}
+
+impl Frame {
+    pub fn observe(world: &World, data: &UnitData, race: WorkerRace) -> Result<Self, &'static str> {
+        let workers =
+            WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
+                .ok_or("missing worker data")?;
+        let supply = SupplyProduction::observe(world, data, race).ok_or("missing supply data")?;
+        let combat = CombatProduction::observe(world, data, race).ok_or("missing army data")?;
+        let queen = if race == WorkerRace::Zerg {
+            Some(CombatProduction::observe_queen(world, data).ok_or("missing Queen data")?)
+        } else {
+            None
+        };
+        let tech = if race == WorkerRace::Zerg {
+            OpeningBuilding::SpawningPool
+        } else {
+            OpeningBuilding::first(race)
+        };
+        let goal = if race == WorkerRace::Zerg { 1 } else { 3 };
+        let building = ProductionBuilding::observe_goal(world, data, tech, goal)
+            .ok_or("missing production data")?;
+        let sites = world
+            .allies
+            .values()
+            .filter(|u| u.kind == building.kind() && u.health > 0. && u.progress >= 1.)
+            .count() as u32;
+        Ok(Self {
+            race,
+            workers,
+            supply,
+            tech,
+            building,
+            combat,
+            queen,
+            sites,
+            workers_wanted: mineral_target(world),
+        })
+    }
+
+    pub fn ledger(&self, world: &World) -> ResourceLedger {
+        ResourceLedger::new(
+            Resources::opening_bank(world, Some(&self.combat)),
+            self.workers
+                .open_slots()
+                .chain(self.supply.open_slots())
+                .chain(self.building.open_slots())
+                .chain(self.combat.open_slots())
+                .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
+            self.workers
+                .occupied_producers()
+                .chain(self.combat.occupied_producers())
+                .chain(
+                    self.queen
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                ),
+            [],
+        )
+    }
+
+    pub fn reserve<'a>(
+        &self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        ledger: &'a mut ResourceLedger,
+    ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
+        if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
+            return Ok(None);
+        }
+        let bank = ledger.available();
+        let first = FirstSupply::new(self.race, world.food_cap, &self.supply);
+        let demand = self.combat.price().supply_halves + self.workers.price().supply_halves;
+        let has_home = world.allies.values().any(|u| {
+            matches!(u.kind, 18 | 59 | 86) && u.health > 0. && u.progress >= 1. && !u.flying
+        });
+        let first_due = world.food_cap <= 15 && first.due(world);
+        if has_home
+            && world.food_cap < 200
+            && !self.supply.observed_pending()
+            && (first_due || (world.food_cap > 15 && bank.supply_halves <= demand))
+        {
+            if bank.minerals < self.supply.price().minerals {
+                return Ok(None);
+            }
+            let mut state = first;
+            return Ok(state
+                .target(game, world, self.race, &self.supply)?
+                .and_then(|target| self.supply.reserve(ledger, target))
+                .map(PurchasePlan::Supply));
+        }
+        let trigger = if self.race == WorkerRace::Zerg {
+            14
+        } else {
+            self.tech.trigger_supply()
+        };
+        let need_first = self.sites == 0
+            && (world.food_used >= trigger
+                || self.workers.workers_including_orders() >= self.workers_wanted);
+        let expand = self.race != WorkerRace::Zerg
+            && self.sites > 0
+            && self.sites < 3
+            && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
+        if has_home
+            && (need_first || expand)
+            && !self.building.observed_pending()
+            && self.building.prerequisites_ready()
+            && self.building.producer_tags().next().is_some()
+        {
+            let mut state = FirstBuilding::default();
+            return Ok(state
+                .reserve(game, world, data, &self.building, trigger, ledger)?
+                .map(|order| PurchasePlan::Building(self.tech, order)));
+        }
+        if let Some(plan) = &self.queen
+            && plan.completed_units() == 0
+            && !plan.observed_pending()
+            && plan.open_slots().next().is_some()
+            && plan.price().supply_halves <= bank.supply_halves
+            && plan.price().minerals <= bank.minerals
+        {
+            return Ok(plan.reserve(ledger).map(PurchasePlan::Army));
+        }
+        let workers_due = self.workers.workers_including_orders() < self.workers_wanted
+            && self.workers.open_slots().next().is_some();
+        if workers_due
+            && (self.combat.completed_units() > 0
+                || !self.combat.prerequisites_ready()
+                || self.combat.open_slots().next().is_none())
+        {
+            return Ok(self
+                .workers
+                .reserve_workers(
+                    ledger,
+                    WorkerPlan {
+                        target: self.workers_wanted,
+                        priority: WorkerPriority::AtMost(1),
+                        home_under_attack: false,
+                        below_army_safety_floor: false,
+                        keep_available: Resources::default(),
+                        preserve_bare_command_centers: false,
+                    },
+                )
+                .map(PurchasePlan::Workers));
+        }
+        Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::Unit;
+    #[test]
+    fn exhausted_patches_and_unfinished_bases_do_not_request_workers() {
+        let mut world = World::default();
+        let mut hall = Unit {
+            tag: 1,
+            kind: 18,
+            health: 1000.,
+            progress: 0.7,
+            ..Default::default()
+        };
+        world.allies.insert(1, hall.clone());
+        world.neutral.insert(
+            2,
+            Unit {
+                tag: 2,
+                x: 7.,
+                mineral_contents: 1200,
+                ..Default::default()
+            },
+        );
+        assert_eq!(mineral_target(&world), 0);
+        hall.progress = 1.;
+        world.allies.insert(1, hall);
+        assert_eq!(mineral_target(&world), 2);
+        world.neutral.get_mut(&2).unwrap().mineral_contents = 0;
+        assert_eq!(mineral_target(&world), 0);
+    }
+}
