@@ -153,6 +153,7 @@ def run_match(
     mineral_support=False,
     shadow_book=None,
     book_gas=None,
+    support_tech=False,
 ):
     if book_gas is not None and (shadow_book is not None or not gas):
         raise ValueError("book gas requires gas and excludes shadow mode")
@@ -167,6 +168,10 @@ def run_match(
         raise ValueError("shadow book requires declared races and a study")
     if type(mineral_support) is not bool:
         raise TypeError("mineral_support must be a boolean")
+    if type(support_tech) is not bool:
+        raise TypeError("support_tech must be a boolean")
+    if support_tech and not gas:
+        raise ValueError("--support-tech requires --gas")
     model_modes = {
         "--models": models,
         "--shadow-models": shadow_models,
@@ -384,6 +389,7 @@ def run_match(
         *(["--split-fire"] if split_fire else []),
         *(["--pylon-only"] if pylon_only else []),
         *(["--mineral-support"] if mineral_support else []),
+        *(["--support-tech"] if support_tech else []),
         *(["--shadow-book", shadow_book] if shadow_book is not None else []),
         *(["--book-gas", book_gas] if book_gas is not None else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
@@ -477,6 +483,11 @@ def run_match(
             expected["mineral_support"] = True
         elif "mineral_support" in report:
             raise ValueError("unexpected mineral_support report")
+        if support_tech:
+            if not isinstance(report.get("support_tech"), dict):
+                raise ValueError("expected a support_tech report object")
+        elif "support_tech" in report:
+            raise ValueError("unexpected support_tech report")
         if shadow_models is not None or reinforce_models is not None:
             expected["neural"] = False
         if reinforce_models is not None and "shadow_models" in report:
@@ -650,13 +661,16 @@ def main():
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument("--split-fire", action="store_true")
+    parser.add_argument("--mineral-support", action="store_true")
+    parser.add_argument(
+        "--support-tech", action="store_true", help="Build support tech with --gas"
+    )
     parser.add_argument(
         "--shadow-book", help="Trace one matching playbook without changing decisions"
     )
     parser.add_argument(
         "--book-gas", help="Try an eligible gas step while supply production is blocked"
     )
-    parser.add_argument("--mineral-support", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -684,6 +698,14 @@ def main():
     )
     parser.add_argument("--twelve-pool", action="store_true")
     parser.add_argument("--batch-waves", action="store_true")
+    parser.add_argument(
+        "--recall",
+        action="store_true",
+        help="Allow home defense recall in siege drills",
+    )
+    parser.add_argument(
+        "--reserve", action="store_true", help="Keep defenders home in siege drills"
+    )
     parser.add_argument(
         "--siege-waves",
         type=Path,
@@ -733,10 +755,13 @@ def main():
             pair_budget=args.pair_budget,
             split_fire=args.split_fire,
             waves=waves,
+            recall=args.recall,
+            reserve=args.reserve,
             mineral_support=args.mineral_support,
             shadow_book=args.shadow_book,
             book_gas=args.book_gas,
             study_from=args.study_from,
+            support_tech=args.support_tech,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native match: {error}\n")

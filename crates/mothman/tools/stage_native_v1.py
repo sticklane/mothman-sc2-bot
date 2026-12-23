@@ -22,8 +22,20 @@ def sha256(path):
 
 
 def verify_archive(
-    path, runtime, name, race, bot_id, binary_hash, control, fairplay_hash
+    path,
+    runtime,
+    name,
+    race,
+    bot_id,
+    binary_hash,
+    control,
+    fairplay_hash,
+    *,
+    support_tech=False,
 ):
+    policy = dict(POLICY)
+    if support_tech and race != "Zerg":
+        policy["support_tech"] = True
     expected_config = {"BotName": name, "BotRace": race, "BotPath": name}
     members = {name, "matchplay", "native_manifest.json", *native_archive.CONFIG_NAMES}
     with zipfile.ZipFile(path) as archive:
@@ -41,7 +53,7 @@ def verify_archive(
             "name": name,
             "race": race,
             "ladder_bot_id": bot_id,
-            "policy": POLICY,
+            "policy": policy,
             "matchplay_sha256": binary_hash,
             "profile_archive_sha256": control["sha256"],
             "profile_archive_config": control["config"],
@@ -77,7 +89,7 @@ def verify_archive(
         "cheese_mode": False,
         "fairplay_profile": manifest["fairplay_profile"],
         "caps": manifest["caps"],
-        "policy": POLICY,
+        "policy": policy,
         "matchplay_sha256": binary_hash,
         "ladder_bot_id": bot_id,
     }
@@ -86,7 +98,7 @@ def verify_archive(
     return manifest, report
 
 
-def stage(binary, destination):
+def stage(binary, destination, *, support_tech=False):
     destination = destination.parent.resolve() / destination.name
     if destination.is_symlink() or destination.exists():
         raise FileExistsError(f"destination already exists: {destination}")
@@ -128,6 +140,7 @@ def stage(binary, destination):
                 output,
                 native_archive.FAIRPLAY_SOURCE,
                 ladder_bot_id=bot_id,
+                support_tech=support_tech,
                 **POLICY,
             )
             runtime = output / "runtime" / name
@@ -140,6 +153,7 @@ def stage(binary, destination):
                 binary_hash,
                 control,
                 fairplay_hash,
+                support_tech=support_tech,
             )
             report["slots"][name] = {
                 "archive": archive.name,
@@ -172,9 +186,14 @@ def main():
     parser.add_argument(
         "destination", type=Path, help="new local directory outside the repository"
     )
+    parser.add_argument(
+        "--support-tech",
+        action="store_true",
+        help="enable support units for Terran and Protoss",
+    )
     args = parser.parse_args()
     try:
-        print(stage(args.binary, args.destination))
+        print(stage(args.binary, args.destination, support_tech=args.support_tech))
     except (
         ValueError,
         TypeError,

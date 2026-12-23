@@ -269,17 +269,106 @@ fn rejected_builds_release_builder_and_admitted_supply_claims_exclude_builds() {
 fn captured_game_data_prices_incremental_zerg_costs_and_ground_builds() {
     let path = std::env::var_os("MOTHMAN_WORKER_GAME_DATA").expect("set MOTHMAN_WORKER_GAME_DATA");
     let data = UnitData::decode(&std::fs::read(path).unwrap()).unwrap();
-    for (building, ability, minerals) in [
-        (OpeningBuilding::Barracks, 321, 150),
-        (OpeningBuilding::Gateway, 883, 150),
-        (OpeningBuilding::Hatchery, 1152, 300),
-        (OpeningBuilding::SpawningPool, 1155, 200),
-        (OpeningBuilding::CommandCenter, 318, 400),
-        (OpeningBuilding::Nexus, 880, 400),
+    for (building, ability, minerals, gas) in [
+        (OpeningBuilding::Barracks, 321, 150, 0),
+        (OpeningBuilding::Gateway, 883, 150, 0),
+        (OpeningBuilding::Hatchery, 1152, 300, 0),
+        (OpeningBuilding::SpawningPool, 1155, 200, 0),
+        (OpeningBuilding::CommandCenter, 318, 400, 0),
+        (OpeningBuilding::Nexus, 880, 400, 0),
+        (OpeningBuilding::Factory, 328, 150, 100),
+        (OpeningBuilding::RoboticsFacility, 893, 150, 100),
     ] {
         let plan = ProductionBuilding::observe(&World::default(), &data, building).unwrap();
         assert_eq!(plan.ability(), ability);
-        assert_eq!(plan.price(), resources(minerals, 0));
+        assert_eq!(
+            plan.price(),
+            Resources {
+                gas,
+                ..resources(minerals, 0)
+            }
+        );
+    }
+}
+
+#[test]
+fn tech_structures_require_ready_prerequisites_and_recognize_pending_construction() {
+    for (building, kind, ability, worker, prerequisite) in [
+        (OpeningBuilding::Factory, 27, 328, 45, 21),
+        (OpeningBuilding::RoboticsFacility, 71, 893, 84, 72),
+    ] {
+        let mut data = catalog();
+        data.units.insert(
+            kind,
+            UnitType {
+                structure: true,
+                ability,
+                mineral_cost: 150,
+                vespene_cost: 100,
+                ..UnitType::default()
+            },
+        );
+        let mut observation = world([
+            unit(1, worker, 1., 24., 26.),
+            unit(2, prerequisite, 0.5, 10., 10.),
+        ]);
+        let observe = |world: &World| ProductionBuilding::observe(world, &data, building).unwrap();
+        assert!(!observe(&observation).prerequisites_ready());
+
+        let required = observation.allies.get_mut(&2).unwrap();
+        required.progress = 1.;
+        required.flying = building == OpeningBuilding::Factory;
+        assert!(!observe(&observation).prerequisites_ready());
+
+        let required = observation.allies.get_mut(&2).unwrap();
+        required.flying = false;
+        required.powered = true;
+        let plan = observe(&observation);
+        assert!(plan.prerequisites_ready());
+        assert!(!plan.observed_pending());
+        let mut ledger = ResourceLedger::new(plan.price(), plan.open_slots(), [], []);
+        assert!(plan.reserve(&mut ledger, site(1)).is_some());
+        observation.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability,
+            point: Some((25.5, 30.5)),
+            ..Order::default()
+        });
+        let plan = observe(&observation);
+        assert!(plan.observed_pending());
+        assert_eq!(
+            plan.progress(&observation, site(1)),
+            BuildingProgress::Ordered
+        );
+
+        observation.allies.get_mut(&1).unwrap().orders.clear();
+        observation.allies.insert(3, unit(3, kind, 0.5, 25.5, 30.5));
+        let plan = observe(&observation);
+        assert!(plan.observed_pending());
+        assert_eq!(
+            plan.progress(&observation, site(1)),
+            BuildingProgress::Started { tag: 3 },
+        );
+
+        let finished = observation.allies.get_mut(&3).unwrap();
+        finished.progress = 1.;
+        let plan = observe(&observation);
+        assert!(plan.goal_already_complete());
+        assert!(!plan.observed_pending());
+        assert_eq!(
+            plan.progress(&observation, site(1)),
+            BuildingProgress::Complete { tag: 3 },
+        );
+        if building == OpeningBuilding::Factory {
+            let lifted = observation.allies.get_mut(&3).unwrap();
+            lifted.kind = 43;
+            lifted.flying = true;
+            let plan = observe(&observation);
+            assert!(plan.goal_already_complete());
+            assert_eq!(
+                plan.progress(&observation, site(1)),
+                BuildingProgress::Pending
+            );
+        }
     }
 }
 

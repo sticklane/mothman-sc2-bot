@@ -124,8 +124,14 @@ impl FirstBuilding {
         let Some(builder) = nearby_builder(world, first, candidates) else {
             return Ok(None);
         };
-        let answers = game.placements(building.ability(), builder.0, &points)?;
-        self.placements_checked += points.len();
+        let answers = check_placements(
+            game,
+            building.ability(),
+            builder,
+            &points,
+            building.needs_addon_space(),
+            &mut self.placements_checked,
+        )?;
         let site = if route_expansion {
             let legal = top_legal_per_group(&site_groups, &answers);
             let paths = game.path_distances(builder.0, &legal)?;
@@ -164,7 +170,13 @@ impl FirstBuilding {
             builders: building.producer_tags().collect(),
             ability: building.ability(),
         };
-        match request.choose(game, world, data, &mut self.placements_checked)? {
+        match request.choose_with_addon_space(
+            game,
+            world,
+            data,
+            building.needs_addon_space(),
+            &mut self.placements_checked,
+        )? {
             SiteChoice::Unthreatened => self.find_placement(game, world, data, building, false),
             SiteChoice::Exposed(site) => Ok(site),
         }
@@ -198,6 +210,17 @@ impl SiteRequest {
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
+        checked: &mut usize,
+    ) -> Result<SiteChoice, Box<dyn Error>> {
+        self.choose_with_addon_space(game, world, data, false, checked)
+    }
+
+    fn choose_with_addon_space(
+        self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        needs_addon_space: bool,
         checked: &mut usize,
     ) -> Result<SiteChoice, Box<dyn Error>> {
         let sites = self.sites;
@@ -245,8 +268,14 @@ impl SiteRequest {
             .into_iter()
             .filter(|&site| safe_approach(worker, site, &threats))
             .collect();
-        let answers = game.placements(self.ability, builder.0, &candidates)?;
-        *checked += candidates.len();
+        let answers = check_placements(
+            game,
+            self.ability,
+            builder,
+            &candidates,
+            needs_addon_space,
+            checked,
+        )?;
         let legal: Vec<_> = candidates
             .into_iter()
             .zip(answers)
@@ -267,6 +296,66 @@ impl SiteRequest {
         ))
     }
 }
+
+fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
+    (x + 2.5, y - 0.5)
+}
+
+// SC2 allows a depot on an empty Tech Lab pad. Preserve the pad from
+// the worker's build order through construction, including between frames
+// when the finished Factory has yet to issue its first add-on order.
+pub(super) fn factory_pads(world: &World) -> impl Iterator<Item = (f32, f32)> + '_ {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0. && !u.flying && !u.hallucination && !world.dead_units.contains(&u.tag)
+        })
+        .flat_map(|u| {
+            let factory = (u.kind == 27).then_some((u.x, u.y));
+            let planned = u
+                .orders
+                .iter()
+                .filter(|o| u.kind == 45 && o.ability == 328)
+                .filter_map(|o| o.point);
+            factory.into_iter().chain(planned).map(addon_pad)
+        })
+}
+
+pub(super) fn clear_of_pads((x, y): (f32, f32), half_width: f32, pads: &[(f32, f32)]) -> bool {
+    let edge = half_width + 1.;
+    pads.iter()
+        .all(|&(px, py)| (x - px).abs() >= edge || (y - py).abs() >= edge)
+}
+
+fn check_placements(
+    game: &mut LocalGame,
+    ability: u32,
+    builder: ProducerTag,
+    points: &[(f32, f32)],
+    needs_addon_space: bool,
+    checked: &mut usize,
+) -> Result<Vec<bool>, Box<dyn Error>> {
+    let mut legal = game.placements(ability, builder.0, points)?;
+    *checked += points.len();
+    if needs_addon_space {
+        // A depot has the same 2×2 footprint as the add-on. Query its
+        // placement at the Factory's fixed southeast pad without building it.
+        const BUILD_SUPPLY_DEPOT: u32 = 319;
+        let pads: Vec<_> = points
+            .iter()
+            .zip(&legal)
+            .filter_map(|(&(x, y), &ok)| ok.then_some(addon_pad((x, y))))
+            .collect();
+        let pad_legal = game.placements(BUILD_SUPPLY_DEPOT, builder.0, &pads)?;
+        *checked += pads.len();
+        for (site_legal, pad_legal) in legal.iter_mut().filter(|ok| **ok).zip(pad_legal) {
+            *site_legal = pad_legal;
+        }
+    }
+    Ok(legal)
+}
+
 struct GroundThreat {
     x: f32,
     y: f32,
@@ -404,12 +493,14 @@ fn shortest_reachable(points: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)
 }
 
 fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
+    let pads: Vec<_> = factory_pads(world).collect();
     let mut sites = Vec::new();
     for dx in -9..=9 {
         for dy in -9..=9 {
             let d = (dx as f32).hypot(dy as f32);
             let point = (hall.x + dx as f32, hall.y + dy as f32);
             if (5.0..=9.0).contains(&d)
+                && clear_of_pads(point, 1.5, &pads)
                 && world.neutral.values().all(|r| {
                     (r.mineral_contents == 0 && r.vespene_contents == 0)
                         || (point.0 - r.x).hypot(point.1 - r.y) > 5.
@@ -560,6 +651,48 @@ fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32,
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn pending_and_unfinished_factories_keep_an_empty_pad_until_lift_or_death() {
+        let mut w = World::default();
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 45,
+                health: 45.,
+                orders: vec![crate::world::Order {
+                    ability: 328,
+                    point: Some((33.5, 131.5)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(factory_pads(&w).collect::<Vec<_>>(), vec![(36., 131.)]);
+        w.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 27,
+                health: 900.,
+                x: 33.5,
+                y: 131.5,
+                progress: 0.5,
+                ..Default::default()
+            },
+        );
+        let pads = factory_pads(&w).collect::<Vec<_>>();
+        assert!(!clear_of_pads((36., 132.), 1., &pads));
+        assert!(clear_of_pads((36., 133.), 1., &pads));
+        assert!(!clear_of_pads((37.5, 132.5), 1.5, &pads));
+        assert!(clear_of_pads((38.5, 132.5), 1.5, &pads));
+        w.allies.get_mut(&1).unwrap().flying = true;
+        assert!(factory_pads(&w).next().is_none());
+        w.allies.get_mut(&1).unwrap().flying = false;
+        w.dead_units.push(1);
+        assert!(factory_pads(&w).next().is_none());
+    }
 
     #[test]
     fn builders_preserve_gas_jobs_when_another_local_worker_is_available() {

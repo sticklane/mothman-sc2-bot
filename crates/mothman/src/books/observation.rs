@@ -316,8 +316,8 @@ impl Observation {
                     }
                     Some(StepKind::Addon) if structure && ready(unit, symbol) => {
                         let family = add_on_family(target);
-                        // Raw Unit omits add_on_tag. SC2 places these structures
-                        // on the fixed add-on pad of the ordering facility.
+                        // Check the fixed add-on pad for a foundation from this
+                        // order, including before the attachment is visible.
                         let pad = (unit.x + 2.5, unit.y - 0.5);
                         if !allied.iter().any(|(b, sym, building)| {
                             *building && add_on_family(sym) == family && within(b, pad, 0.75)

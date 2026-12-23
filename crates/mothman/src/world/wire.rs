@@ -201,6 +201,8 @@ pub(super) struct Unit {
     pub flying: bool,
     #[prost(message, repeated, tag = "22")]
     pub orders: Vec<Order>,
+    #[prost(uint64, tag = "23")]
+    pub add_on_tag: u64,
     #[prost(uint32, repeated, packed = "false", tag = "27")]
     pub buffs: Vec<u32>,
     #[prost(int32, tag = "28")]

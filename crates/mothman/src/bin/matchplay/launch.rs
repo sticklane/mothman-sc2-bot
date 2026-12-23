@@ -48,6 +48,7 @@ pub(super) struct Launch {
     pub book_gas: bool,
     pub shadow_book: Option<&'static mothman::books::Playbook>,
     pub mineral_support: bool,
+    pub support_tech: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub directive: Option<Directive>,
@@ -140,6 +141,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             book_gas: false,
             shadow_book: None,
             mineral_support: false,
+            support_tech: opts.support_tech,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
             directive: if opts.split_fire {
@@ -186,6 +188,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let support_tech = flag("--support-tech");
     let mineral_support = flag("--mineral-support");
     let split_fire = flag("--split-fire");
     let pair_budget = flag("--pair-budget");
@@ -248,10 +251,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
+    if support_tech && !use_gas {
+        return Err("support tech requires gas".into());
+    }
     if let Some(book) = shadow_book {
         if book_gas && (!use_gas || (twelve_pool && book.id != "zvp-12pool-ling-flood")) {
             return Err("book gas requires gas mining and a matching opening".into());
@@ -341,6 +347,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         book_gas,
         shadow_book,
         mineral_support,
+        support_tech,
         guard_expansion,
         early_pair,
         boost_pair,
@@ -401,6 +408,19 @@ mod tests {
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
+    }
+
+    #[test]
+    fn tech_requires_gas_on_both_transports() {
+        for base in [
+            "5001 Map.SC2Map Terran 789 540 260 900 Terran 1 6200",
+            "--GamePort 5002 --StartPort 5100 --race Random --caps 540 260 900",
+        ] {
+            assert!(!options(base).support_tech);
+            assert!(options(&format!("{base} --gas --support-tech")).support_tech);
+            let invalid = format!("{base} --support-tech");
+            assert!(parse(invalid.split_whitespace().map(str::to_string).collect()).is_err());
+        }
     }
 
     #[test]

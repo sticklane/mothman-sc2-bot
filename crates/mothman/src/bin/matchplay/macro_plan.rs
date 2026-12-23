@@ -67,6 +67,8 @@ pub struct Frame {
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
+    pub support: Option<super::support_tech::Plan>,
+    pub threatened: bool,
     pub advanced: Option<CombatProduction>,
     pub(super) race: WorkerRace,
     pub(super) workers: WorkerProduction,
@@ -148,6 +150,8 @@ impl Frame {
             None
         };
         Ok(Self {
+            support: None,
+            threatened: false,
             book_gas_due: false,
             pair_due: false,
             pair_supply: false,
@@ -210,11 +214,24 @@ impl Frame {
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
+                .chain(self.support.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.support
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::open_slots),
+                )
                 .chain(self.combat.open_slots())
                 .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
             self.workers
                 .occupied_producers()
                 .chain(self.combat.occupied_producers())
+                .chain(
+                    self.support
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::occupied_producers),
+                )
                 .chain(
                     self.advanced
                         .iter()
@@ -243,12 +260,23 @@ impl Frame {
         }
         let bank = ledger.available();
         let first = FirstSupply::new(self.race, world.food_cap, &self.supply);
-        let demand = self.combat.price().supply_halves.max(
-            self.advanced
-                .as_ref()
-                .filter(|a| a.prerequisites_ready())
-                .map_or(0, |a| a.price().supply_halves),
-        ) + self.workers.price().supply_halves;
+        let demand = self
+            .combat
+            .price()
+            .supply_halves
+            .max(
+                self.advanced
+                    .as_ref()
+                    .filter(|a| a.prerequisites_ready())
+                    .map_or(0, |a| a.price().supply_halves),
+            )
+            .max(
+                self.support
+                    .as_ref()
+                    .filter(|s| s.unit.prerequisites_ready())
+                    .map_or(0, |s| s.unit.price().supply_halves),
+            )
+            + self.workers.price().supply_halves;
         let has_home = world.allies.values().any(|u| {
             matches!(u.kind, 18 | 59 | 86) && u.health > 0. && u.progress >= 1. && !u.flying
         });
@@ -417,6 +445,36 @@ impl Frame {
                         && bank.supply_halves >= army.price().supply_halves,
                 )
             });
+        let mut floor = 0;
+        if let Some(plan) = &self.support
+            && build_natural != super::natural::Action::Save
+            && !need_first
+            && !self.pair_due
+            && !self.pair_budget
+            && self.gas.as_ref().is_some_and(GasProduction::completed)
+        {
+            use super::support_tech::{Decision, save_for_support};
+            let safe = save_for_support(
+                self.combat.completed_units() > 0,
+                self.advanced
+                    .as_ref()
+                    .is_some_and(|a| a.completed_units() > 0),
+                self.threatened,
+            );
+            match plan.decide(game, world, data, bank, safe, self.shelter)? {
+                Decision::Train(product) => {
+                    return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+                }
+                Decision::Build(kind, site) => {
+                    return Ok(plan
+                        .building
+                        .reserve(ledger, site)
+                        .map(|r| PurchasePlan::Building(kind, r)));
+                }
+                Decision::Save => return Ok(None),
+                Decision::Continue { gas_floor } => floor = gas_floor,
+            }
+        }
         let expand = build_natural != super::natural::Action::Save
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
@@ -546,7 +604,7 @@ impl Frame {
         if let Some(army) = &self.advanced
             && prefer_advanced(
                 army.open_slots().next().is_some(),
-                bank.gas,
+                bank.gas.saturating_sub(floor),
                 army.price().gas,
                 bank.supply_halves,
                 army.price().supply_halves,

@@ -94,6 +94,11 @@ def validate_archive_policy(policy):
             policy.keys() != {"gas", "expand"}
             and policy != {"gas": True, "expand": True, "twelve_pool": True}
             and policy != {"gas": True, "expand": True, "auto_opening": True}
+            and not (
+                policy.keys() == {"gas", "expand", "support_tech"}
+                and policy["gas"] is True
+                and policy["support_tech"] is True
+            )
         )
         or any(type(enabled) is not bool for enabled in policy.values())
     ):
@@ -102,14 +107,15 @@ def validate_archive_policy(policy):
 
 
 def validate_guest_policy(policy, race):
-    if (
-        policy is not None
-        and validate_archive_policy(policy).get("twelve_pool")
-        and race != "Zerg"
-    ):
+    if policy is None:
+        return
+    validate_archive_policy(policy)
+    if policy.get("twelve_pool") and race != "Zerg":
         raise ValueError("12 Pool archive requires Zerg")
-    if policy and policy.get("auto_opening") and race != "Random":
+    if policy.get("auto_opening") and race != "Random":
         raise ValueError("automatic XC archive requires Random")
+    if policy.get("support_tech") and race == "Zerg":
+        raise ValueError("support tech archive requires Terran, Protoss or Random")
 
 
 def validate(
@@ -180,6 +186,12 @@ def validate(
             expected["auto_opening"] = False
         if mode == "join" and guest_archive_policy is not None:
             expected.update(guest_archive_policy)
+            support_tech = expected.pop("support_tech", False)
+            if isinstance(report, dict) and (
+                (support_tech and not isinstance(report.get("support_tech"), dict))
+                or (not support_tech and "support_tech" in report)
+            ):
+                raise ValueError("join report does not match requested support tech")
             if guest_archive_policy.get("auto_opening") and isinstance(report, dict):
                 expected["opponent_requested"] = host_race
                 expected["twelve_pool"] = (

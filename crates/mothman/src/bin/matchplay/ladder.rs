@@ -14,6 +14,7 @@ pub struct Options {
     pub study_start: Option<u32>,
     pub host: Option<(String, u32)>,
     pub gas: bool,
+    pub support_tech: bool,
     pub expand: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
@@ -82,10 +83,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
-            | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
-            | "--split-fire" | "--pair-budget" | "--pair-supply" | "--escort-battery"
-            | "--pylon-only" | "--natural-battery" | "--auto-opening" | "--intercept" => {}
+            "--gas" | "--support-tech" | "--expand" | "--cohesion" | "--twelve-pool"
+            | "--batch-waves" | "--guard-expansion" | "--early-pair" | "--boost-pair"
+            | "--guard-step" | "--split-fire" | "--pair-budget" | "--pair-supply"
+            | "--escort-battery" | "--pylon-only" | "--natural-battery" | "--auto-opening"
+            | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -126,6 +128,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         return Err(
             "automatic XC opening requires Random, gas and expansion without a fixed policy".into(),
         );
+    }
+    let support_tech = seen.contains("--support-tech");
+    if support_tech && !seen.contains("--gas") {
+        return Err("support tech requires gas".into());
     }
     let guard_expansion = seen.contains("--guard-expansion");
     let early_pair = seen.contains("--early-pair");
@@ -223,6 +229,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         study_start,
         host,
         gas: seen.contains("--gas"),
+        support_tech,
         expand: seen.contains("--expand"),
         cohesion: seen.contains("--cohesion"),
         intercept: seen.contains("--intercept"),

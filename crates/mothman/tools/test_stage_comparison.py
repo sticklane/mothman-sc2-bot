@@ -23,9 +23,9 @@ class StageComparisonTests(unittest.TestCase):
         self.reference = root / "reference.json"
         self.controls = root / "controls"
         self.controls.mkdir()
-        binary = root / "matchplay"
-        binary.write_bytes(b"#!/bin/sh\nexit 41\n")
-        binary.chmod(0o755)
+        self.binary = root / "matchplay"
+        self.binary.write_bytes(b"#!/bin/sh\nexit 41\n")
+        self.binary.chmod(0o755)
 
         reference = {}
         for name, race in native_archive.RACES.items():
@@ -50,13 +50,16 @@ class StageComparisonTests(unittest.TestCase):
         patcher = patch.object(native_archive, "LADDER_SOURCE", self.controls)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.stage_native(self.slots)
+
+    def stage_native(self, destination, *, support_tech=False):
         with (
             patch.object(native_archive, "load_binary", side_effect=Path.read_bytes),
             patch.object(
                 native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
             ),
         ):
-            stage_native_v1.stage(binary, self.slots)
+            stage_native_v1.stage(self.binary, destination, support_tech=support_tech)
 
     def test_stages_matched_v1_and_v2_packages_and_map(self):
         output = stage_comparison.stage(
@@ -102,6 +105,42 @@ class StageComparisonTests(unittest.TestCase):
                 self.slots, self.destination, self.reference, self.map
             )
         self.assertFalse(self.destination.exists())
+
+    def test_support_tech_must_match_the_staged_packages(self):
+        experimental = self.slots.with_name("support-tech")
+        self.stage_native(experimental, support_tech=True)
+
+        for slots, enabled in ((self.slots, True), (experimental, False)):
+            with (
+                self.subTest(support_tech=enabled),
+                self.assertRaisesRegex(ValueError, "manifest does not match"),
+            ):
+                stage_comparison.stage(
+                    slots,
+                    self.destination,
+                    self.reference,
+                    self.map,
+                    support_tech=enabled,
+                )
+            self.assertFalse(self.destination.exists())
+
+        output = stage_comparison.stage(
+            experimental, self.destination, self.reference, self.map, support_tech=True
+        )
+        report = json.loads(output.read_bytes())
+        for name, slot in report["slots"].items():
+            self.assertEqual(
+                slot["rust_dry_run"]["policy"].get("support_tech"),
+                None if name == "Mothman-Z" else True,
+            )
+            with zipfile.ZipFile(self.destination / slot["rust_archive"]) as archive:
+                self.assertEqual(
+                    b" --support-tech" in archive.read(name), name != "Mothman-Z"
+                )
+        self.assertEqual(
+            (self.slots / "Mothman-Z.zip").read_bytes(),
+            (experimental / "Mothman-Z.zip").read_bytes(),
+        )
 
     def test_rejects_mismatched_source_or_rebuilt_release_md5(self):
         original = json.loads(self.reference.read_bytes())

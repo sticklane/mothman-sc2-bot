@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from native_duel import run_duel, validate_archive_policy
+from native_duel import run_duel, validate_archive_policy, validate_guest_policy
 from native_match import RACES
 from native_opening import MAP, resolve_map
 
@@ -104,6 +104,8 @@ def extract_archive(
         ):
             raise ValueError("invalid archive caps")
         policy = validate_archive_policy(manifest.get("policy", DEFAULT_POLICY))
+        if policy.get("support_tech"):
+            validate_guest_policy(policy, manifest["race"])
         if experimental_12_pool:
             if (
                 manifest.get("cheese_mode") is not True

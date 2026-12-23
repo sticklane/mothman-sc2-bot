@@ -283,12 +283,15 @@ def build_archive(
     name=None,
     gas=False,
     expand=False,
+    support_tech=False,
     cheese_profile=None,
     ladder_bot_id=None,
 ):
     policy = {"gas": gas, "expand": expand}
-    if any(type(enabled) is not bool for enabled in policy.values()):
+    if any(type(enabled) is not bool for enabled in (gas, expand, support_tech)):
         raise ValueError("native archive policy flags must be booleans")
+    if support_tech and not gas:
+        raise ValueError("--support-tech requires --gas")
     if ladder_bot_id is not None:
         if name is not None:
             raise ValueError("choose either --ladder-bot-id or --name")
@@ -302,6 +305,10 @@ def build_archive(
     )
     name = profile["BotName"] if name is None else name
     race = profile["BotRace"]
+    if support_tech and name == RANDOM_CHEESE_NAME:
+        raise ValueError("--support-tech requires the standard Random profile")
+    if support_tech and race != "Zerg":
+        policy["support_tech"] = True
     cheese = {}
     if name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
         required_profile = CHEESE_PROFILE if name == CHEESE_NAME else AUTO_PROFILE
@@ -389,6 +396,11 @@ def main():
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
     parser.add_argument(
+        "--support-tech",
+        action="store_true",
+        help="enable support units for Terran and Protoss",
+    )
+    parser.add_argument(
         "--expand", action="store_true", help="bake in native expansion"
     )
     args = parser.parse_args()
@@ -404,6 +416,7 @@ def main():
                 name=args.name,
                 gas=args.gas,
                 expand=args.expand,
+                support_tech=args.support_tech,
                 cheese_profile=args.cheese_profile,
                 ladder_bot_id=args.ladder_bot_id,
             )

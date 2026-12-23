@@ -126,6 +126,26 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "boolean"):
                 run_match(*self.arguments(), mineral_support=1)
 
+    def test_support_tech_requires_gas_and_an_opt_in_report_object(self):
+        with patch("native_match.subprocess.run") as launch:
+            with self.assertRaisesRegex(ValueError, "requires --gas"):
+                run_match(*self.arguments(), support_tech=True)
+            with self.assertRaisesRegex(TypeError, "boolean"):
+                run_match(*self.arguments(), gas=True, support_tech=1)
+            launch.assert_not_called()
+
+            launch.return_value = self.response(gas=True, support_tech={})
+            report = run_match(*self.arguments(), gas=True, support_tech=True)
+            self.assertEqual(report["support_tech"], {})
+            self.assertEqual(launch.call_args.args[0][-2:], ["--gas", "--support-tech"])
+            with self.assertRaisesRegex(ValueError, "unexpected support_tech"):
+                run_match(*self.arguments(), gas=True)
+
+            for settings in ({}, {"support_tech": True}, {"support_tech": None}):
+                launch.return_value = self.response(gas=True, **settings)
+                with self.assertRaisesRegex(ValueError, "expected a support_tech"):
+                    run_match(*self.arguments(), gas=True, support_tech=True)
+
     def test_frozen_expansion_models_and_cohesion(self):
         choices = {"expand": True, "neural": True, "cohesion": True}
         with (
@@ -412,6 +432,27 @@ class NativeMatch(unittest.TestCase):
                 launch.call_args.args[0][-4:],
                 ["--shadow-book", book, "--study-from", "4"],
             )
+            launch.return_value = reply(mineral_support=True, support_tech={})
+            run_match(
+                *args,
+                gas=True,
+                mineral_support=True,
+                support_tech=True,
+                study_from=4,
+                shadow_book=book,
+            )
+            self.assertEqual(
+                launch.call_args.args[0][-6:],
+                [
+                    "--mineral-support",
+                    "--support-tech",
+                    "--shadow-book",
+                    book,
+                    "--study-from",
+                    "4",
+                ],
+            )
+            launch.return_value = reply()
             with self.assertRaisesRegex(ValueError, "book gas"):
                 run_match(*args, gas=True, study_from=4, book_gas=book)
             launch.return_value = reply(book_gas=True)
@@ -919,6 +960,8 @@ class NativeMatch(unittest.TestCase):
             "256",
             "--shadow-models",
             str(self.arena),
+            "--gas",
+            "--support-tech",
         ]
         with (
             patch.object(sys, "argv", argv),
@@ -928,9 +971,10 @@ class NativeMatch(unittest.TestCase):
             main()
         self.assertEqual(run.call_args.args[:8], self.arguments())
         self.assertEqual(run.call_args.kwargs["shadow_models"], self.arena)
+        self.assertIs(run.call_args.kwargs["support_tech"], True)
         with (
             patch.object(
-                sys, "argv", argv[:-2] + ["--reinforce-models", str(self.arena)]
+                sys, "argv", argv[:-4] + ["--reinforce-models", str(self.arena)]
             ),
             patch("native_match.run_match", return_value=self.expected) as run,
             patch("builtins.print"),
@@ -944,13 +988,23 @@ class NativeMatch(unittest.TestCase):
             patch.object(
                 sys,
                 "argv",
-                argv + ["--study-from", "4", "--siege-waves", str(wave_file)],
+                argv
+                + [
+                    "--study-from",
+                    "4",
+                    "--siege-waves",
+                    str(wave_file),
+                    "--recall",
+                    "--reserve",
+                ],
             ),
             patch("native_match.run_match", return_value=self.expected) as run,
             patch("builtins.print"),
         ):
             main()
         self.assertEqual(run.call_args.kwargs["waves"], waves)
+        self.assertTrue(run.call_args.kwargs["recall"])
+        self.assertTrue(run.call_args.kwargs["reserve"])
 
     def test_replay_capture_is_mounted_privately_and_published(self):
         output = self.arena / "result.SC2Replay"

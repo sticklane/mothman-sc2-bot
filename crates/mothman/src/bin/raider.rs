@@ -146,6 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if opts.race != "Terran"
         || opts.host.is_some()
         || !opts.gas
+        || opts.support_tech
         || !opts.expand
         || opts.cohesion
         || opts.guard_expansion

@@ -203,12 +203,16 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
         .filter(|u| u.mineral_contents > 0 || u.vespene_contents > 0)
         .collect();
     let mut sites = vec![];
+    let pads: Vec<_> = super::building::factory_pads(world).collect();
     for dx in -14..=14 {
         for dy in -14..=14 {
             let x = hall.x.round() + dx as f32;
             let y = hall.y.round() + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
-            if (4.5..=14.).contains(&d) && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.) {
+            if (4.5..=14.).contains(&d)
+                && super::building::clear_of_pads((x, y), 1., &pads)
+                && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
+            {
                 sites.push((x, y));
             }
         }
@@ -447,6 +451,33 @@ mod tests {
             }
         }
         assert_eq!(ledger.available(), Resources::default());
+    }
+
+    #[test]
+    fn depot_does_not_take_the_factories_future_lab_site() {
+        let hall = Unit {
+            x: 33.5,
+            y: 138.5,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        let conflict = (36., 132.);
+        assert!(home_sites(&hall, &world).contains(&conflict));
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 27,
+                x: 33.5,
+                y: 131.5,
+                progress: 0.8,
+                health: 500.,
+                ..Default::default()
+            },
+        );
+        let sites = home_sites(&hall, &world);
+        assert!(!sites.contains(&conflict));
+        assert!(sites.contains(&(36., 133.)));
     }
 
     #[test]

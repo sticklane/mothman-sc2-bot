@@ -20,10 +20,14 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "siege_mode.rs"]
+mod siege_mode;
 #[path = "strategy.rs"]
 mod strategy;
 #[path = "study.rs"]
 mod study;
+#[path = "support_tech.rs"]
+mod support_tech;
 #[path = "threats.rs"]
 mod threats;
 
@@ -91,6 +95,7 @@ impl Stats {
             Admission::Research(_) => {
                 self.speed_order.get_or_insert(tick);
             }
+            Admission::Army { kind: 39, .. } => self.buildings_ordered += 1,
             Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
             Admission::Gas { .. } => {
                 self.gas_orders += 1;
@@ -175,6 +180,7 @@ pub fn play(
         expand,
         neural,
         mineral_support,
+        support_tech,
         book_gas,
         shadow_book,
         shadow_models,
@@ -223,6 +229,8 @@ pub fn play(
     let mut previous: Option<Box<World>> = None;
     let mut stats = Stats::default();
     let mut first_pair = Vec::new();
+    let mut tech_stats = support_tech::Stats::default();
+    let mut siege = siege_mode::SiegeMode::default();
     let mut advanced_orders = 0_u32;
     let mut battery_order = None;
     let mut first_supply_at_expansion = None;
@@ -322,7 +330,7 @@ pub fn play(
                         .is_some_and(|gas| trace.ready(gas.ability()));
             }
             danger
-        } else if pool.is_some() {
+        } else if pool.is_some() || (support_tech && race != WorkerRace::Zerg) {
             threats::observe(&world, &data, &map)
         } else {
             threats::Threats::default()
@@ -343,6 +351,15 @@ pub fn play(
             );
         }
         let mut army = frame.combat.completed_tags().to_vec();
+        if support_tech && race != WorkerRace::Zerg {
+            let tech = support_tech::Plan::observe(&world, &data, race)
+                .ok_or("missing support tech data")?;
+            tech_stats.observe(world.tick, &tech);
+            army.extend_from_slice(tech.unit.completed_tags());
+            frame.threatened =
+                danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+            frame.support = Some(tech);
+        }
         if let Some(advanced) = &frame.advanced {
             let tags = advanced.completed_tags();
             if !tags.is_empty() {
@@ -504,6 +521,10 @@ pub fn play(
         if boost_pair {
             chrono.propose(&world, &mut external);
         }
+        if support_tech && race == WorkerRace::Terran {
+            let excluded = siege.propose(&world, &data, &mut external);
+            army.retain(|tag| excluded.binary_search(tag).is_err());
+        }
         let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
             inject::propose(&world, queens, &mut external);
@@ -590,6 +611,10 @@ pub fn play(
                         support.accepted(&world, *ability, tag, *target);
                     }
                 }
+                if result.accepted() && origin.is_some_and(|o| o.source == siege_mode::SOURCE) {
+                    siege.accepted(world.tick, action);
+                    tech_stats.transitions += 1;
+                }
                 if boost_pair && result.accepted() {
                     chrono.accepted(world.tick, action);
                 }
@@ -611,7 +636,10 @@ pub fn play(
                 } else if origin.is_some_and(|o| {
                     matches!(
                         o.source,
-                        operations::ARMY | operations::GUARDS | operations::ESCORT
+                        operations::ARMY
+                            | operations::GUARDS
+                            | operations::ESCORT
+                            | siege_mode::SOURCE
                     )
                 }) {
                     stats.combat_actions += 1
@@ -716,6 +744,9 @@ pub fn play(
     }
     if mineral_support {
         report["mineral_support"] = json!(true);
+    }
+    if support_tech {
+        report["support_tech"] = json!(tech_stats);
     }
     if observer
         .as_ref()

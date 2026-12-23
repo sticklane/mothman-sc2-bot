@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/support_tech.rs",
+        "save_for_support",
+        "not (not basic || not advanced || threatened)",
+    ),
+    (
         "bin/matchplay/macro_plan.rs",
         "parallel_purchase",
         "not (not ready || not blocked || not funded || pending)",

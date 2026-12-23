@@ -47,6 +47,29 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_support_tech_archive_reports_stats_after_a_random_zerg_draw(self):
+        host, guest = reports()
+        guest.update(requested="Random", race="Zerg", support_tech={})
+        policy = {"gas": True, "expand": False, "support_tech": True}
+
+        def check(binding):
+            return validate(
+                lines(host, guest),
+                "Terran",
+                "Random",
+                CAPS,
+                1024,
+                OPTIONS,
+                guest_archive_policy=binding,
+            )
+
+        check(policy)
+        with self.assertRaisesRegex(ValueError, "requested support tech"):
+            check({"gas": True, "expand": False})
+        guest["support_tech"] = True
+        with self.assertRaisesRegex(ValueError, "requested support tech"):
+            check(policy)
+
     def test_xc_uses_declared_opponent_and_observed_own_race(self):
         policy = {"gas": True, "expand": True, "auto_opening": True}
         for opponent in ("Protoss", "Terran", "Zerg", "Random"):

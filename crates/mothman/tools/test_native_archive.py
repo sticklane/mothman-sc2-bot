@@ -43,6 +43,12 @@ class NativeArchiveTests(unittest.TestCase):
                     warnings.simplefilter("ignore", UserWarning)
                     archive.writestr("config.json", json.dumps(self.config))
 
+    def test_support_tech_requires_gas(self):
+        with self.assertRaisesRegex(ValueError, "--support-tech requires --gas"):
+            native_archive.build_archive(
+                self.binary, self.source, self.output, support_tech=True
+            )
+
     def test_manager_argv_cwd_and_exit_status_from_clean_extraction(self):
         self.write_profile()
         with patch.object(

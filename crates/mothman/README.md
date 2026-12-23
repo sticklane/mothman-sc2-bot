@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-five current Rust functions whose syntax is shared with Rattle
+extracts forty-six current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -923,6 +923,36 @@ query costs. Compare those timings separately from game outcomes.
 The deployment workflow derives v2 and cheese packages from the same
 tracked v1 archives. Keep Rust trial packages separate from those
 inputs so deploying or restoring one cohort leaves the others intact.
+
+### Test a second production line
+
+Append `--support-tech` to **both** staging commands above. Use fresh
+output directories for each trial. This enables Immortals for Protoss
+and Siege Tanks for Terran. Random follows its actual race. The Zerg
+package keeps its original options. Check the replay for a completed
+facility, an attached Tech Lab for Terran, the first trained unit and
+its participation in combat. A successful launch alone establishes
+none of these. Compare casualties at the same game loop and check spawn
+locations. A repeated seed can still produce a different Random matchup.
+
+For a two-front drill, put the static `siege` executable in `RUN`.
+The allied Tanks start near home. A second Marine attack tests whether
+the army leaves too soon. Repeat with `--reserve`, `--recall`, or both
+and fresh paths. Compare worker and Tank survival, enemy deaths and
+the positions of the Tanks at loop 904. The `support_tech.transitions`
+counter counts accepted commands, including commands to groups.
+Check unit forms in the study frames for completed transformations.
+In this drill the first units are spawned, so the reported first unit
+time says nothing about production speed.
+
+```bash
+python3 -B tools/eval-loop/native_match.py "$RUN/siege" \
+    --arena-dir "$ARENA" --map AcropolisAIE.SC2Map --seed 6792 \
+    --race Terran --opponent Terran --difficulty 1 --caps 540 260 900 \
+    --loop-limit 1500 --gas --expand --support-tech --study-from 4 \
+    --siege-waves tools/eval-loop/tank_contacts.json \
+    --replay "$RUN/contact.SC2Replay" > "$RUN/contact.json"
+```
 
 ### Select an individual package
 

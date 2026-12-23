@@ -18,10 +18,12 @@ const SITE_TOLERANCE: f32 = 0.5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpeningBuilding {
     Barracks,
+    Factory,
     Gateway,
     Hatchery,
     SpawningPool,
     CyberneticsCore,
+    RoboticsFacility,
     ShieldBattery,
     RoachWarren,
     CommandCenter,
@@ -61,8 +63,10 @@ impl OpeningBuilding {
     fn kind(self) -> u32 {
         match self {
             Self::Barracks => 21,
+            Self::Factory => 27,
             Self::Gateway => 62,
             Self::CyberneticsCore => 72,
+            Self::RoboticsFacility => 71,
             Self::ShieldBattery => 1910,
             Self::RoachWarren => 97,
             Self::Hatchery => 86,
@@ -74,8 +78,12 @@ impl OpeningBuilding {
 
     fn builder_kind(self) -> u32 {
         match self {
-            Self::Barracks | Self::CommandCenter => 45,
-            Self::Gateway | Self::CyberneticsCore | Self::ShieldBattery | Self::Nexus => 84,
+            Self::Barracks | Self::Factory | Self::CommandCenter => 45,
+            Self::Gateway
+            | Self::CyberneticsCore
+            | Self::RoboticsFacility
+            | Self::ShieldBattery
+            | Self::Nexus => 84,
             Self::Hatchery | Self::SpawningPool | Self::RoachWarren => 104,
         }
     }
@@ -90,6 +98,7 @@ impl OpeningBuilding {
     fn matches_structure(self, kind: u32) -> bool {
         match self {
             Self::Barracks => matches!(kind, 21 | 46), // Barracks and BarracksFlying
+            Self::Factory => matches!(kind, 27 | 43),  // Factory and FactoryFlying
             Self::Gateway => matches!(kind, 62 | 133),
             Self::Hatchery => matches!(kind, 86 | 100 | 101),
             Self::CommandCenter => matches!(kind, 18 | 130 | 132),
@@ -100,18 +109,19 @@ impl OpeningBuilding {
     fn prerequisite(self, unit: &Unit) -> bool {
         match self {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
+            Self::Factory => unit.kind == 21,
             Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoachWarren => unit.kind == 89,
-            Self::ShieldBattery => unit.kind == 72 && unit.powered,
+            Self::RoboticsFacility | Self::ShieldBattery => unit.kind == 72 && unit.powered,
             Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
         }
     }
 }
 
 /// The caller validated this builder, route and placement against the latest
-/// observation. In particular, Gateway placement must be powered.
+/// observation, including power and add-on space where required.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BuildingPlacement {
     pub builder: ProducerTag,
@@ -234,6 +244,9 @@ impl ProductionBuilding {
     }
     pub fn is_expansion(&self) -> bool {
         self.building.is_expansion()
+    }
+    pub(crate) fn needs_addon_space(&self) -> bool {
+        self.building == OpeningBuilding::Factory
     }
     pub fn trigger_supply(&self) -> u32 {
         self.building.trigger_supply()

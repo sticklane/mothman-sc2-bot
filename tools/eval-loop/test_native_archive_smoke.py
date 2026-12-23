@@ -218,6 +218,7 @@ class NativeArchiveSmokeTests(unittest.TestCase):
             {"gas": True},
             {"gas": 1, "expand": False},
             {"gas": True, "expand": False, "cohesion": True},
+            {"gas": False, "expand": True, "support_tech": True},
         ):
             with self.subTest(policy=policy):
                 self.manifest["policy"] = policy
@@ -225,6 +226,12 @@ class NativeArchiveSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid archive policy"):
                     extract_archive(self.archive, digest, self.root)
                 self.assertFalse((self.root / "matchplay").exists())
+
+    def test_accepts_support_tech_on_standard_random_archive(self):
+        self.manifest["policy"] = {"gas": True, "expand": False, "support_tech": True}
+        entry, manifest = extract_archive(self.archive, self.write_archive(), self.root)
+        self.assertEqual(entry.name, "Mothman-X")
+        self.assertEqual(manifest["policy"], self.manifest["policy"])
 
     def test_requires_explicit_12_pool_archive_and_matching_profile(self):
         with self.assertRaisesRegex(ValueError, "supported archive entry"):

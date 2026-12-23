@@ -1,4 +1,4 @@
-//! Ledger reservations for opening combat units.
+//! Ledger reservations for combat production and its add-on.
 
 use crate::{
     actions::{Action, Target},
@@ -11,6 +11,12 @@ use super::{
 };
 
 const COMPLETE_PROGRESS: f32 = 1.0;
+const FACTORY: u32 = 27;
+const SIEGED_TANK: u32 = 32;
+const SIEGE_TANK: u32 = 33;
+const FACTORY_TECH_LAB: u32 = 39;
+const ROBOTICS_FACILITY: u32 = 71;
+const IMMORTAL: u32 = 83;
 
 #[derive(Debug)]
 pub struct CombatProduction {
@@ -47,6 +53,21 @@ impl CombatProduction {
         Self::observe_unit(world, data, unit, producer, race)
     }
 
+    /// Siege Tank from a Factory with a Tech Lab, or Immortal from a powered Robotics Facility.
+    pub fn observe_support(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
+        let (unit, producer) = match race {
+            WorkerRace::Terran => (SIEGE_TANK, FACTORY),
+            WorkerRace::Protoss => (IMMORTAL, ROBOTICS_FACILITY),
+            WorkerRace::Zerg => return None,
+        };
+        Self::observe_unit(world, data, unit, producer, race)
+    }
+
+    /// An idle, grounded Factory can build its own Tech Lab.
+    pub fn observe_factory_lab(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, FACTORY_TECH_LAB, FACTORY, WorkerRace::Terran)
+    }
+
     /// Read the unit's command from match data and the physical producer from
     /// the current observation. This opening path uses one idle lane. Warp
     /// Gate placement and an occupied Reactor's second lane are separate.
@@ -73,10 +94,11 @@ impl CombatProduction {
         race: WorkerRace,
     ) -> Option<Self> {
         let target = data.units.get(&kind)?;
-        if target.structure || target.ability == 0 || target.ability > i32::MAX as u32 {
+        let is_addon = kind == FACTORY_TECH_LAB;
+        if target.structure != is_addon || target.ability == 0 || target.ability > i32::MAX as u32 {
             return None;
         }
-        let price = command_price(kind == 105, target)?;
+        let price = command_price(kind, target)?;
         let tech_kind = match kind {
             74 => 72,  // Cybernetics Core
             110 => 97, // Roach Warren
@@ -92,15 +114,15 @@ impl CombatProduction {
             if !alive(world, tag, unit) {
                 continue;
             }
-            let completed = unit.progress >= COMPLETE_PROGRESS && unit.progress.is_finite();
-            if unit.kind == kind {
+            let completed = complete(unit);
+            if unit.kind == kind || (kind == SIEGE_TANK && unit.kind == SIEGED_TANK) {
                 if completed {
                     completed_tags.push(tag);
                 } else {
                     observed_pending = true;
                 }
             }
-            if unit.kind == tech_kind && completed && !unit.flying {
+            if kind != SIEGE_TANK && unit.kind == tech_kind && completed && !unit.flying {
                 prerequisites_ready |= race != WorkerRace::Protoss || unit.powered;
             }
 
@@ -120,10 +142,19 @@ impl CombatProduction {
             if !is_producer {
                 continue;
             }
+            let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
+            let has_required_addon = match kind {
+                SIEGE_TANK => has_tech_lab(world, unit),
+                FACTORY_TECH_LAB => unit.add_on_tag == 0,
+                _ => true,
+            };
+            if kind == SIEGE_TANK && ready && has_required_addon {
+                prerequisites_ready = true;
+            }
             let producer = ProducerTag(tag);
             if !unit.orders.is_empty() {
                 occupied.push(producer);
-            } else if completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered) {
+            } else if ready && has_required_addon {
                 producers.push(ProductionSlot { producer, index: 0 });
             }
         }
@@ -282,10 +313,10 @@ impl CombatReservation<'_> {
     }
 }
 
-fn command_price(zergling_pair: bool, target: &UnitType) -> Option<Resources> {
+fn command_price(kind: u32, target: &UnitType) -> Option<Resources> {
     // Base75689 describes one Zergling as 25M and 0.5 supply. Match Racket's
     // pair normalization and also accept a catalog already priced per pair.
-    let multiplier = match (zergling_pair, target.food_required) {
+    let multiplier = match (kind == 105, target.food_required) {
         (true, 0.5) => 2,
         (true, 1.0) | (false, _) => 1,
         _ => return None,
@@ -293,16 +324,31 @@ fn command_price(zergling_pair: bool, target: &UnitType) -> Option<Resources> {
     let supply_halves = f64::from(target.food_required) * 2.0 * f64::from(multiplier);
     let minerals = target.mineral_cost.checked_mul(multiplier)?;
     let gas = target.vespene_cost.checked_mul(multiplier)?;
-    if (minerals == 0 && gas == 0)
-        || !(1.0..=f64::from(u32::MAX)).contains(&supply_halves)
-        || supply_halves.fract() != 0.0
-    {
+    let valid_supply = if kind == FACTORY_TECH_LAB {
+        supply_halves == 0.0
+    } else {
+        (1.0..=f64::from(u32::MAX)).contains(&supply_halves) && supply_halves.fract() == 0.0
+    };
+    if (minerals == 0 && gas == 0) || !valid_supply {
         return None;
     }
     Some(Resources {
         minerals,
         gas,
         supply_halves: supply_halves as u32,
+    })
+}
+
+fn complete(unit: &Unit) -> bool {
+    unit.progress >= COMPLETE_PROGRESS && unit.progress.is_finite()
+}
+
+fn has_tech_lab(world: &World, factory: &Unit) -> bool {
+    world.allies.get(&factory.add_on_tag).is_some_and(|lab| {
+        matches!(lab.kind, 5 | 37 | FACTORY_TECH_LAB | 41)
+            && alive(world, factory.add_on_tag, lab)
+            && complete(lab)
+            && !lab.flying
     })
 }
 
@@ -389,7 +435,7 @@ pub fn advance_army(
 }
 
 #[cfg(test)]
-mod queen_tests {
+mod tests {
     use super::*;
     use crate::world::Order;
 
@@ -401,6 +447,121 @@ mod queen_tests {
             progress: 1.0,
             ..Unit::default()
         }
+    }
+
+    #[test]
+    fn factory_orders_a_lab_then_trains_a_tank_from_the_attached_lab() {
+        let lab_price = Resources {
+            minerals: 50,
+            gas: 25,
+            supply_halves: 0,
+        };
+        let tank_price = Resources {
+            minerals: 150,
+            gas: 125,
+            supply_halves: 6,
+        };
+        let data = UnitData {
+            units: [
+                (
+                    FACTORY_TECH_LAB,
+                    UnitType {
+                        ability: 454,
+                        structure: true,
+                        mineral_cost: lab_price.minerals,
+                        vespene_cost: lab_price.gas,
+                        ..UnitType::default()
+                    },
+                ),
+                (
+                    SIEGE_TANK,
+                    UnitType {
+                        ability: 591,
+                        mineral_cost: tank_price.minerals,
+                        vespene_cost: tank_price.gas,
+                        food_required: 3.0,
+                        ..UnitType::default()
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, FACTORY));
+        world.allies.insert(2, unit(2, FACTORY));
+        world.allies.insert(3, unit(3, FACTORY_TECH_LAB));
+        world.allies.insert(4, unit(4, 40)); // Factory Reactor.
+        world.allies.get_mut(&2).unwrap().add_on_tag = 4;
+        let tanks = |world: &World| {
+            CombatProduction::observe_support(world, &data, WorkerRace::Terran).unwrap()
+        };
+        let labs = |world: &World| CombatProduction::observe_factory_lab(world, &data).unwrap();
+        assert_eq!(tanks(&world).open_slots().count(), 0);
+        assert!(!tanks(&world).prerequisites_ready());
+        let lab = labs(&world);
+        assert_eq!(lab.price(), lab_price);
+        assert_eq!(lab.open_slots().count(), 1);
+        let mut ledger = ResourceLedger::new(lab_price, lab.open_slots(), [], []);
+        let order = lab.reserve_idle(&mut ledger).unwrap();
+        assert_eq!(
+            order.action(),
+            Action::UnitCommand {
+                ability: 454,
+                target: Target::None,
+                tags: vec![1],
+                queue: false,
+            }
+        );
+        order.commit(true);
+        assert_eq!(ledger.available(), Resources::default());
+        assert!(lab.reserve_idle(&mut ledger).is_none());
+
+        world.allies.get_mut(&1).unwrap().add_on_tag = 3;
+        world.allies.get_mut(&3).unwrap().progress = 0.9;
+        assert_eq!(labs(&world).open_slots().count(), 0);
+        assert_eq!(tanks(&world).open_slots().count(), 0);
+        world.allies.get_mut(&3).unwrap().progress = 1.0;
+        world.allies.insert(5, unit(5, SIEGED_TANK));
+        let tank = tanks(&world);
+        assert_eq!(tank.completed_tags(), &[5]);
+        assert_eq!(tank.price(), tank_price);
+        assert!(tank.prerequisites_ready());
+        let mut ledger = ResourceLedger::new(tank_price, tank.open_slots(), [], []);
+        let order = tank.reserve_idle(&mut ledger).unwrap();
+        assert_eq!(order.slot().producer, ProducerTag(1));
+        assert_eq!(tank.ability(), 591);
+        world.dead_units.push(3);
+        assert_eq!(tanks(&world).open_slots().count(), 0);
+    }
+
+    #[test]
+    fn immortal_requires_a_powered_robotics_facility() {
+        let data = UnitData {
+            units: [(
+                IMMORTAL,
+                UnitType {
+                    ability: 979,
+                    mineral_cost: 275,
+                    vespene_cost: 100,
+                    food_required: 4.0,
+                    ..UnitType::default()
+                },
+            )]
+            .into(),
+        };
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, ROBOTICS_FACILITY));
+        let observe = |world: &World| {
+            CombatProduction::observe_support(world, &data, WorkerRace::Protoss).unwrap()
+        };
+        assert_eq!(observe(&world).open_slots().count(), 0);
+        world.allies.get_mut(&1).unwrap().powered = true;
+        let immortal = observe(&world);
+        let mut ledger = ResourceLedger::new(immortal.price(), immortal.open_slots(), [], []);
+        let order = immortal.reserve_idle(&mut ledger).unwrap();
+        assert_eq!(order.slot().producer, ProducerTag(1));
+        assert_eq!(immortal.ability(), 979);
+        assert!(CombatProduction::observe_support(&world, &data, WorkerRace::Zerg).is_none());
     }
 
     #[test]
