@@ -66,8 +66,13 @@ fn survives_volley(world: &World, data: &UnitData, worker: &Unit, budget: f32) -
         .is_some_and(|damage| damage > 0. && damage < f64::from(budget))
 }
 
+// UnitData speeds are per normal game second. Weapon cooldowns are in loops.
+fn travel_distance(kind: &UnitType, loops: f32) -> f32 {
+    kind.movement_speed * loops / 16.
+}
+
 fn intercept(worker: &Unit, kind: &UnitType, enemy: &Unit, hazards: &[Hazard]) -> bool {
-    let gap = kind.movement_speed * READY_COOLDOWN / 22.4;
+    let gap = travel_distance(kind, READY_COOLDOWN);
     let reach = f64::from(kind.ground_range + worker.radius + enemy.radius + gap);
     kind.ground_range > 0.
         && !overlapping(worker, hazards)
@@ -75,6 +80,22 @@ fn intercept(worker: &Unit, kind: &UnitType, enemy: &Unit, hazards: &[Hazard]) -
             || (gap > 0.
                 && distance_sq(xy(worker), xy(enemy)) <= reach.powi(2)
                 && opens_hazards(xy(worker), xy(enemy), worker, hazards)))
+}
+
+// A miner can cover the approach during its remaining reload. Keep the
+// full escape window when the raider is already in striking distance.
+fn ready_on_arrival(worker: &Unit, data: &UnitData, enemy: &Unit) -> bool {
+    data.units.get(&worker.kind).is_some_and(|kind| {
+        let reach = kind.ground_range + worker.radius + enemy.radius;
+        let travel = travel_distance(kind, worker.cooldown);
+        travel > 0. && distance_sq(xy(worker), xy(enemy)) >= f64::from(reach + travel).powi(2)
+    })
+}
+
+/// A brief assist already owns its return trip. Only rotate a committed
+/// defender with a live attack after taking damage during its reload.
+pub fn rotate_defender(attacking: bool, brief: bool, hit: bool, reloading: bool) -> bool {
+    attacking && !brief && hit && reloading
 }
 
 fn harvesting(world: &World, worker: &Unit) -> Option<u64> {
@@ -266,6 +287,18 @@ impl MineralSupport {
                 return false;
             }
             claimed.insert(tag);
+            // The assignment owns this attack. Use its reload window to
+            // mineral-walk out of melee contact after a confirmed hit.
+            if self.line_only && rotate_defender(
+                !u.orders.is_empty(), brief, pressure.affects(&[tag]), u.cooldown > READY_COOLDOWN,
+            )
+                && let Some(exit) = enemies.iter().find_map(|e|
+                    mineral_escape::choose_patch(world, data, u, e, Some(patch)))
+                && opens_hazards(xy(u), xy(&world.neutral[&exit]), u, &hazards)
+            {
+                out.push(harvest(tag, exit, Intent::Escape));
+                return true;
+            }
             let keep = enemies.iter().any(|e| {
                 e.tag == target && data.units.get(&u.kind).is_some_and(|k| {
                     if brief {
@@ -368,7 +401,8 @@ impl MineralSupport {
                         && can_assist(
                             harvesting(world, w).is_some(),
                             w.buffs.iter().any(|b| matches!(b, 271 | 272)),
-                            w.cooldown <= 0.,
+                            w.cooldown <= 0.
+                                || (self.line_only && ready_on_arrival(w, data, enemy)),
                             self.escaping.contains_key(&w.tag),
                             reaches(w),
                         )
@@ -406,7 +440,7 @@ impl MineralSupport {
                     .filter(|w| {
                         contact_shot(
                             covered,
-                            in_reach(w, &data.units[&w.kind], enemy),
+                            w.cooldown <= 0. && in_reach(w, &data.units[&w.kind], enemy),
                             pressure.affects(&[w.tag]),
                             survives_volley(world, data, w, w.health + w.shield),
                         )

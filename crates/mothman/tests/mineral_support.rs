@@ -504,3 +504,114 @@ fn line_defense_releases_only_its_own_orders_after_contact() {
     assert_eq!(release[0].tags, [2]);
     assert_eq!(release[0].order, order(GATHER, PATCH));
 }
+
+#[test]
+fn a_hit_during_reload_allows_only_our_active_defender_to_mineral_walk() {
+    let (mut world, mut data) = fixture();
+    world.allies.insert(
+        20,
+        Unit {
+            tag: 20,
+            kind: 18,
+            x: 14.,
+            y: 10.,
+            health: 1500.,
+            progress: 1.,
+            ..Unit::default()
+        },
+    );
+    let melee = data.units.get_mut(&REAPER).unwrap();
+    melee.ground_range = 0.1;
+    melee.weapons[0].range = 0.1;
+    let mut support = MineralSupport::line_defense();
+    let group = support.plan(&world, &data, &[], &Pressure::default());
+    assert_eq!(group[0].tags, [1, 2]);
+    for tag in [1, 2] {
+        support.accepted(&world, ATTACK, tag, RAIDER);
+        world.allies.get_mut(&tag).unwrap().orders = vec![order(ATTACK, RAIDER)];
+    }
+    let previous = world.clone();
+    world.tick += 4;
+    world.allies.get_mut(&1).unwrap().health -= 5.;
+    let pressure = Pressure::between(&previous, &world);
+    let for_defender = |plans: &[mothman::defense::Proposal]| {
+        plans
+            .iter()
+            .find(|p| p.tags.contains(&1))
+            .map(|p| (p.intent, p.order.clone()))
+    };
+    // No interruption before firing, or without evidence of damage.
+    assert_eq!(
+        for_defender(&support.plan(&world, &data, &[], &pressure)),
+        None
+    );
+    world.allies.get_mut(&1).unwrap().cooldown = 18.;
+    assert_eq!(
+        for_defender(&support.plan(&world, &data, &[], &Pressure::default())),
+        None
+    );
+    let mut unsafe_line = world.clone();
+    unsafe_line.enemies.insert(
+        99,
+        Unit {
+            tag: 99,
+            x: 12.,
+            y: 11.,
+            ..world.enemies[&RAIDER].clone()
+        },
+    );
+    assert_eq!(
+        for_defender(&support.plan(&unsafe_line, &data, &[], &pressure)),
+        None
+    );
+    // A proposed but unacknowledged escape must leave the assignment intact.
+    for _ in 0..2 {
+        let plans = support.plan(&world, &data, &[], &pressure);
+        assert_eq!(
+            for_defender(&plans),
+            Some((Intent::Escape, order(GATHER, PATCH)))
+        );
+        assert!(!plans.iter().any(|p| p.tags.contains(&2)));
+    }
+    // Another controller's queued work takes priority.
+    world.allies.get_mut(&1).unwrap().orders.push(order(16, 0));
+    assert_eq!(
+        for_defender(&support.plan(&world, &data, &[], &pressure)),
+        None
+    );
+    world.allies.get_mut(&1).unwrap().orders.pop();
+    assert_eq!(
+        for_defender(&support.plan(&world, &data, &[], &pressure)),
+        None
+    );
+}
+
+#[test]
+fn approach_can_finish_a_reload_without_issuing_a_premature_melee_attack() {
+    let (mut world, mut data) = fixture();
+    let mut support = MineralSupport::line_defense();
+    let enemy = data.units.get_mut(&REAPER).unwrap();
+    enemy.ground_range = 0.1;
+    enemy.weapons[0].range = 0.1;
+    world.allies.remove(&3);
+    // At 3.15 tiles per normal second this worker walks the 2.05 tile
+    // gap in just over 10 loops. A longer reload should keep it mining.
+    world.allies.get_mut(&2).unwrap().x = 12.9;
+    for cooldown in [11., 10.] {
+        world.allies.get_mut(&2).unwrap().cooldown = cooldown;
+        let plans = support.plan(&world, &data, &[], &Pressure::default());
+        if cooldown > 10. {
+            assert!(plans.is_empty());
+        } else {
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].tags, [1, 2]);
+            assert_eq!(plans[0].intent, Intent::Routine);
+        }
+    }
+    world.allies.get_mut(&2).unwrap().x = 10.8;
+    assert!(
+        support
+            .plan(&world, &data, &[], &Pressure::default())
+            .is_empty()
+    );
+}

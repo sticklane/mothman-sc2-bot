@@ -6,6 +6,17 @@ use crate::world::{Unit, UnitData, World};
 use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, enemy_visible};
 
 pub fn escape_patch(world: &World, data: &UnitData, worker: &Unit, threat: &Unit) -> Option<u64> {
+    choose_patch(world, data, worker, threat, None)
+}
+
+/// A defender still belongs to its original mineral line while attacking.
+pub(super) fn choose_patch(
+    world: &World,
+    data: &UnitData,
+    worker: &Unit,
+    threat: &Unit,
+    assigned_patch: Option<u64>,
+) -> Option<u64> {
     let town_halls: &[u32] = match worker.kind {
         45 => &[18, 130, 132],
         84 => &[59],
@@ -31,7 +42,12 @@ pub fn escape_patch(world: &World, data: &UnitData, worker: &Unit, threat: &Unit
         && world.neutral.get(&order.target).is_some_and(minerals);
     let returning = matches!(order.ability, 296 | 299 | 1184 | 3667)
         && worker.buffs.iter().any(|buff| matches!(buff, 271 | 272));
-    if !gathering && !returning {
+    let anchor = if gathering {
+        Some(order.target)
+    } else {
+        assigned_patch.filter(|_| matches!(order.ability, super::ATTACK | 3674))
+    };
+    if !returning && anchor.is_none() {
         return None;
     }
 
@@ -46,10 +62,14 @@ pub fn escape_patch(world: &World, data: &UnitData, worker: &Unit, threat: &Unit
                 && u.progress >= 0.999
                 && !world.dead_units.contains(&u.tag)
                 && distance_sq(start, xy(u)) <= LOCAL_WORKER_RADIUS.powi(2)
-                && if gathering {
-                    world.neutral.get(&order.target).is_some_and(|patch| {
-                        distance_sq(xy(u), xy(patch)) <= MINERAL_RADIUS.powi(2)
-                    })
+                && if let Some(tag) = anchor {
+                    world
+                        .neutral
+                        .get(&tag)
+                        .filter(|p| minerals(p))
+                        .is_some_and(|patch| {
+                            distance_sq(xy(u), xy(patch)) <= MINERAL_RADIUS.powi(2)
+                        })
                 } else {
                     order.target == 0 || order.target == u.tag
                 }

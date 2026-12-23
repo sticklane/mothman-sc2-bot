@@ -55,8 +55,11 @@ HOME = {
     "drones": ("Zerg", 73, 2),
     "single": ("Terran", 73, 1),
     "lings": ("Terran", 105, 6),
+    "probelings": ("Protoss", 105, 6),
+    "dronelings": ("Zerg", 105, 6),
 }
-RAIDS = HOME.keys() | {"reserve", "roadraid"}
+WITH_SQUAD = {"reserve": "home", "roadraid": "home", "roadlings": "lings"}
+RAIDS = HOME.keys() | WITH_SQUAD.keys()
 
 
 # A replay showed eight failed Depot orders at (137, 37) on Acropolis.
@@ -128,7 +131,7 @@ def scenario(key, start=40):
         if name == "roadplus":
             place(False, 74, 1, 91, 85)
         if name in RAIDS:
-            _, kind, count = HOME.get(name, HOME["home"])
+            _, kind, count = HOME[WITH_SQUAD.get(name, name)]
             place(False, kind, count, 35, 136, 56)
     else:
         kind, count, enemy, defenders = VARIANTS[name]
@@ -259,12 +262,62 @@ def exchanges(samples, kills, spec, side):
     return rows
 
 
+def worker_reloads(samples):
+    """Follow a damaged defender from the gather command to its next swing."""
+    previous = {}
+    pending = {}
+    moves = []
+    for frame in samples:
+        units = {u[0]: u for u in frame["units"]}
+        workers = {
+            tag: u for tag, u in units.items() if not u[1] and u[2] in (45, 84, 104)
+        }
+        if any(len(u) < 8 for u in workers.values()):
+            return None  # Legacy traces lack current order targets.
+        tick = frame["tick"]
+        for tag in list(pending):
+            if tag not in workers:
+                pending.pop(tag)
+            elif workers[tag][6] > previous[tag][6] + 0.5:
+                pending.pop(tag)["next_swing"] = tick
+        for c in frame["commands"]:
+            if c["code"] != 1 or c["source"] != 7 or c["ability"] != 3666:
+                continue
+            for tag in c["tags"]:
+                u = workers.get(tag)
+                if u is None or tag not in previous or u[6] <= 0:
+                    continue
+                enemy = units.get(u[7])
+                if enemy is None or not enemy[1] or u[5] >= previous[tag][5]:
+                    continue
+                row = {
+                    "tick": tick,
+                    "worker": tag,
+                    "opponent": enemy[0],
+                    "remaining": u[5],
+                    "cooldown": u[6],
+                    "next_swing": None,
+                }
+                moves.append(row)
+                pending[tag] = row
+        previous = workers
+    return moves
+
+
 def defense(samples, spec):
     wave = spec["front"][-1]
     index = wave["tick"] // 4 + 1
     local = [u for u in samples[index]["units"] if math.dist(u[3:5], spec["home"]) < 10]
-    if sum(u[1] and u[2] == wave["kind"] for u in local) != wave["count"]:
+    attackers = [u for u in local if u[1] and u[2] == wave["kind"]]
+    if len(attackers) != wave["count"]:
         raise ValueError("missing visible raid at the base")
+    # A fixed spawn and seed do not fix the miners' positions. Measure
+    # exposure before the controller has a chance to respond to this wave.
+    gaps = sorted(
+        min(math.dist(worker[3:5], enemy[3:5]) for enemy in attackers)
+        for worker in local
+        if not worker[1] and worker[2] in (45, 84, 104)
+    )
     active = samples[index:-1]
     support = [
         (f["tick"], c)
@@ -274,6 +327,8 @@ def defense(samples, spec):
     ]
     return {
         "contact": samples[index]["tick"],
+        "initial_worker_distances": gaps,
+        "worker_reloads": worker_reloads(samples[index:]),
         "first_attack": next((t for t, c in support if c["ability"] == 23), None),
         "workers_sent": len(
             {tag for _, c in support if c["ability"] == 23 for tag in c["tags"]}

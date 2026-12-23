@@ -1082,11 +1082,51 @@ When a raider disappears, check the next observation for an attack
 on another threat at the mineral line. Workers already assigned to
 defend can switch together when exactly one threat remains within
 their safe intercept distance. With multiple threats the group planner
-allocates workers. Each worker retains its original mineral patch
-until the fight ends. A brief assist still ends after one swing.
-Other controllers can take over by issuing a new order. Compare
+allocates workers. A brief assist ends after one swing. Other
+controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
+
+### Check when a wounded defender steps out of a fight
+
+The mineral line controller can release an assigned attacker after a hit
+while its weapon is reloading. It checks for a mineral patch on the same
+line with a safe approach past visible weapons and hazards. It leaves a
+ready attack or another controller's order alone. A miner can rejoin
+if the walk to melee range covers the remaining cooldown. Route estimates
+use the observed positions and unit speeds per 16 game loops. A moving
+target or another unit in the way can change the actual arrival time.
+
+Send six Zerglings against each worker type. The last case adds the
+recorded Marine and Zealot fight on the road. Change the start time
+to test how the response depends on the mining cycle.
+
+```bash
+for start in 40 80; do
+  for raid in lings probelings dronelings roadlings; do
+    for side in nw se; do
+      python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+        "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/line-$start" \
+        "$raid-$side" --loops 1344 --start "$start"
+    done
+  done
+done
+```
+
+The same raid can catch miners at different points on their routes.
+Compare `defense.initial_worker_distances` first. It lists each local
+worker's distance in tiles to the closest raider at the first visible
+sample, measured center to center. Equal nearest distances alone do
+not establish equivalent formations.
+
+Each entry in `defense.worker_reloads` records an accepted Gather
+from a worker that just took damage while on cooldown with a visible
+enemy targeted. The next observed rise in that worker's cooldown
+indicates a swing, even if it attacked someone else. Null means
+the trace did not show another swing during continuous observation.
+Count distinct workers separately, since one worker can leave more
+than once. Check replay deaths, mineral income, actions charged and
+the other fight alongside this timing.
 
 ### Check a worker's route to a supply site
 

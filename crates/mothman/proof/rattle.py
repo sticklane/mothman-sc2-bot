@@ -32,6 +32,11 @@ CONTRACTS = (
     ),
     (
         "defense/mineral_support.rs",
+        "rotate_defender",
+        "not (brief || not attacking || not reloading || not hit)",
+    ),
+    (
+        "defense/mineral_support.rs",
         "approaching_line",
         "near_patch && safe && melee && closing",
     ),

@@ -8,6 +8,7 @@ from reload_drill import (
     host_race,
     raid_window,
     scenario,
+    worker_reloads,
 )
 
 
@@ -90,6 +91,38 @@ class ReloadDrillTest(unittest.TestCase):
         for key, race in [("probes-nw", "Protoss"), ("drones-se", "Zerg")]:
             self.assertEqual(host_race(key, scenario(key)), race)
 
+    def test_ling_waves_match_across_workers_and_a_second_front(self):
+        for side in ("se", "nw"):
+            contact = scenario("lings-" + side)["front"]
+            for name, race in (
+                ("probelings", "Protoss"),
+                ("dronelings", "Zerg"),
+                ("roadlings", "Terran"),
+            ):
+                key = name + "-" + side
+                spec = scenario(key)
+                self.assertEqual(spec["front"][-1:], contact)
+                self.assertEqual(host_race(key, spec), race)
+                if name == "roadlings":
+                    self.assertEqual(
+                        spec["front"][:-1], scenario("road-" + side)["front"]
+                    )
+
+    def test_reloading_worker_requires_damage_and_an_accepted_gather(self):
+        gather = command(3666, 3, source=7)
+        rows = [sample(0, 0), sample(4, 17, gather), sample(8, 13), sample(12, 21)]
+        self.assertIsNone(worker_reloads(rows))
+        for row in rows:
+            row["units"][2].append(2)
+        self.assertEqual(worker_reloads(rows), [])
+        rows[1]["units"][2][5] = 40
+        (move,) = worker_reloads(rows)
+        self.assertEqual((move["worker"], move["tick"], move["next_swing"]), (3, 4, 12))
+        rows[2]["units"].pop(2)
+        self.assertIsNone(worker_reloads(rows)[0]["next_swing"])
+        gather["code"] = 2
+        self.assertEqual(worker_reloads(rows), [])
+
     def test_raid_review_requires_visible_contacts_and_preserves_missing_data(self):
         spec = scenario("home-nw")
         wave = spec["front"][-1]
@@ -109,6 +142,18 @@ class ReloadDrillTest(unittest.TestCase):
         self.assertEqual(result["scheduler_omissions"], {"Claimed": 1})
         self.assertEqual(result["workers_sent"], 2)
         self.assertEqual(result["first_attack"], 100)
+        self.assertEqual(result["initial_worker_distances"], [])
+        x, y = spec["home"]
+        row["units"].extend(
+            [
+                [21, False, 45, x + 3, y + 4, 45, 0],
+                [22, False, 45, x, y + 1, 45, 0],
+                [23, False, 18, x, y, 1500, 0],
+            ]
+        )
+        self.assertEqual(
+            defense(arrivals, spec)["initial_worker_distances"], [1.0, 5.0]
+        )
 
     def test_late_reserve_attack_does_not_change_the_comparison_window(self):
         spec = scenario("reserve-nw")
