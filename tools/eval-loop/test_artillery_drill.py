@@ -23,6 +23,42 @@ class ArtilleryDrillTests(unittest.TestCase):
         )
         self.assertEqual(positions("gunopen-se"), positions("gunpair-se")[1:])
 
+    def test_relocate_the_entire_formation_or_raid_during_approach(self):
+        wave = scenario("gunwave-nw", 80)["front"]
+        for case, shift in [
+            ("gunroad", (-54, 24)),
+            ("gunridge", (-42, 66)),
+            ("gunpass", (-95, 3)),
+            ("gunlow", (-35, -21)),
+            ("gunhigh", (-33, 19)),
+        ]:
+            alternate = scenario(case + "-nw", 80)["front"]
+            for a, b in zip(wave, alternate, strict=True):
+                self.assertEqual(
+                    dict(a, dx=a["dx"] + shift[0], dy=a["dy"] + shift[1]), b
+                )
+        raid = scenario("gunraid-nw", 80)["front"]
+        self.assertEqual(raid[:-1], wave)
+        self.assertEqual(raid[-1], scenario("lings-nw", 80)["front"][-1])
+
+        ridge = scenario("gunridgefight-nw", 80)["front"]
+        self.assertEqual(ridge[:-1], scenario("gunridge-nw", 80)["front"])
+        self.assertEqual(ridge[-1], raid[-1])
+
+    def test_host_uses_approaching_army_race(self):
+        for case, race, kind, count in [
+            ("gunstalkers-nw", "Protoss", 74, 5),
+            ("gunroaches-se", "Zerg", 110, 7),
+        ]:
+            spec = scenario(case)
+            self.assertEqual(host_race(case, spec), race)
+            self.assertEqual(
+                sum(
+                    w["count"] for w in spec["front"] if w["ally"] and w["kind"] == kind
+                ),
+                count,
+            )
+
     def test_group_kills_by_tank_and_loop(self):
         kills = [
             (t, 1, "Marine", 1, 1, owner, tag)

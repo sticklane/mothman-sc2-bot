@@ -192,7 +192,7 @@ impl Retreat<'_> {
                                 })
                                 .powi(2)
                                     + 1e-9
-                            && walkable(map, start, p)
+                            && map.walkable(start, p)
                             && opens_hazards(start, p, a, hazards)
                     })
             })
@@ -261,7 +261,7 @@ pub(super) fn support(
             continue;
         }
         let point = step(start, direction(start, dest), length.min(STRIDE));
-        if walkable(map, start, point)
+        if map.walkable(start, point)
             && opens_hazards(start, point, actor, hazards)
             && clear_footprint(world, data, point)
         {

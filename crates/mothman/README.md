@@ -1111,15 +1111,29 @@ the first kill. A defense can fail after the first attacker dies.
 
 These Acropolis drills use the Tank, screening Marine and two approaching
 Marines from loop 6960 of a local Mothman-TR versus Mothman-TC game.
-They start at full health and use the standard Terran policy. Support is
-synthetic. The opponent uses SC2 auto attacks.
+Units start at full health. Support and alternate formations are synthetic.
+The opponent uses SC2 auto attacks. The default host uses its regular
+opening. Add `--rush-goal` to use the ladder rush policy on both builds.
+Their opening flags must agree for a comparison.
 
 * `gunpair` adds two trailing Marines.
 * `gunopen` removes the Tank from that setup.
 * `gunrelief` adds two more Marines 128 loops after the first four.
 * `gunwave` sends twelve trailing Marines with the initial pair.
+* `gunroad`, `gunridge`, `gunpass`, `gunlow` and `gunhigh` move that formation
+  to different terrain on the same map.
+* `gunraid` and `gunridgefight` add six Zerglings at the mineral line
+  56 loops into `gunwave` and `gunridge`, respectively. Check home worker
+  deaths and minerals alongside the separate front losses.
+* `gunstalkers` and `gunroaches` use five Stalkers or seven Roaches
+  on the ridge with a Protoss or Zerg host.
 
-Use `-se` for the recorded side and `-nw` for the mirror.
+Use `-se` for the recorded side and `-nw` for the mirror. The bot considers
+a flank when it estimates that the squad can beat a deployed Tank but
+may lose someone before reaching firing range. If terrain blocks the
+direct approach, half the squad can take a clear side route. The bot
+checks each member's path before issuing one group attack order.
+Check the first different request to see whether the intervention ran.
 
 ```bash
 python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \

@@ -12,6 +12,8 @@ use std::{
     num::NonZeroU32,
 };
 
+#[path = "operations/artillery.rs"]
+mod artillery;
 #[path = "operations/cohesion.rs"]
 mod cohesion;
 #[path = "operations/contact.rs"]
@@ -547,6 +549,9 @@ impl Operations {
             .screen(world, data, &self.retreat, &mut force, goal, external);
         if force.is_empty() {
             return groups;
+        }
+        if self.wave.is_none() && self.cohesion.is_none() {
+            self.spread_approach(world, data, map, &visible, &mut force, external);
         }
         let prior_candidates = external.len();
         if let Some(cohesion) = &mut self.cohesion {

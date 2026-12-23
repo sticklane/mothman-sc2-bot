@@ -251,6 +251,29 @@ class NativeDuelTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "host report"):
                         run_duel(binary, map_path, **options)
 
+    def test_rush_is_explicit_and_host_only(self):
+        host, guest = reports()
+        host["rush_goal"] = True
+
+        def check(a, b, enabled=True):
+            return validate(
+                lines(a, b),
+                "Terran",
+                "Protoss",
+                CAPS,
+                1024,
+                OPTIONS,
+                host_rush_goal=enabled,
+            )
+
+        check(host, guest)
+        with self.assertRaisesRegex(ValueError, "host report"):
+            check(host, guest, False)
+        with self.assertRaisesRegex(ValueError, "host report"):
+            check(reports()[0], guest)
+        with self.assertRaisesRegex(ValueError, "join report"):
+            check(host, dict(guest, rush_goal=True))
+
     def test_shell_passes_local_policy_only_to_host(self):
         with TemporaryDirectory() as root:
             binary, _ = self.files(root)
@@ -300,6 +323,12 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(guest[-2:], ["--gas", "--expand"])
             self.assertNotIn("--twelve-pool", guest)
             self.assertNotIn("--batch-waves", guest)
+            (Path(root) / "joined").unlink()
+            command[-4] = "--rush-goal"
+            result = subprocess.run(command, check=True, **run_options)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertIn("--rush-goal", host)
+            self.assertNotIn("--rush-goal", guest)
             (Path(root) / "joined").unlink()
             command[-4] = "--guard-expansion"
             result = subprocess.run(command, check=True, **run_options)

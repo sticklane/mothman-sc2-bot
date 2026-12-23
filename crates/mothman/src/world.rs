@@ -594,6 +594,19 @@ impl MapInfo {
                 .is_some_and(|g| g.read(x.floor() as i32, y.floor() as i32))
     }
 
+    /// Sample the straight segment every half tile on its longer axis,
+    /// including the destination. Dynamic blockers are not on this grid.
+    pub fn walkable(&self, from: (f64, f64), to: (f64, f64)) -> bool {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let samples = (2.0 * dx.abs().max(dy.abs())).ceil().max(1.0) as u32;
+        (1..=samples).all(|i| {
+            let t = f64::from(i) / f64::from(samples);
+            let x = (from.0 + t * dx).floor() as f32;
+            let y = (from.1 + t * dy).floor() as f32;
+            self.pathable(x, y)
+        })
+    }
+
     pub fn pathable(&self, x: f32, y: f32) -> bool {
         x.is_finite() && y.is_finite() && self.pathing.read(x.floor() as i32, y.floor() as i32)
     }
@@ -757,6 +770,9 @@ mod tests {
         assert_eq!(map.elevation(0., f32::NAN), None);
         assert!(map.pathable(0.5, 0.5));
         assert!(map.pathable(1.9, 1.5));
+        assert!(map.walkable((0.5, 0.5), (1.5, 1.5)));
+        assert!(!map.walkable((0.5, 0.5), (1.5, 0.5)));
+        assert!(!map.walkable((0.5, 0.5), (1.9, 1.1)));
         assert!(!map.pathable(1.0, 0.5));
         assert!(!map.pathable(-0.1, 0.5));
         assert!(!map.pathable(4.0, 1.5));

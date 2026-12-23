@@ -52,7 +52,7 @@ case "$host_option" in
     --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     --support-tech) host_extra=--wait-for-support ;;
-    ""|--cohesion|--twelve-pool|--guard-expansion) ;;
+    ""|--cohesion|--twelve-pool|--rush-goal|--guard-expansion) ;;
     *) exit 2 ;;
 esac
 mkdir "$scratch/host" "$scratch/guest"
@@ -152,6 +152,7 @@ def validate(
     pair_supply=False,
     pair_budget=False,
     split_fire=False,
+    host_rush_goal=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -178,6 +179,7 @@ def validate(
         ):
             expected["guard_expansion"] = mode == "host" and guard_expansion
         for key, enabled in (
+            ("rush_goal", host_rush_goal),
             ("early_pair", early_pair),
             ("boost_pair", boost_pair),
             ("guard_step", guard_step),
@@ -309,6 +311,7 @@ def run_duel(
     pair_budget=False,
     split_fire=False,
     shadow=None,
+    host_rush_goal=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
@@ -372,6 +375,16 @@ def run_duel(
                 or host_cohesion
                 or cohesion
                 or replay is None
+            )
+        )
+        or type(host_rush_goal) is not bool
+        or (
+            host_rush_goal
+            and (
+                raid is None
+                or guest_race != "Zerg"
+                or host_twelve_pool
+                or guard_expansion
             )
         )
         or type(host_twelve_pool) is not bool
@@ -510,6 +523,8 @@ def run_duel(
     host_option = ""
     if zone_drill:
         host_option = "--support-tech"
+    elif host_rush_goal:
+        host_option = "--rush-goal"
     elif host_batch_waves:
         host_option = "--twelve-pool-batch-waves"
     elif host_twelve_pool:
@@ -655,6 +670,7 @@ def run_duel(
             pair_supply,
             pair_budget,
             split_fire,
+            host_rush_goal,
         )
         if (
             sha256(guest) != guest_digest

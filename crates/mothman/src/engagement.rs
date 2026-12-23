@@ -152,6 +152,24 @@ pub(crate) fn exposure(
     (total.is_finite() && earliest > 0.).then_some((earliest, total))
 }
 
+/// Consider a flank only when the group can win but risks a casualty
+/// while closing. Use the slowest arrival from the edge of enemy range
+/// and sustained damage without splash, upgrades or pathing delays.
+pub fn exposed_approach(group: &[&Unit], gun: &Unit, data: &UnitData) -> Option<bool> {
+    let range = data.units.get(&gun.kind)?.ground_range;
+    let mut delay = 0_f32;
+    for unit in group {
+        let kind = data.units.get(&unit.kind)?;
+        if kind.movement_speed <= 0. || kind.ground_range <= 0. {
+            return None;
+        }
+        delay = delay.max((range - kind.ground_range) / kind.movement_speed);
+    }
+    let (first_loss, ours) = exposure(&[gun], group, data)?;
+    let (_, theirs) = exposure(group, &[gun], data)?;
+    Some(first_loss <= delay && ours > delay + theirs)
+}
+
 /// Optimistic race between the remaining force and the defended objective.
 /// Reevaluate as units die. This assumes sustained fire and ignores blocking.
 pub(crate) fn can_finish_raid(

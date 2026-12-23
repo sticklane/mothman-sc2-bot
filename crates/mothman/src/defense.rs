@@ -481,7 +481,7 @@ fn detach(
                 && gap > 0.0
                 && gap <= 2.0 * STRIDE
                 && (ally.flying
-                    || (walkable(map, start, end) && opens_hazards(start, end, ally, hazards))))
+                    || (map.walkable(start, end) && opens_hazards(start, end, ally, hazards))))
         {
             covered.insert(target.tag);
         }
@@ -571,7 +571,7 @@ fn counterattack(
             let end = step(start, direction(start, xy(enemy)), gap);
             gap > 0.
                 && gap <= 2. * STRIDE
-                && walkable(map, start, end)
+                && map.walkable(start, end)
                 && opens_hazards(start, end, unit, hazards)
         })
         .min_by(|a, b| by_distance(start, a, b))
@@ -617,7 +617,7 @@ fn opening_volley(
                     continue;
                 }
                 let end = step(start, direction(start, xy(enemy)), gap);
-                if walkable(map, start, end) && opens_hazards(start, end, unit, hazards) {
+                if map.walkable(start, end) && opens_hazards(start, end, unit, hazards) {
                     tags.push(unit.tag);
                     travel += gap;
                 }
@@ -727,7 +727,7 @@ fn pursue_worker_threat(
     let target = xy(enemy);
     let safe = |point| {
         clear_footprint(world, data, point)
-            && walkable(map, start, point)
+            && map.walkable(start, point)
             && opens_hazards(start, point, unit, hazards)
     };
     // Keep advancing on a safe local move already headed into this fight.
@@ -1036,7 +1036,7 @@ fn battery_step(
                 && units.iter().all(|unit| {
                     let start = xy(unit);
                     let (dx, dy) = (point.0 - start.0, point.1 - start.1);
-                    walkable(map, start, point)
+                    map.walkable(start, point)
                         && threats.iter().all(|enemy| {
                             let (ex, ey) = xy(enemy);
                             distance_sq(start, (ex, ey)) > THREAT_SCAN.powi(2)
@@ -1112,7 +1112,7 @@ fn escape(
     {
         let point = (f64::from(x), f64::from(y));
         if clearance(point) >= f64::from(unit.radius)
-            && walkable(map, start, point)
+            && map.walkable(start, point)
             && opens_hazards(start, point, unit, hazards)
         {
             return None;
@@ -1123,7 +1123,7 @@ fn escape(
         .filter(|&point| {
             clearance(point) > initial
                 && clear_footprint(world, data, point)
-                && walkable(map, start, point)
+                && map.walkable(start, point)
                 && opens_hazards(start, point, unit, hazards)
         })
         .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))
@@ -1169,17 +1169,6 @@ fn move_proposal(tags: Vec<u64>, point: Point) -> Proposal {
         },
         intent: Intent::Escape,
     }
-}
-
-fn walkable(map: &MapInfo, from: Point, to: Point) -> bool {
-    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let samples = (2.0 * dx.abs().max(dy.abs())).ceil().max(1.0) as u32;
-    (1..=samples).all(|i| {
-        let t = f64::from(i) / f64::from(samples);
-        let x = (from.0 + t * dx).floor() as f32;
-        let y = (from.1 + t * dy).floor() as f32;
-        map.pathable(x, y)
-    })
 }
 
 fn by_distance(center: Point, a: &Unit, b: &Unit) -> std::cmp::Ordering {

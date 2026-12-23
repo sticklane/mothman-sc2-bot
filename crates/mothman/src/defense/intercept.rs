@@ -1,8 +1,8 @@
 //! Allow a short approach to a defender when the current structure can wait.
 use super::{
     ATTACK, Hazard, Intent, MapInfo, Order, Proposal, STRIDE, Unit, UnitData, World, by_distance,
-    direction, distance_sq, in_reach, opens_hazards, split_fire, step, targetable, walkable,
-    weapon_range, xy,
+    direction, distance_sq, in_reach, opens_hazards, split_fire, step, targetable, weapon_range,
+    xy,
 };
 use std::collections::BTreeMap;
 
@@ -118,7 +118,7 @@ impl Contact<'_> {
                         point: xy(building),
                         radius: f64::from(building.radius),
                     };
-                    let safe = walkable(self.map, start, end)
+                    let safe = self.map.walkable(start, end)
                         && opens_hazards(start, end, unit, self.hazards)
                         && opens_hazards(start, end, unit, &[clear]);
                     // Decline the retarget. Keep the existing attack and its

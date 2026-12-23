@@ -96,7 +96,7 @@ def supply_sites(name):
 def host_race(key, spec):
     name = key.split("-")[0]
     if name in artillery_drill.CASES:
-        return "Terran"
+        return RACE[next(w["kind"] for w in spec["front"] if w["ally"])]
     return HOME[name][0] if name in HOME else RACE[spec["front"][0]["kind"]]
 
 
@@ -499,7 +499,7 @@ def review(path, limit=480, start=40, *, track_build=False):
     index = start // 4 + 1
     metrics = {"lobby_seed": lobby_seed(host["replay_path"])}
     if name in artillery_drill.CASES:
-        kind = 48
+        kind = next(w["kind"] for w in spec["front"] if w["ally"])
         squad, metrics["artillery"] = artillery_drill.review(samples, spec, game, side)
     else:
         kind = spec["front"][0]["kind"]
@@ -525,7 +525,7 @@ def review(path, limit=480, start=40, *, track_build=False):
             samples, host["race"], stats["delayed_errors"], supply=supply
         )
     rows = exchanges(samples, game["kills"], spec, side)
-    if name in RAIDS:
+    if name in RAIDS or name in artillery_drill.RAIDS:
         metrics["defense"] = defense(samples, spec)
         start_index = metrics["defense"]["contact"] // 4
         metrics["defense"]["worker_contact"] = worker_contact(
@@ -558,7 +558,8 @@ def review(path, limit=480, start=40, *, track_build=False):
         "minerals": host["score"]["collected_minerals"],
         "replay": host["replay_path"],
         "binary": host["binary_sha256"],
-        "settings": {
+        "settings": {"rush_goal": host.get("rush_goal", False)}
+        | {
             k: host[k]
             for k in (
                 "seed",
@@ -575,7 +576,17 @@ def review(path, limit=480, start=40, *, track_build=False):
 
 
 def run(
-    binary, raider, arena, out, key, limit, start, *, track_build=False, shadow=None
+    binary,
+    raider,
+    arena,
+    out,
+    key,
+    limit,
+    start,
+    *,
+    track_build=False,
+    shadow=None,
+    rush_goal=False,
 ):
     spec = scenario(key, start)
     out.mkdir(parents=True, exist_ok=True)
@@ -597,6 +608,7 @@ def run(
         raid=raid,
         guest_binary=raider,
         shadow=shadow,
+        host_rush_goal=rush_goal,
         replay=path.with_suffix(".SC2Replay"),
     )
     path.write_text(json.dumps(match))
@@ -608,6 +620,11 @@ if __name__ == "__main__":
     for arg in ("arena", "raider", "control", "candidate", "output"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("case")
+    parser.add_argument(
+        "--rush-goal",
+        action="store_true",
+        help="run both hosts with the ladder rush opening",
+    )
     parser.add_argument("--loops", type=int, choices=(480, 1024, 1344), default=480)
     parser.add_argument("--start", type=int, default=40)
     parser.add_argument(
@@ -645,6 +662,7 @@ if __name__ == "__main__":
             args.start,
             track_build=args.track_build,
             shadow=alternate.resolve() if args.shadow else None,
+            rush_goal=args.rush_goal,
         )
         for arm, binary, alternate in (
             ("control", args.control, args.candidate),

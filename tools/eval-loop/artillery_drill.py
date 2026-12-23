@@ -5,20 +5,43 @@ from collections import Counter
 
 # Mothman-TR vs Mothman-TC on Acropolis, loop 6960. Tracker positions
 # are integer cells. SC2 separates the two overlapping Marine spawns.
-CASES = {"gunpair", "gunopen", "gunwave", "gunrelief"}
+RIDGE = (93, 130)
+# Friendly unit kind and leading and supporting counts.
+FORMATIONS = {
+    "gunpair": (48, 2, 2),
+    "gunopen": (48, 2, 2),
+    "gunrelief": (48, 2, 2),
+    "gunstalkers": (74, 1, 4),
+    "gunroaches": (110, 1, 6),
+}
+SITES = {
+    "gunroad": (81, 88),
+    "gunridge": RIDGE,
+    "gunridgefight": RIDGE,
+    "gunstalkers": RIDGE,
+    "gunroaches": RIDGE,
+    "gunpass": (40, 67),
+    "gunlow": (100, 43),
+    "gunhigh": (102, 83),
+}
+RAIDS = {"gunraid", "gunridgefight"}
+CASES = {"gunwave", *RAIDS, *FORMATIONS, *SITES}
 
 
 def setup(name, place):
     # The replay was from the southeast. Supply northwest coordinates
     # to the shared placement helper, which mirrors for southeast starts.
+    x, y = SITES.get(name, (135, 64))
     if name != "gunopen":
-        place(False, 32, 1, 135, 64)
-    place(False, 48, 1, 136, 68)
-    place(True, 48, 2, 131, 71)
-    # Vary the amount and timing of support.
-    place(True, 48, 12 if name == "gunwave" else 2, 117, 79)
+        place(False, 32, 1, x, y)
+    place(False, 48, 1, x + 1, y + 4)
+    kind, lead, support = FORMATIONS.get(name, (48, 2, 12))
+    place(True, kind, lead, x - 4, y + 7)
+    place(True, kind, support, x - 18, y + 15)
     if name == "gunrelief":
-        place(True, 48, 2, 116, 79, 128)
+        place(True, 48, 2, x - 19, y + 15, 128)
+    if name in RAIDS:
+        place(False, 105, 6, 35, 136, 56)
 
 
 def volleys(kills, side):

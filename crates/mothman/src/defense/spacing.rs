@@ -83,7 +83,7 @@ pub(super) fn kite(
         return None;
     }
     let dest = step(start, direction(xy(target), start), stride);
-    if !walkable(map, start, dest)
+    if !map.walkable(start, dest)
         || !clear_footprint(frame.world, data, dest)
         || !opens_hazards(start, dest, unit, hazards)
         || enemies.iter().any(|e| {

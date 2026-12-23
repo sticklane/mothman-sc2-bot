@@ -32,7 +32,7 @@ fn origin(effect: &Effect) -> Option<Point> {
 }
 
 // Closest pass along a finite march, including a route ending inside it.
-fn clearance(a: Point, b: Point, c: Point) -> f32 {
+pub(super) fn clearance(a: Point, b: Point, c: Point) -> f32 {
     let v = (b.0 - a.0, b.1 - a.1);
     let length = v.0 * v.0 + v.1 * v.1;
     if length == 0. {
