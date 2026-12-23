@@ -302,6 +302,21 @@ class NativeMatch(unittest.TestCase):
             run_match(*self.arguments(), counterattack=True)
             self.assertEqual(launch.call_args.args[0][-1], "--counterattack")
 
+    def test_expansion_guard_needs_a_base_and_only_one_reserve(self):
+        for options in (
+            {},
+            {"reserve": True, "expand": True},
+            {"guard_expansion": 1, "expand": True},
+        ):
+            with self.assertRaisesRegex(ValueError, "expansion guards"):
+                run_match(*self.arguments(), **({"guard_expansion": True} | options))
+        with patch(
+            "native_match.subprocess.run",
+            return_value=self.response(expand=True, guard_expansion=True),
+        ) as launch:
+            run_match(*self.arguments(), expand=True, guard_expansion=True)
+        self.assertIn("--guard-expansion", launch.call_args.args[0])
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

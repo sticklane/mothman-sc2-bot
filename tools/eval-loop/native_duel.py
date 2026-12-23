@@ -5,6 +5,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -32,7 +33,7 @@ shift 8
 host_waves=
 case "$host_option" in
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_waves=--batch-waves ;;
-    ""|--cohesion|--twelve-pool) ;;
+    ""|--cohesion|--twelve-pool|--guard-expansion) ;;
     *) exit 2 ;;
 esac
 mkdir "$scratch/host" "$scratch/guest"
@@ -106,6 +107,7 @@ def validate(
     guest_archive_policy=None,
     host_twelve_pool=False,
     host_batch_waves=False,
+    guard_expansion=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -127,6 +129,10 @@ def validate(
         batching = mode == "host" and host_batch_waves
         if batching or (isinstance(report, dict) and "batch_waves" in report):
             expected["batch_waves"] = batching
+        if guard_expansion or (
+            isinstance(report, dict) and "guard_expansion" in report
+        ):
+            expected["guard_expansion"] = mode == "host" and guard_expansion
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
         if isinstance(report, dict) and "auto_opening" in report:
@@ -195,10 +201,31 @@ def run_duel(
     guest_archive_policy=None,
     host_twelve_pool=False,
     host_batch_waves=False,
+    guard_expansion=False,
+    raid=None,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if (
-        type(host_twelve_pool) is not bool
+        type(guard_expansion) is not bool
+        or (
+            guard_expansion
+            and (not expand or cohesion or host_cohesion or host_twelve_pool)
+        )
+        or (
+            raid is not None
+            and (
+                guest_binary is None
+                or host_race != "Protoss"
+                or guest_race != "Terran"
+                or study_from != 4
+                or not gas
+                or not expand
+                or host_cohesion
+                or cohesion
+                or replay is None
+            )
+        )
+        or type(host_twelve_pool) is not bool
         or type(host_batch_waves) is not bool
         or (host_batch_waves and not host_twelve_pool)
         or (
@@ -287,6 +314,19 @@ def run_duel(
     else:
         guest_mount = []
         guest_command = "/matchplay"
+    if raid is not None:
+        raid = Path(raid).resolve()
+        if (
+            guest == binary
+            or not raid.is_file()
+            or not raid.is_relative_to(arena)
+            or ":" in str(raid)
+        ):
+            raise ValueError(
+                "expected a distinct raider executable and a local raid file"
+            )
+        raid_digest = sha256(raid)
+        guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
     host_option = ""
     if host_batch_waves:
@@ -295,6 +335,8 @@ def run_duel(
         host_option = "--twelve-pool"
     elif host_cohesion:
         host_option = "--cohesion"
+    elif guard_expansion:
+        host_option = "--guard-expansion"
     command = [
         "podman",
         "run",
@@ -334,9 +376,34 @@ def run_duel(
     ]
     with replay_capture(command, replay, arena) as capture:
         try:
-            result = subprocess.run(
-                command, check=True, timeout=timeout, stdout=subprocess.PIPE, text=True
-            )
+            # Multiplayer can reverse the start locations even with a fixed
+            # requested seed. Only retry the guest's loop-zero anchor check.
+            for attempt in range(1, 9):
+                try:
+                    result = subprocess.run(
+                        command,
+                        check=True,
+                        timeout=timeout,
+                        stdout=subprocess.PIPE,
+                        text=True,
+                        **({"stderr": subprocess.PIPE} if raid is not None else {}),
+                    )
+                    break
+                except subprocess.CalledProcessError as exc:
+                    if raid is None:
+                        raise
+                    error = exc.stderr or ""
+                    if (
+                        attempt == 8
+                        or 'Error: "raid home differs from the unique opponent map start"'
+                        not in error.splitlines()
+                    ):
+                        print(error, file=sys.stderr)
+                        raise
+                    print(
+                        f"Discarded reversed raid start {attempt} before play",
+                        file=sys.stderr,
+                    )
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
                 subprocess.run(
@@ -362,6 +429,7 @@ def run_duel(
             guest_archive_policy,
             host_twelve_pool,
             host_batch_waves,
+            guard_expansion,
         )
         if (
             sha256(guest) != guest_digest
@@ -370,6 +438,25 @@ def run_duel(
             or (archive_entry is not None and sha256(archive_entry) != launcher_digest)
         ):
             raise ValueError("frozen binary or map changed during the duel")
+        if raid is not None:
+            if sha256(raid) != raid_digest:
+                raise ValueError("raid file changed during the duel")
+            report["start_attempts"] = attempt
+            evidence = report["guest"].get("raid", {})
+            spec = json.loads(raid.read_text())
+            planned = sum(w["count"] for w in spec["waves"])
+            if (
+                not isinstance(evidence, dict)
+                or evidence.get("spawned") != planned
+                or evidence.get("observed") != planned
+                or evidence.get("focus") is not spec.get("focus", False)
+                or evidence.get("sentries") != 3
+                or type(evidence.get("issued")) is not int
+                or evidence["issued"] <= 0
+            ):
+                raise ValueError("missing guest raid evidence")
+            for side in ("host", "guest"):
+                report[side]["raid_sha256"] = raid_digest
         if report["host"].get("seed") != seed:
             raise ValueError("unexpected host seed")
         if capture:

@@ -151,6 +151,7 @@ pub fn play(
         twelve_pool: fixed_pool,
         auto_opening,
         finish_site,
+        guard_expansion,
         batch_waves,
         expand,
         neural,
@@ -175,7 +176,11 @@ pub fn play(
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
+    if reserve && guard_expansion {
+        return Err("choose one reserve assignment".into());
+    }
     operations.reserve = reserve;
+    operations.guard_expansion = guard_expansion;
     let mut observer = (shadow_models || reinforce_models)
         .then(strategy::Predictor::load)
         .transpose()?;
@@ -507,6 +512,9 @@ pub fn play(
             "reinforce_models"
         }] = json!(true);
         report["strategy"] = serde_json::Value::Array(strategy_rows);
+    }
+    if guard_expansion {
+        report["guard_expansion"] = json!(true);
     }
     if finish_site {
         report["finish_site"] = json!(true);

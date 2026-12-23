@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-nine current Rust functions whose syntax is shared with Rattle
+extracts thirty current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -208,6 +208,8 @@ caller supplied those facts. It does not check movement distance or timing.
 Two more check the conditions for choosing an automatic 12 Pool and
 for keeping a group on its current objective. They assume the declared
 opponent race, group support and damage estimates are correct.
+The expansion guard contract permits a rally order only for a capable,
+idle unit outside local combat that has yet to arrive at the rally point.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -298,6 +300,55 @@ This guest is for local, stepped games. It requires an explicit race and
 caps, accepts loopback ladder addresses and ignores opponent metadata.
 An AI Arena entry still needs a profile, its policy and budgets, a tested
 archive launcher and all existing release checks.
+
+### Test a reserve against a recorded Reaper attack
+
+Use a defender's player-vision capture, with observations every four loops
+from game start. The miner records each visible enemy Reaper tag once and
+rotates its first position around the natural using the line from the main
+to the natural. Supply both Nexus positions in the target SC2 map's raw
+coordinates. Check the sidecar for distant scouts and implausible spawns.
+Earlier arrivals, health, cooldowns, terrain access and subsequent player
+orders cannot be recovered from those first sightings.
+
+For the lower left start on Ley Lines AIE v3, use the following from the
+repository root. Set `CAPTURE` to the observation directory. Build
+`matchplay` and `raider` for the same Linux container and freeze both in
+`RUN` under the local arena. Use fresh output paths for every run.
+
+```sh
+python3 -B tools/eval-loop/raid_waves.py "$CAPTURE" "$RUN/reapers.json" \
+    --end 6000 --home 42.5 40.5 --natural 40.5 69.5
+python3 -B tools/eval-loop/raid_defense_drill.py "$RUN/reapers.json" \
+    "$RUN/matchplay" "$RUN/defense" --raider "$RUN/raider" \
+    --seed 789 --caps 540 260 900 --limit 6800
+python3 -B tools/eval-loop/raid_defense_review.py \
+    "$RUN/defense/control.json" "$RUN/defense/candidate.json"
+```
+
+The host plays its gas expansion. The candidate also uses
+`--guard-expansion`. As the army departs, the operations layer reserves
+idle mobile ground attackers with at least four tiles of range until
+the reserve reaches the departure supply threshold. It stages them on
+the enemy side of the natural. Local combat still controls engaged units.
+The reserve leaves opening Zealots available for attack. It commits before
+contact and has no access to the raid script. Supply placement now uses
+the same stable, completed town hall as production placement.
+
+The local guest adds three stationary Siege Tanks at its own base to keep
+the drill running. It creates Reapers with debug commands and orders them
+toward the natural. Add `--focus` to prioritize reachable Pylons, Nexuses
+and Probes in that order. The guest has no normal production or economy.
+Review Probe and Nexus losses, defender presence and collection through
+the same loop. Global trades include losses to the tanks. A held base does
+not establish a win. Omit `--raider` and use the `siege` host binary to
+let SC2's computer control the spawned units. Check for actual contact.
+
+The launcher discards reversed starts at loop zero for up to eight attempts
+per arm. Check the recorded lobby seeds, the first changed order, observation
+drift, site contact and the cutoff before attributing an outcome to the
+guard. Treat different lobbies as independent runs. The guest and reserve
+are local experiments and are disabled on the ladder.
 
 ### Reproduce an attack on a base
 

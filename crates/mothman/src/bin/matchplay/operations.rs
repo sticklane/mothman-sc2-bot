@@ -14,6 +14,8 @@ use std::{
 
 #[path = "operations/cohesion.rs"]
 mod cohesion;
+#[path = "operations/guard.rs"]
+mod guard;
 #[path = "operations/objective.rs"]
 pub(super) mod objective;
 
@@ -36,6 +38,7 @@ struct Structure {
 pub struct Operations {
     pub(super) recall: bool,
     pub(super) reserve: bool,
+    pub(super) guard_expansion: bool,
     guards: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
@@ -357,6 +360,8 @@ impl Operations {
         }
         if self.reserve {
             self.hold_reserve(&mut force, data);
+        } else if self.guard_expansion {
+            self.stage_guards(world, data, map, &mut force, &visible, external);
         }
         if let Some((kind, required_halves, earliest_tick)) = self.wave {
             force.retain(|u| u.kind == kind);
@@ -647,6 +652,70 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn expansion_reserve_stages_free_units_and_leaves_local_and_queued_orders_intact() {
+        let (mut w, mut d, map) = fixture();
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        let mut ops = Operations {
+            guard_expansion: true,
+            ..Default::default()
+        };
+        let mut external = Vec::new();
+        let mut hall = unit(9, 18, 8., 7.);
+        hall.progress = 0.5;
+        w.allies.insert(9, hall);
+        let queued = Order {
+            ability: ATTACK,
+            target: 101,
+            point: None,
+        };
+        w.allies.get_mut(&2).unwrap().orders = vec![queued.clone(), queued];
+        ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
+        assert_eq!(ops.guards, BTreeSet::from([3, 4, 5]));
+        assert!(route_for(&external, 2).is_none());
+        let point = route_for(&external, 3).unwrap();
+        assert!(distance(point, (8., 7.)) <= ARRIVAL_RADIUS + 0.01);
+        assert!(distance(point, (14., 14.)) < distance((8., 7.), (14., 14.)));
+        external.clear();
+        w.enemies.insert(101, unit(101, 48, 3., 4.));
+        ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
+        assert!(external.is_empty());
+        w.enemies.clear();
+        w.allies.remove(&9);
+        ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
+        assert!(ops.guards.is_empty());
+        assert_eq!(route_for(&external, 3), Some((14., 14.)));
+    }
+
+    #[test]
+    fn expansion_guard_preserves_the_opening_melee_attack() {
+        let (mut w, mut d, map) = fixture();
+        w.allies.insert(9, unit(9, 18, 8., 7.));
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        d.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.,
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        for tag in 2..=3 {
+            w.allies.get_mut(&tag).unwrap().kind = 73;
+        }
+        let mut ops = Operations {
+            guard_expansion: true,
+            ..Default::default()
+        };
+        let mut external = Vec::new();
+        ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
+        assert_eq!(ops.guards, BTreeSet::from([4, 5]));
+        for tag in 2..=3 {
+            assert_eq!(route_for(&external, tag), Some((14., 14.)));
+        }
     }
 
     fn finish_fixture() -> (World, UnitData, Vec<Group>) {

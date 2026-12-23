@@ -35,6 +35,7 @@ pub(super) struct Launch {
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub auto_opening: bool,
+    pub guard_expansion: bool,
     pub finish_site: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -115,6 +116,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
             auto_opening: opts.auto_opening,
+            guard_expansion: opts.guard_expansion,
             finish_site: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -143,6 +145,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let guard_expansion = flag("--guard-expansion");
     let finish_site = flag("--finish-site");
     let batch_waves = flag("--batch-waves");
     let twelve_pool = flag("--twelve-pool");
@@ -194,12 +197,15 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
+    if guard_expansion && (!expand || twelve_pool) {
+        return Err("expansion guards require a standard expanding opening".into());
     }
     let seed = seed.parse::<u32>()?;
     let limit = limit.parse::<u32>()?;
@@ -232,6 +238,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         twelve_pool,
         auto_opening: false,
         finish_site,
+        guard_expansion,
         batch_waves,
         study_start,
         directive,

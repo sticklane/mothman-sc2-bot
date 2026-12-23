@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations/guard.rs",
+        "stage_guard",
+        "not (not idle || fighting || not capable || arrived)",
+    ),
+    (
         "bin/matchplay/operations/objective.rs",
         "maintain_attack",
         "not (not supported || not workers || unsupported || not viable)",

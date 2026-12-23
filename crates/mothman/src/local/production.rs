@@ -139,12 +139,7 @@ impl FirstSupply {
         if race == WorkerRace::Zerg {
             return Ok(Some(SupplyTarget::Larva));
         }
-        let Some(hall) = world
-            .allies
-            .values()
-            .filter(|u| matches!(u.kind, 18 | 59) && u.progress >= 1. && u.health > 0. && !u.flying)
-            .min_by_key(|u| u.tag)
-        else {
+        let Some(hall) = super::building::home_hall(world) else {
             return Ok(None);
         };
         let request = SiteRequest {
@@ -172,11 +167,11 @@ impl FirstSupply {
         if race == WorkerRace::Zerg {
             return Ok(Some(SupplyTarget::Larva));
         }
-        let hall = world
-            .allies
-            .values()
-            .find(|u| matches!(u.kind, 18 | 59))
-            .ok_or("missing starting hall")?;
+        // Share the completed base selection with sheltered placement.
+        // Hash iteration can otherwise send identical builds to different bases.
+        let Some(hall) = super::building::home_hall(world) else {
+            return Ok(None);
+        };
         let Some(builder) = supply.producer_tags().min_by(|a, b| {
             let distance = |tag: &ProducerTag| {
                 let unit = &world.allies[&tag.0];
@@ -383,6 +378,31 @@ impl PurchasePlan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supply_placement_uses_a_stable_completed_hall_after_expanding() {
+        for order in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+            let mut w = World::default();
+            for tag in order {
+                w.allies.insert(
+                    tag,
+                    Unit {
+                        tag,
+                        kind: 59,
+                        progress: if tag == 1 { 0.5 } else { 1. },
+                        health: 1000.,
+                        x: tag as f32,
+                        y: 9.,
+                        ..Default::default()
+                    },
+                );
+            }
+            w.dead_units.push(2);
+            assert_eq!(super::super::building::home_hall(&w).unwrap().tag, 3);
+            w.dead_units.push(3);
+            assert_eq!(super::super::building::home_hall(&w).unwrap().tag, 4);
+        }
+    }
     #[test]
     fn research_receipts_require_the_selected_producer_and_charge_once() {
         let pool = ProductionSlot {

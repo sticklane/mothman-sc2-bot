@@ -18,6 +18,7 @@ pub struct Options {
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub auto_opening: bool,
+    pub guard_expansion: bool,
     pub batch_waves: bool,
     pub intercept: bool,
 }
@@ -73,7 +74,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 value(&mut args, flag)?;
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
-            | "--auto-opening" | "--intercept" => {}
+            | "--guard-expansion" | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -115,6 +116,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "automatic XC opening requires Random, gas and expansion without a fixed policy".into(),
         );
     }
+    let guard_expansion = seen.contains("--guard-expansion");
+    if guard_expansion
+        && (host.is_none()
+            || !seen.contains("--expand")
+            || twelve_pool
+            || auto_opening
+            || seen.contains("--cohesion"))
+    {
+        return Err("expansion guards require a standard expanding local host".into());
+    }
     let batch_waves = seen.contains("--batch-waves");
     if batch_waves && !twelve_pool {
         return Err("--batch-waves requires --twelve-pool".into());
@@ -129,6 +140,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(Options {
         auto_opening,
+        guard_expansion,
         twelve_pool,
         batch_waves,
         port,
@@ -180,6 +192,16 @@ mod tests {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
     }
 
+    #[test]
+    fn expansion_reserve_is_restricted_to_the_local_host() {
+        let mut args = BASE.to_vec();
+        args.extend(["--guard-expansion", "--expand"]);
+        assert!(opts(&args).is_err());
+        args.extend(["--host", "Map.SC2Map", "--seed", "817"]);
+        assert!(opts(&args).unwrap().guard_expansion);
+        args.push("--cohesion");
+        assert!(opts(&args).is_err());
+    }
     #[test]
     fn only_enable_the_pool_with_its_required_producers() {
         let mut args = BASE.to_vec();

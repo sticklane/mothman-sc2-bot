@@ -11,6 +11,12 @@ from pathlib import Path
 _NATIVE_EXPERIMENTS = {
     "native_archive_smoke.py",
     "native_duel.py",
+    "raid_defense_drill.py",
+    "raid_defense_review.py",
+    "raid_waves.py",
+    "test_raid_defense_drill.py",
+    "test_raid_defense_review.py",
+    "test_raid_waves.py",
     "native_match.py",
     "objective_capture.py",
     "test_objective_capture.py",

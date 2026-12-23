@@ -96,6 +96,7 @@ def run_match(
     yield_ground=False,
     break_chase=False,
     finish_site=False,
+    guard_expansion=False,
     at_opponent=False,
 ):
     model_modes = {
@@ -111,6 +112,12 @@ def run_match(
     model_flag, model_dir = selected[0] if selected else (None, None)
     if reinforce_models is not None and not twelve_pool:
         raise ValueError("--reinforce-models requires --twelve-pool")
+    if type(guard_expansion) is not bool or (
+        guard_expansion and (not expand or twelve_pool or reserve)
+    ):
+        raise ValueError(
+            "expansion guards require expansion without 12 Pool or another reserve"
+        )
     if type(finish_site) is not bool:
         raise ValueError("finish_site requires a boolean")
     policies = (
@@ -239,6 +246,7 @@ def run_match(
         *(["--twelve-pool"] if twelve_pool else []),
         *(["--batch-waves"] if batch_waves else []),
         *(["--finish-site"] if finish_site else []),
+        *(["--guard-expansion"] if guard_expansion else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -313,6 +321,7 @@ def run_match(
             ("yield_ground", yield_ground),
             ("break_chase", break_chase),
             ("finish_site", finish_site),
+            ("guard_expansion", guard_expansion),
         ):
             if value or key in report:
                 expected[key] = value
@@ -443,6 +452,11 @@ def main():
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
     parser.add_argument(
+        "--guard-expansion",
+        action="store_true",
+        help="Stage a reserve at the expansion",
+    )
+    parser.add_argument(
         "--finish-site",
         action="store_true",
         help="Keep supported attacks on an exposed town hall during worker contact",
@@ -497,6 +511,7 @@ def main():
             yield_ground=args.yield_ground,
             break_chase=args.break_chase,
             finish_site=args.finish_site,
+            guard_expansion=args.guard_expansion,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

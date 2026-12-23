@@ -202,7 +202,7 @@ class NativeDuelTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "host report"):
                         run_duel(binary, map_path, **options)
 
-    def test_shell_passes_batch_waves_only_to_host(self):
+    def test_shell_passes_local_policy_only_to_host(self):
         with TemporaryDirectory() as root:
             binary, _ = self.files(root)
             binary.write_text(
@@ -251,6 +251,12 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(guest[-2:], ["--gas", "--expand"])
             self.assertNotIn("--twelve-pool", guest)
             self.assertNotIn("--batch-waves", guest)
+            (Path(root) / "joined").unlink()
+            command[-4] = "--guard-expansion"
+            result = subprocess.run(command, check=True, **run_options)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertIn("--guard-expansion", host)
+            self.assertNotIn("--guard-expansion", guest)
             (Path(root) / "joined").unlink()
             command[-4:-2] = ["", "1024"]
             result = subprocess.run(command, check=True, **run_options)
@@ -341,6 +347,201 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(result["replay_sha256"], result["guest"]["replay_sha256"])
             with self.assertRaises(FileExistsError):
                 run_duel(binary, map_path, replay=replay)
+
+    def test_local_raid_mounts_frozen_inputs_and_checks_host_guard(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            host, guest = self.raid_reports()
+            raid, replay = options["raid"], options["replay"]
+
+            def launch(command, **kwargs):
+                self.assertIn(f"{raid}:/raid.json:ro", command)
+                self.assertIn(f"{options['guest_binary']}:/guest:ro", command)
+                shell_args = command[command.index(RUN_DUEL) + 2 :]
+                self.assertEqual(
+                    shell_args[4:8], ["Terran", "/guest", "--guard-expansion", ""]
+                )
+                self.assertEqual(shell_args[-2:], ["--study-from", "4"])
+                mount = next(arg for arg in command if arg.endswith(":/captures:rw"))
+                (Path(mount.split(":")[0]) / "match.SC2Replay").write_bytes(b"MPQtest")
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=lines(host, guest)
+                )
+
+            with patch("native_duel.subprocess.run", side_effect=launch) as execute:
+                output = run_duel(binary, map_path, **options)
+                self.assertEqual(replay.read_bytes(), b"MPQtest")
+                self.assertEqual(output["guest"]["raid"], guest["raid"])
+                self.assertEqual(
+                    output["host"]["raid_sha256"], output["guest"]["raid_sha256"]
+                )
+                self.assertEqual(len(output["host"]["raid_sha256"]), 64)
+                self.assertTrue(output["host"]["guard_expansion"])
+                replay.unlink()
+                host["guard_expansion"] = False
+                with self.assertRaisesRegex(ValueError, "host report"):
+                    run_duel(binary, map_path, **options)
+                self.assertFalse(replay.exists())
+                host["guard_expansion"] = True
+                guest["guard_expansion"] = True
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **options)
+                self.assertFalse(replay.exists())
+                self.assertEqual(execute.call_count, 3)
+
+    def test_retry_only_the_guest_start_mismatch(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            mismatch = subprocess.CalledProcessError(
+                1,
+                "podman",
+                stderr='Error: "raid home differs from the unique opponent map start"\n',
+            )
+            failure = subprocess.CalledProcessError(
+                1, "podman", stderr="missing raid data"
+            )
+            with (
+                patch(
+                    "native_duel.subprocess.run", side_effect=[mismatch, failure]
+                ) as launch,
+                self.assertRaises(subprocess.CalledProcessError) as err,
+                patch("sys.stderr"),
+            ):
+                run_duel(binary, map_path, **options)
+            self.assertIs(err.exception, failure)
+            self.assertEqual(launch.call_count, 2)
+            self.assertFalse(options["replay"].exists())
+            with (
+                patch("native_duel.subprocess.run", side_effect=mismatch) as launch,
+                self.assertRaises(subprocess.CalledProcessError),
+                patch("sys.stderr"),
+            ):
+                run_duel(binary, map_path, **options)
+            self.assertEqual(launch.call_count, 8)
+
+    def test_local_raid_rejects_invalid_settings_before_launch(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            outside = map_path.parent.parent.parent / "outside-raid.json"
+            outside.write_text(options["raid"].read_text())
+            with patch("native_duel.subprocess.run") as execute:
+                for invalid in (
+                    {"raid": outside},
+                    {"raid": binary.with_name("missing.json")},
+                    {"guest_binary": binary},
+                    {"guest_binary": None},
+                    {"host_race": "Zerg"},
+                    {"guest_race": "Protoss"},
+                    {"study_from": 8},
+                    {"gas": False},
+                    {"expand": False},
+                    {"replay": None},
+                    {"cohesion": True},
+                    {"host_cohesion": True},
+                    {"guard_expansion": 1},
+                ):
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        run_duel(binary, map_path, **(options | invalid))
+                execute.assert_not_called()
+
+    def test_local_raid_rejects_missing_evidence_or_changed_spec(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            host, guest = self.raid_reports()
+            with patch("native_duel.subprocess.run") as execute:
+                for bad in (
+                    {},
+                    guest["raid"] | {"issued": 0},
+                    guest["raid"] | {"observed": 1},
+                    guest["raid"] | {"focus": True},
+                    guest["raid"] | {"sentries": 2},
+                    {"spawned": 1, "issued": 1},
+                ):
+                    execute.return_value.stdout = lines(host, guest | {"raid": bad})
+                    with (
+                        self.subTest(bad=bad),
+                        self.assertRaisesRegex(ValueError, "raid evidence"),
+                    ):
+                        run_duel(binary, map_path, **options)
+                self.assertFalse(options["replay"].exists())
+
+            def change_spec(command, **kwargs):
+                options["raid"].write_text('{"waves": [{"count": 3}]}')
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=lines(host, guest)
+                )
+
+            with (
+                patch("native_duel.subprocess.run", side_effect=change_spec),
+                self.assertRaisesRegex(ValueError, "raid file changed"),
+            ):
+                run_duel(binary, map_path, **options)
+            self.assertFalse(options["replay"].exists())
+
+    @staticmethod
+    def raid_reports():
+        host, guest = reports()
+        common = {"gas": True, "expand": True, "cohesion": False, "study": {"start": 4}}
+        host.update(requested="Protoss", race="Protoss", guard_expansion=True, **common)
+        guest.update(
+            requested="Terran",
+            race="Terran",
+            guard_expansion=False,
+            **common,
+            raid={
+                "spawned": 2,
+                "observed": 2,
+                "focus": False,
+                "sentries": 3,
+                "issued": 4,
+            },
+        )
+        return host, guest
+
+    @classmethod
+    def raid_files(cls, directory):
+        root = directory / "arena"
+        maps = root / "maps"
+        maps.mkdir(parents=True)
+        binary, map_path = cls.files(maps)
+        guest = root / "raider"
+        guest.write_text("scripted fixture")
+        guest.chmod(0o700)
+        raid = root / "raid.json"
+        raid.write_text(
+            json.dumps(
+                {
+                    "home": [20, 20],
+                    "natural": [40, 40],
+                    "waves": [
+                        {
+                            "tick": 8,
+                            "dx": 5,
+                            "dy": 7,
+                            "count": 2,
+                            "kind": 49,
+                            "ally": False,
+                        }
+                    ],
+                    "focus": False,
+                }
+            )
+        )
+        return (
+            binary,
+            map_path,
+            {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "study_from": 4,
+                "guard_expansion": True,
+                "guest_binary": guest,
+                "raid": raid,
+                "replay": root / "duel.SC2Replay",
+            },
+        )
 
     def test_replay_checks_both_sides_and_reports_the_actual_lobby_seed(self):
         host, guest = reports()
