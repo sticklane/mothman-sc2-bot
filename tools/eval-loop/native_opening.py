@@ -15,7 +15,7 @@ SC2 = f"{SC2_HOME}/Versions/Base75689/SC2_x64"
 PORT = "5001"
 BINARY = "/opening"
 DEFAULT_ALTERNATIVE = "assess"
-STUDY_ALTERNATIVES = (DEFAULT_ALTERNATIVE, "skirmish", "reinforce", "passive")
+STUDY_ALTERNATIVES = (DEFAULT_ALTERNATIVE, "skirmish", "reinforce", "passive", "split-fire")
 RUN_OPENING = """
 set -eu
 scratch=$(mktemp -d)

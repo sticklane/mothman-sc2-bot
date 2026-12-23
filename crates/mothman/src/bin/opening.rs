@@ -79,11 +79,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if !matches!(
         policy,
-        "defend" | "withdraw" | "volley-exit" | "passive" | "assess" | "skirmish" | "reinforce"
+        "defend"
+            | "withdraw"
+            | "volley-exit"
+            | "passive"
+            | "assess"
+            | "skirmish"
+            | "reinforce"
+            | "split-fire"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
         || alternative.is_some_and(|mode| {
-            study.is_none() || !matches!(mode, "assess" | "skirmish" | "reinforce" | "passive")
+            study.is_none()
+                || !matches!(
+                    mode,
+                    "assess" | "skirmish" | "reinforce" | "passive" | "split-fire"
+                )
         })
         || (recover_workers && !first_supply)
         || horizon > if first_supply { 1800 } else { 560 }
@@ -427,8 +438,9 @@ fn run(
         }
         let directives: Vec<_> = planned
             .iter()
-            .filter(|g| pressure.affects(&g.tags))
+            .filter(|g| policy == "split-fire" || pressure.affects(&g.tags))
             .filter_map(|group| match policy {
+                "split-fire" => Some((group.id, Directive::SplitFire)),
                 "skirmish" => Some((group.id, Directive::Yield)),
                 "reinforce" => Some((group.id, Directive::Reinforce)),
                 _ => None,

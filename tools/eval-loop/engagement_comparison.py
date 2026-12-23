@@ -13,7 +13,10 @@ CATEGORIES = ("none", "army", "economy", "technology", "upgrade")
 VITALS = ("life", "shields", "energy")
 SCORE_GROUPS = {
     **dict.fromkeys(
-        ("killed_minerals", "killed_vespene", "lost_minerals", "lost_vespene"),
+        (
+            "killed_minerals", "killed_vespene", "lost_minerals", "lost_vespene",
+            "friendly_fire_minerals", "friendly_fire_vespene",
+        ),
         CATEGORIES,
     ),
     **dict.fromkeys(("total_damage_dealt", "total_damage_taken"), VITALS),

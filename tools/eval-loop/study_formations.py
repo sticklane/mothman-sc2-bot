@@ -163,7 +163,7 @@ def batch(run, binary, map_path, selected, config, timeout):
     return response, results
 
 
-def net_trade(score):
+def net_trade(score, *, include_friendly_fire=False):
     """Change in kills minus losses, weighting gas and minerals equally."""
     total = 0
     for resource in ("minerals", "vespene"):
@@ -171,6 +171,13 @@ def net_trade(score):
         lost = score.get(f"lost_{resource}")
         if not killed or not lost or killed.keys() != lost.keys():
             return None
+        if include_friendly_fire:
+            friendly = score.get(f"friendly_fire_{resource}")
+            if not friendly or friendly.keys() != killed.keys():
+                return None
+            if any(value is None for value in friendly.values()):
+                return None
+            total -= sum(friendly.values())
         for category in killed:
             if killed[category] is None or lost[category] is None:
                 return None
@@ -180,9 +187,12 @@ def net_trade(score):
 
 def aggregate(records, alternative=DEFAULT_ALTERNATIVE):
     def collect(values):
-        if isinstance(values[0], dict):
-            return {key: collect([row[key] for row in values]) for key in values[0]}
         known = [value for value in values if value is not None]
+        if known and isinstance(known[0], dict):
+            # A resumed study can contain cached rows from before a counter
+            # was decoded. Preserve missing observations in either order.
+            keys = dict.fromkeys(key for row in known for key in row)
+            return {key: collect([row.get(key) for row in known]) for key in keys}
         return {
             "n": len(known),
             "sum": sum(known) if known else None,
@@ -203,6 +213,9 @@ def aggregate(records, alternative=DEFAULT_ALTERNATIVE):
         ),
         "deltas": {
             "net_trade": collect([net_trade(pair["score"]) for pair in pairs]),
+            "net_trade_including_friendly_fire": collect([
+                net_trade(pair["score"], include_friendly_fire=True) for pair in pairs
+            ]),
             "score": collect([pair["score"] for pair in pairs]),
             "totals": collect([pair["totals"] for pair in pairs]),
         },

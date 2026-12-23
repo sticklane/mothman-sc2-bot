@@ -1,6 +1,7 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
 mod skirmish;
+mod split_fire;
 use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units};
 use crate::tactics::{already_attacking, recovering};
@@ -34,6 +35,7 @@ pub enum Directive {
     Hold,
     Yield,
     Reinforce,
+    SplitFire,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -112,9 +114,25 @@ pub(crate) fn plan_frame(
         }
     }
 
-    while let Some((enemy, ready)) = focus(data, &enemies, &shooters) {
-        let tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
-        if !already_attacking(world, &tags, enemy.tag) {
+    let split_fire = directive == Directive::SplitFire;
+    let mut assigned_targets = BTreeSet::new();
+    while let Some((enemy, mut ready)) = focus(
+        data,
+        enemies
+            .iter()
+            .copied()
+            .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
+        &shooters,
+    ) {
+        if split_fire {
+            split_fire::limit_volley(data, enemy, &mut ready);
+            assigned_targets.insert(enemy.tag);
+        }
+        let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
+        if split_fire {
+            tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
+        }
+        if !tags.is_empty() && (split_fire || !already_attacking(world, &tags, enemy.tag)) {
             proposals.push(Proposal {
                 tags,
                 order: Order {
@@ -137,12 +155,33 @@ pub(crate) fn plan_frame(
             proposals.push(proposal);
         }
     }
-    if let Some(volley) = opening_volley(data, map, &enemies, &shooters, &hazards) {
+    let followup_enemies = if split_fire {
+        // Keep in-range shooters on their current orders if every available
+        // target in reach has already been assigned a volley.
+        shooters.retain(|(unit, kind)| {
+            !enemies
+                .iter()
+                .any(|enemy| targetable(enemy) && in_reach(unit, kind, enemy))
+        });
+        enemies
+            .iter()
+            .copied()
+            .filter(|enemy| !assigned_targets.contains(&enemy.tag))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let attack_enemies = if split_fire {
+        &followup_enemies
+    } else {
+        &enemies
+    };
+    if let Some(volley) = opening_volley(data, map, attack_enemies, &shooters, &hazards) {
         shooters.retain(|(unit, _)| !volley.tags.contains(&unit.tag));
         proposals.push(volley);
     }
     if !shooters.is_empty() {
-        let threats = worker_threats(frame, data, &enemies);
+        let threats = worker_threats(frame, data, attack_enemies);
         for (unit, kind) in shooters {
             if let Some(point) =
                 pursue_worker_threat(world, data, map, unit, kind, &threats, &hazards)
@@ -332,12 +371,11 @@ fn pursue_worker_threat(
 
 fn focus<'a>(
     data: &UnitData,
-    enemies: &[&'a Unit],
+    enemies: impl Iterator<Item = &'a Unit>,
     shooters: &[(&'a Unit, &UnitType)],
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
     enemies
-        .iter()
-        .filter_map(|&enemy| {
+        .filter_map(|enemy| {
             if !targetable(enemy) {
                 return None;
             }
@@ -378,7 +416,14 @@ fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
     let weapon = weapon_range(kind, enemy);
     let reach = f64::from(weapon + unit.radius + enemy.radius);
     let distance = distance_sq(xy(unit), xy(enemy));
-    weapon > 0.0 && distance <= reach * reach && (unit.kind != 32 || distance >= 4.0)
+    // A deployed tank needs two clear tiles between the collision circles.
+    // SC2 rejects closer attack commands with TargetIsTooClose.
+    let minimum = if unit.kind == 32 {
+        f64::from(2.0 + unit.radius + enemy.radius)
+    } else {
+        0.0
+    };
+    weapon > 0.0 && distance <= reach * reach && distance >= minimum * minimum
 }
 
 fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
@@ -639,4 +684,48 @@ fn direction(from: Point, to: Point) -> f64 {
 
 fn step((x, y): Point, angle: f64, stride: f64) -> Point {
     (x + stride * angle.cos(), y + stride * angle.sin())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siege_dead_zone_uses_both_radii_and_only_excludes_the_tank() {
+        let tank = Unit {
+            tag: 1,
+            kind: 32,
+            radius: 0.75,
+            ..Unit::default()
+        };
+        let marine = Unit {
+            tag: 2,
+            kind: 48,
+            radius: 0.375,
+            ..Unit::default()
+        };
+        let mut target = Unit {
+            tag: 3,
+            kind: 73,
+            radius: 0.5,
+            x: 3.24,
+            ..Unit::default()
+        };
+        let deployed = UnitType {
+            ground_range: 13.0,
+            ..UnitType::default()
+        };
+        let rifle = UnitType {
+            ground_range: 5.0,
+            ..UnitType::default()
+        };
+        let shooters = [(&tank, &deployed), (&marine, &rifle)];
+        let data = UnitData::default();
+        let (_, ready) = focus(&data, [&target].into_iter(), &shooters).unwrap();
+        assert_eq!(ready.iter().map(|u| u.tag).collect::<Vec<_>>(), [2]);
+        target.x = 3.25;
+        assert!(in_reach(&tank, &deployed, &target));
+        target.x = 14.26;
+        assert!(!in_reach(&tank, &deployed, &target));
+    }
 }

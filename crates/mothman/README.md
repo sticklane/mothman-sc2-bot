@@ -195,6 +195,14 @@ on stationary weapons and missing attack profiles. This estimate omits
 movement, healing, spells, upgrades, deaths during the exchange and
 the value of holding ground.
 
+The experimental `split-fire` policy directs an estimated lethal volley
+at each target, assigning remaining ready shooters to other targets. It
+prefers to keep current attacks and uses base armor, shields, weapon
+bonuses and hits per attack. Ambiguous weapon data leaves the usual focus
+group intact. Projectiles in flight, splash, healing, upgrades and orders
+that the scheduler might drop can all change the result. Compare actual
+admitted tags and deaths during the first exchange as well as final scores.
+
 Two optional policies reassess the fight each observation. `skirmish`
 permits a short step during reload if the group is losing and has just
 taken damage or lost a unit. It checks the path and preserves other work.
@@ -266,14 +274,48 @@ units. They cannot recover prior damage, orders, fog, tech or terrain
 from a tracker sample. Each batch reuses an SC2 connection and restarts
 the game with a fresh runtime for each policy. An incomplete visible
 roster fails the pair. Review the failed cases in `summary.json` before
-using any aggregate. The net trade delta compares resources killed minus
-resources lost under the alternative against defend. Alternatives are
-`assess` (default), `skirmish`, `reinforce` and `passive`. It counts a unit
-of gas and a mineral equally. Positive values favor the alternative. It omits the value of
-the position and excludes missing scores from the count. Rerunning
-the same command reuses saved results.
+using any aggregate. Choices are `assess` (default), `skirmish`,
+`reinforce`, `split-fire` and `passive`.
+
+Use `net_trade_including_friendly_fire` for new studies. It subtracts
+ordinary losses and friendly fire from enemy resources destroyed. SC2
+can record deaths from friendly fire separately. The original `net_trade`
+excludes those deaths and remains available for historical comparisons.
+Check the sample counts. A missing counter excludes that pair from the
+corresponding metric. Both deltas compare the alternative against defend,
+value gas and minerals equally and omit the value of holding ground.
+Positive values favor the alternative. Rerunning the same command reuses
+saved results.
 Use `--retry-errors` after correcting a transient problem. Pass a single
 fixture with `--formation FILE` to the opening drill to isolate a case.
+
+### Check the minimum range of a deployed tank
+
+SC2 can shift debug spawns to clear nearby obstacles. Inspect the initial
+coordinates in each saved batch for actual distances. A single tank and
+a stationary or in-range target isolate rejected attack orders. On game
+build 75689 these fixtures exposed `TargetIsTooClose` for commands that
+passed a two-tile center check. The controller now needs two clear tiles
+between the collision circles. Run this check with the same binary and
+environment as the replay study.
+
+```bash
+python3 -B - "$RUN/range" <<'PYTHON'
+from pathlib import Path
+import json, sys
+folder = Path(sys.argv[1])
+folder.mkdir(exist_ok=True)
+for kind in (32, 48):
+    for offset in (2.0, 2.5, 3.0, 3.125, 3.25, 3.5, 3.75):
+        key = f"range-{kind}-{int(offset * 1000)}"
+        trial = dict(key=key, tick=4, side=1, patch="4.10.0", matchup="TvT",
+                     units=[[1, 32, 0, 0], [2, kind, offset, 0]])
+        (folder / (key + ".json")).write_text(json.dumps(trial))
+PYTHON
+python3 -B tools/eval-loop/study_formations.py "$RUN/opening" "$RUN/range" "$RUN/ranges" \
+    --matchup TvT --caps 540 260 900 --seed 789 --fronts 1 --observe-until 304 \
+    --chunk-size 5 --jobs 3 --timeout 240 --alternative passive
+```
 
 ## Paired live defense
 

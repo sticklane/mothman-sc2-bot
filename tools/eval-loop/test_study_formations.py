@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from study_formations import MATCHUPS, net_trade, run_study, sha
+from study_formations import MATCHUPS, aggregate, net_trade, run_study, sha
 from test_engagement_comparison import trial
 
 
@@ -47,6 +47,13 @@ class StudyFormations(unittest.TestCase):
             "lost_vespene": {"army": 50},
         }
         self.assertEqual(net_trade(delta), -25)
+        self.assertIsNone(net_trade(delta, include_friendly_fire=True))
+        delta["friendly_fire_minerals"] = {"army": 100, "economy": 0}
+        delta["friendly_fire_vespene"] = {"army": -25}
+        self.assertEqual(net_trade(delta, include_friendly_fire=True), -100)
+        self.assertEqual(net_trade(delta), -25)
+        delta["friendly_fire_minerals"]["army"] = None
+        self.assertIsNone(net_trade(delta, include_friendly_fire=True))
         delta["lost_vespene"]["army"] = None
         self.assertIsNone(net_trade(delta))
         del delta["lost_vespene"]
@@ -95,6 +102,20 @@ class StudyFormations(unittest.TestCase):
             runner=runner,
             **opts,
         )
+
+    def test_legacy_friendly_fire_counters_remain_unknown_when_resuming(self):
+        records = self.study(self.runner())["trials"]
+        first, second, third = [
+            record["comparison"]["paired_deltas"][0]["score"] for record in records
+        ]
+        del first["friendly_fire_minerals"]
+        second["friendly_fire_minerals"]["army"] = 100
+        self.assertIsNone(third["friendly_fire_minerals"]["army"])
+        for rows in (records, records[::-1]):
+            deltas = aggregate(rows)["deltas"]
+            army = deltas["score"]["friendly_fire_minerals"]["army"]
+            self.assertEqual((army["sum"], army["n"]), (100, 1))
+            self.assertEqual(deltas["net_trade_including_friendly_fire"]["n"], 0)
 
     def test_matches_out_of_order_rows_and_reuses_frozen_successes(self):
         runner = self.runner()
@@ -230,10 +251,11 @@ class StudyFormations(unittest.TestCase):
         self.assertEqual(self.study(skirmish_runner, alternative="skirmish"), skirmish)
         self.assertEqual(default.call_count, 2)
         self.assertEqual(skirmish_runner.call_count, 2)
-        passive = self.study(fake, alternative="passive")
-        self.assertEqual(passive["errors"], 0)
-        pair = passive["trials"][0]["comparison"]["paired_deltas"][0]
-        self.assertEqual((pair["before"], pair["after"]), ("defend", "passive"))
+        for mode in ("passive", "split-fire"):
+            alternative = self.study(fake, alternative=mode)
+            self.assertEqual(alternative["errors"], 0)
+            pair = alternative["trials"][0]["comparison"]["paired_deltas"][0]
+            self.assertEqual((pair["before"], pair["after"]), ("defend", mode))
 
     def test_skirmish_rejects_assess_record_or_mislabeled_policy(self):
         def fake(binary, *args, study, **kwargs):

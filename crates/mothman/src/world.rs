@@ -98,6 +98,8 @@ pub struct PlayerScore {
     pub killed_vespene: Option<CategoryScore>,
     pub lost_minerals: Option<CategoryScore>,
     pub lost_vespene: Option<CategoryScore>,
+    pub friendly_fire_minerals: Option<CategoryScore>,
+    pub friendly_fire_vespene: Option<CategoryScore>,
     pub total_damage_dealt: Option<VitalScore>,
     pub total_damage_taken: Option<VitalScore>,
 }
@@ -153,6 +155,8 @@ impl PlayerScore {
             killed_vespene: details.killed_vespene.map(Into::into),
             lost_minerals: details.lost_minerals.map(Into::into),
             lost_vespene: details.lost_vespene.map(Into::into),
+            friendly_fire_minerals: details.friendly_fire_minerals.map(Into::into),
+            friendly_fire_vespene: details.friendly_fire_vespene.map(Into::into),
             total_damage_dealt: details.total_damage_dealt.map(Into::into),
             total_damage_taken: details.total_damage_taken.map(Into::into),
         }

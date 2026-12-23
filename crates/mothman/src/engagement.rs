@@ -73,8 +73,8 @@ pub fn released(prior: bool, selected: bool, admitted: bool, accepted: bool) -> 
     prior || (selected && admitted && accepted)
 }
 
-fn rates(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
-    if weapon.speed <= 0. || weapon.attacks == 0 || weapon.damage <= 0. {
+pub(crate) fn damage_per_hit(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
+    if weapon.attacks == 0 || weapon.damage <= 0. {
         return None;
     }
     let damage = weapon.damage
@@ -84,9 +84,18 @@ fn rates(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
             .filter(|(kind, _)| target.attributes.contains(kind))
             .map(|(_, extra)| *extra)
             .sum::<f32>();
+    (damage.is_finite() && damage > 0. && target.armor.is_finite())
+        .then_some((damage, (damage - target.armor).max(0.5)))
+}
+
+fn rates(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
+    if weapon.speed <= 0. {
+        return None;
+    }
+    let (shield, life) = damage_per_hit(weapon, target)?;
     let frequency = weapon.attacks as f32 / weapon.speed;
-    let shield = frequency * damage;
-    let life = frequency * (damage - target.armor).max(0.5);
+    let shield = frequency * shield;
+    let life = frequency * life;
     (shield.is_finite() && life.is_finite() && shield > 0. && life > 0.).then_some((shield, life))
 }
 

@@ -1,0 +1,187 @@
+//! Cap immediate volleys when the observed target and weapon data support it.
+use super::{distance_sq, xy};
+use crate::{
+    engagement::damage_per_hit,
+    world::{Unit, UnitData},
+};
+
+pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&Unit>) {
+    let Some(victim) = data.units.get(&target.kind) else {
+        return;
+    };
+    if !target.health.is_finite() || target.health <= 0.0 || !target.shield.is_finite() {
+        return;
+    }
+
+    // Prefer actors whose current orders already point at this target.
+    shooters.sort_by_key(|unit| {
+        let attacking = unit
+            .orders
+            .first()
+            .is_some_and(|order| matches!(order.ability, 23 | 3674) && order.target == target.tag);
+        (!attacking, unit.tag)
+    });
+
+    let mut shield = target.shield.max(0.0);
+    let mut health = target.health;
+    for (index, unit) in shooters.iter().enumerate() {
+        let Some(kind) = data.units.get(&unit.kind) else {
+            return;
+        };
+        let mut weapons = kind.weapons.iter().filter(|weapon| {
+            let valid_target = match weapon.target_type {
+                1 => !target.flying,
+                2 => target.flying || target.kind == 4,
+                3 => true,
+                _ => false,
+            };
+            let reach = f64::from(weapon.range + unit.radius + target.radius);
+            valid_target && reach >= 0.0 && distance_sq(xy(unit), xy(target)) <= reach.powi(2)
+        });
+        let Some(weapon) = weapons.next() else {
+            return;
+        };
+        if weapons.next().is_some() {
+            return;
+        }
+        let Some((shield_damage, health_damage)) = damage_per_hit(weapon, victim) else {
+            return;
+        };
+        for _ in 0..weapon.attacks {
+            if shield >= shield_damage {
+                shield -= shield_damage;
+            } else if shield > 0.0 {
+                let armor = shield_damage - health_damage;
+                health -= (shield_damage - shield - armor).max(0.5);
+                shield = 0.0;
+            } else {
+                health -= health_damage;
+            }
+            if health <= 0.0 {
+                shooters.truncate(index + 1);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        defense::{Directive, plan, plan_frame},
+        perception::FramePerception,
+        world::{MapInfo, Order, UnitType, Weapon, World},
+    };
+
+    fn fixture() -> (World, UnitData, MapInfo) {
+        let mut world = World::default();
+        for tag in 1..=5 {
+            let enemy = tag >= 4;
+            let unit = Unit {
+                tag,
+                kind: if enemy { 49 } else { 74 },
+                x: if enemy { 6.0 } else { 4.0 },
+                y: 4.0,
+                health: if enemy { 9.0 } else { 80.0 },
+                ..Unit::default()
+            };
+            if enemy {
+                world.enemies.insert(tag, unit);
+            } else {
+                world.allies.insert(tag, unit);
+            }
+        }
+        let mut data = UnitData::default();
+        data.units.insert(
+            49,
+            UnitType {
+                ground_range: 5.0,
+                ..UnitType::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.0,
+                weapons: vec![Weapon {
+                    target_type: 1,
+                    damage: 10.0,
+                    attacks: 1,
+                    range: 6.0,
+                    speed: 1.0,
+                    ..Weapon::default()
+                }],
+                ..UnitType::default()
+            },
+        );
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        (world, data, MapInfo::decode(&raw).unwrap())
+    }
+
+    #[test]
+    fn caps_each_target_and_leaves_surplus_shooters_in_place() {
+        let (world, data, map) = fixture();
+        let tags = &[1, 2, 3];
+        let default = plan(&world, &data, &map, tags);
+        assert_eq!(default[0].tags, [1, 2, 3]);
+        let result = plan_frame(
+            &FramePerception::new(&world),
+            &data,
+            &map,
+            tags,
+            Directive::SplitFire,
+        );
+        let assignments: Vec<_> = result
+            .iter()
+            .map(|p| (p.order.target, p.tags.as_slice()))
+            .collect();
+        assert_eq!(assignments, [(4, [1].as_slice()), (5, [2].as_slice())]);
+    }
+
+    #[test]
+    fn keeps_existing_attacks_and_falls_back_when_damage_is_unknown() {
+        let (mut world, mut data, map) = fixture();
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 23,
+            target: 4,
+            point: None,
+        });
+        let tags = &[1, 2, 3];
+        let frame = FramePerception::new(&world);
+        let result = plan_frame(&frame, &data, &map, tags, Directive::SplitFire);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].order.target, 5);
+        assert_eq!(result[0].tags, [1]);
+
+        data.units.get_mut(&74).unwrap().weapons.clear();
+        let result = plan_frame(&frame, &data, &map, tags, Directive::SplitFire);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].order.target, 4);
+        assert_eq!(result[0].tags, [1, 2]);
+    }
+
+    #[test]
+    fn handles_multiple_hits_shield_overflow_armor_and_bonuses() {
+        let (mut world, mut data, _) = fixture();
+        let target = world.enemies.get_mut(&4).unwrap();
+        target.shield = 5.0;
+        target.health = 12.0;
+        let victim = data.units.get_mut(&49).unwrap();
+        victim.armor = 2.0;
+        victim.attributes = vec![1];
+        let weapon = &mut data.units.get_mut(&74).unwrap().weapons[0];
+        weapon.damage = 8.0;
+        weapon.attacks = 2;
+        let mut shooters: Vec<_> = [1, 2, 3].iter().map(|tag| &world.allies[tag]).collect();
+        limit_volley(&data, target, &mut shooters);
+        assert_eq!(shooters.len(), 2);
+
+        data.units.get_mut(&74).unwrap().weapons[0].bonuses = vec![(1, 3.0)];
+        limit_volley(&data, target, &mut shooters);
+        assert_eq!(shooters.len(), 1);
+    }
+}

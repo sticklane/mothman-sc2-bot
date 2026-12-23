@@ -27,6 +27,8 @@ fn score_preserves_perspective_and_missing_values() {
             "killed_vespene": {"none": null, "army": 32.0, "economy": null, "technology": null, "upgrade": null},
             "lost_minerals": {"none": null, "army": null, "economy": 50.0, "technology": null, "upgrade": null},
             "lost_vespene": {"none": null, "army": null, "economy": null, "technology": null, "upgrade": null},
+            "friendly_fire_minerals": null,
+            "friendly_fire_vespene": null,
             "total_damage_dealt": {"life": 32.75, "shields": 4.0, "energy": 0.0},
             "total_damage_taken": {"life": 12.0, "shields": null, "energy": 2.5}
         })

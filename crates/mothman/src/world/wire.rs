@@ -65,6 +65,10 @@ pub(super) struct ScoreDetails {
     pub lost_minerals: Option<CategoryScore>,
     #[prost(message, optional, tag = "17")]
     pub lost_vespene: Option<CategoryScore>,
+    #[prost(message, optional, tag = "18")]
+    pub friendly_fire_minerals: Option<CategoryScore>,
+    #[prost(message, optional, tag = "19")]
+    pub friendly_fire_vespene: Option<CategoryScore>,
     #[prost(message, optional, tag = "24")]
     pub total_damage_dealt: Option<VitalScore>,
     #[prost(message, optional, tag = "25")]
