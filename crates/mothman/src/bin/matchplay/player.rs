@@ -237,8 +237,11 @@ pub fn play(
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
-    let mut support =
-        mineral_support.then(|| MineralSupport::with_contact_assist(true).with_movement_buffer());
+    let mut support = if mineral_support {
+        MineralSupport::with_contact_assist(true).with_movement_buffer()
+    } else {
+        MineralSupport::line_defense()
+    };
     let mut previous: Option<Box<World>> = None;
     let mut stats = Stats::default();
     let mut first_pair = Vec::new();
@@ -499,7 +502,7 @@ pub fn play(
         )?;
         let (slots, mut external) = production::proposals(plan.as_ref())?;
         let active = study_start.is_none_or(|start| world.tick >= start);
-        if active && let Some(support) = &mut support {
+        if active {
             let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {
                 Pressure::between(before, &world)
             });
@@ -631,8 +634,7 @@ pub fn play(
                 {
                     stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
                 }
-                if let Some(support) = &mut support
-                    && result.accepted()
+                if result.accepted()
                     && origin.is_some_and(|o| o.source == SUPPORT)
                     && let Action::UnitCommand {
                         ability,
@@ -754,9 +756,7 @@ pub fn play(
             stats.record(world.tick, receipt);
         }
         setup(&mut game, &world, &data, &map)?;
-        if mineral_support {
-            previous = Some(world);
-        }
+        previous = Some(world);
         game.advance(4)?;
         expected += 4;
     };

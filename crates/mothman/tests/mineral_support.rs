@@ -407,3 +407,46 @@ fn a_short_assist_gives_the_miner_time_to_return_to_work() {
     w.allies.get_mut(&1).unwrap().orders = vec![order(GATHER, PATCH)];
     assert_eq!(support.plan(&w, &data, &[4], &p)[0].tags, [1]);
 }
+
+#[test]
+fn line_defense_mobilizes_nearby_miners_only_against_melee_at_the_line() {
+    let (mut world, mut data) = fixture();
+    let mut support = MineralSupport::line_defense();
+    let pressure = Pressure::default();
+    assert!(support.plan(&world, &data, &[], &pressure).is_empty());
+    let raider = data.units.get_mut(&REAPER).unwrap();
+    raider.ground_range = 0.1;
+    raider.weapons[0].range = 0.1;
+    world.allies.get_mut(&2).unwrap().x = 13.;
+    let orders = support.plan(&world, &data, &[], &pressure);
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].order, order(ATTACK, RAIDER));
+    assert!(orders[0].tags.len() >= 2);
+    // A standing queue or a builder is never part of the worker pull.
+    world.allies.get_mut(&2).unwrap().orders.push(order(16, 0));
+    world.allies.get_mut(&3).unwrap().orders = vec![order(319, 0)];
+    assert!(support.plan(&world, &data, &[], &pressure).is_empty());
+    world.allies.get_mut(&2).unwrap().orders.pop();
+    world.neutral.get_mut(&PATCH).unwrap().x = 40.;
+    assert!(support.plan(&world, &data, &[], &pressure).is_empty());
+}
+
+#[test]
+fn line_defense_releases_only_its_own_orders_after_contact() {
+    let (mut world, mut data) = fixture();
+    let mut support = MineralSupport::line_defense();
+    let raider = data.units.get_mut(&REAPER).unwrap();
+    raider.ground_range = 0.1;
+    raider.weapons[0].range = 0.1;
+    let orders = support.plan(&world, &data, &[], &Pressure::default());
+    for &tag in &orders[0].tags {
+        support.accepted(&world, ATTACK, tag, RAIDER);
+        world.allies.get_mut(&tag).unwrap().orders = vec![order(ATTACK, RAIDER)];
+    }
+    world.allies.get_mut(&1).unwrap().orders = vec![order(16, 0)];
+    world.enemies.clear();
+    let release = support.plan(&world, &data, &[], &Pressure::default());
+    assert_eq!(release.len(), 1);
+    assert_eq!(release[0].tags, [2]);
+    assert_eq!(release[0].order, order(GATHER, PATCH));
+}

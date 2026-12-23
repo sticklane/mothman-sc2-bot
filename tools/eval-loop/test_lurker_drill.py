@@ -32,6 +32,20 @@ class LurkerDrill(unittest.TestCase):
         self.assertEqual(location(variant[3]), (37, 142))
         self.assertEqual(location(variant[-1]), (100, 75))
 
+    def test_reserve_relocates_part_of_the_same_wave(self):
+        for army in ("lings", "zealots", "marines", "stalkers", "roaches"):
+            moves = front(army, False, raid=6, reserve=4)["front"]
+            original = front(army, False, raid=6)["front"]
+            self.assertEqual(moves[2]["count"], 6)
+            self.assertFalse(moves[2]["ally"])
+            self.assertTrue(moves[-1]["ally"])
+            self.assertEqual(moves[-1]["tick"], original[-2]["tick"])
+            self.assertEqual(
+                moves[-1]["count"] + moves[-3]["count"], original[-2]["count"]
+            )
+        with self.assertRaises(ValueError):
+            front("stalkers", False, reserve=6)
+
     def test_multiple_spikes_share_one_frame_and_kill_credit_is_separate(self):
         match = {
             "player_id": 1,

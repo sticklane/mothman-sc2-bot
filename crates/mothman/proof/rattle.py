@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense/mineral_support.rs",
+        "approaching_line",
+        "near_patch && safe && melee && closing",
+    ),
+    (
         "bin/matchplay/operations/flank.rs",
         "needs_detour",
         "melee && crosses && overlap && not near_home",

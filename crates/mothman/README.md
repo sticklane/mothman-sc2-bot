@@ -170,8 +170,10 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty-three current Rust functions whose syntax is shared with Rattle
+extracts fifty-four current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
+The mineral defense contract requires a close melee approach near an active
+patch with no overlapping hazard at the target.
 The expansion contract requires a defense force, enough workers, no
 active opening and no threat signal for a third or later base.
 For a deployed Tank, the retargeting check forbids changing targets
@@ -1171,6 +1173,36 @@ The pathing grid helps choose a waypoint. SC2 still decides the route
 between orders. The Rattle check covers the decision to consider a detour.
 Path clearance, command acceptance and arrival need separate tests.
 
+### Measure what happens at home during an assault
+
+Use the same binary, clock and enemy setup for both trials. The second
+trial moves four units from the second attack wave to the home base.
+It keeps both the total army size and reinforcement times fixed.
+
+```bash
+for reserve in 0 4; do
+    PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/lurker_drill.py \
+        "$RUN/matchplay" "$ARENA" "$RUN/raid-$reserve" lings \
+        --raider "$RUN/raider" --raid 8 --reserve "$reserve" --limit 1120
+done
+```
+
+Try 2, 4, 6 or 8 raiders. In `result.json`, compare `home_response`,
+`arrived`, `minerals_collected` and both sides' losses. Count a recall
+when an accepted army attack order sends a unit more than 24 units
+from home to a point within 14 of the hall. Only later observed entry
+counts as arrival. Assignment checkpoints can miss short interruptions
+and do not measure mineral income. An early victory shortens exposure.
+
+The operations controller considers each completed base separately.
+It estimates the endurance of eligible local workers and guards against
+visible melee attackers. If they need help it counts its own attack
+routes already headed there before assigning idle reinforcements.
+Unsupported encounters fall back to the existing strategic planner.
+The estimates omit pathing, blocking and upgrades. The tactical controller
+can mobilize nearby miners, respect builder reservations and existing
+queues, and return acknowledged attackers to their patches after contact.
+
 ### Check the approach to a Liberator zone
 
 A ground unit without anti-air can pause a strategic attack when
@@ -1509,8 +1541,9 @@ or the time needed to path around terrain.
 
 Use an isolated run directory under the arena with a frozen siege binary
 and model bundle. This example creates one Zealot per wave near the main.
-The second run lets miners help in contact and escape to another mineral
-patch. A worker already moving when hit may continue if observed health
+The first run uses the standard response to melee raids. The second
+substitutes the experimental contact policy, which also considers ranged
+attackers and limits worker intercepts to a short approach. A worker already moving when hit may continue if observed health
 and shields cover the next visible volley. Hazards and explicit focus
 can still trigger an escape. The scheduler protects reserved builders
 and tracks accepted worker orders. This is a local opt-in experiment.

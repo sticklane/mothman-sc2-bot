@@ -10,6 +10,7 @@ const GATHER: u32 = 3666;
 pub struct MineralSupport {
     assignments: BTreeMap<u64, Assignment>,
     contact_assist: bool,
+    line_only: bool,
     preserve_movement: bool,
     // Only an accepted attack may transfer this flag into an assignment.
     contact_proposals: BTreeMap<u64, u64>,
@@ -100,7 +101,22 @@ fn harvest(tag: u64, patch: u64, intent: Intent) -> Proposal {
     }
 }
 
+// A nearby melee raider can close before an exposed worker gets away.
+// Other sightings cannot trigger a pull across the mineral line.
+pub fn approaching_line(melee: bool, closing: bool, near_patch: bool, safe: bool) -> bool {
+    melee && closing && near_patch && safe
+}
+
 impl MineralSupport {
+    /// Ordinary games only mobilize miners against close melee raids.
+    /// The broader support policy remains an explicit experimental option.
+    pub fn line_defense() -> Self {
+        Self {
+            line_only: true,
+            ..Self::with_contact_assist(true).with_movement_buffer()
+        }
+    }
+
     /// Let a miner already in motion continue through a survivable hit.
     /// Explicit focus, ambiguous volleys and hazards still permit escape.
     pub fn with_movement_buffer(mut self) -> Self {
@@ -148,6 +164,21 @@ impl MineralSupport {
         pressure: &Pressure,
     ) -> Vec<Proposal> {
         self.contact_proposals.clear();
+        let melee = |u: &Unit| {
+            !u.flying
+                && !crate::perception::worker(u)
+                && data
+                    .units
+                    .get(&u.kind)
+                    .is_some_and(|k| !k.structure && k.ground_range > 0. && k.ground_range <= 2.)
+        };
+        if self.line_only
+            && self.assignments.is_empty()
+            && self.escaping.is_empty()
+            && !world.enemies.values().any(melee)
+        {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut claimed = BTreeSet::new();
         let hazards = hazards(world);
@@ -166,6 +197,18 @@ impl MineralSupport {
             })
             .collect();
         miners.sort_by_key(|u| u.tag);
+        let near_line = |enemy: &Unit| {
+            miners.iter().any(|w| {
+                let patch = self
+                    .assignments
+                    .get(&w.tag)
+                    .map(|a| a.patch)
+                    .or_else(|| harvesting(world, w));
+                patch.and_then(|t| world.neutral.get(&t)).is_some_and(|p| {
+                    distance_sq(xy(enemy), xy(p)) <= crate::perception::MINERAL_RADIUS.powi(2)
+                })
+            })
+        };
         let mut enemies: Vec<_> = world
             .enemies
             .values()
@@ -180,12 +223,32 @@ impl MineralSupport {
                     && data.units.get(&u.kind).is_some_and(|k| {
                         !k.structure
                             && k.ground_range > 0.
-                            && miners.iter().any(|w| in_reach(u, k, w))
+                            && if self.line_only {
+                                approaching_line(
+                                    melee(u),
+                                    miners.iter().any(|w| {
+                                        in_reach(u, k, w)
+                                            || distance_sq(xy(u), xy(w))
+                                                <= f64::from(k.movement_speed).powi(2)
+                                    }),
+                                    near_line(u),
+                                    !overlapping(u, &hazards),
+                                )
+                            } else {
+                                miners.iter().any(|w| in_reach(u, k, w))
+                            }
                     })
             })
             .collect();
         enemies.sort_by_key(|u| u.tag);
 
+        let reaches = |w: &Unit, kind: &UnitType, e: &Unit| {
+            intercept(w, kind, e, &hazards)
+                || (self.line_only
+                    && distance_sq(xy(w), xy(e)) <= crate::perception::MINERAL_RADIUS.powi(2)
+                    && !overlapping(w, &hazards)
+                    && opens_hazards(xy(w), xy(e), w, &hazards))
+        };
         // Return to the original patch when our attack ends or the target
         // leaves the short intercept window. Always yield to a new order.
         self.assignments.retain(|&tag, assignment| {
@@ -206,7 +269,7 @@ impl MineralSupport {
                             && !pressure.affects(&[tag]) && !overlapping(u, &hazards)
                             && survives_volley(world, data, u, u.health + u.shield)
                     } else {
-                        intercept(u,k,e,&hazards)
+                        reaches(u,k,e)
                     }
                 })
             });
@@ -244,7 +307,7 @@ impl MineralSupport {
             let reaches = |w: &Unit| {
                 data.units
                     .get(&w.kind)
-                    .is_some_and(|k| intercept(w, k, enemy, &hazards))
+                    .is_some_and(|k| reaches(w, k, enemy))
             };
             let threats: Vec<_> = enemies.iter().copied().filter(|u| local(u)).collect();
             let mut responders: Vec<_> = guards
@@ -260,7 +323,10 @@ impl MineralSupport {
                     .filter(|w| reaches(w)),
             );
             let sufficient = |ours: &[&Unit]| {
-                estimate(ours, &threats, data).is_some_and(|e| e.first_kill <= e.first_loss)
+                estimate(ours, &threats, data).is_some_and(|e| {
+                    e.first_kill <= e.first_loss
+                        || (self.line_only && e.allied_endurance >= e.enemy_endurance)
+                })
             };
             if sufficient(&responders) {
                 continue;

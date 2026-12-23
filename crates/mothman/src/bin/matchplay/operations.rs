@@ -22,6 +22,8 @@ mod flank;
 mod guard;
 #[path = "operations/objective.rs"]
 pub(super) mod objective;
+#[path = "operations/raid.rs"]
+mod raid;
 #[path = "operations/retreat.rs"]
 mod retreat;
 #[path = "operations/zones.rs"]
@@ -465,6 +467,16 @@ impl Operations {
         if force.is_empty() {
             return groups;
         }
+        // A home raid can otherwise become the nearest strategic objective
+        // for every idle reinforcement, even those across the map.
+        let covered = if !recall && self.cohesion.is_none() {
+            self.cover_raids(world, data, &visible, &mut force, external)
+        } else {
+            BTreeSet::new()
+        };
+        if force.is_empty() {
+            return groups;
+        }
         let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
         let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
         let ground_force = force.iter().any(|u| !u.flying);
@@ -497,6 +509,7 @@ impl Operations {
             .or_else(|| {
                 visible
                     .iter()
+                    .filter(|u| !covered.contains(&u.tag))
                     .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
                     .filter(|u| {
                         if u.flying {

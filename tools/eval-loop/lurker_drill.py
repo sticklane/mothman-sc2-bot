@@ -8,6 +8,7 @@ from pathlib import Path
 
 from assault_study import frames, replay, score
 from breakoff_review import trace_until_end
+from front_response import analyze
 from native_duel import run_duel, validate_front_evidence
 from native_match import resolve_map, run_match
 from native_opening import sha256
@@ -92,16 +93,30 @@ def metrics(match, army, detector, samples, game, defended):
     }
 
 
-def front(army, detector, *, lurkers=3, raid=False, wide=False, slow=False):
+def front(army, detector, *, lurkers=3, raid=False, wide=False, slow=False, reserve=0):
     # The guest places units relative to the host, unlike the siege drill.
     moves = waves(army, detector, lurkers=lurkers, wide=wide, slow=slow)
     for w in moves:
         w["dx"] += AWAY[0] - HOME[0]
         w["dy"] += AWAY[1] - HOME[1]
+    if reserve:
+        # Split the same wave so a local response costs units at the front.
+        if not 0 < reserve < ARMIES[army][2]:
+            raise ValueError("reserve must leave attackers at the front")
+        wave = moves[-2]
+        wave["count"] -= reserve
+        moves.append(wave | {"count": reserve, "dx": -3.5, "dy": 0.0})
     if raid:
         moves.insert(
             next(i for i, w in enumerate(moves) if w["kind"] == ARMIES[army][1]),
-            {"tick": 144, "kind": 105, "count": 4, "dx": 3.5, "dy": 3.5, "ally": False},
+            {
+                "tick": 144,
+                "kind": 105,
+                "count": 4 if raid is True else raid,
+                "dx": 3.5,
+                "dy": 3.5,
+                "ally": False,
+            },
         )
     return {
         "home": HOME,
@@ -151,6 +166,11 @@ def review_front(folder, army, detector, **options):
                     reached.setdefault(tag, frame["tick"])
     if len(seen) != 3 * count:
         raise ValueError("incomplete or additional attack waves")
+    if options.get("raid"):
+        response = analyze(host, samples, game, HOME)
+        if response["first_contact_tick"] is None:
+            raise ValueError("no visible raid at the host mineral line")
+        result["home_response"] = response
     return result | {
         "result": host["result"],
         "end_tick": host["end_tick"],
@@ -172,13 +192,21 @@ if __name__ == "__main__":
     parser.add_argument("--overseer", action="store_true")
     parser.add_argument("--raider", type=Path, help="use a passive Zerg guest")
     parser.add_argument("--lurkers", type=int, choices=(0, 1, 3), default=3)
-    parser.add_argument("--raid", action="store_true")
+    parser.add_argument(
+        "--raid", nargs="?", type=int, choices=(2, 4, 6, 8), const=4, default=0
+    )
+    parser.add_argument("--reserve", type=int, choices=range(5), default=0)
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--slow", action="store_true")
     parser.add_argument("--limit", type=int, choices=(704, 1120), default=704)
     args = parser.parse_args()
     if not args.raider and (
-        args.lurkers != 3 or args.raid or args.wide or args.slow or args.limit != 704
+        args.lurkers != 3
+        or args.reserve
+        or args.raid
+        or args.wide
+        or args.slow
+        or args.limit != 704
     ):
         parser.error("front variants require --raider")
     arena = args.arena.resolve()
@@ -192,6 +220,7 @@ if __name__ == "__main__":
         options = {
             "lurkers": args.lurkers,
             "raid": args.raid,
+            "reserve": args.reserve,
             "wide": args.wide,
             "slow": args.slow,
         }
