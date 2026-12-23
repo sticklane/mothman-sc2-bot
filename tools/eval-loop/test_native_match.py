@@ -590,6 +590,44 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*args, **settings)
 
+    def test_split_fire_requires_battery_and_follows_existing_arm_flags(self):
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        with self.assertRaisesRegex(ValueError, "split fire requires natural battery"):
+            run_match(*args, split_fire=True)
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "natural_battery": True,
+            "escort_battery": True,
+            "pair_supply": True,
+            "pair_budget": True,
+            "split_fire": True,
+        }
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-6:],
+                [
+                    "--guard-expansion",
+                    "--natural-battery",
+                    "--escort-battery",
+                    "--pair-supply",
+                    "--pair-budget",
+                    "--split-fire",
+                ],
+            )
+            launch.return_value = self.response(
+                requested="Protoss",
+                race="Protoss",
+                **(settings | {"split_fire": False}),
+            )
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*args, **settings)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

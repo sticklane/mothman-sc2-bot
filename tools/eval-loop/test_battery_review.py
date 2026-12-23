@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from battery_review import summarize
+from battery_review import reaper_volleys, summarize
 
 PROBE_TAG = (1 << 32) | (2 << 18) | 1
 BATTERY_TAG = (1 << 32) | (7 << 18) | 3
@@ -228,3 +228,46 @@ class BatteryReviewTests(unittest.TestCase):
         self.assertIsNone(row["first_within_six_of_powered_completed_battery"])
         self.assertEqual(row["last_observation"]["health_plus_shields"], 20)
         self.assertIsNone(row["first_frame_without_stalker_after_last_observation"])
+
+    def test_reaper_volleys_groups_unique_low_vital_rises_and_keeps_unknowns(self):
+        def sample(tick, cooldowns, hp, targets):
+            stalkers = []
+            for tag, cd, target in zip((1, 2, 3), cooldowns, targets, strict=True):
+                row = unit(tag, 74, 22)
+                row[6:] = [cd, target]
+                stalkers.append(row)
+            return {
+                "tick": tick,
+                "units": [*stalkers, stalkers[0], unit(9, 49, 24, hp, enemy=True)],
+            }
+
+        rows = [
+            sample(4, [0, 0, 0], 18, [9, 9, None]),
+            sample(8, [20, 0, 20], 13, [9, 9, None]),
+            sample(12, [16, 20, 16], 11, [9, 9, None]),
+            sample(16, [12, 16, 12], 11, [9, 9, None]),
+            sample(24, [20, 20, 20], 10, [9, 9, None]),
+        ]
+        result = reaper_volleys(rows, (20, 10), 8)
+        self.assertEqual(result["visible_local_reaper_rises"], 2)
+        self.assertEqual(result["unknown_target_rises"], 1)
+        self.assertEqual(result["unavailable_comparisons"], 3)
+        self.assertEqual(result["rises"][0]["previous_target_vitals"], 18)
+        self.assertEqual(
+            result["possible_wasted_volley_groups"],
+            [
+                {
+                    "reaper_tag": 9,
+                    "samples": [
+                        {"tick": 8, "stalker_tag": 1, "target_vitals": 13},
+                        {"tick": 12, "stalker_tag": 2, "target_vitals": 11},
+                    ],
+                }
+            ],
+        )
+        # Even two adjacent changes on one actor cannot be a joint volley.
+        alone = [rows[0], rows[1], sample(12, [21, 0, 16], 8, [9, 9, None])]
+        solo = reaper_volleys(alone, (20, 10), 8)
+        self.assertEqual(solo["visible_local_reaper_rises"], 2)
+        self.assertFalse(solo["possible_wasted_volley_groups"])
+        self.assertIsNone(reaper_volleys(rows, (20, 10), None))

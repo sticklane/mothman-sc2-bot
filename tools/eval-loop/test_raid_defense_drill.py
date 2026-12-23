@@ -396,6 +396,41 @@ class RaidDefenseDrillTest(unittest.TestCase):
                     self.assertNotIn("pair_budget", self.read("control.json"))
                     self.assertIs(self.read("candidate.json")["pair_budget"], True)
 
+    def test_split_fire_keeps_other_battery_flags_fixed(self):
+        for bad in ({}, {"natural_battery": True, "pylon_control": True}):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "--split-fire requires"),
+            ):
+                self.run_pair(split_fire=True, **bad)
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            for full in (False, True):
+                with self.subTest(name=name, full=full):
+                    self.out = self.arena / f"{name}-{full}"
+                    engine.reset_mock()
+                    self.run_pair(
+                        natural_battery=True,
+                        escort_battery=full,
+                        pair_supply=full,
+                        pair_budget=full,
+                        split_fire=True,
+                        **options,
+                    )
+                    control, candidate = engine.call_args_list
+                    for arm in (control, candidate):
+                        self.assertIs(arm.kwargs["guard_expansion"], True)
+                        self.assertIs(arm.kwargs["natural_battery"], True)
+                        for key in ("escort_battery", "pair_supply", "pair_budget"):
+                            self.assertIs(arm.kwargs.get(key, False), full)
+                    self.assertNotIn("split_fire", control.kwargs)
+                    self.assertIs(candidate.kwargs["split_fire"], True)
+                    self.assertEqual(self.read("spec.json")["experiment"], "split_fire")
+                    self.assertNotIn("split_fire", self.read("control.json"))
+                    self.assertIs(self.read("candidate.json")["split_fire"], True)
+
     def test_rejects_changed_guest_binary_before_review(self):
         def wrong_guest(*args, **kwargs):
             report = self.duel_report(*args, **kwargs)

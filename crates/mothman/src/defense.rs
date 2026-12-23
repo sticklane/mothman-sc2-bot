@@ -193,7 +193,14 @@ pub(crate) fn plan_frame(
         &shooters,
     ) {
         if split_fire {
-            split_fire::limit_volley(data, enemy, &mut ready);
+            split_fire::limit_volley(data, enemy, &mut ready, |unit| {
+                enemies.iter().any(|other| {
+                    other.tag != enemy.tag
+                        && !assigned_targets.contains(&other.tag)
+                        && targetable(other)
+                        && in_reach(unit, &data.units[&unit.kind], other)
+                })
+            });
             assigned_targets.insert(enemy.tag);
         }
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();

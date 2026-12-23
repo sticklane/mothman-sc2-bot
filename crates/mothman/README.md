@@ -412,6 +412,20 @@ directory for each comparison.
   two powered completed Gateways, tech, gas and room for the Stalker.
   Compare worker income as well as each pair's arrival and survival.
 
+* Use `--natural-battery --escort-battery --pair-supply --split-fire` to
+  compare target assignment in the army group. All selected support and
+  production flags stay the same on both sides. Only the candidate limits
+  volleys. Units still making a protected approach keep their escort
+  orders. The army policy also applies away from the natural once active.
+
+For the first 448 loops after contact, `battery_review.py` reports
+`reaper_volleys` at the natural. Inspect cases where multiple Stalkers
+show a cooldown rise within eight loops while targeting the same visible
+Reaper with at most 13 health and shields. The threshold reflects a
+single unupgraded shot in this drill. The sampled target can change
+between observations. Compare accepted orders and actual losses as well.
+A cooldown rise alone cannot prove a hit or unnecessary shot.
+
 In a Battery study, `pair_timeline.py` reports `production_timing` for
 up to four accepted Stalker orders. Each four-loop observation before
 the next order can show several constraints at once. Use the combinations
@@ -1454,7 +1468,9 @@ Here a negative adjusted trade delta favors the new default.
 
 The experimental `split-fire` policy directs an estimated lethal volley
 at each target, assigning remaining ready shooters to other targets. It
-prefers to keep current attacks and uses base armor, shields, weapon
+prefers to keep current attacks. Among equally committed shooters, it
+uses units without another target in reach first. That leaves flexible
+shooters for the next target. The estimate uses base armor, shields, weapon
 bonuses and hits per attack. Ambiguous weapon data leaves the usual focus
 group intact. Projectiles in flight, splash, healing, upgrades and orders
 that the scheduler might drop can all change the result. Compare actual

@@ -642,6 +642,9 @@ pub fn play(
     if directive == Some(Directive::PursueWorker) {
         report["pursue_worker"] = json!(true);
     }
+    if directive == Some(Directive::SplitFire) {
+        report["split_fire"] = json!(true);
+    }
     if directive == Some(Directive::Intercept) {
         report["intercept"] = json!(true);
     }

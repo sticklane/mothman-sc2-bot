@@ -5,14 +5,24 @@ use crate::{
     world::{Unit, UnitData},
 };
 
-pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&Unit>) {
+pub(super) fn limit_volley(
+    data: &UnitData,
+    target: &Unit,
+    shooters: &mut Vec<&Unit>,
+    has_alternative: impl Fn(&Unit) -> bool,
+) {
+    if shooters.len() < 2 {
+        return;
+    }
     // Prefer actors whose current orders already point at this target.
-    shooters.sort_by_key(|unit| {
+    // For otherwise equal orders, leave a flexible shooter available
+    // for a second target. A unit at the edge may have only this shot.
+    shooters.sort_by_cached_key(|unit| {
         let attacking = unit
             .orders
             .first()
             .is_some_and(|order| matches!(order.ability, 23 | 3674) && order.target == target.tag);
-        (!attacking, unit.tag)
+        (!attacking, has_alternative(unit), unit.tag)
     });
 
     if let Some(count) = lethal_prefix(data, target, shooters) {
@@ -140,6 +150,31 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_only_available_shot_for_the_unit_at_the_edge() {
+        let (mut world, data, map) = fixture();
+        world.allies.get_mut(&2).unwrap().x = 1.;
+        world.enemies.get_mut(&5).unwrap().x = 9.;
+        for tag in [1, 2] {
+            world.allies.get_mut(&tag).unwrap().orders.push(Order {
+                ability: 23,
+                target: 4,
+                point: None,
+            });
+        }
+        // Both units are already attacking 4. Only unit 1 can reach 5.
+        let result = plan_frame(
+            &FramePerception::new(&world),
+            &data,
+            &map,
+            &[1, 2],
+            Directive::SplitFire,
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].tags, [1]);
+        assert_eq!(result[0].order.target, 5);
+    }
+
+    #[test]
     fn keeps_existing_attacks_and_falls_back_when_damage_is_unknown() {
         let (mut world, mut data, map) = fixture();
         world.allies.get_mut(&3).unwrap().orders.push(Order {
@@ -174,11 +209,11 @@ mod tests {
         weapon.damage = 8.0;
         weapon.attacks = 2;
         let mut shooters: Vec<_> = [1, 2, 3].iter().map(|tag| &world.allies[tag]).collect();
-        limit_volley(&data, target, &mut shooters);
+        limit_volley(&data, target, &mut shooters, |_| false);
         assert_eq!(shooters.len(), 2);
 
         data.units.get_mut(&74).unwrap().weapons[0].bonuses = vec![(1, 3.0)];
-        limit_volley(&data, target, &mut shooters);
+        limit_volley(&data, target, &mut shooters, |_| false);
         assert_eq!(shooters.len(), 1);
     }
 }

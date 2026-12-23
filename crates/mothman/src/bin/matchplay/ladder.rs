@@ -26,6 +26,7 @@ pub struct Options {
     pub escort_battery: bool,
     pub pair_supply: bool,
     pub pair_budget: bool,
+    pub split_fire: bool,
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
@@ -83,8 +84,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
             | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
-            | "--pair-budget" | "--pair-supply" | "--escort-battery" | "--pylon-only"
-            | "--natural-battery" | "--auto-opening" | "--intercept" => {}
+            | "--split-fire" | "--pair-budget" | "--pair-supply" | "--escort-battery"
+            | "--pylon-only" | "--natural-battery" | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -131,10 +132,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let boost_pair = seen.contains("--boost-pair");
     let guard_step = seen.contains("--guard-step");
     let natural_battery = seen.contains("--natural-battery");
+    let split_fire = seen.contains("--split-fire");
     let pair_budget = seen.contains("--pair-budget");
     let pair_supply = seen.contains("--pair-supply");
     let escort_battery = seen.contains("--escort-battery");
     let pylon_only = seen.contains("--pylon-only");
+    if split_fire && !natural_battery {
+        return Err("split fire requires natural Battery support".into());
+    }
     if pair_budget && !pair_supply {
         return Err("pair budget requires pair supply".into());
     }
@@ -206,6 +211,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         escort_battery,
         pair_supply,
         pair_budget,
+        split_fire,
         pylon_only,
         twelve_pool,
         batch_waves,
@@ -256,6 +262,27 @@ mod tests {
 
     fn opts(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn split_fire_is_local_to_battery_drills() {
+        let mut args = BASE.to_vec();
+        args[5] = "Protoss";
+        args.extend([
+            "--expand",
+            "--gas",
+            "--guard-expansion",
+            "--host",
+            "Map.SC2Map",
+            "--seed",
+            "817",
+            "--split-fire",
+        ]);
+        assert!(opts(&args).is_err());
+        args.extend(["--natural-battery", "--escort-battery"]);
+        assert!(opts(&args).unwrap().split_fire);
+        args.push("--intercept");
+        assert!(opts(&args).is_err());
     }
 
     #[test]

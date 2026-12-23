@@ -721,6 +721,51 @@ class NativeDuelTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "join report"):
                         run_duel(binary, map_path, **settings, escort_battery=escort)
 
+    def test_split_fire_is_a_host_only_battery_modifier(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            with self.assertRaisesRegex(
+                ValueError, "split fire requires natural battery"
+            ):
+                run_duel(binary, map_path, split_fire=True)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(
+                requested="Protoss",
+                race="Protoss",
+                guard_expansion=True,
+                natural_battery=True,
+                escort_battery=True,
+                pair_supply=True,
+                pair_budget=True,
+                split_fire=True,
+            )
+            guest.update(requested="Terran", race="Terran", guard_expansion=False)
+            settings = {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "guard_expansion": True,
+                "natural_battery": True,
+                "escort_battery": True,
+                "pair_supply": True,
+                "pair_budget": True,
+                "split_fire": True,
+            }
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                result = run_duel(binary, map_path, **settings)
+                self.assertIs(result["host"]["split_fire"], True)
+                self.assertNotIn("split_fire", result["guest"])
+                self.assertIn(
+                    "--escort-pair-budget-split-fire", launch.call_args.args[0]
+                )
+                launch.return_value.stdout = lines(host, guest | {"split_fire": True})
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **settings)
+
     def test_retry_only_the_guest_start_mismatch(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

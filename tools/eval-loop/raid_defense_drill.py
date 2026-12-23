@@ -19,6 +19,7 @@ ARM_EXPERIMENTS = (
     "escort_battery",
     "pair_supply",
     "pair_budget",
+    "split_fire",
 )
 
 
@@ -99,6 +100,7 @@ def run(
     escort_battery=False,
     pair_supply=False,
     pair_budget=False,
+    split_fire=False,
 ):
     seed = configured(seed, metadata, "seed")
     caps = configured(caps, metadata, "caps", [540, 260, 900])
@@ -120,6 +122,12 @@ def run(
         )
     if type(pair_budget) is not bool or (pair_budget and not pair_supply):
         raise ValueError("--pair-budget requires --pair-supply")
+    if type(split_fire) is not bool or (
+        split_fire and (not natural_battery or pylon_control)
+    ):
+        raise ValueError(
+            "--split-fire requires --natural-battery without --pylon-control"
+        )
     guard_modes = (early_pair, boost_pair, guard_step, natural_battery)
     if (
         any(type(enabled) is not bool for enabled in guard_modes)
@@ -140,6 +148,7 @@ def run(
         (
             key
             for key, enabled in (
+                ("split_fire", split_fire),
                 ("pair_budget", pair_budget),
                 ("pair_supply", pair_supply),
                 ("escort_battery", escort_battery),
@@ -254,7 +263,7 @@ def run(
         guard_expansion = guard_experiment is not None or is_candidate
         arm_experiment = (
             guard_experiment
-            if is_candidate or escort_battery or pair_supply
+            if is_candidate or escort_battery or pair_supply or split_fire
             else "pylon_only"
             if pylon_control
             else None
@@ -269,12 +278,14 @@ def run(
             "replay": replay,
         }
         arm_experiments = {arm_experiment: True} if arm_experiment is not None else {}
-        if escort_battery and (is_candidate or pair_supply):
+        if escort_battery and (is_candidate or pair_supply or split_fire):
             arm_experiments["escort_battery"] = True
-        if pair_supply and (is_candidate or pair_budget):
+        if pair_supply and (is_candidate or pair_budget or split_fire):
             arm_experiments["pair_supply"] = True
-        if pair_budget and is_candidate:
+        if pair_budget and (is_candidate or split_fire):
             arm_experiments["pair_budget"] = True
+        if split_fire and is_candidate:
+            arm_experiments["split_fire"] = True
         common.update(arm_experiments)
         if raider is None:
             report = run_match(
@@ -398,6 +409,7 @@ def main():
     )
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
+    parser.add_argument("--split-fire", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -424,6 +436,7 @@ def main():
             escort_battery=args.escort_battery,
             pair_supply=args.pair_supply,
             pair_budget=args.pair_budget,
+            split_fire=args.split_fire,
         )
     except (
         KeyError,

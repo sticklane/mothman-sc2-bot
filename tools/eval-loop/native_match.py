@@ -106,6 +106,7 @@ def run_match(
     escort_battery=False,
     pair_supply=False,
     pair_budget=False,
+    split_fire=False,
 ):
     model_modes = {
         "--models": models,
@@ -171,6 +172,8 @@ def run_match(
         raise ValueError("pair supply requires natural battery")
     if type(pair_budget) is not bool or (pair_budget and not pair_supply):
         raise ValueError("pair budget requires pair supply")
+    if type(split_fire) is not bool or (split_fire and not natural_battery):
+        raise ValueError("split fire requires natural battery")
     for policy, enabled, alternate in (
         ("natural battery", natural_battery, pylon_only),
         ("pylon only", pylon_only, natural_battery),
@@ -318,6 +321,7 @@ def run_match(
         *(["--escort-battery"] if escort_battery else []),
         *(["--pair-supply"] if pair_supply else []),
         *(["--pair-budget"] if pair_budget else []),
+        *(["--split-fire"] if split_fire else []),
         *(["--pylon-only"] if pylon_only else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
@@ -402,6 +406,7 @@ def run_match(
             ("escort_battery", escort_battery),
             ("pair_supply", pair_supply),
             ("pair_budget", pair_budget),
+            ("split_fire", split_fire),
         ):
             if value or key in report:
                 expected[key] = value
@@ -553,6 +558,7 @@ def main():
     parser.add_argument("--escort-battery", action="store_true")
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
+    parser.add_argument("--split-fire", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -617,6 +623,7 @@ def main():
             escort_battery=args.escort_battery,
             pair_supply=args.pair_supply,
             pair_budget=args.pair_budget,
+            split_fire=args.split_fire,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

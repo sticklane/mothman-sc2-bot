@@ -136,7 +136,11 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             finish_site: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
-            directive: opts.intercept.then_some(Directive::Intercept),
+            directive: if opts.split_fire {
+                Some(Directive::SplitFire)
+            } else {
+                opts.intercept.then_some(Directive::Intercept)
+            },
         });
     }
     let directive = args.last().and_then(|s| combat_flag(s));
@@ -161,6 +165,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let split_fire = flag("--split-fire");
     let pair_budget = flag("--pair-budget");
     let pair_supply = flag("--pair-supply");
     let escort_battery = flag("--escort-battery");
@@ -221,12 +226,15 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
+    if split_fire && !natural_battery {
+        return Err("split fire requires natural Battery support".into());
     }
     if pair_budget && !pair_supply {
         return Err("pair budget requires pair supply".into());
@@ -310,7 +318,11 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         pylon_only,
         batch_waves,
         study_start,
-        directive,
+        directive: if split_fire {
+            Some(Directive::SplitFire)
+        } else {
+            directive
+        },
     })
 }
 
@@ -334,6 +346,15 @@ mod tests {
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
+    }
+
+    #[test]
+    fn split_fire_keeps_the_escort_and_changes_the_army_directive() {
+        let cfg = options(
+            "5001 Map.SC2Map Protoss 789 540 260 900 Terran 1 6200 --gas --expand --guard-expansion --natural-battery --escort-battery --pair-supply --split-fire --study-from 4",
+        );
+        assert!(cfg.escort_battery && cfg.pair_supply && !cfg.pair_budget);
+        assert_eq!(cfg.directive, Some(Directive::SplitFire));
     }
 
     #[test]

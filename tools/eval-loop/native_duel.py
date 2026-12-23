@@ -34,6 +34,10 @@ host_extra=
 host_modifier=
 host_supply=
 host_budget=
+host_split=
+case "$host_option" in
+    *-split-fire) host_option=${host_option%-split-fire}; host_split=--split-fire ;;
+esac
 case "$host_option" in
     --guard-early-pair) host_option=--guard-expansion; host_extra=--early-pair ;;
     --guard-boost-pair) host_option=--guard-expansion; host_extra=--boost-pair ;;
@@ -55,7 +59,7 @@ mkdir "$scratch/host" "$scratch/guest"
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} ${host_modifier:+"$host_modifier"} ${host_supply:+"$host_supply"} ${host_budget:+"$host_budget"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} ${host_modifier:+"$host_modifier"} ${host_supply:+"$host_supply"} ${host_budget:+"$host_budget"} ${host_split:+"$host_split"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -130,6 +134,7 @@ def validate(
     escort_battery=False,
     pair_supply=False,
     pair_budget=False,
+    split_fire=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -164,6 +169,7 @@ def validate(
             ("escort_battery", escort_battery),
             ("pair_supply", pair_supply),
             ("pair_budget", pair_budget),
+            ("split_fire", split_fire),
         ):
             enabled = mode == "host" and enabled
             if enabled or (isinstance(report, dict) and key in report):
@@ -246,6 +252,7 @@ def run_duel(
     escort_battery=False,
     pair_supply=False,
     pair_budget=False,
+    split_fire=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
@@ -254,6 +261,8 @@ def run_duel(
         raise ValueError("pair supply requires natural battery")
     if type(pair_budget) is not bool or (pair_budget and not pair_supply):
         raise ValueError("pair budget requires pair supply")
+    if type(split_fire) is not bool or (split_fire and not natural_battery):
+        raise ValueError("split fire requires natural battery")
     for policy, enabled, alternate in (
         ("natural battery", natural_battery, pylon_only),
         ("pylon only", pylon_only, natural_battery),
@@ -434,6 +443,8 @@ def run_duel(
         host_option = "--pylon-only"
     elif guard_expansion:
         host_option = "--guard-expansion"
+    if split_fire:
+        host_option += "-split-fire"
     command = [
         "podman",
         "run",
@@ -535,6 +546,7 @@ def run_duel(
             escort_battery,
             pair_supply,
             pair_budget,
+            split_fire,
         )
         if (
             sha256(guest) != guest_digest
@@ -616,6 +628,7 @@ def main():
     parser.add_argument("--escort-battery", action="store_true")
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
+    parser.add_argument("--split-fire", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

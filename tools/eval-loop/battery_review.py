@@ -214,6 +214,120 @@ def follow_stalkers(rows, frame, stalkers, batteries, powered):
                 accepted.append({"tick": tick, **order})
 
 
+def reaper_volleys(frames, center, contact):
+    """Use adjacent observations only. Attribute cooldown rises to sampled targets."""
+    if contact is None:
+        return None
+    rises = []
+    counts = Counter()
+    low = {}
+    previous = {}
+    previous_tick = None
+    for frame in frames:
+        tick = frame["tick"]
+        if not contact - 4 <= tick <= contact + 448 or "units" not in frame:
+            continue
+        units = {u[0]: u for u in frame["units"] if u[5] > 0}
+        nearby = {
+            tag
+            for tag, unit in units.items()
+            if math.dist(center, unit[3:5]) <= NATURAL_RADIUS
+        }
+        if tick >= contact:
+            for tag, unit in units.items():
+                if unit[1] or unit[2] != STALKER:
+                    continue
+                target_tag = unit[7]
+                old = previous.get(tag) if previous_tick == tick - 4 else None
+                if (
+                    tag not in nearby
+                    and (old is None or math.dist(center, old[3:5]) > NATURAL_RADIUS)
+                    and target_tag not in nearby
+                ):
+                    continue
+                if old is None or old[6] is None or unit[6] is None:
+                    counts["unavailable_comparisons"] += 1
+                    continue
+                counts["adjacent_comparisons"] += 1
+                if unit[6] <= max(old[6], 0) + 0.05:
+                    continue
+                target = units.get(target_tag)
+                known = target is not None and target[1]
+                local_reaper = known and target[2] == REAPER and target_tag in nearby
+                outcome = (
+                    "visible_local_reaper"
+                    if local_reaper
+                    else "other_observed_target"
+                    if target is not None
+                    else "unknown_target"
+                )
+                counts[outcome] += 1
+                row = {
+                    "tick": tick,
+                    "stalker_tag": tag,
+                    "target_tag": target_tag,
+                    "previous_target_tag": old[7],
+                    "target_class": outcome,
+                    "cooldown_before": old[6],
+                    "cooldown_after": unit[6],
+                }
+                if local_reaper:
+                    row["target_vitals"] = target[5]
+                    prior_target = previous.get(target_tag)
+                    row["previous_target_vitals"] = (
+                        prior_target[5] if prior_target else None
+                    )
+                    if target[5] <= 13:
+                        low.setdefault(target_tag, []).append(row)
+                rises.append(row)
+        previous, previous_tick = units, tick
+
+    groups = []
+    for target, events in sorted(low.items()):
+        start = 0
+        while start < len(events):
+            stop = start + 1
+            while (
+                stop < len(events) and events[stop]["tick"] - events[start]["tick"] <= 8
+            ):
+                stop += 1
+            if len({row["stalker_tag"] for row in events[start:stop]}) >= 2:
+                groups.append(
+                    {
+                        "reaper_tag": target,
+                        "samples": [
+                            {
+                                "tick": row["tick"],
+                                "stalker_tag": row["stalker_tag"],
+                                "target_vitals": row["target_vitals"],
+                            }
+                            for row in events[start:stop]
+                        ],
+                    }
+                )
+            start = stop
+    return {
+        "from_tick": contact,
+        "through_tick": contact + 448,
+        "adjacent_comparisons": counts["adjacent_comparisons"],
+        "unavailable_comparisons": counts["unavailable_comparisons"],
+        "cooldown_rises": len(rises),
+        "visible_local_reaper_rises": counts["visible_local_reaper"],
+        "other_observed_target_rises": counts["other_observed_target"],
+        "unknown_target_rises": counts["unknown_target"],
+        "rises": rises,
+        "possible_wasted_volley_groups": groups,
+        "evidence_limits": (
+            "Cooldown rises and current order targets are sampled every four loops. "
+            "A rise can reflect an attack between samples, and the visible target can have changed. "
+            "Current target vitals combine health and shields and can already reflect damage. "
+            "Groups require different Stalkers sampling the same Reaper with "
+            "at most 13 combined health and shields within eight loops. "
+            "They do not establish hits, lethal damage, or wasted shots."
+        ),
+    }
+
+
 def summarize(match):
     if (match.get("race"), match.get("opponent"), match.get("guard_expansion")) != (
         "Protoss",
@@ -430,6 +544,7 @@ def summarize(match):
         "natural": {"tag": natural, "center": center, "radius": NATURAL_RADIUS},
         "first_contact_tick": contact,
         "stalker_approaches": list(approaches.values()),
+        "reaper_volleys": reaper_volleys(frames, center, contact),
         "support_orders": support_orders(frames, center),
         "observed_support": list(structures.values()),
         "stalkers_within_six_after_contact": (
