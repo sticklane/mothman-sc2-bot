@@ -1,5 +1,5 @@
 //! Receipt and completion tracking for a single native train command.
-use mothman::economy::{ArmyEvent, ArmyPhase, CombatProduction, advance_army};
+use mothman::economy::{ArmyEvent, ArmyPhase, CombatProduction, ProducerTag, advance_army};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -31,6 +31,12 @@ impl FirstArmy {
             return Err("first army requires an unmodified starting force");
         }
         Ok(Self::from_plan(plan, false))
+    }
+
+    pub(super) fn queen(plan: &CombatProduction) -> Result<Self, &'static str> {
+        let mut order = Self::new(plan)?;
+        order.completed_tags = Some(BTreeSet::new());
+        Ok(order)
     }
 
     pub(super) fn next(plan: &CombatProduction) -> Result<Self, &'static str> {
@@ -68,6 +74,12 @@ impl FirstArmy {
             baseline_tags: plan.completed_tags().iter().copied().collect(),
             completed_tags: repeat.then(BTreeSet::new),
         }
+    }
+
+    pub(super) fn accept(&mut self, producer: ProducerTag, tick: u32) -> Result<(), &'static str> {
+        self.record(ArmyEvent::Receipt, tick)?;
+        self.producer = Some(producer.0);
+        Ok(())
     }
 
     fn phase(&self) -> ArmyPhase {

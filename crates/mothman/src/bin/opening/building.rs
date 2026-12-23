@@ -56,12 +56,18 @@ impl FirstBuilding {
         Ok(())
     }
 
+    pub(super) fn settled(&self, allow_foundation: bool) -> bool {
+        self.completed.is_some()
+            || (allow_foundation && self.accepted.is_some() && self.started.is_some())
+    }
+
     pub fn reserve<'a>(
         &mut self,
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
         building: &ProductionBuilding,
+        trigger_supply: u32,
         ledger: &'a mut ResourceLedger,
     ) -> Result<Option<BuildingReservation<'a>>, Box<dyn Error>> {
         let cost = building.price();
@@ -109,7 +115,7 @@ impl FirstBuilding {
             self.builder = Some(builder.0);
             self.placement = Some((x, y));
             self.kind = building.kind();
-            self.trigger_supply = building.trigger_supply();
+            self.trigger_supply = trigger_supply;
             self.cost = (cost.minerals, cost.gas);
         }
         Ok(reservation)

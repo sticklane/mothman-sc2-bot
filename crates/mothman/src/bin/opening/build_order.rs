@@ -78,6 +78,11 @@ impl Checkpoint {
 
 pub struct BuildOrder {
     race: WorkerRace,
+    goal: Goal,
+    queen_enabled: bool,
+    pending_queen_allowed: bool,
+    queen_pending: bool,
+    pool_first: bool,
     start: u32,
     target: u32,
     forecast_supply: bool,
@@ -87,6 +92,7 @@ pub struct BuildOrder {
     pub first: Option<FirstBuilding>,
     pub pool: Option<FirstBuilding>,
     pub army: Option<FirstArmy>,
+    pub queen: Option<FirstArmy>,
     pub reinforcements: Vec<FirstArmy>,
     pub mining: Mining,
     pub workers_accepted: u32,
@@ -98,24 +104,27 @@ pub struct Frame {
     supply: Option<SupplyProduction>,
     buildings: Vec<(OpeningBuilding, ProductionBuilding)>,
     pub(super) army: Option<CombatProduction>,
+    queen: Option<CombatProduction>,
 }
 
 impl Frame {
     pub fn ledger(&self, world: &World) -> ResourceLedger {
         ResourceLedger::new(
-            Resources {
-                minerals: world.minerals,
-                gas: world.vespene,
-                supply_halves: world.food_cap.saturating_sub(world.food_used) * 2,
-            },
+            Resources::opening_bank(world, self.army.as_ref()),
             self.workers
                 .open_slots()
                 .chain(self.supply.iter().flat_map(SupplyProduction::open_slots))
                 .chain(self.buildings.iter().flat_map(|(_, b)| b.open_slots()))
-                .chain(self.army.iter().flat_map(CombatProduction::open_slots)),
+                .chain(
+                    self.army
+                        .iter()
+                        .chain(&self.queen)
+                        .flat_map(CombatProduction::open_slots),
+                ),
             self.workers.occupied_producers().chain(
                 self.army
                     .iter()
+                    .chain(&self.queen)
                     .flat_map(CombatProduction::occupied_producers),
             ),
             [],
@@ -169,6 +178,11 @@ impl BuildOrder {
         };
         Ok(Self {
             race,
+            goal,
+            queen_enabled: false,
+            pending_queen_allowed: false,
+            queen_pending: false,
+            pool_first: false,
             start,
             target,
             forecast_supply,
@@ -176,6 +190,7 @@ impl BuildOrder {
             checkpoint: None,
             supply,
             army,
+            queen: None,
             reinforcements: Vec::new(),
             first: (goal >= Goal::Production).then(FirstBuilding::default),
             pool: (goal >= Goal::Army && race == WorkerRace::Zerg).then(FirstBuilding::default),
@@ -183,6 +198,105 @@ impl BuildOrder {
             workers_accepted: 0,
             issued: None,
         })
+    }
+
+    pub fn enable_queen(&mut self) -> Result<(), &'static str> {
+        if self.race != WorkerRace::Zerg
+            || self.goal != Goal::SecondArmy
+            || self.issued.is_some()
+            || self.checkpoint.is_some()
+        {
+            return Err("Queen requires a fresh Zerg second army opening");
+        }
+        self.queen_enabled = true;
+        Ok(())
+    }
+
+    pub fn allow_pending_queen(&mut self) -> Result<(), &'static str> {
+        if !self.queen_enabled || self.checkpoint.is_some() {
+            return Err("pending Queen start requires a Queen opening without a checkpoint");
+        }
+        self.pending_queen_allowed = true;
+        Ok(())
+    }
+
+    pub fn pool_before_hatch(&mut self) -> Result<(), &'static str> {
+        if !self.pending_queen_allowed
+            || self.issued.is_some()
+            || self
+                .first
+                .as_ref()
+                .is_some_and(|hatch| hatch.accepted.is_some())
+            || self
+                .pool
+                .as_ref()
+                .is_some_and(|pool| pool.accepted.is_some())
+            || self.checkpoint.is_some()
+        {
+            return Err("Pool-first requires a fresh pending-Queen opening");
+        }
+        self.pool_first = true;
+        Ok(())
+    }
+
+    fn building_trigger(&self, kind: OpeningBuilding, default: u32) -> Option<u32> {
+        if kind == OpeningBuilding::SpawningPool {
+            if self.pool_first {
+                let supply = self.supply.as_ref()?;
+                return supply.accepted.map(|_| supply.start_cap);
+            }
+            self.first.as_ref()?.started?;
+        } else if self.pool_first {
+            self.pool.as_ref()?.started?;
+        }
+        Some(default)
+    }
+
+    fn queen_ready_for_checkpoint(&self) -> bool {
+        !self.queen_enabled
+            || self.queen.as_ref().is_some_and(|queen| {
+                queen.accepted.is_some()
+                    && (queen.completed.is_some()
+                        || (self.pending_queen_allowed && self.queen_pending))
+            })
+    }
+
+    fn observe_queen(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+    ) -> Result<Option<CombatProduction>, &'static str> {
+        if !self.queen_enabled || self.queen.as_ref().is_some_and(|q| q.completed.is_some()) {
+            return Ok(None);
+        }
+        let current = CombatProduction::observe_queen(world, data).ok_or("missing Queen data")?;
+        if self.queen.is_none() {
+            let queen = FirstArmy::queen(&current)?;
+            let supply = self.supply.as_ref().ok_or("missing supply state")?;
+            let ling_supply = self
+                .army
+                .as_ref()
+                .ok_or("missing first army")?
+                .supply_halves;
+            let guard_supply = ling_supply
+                .checked_add(queen.supply_halves)
+                .ok_or("invalid Queen supply")?;
+            let cap = supply
+                .start_cap
+                .checked_add(supply.capacity)
+                .ok_or("invalid opening supply")?;
+            let max_workers = cap
+                .checked_sub(guard_supply.div_ceil(2))
+                .ok_or("invalid Queen supply")?;
+            self.target = self.target.min(max_workers);
+            self.queen = Some(queen);
+        }
+        self.queen
+            .as_mut()
+            .expect("initialized Queen state")
+            .observe(&current, world.tick)?;
+        self.queen_pending = current.observed_pending();
+        Ok(Some(current))
     }
 
     pub fn begin_next(
@@ -209,7 +323,13 @@ impl BuildOrder {
         let next = match self.early_supply.take().filter(|s| s.accepted.is_some()) {
             Some(state) => Some(state),
             None if provider.observed_pending() => return Err("unexpected pending supply"),
-            None => FirstSupply::for_demand(self.race, world, provider, demand_halves),
+            None => FirstSupply::for_demand(
+                self.race,
+                world,
+                provider,
+                Resources::opening_bank(world, frame.army.as_ref()),
+                demand_halves,
+            ),
         };
         self.checkpoint = Some(Checkpoint {
             tick: world.tick,
@@ -278,10 +398,11 @@ impl BuildOrder {
             && self.supply.as_ref().is_none_or(FirstSupply::finished)
             && self
                 .first
-                .iter()
-                .chain(&self.pool)
-                .all(|b| b.completed.is_some())
+                .as_ref()
+                .is_none_or(|b| b.settled(self.pool_first))
+            && self.pool.as_ref().is_none_or(|b| b.settled(false))
             && self.army.as_ref().is_none_or(|a| a.completed.is_some())
+            && self.queen_ready_for_checkpoint()
     }
 
     pub fn charged(&self) -> u32 {
@@ -291,6 +412,7 @@ impl BuildOrder {
             + u32::from(self.first.is_some())
             + u32::from(self.pool.is_some())
             + u32::from(self.army.as_ref().is_some_and(|a| a.accepted.is_some()))
+            + u32::from(self.queen.as_ref().is_some_and(|a| a.accepted.is_some()))
             + self
                 .reinforcements
                 .iter()
@@ -320,10 +442,14 @@ impl BuildOrder {
             None
         };
         let mut buildings = vec![];
-        for (kind, slot) in [
+        let mut opening_buildings = [
             (OpeningBuilding::first(race), &mut self.first),
             (OpeningBuilding::SpawningPool, &mut self.pool),
-        ] {
+        ];
+        if self.pool_first {
+            opening_buildings.swap(0, 1);
+        }
+        for (kind, slot) in opening_buildings {
             if let Some(state) = slot {
                 let current = ProductionBuilding::observe(world, data, kind)
                     .ok_or("missing building data")?;
@@ -352,11 +478,13 @@ impl BuildOrder {
         } else {
             None
         };
+        let queen = self.observe_queen(world, data)?;
         Ok(Frame {
             workers,
             supply,
             buildings,
             army,
+            queen,
         })
     }
 
@@ -379,6 +507,10 @@ impl BuildOrder {
         if self.army.as_ref()?.accepted.is_none()
             || !(army.observed_pending() || army.completed_units() > 0)
             || supply.observed_pending()
+            || frame
+                .queen
+                .as_ref()
+                .is_some_and(|queen| !queen.observed_pending() && queen.completed_units() == 0)
         {
             return None;
         }
@@ -394,7 +526,13 @@ impl BuildOrder {
         {
             return None;
         }
-        FirstSupply::for_demand(self.race, world, supply, demand)
+        FirstSupply::for_demand(
+            self.race,
+            world,
+            supply,
+            Resources::opening_bank(world, Some(army)),
+            demand,
+        )
     }
 
     pub fn reserve<'a>(
@@ -432,21 +570,32 @@ impl BuildOrder {
                 .map(PurchasePlan::Supply));
         }
         for &(kind, ref current) in &frame.buildings {
+            let Some(trigger_supply) = self.building_trigger(kind, current.trigger_supply()) else {
+                continue;
+            };
             let state = if kind == OpeningBuilding::SpawningPool {
-                if self.first.as_ref().is_none_or(|b| b.started.is_none()) {
-                    break;
-                }
                 &mut self.pool
             } else {
                 &mut self.first
             }
             .as_mut()
             .ok_or("missing building step")?;
-            if state.accepted.is_none() && world.food_used >= current.trigger_supply() {
+            if state.accepted.is_none() && world.food_used >= trigger_supply {
                 return Ok(state
-                    .reserve(game, world, data, current, ledger)?
+                    .reserve(game, world, data, current, trigger_supply, ledger)?
                     .map(|r| PurchasePlan::Building(kind, r)));
             }
+        }
+        if let Some(plan) = &frame.queen
+            && self.queen.as_ref().is_some_and(|a| a.accepted.is_none())
+            && plan.prerequisites_ready()
+            && !plan.observed_pending()
+            && plan.open_slots().next().is_some()
+            && plan.price().supply_halves <= ledger.available().supply_halves
+        {
+            // Save for the Queen only while she has a usable lane and supply.
+            // Once accepted, the independent Larva lane may train the Lings.
+            return Ok(plan.reserve(ledger).map(PurchasePlan::Army));
         }
         if let Some(plan) = &frame.army
             && plan.prerequisites_ready()
@@ -540,10 +689,14 @@ impl BuildOrder {
                 self.mining.builder_resumed = None;
                 self.mining.holds_builder = true;
             }
-            Admission::Army(producer) => {
-                let state = self.active_army_mut().ok_or("missing army state")?;
-                state.record(ArmyEvent::Receipt, tick)?;
-                state.producer = Some(producer.0);
+            Admission::Army { producer, kind } => {
+                let state = if self.queen.as_ref().is_some_and(|a| a.kind == kind) {
+                    self.queen.as_mut()
+                } else {
+                    self.active_army_mut().filter(|a| a.kind == kind)
+                }
+                .ok_or("missing army state")?;
+                state.accept(producer, tick)?;
             }
         }
         Ok(())
@@ -559,6 +712,226 @@ mod tests {
         assert_eq!(forecast_demand(0, 2, 4), Some(6));
         assert_eq!(forecast_demand(3, 2, 2), Some(10));
         assert_eq!(forecast_demand(u32::MAX, 2, 2), None);
+    }
+
+    #[test]
+    fn queen_uses_the_hall_and_keeps_ling_receipts_independent() {
+        use mothman::world::{Order, Unit, UnitType};
+
+        let unit = |tag, kind| Unit {
+            tag,
+            kind,
+            progress: 1.0,
+            health: 40.0,
+            ..Unit::default()
+        };
+        let mut world = World {
+            food_cap: 14,
+            food_used: 12,
+            minerals: 200,
+            allies: [(1, unit(1, 86)), (2, unit(2, 89)), (3, unit(3, 151))].into(),
+            ..World::default()
+        };
+        let data = UnitData {
+            units: [
+                (104, 1342, 50, 1., 0.),
+                (105, 1343, 25, 0.5, 0.),
+                (106, 1344, 100, 0., 8.),
+                (126, 1632, 150, 2., 0.),
+            ]
+            .into_iter()
+            .map(
+                |(kind, ability, mineral_cost, food_required, food_provided)| {
+                    (
+                        kind,
+                        UnitType {
+                            ability,
+                            mineral_cost,
+                            food_required,
+                            food_provided,
+                            ..UnitType::default()
+                        },
+                    )
+                },
+            )
+            .collect(),
+        };
+        let mut build =
+            BuildOrder::new(&world, &data, WorkerRace::Zerg, 12, Goal::SecondArmy, false).unwrap();
+        assert_eq!(build.target, 21);
+        assert!(build.observe_queen(&world, &data).unwrap().is_none());
+        assert!(build.allow_pending_queen().is_err());
+        assert!(build.pool_before_hatch().is_err());
+        build.enable_queen().unwrap();
+        assert!(build.pool_before_hatch().is_err());
+        build.allow_pending_queen().unwrap();
+        build.pool_before_hatch().unwrap();
+        let pool_kind = OpeningBuilding::SpawningPool;
+        let hatch_kind = OpeningBuilding::Hatchery;
+        assert_eq!(
+            build.building_trigger(pool_kind, pool_kind.trigger_supply()),
+            None
+        );
+        build
+            .supply
+            .as_mut()
+            .unwrap()
+            .record(SupplyEvent::AcceptedOrder, 20);
+        assert_eq!(
+            build.building_trigger(pool_kind, pool_kind.trigger_supply()),
+            Some(14)
+        );
+        assert_eq!(
+            build.building_trigger(hatch_kind, hatch_kind.trigger_supply()),
+            None
+        );
+        build.pool.as_mut().unwrap().accepted = Some(84);
+        assert_eq!(
+            build.building_trigger(hatch_kind, hatch_kind.trigger_supply()),
+            None
+        );
+        build.pool.as_mut().unwrap().started = Some(88);
+        assert_eq!(
+            build.building_trigger(hatch_kind, hatch_kind.trigger_supply()),
+            Some(16)
+        );
+        assert!(!build.queen_ready_for_checkpoint());
+        let queen = build.observe_queen(&world, &data).unwrap().unwrap();
+        assert_eq!(build.target, 19);
+        let army = CombatProduction::observe(&world, &data, WorkerRace::Zerg).unwrap();
+        world.food_cap = 22;
+        let frame = Frame {
+            workers: WorkerProduction::observe(
+                &world,
+                &data,
+                WorkerRace::Zerg,
+                WorkerObservation::default(),
+                |_| 0,
+            )
+            .unwrap(),
+            supply: None,
+            buildings: Vec::new(),
+            army: Some(army),
+            queen: Some(queen),
+        };
+        let mut ledger = frame.ledger(&world);
+        let prior_charged = build.charged();
+        let queen = frame.queen.as_ref().unwrap();
+        let purchase = queen.reserve(&mut ledger).unwrap();
+        assert_eq!(purchase.slot().producer, ProducerTag(1));
+        build
+            .settle(PurchasePlan::Army(purchase), &[], 100)
+            .unwrap();
+        assert_eq!(build.charged(), prior_charged);
+
+        let purchase = queen.reserve(&mut ledger).unwrap();
+        let slot = purchase.slot();
+        build
+            .settle(PurchasePlan::Army(purchase), &[slot], 104)
+            .unwrap();
+        assert!(build.army.as_ref().unwrap().accepted.is_none());
+        assert_eq!(build.charged(), prior_charged + 1);
+        assert_eq!(ledger.available().minerals, 50);
+        assert!(!build.queen_ready_for_checkpoint());
+
+        world.allies.get_mut(&1).unwrap().orders = vec![Order {
+            ability: queen.ability(),
+            ..Order::default()
+        }];
+        world.tick = 108;
+        assert!(
+            build
+                .observe_queen(&world, &data)
+                .unwrap()
+                .unwrap()
+                .observed_pending()
+        );
+        assert!(build.queen_ready_for_checkpoint());
+        let purchase = frame.army.as_ref().unwrap().reserve(&mut ledger).unwrap();
+        let slot = purchase.slot();
+        assert_eq!(slot.producer, ProducerTag(3));
+        build
+            .settle(PurchasePlan::Army(purchase), &[slot], 108)
+            .unwrap();
+        assert_eq!(build.army.as_ref().unwrap().accepted, Some(108));
+        assert!(build.queen.as_ref().unwrap().completed.is_none());
+
+        world.tick = 500;
+        world.food_used = 22;
+        world
+            .allies
+            .extend((10..29).map(|tag| (tag, unit(tag, 104))));
+        world.allies.insert(5, unit(5, 105));
+        world.allies.insert(6, unit(6, 105));
+        let army = CombatProduction::observe(&world, &data, WorkerRace::Zerg).unwrap();
+        let army_state = build.army.as_mut().unwrap();
+        army_state
+            .record(
+                ArmyEvent::Observation {
+                    pending: true,
+                    completed: 0,
+                },
+                112,
+            )
+            .unwrap();
+        army_state.observe(&army, world.tick).unwrap();
+        let supply = build.supply.as_mut().unwrap();
+        supply.record(SupplyEvent::AcceptedOrder, 20);
+        supply.record(SupplyEvent::ObservedStart, 24);
+        supply.record(SupplyEvent::CapacityGrew, 80);
+        build.pool.as_mut().unwrap().completed = Some(100);
+        let hatch = build.first.as_mut().unwrap();
+        hatch.accepted = Some(96);
+        // A placement command still in transit cannot open the checkpoint.
+        build.workers_accepted = 9;
+        build.issued = Some(4);
+        let frame = Frame {
+            workers: WorkerProduction::observe(
+                &world,
+                &data,
+                WorkerRace::Zerg,
+                WorkerObservation::default(),
+                |_| 0,
+            )
+            .unwrap(),
+            supply: SupplyProduction::observe(&world, &data, WorkerRace::Zerg),
+            buildings: Vec::new(),
+            army: Some(army),
+            queen: build.observe_queen(&world, &data).unwrap(),
+        };
+        assert!(!build.finished(19));
+        build.first.as_mut().unwrap().started = Some(120);
+        assert!(build.finished(19));
+        build.pool_first = false;
+        assert!(!build.finished(19));
+        build.pool_first = true;
+        build.begin_next(&frame, &world, 104).unwrap();
+        assert_eq!(build.consumed(), 2);
+        assert!(build.first.as_ref().unwrap().completed.is_none());
+        assert!(build.queen.as_ref().unwrap().completed.is_none());
+        assert_eq!(build.checkpoint.as_ref().unwrap().army.kind, 105);
+
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        world.tick = 504;
+        build.observe_queen(&world, &data).unwrap();
+        assert!(!build.queen_ready_for_checkpoint());
+        world.allies.insert(4, unit(4, 126));
+        world.tick = 700;
+        build.observe_queen(&world, &data).unwrap();
+        assert_eq!(build.target, 20);
+        assert!(build.queen_ready_for_checkpoint());
+        world.allies.remove(&4);
+        world.dead_units.push(4);
+        world.tick = 704;
+        assert!(build.observe_queen(&world, &data).unwrap().is_none());
+        assert!(build.queen_ready_for_checkpoint());
+        assert_eq!(
+            serde_json::to_value(&build.queen).unwrap(),
+            serde_json::json!({
+                "kind":126, "count":1, "minerals":150, "supply_halves":4,
+                "producer":1, "accepted":104, "observed":108, "completed":700, "completed_tags":[4]
+            })
+        );
     }
 
     #[test]

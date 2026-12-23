@@ -98,9 +98,32 @@ def run_opening(
     forecast_supply=False,
     shadow_models=None,
     respond_to_deficit=False,
+    queen=False,
+    pool_first=False,
+    contact_assist=False,
     raid=None,
+    raid_at=None,
     approach=False,
 ):
+    if pool_first and (not queen or raid_at is None):
+        raise ValueError("--pool-first requires --queen and --raid-at")
+    if raid_at is not None:
+        if type(raid_at) is not int or not 0 < raid_at <= 4096 or raid_at % 4:
+            raise ValueError(
+                "--raid-at requires a positive loop divisible by 4 and at most 4096"
+            )
+        if race != "Zerg" or not second_army or raid is None:
+            raise ValueError("--raid-at requires --race Zerg, --second-army and --raid")
+        if forecast_supply or respond_to_deficit:
+            raise ValueError(
+                "--raid-at excludes --forecast-supply and --respond-to-deficit"
+            )
+    if queen and not (race == "Zerg" and second_army and raid is not None):
+        raise ValueError("--queen requires --race Zerg, --second-army and --raid")
+    if queen and (forecast_supply or respond_to_deficit):
+        raise ValueError("--queen excludes --forecast-supply and --respond-to-deficit")
+    if contact_assist and (raid is None or policy != "assist"):
+        raise ValueError("--contact-assist requires --raid and --policy assist")
     if respond_to_deficit and not (
         raid is not None
         and second_army
@@ -223,7 +246,11 @@ def run_opening(
         *(["--forecast-supply"] if forecast_supply else []),
         *(["--shadow-models"] if shadow_models is not None else []),
         *(["--respond-to-deficit"] if respond_to_deficit else []),
+        *(["--queen"] if queen else []),
+        *(["--pool-first"] if pool_first else []),
+        *(["--contact-assist"] if contact_assist else []),
         *(["--raid", *map(str, raid)] if raid is not None else []),
+        *(["--raid-at", str(raid_at)] if raid_at is not None else []),
         *(["--approach"] if approach else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
@@ -256,6 +283,48 @@ def run_opening(
     report = json.loads(result.stdout)
     if not isinstance(report, dict):
         raise TypeError("native opening must report a JSON object")
+    if raid_at is not None:
+        if any(
+            type(report.get(key)) is not int or report[key] != raid_at
+            for key in ("raid_at", "completed")
+        ):
+            raise ValueError(
+                "native opening must report the exact --raid-at loop in raid_at and completed"
+            )
+    elif "raid_at" in report:
+        raise ValueError("unexpected raid_at report without --raid-at")
+    if queen:
+        queen_report = report.get("queen")
+        if (
+            not isinstance(queen_report, dict)
+            or type(queen_report.get("kind")) is not int
+            or queen_report["kind"] != 126
+            or any(
+                type(queen_report.get(key)) is not int or queen_report[key] <= 0
+                for key in ("count", "minerals", "supply_halves")
+            )
+            or any(
+                key not in queen_report
+                or (
+                    queen_report[key] is not None
+                    and (type(queen_report[key]) is not int or queen_report[key] < 0)
+                )
+                for key in ("producer", "accepted", "observed", "completed")
+            )
+        ):
+            raise ValueError("native opening must report a Queen production batch")
+    elif "queen" in report:
+        raise ValueError("unexpected queen report without --queen")
+    if pool_first:
+        if report.get("pool_first") is not True:
+            raise ValueError("native opening must report pool_first true")
+    elif "pool_first" in report:
+        raise ValueError("unexpected pool_first report without --pool-first")
+    if contact_assist:
+        if report.get("contact_assist") is not True:
+            raise ValueError("native opening must report contact_assist true")
+    elif "contact_assist" in report:
+        raise ValueError("unexpected contact_assist report without --contact-assist")
     if sha256(binary) != digest:
         raise ValueError("frozen binary changed while the opening ran")
     if map_digest is not None:
@@ -322,11 +391,30 @@ def main():
         help="Enable the Zerg Larva deficit response during a second-army raid with shadow models",
     )
     parser.add_argument(
+        "--queen", action="store_true", help="Train a Queen for a Zerg second-army raid"
+    )
+    parser.add_argument(
+        "--pool-first",
+        action="store_true",
+        help="Open with a Spawning Pool before the natural",
+    )
+    parser.add_argument(
+        "--contact-assist",
+        action="store_true",
+        help="Enable contact-based worker support in assist raids",
+    )
+    parser.add_argument(
         "--raid",
         type=int,
         nargs=2,
         metavar=("UNIT_TYPE", "COUNT"),
         help="Run a mineral-line raid after the first army (448 loops, or 1344 with --second-army)",
+    )
+    parser.add_argument(
+        "--raid-at",
+        type=int,
+        metavar="LOOP",
+        help="Start a Zerg second-army raid at an exact loop",
     )
     parser.add_argument(
         "--approach", action="store_true", help="Start the raid at an approach point"
@@ -432,7 +520,11 @@ def main():
             forecast_supply=args.forecast_supply,
             shadow_models=args.shadow_models,
             respond_to_deficit=args.respond_to_deficit,
+            queen=args.queen,
+            pool_first=args.pool_first,
+            contact_assist=args.contact_assist,
             raid=args.raid,
+            raid_at=args.raid_at,
             approach=args.approach,
             recover_workers=args.recover_workers,
         )

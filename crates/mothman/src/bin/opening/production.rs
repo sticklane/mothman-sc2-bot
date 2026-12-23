@@ -23,8 +23,8 @@ pub struct FirstSupply {
     pub placement: Option<(f32, f32)>,
 }
 
-fn needs_supply(cap: u32, used: u32, demand_halves: u32) -> bool {
-    cap.saturating_sub(used).saturating_mul(2) < demand_halves
+fn needs_supply(bank: Resources, demand_halves: u32) -> bool {
+    bank.supply_halves < demand_halves
 }
 
 impl FirstSupply {
@@ -53,9 +53,10 @@ impl FirstSupply {
         race: WorkerRace,
         world: &World,
         provider: &SupplyProduction,
+        bank: Resources,
         demand_halves: u32,
     ) -> Option<Self> {
-        if !needs_supply(world.food_cap, world.food_used, demand_halves) {
+        if !needs_supply(bank, demand_halves) {
             return None;
         }
         let mut next = Self::new(race, world.food_cap, provider);
@@ -224,7 +225,7 @@ pub enum Admission {
     Workers(u32),
     Supply(ProducerTag),
     Building(OpeningBuilding),
-    Army(ProducerTag),
+    Army { producer: ProducerTag, kind: u32 },
 }
 
 impl PurchasePlan<'_> {
@@ -252,8 +253,12 @@ impl PurchasePlan<'_> {
             Self::Army(r) => {
                 let slot = r.slot();
                 let accepted = single(slot)?;
+                let kind = r.kind();
                 r.commit(accepted);
-                Ok(accepted.then_some(Admission::Army(slot.producer)))
+                Ok(accepted.then_some(Admission::Army {
+                    producer: slot.producer,
+                    kind,
+                }))
             }
             Self::Building(kind, r) => {
                 let accepted = single(r.slot())?;
@@ -391,7 +396,10 @@ mod admission_tests {
         let r = PurchasePlan::Army(plan.reserve(&mut ledger).unwrap());
         assert_eq!(
             r.settle(&[expected]),
-            Ok(Some(Admission::Army(expected.producer)))
+            Ok(Some(Admission::Army {
+                producer: expected.producer,
+                kind: 48
+            }))
         );
         assert_eq!(ledger.available(), Resources::default());
     }
@@ -399,9 +407,14 @@ mod admission_tests {
 
 #[test]
 fn supply_uses_the_combined_remaining_cost_in_half_units() {
-    assert!(needs_supply(23, 23, 4));
-    assert!(needs_supply(23, 21, 5));
-    assert!(!needs_supply(23, 21, 4));
-    assert!(!needs_supply(23, 20, 5));
-    assert!(needs_supply(22, 23, 2));
+    let free = |supply_halves| Resources {
+        supply_halves,
+        ..Default::default()
+    };
+    assert!(needs_supply(free(0), 4));
+    assert!(needs_supply(free(1), 2));
+    assert!(!needs_supply(free(2), 2));
+    assert!(needs_supply(free(4), 5));
+    assert!(!needs_supply(free(4), 4));
+    assert!(!needs_supply(free(6), 5));
 }

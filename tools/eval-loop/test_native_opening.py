@@ -319,6 +319,235 @@ class SecondArmyLauncher(unittest.TestCase):
             launch(respond_to_deficit=True)
             self.assertEqual(run.call_args.args[0].count("--respond-to-deficit"), 1)
 
+    def test_exact_raid_loop_validation_and_receipt(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90)
+        options = {"raid": [49, 1], "second_army": True}
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"raid_at":4096,"completed":4096}'),
+        ) as run:
+            for tick in (True, 4.0, 0, -4, 7, 4100):
+                with (
+                    self.subTest(tick=tick),
+                    self.assertRaisesRegex(ValueError, "positive loop"),
+                ):
+                    run_opening(*args, **options, raid_at=tick)
+            for override in (
+                {"second_army": False},
+                {"raid": None},
+                {"forecast_supply": True},
+                {"respond_to_deficit": True},
+            ):
+                with (
+                    self.subTest(override=override),
+                    self.assertRaisesRegex(ValueError, "--raid-at"),
+                ):
+                    run_opening(*args, **(options | override), raid_at=4096)
+            with self.assertRaisesRegex(ValueError, "requires --race Zerg"):
+                run_opening(*args[:2], "Random", *args[3:], **options, raid_at=4096)
+            run.assert_not_called()
+
+            self.assertEqual(
+                run_opening(*args, **options, raid_at=4096)["completed"], 4096
+            )
+            command = run.call_args.args[0]
+            i = command.index("--raid-at")
+            self.assertEqual(command[i : i + 2], ["--raid-at", "4096"])
+            with self.assertRaisesRegex(ValueError, "unexpected raid_at"):
+                run_opening(*args, **options)
+
+            for report in (
+                {"completed": 4096},
+                {"raid_at": 4096},
+                {"raid_at": 4096, "completed": 4092},
+                {"raid_at": 4096.0, "completed": 4096},
+            ):
+                run.return_value.stdout = json.dumps(report)
+                with (
+                    self.subTest(report=report),
+                    self.assertRaisesRegex(ValueError, "exact --raid-at"),
+                ):
+                    run_opening(*args, **options, raid_at=4096)
+
+    def test_pool_first_requires_queen_and_exact_clock_and_checks_report(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90)
+        options = {"raid": [49, 1], "second_army": True, "queen": True, "raid_at": 4000}
+        report = {
+            "queen": {
+                "kind": 126,
+                "count": 1,
+                "minerals": 150,
+                "supply_halves": 4,
+                "producer": 3,
+                "accepted": 40,
+                "observed": 44,
+                "completed": 60,
+            },
+            "raid_at": 4000,
+            "completed": 4000,
+        }
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(
+                stdout=json.dumps({**report, "pool_first": True})
+            ),
+        ) as run:
+            for missing in ({"queen": False}, {"raid_at": None}):
+                with (
+                    self.subTest(missing=missing),
+                    self.assertRaisesRegex(ValueError, "--pool-first requires"),
+                ):
+                    run_opening(*args, **(options | missing), pool_first=True)
+            run.assert_not_called()
+            self.assertIs(
+                run_opening(*args, **options, pool_first=True)["pool_first"], True
+            )
+            self.assertEqual(run.call_args.args[0].count("--pool-first"), 1)
+            with self.assertRaisesRegex(ValueError, "unexpected pool_first"):
+                run_opening(*args, **options)
+            for invalid in (
+                report,
+                {**report, "pool_first": 1},
+                {**report, "pool_first": False},
+            ):
+                run.return_value.stdout = json.dumps(invalid)
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "pool_first true"),
+                ):
+                    run_opening(*args, **options, pool_first=True)
+
+    def test_queen_and_contact_assist_prerequisites(self):
+        import sys
+
+        with patch("native_opening.subprocess.run") as run:
+            for race, options, message in (
+                (
+                    "Random",
+                    {"queen": True, "second_army": True, "raid": [49, 1]},
+                    "--queen requires",
+                ),
+                ("Zerg", {"queen": True, "raid": [49, 1]}, "--queen requires"),
+                ("Zerg", {"queen": True, "second_army": True}, "--queen requires"),
+                (
+                    "Zerg",
+                    {
+                        "queen": True,
+                        "second_army": True,
+                        "raid": [49, 1],
+                        "forecast_supply": True,
+                    },
+                    "--queen excludes",
+                ),
+                (
+                    "Zerg",
+                    {
+                        "queen": True,
+                        "second_army": True,
+                        "raid": [49, 1],
+                        "respond_to_deficit": True,
+                    },
+                    "--queen excludes",
+                ),
+                (
+                    "Zerg",
+                    {"contact_assist": True, "raid": [49, 1]},
+                    "--contact-assist requires",
+                ),
+                (
+                    "Zerg",
+                    {"contact_assist": True, "policy": "assist"},
+                    "--contact-assist requires",
+                ),
+            ):
+                with (
+                    self.subTest(options=options),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    run_opening(
+                        Path(sys.executable),
+                        Path(__file__),
+                        race,
+                        456,
+                        [60, 30, 40],
+                        90,
+                        **options,
+                    )
+            run.assert_not_called()
+
+    def test_queen_and_contact_assist_can_share_a_shadow_raid(self):
+        import sys
+
+        queen = {
+            "kind": 126,
+            "count": 1,
+            "minerals": 150,
+            "supply_halves": 4,
+            "producer": 3,
+            "accepted": 40,
+            "observed": 44,
+            "completed": 60,
+        }
+        report = {
+            "queen": queen,
+            "contact_assist": True,
+            "shadow": [{"tick": 4}],
+            "raid_at": 4000,
+            "completed": 4000,
+        }
+        args = (Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90)
+        options = {
+            "raid": [49, 1],
+            "second_army": True,
+            "policy": "assist",
+            "queen": True,
+            "contact_assist": True,
+            "raid_at": 4000,
+            "shadow_models": Path("/tmp/staged models"),
+        }
+        with (
+            patch(
+                "native_opening.verify_models", return_value={"neural": "a", "owm": "b"}
+            ),
+            patch(
+                "native_opening.subprocess.run",
+                return_value=SimpleNamespace(stdout=json.dumps(report)),
+            ) as run,
+        ):
+            result = run_opening(*args, **options)
+            for flag in ("--queen", "--contact-assist", "--shadow-models"):
+                self.assertEqual(run.call_args.args[0].count(flag), 1)
+            self.assertEqual(result["queen"], queen)
+            self.assertIs(result["contact_assist"], True)
+
+            for invalid, message in (
+                ({**report, "queen": {"kind": 49}}, "Queen production"),
+                ({**report, "queen": {**queen, "observed": "44"}}, "Queen production"),
+                ({**report, "contact_assist": 1}, "contact_assist true"),
+                (
+                    {"queen": queen, "raid_at": 4000, "completed": 4000},
+                    "contact_assist true",
+                ),
+            ):
+                run.return_value.stdout = json.dumps(invalid)
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    run_opening(*args, **options)
+
+            for key, option in (
+                ("queen", "queen"),
+                ("contact_assist", "contact_assist"),
+            ):
+                run.return_value.stdout = json.dumps(report)
+                with self.assertRaisesRegex(ValueError, f"unexpected {key} report"):
+                    run_opening(*args, **(options | {option: False}))
+
     def test_shadow_models_mount_only_verified_payloads(self):
         import sys
 

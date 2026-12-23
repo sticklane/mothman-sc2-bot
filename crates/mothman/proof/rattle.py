@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense/mineral_support.rs",
+        "contact_shot",
+        "not hit && survives && adjacent && covered",
+    ),
+    (
         "economy/larva.rs",
         "guard_larva",
         "capped && saturated && deficit && below",

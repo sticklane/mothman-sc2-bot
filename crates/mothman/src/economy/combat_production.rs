@@ -1,4 +1,4 @@
-//! Ledger reservations for Marines, Zealots, and Zergling pairs.
+//! Ledger reservations for opening combat units.
 
 use crate::{
     actions::{Action, Target},
@@ -14,7 +14,6 @@ const COMPLETE_PROGRESS: f32 = 1.0;
 
 #[derive(Debug)]
 pub struct CombatProduction {
-    race: WorkerRace,
     kind: u32,
     ability: u32,
     price: Resources,
@@ -42,11 +41,31 @@ impl CombatProduction {
             WorkerRace::Protoss => (73, 62),
             WorkerRace::Zerg => (105, 151),
         };
+        Self::observe_unit(world, data, kind, producer_kind, race)
+    }
+
+    /// Queens train individually at an idle Zerg town hall after a Spawning Pool.
+    pub fn observe_queen(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, 126, 86, WorkerRace::Zerg)
+    }
+
+    fn observe_unit(
+        world: &World,
+        data: &UnitData,
+        kind: u32,
+        producer_kind: u32,
+        race: WorkerRace,
+    ) -> Option<Self> {
         let target = data.units.get(&kind)?;
         if target.structure || target.ability == 0 || target.ability > i32::MAX as u32 {
             return None;
         }
-        let price = command_price(race, target)?;
+        let price = command_price(kind == 105, target)?;
+        let tech_kind = if race == WorkerRace::Zerg {
+            89
+        } else {
+            producer_kind
+        };
         let mut prerequisites_ready = false;
         let mut observed_pending = false;
         let mut completed_tags = Vec::new();
@@ -64,17 +83,16 @@ impl CombatProduction {
                     observed_pending = true;
                 }
             }
-            let tech_kind = if race == WorkerRace::Zerg {
-                89
-            } else {
-                producer_kind
-            };
             if unit.kind == tech_kind && completed && !unit.flying {
                 prerequisites_ready |= race != WorkerRace::Protoss || unit.powered;
             }
 
-            let is_producer = unit.kind == producer_kind;
-            let is_egg = race == WorkerRace::Zerg && unit.kind == 103;
+            let is_producer = if kind == 126 {
+                matches!(unit.kind, 86 | 100 | 101)
+            } else {
+                unit.kind == producer_kind
+            };
+            let is_egg = kind == 105 && unit.kind == 103;
             if !is_producer && !is_egg {
                 continue;
             }
@@ -99,7 +117,6 @@ impl CombatProduction {
         producers.sort_unstable_by_key(|slot| slot.producer.0);
         occupied.sort_unstable_by_key(|tag| tag.0);
         Some(Self {
-            race,
             kind,
             ability: target.ability,
             price,
@@ -125,7 +142,7 @@ impl CombatProduction {
     }
 
     pub fn units_per_command(&self) -> u32 {
-        if self.race == WorkerRace::Zerg { 2 } else { 1 }
+        if self.kind == 105 { 2 } else { 1 }
     }
 
     pub fn prerequisites_ready(&self) -> bool {
@@ -208,6 +225,10 @@ pub struct CombatReservation<'a> {
 }
 
 impl CombatReservation<'_> {
+    pub fn kind(&self) -> u32 {
+        self.kind
+    }
+
     pub fn slot(&self) -> ProductionSlot {
         self.order.slots()[0]
     }
@@ -233,12 +254,12 @@ impl CombatReservation<'_> {
     }
 }
 
-fn command_price(race: WorkerRace, target: &UnitType) -> Option<Resources> {
+fn command_price(zergling_pair: bool, target: &UnitType) -> Option<Resources> {
     // Base75689 describes one Zergling as 25M and 0.5 supply. Match Racket's
     // pair normalization and also accept a catalog already priced per pair.
-    let multiplier = match (race, target.food_required) {
-        (WorkerRace::Zerg, 0.5) => 2,
-        (WorkerRace::Zerg, 1.0) | (WorkerRace::Terran | WorkerRace::Protoss, _) => 1,
+    let multiplier = match (zergling_pair, target.food_required) {
+        (true, 0.5) => 2,
+        (true, 1.0) | (false, _) => 1,
         _ => return None,
     };
     let supply_halves = f64::from(target.food_required) * 2.0 * f64::from(multiplier);
@@ -336,5 +357,103 @@ pub fn advance_army(
         Observation { pending: false, .. } if phase == Accepted => Err(Error::UnobservedOrder),
         Observation { completed, .. } if completed == expected || phase == Complete => Ok(Complete),
         Observation { .. } => Ok(Observed),
+    }
+}
+
+#[cfg(test)]
+mod queen_tests {
+    use super::*;
+    use crate::world::Order;
+
+    fn unit(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            health: 40.0,
+            progress: 1.0,
+            ..Unit::default()
+        }
+    }
+
+    #[test]
+    fn queen_is_single_hall_train_with_pool_and_pending_order_checks() {
+        let data = UnitData {
+            units: [(
+                126,
+                UnitType {
+                    ability: 1632,
+                    mineral_cost: 150,
+                    food_required: 2.0,
+                    ..UnitType::default()
+                },
+            )]
+            .into(),
+        };
+        let mut world = World::default();
+        world.allies.extend(
+            [unit(1, 151), unit(2, 86), unit(3, 100), unit(4, 101)]
+                .into_iter()
+                .map(|u| (u.tag, u)),
+        );
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: 1216,
+            ..Order::default()
+        });
+        let observe = |world: &World| CombatProduction::observe_queen(world, &data).unwrap();
+        let missing_pool = observe(&world);
+        assert!(!missing_pool.prerequisites_ready());
+        assert_eq!(missing_pool.open_slots().count(), 0);
+        world.allies.insert(5, unit(5, 89));
+        let ready = observe(&world);
+        assert_eq!(ready.units_per_command(), 1);
+        let price = Resources {
+            minerals: 150,
+            gas: 0,
+            supply_halves: 4,
+        };
+        assert_eq!(ready.price(), price);
+        assert_eq!(
+            ready.open_slots().map(|s| s.producer.0).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        let mut ledger =
+            ResourceLedger::new(price, ready.open_slots(), ready.occupied_producers(), []);
+        let reservation = ready.reserve(&mut ledger).unwrap();
+        assert_eq!(
+            reservation.action(),
+            Action::UnitCommand {
+                ability: 1632,
+                target: Target::None,
+                tags: vec![3],
+                queue: false,
+            }
+        );
+        reservation.commit(true);
+        assert_eq!(ledger.available(), Resources::default());
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 1632,
+            ..Order::default()
+        });
+        let pending = observe(&world);
+        assert!(pending.observed_pending());
+        let mut ledger = ResourceLedger::new(
+            price,
+            pending.open_slots(),
+            pending.occupied_producers(),
+            [],
+        );
+        assert!(pending.reserve_next(&mut ledger).is_none());
+        world.allies.get_mut(&3).unwrap().orders.clear();
+        world.allies.insert(6, unit(6, 126));
+        let completed = observe(&world);
+        assert_eq!(completed.completed_tags(), &[6]);
+        let mut ledger = ResourceLedger::new(
+            price,
+            completed.open_slots(),
+            completed.occupied_producers(),
+            [],
+        );
+        assert!(completed.reserve(&mut ledger).is_none());
+        assert!(completed.reserve_next(&mut ledger).is_some());
     }
 }

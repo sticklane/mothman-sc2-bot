@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army [--forecast-supply] [--shadow-models [--respond-to-deficit]]] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army [--forecast-supply] [--shadow-models [--respond-to-deficit]]] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach] [--raid-at LOOP] [--queen [--pool-first]] [--contact-assist]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
@@ -63,7 +63,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut forecast_supply = false;
     let mut shadow_models = false;
     let mut respond_to_deficit = false;
+    let mut queen = false;
+    let mut pool_first = false;
+    let mut contact_assist = false;
     let mut raid_spec = None;
+    let mut raid_at = None;
     let mut approach = false;
     let mut formation = None;
     let mut study = None;
@@ -72,6 +76,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(flag) = options.next() {
         if flag == "--approach" {
             approach = true;
+            continue;
+        }
+        if flag == "--pool-first" {
+            pool_first = true;
+            continue;
+        }
+        if flag == "--queen" {
+            queen = true;
+            continue;
+        }
+        if flag == "--contact-assist" {
+            contact_assist = true;
             continue;
         }
         if flag == "--respond-to-deficit" {
@@ -106,6 +122,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let arg = options.next().ok_or("missing option argument")?;
         match flag {
+            "--raid-at" => {
+                let tick = arg.parse::<u32>()?;
+                if tick == 0
+                    || tick > 4096
+                    || !tick.is_multiple_of(4)
+                    || raid_at.replace(tick).is_some()
+                {
+                    return Err("expected one raid loop divisible by four in 4..=4096".into());
+                }
+            }
             "--raid" => {
                 let kind = arg.parse::<u32>()?;
                 let count = options.next().ok_or("missing raid count")?.parse::<u32>()?;
@@ -157,6 +183,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
         })
         || ((policy == "assist" || approach) && raid_spec.is_none())
+        || (raid_at.is_some()
+            && (requested != "Zerg"
+                || goal != Goal::SecondArmy
+                || raid_spec.is_none()
+                || forecast_supply
+                || respond_to_deficit))
+        || (pool_first && (!queen || raid_at.is_none()))
+        || (queen
+            && (requested != "Zerg"
+                || goal != Goal::SecondArmy
+                || raid_spec.is_none()
+                || forecast_supply
+                || respond_to_deficit))
+        || (contact_assist && (policy != "assist" || raid_spec.is_none()))
         || (respond_to_deficit && (!shadow_models || raid_spec.is_none() || requested != "Zerg"))
         || ((forecast_supply || shadow_models) && goal != Goal::SecondArmy)
         || (goal == Goal::SecondArmy && horizon != 0)
@@ -197,10 +237,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         horizon,
         goal,
         raid_spec,
+        raid_at,
         approach,
         forecast_supply,
         shadow_models,
         respond_to_deficit,
+        queen,
+        pool_first,
+        contact_assist,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -256,10 +300,14 @@ struct Trial<'a> {
     horizon: u32,
     goal: Goal,
     raid_spec: Option<(u32, u32)>,
+    raid_at: Option<u32>,
     approach: bool,
     forecast_supply: bool,
     shadow_models: bool,
     respond_to_deficit: bool,
+    queen: bool,
+    pool_first: bool,
+    contact_assist: bool,
     recover_workers: bool,
 }
 
@@ -279,10 +327,14 @@ fn run(
         horizon,
         goal,
         raid_spec,
+        raid_at,
         approach,
         forecast_supply,
         shadow_models,
         respond_to_deficit,
+        queen,
+        pool_first,
+        contact_assist,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -329,6 +381,15 @@ fn run(
     let mut deployed = false;
     let start = count(&world);
     let mut build = BuildOrder::new(&world, &data, race, start, goal, forecast_supply)?;
+    if queen {
+        build.enable_queen()?;
+        if raid_at.is_some() {
+            build.allow_pending_queen()?;
+            if pool_first {
+                build.pool_before_hatch()?;
+            }
+        }
+    }
     let mut structures = mothman::owm::EnemyStructureHistory::default();
     let mut raid: Option<Raid> = None;
     let mut disruption: Option<MiningDisruption> = None;
@@ -348,7 +409,7 @@ fn run(
     let initial_score = world.score.clone();
     let mut charged_effective = 0;
     let mut history = mothman::owm::EnemyWorkerHistory::default();
-    let mut support = mothman::defense::MineralSupport::default();
+    let mut support = mothman::defense::MineralSupport::with_contact_assist(contact_assist);
     let mut pressure = mothman::engagement::Pressure::default();
     let mut exited = std::collections::HashSet::<u64>::new();
     while world.tick - start_tick <= limit {
@@ -379,7 +440,17 @@ fn run(
         let enemy_structures = structures.observe(&world, &data);
         contacts.observe(&world, &data);
         let frame = build.observe(&world, &data, worker)?;
-        if build.finished(count(&world)) {
+        // Holding the checkpoint keeps the second production cycle and the
+        // first frame of enemy exposure on exactly the same clock in both arms.
+        let ready = build.finished(count(&world));
+        if raid_at == Some(world.tick) && !ready {
+            return Err(format!(
+                "opening prerequisites missing at scheduled raid loop {}",
+                world.tick
+            )
+            .into());
+        }
+        if ready && raid_at.is_none_or(|tick| world.tick >= tick) {
             if goal == Goal::SecondArmy && build.checkpoint.is_none() {
                 build.begin_next(&frame, &world, worker)?;
                 if raid_spec.is_some() {
@@ -422,7 +493,14 @@ fn run(
                 return Err("raid requires a unit with a ground weapon".into());
             }
             let combat = build.army.as_ref().ok_or("raid requires first army")?.kind;
-            let (mut attack, mut spawn) = Raid::start(&world, worker, combat, kind, number)?;
+            let (mut attack, mut spawn) = Raid::start(
+                &world,
+                worker,
+                combat,
+                build.queen.as_ref().map(|q| q.kind),
+                kind,
+                number,
+            )?;
             if approach {
                 attack.approach(&mut spawn, &world, &map)?;
             }
@@ -466,6 +544,24 @@ fn run(
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
+            if pool_first {
+                if build.first.as_ref().is_none_or(|b| b.completed.is_none()) {
+                    return Err("paid Hatchery did not finish by the end of the raid".into());
+                }
+                report["pool_first"] = json!(true);
+            }
+            if let Some(tick) = raid_at {
+                report["raid_at"] = json!(tick);
+            }
+            if let Some(ref guard) = build.queen {
+                if guard.completed.is_none() {
+                    return Err("Queen purchase never completed during raid".into());
+                }
+                report["queen"] = json!(guard);
+            }
+            if contact_assist {
+                report["contact_assist"] = json!(true);
+            }
             if let Some(shadow) = shadow {
                 shadow.report(&mut report);
                 if respond_to_deficit {
@@ -677,7 +773,14 @@ fn run(
                     } => world.enemies.get(tag),
                     _ => None,
                 };
-                return Err(format!("{policy} rejected at loop {} {result:?} {action:?} visibility {:?} target {target:?} deaths {:?}",world.tick,target.and_then(|u|world.visibility(u.x,u.y)),world.dead_units).into());
+                return Err(format!(
+                    "{policy} rejected at loop {} {result:?} {action:?} supply {}/{} army {:?} workers {} visibility {:?} target {target:?} deaths {:?}",
+                    world.tick, world.food_used, world.food_cap,
+                    frame.army.as_ref().map(|a| a.completed_units()),
+                    frame.workers.workers_including_orders(),
+                    target.and_then(|u| world.visibility(u.x, u.y)),
+                    world.dead_units
+                ).into());
             }
             if let Some(attack) = &mut raid {
                 attack.record(world.tick, &batch);

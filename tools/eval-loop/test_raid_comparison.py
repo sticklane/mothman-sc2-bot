@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from native_opening import MAP, main, resolve_map, run_opening
-from raid_comparison import compare
+from raid_comparison import compare, compare_queen, worker_attack_evidence
 
 
 def report(policy):
@@ -158,6 +158,36 @@ def deficit_pair():
 
 
 class RaidComparison(unittest.TestCase):
+    def test_attack_receipts_and_observed_swings_are_distinct(self):
+        def sample(tag, cooldown, order):
+            return [tag, 0, 0, 40, 0, cooldown, order]
+
+        swing = [23, 10, None]
+        gather = [3666, 99, None]
+        raid = {
+            "started_tick": 20,
+            "support_orders": [[20, 23, [1, 2], 10, False], [28, 3666, [1], 99, False]],
+            "samples": [
+                [20, [], [], [sample(1, 0, gather), sample(2, -0.125, gather)]],
+                [24, [], [], [sample(1, 0, swing), sample(2, 0, gather)]],
+                [28, [], [], [sample(1, 8, swing), sample(2, 8, None)]],
+                [32, [], [], [sample(1, 4, gather), sample(2, 4, None)]],
+            ],
+        }
+        self.assertEqual(worker_attack_evidence(raid, 32), (2, 1))
+        raid["samples"].pop(1)
+        self.assertEqual(worker_attack_evidence(raid, 32), (2, None))
+
+    def test_losing_vision_is_not_a_confirmed_kill(self):
+        before, after = report("passive"), report("defend")
+        after["raid"]["raiders_visible_at_end"] = 0
+        result = compare(before, after)["defend"]
+        self.assertEqual(result["raiders_unaccounted_for"], 1)
+        self.assertEqual(result["raiders_confirmed_dead"], 0)
+        after["raid"]["raiders_visible_at_end"] = 2
+        with self.assertRaisesRegex(ValueError, "unverified raid"):
+            compare(before, after)
+
     def test_absent_income_or_shot_is_unknown_and_deaths_use_tags(self):
         before, after = report("passive"), report("defend")
         before["raid"]["worker_deaths"] = {"2": 2848}
@@ -537,6 +567,93 @@ class RaidComparison(unittest.TestCase):
                 mutate(treatment)
                 compare(control, treatment)
 
+    def test_contact_assist_compares_worker_order_types_and_first_changed_tick(self):
+        before, after = report("assist"), report("assist")
+        after["contact_assist"] = True
+        gather = [2404, 3666, [2], 20, False]
+        attack = [2408, 23, [2], 10, False]
+        before["raid"].update(support_commands=1, support_orders=[gather])
+        after["raid"].update(support_commands=2, support_orders=[gather, attack])
+        result = compare(before, after)
+        self.assertEqual(result["assist"]["worker_gather_commands"], 1)
+        self.assertEqual(result["contact_assist"]["worker_attack_commands"], 1)
+        self.assertEqual(
+            result["contact_assist_minus_assist"]["worker_attack_commands"], 1
+        )
+        self.assertEqual(
+            result["first_support_order_change"],
+            {"tick": 2408, "assist": [], "contact_assist": [attack]},
+        )
+        after["raid"].update(support_commands=1, support_orders=[gather])
+        self.assertIsNone(compare(before, after)["first_support_order_change"])
+
+    def test_contact_assist_requires_same_policy_models_and_no_deficit_response(self):
+        for control_changes, treatment_changes, reason in (
+            ({"contact_assist": True}, {}, "contact assist requires"),
+            ({}, {"contact_assist": False}, "contact assist requires"),
+            ({"policy": "defend"}, {}, "contact assist requires"),
+            ({}, {"deficit_reinforcements": []}, "contact assist requires"),
+            (
+                {},
+                {"model_sha256": {"neural": "a" * 64, "owm": "b" * 64}},
+                "unmatched shadow",
+            ),
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                before, after = report("assist"), report("assist")
+                after["contact_assist"] = True
+                before.update(control_changes)
+                after.update(treatment_changes)
+                compare(before, after)
+
+    def test_contact_assist_pairs_actual_initial_queen(self):
+        before, after = extended("assist"), extended("assist")
+        after["contact_assist"] = True
+        for arm in (before, after):
+            arm.update(race="Zerg", requested="Zerg")
+            arm["queen"] = {
+                "kind": 126,
+                "count": 1,
+                "minerals": 150,
+                "supply_halves": 4,
+                "producer": 5,
+                "accepted": 1250,
+                "observed": 1254,
+                "completed": 2050,
+            }
+            arm["raid_initial"]["allies"] = {"8": [126, 20, 30, 150, 0, 0, 1]}
+            arm["raid"]["guards_at_start"].append(8)
+            arm["raid"]["guards_completed"].append(8)
+        self.assertEqual(compare(before, after)["queen"]["kind"], 126)
+
+        after["queen"]["completed_tags"] = [8]
+        with self.assertRaisesRegex(ValueError, "unmatched Queen"):
+            compare(before, after)
+        before["queen"]["completed_tags"] = [8]
+        self.assertEqual(compare(before, after)["queen"]["completed_tags"], [8])
+        after["pool_first"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched pool_first"):
+            compare(before, after)
+        before["pool_first"] = True
+        for arm in (before, after):
+            arm["first_production"] = {"kind": 86, "started": 400}
+            arm["spawning_pool"] = {"kind": 89, "started": 300, "completed": 900}
+        self.assertIs(compare(before, after)["pool_first"], True)
+
+        for arm in (before, after):
+            arm["queen"]["completed"] = 2404
+        with self.assertRaisesRegex(ValueError, "unverified initial Queen"):
+            compare(before, after)
+
+        after.pop("queen")
+        after.pop("contact_assist")
+        before["policy"] = "defend"
+        with self.assertRaisesRegex(ValueError, "unmatched Queen"):
+            compare(before, after)
+
     def test_forecast_modes_and_initial_supply_must_match(self):
         before, after = extended("defend"), extended("assist")
         after["forecast_supply"] = False
@@ -579,3 +696,159 @@ class RaidComparison(unittest.TestCase):
             ):
                 after["raid_production"]["supply"] = {**supply, stage: invalid}
                 compare(before, after)
+
+    def test_fixed_queen_comparison_preserves_different_starting_economics(self):
+        before, after = extended("defend"), extended("defend")
+        for arm, workers, lings, minerals in (
+            (before, [2, 3], [7, 8], 200),
+            (after, [12], [17, 18], 50),
+        ):
+            arm.update(
+                race="Zerg",
+                requested="Zerg",
+                raid_at=2400,
+                minerals=120,
+                map="Map.SC2Map",
+                map_sha256="a" * 64,
+            )
+            arm["first_production"] = {"kind": 86, "started": 400}
+            arm["spawning_pool"] = {"kind": 89, "started": 500, "completed": 900}
+            arm["raid_initial"].update(
+                minerals=minerals,
+                allies={str(tag): [105, 30, 36, 35, 0, 0, 1] for tag in lings},
+            )
+            arm["first_army"].update(
+                kind=105, count=2, accepted=1000, observed=1004, completed=1380
+            )
+            arm["raid"].update(
+                workers_at_start=workers.copy(),
+                workers_completed=workers.copy(),
+                guards_at_start=lings.copy(),
+                guards_completed=lings.copy(),
+                workers_visible_at_end=len(workers),
+                guards_visible_at_end=2,
+            )
+            arm["raid_production"].update(
+                target_workers=len(workers) + 1, target_guards=2
+            )
+            arm["raid_production"]["army"].update(kind=105, count=2)
+            arm["mining_disruption"].update(initial_workers=len(workers))
+            arm["mining_disruption"]["worker_loops"]["gathering"] = len(workers) * 1344
+        after["queen"] = {
+            "kind": 126,
+            "count": 1,
+            "minerals": 150,
+            "supply_halves": 4,
+            "producer": 5,
+            "accepted": 1400,
+            "observed": 1404,
+            "completed": 2200,
+            "completed_tags": [19],
+        }
+        after["raid_initial"]["allies"]["19"] = [126, 20, 30, 150, 0, 0, 1]
+        after["raid"]["guards_at_start"].append(19)
+        after["raid"]["guards_completed"].append(19)
+        after["raid"]["guards_visible_at_end"] = 3
+        result = compare_queen(before, after)
+        self.assertEqual(result["queen_minus_no_queen"]["minerals_at_start"], -150)
+        self.assertEqual(result["queen_minus_no_queen"]["workers_at_start"], -1)
+        self.assertEqual(result["queen_timing"]["completed"], 2200)
+        self.assertEqual(result["queen"]["guards_remaining"], 3)
+        from copy import deepcopy
+
+        hatch_first = deepcopy(after)
+        with self.assertRaisesRegex(ValueError, "fixed Zerg opening"):
+            compare_queen(hatch_first, after)
+        after["pool_first"] = True
+        with self.assertRaisesRegex(ValueError, "fixed Zerg opening"):
+            compare_queen(before, after)
+        with self.assertRaisesRegex(ValueError, "opening order"):
+            compare_queen(hatch_first, after)
+        after["spawning_pool"]["started"] = 300
+        self.assertIs(compare_queen(hatch_first, after)["pool_first"], True)
+
+        after["queen"].update(accepted=1800, observed=1804, completed=2600)
+        del after["raid_initial"]["allies"]["19"]
+        after["raid"]["guards_at_start"].remove(19)
+        after["raid"]["samples"] = [
+            [2400, [], [], []],
+            [2404, [], [], []],
+            [2600, [[19, 20, 30, 150]], [], []],
+        ]
+        result = compare_queen(hatch_first, after)
+        self.assertEqual(result["pool_before_hatch"]["new_guards_completed"], 1)
+        self.assertEqual(result["pool_before_hatch"]["guards_at_start"], 2)
+        timing = compare_queen(hatch_first, after)
+        self.assertEqual(
+            timing["pool_before_hatch_minus_hatch_first"]["queen_completed"], 400
+        )
+        self.assertEqual(timing["hatch_first"]["guards_at_start"], 3)
+        with self.assertRaisesRegex(ValueError, "fixed Zerg opening"):
+            compare_queen(after, hatch_first)
+        after["raid"]["samples"][-1][0] = 2604
+        with self.assertRaisesRegex(ValueError, "Queen in raid samples"):
+            compare_queen(hatch_first, after)
+        after["raid"]["samples"][-1][0] = 2600
+        after["raid_at"] = 2404
+        with self.assertRaisesRegex(ValueError, "raid_at"):
+            compare_queen(hatch_first, after)
+
+    def test_queen_lifetime_uses_samples_and_preserves_ambiguous_deaths(self):
+        from raid_comparison import queen_losses
+
+        raid = {
+            "started_tick": 20,
+            "guards_at_start": [],
+            "guards_completed": [19],
+            "guard_deaths": {"19": 40},
+            "worker_deaths": dict(enumerate(range(24, 45, 4))),
+            "samples": [[t, [[19, 20, 30, 175]], [], []] for t in (28, 32)],
+        }
+        arm = {
+            "race": "Zerg",
+            "requested": "Zerg",
+            "raid_at": 20,
+            "end_tick": 44,
+            "raid": raid,
+            "raid_initial": {"tick": 20, "allies": {}},
+            "raid_production": {},
+            "queen": {
+                "kind": 126,
+                "count": 1,
+                "minerals": 175,
+                "supply_halves": 4,
+                "producer": 5,
+                "accepted": 12,
+                "observed": 16,
+                "completed": 28,
+                "completed_tags": [19],
+            },
+        }
+        self.assertEqual(
+            queen_losses(arm),
+            {
+                "queen_death_tick": 40,
+                "workers_lost_before_queen": 1,
+                "workers_lost_with_queen_alive": 1,
+                "workers_lost_after_queen_death": 1,
+                "workers_lost_queen_status_unknown": 3,
+            },
+        )
+        raid["guard_deaths"]["19"] = 32
+        with self.assertRaisesRegex(ValueError, "contradict lifetime"):
+            queen_losses(arm)
+
+    def test_raid_clock_must_be_reproducible(self):
+        from raid_comparison import raid_start_mode
+
+        for tick in (None, 4100):
+            with self.assertRaisesRegex(ValueError, "raid_at"):
+                raid_start_mode({"raid_at": tick, "completed": tick})
+
+    def test_normal_pair_rejects_mixed_fixed_raid_at_mode(self):
+        before, after = report("passive"), report("defend")
+        after["raid_at"] = 2400
+        with self.assertRaisesRegex(ValueError, "raid_at"):
+            compare(before, after)
+        before["raid_at"] = 2400
+        self.assertEqual(compare(before, after)["raid_at"], 2400)

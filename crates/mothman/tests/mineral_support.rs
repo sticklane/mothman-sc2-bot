@@ -286,3 +286,101 @@ fn shield_buffer_requires_room_for_all_visible_hits_and_no_direct_target() {
     data.units.get_mut(&REAPER).unwrap().weapons.clear();
     assert!(escapes(&world, &data));
 }
+
+fn screened() -> (World, UnitData) {
+    let (mut world, data) = fixture();
+    world.enemies.get_mut(&RAIDER).unwrap().health = 180.;
+    world.allies.insert(
+        4,
+        Unit {
+            tag: 4,
+            kind: MARINE,
+            x: 13.,
+            y: 10.,
+            health: 20.,
+            progress: 1.,
+            orders: vec![order(ATTACK, RAIDER)],
+            ..Unit::default()
+        },
+    );
+    (world, data)
+}
+
+#[test]
+fn contact_attack_needs_live_cover_and_a_safe_immediate_swing() {
+    let (mut w, data) = screened();
+    let mut control = MineralSupport::default();
+    let mut trial = MineralSupport::with_contact_assist(true);
+    let p = Pressure::default();
+    assert!(control.plan(&w, &data, &[4], &p).is_empty());
+    assert!(trial.plan(&w, &data, &[], &p).is_empty());
+    let shot = trial.plan(&w, &data, &[4], &p);
+    assert_eq!(shot.len(), 1);
+    assert_eq!(shot[0].tags, [1]);
+    assert_eq!(shot[0].intent, Intent::ReadyShot);
+    assert_eq!(shot[0].order, order(ATTACK, RAIDER));
+    w.allies.get_mut(&4).unwrap().x = 17.;
+    assert!(trial.plan(&w, &data, &[4], &p).is_empty());
+    w.allies.get_mut(&4).unwrap().x = 13.;
+    w.allies.get_mut(&1).unwrap().health = 30.;
+    assert!(trial.plan(&w, &data, &[4], &p).is_empty());
+    w.allies.get_mut(&1).unwrap().health = 40.;
+    let mut before = w.clone();
+    before.allies.get_mut(&1).unwrap().health += 1.;
+    w.tick = 4;
+    assert!(
+        trial
+            .plan(&w, &data, &[4], &Pressure::between(&before, &w))
+            .is_empty()
+    );
+    w.allies.get_mut(&1).unwrap().orders.push(order(16, 0));
+    assert!(trial.plan(&w, &data, &[4], &p).is_empty());
+}
+
+#[test]
+fn brief_contact_releases_after_first_hit_lost_cover_or_target_movement() {
+    for reason in 0..4 {
+        let (mut w, data) = screened();
+        let mut trial = MineralSupport::with_contact_assist(true);
+        let p = Pressure::default();
+        let shot = trial.plan(&w, &data, &[4], &p);
+        trial.accepted(&w, ATTACK, 1, RAIDER);
+        w.allies.get_mut(&1).unwrap().orders = vec![shot[0].order.clone()];
+        assert!(trial.plan(&w, &data, &[4], &p).is_empty());
+        match reason {
+            0 => w.allies.get_mut(&1).unwrap().cooldown = 8.,
+            1 => w.allies.get_mut(&4).unwrap().orders.clear(),
+            2 => w.enemies.get_mut(&RAIDER).unwrap().x -= 0.3,
+            _ => w.allies.get_mut(&1).unwrap().orders = vec![order(16, 0)],
+        }
+        let next = trial.plan(&w, &data, &[4], &p);
+        if reason == 3 {
+            assert!(next.is_empty());
+        } else {
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].tags, [1]);
+            assert_eq!(next[0].order, order(GATHER, PATCH));
+        }
+    }
+}
+
+#[test]
+fn a_short_assist_gives_the_miner_time_to_return_to_work() {
+    let (mut w, data) = screened();
+    let mut support = MineralSupport::with_contact_assist(true);
+    let p = Pressure::default();
+    let order1 = support.plan(&w, &data, &[4], &p).remove(0).order;
+    support.accepted(&w, ATTACK, 1, RAIDER);
+    w.allies.get_mut(&1).unwrap().orders = vec![order1];
+    w.allies.get_mut(&1).unwrap().cooldown = 5.;
+    let gather = support.plan(&w, &data, &[4], &p).remove(0).order;
+    support.accepted(&w, GATHER, 1, PATCH);
+    let miner = w.allies.get_mut(&1).unwrap();
+    miner.cooldown = 0.;
+    miner.orders = vec![gather];
+    assert!(support.plan(&w, &data, &[4], &p).is_empty());
+    w.allies.get_mut(&1).unwrap().orders = vec![order(3667, 99)];
+    assert!(support.plan(&w, &data, &[4], &p).is_empty());
+    w.allies.get_mut(&1).unwrap().orders = vec![order(GATHER, PATCH)];
+    assert_eq!(support.plan(&w, &data, &[4], &p)[0].tags, [1]);
+}

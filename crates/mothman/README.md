@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts nine current Rust functions whose syntax is shared with Rattle
+extracts ten current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -156,6 +156,8 @@ respects pending and claimed orders and that worker demand waits until
 the observed population, including orders, accounts for previous receipts.
 Two additional contracts check the conditions for limiting a Drone batch
 and for requesting a guard when a Drone purchase is denied.
+A tenth checks admission for a brief worker attack when a guard has
+engaged the same target and the miner can survive the projected volley.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -381,6 +383,71 @@ If a structure blocks the step and there are no observed hazards, a point
 attack lets SC2 route to the fight without following a retreating target.
 The intercept respects active casts, queued commands and existing point
 attacks. Ready shots and emergency escapes still have priority.
+
+### Test a brief worker attack
+
+Use `--policy assist` in both arms and add `--contact-assist` to the
+second. If the normal pull cannot win the projected first exchange, an
+idle weapon can still fire from a mineral patch. This requires an active
+guard attacking the same raider in range, an adjacent target and enough
+life for a visible volley. Workers taking damage, carrying minerals,
+following a queue or escaping stay out. Only accepted attacks can be
+recalled. The controller requests a return to mining after a cooldown
+starts, cover is lost or the target moves away. It leaves the resulting
+gather order alone until the worker changes tasks or needs an escape.
+
+Run `raid_comparison.py` with the original assist arm first. Inspect
+`first_support_order_change` and compare `worker_attack_assignments`
+with `worker_attacks_with_cooldown_rise`. A single command can include
+several workers. The second count tracks at most one cooldown rise per
+worker assignment while monitoring its order. It shows evidence of a
+swing. Damage to the intended target needs separate evidence. A missing
+sample interval leaves this count unknown. Raiders that leave vision
+without a death event appear under `raiders_unaccounted_for`.
+
+### Compare a Queen purchase and Spawning Pool timing
+
+Use a fixed raid loop to compare Zerg openings. Otherwise a Queen trial
+waits for the Queen to finish before spawning the attackers. That changes
+the time available to mine and prepare. The following three runs use the
+same seed, attack, tactics and clock.
+
+```bash
+args=("$RUN/opening" --race Zerg --seed 789 --map AcropolisAIE.SC2Map
+      --caps 540 260 900 --second-army --raid 49 3 --approach
+      --policy assist --raid-at 3104)
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" > "$RUN/lings.json"
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" --queen > "$RUN/hatch.json"
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" --queen --pool-first > "$RUN/pool.json"
+python3 -B tools/eval-loop/raid_comparison.py --compare-queen "$RUN/lings.json" "$RUN/hatch.json"
+python3 -B tools/eval-loop/raid_comparison.py --compare-queen "$RUN/hatch.json" "$RUN/pool.json"
+```
+
+`--raid-at` accepts a positive multiple of four through 4096. The drill
+fails if the opening cannot meet that time. It keeps the first Ling pair
+complete and holds the second cycle until the scheduled attack. A paid
+Queen may still be training in the town hall. The Pool-first arm can
+start the raid with the second Hatchery under construction. Both must
+finish by the end. The first Overlord order precedes a Pool at the
+starting supply cap in this arm. The expansion still targets 16 supply.
+A Queen and a Ling pair share the resource ledger and train at separate
+producers. The Queen takes two supply that would otherwise go to Drones.
+The ledger accounts for a half point occupied by a lone surviving Ling.
+
+The comparator accepts one opening change per pair. For each Queen
+arm it splits worker deaths into losses before completion, while the
+Queen was observed alive, after her death and unknown. A missing sample
+during her lifetime or a death on her first or last transition tick
+leaves the order of events uncertain. Presence alone says nothing about
+whether she was in range. Check the reported Queen price for each map.
+
+Compare initial and final workers, bank, income during the raid, guard
+losses and building completion times. Production changes the opening
+roster, starting minerals and spawn geometry. The build comparison allows
+those differences and checks the shared scenario. A tactical comparison
+requires the same opening and first contact. These short raids use the
+local SC2 build and automatically controlled enemies. They do not measure
+late-game costs of delaying the expansion, Queen injections or enemy micro.
 
 ### Check which Drone purchases compete with defense
 

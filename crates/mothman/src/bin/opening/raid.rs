@@ -56,6 +56,8 @@ pub struct Raid {
     #[serde(skip)]
     combat_kind: u32,
     #[serde(skip)]
+    additional_kind: Option<u32>,
+    #[serde(skip)]
     raider_kind: u32,
     #[serde(skip)]
     previous_cooldown: BTreeMap<u64, f32>,
@@ -70,6 +72,7 @@ impl Raid {
         world: &World,
         worker: u32,
         combat: u32,
+        additional_kind: Option<u32>,
         raider_kind: u32,
         number: u32,
     ) -> Result<(Self, Spawn), &'static str> {
@@ -86,7 +89,10 @@ impl Raid {
         let guards: Vec<_> = world
             .allies
             .values()
-            .filter(|u| completed(u, combat) && !world.dead_units.contains(&u.tag))
+            .filter(|u| {
+                (completed(u, combat) || additional_kind.is_some_and(|k| completed(u, k)))
+                    && !world.dead_units.contains(&u.tag)
+            })
             .collect();
         if guards.is_empty() {
             return Err("raid needs at least one completed combat unit");
@@ -136,6 +142,7 @@ impl Raid {
                 worker_kind: worker,
                 raider_cooldowns: BTreeMap::new(),
                 combat_kind: combat,
+                additional_kind,
                 raider_kind,
                 previous_cooldown: guards.iter().map(|u| (u.tag, u.cooldown)).collect(),
                 existing_enemies: world.enemies.keys().copied().collect(),
@@ -260,7 +267,8 @@ impl Raid {
             .allies
             .values()
             .filter(|u| {
-                completed(u, self.combat_kind)
+                (completed(u, self.combat_kind)
+                    || self.additional_kind.is_some_and(|k| completed(u, k)))
                     && !self.guard_deaths.contains_key(&u.tag)
                     && !world.dead_units.contains(&u.tag)
             })
@@ -578,18 +586,18 @@ mod tests {
     #[test]
     fn anchors_an_enemy_spawn_to_busiest_original_worker_line() {
         let world = opening();
-        let (raid, spawn) = Raid::start(&world, 45, 48, 49, 3).unwrap();
+        let (raid, spawn) = Raid::start(&world, 45, 48, None, 49, 3).unwrap();
         assert_eq!((spawn.owner, spawn.kind, spawn.count), (2, 49, 3));
         assert_eq!((spawn.x, spawn.y), (10.0, 10.0));
         assert_eq!(raid.guards(&world), [4]);
         assert_eq!(raid.workers_at_start, BTreeSet::from([1, 2, 3]));
-        assert!(Raid::start(&world, 45, 311, 49, 3).is_err());
+        assert!(Raid::start(&world, 45, 311, None, 49, 3).is_err());
     }
 
     #[test]
     fn approach_stays_on_the_original_line_and_rejects_blocked_ground() {
         let mut world = opening();
-        let (raid, spawn) = Raid::start(&world, 45, 48, 49, 3).unwrap();
+        let (raid, spawn) = Raid::start(&world, 45, 48, None, 49, 3).unwrap();
         world.neutral.insert(
             50,
             Unit {
@@ -612,7 +620,7 @@ mod tests {
     #[test]
     fn approach_can_go_around_a_blocked_anchor_on_the_same_line() {
         let mut world = opening();
-        let (raid, spawn) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        let (raid, spawn) = Raid::start(&world, 45, 48, None, 49, 1).unwrap();
         let worker = world.allies.get_mut(&2).unwrap();
         worker.x = 13.;
         worker.y = 10.;
@@ -631,7 +639,7 @@ mod tests {
     fn clearance_uses_actual_radii_only_on_first_observation() {
         let mut world = opening();
         world.allies.get_mut(&2).unwrap().radius = 0.25;
-        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 2).unwrap();
+        let (mut raid, _) = Raid::start(&world, 45, 48, None, 49, 2).unwrap();
         world.tick = 84;
         world.enemies.insert(
             20,
@@ -653,7 +661,7 @@ mod tests {
     fn tracks_new_guards_and_requires_death_evidence_after_visibility_loss() {
         let mut world = opening();
         world.enemies.insert(19, unit(19, 49, 10.0));
-        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 3).unwrap();
+        let (mut raid, _) = Raid::start(&world, 45, 48, None, 49, 3).unwrap();
         world.tick = 84;
         world.enemies.insert(20, unit(20, 49, 12.0));
         world.enemies.insert(21, unit(21, 49, 50.0));
@@ -684,7 +692,7 @@ mod tests {
     #[test]
     fn counts_completed_reinforcements_and_only_confirms_explicit_deaths() {
         let mut world = opening();
-        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        let (mut raid, _) = Raid::start(&world, 45, 48, None, 49, 1).unwrap();
         world.tick = 84;
         world.allies.insert(6, unit(6, 45, 10.0));
         world.allies.insert(
@@ -757,7 +765,7 @@ mod tests {
         use std::num::NonZeroU32;
 
         let mut world = opening();
-        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        let (mut raid, _) = Raid::start(&world, 45, 48, None, 49, 1).unwrap();
         world.tick = 84;
         world.enemies.insert(
             20,

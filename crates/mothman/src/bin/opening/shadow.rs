@@ -69,7 +69,7 @@ impl Context<'_> {
     fn census(&self) -> Census {
         let mut c = Census::default();
         let mut halls = Vec::new();
-        // This exercise only produces the opening combat type and workers.
+        // Count only the combat types enabled for this opening.
         let combat = self.build.army.as_ref().map(|a| a.kind);
         for u in self.world.allies.values() {
             if u.health <= 0.
@@ -86,7 +86,8 @@ impl Context<'_> {
                 c.bases += 1;
                 halls.push((u.x, u.y));
             }
-            if Some(u.kind) == combat
+            if (Some(u.kind) == combat
+                || self.build.queen.as_ref().is_some_and(|q| u.kind == q.kind))
                 && let Some(k) = self.data.units.get(&u.kind)
             {
                 c.friendly_value += f64::from(k.mineral_cost) + 1.5 * f64::from(k.vespene_cost);

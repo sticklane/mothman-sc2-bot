@@ -27,6 +27,25 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// PlayerCommon reports whole supply. The opening's workers, buildings,
+    /// queued batches and Queens use whole points. After a casualty the
+    /// surviving combat units can also occupy half of the last point.
+    pub fn opening_bank(world: &crate::world::World, combat: Option<&CombatProduction>) -> Self {
+        let half_used = combat.map_or(0, |plan| {
+            let per_unit = plan.price().supply_halves / plan.units_per_command();
+            (per_unit & 1) * (plan.completed_units() & 1)
+        });
+        Self {
+            minerals: world.minerals,
+            gas: world.vespene,
+            supply_halves: world
+                .food_cap
+                .saturating_sub(world.food_used)
+                .saturating_mul(2)
+                .saturating_sub(half_used),
+        }
+    }
+
     fn affordable_count(self, price: Self, limit: u32) -> u32 {
         limit
             .min(self.minerals.checked_div(price.minerals).unwrap_or(limit))

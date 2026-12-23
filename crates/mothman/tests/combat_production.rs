@@ -354,3 +354,28 @@ fn captured_catalog_prices_actual_combat_commands() {
         assert_eq!(plan.units_per_command(), output);
     }
 }
+
+#[test]
+fn one_surviving_ling_leaves_only_half_a_point_for_the_next_purchase() {
+    let data = catalog();
+    let mut w = world([unit(1, 89), unit(2, 151), unit(3, 105)]);
+    w.food_cap = 22;
+    w.food_used = 21;
+    w.minerals = 150;
+    let observe = |w: &World| CombatProduction::observe(w, &data, WorkerRace::Zerg).unwrap();
+    let army = observe(&w);
+    let bank = Resources::opening_bank(&w, Some(&army));
+    assert_eq!(bank.supply_halves, 1);
+    assert!(army.reserve_next(&mut ledger(&army, bank)).is_none());
+    w.food_used = 22;
+    assert_eq!(Resources::opening_bank(&w, Some(&army)).supply_halves, 0);
+    w.food_used = 21;
+    w.allies.insert(4, unit(4, 105));
+    let army = observe(&w);
+    let bank = Resources::opening_bank(&w, Some(&army));
+    assert_eq!(bank.supply_halves, 2);
+    assert!(army.reserve_next(&mut ledger(&army, bank)).is_some());
+    let terran = world([unit(1, 21), unit(2, 48)]);
+    let marine = CombatProduction::observe(&terran, &data, WorkerRace::Terran).unwrap();
+    assert_eq!(Resources::opening_bank(&w, Some(&marine)).supply_halves, 2);
+}
