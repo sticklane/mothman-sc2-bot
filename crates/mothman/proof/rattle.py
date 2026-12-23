@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "economy/combat_production.rs",
+        "can_train_batch",
+        "(repeat || not completed) && not pending && not claimed",
+    ),
+    (
         "defense/mineral_support.rs",
         "can_assist",
         "mining && not loaded && ready && not escaping && safe",

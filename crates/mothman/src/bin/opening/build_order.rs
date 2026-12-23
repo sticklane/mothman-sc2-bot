@@ -1,6 +1,7 @@
 //! Deterministic native opening milestones. This owns the drill objectives,
 //! while legality, prices and reservations belong to economy.
 use super::{
+    army::FirstArmy,
     building::FirstBuilding,
     mining::Mining,
     production::{Admission, FirstSupply, PurchasePlan},
@@ -10,7 +11,7 @@ use mothman::{
     transport::game::LocalGame,
     world::{UnitData, World},
 };
-use serde::Serialize;
+use std::collections::BTreeSet;
 use std::error::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,6 +21,7 @@ pub enum Goal {
     Supply,
     Production,
     Army,
+    SecondArmy,
 }
 
 impl Goal {
@@ -28,76 +30,47 @@ impl Goal {
             Self::Worker => 560,
             Self::Supply => 1800,
             Self::Production | Self::Army => 4000,
+            Self::SecondArmy => 6000,
         }
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct FirstArmy {
-    pub kind: u32,
-    count: u32,
-    minerals: u32,
-    supply_halves: u32,
-    producer: Option<u64>,
-    accepted: Option<u32>,
-    observed: Option<u32>,
-    completed: Option<u32>,
+// Preserve the first cycle's evidence as its orders leave the active plan.
+pub struct Checkpoint {
+    pub tick: u32,
+    pub workers: u32,
+    pub orders: u32,
+    pub food_cap: u32,
+    pub food_used: u32,
+    pub demand_halves: u32,
+    pub supply: FirstSupply,
+    pub army: FirstArmy,
+    pub worker_accepted: Option<u32>,
+    worker_tags: BTreeSet<u64>,
 }
 
-impl FirstArmy {
-    fn new(plan: &CombatProduction) -> Result<Self, &'static str> {
-        if plan.observed_pending() || plan.completed_units() != 0 {
-            return Err("first army requires an unmodified starting force");
-        }
-        Ok(Self {
-            kind: plan.kind(),
-            count: plan.units_per_command(),
-            minerals: plan.price().minerals,
-            supply_halves: plan.price().supply_halves,
-            producer: None,
-            accepted: None,
-            observed: None,
-            completed: None,
+fn workers(world: &World, worker: u32) -> impl Iterator<Item = u64> + '_ {
+    world
+        .allies
+        .values()
+        .filter(move |u| {
+            u.kind == worker
+                && u.progress >= 1.
+                && u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
         })
-    }
+        .map(|u| u.tag)
+}
 
-    fn phase(&self) -> ArmyPhase {
-        if self.completed.is_some() {
-            ArmyPhase::Complete
-        } else if self.observed.is_some() {
-            ArmyPhase::Observed
-        } else if self.accepted.is_some() {
-            ArmyPhase::Accepted
-        } else {
-            ArmyPhase::Planned
+impl Checkpoint {
+    pub fn new_worker(&self, world: &World, worker: u32) -> Result<u64, &'static str> {
+        let mut new = workers(world, worker).filter(|tag| !self.worker_tags.contains(tag));
+        let tag = new.next().ok_or("missing new worker")?;
+        if self.worker_accepted.is_none() || new.next().is_some() {
+            return Err("worker batch does not match the admitted order");
         }
-    }
-
-    fn record(&mut self, event: ArmyEvent, tick: u32) -> Result<(), &'static str> {
-        let next = advance_army(self.phase(), event, self.count).map_err(|e| e.as_str())?;
-        if next == ArmyPhase::Accepted {
-            self.accepted.get_or_insert(tick);
-        }
-        if matches!(next, ArmyPhase::Observed | ArmyPhase::Complete) {
-            self.observed.get_or_insert(tick);
-        }
-        if next == ArmyPhase::Complete {
-            self.completed.get_or_insert(tick);
-        }
-        Ok(())
-    }
-
-    fn observe(&mut self, frame: &CombatProduction, tick: u32) -> Result<(), &'static str> {
-        if frame.kind() != self.kind {
-            return Err("unexpected combat production");
-        }
-        self.record(
-            ArmyEvent::Observation {
-                pending: frame.observed_pending(),
-                completed: frame.completed_units(),
-            },
-            tick,
-        )
+        Ok(tag)
     }
 }
 
@@ -105,6 +78,7 @@ pub struct BuildOrder {
     race: WorkerRace,
     start: u32,
     target: u32,
+    pub checkpoint: Option<Checkpoint>,
     pub supply: Option<FirstSupply>,
     pub first: Option<FirstBuilding>,
     pub pool: Option<FirstBuilding>,
@@ -159,7 +133,7 @@ impl BuildOrder {
         } else {
             None
         };
-        let army = if goal == Goal::Army {
+        let army = if goal >= Goal::Army {
             Some(FirstArmy::new(
                 &CombatProduction::observe(world, data, race).ok_or("missing army data")?,
             )?)
@@ -178,14 +152,54 @@ impl BuildOrder {
             race,
             start,
             target,
+            checkpoint: None,
             supply,
             army,
             first: (goal >= Goal::Production).then(FirstBuilding::default),
-            pool: (goal == Goal::Army && race == WorkerRace::Zerg).then(FirstBuilding::default),
+            pool: (goal >= Goal::Army && race == WorkerRace::Zerg).then(FirstBuilding::default),
             mining: Mining::default(),
             workers_accepted: 0,
             issued: None,
         })
+    }
+
+    pub fn begin_next(
+        &mut self,
+        frame: &Frame,
+        world: &World,
+        worker: u32,
+    ) -> Result<(), &'static str> {
+        let tags: BTreeSet<_> = workers(world, worker).collect();
+        if self.checkpoint.is_some()
+            || !self.finished(tags.len() as u32)
+            || frame.workers.workers_including_orders() != self.target
+        {
+            return Err("second batch requires a settled opening");
+        }
+        let army = FirstArmy::next(frame.army.as_ref().ok_or("missing army data")?)?;
+        let demand_halves = army
+            .supply_halves
+            .checked_add(frame.workers.price().supply_halves)
+            .ok_or("invalid demand")?;
+        let provider = frame.supply.as_ref().ok_or("missing supply data")?;
+        if provider.observed_pending() {
+            return Err("unexpected pending supply");
+        }
+        let next = FirstSupply::for_demand(self.race, world, provider, demand_halves);
+        self.checkpoint = Some(Checkpoint {
+            tick: world.tick,
+            workers: self.target,
+            orders: self.workers_accepted,
+            food_cap: world.food_cap,
+            food_used: world.food_used,
+            demand_halves,
+            army: self.army.replace(army).ok_or("missing first army")?,
+            supply: std::mem::replace(&mut self.supply, next).ok_or("missing first supply")?,
+            worker_accepted: None,
+            worker_tags: tags,
+        });
+        self.target += 1;
+        Ok(())
     }
 
     pub fn consumed(&self) -> u32 {
@@ -218,6 +232,7 @@ impl BuildOrder {
 
     pub fn charged(&self) -> u32 {
         self.workers_accepted
+            + 2 * u32::from(self.checkpoint.is_some())
             + u32::from(self.supply.is_some())
             + u32::from(self.first.is_some())
             + u32::from(self.pool.is_some())
@@ -253,7 +268,7 @@ impl BuildOrder {
                 let current = ProductionBuilding::observe(world, data, kind)
                     .ok_or("missing building data")?;
                 state.observe(world, &current)?;
-                if state.accepted.is_some() {
+                if state.accepted.is_some() && self.checkpoint.is_none() {
                     self.mining.holds_builder = match race {
                         WorkerRace::Terran => state.completed.is_none(),
                         WorkerRace::Protoss | WorkerRace::Zerg => state.started.is_none(),
@@ -262,7 +277,7 @@ impl BuildOrder {
                 buildings.push((kind, current));
             }
         }
-        if supply.is_some() {
+        if supply.is_some() || self.checkpoint.is_some() {
             self.mining.observe(world, worker);
         }
         let army = if let Some(state) = &mut self.army {
@@ -324,7 +339,12 @@ impl BuildOrder {
             && plan.prerequisites_ready()
             && self.army.as_ref().is_some_and(|a| a.accepted.is_none())
         {
-            return Ok(plan.reserve(ledger).map(PurchasePlan::Army));
+            let reservation = if self.checkpoint.is_some() {
+                plan.reserve_next(ledger)
+            } else {
+                plan.reserve(ledger)
+            };
+            return Ok(reservation.map(PurchasePlan::Army));
         }
         let ordered = self.expected_workers();
         Ok(frame
@@ -360,12 +380,19 @@ impl BuildOrder {
         };
         match admission {
             Admission::Workers(count) => {
+                if let Some(ref mut checkpoint) = self.checkpoint {
+                    if count != 1 || checkpoint.worker_accepted.is_some() {
+                        return Err("duplicate second worker order");
+                    }
+                    checkpoint.worker_accepted = Some(tick);
+                }
                 self.workers_accepted += count;
                 self.issued.get_or_insert(tick);
             }
             Admission::Supply(producer) => {
                 if self.race != WorkerRace::Zerg {
                     self.mining.builder = Some(producer.0);
+                    self.mining.builder_resumed = None;
                 }
                 self.supply
                     .as_mut()

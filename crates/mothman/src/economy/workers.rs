@@ -199,6 +199,10 @@ impl WorkerProduction {
         })
     }
 
+    pub fn price(&self) -> Resources {
+        self.price
+    }
+
     pub fn workers_including_orders(&self) -> u32 {
         self.workers_including_orders
     }

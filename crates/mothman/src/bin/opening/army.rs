@@ -1,0 +1,212 @@
+//! Receipt and completion tracking for a single native train command.
+use mothman::economy::{ArmyEvent, ArmyPhase, CombatProduction, advance_army};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Serialize)]
+pub(super) struct FirstArmy {
+    pub(super) kind: u32,
+    count: u32,
+    minerals: u32,
+    pub(super) supply_halves: u32,
+    pub(super) producer: Option<u64>,
+    pub(super) accepted: Option<u32>,
+    observed: Option<u32>,
+    pub(super) completed: Option<u32>,
+    #[serde(skip)]
+    baseline_tags: BTreeSet<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_tags: Option<BTreeSet<u64>>,
+}
+
+impl FirstArmy {
+    pub(super) fn new(plan: &CombatProduction) -> Result<Self, &'static str> {
+        if plan.observed_pending() || plan.completed_units() != 0 {
+            return Err("first army requires an unmodified starting force");
+        }
+        Ok(Self::from_plan(plan, false))
+    }
+
+    pub(super) fn next(plan: &CombatProduction) -> Result<Self, &'static str> {
+        if plan.observed_pending() || plan.completed_units() != plan.units_per_command() {
+            return Err("second army requires the completed first batch and no pending order");
+        }
+        Ok(Self::from_plan(plan, true))
+    }
+
+    fn from_plan(plan: &CombatProduction, repeat: bool) -> Self {
+        Self {
+            kind: plan.kind(),
+            count: plan.units_per_command(),
+            minerals: plan.price().minerals,
+            supply_halves: plan.price().supply_halves,
+            producer: None,
+            accepted: None,
+            observed: None,
+            completed: None,
+            baseline_tags: plan.completed_tags().iter().copied().collect(),
+            completed_tags: repeat.then(BTreeSet::new),
+        }
+    }
+
+    fn phase(&self) -> ArmyPhase {
+        if self.completed.is_some() {
+            ArmyPhase::Complete
+        } else if self.observed.is_some() {
+            ArmyPhase::Observed
+        } else if self.accepted.is_some() {
+            ArmyPhase::Accepted
+        } else {
+            ArmyPhase::Planned
+        }
+    }
+
+    pub(super) fn record(&mut self, event: ArmyEvent, tick: u32) -> Result<(), &'static str> {
+        let next = advance_army(self.phase(), event, self.count).map_err(|e| e.as_str())?;
+        if next == ArmyPhase::Accepted {
+            self.accepted.get_or_insert(tick);
+        }
+        if matches!(next, ArmyPhase::Observed | ArmyPhase::Complete) {
+            self.observed.get_or_insert(tick);
+        }
+        if next == ArmyPhase::Complete {
+            self.completed.get_or_insert(tick);
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        frame: &CombatProduction,
+        tick: u32,
+    ) -> Result<(), &'static str> {
+        if frame.kind() != self.kind {
+            return Err("unexpected combat production");
+        }
+        let Some(previous) = &self.completed_tags else {
+            return self.record(
+                ArmyEvent::Observation {
+                    pending: frame.observed_pending(),
+                    completed: frame.completed_units(),
+                },
+                tick,
+            );
+        };
+
+        // A later loss cannot remove a completion. Repeated observations of
+        // the same unit do not add members to a partially completed pair.
+        let mut tags = previous.clone();
+        tags.extend(
+            frame
+                .completed_tags()
+                .iter()
+                .copied()
+                .filter(|tag| !self.baseline_tags.contains(tag)),
+        );
+        self.record(
+            ArmyEvent::Observation {
+                pending: frame.observed_pending(),
+                completed: tags.len() as u32,
+            },
+            tick,
+        )?;
+        self.completed_tags = Some(tags);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::{
+        economy::WorkerRace,
+        world::{Order, Unit, UnitData, UnitType, World},
+    };
+
+    fn unit(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            progress: 1.0,
+            health: 35.0,
+            ..Unit::default()
+        }
+    }
+
+    fn zerg_data() -> UnitData {
+        UnitData {
+            units: [(
+                105,
+                UnitType {
+                    ability: 1343,
+                    mineral_cost: 25,
+                    food_required: 0.5,
+                    ..UnitType::default()
+                },
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn first_army_keeps_legacy_report_fields() {
+        let plan =
+            CombatProduction::observe(&World::default(), &zerg_data(), WorkerRace::Zerg).unwrap();
+        let first = FirstArmy::new(&plan).unwrap();
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::json!({
+                "kind":105, "count":2, "minerals":50, "supply_halves":2,
+                "producer":null, "accepted":null, "observed":null, "completed":null
+            })
+        );
+        assert!(FirstArmy::next(&plan).is_err());
+    }
+
+    #[test]
+    fn second_batch_counts_new_tags_once_and_rejects_excess() {
+        let data = zerg_data();
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 105));
+        world.allies.insert(2, unit(2, 105));
+        let observe =
+            |world: &World| CombatProduction::observe(world, &data, WorkerRace::Zerg).unwrap();
+        let mut army = FirstArmy::next(&observe(&world)).unwrap();
+        army.observe(&observe(&world), 4).unwrap();
+        assert_eq!(army.completed, None);
+        army.record(ArmyEvent::Receipt, 8).unwrap();
+        let mut egg = unit(9, 103);
+        egg.orders.push(Order {
+            ability: 1343,
+            ..Order::default()
+        });
+        world.allies.insert(9, egg);
+        army.observe(&observe(&world), 12).unwrap();
+
+        world.allies.remove(&9);
+        world.allies.remove(&1);
+        world.allies.insert(3, unit(3, 105));
+        army.observe(&observe(&world), 16).unwrap();
+        army.observe(&observe(&world), 20).unwrap();
+        assert_eq!(army.completed, None);
+
+        world.allies.remove(&3);
+        world.allies.insert(4, unit(4, 105));
+        army.observe(&observe(&world), 24).unwrap();
+        assert_eq!(army.completed, Some(24));
+        assert_eq!(
+            serde_json::to_value(&army).unwrap()["completed_tags"],
+            serde_json::json!([3, 4])
+        );
+
+        world.allies.insert(5, unit(5, 105));
+        assert_eq!(
+            army.observe(&observe(&world), 28),
+            Err("unexpected combat production")
+        );
+        assert_eq!(
+            serde_json::to_value(army).unwrap()["completed_tags"],
+            serde_json::json!([3, 4])
+        );
+    }
+}

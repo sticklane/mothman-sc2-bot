@@ -146,12 +146,13 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts five current Rust functions whose syntax is shared with Rattle
+extracts six current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
 ready, empty-handed miner to join a fight on a safe route while free of
-an active mineral escape. The extractor fails on missing or ambiguous functions and nested blocks.
+an active mineral escape. They also check that repeat training still
+respects pending and claimed orders. The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
 caller correctly derived the inputs, including target reach and estimated
@@ -224,6 +225,24 @@ and combat orders share the same ledger and Zerg Larvae. The report
 records the producer, price, receipt, observed order and completed batch.
 The drill exercises production mechanics without gas, upgrades or a
 matchup-specific build. Use normal starting units for all three milestones.
+
+Use `--second-army` to continue from that checkpoint until the next combat
+batch and one more worker complete. The second batch counts each new unit
+tag once. The first batch stays in the report. A provider is ordered only
+when the combined cost exceeds the observed free supply. For example, the
+extra Hatchery can leave Zerg enough room to skip another Overlord.
+
+```bash
+cargo xtask drill opening "$RUN/opening" --seed 789 --race Random \
+    --caps 540 260 900 --second-army > "$RUN/second.json"
+```
+
+Check `second_cycle` for the starting headroom, worker receipt and tag,
+provider if needed, and combat receipt, observation and new tags. This
+mode enables idle worker recovery and runs without raids or extra fronts.
+It deliberately fills the first cap to test recovery from a supply block.
+The stop condition is a production test and supplies no strategic targets
+for a ladder game.
 
 For a paired mining test, run `--first-supply --observe-until 1400` with
 and without `--recover-workers` on the same seed. Compare minerals at the

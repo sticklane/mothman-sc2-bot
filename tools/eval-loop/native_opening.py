@@ -81,9 +81,28 @@ def run_opening(
     recover_workers=False,
     first_production=False,
     first_army=False,
+    second_army=False,
     raid=None,
     approach=False,
 ):
+    if second_army:
+        if (
+            raid is not None
+            or observe_until
+            or fronts
+            or site is not None
+            or active is not None
+            or formation is not None
+            or study is not None
+            or policy != "defend"
+            or gap != 4
+            or tuple(forces) != (2, 3)
+        ):
+            raise ValueError(
+                "second army requires a normal opening without a raid or observation horizon"
+            )
+        first_army = True
+        recover_workers = True
     if alternative not in STUDY_ALTERNATIVES:
         raise ValueError(f"unsupported native study alternative {alternative!r}")
     if alternative != DEFAULT_ALTERNATIVE and study is None:
@@ -118,7 +137,7 @@ def run_opening(
     if any(":" in str(path) for path in (binary, map_path)):
         raise ValueError("mount source paths cannot contain colons")
     digest = sha256(binary)
-    map_digest = sha256(map_path) if raid is not None else None
+    map_digest = sha256(map_path) if raid is not None or second_army else None
     name = f"mothman-opening-{uuid.uuid4().hex}"
     command = [
         "podman",
@@ -162,6 +181,7 @@ def run_opening(
         *(["--first-supply"] if first_supply else []),
         *(["--first-production"] if first_production else []),
         *(["--first-army"] if first_army else []),
+        *(["--second-army"] if second_army else []),
         *(["--raid", *map(str, raid)] if raid is not None else []),
         *(["--approach"] if approach else []),
         *(["--fronts", str(fronts)] if fronts else []),
@@ -237,6 +257,11 @@ def main():
         help="Use normal production to complete a Marine, Zealot or Zergling pair",
     )
     parser.add_argument(
+        "--second-army",
+        action="store_true",
+        help="Complete a second normal army train and recover idle workers",
+    )
+    parser.add_argument(
         "--raid",
         type=int,
         nargs=2,
@@ -282,7 +307,6 @@ def main():
     parser.add_argument(
         "--observe-until",
         type=int,
-        default=0,
         help="Continue after worker completion up to this game loop",
     )
     parser.add_argument(
@@ -296,6 +320,10 @@ def main():
         help="Return idle workers to minerals after production or construction",
     )
     args = parser.parse_args()
+    if args.second_army and args.observe_until is not None:
+        parser.error("--second-army excludes --observe-until")
+    if args.observe_until is None:
+        args.observe_until = 0
     if args.formation and (not args.fronts or args.gap != 4 or args.forces != [2, 3]):
         parser.error("--formation requires fronts and sets force counts and spacing")
     limit = (
@@ -340,6 +368,7 @@ def main():
             first_supply=args.first_supply,
             first_production=args.first_production,
             first_army=args.first_army,
+            second_army=args.second_army,
             raid=args.raid,
             approach=args.approach,
             recover_workers=args.recover_workers,

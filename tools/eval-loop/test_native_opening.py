@@ -83,7 +83,12 @@ class Launcher(unittest.TestCase):
         ) as run:
             run_opening(*args, first_army=True, recover_workers=True)
             command = run.call_args.args[0]
-            for flag in ("--first-army", "--first-production", "--first-supply", "--recover-workers"):
+            for flag in (
+                "--first-army",
+                "--first-production",
+                "--first-supply",
+                "--recover-workers",
+            ):
                 self.assertIn(flag, command)
             for option in ({"fronts": 1}, {"formation": {}}, {"study": []}):
                 with self.assertRaisesRegex(ValueError, "normal starting army"):
@@ -168,3 +173,67 @@ class Framing(unittest.IsolatedAsyncioTestCase):
         self.child.stdout.feed_eof()
         with self.assertRaises(asyncio.IncompleteReadError):
             await self.ws.receive_bytes(1)
+
+
+class SecondArmyLauncher(unittest.TestCase):
+    def test_second_army_forwards_prerequisites_for_every_race(self):
+        import hashlib
+        import sys
+
+        game_map = Path(__file__)
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"status":"verified"}'),
+        ) as run:
+            for race in ("Terran", "Protoss", "Zerg", "Random"):
+                with self.subTest(race=race):
+                    result = run_opening(
+                        Path(sys.executable),
+                        game_map,
+                        race,
+                        456,
+                        [60, 30, 40],
+                        90,
+                        second_army=True,
+                    )
+                    command = run.call_args.args[0]
+                    self.assertEqual(
+                        command[-5:],
+                        [
+                            "--recover-workers",
+                            "--first-supply",
+                            "--first-production",
+                            "--first-army",
+                            "--second-army",
+                        ],
+                    )
+                    self.assertIn(race, command)
+                    self.assertEqual(result["map"], game_map.name)
+                    self.assertEqual(
+                        result["map_sha256"],
+                        hashlib.sha256(game_map.read_bytes()).hexdigest(),
+                    )
+
+    def test_second_army_rejects_other_scenarios_before_launch(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        with patch("native_opening.subprocess.run") as run:
+            for options in (
+                {"raid": [49, 1]},
+                {"observe_until": 400},
+                {"fronts": 1},
+                {"site": 1},
+                {"active": 1},
+                {"study": []},
+                {"formation": {}},
+                {"policy": "passive"},
+                {"gap": 5},
+                {"forces": (3, 3)},
+            ):
+                with (
+                    self.subTest(options=options),
+                    self.assertRaisesRegex(ValueError, "second army"),
+                ):
+                    run_opening(*args, second_army=True, **options)
+            run.assert_not_called()

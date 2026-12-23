@@ -1,4 +1,4 @@
-//! Ledger reservations for the first Marine, Zealot, or Zergling pair.
+//! Ledger reservations for Marines, Zealots, and Zergling pairs.
 
 use crate::{
     actions::{Action, Target},
@@ -20,9 +20,15 @@ pub struct CombatProduction {
     price: Resources,
     prerequisites_ready: bool,
     observed_pending: bool,
-    completed_units: u32,
+    completed_tags: Vec<u64>,
     producers: Vec<ProductionSlot>,
     occupied: Vec<ProducerTag>,
+}
+
+/// A later batch relaxes only the check for a previous completion.
+/// An outstanding order still blocks a second reservation in either mode.
+pub fn can_train_batch(repeat: bool, completed: bool, pending: bool, claimed: bool) -> bool {
+    !((completed && !repeat) || pending || claimed)
 }
 
 impl CombatProduction {
@@ -43,7 +49,7 @@ impl CombatProduction {
         let price = command_price(race, target)?;
         let mut prerequisites_ready = false;
         let mut observed_pending = false;
-        let mut completed_units = 0;
+        let mut completed_tags = Vec::new();
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
         for (&tag, unit) in &world.allies {
@@ -53,7 +59,7 @@ impl CombatProduction {
             let completed = unit.progress >= COMPLETE_PROGRESS && unit.progress.is_finite();
             if unit.kind == kind {
                 if completed {
-                    completed_units += 1;
+                    completed_tags.push(tag);
                 } else {
                     observed_pending = true;
                 }
@@ -89,6 +95,7 @@ impl CombatProduction {
         if !prerequisites_ready {
             producers.clear();
         }
+        completed_tags.sort_unstable();
         producers.sort_unstable_by_key(|slot| slot.producer.0);
         occupied.sort_unstable_by_key(|tag| tag.0);
         Some(Self {
@@ -98,7 +105,7 @@ impl CombatProduction {
             price,
             prerequisites_ready,
             observed_pending,
-            completed_units,
+            completed_tags,
             producers,
             occupied,
         })
@@ -130,7 +137,12 @@ impl CombatProduction {
     }
 
     pub fn completed_units(&self) -> u32 {
-        self.completed_units
+        self.completed_tags.len() as u32
+    }
+
+    /// Sorted tags of the live, owned, completed units of this type.
+    pub fn completed_tags(&self) -> &[u64] {
+        &self.completed_tags
     }
 
     /// For the shared ledger. Zerg uses the same physical slots as Drones and
@@ -147,10 +159,29 @@ impl CombatProduction {
     /// complete. Between observations the caller accounts for accepted
     /// commands that have not appeared in the world yet.
     pub fn reserve<'a>(&self, ledger: &'a mut ResourceLedger) -> Option<CombatReservation<'a>> {
-        if self.observed_pending
-            || self.completed_units != 0
-            || ledger.opening_combat_committed.contains(&self.kind)
-        {
+        self.reserve_batch(ledger, false)
+    }
+
+    /// Reserve another train command with the same pending and admission
+    /// protections as the first command.
+    pub fn reserve_next<'a>(
+        &self,
+        ledger: &'a mut ResourceLedger,
+    ) -> Option<CombatReservation<'a>> {
+        self.reserve_batch(ledger, true)
+    }
+
+    fn reserve_batch<'a>(
+        &self,
+        ledger: &'a mut ResourceLedger,
+        repeat: bool,
+    ) -> Option<CombatReservation<'a>> {
+        if !can_train_batch(
+            repeat,
+            !self.completed_tags.is_empty(),
+            self.observed_pending,
+            ledger.opening_combat_committed.contains(&self.kind),
+        ) {
             return None;
         }
         let order = ledger.reserve(Purchase {

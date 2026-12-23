@@ -1,4 +1,6 @@
 //! Native local SC2 opening and combat drills.
+#[path = "opening/army.rs"]
+mod army;
 #[path = "opening/build_order.rs"]
 mod build_order;
 #[path = "opening/building.rs"]
@@ -47,7 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
@@ -72,6 +74,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--first-supply" => Some(Goal::Supply),
             "--first-production" => Some(Goal::Production),
             "--first-army" => Some(Goal::Army),
+            "--second-army" => {
+                recover_workers = true;
+                Some(Goal::SecondArmy)
+            }
             _ => None,
         };
         if let Some(step) = milestone {
@@ -89,7 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 {
                     return Err("expected one enemy type and 1 to 5 attackers".into());
                 }
-                goal = Goal::Army;
+                goal = goal.max(Goal::Army);
             }
             "--study" => study = Some(serde_json::from_str::<Vec<Formation>>(arg)?),
             "--formation" => formation = Some(serde_json::from_str::<Formation>(arg)?),
@@ -131,6 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
         })
         || ((policy == "assist" || approach) && raid_spec.is_none())
+        || (goal == Goal::SecondArmy && (raid_spec.is_some() || horizon != 0))
         || (recover_workers && goal == Goal::Worker)
         || horizon > goal.limit()
         || !horizon.is_multiple_of(4)
@@ -336,7 +343,11 @@ fn run(
         contacts.observe(&world, &data);
         let frame = build.observe(&world, &data, worker)?;
         if build.finished(count(&world)) {
-            completed.get_or_insert(world.tick);
+            if goal == Goal::SecondArmy && build.checkpoint.is_none() {
+                build.begin_next(&frame, &world, worker)?;
+            } else {
+                completed.get_or_insert(world.tick);
+            }
         }
         if let Some(attack) = &mut raid {
             attack.observe(&world);
@@ -412,6 +423,18 @@ fn run(
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
+            if let Some(checkpoint) = &build.checkpoint {
+                let fresh = checkpoint.new_worker(&world, worker)?;
+                report["second_cycle"] = json!({
+                    "started":checkpoint.tick,"workers_before":checkpoint.workers,
+                    "orders_before":checkpoint.orders,"food_used_before":checkpoint.food_used,
+                    "food_cap_before":checkpoint.food_cap,"demand_halves":checkpoint.demand_halves,
+                    "worker_tag":fresh, "worker_accepted":checkpoint.worker_accepted,
+                    "supply":build.supply,"army":build.army
+                });
+                report["first_supply"] = json!(checkpoint.supply);
+                report["first_army"] = json!(checkpoint.army);
+            }
             if let Some(raid) = raid {
                 report["approach"] = json!(approach);
                 report["raid_spec"] = json!(raid_spec);

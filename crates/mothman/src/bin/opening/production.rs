@@ -23,6 +23,10 @@ pub struct FirstSupply {
     pub placement: Option<(f32, f32)>,
 }
 
+fn needs_supply(cap: u32, used: u32, demand_halves: u32) -> bool {
+    cap.saturating_sub(used).saturating_mul(2) < demand_halves
+}
+
 impl FirstSupply {
     pub fn new(race: WorkerRace, cap: u32, provider: &SupplyProduction) -> Self {
         // First supply entry in each of builds/{zerg,terran,protoss}.
@@ -41,6 +45,22 @@ impl FirstSupply {
             placements_checked: 0,
             placement: None,
         }
+    }
+
+    // A later provider is due as soon as the committed purchases no
+    // longer fit. Initial build timings apply only to the first provider.
+    pub fn for_demand(
+        race: WorkerRace,
+        world: &World,
+        provider: &SupplyProduction,
+        demand_halves: u32,
+    ) -> Option<Self> {
+        if !needs_supply(world.food_cap, world.food_used, demand_halves) {
+            return None;
+        }
+        let mut next = Self::new(race, world.food_cap, provider);
+        next.due_at = world.food_used;
+        Some(next)
     }
 
     fn phase(&self) -> SupplyPhase {
@@ -375,4 +395,13 @@ mod admission_tests {
         );
         assert_eq!(ledger.available(), Resources::default());
     }
+}
+
+#[test]
+fn supply_uses_the_combined_remaining_cost_in_half_units() {
+    assert!(needs_supply(23, 23, 4));
+    assert!(needs_supply(23, 21, 5));
+    assert!(!needs_supply(23, 21, 4));
+    assert!(!needs_supply(23, 20, 5));
+    assert!(needs_supply(22, 23, 2));
 }

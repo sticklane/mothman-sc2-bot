@@ -251,6 +251,12 @@ fn queued_orders_eggs_and_completed_units_block_another_first_command() {
                 .is_none()
         );
 
+        assert!(
+            pending
+                .reserve_next(&mut ledger(&pending, funds(200, 8)))
+                .is_none()
+        );
+
         world.allies.remove(&2);
         world.allies.insert(4, unit(4, target));
         let complete = CombatProduction::observe(&world, &data, race).unwrap();
@@ -267,6 +273,57 @@ fn queued_orders_eggs_and_completed_units_block_another_first_command() {
         assert_eq!(after.completed_units(), 0);
         assert!(after.reserve(&mut ledger(&after, funds(200, 8))).is_some());
     }
+}
+
+#[test]
+fn completed_tags_are_sorted_and_exclude_dead_hallucinated_and_enemy_units() {
+    let mut world = world([
+        unit(9, 48),
+        unit(6, 48),
+        unit(3, 48),
+        Unit {
+            hallucination: true,
+            ..unit(2, 48)
+        },
+        Unit {
+            health: 0.,
+            ..unit(1, 48)
+        },
+        Unit {
+            progress: 0.99,
+            ..unit(8, 48)
+        },
+        unit(7, 21),
+    ]);
+    world.dead_units.push(6);
+    world.enemies.insert(5, unit(5, 48));
+    let plan = CombatProduction::observe(&world, &catalog(), WorkerRace::Terran).unwrap();
+    assert_eq!(plan.completed_tags(), [3, 9]);
+    assert_eq!(plan.completed_units(), 2);
+    assert!(plan.observed_pending());
+}
+
+#[test]
+fn repeat_production_charges_once_and_releases_rejected_reservations() {
+    let world = world([unit(1, 21), unit(2, 21), unit(3, 48)]);
+    let plan = CombatProduction::observe(&world, &catalog(), WorkerRace::Terran).unwrap();
+    let bank = funds(100, 4);
+    let mut ledger = ledger(&plan, bank);
+    assert!(plan.reserve(&mut ledger).is_none());
+
+    let reservation = plan.reserve_next(&mut ledger).unwrap();
+    assert_eq!(reservation.slot().producer, ProducerTag(1));
+    reservation.commit(false);
+    assert_eq!(ledger.available(), bank);
+
+    let reservation = plan.reserve_next(&mut ledger).unwrap();
+    assert_eq!(reservation.slot().producer, ProducerTag(1));
+    reservation.commit(true);
+    assert_eq!(ledger.available(), funds(50, 2));
+    assert!(
+        plan.reserve_next(&mut ledger).is_none(),
+        "an affordable second producer cannot duplicate production in this ledger"
+    );
 }
 
 #[test]
