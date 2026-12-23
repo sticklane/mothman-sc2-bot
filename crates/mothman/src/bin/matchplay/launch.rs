@@ -17,6 +17,7 @@ pub(super) struct Launch {
     pub use_gas: bool,
     pub expand: bool,
     pub neural: bool,
+    pub shadow_models: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub batch_waves: bool,
@@ -95,6 +96,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             use_gas: opts.gas,
             expand: opts.expand,
             neural: false,
+            shadow_models: false,
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
             batch_waves: opts.batch_waves,
@@ -139,8 +141,12 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         return Err("--batch-waves requires --twelve-pool".into());
     }
     let cohesion = flag("--cohesion");
+    let shadow_models = flag("--shadow-models");
     let neural = flag("--models");
     let expand = flag("--expand");
+    if neural && shadow_models {
+        return Err("choose either --models or --shadow-models".into());
+    }
     if neural && !expand {
         return Err("models require expansion policy".into());
     }
@@ -162,7 +168,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
                 .into(),
         );
     };
@@ -194,6 +200,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         use_gas,
         expand,
         neural,
+        shadow_models,
         cohesion,
         twelve_pool,
         batch_waves,
@@ -213,10 +220,12 @@ mod tests {
 
     #[test]
     fn participant_cannot_create_or_invent_opponent_metadata() {
-        let guest = options(
-            "--GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race Protoss --caps 540 260 900 --loop-limit 1024",
-        );
+        let args = "--GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race Protoss --caps 540 260 900 --loop-limit 1024";
+        let guest = options(args);
         assert!(matches!(guest.mode, Mode::Join { start: 5100 }));
+        assert!(!guest.shadow_models);
+        let shadow_args = args.split_whitespace().chain(["--shadow-models"]);
+        assert!(parse(shadow_args.map(String::from).collect()).is_err());
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
@@ -247,6 +256,29 @@ mod tests {
                 .to_string(),
             "--batch-waves requires --twelve-pool"
         );
+    }
+
+    #[test]
+    fn computer_shadow_models_are_opt_in_and_do_not_require_expansion() {
+        let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600";
+        assert!(!options(base).shadow_models);
+        let shadow = options(&format!("{base} --shadow-models"));
+        assert!(shadow.shadow_models);
+        assert!(!shadow.expand && !shadow.neural && !shadow.use_gas);
+
+        let pool = options(&format!(
+            "{base} --gas --expand --shadow-models --twelve-pool"
+        ));
+        assert!(pool.shadow_models && pool.twelve_pool && !pool.neural);
+    }
+
+    #[test]
+    fn computer_cannot_use_active_and_shadow_models_together() {
+        let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600 --expand";
+        for flags in ["--models --shadow-models", "--shadow-models --models"] {
+            let args = format!("{base} {flags}");
+            assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
+        }
     }
 
     #[test]

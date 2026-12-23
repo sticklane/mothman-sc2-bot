@@ -14,6 +14,8 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "strategy.rs"]
+mod strategy;
 #[path = "study.rs"]
 mod study;
 #[path = "threats.rs"]
@@ -150,6 +152,7 @@ pub fn play(
         batch_waves,
         expand,
         neural,
+        shadow_models,
         cohesion,
         study_start,
         counterattack,
@@ -185,6 +188,8 @@ pub fn play(
     operations.batch_waves(batch_waves);
     operations.recall = recall;
     operations.reserve = reserve;
+    let mut observer = shadow_models.then(strategy::Predictor::load).transpose()?;
+    let mut strategy_rows = Vec::new();
     let mut planner = natural::Planner::new(neural)?;
     let mut starting_base = None;
     let mut expansion_base = None;
@@ -323,6 +328,15 @@ pub fn play(
             break ("Limit".to_owned(), world.tick, vec![]);
         }
         let mut ledger = frame.ledger(&world);
+        if let Some(observer) = &mut observer {
+            strategy_rows.push(observer.snapshot(
+                &world,
+                &data,
+                &frame,
+                ledger.available(),
+                occupancy.hidden,
+            ));
+        }
         let build_natural = expand
             && stats.expansion_complete.is_none()
             && planner.observe(&world, &data, &frame, ledger.available(), occupancy.hidden)?;
@@ -466,6 +480,10 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     mode.annotate(&mut report);
+    if shadow_models {
+        report["shadow_models"] = json!(true);
+        report["strategy"] = serde_json::Value::Array(strategy_rows);
+    }
     if intercept {
         report["intercept"] = json!(true);
     }

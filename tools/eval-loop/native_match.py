@@ -78,6 +78,7 @@ def run_match(
     gas=False,
     expand=False,
     models=None,
+    shadow_models=None,
     cohesion=False,
     counterattack=False,
     detachment=False,
@@ -91,6 +92,8 @@ def run_match(
     twelve_pool=False,
     batch_waves=False,
 ):
+    if models is not None and shadow_models is not None:
+        raise ValueError("choose either --models or --shadow-models")
     policies = counterattack, detachment, intercept, steady
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
@@ -160,13 +163,14 @@ def run_match(
         raise ValueError(f"missing SC2 map {map_path}")
     mounts = []
     digests = None
-    if models is not None:
-        models = Path(models).resolve()
-        if ":" in str(models):
+    model_dir = models if models is not None else shadow_models
+    if model_dir is not None:
+        model_dir = Path(model_dir).resolve()
+        if ":" in str(model_dir):
             raise ValueError("invalid model path")
-        digests = verify_models(models)
+        digests = verify_models(model_dir)
         for name in ("neural.bin", "owm.bin"):
-            mounts.extend(["-v", f"{models / name}:/{name}:ro"])
+            mounts.extend(["-v", f"{model_dir / name}:/{name}:ro"])
     binary_digest, map_digest = sha256(binary), sha256(map_path)
     name = f"mothman-match-{uuid.uuid4().hex}"
     command = [
@@ -203,6 +207,7 @@ def run_match(
         *(["--gas"] if gas else []),
         *(["--expand"] if expand else []),
         *(["--models"] if models is not None else []),
+        *(["--shadow-models"] if shadow_models is not None else []),
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
         *(["--batch-waves"] if batch_waves else []),
@@ -265,6 +270,7 @@ def run_match(
             ("gas", gas),
             ("expand", expand),
             ("neural", models is not None),
+            ("shadow_models", shadow_models is not None),
             ("cohesion", cohesion),
             ("twelve_pool", twelve_pool),
             ("batch_waves", batch_waves),
@@ -272,8 +278,10 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
-        if models is not None:
-            if verify_models(models) != digests:
+        if shadow_models is not None:
+            expected["neural"] = False
+        if model_dir is not None:
+            if verify_models(model_dir) != digests:
                 raise ValueError("model changed during match")
             report["model_sha256"] = digests
         if detachment or "detachment" in report:
@@ -300,6 +308,24 @@ def run_match(
             or (result == "Limit" and end != loop_limit)
         ):
             raise ValueError("invalid native match race, end tick or result")
+        if shadow_models is not None:
+            rows = report.get("strategy")
+            # A terminal response can arrive on the same loop as the last
+            # decision. At a fixed cutoff there is no decision on that loop.
+            if (
+                not isinstance(rows, list)
+                or not rows
+                or any(
+                    not isinstance(row, dict)
+                    or type(row.get("tick")) is not int
+                    or row["tick"] != i * 4
+                    for i, row in enumerate(rows)
+                )
+                or not end <= 4 * len(rows) <= end + (0 if result == "Limit" else 4)
+            ):
+                raise ValueError("incomplete strategy trace")
+        elif "strategy" in report:
+            raise ValueError("unexpected strategy trace")
         if sha256(binary) != binary_digest or sha256(map_path) != map_digest:
             raise ValueError("frozen binary or SC2 map changed while the match ran")
         if capture:
@@ -344,10 +370,16 @@ def main():
     parser.add_argument(
         "--expand", action="store_true", help="Allow a second mining base"
     )
-    parser.add_argument(
+    model_mode = parser.add_mutually_exclusive_group()
+    model_mode.add_argument(
         "--models",
         type=Path,
         help="Use frozen OWM and Goal Cortex weights for expansion timing",
+    )
+    model_mode.add_argument(
+        "--shadow-models",
+        type=Path,
+        help="Record predictions from frozen OWM and Goal Cortex weights",
     )
     parser.add_argument(
         "--cohesion",
@@ -389,6 +421,7 @@ def main():
             gas=args.gas,
             expand=args.expand,
             models=args.models,
+            shadow_models=args.shadow_models,
             cohesion=args.cohesion,
             twelve_pool=args.twelve_pool,
             batch_waves=args.batch_waves,

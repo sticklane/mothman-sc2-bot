@@ -579,6 +579,41 @@ horizon. Earlier advice can persist here, score income must be present and
 monotonic, and inputs for production drain, upgrades and scouting are
 incomplete. Keep both policies experimental.
 
+### Observe live strategy without changing orders
+
+Use the frozen weights and binary above. The observer sees the player's
+view before each purchase decision, even without an expansion site or
+after a second base completes. It also supports the Zerg 12 Pool.
+Choose one of `--shadow-models` and `--models`. Only the latter can
+affect expansion timing.
+
+```bash
+args=("$RUN/matchplay" --race Zerg --opponent Protoss --seed 1155284125
+      --caps 540 260 900 --difficulty 7 --map AcropolisAIE.SC2Map
+      --loop-limit 4200 --gas --expand --twelve-pool --study-from 4)
+python3 -B tools/eval-loop/native_match.py "${args[@]}" > "$RUN/control.json"
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --shadow-models "$RUN/models" > "$RUN/shadow.json"
+racket crates/mothman/tools/check-strategy.rkt "$RUN/shadow.json"
+python3 -B - "$RUN/control.json" "$RUN/shadow.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+control, shadow = [json.loads(Path(p).read_text()) for p in sys.argv[1:]]
+for key in ("strategy", "model_sha256", "shadow_models"):
+    del shadow[key]
+if shadow != control:
+    sys.exit("Check the first difference in study frames before comparing policies")
+PYTHON
+```
+
+The launcher checks model hashes and one record per four-loop decision.
+The oracle recomputes opponent predictions from recorded features and
+direct evidence, then goal activations and spending shares from the
+recorded goal inputs. The six shares cover workers, expansion, army,
+primary production, tech and upgrades in that order. Agreement tests the
+forward passes. Feature quality and actual prediction accuracy still
+need independent observations. Keep these captures short since the report
+stores all decision rows in memory. Ladder mode has no observer flag.
+
 ### Check support during the first assault
 
 Add `--cohesion` to one arm of an otherwise identical match. Faster units

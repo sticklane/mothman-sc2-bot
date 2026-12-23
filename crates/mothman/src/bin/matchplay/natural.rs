@@ -1,10 +1,8 @@
 //! A model can nominate the next base. Eligibility and spending remain
 //! with the opening controller and the ordinary producer ledger.
+use super::strategy;
 use mothman::{
-    economy::{Resources, WorkerRace},
-    features::PrimarySlots,
-    local::goals::{Census, Context, Models},
-    owm::{EnemyStructureHistory, EnemyWorkerHistory, OwmContactHistory, OwmScouting},
+    economy::Resources,
     world::{UnitData, World},
 };
 use serde::Serialize;
@@ -30,27 +28,11 @@ pub fn release_claim(
     !pending && !complete && (matching_error || builder_dead)
 }
 
-fn primary_capacity(race: WorkerRace, bases: u32, open: usize, busy: usize) -> PrimarySlots {
-    // Larva spend shares the same three-slot baseline as the live governor.
-    let total = if race == WorkerRace::Zerg {
-        3. * f64::from(bases.max(1))
-    } else {
-        (open + busy) as f64
-    };
-    PrimarySlots::Counts {
-        open: open as f64,
-        total,
-    }
-}
-
 #[derive(Default)]
 pub struct Planner {
     builder: Option<u64>,
     retry_after: u32,
-    models: Option<Models>,
-    contacts: OwmContactHistory,
-    workers: EnemyWorkerHistory,
-    structures: EnemyStructureHistory,
+    models: Option<strategy::Predictor>,
     previous_income: f64,
     credit: f64,
     pub last: Option<Advice>,
@@ -70,7 +52,7 @@ pub struct Advice {
 impl Planner {
     pub fn new(neural: bool) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            models: neural.then(Models::load).transpose()?,
+            models: neural.then(strategy::Predictor::load).transpose()?,
             ..Self::default()
         })
     }
@@ -114,27 +96,9 @@ impl Planner {
         ) {
             return Ok(false);
         }
-        let worker = match frame.race {
-            WorkerRace::Zerg => 104,
-            WorkerRace::Terran => 45,
-            WorkerRace::Protoss => 84,
-        };
-        let mut kinds = vec![frame.combat.kind()];
-        kinds.extend(
-            frame
-                .advanced
-                .iter()
-                .chain(frame.queen.iter())
-                .map(|a| a.kind()),
-        );
-        let mut c = Census::observe(world, data, worker, &kinds);
-        c.workers += hidden;
+        let c = strategy::census(world, data, frame, hidden);
         let cost = site.price().minerals;
-        if let Some(models) = &self.models {
-            self.contacts.observe(world, data);
-            let workers = self.workers.observe(world, data);
-            self.structures.observe(world, data);
-            let scouting = OwmScouting::from_histories(workers, &self.structures, &[]);
+        if let Some(models) = &mut self.models {
             let income = f64::from(
                 world
                     .score
@@ -145,27 +109,7 @@ impl Planner {
             if !income.is_finite() || income < self.previous_income {
                 return Err("invalid cumulative mineral income");
             }
-            let open = if frame.race == WorkerRace::Zerg {
-                frame.workers.open_slots().count()
-            } else {
-                frame.combat.open_slots().count()
-            };
-            let context = Context {
-                world,
-                race: frame.race,
-                contacts: &self.contacts,
-                scouting,
-                ready_geysers: u32::from(frame.gas.as_ref().is_some_and(|g| g.completed())),
-                ideal_workers: Some(f64::from(frame.workers_wanted + hidden)),
-                primary_slots: primary_capacity(
-                    frame.race,
-                    c.bases,
-                    open,
-                    frame.combat.occupied_producers().count(),
-                ),
-                bank,
-            };
-            let inference = models.evaluate(&context, &c);
+            let inference = models.evaluate(world, data, frame, bank, hidden, &c);
             let share = inference.flow[1];
             if !(0.0..=1.0).contains(&share) {
                 return Err("invalid expansion allocation");
@@ -226,18 +170,6 @@ mod tests {
         assert!(p.waiting(&w, 318, true, false));
         assert_eq!(p.builder, Some(9));
         assert!(p.waiting(&w, 318, false, true));
-    }
-
-    #[test]
-    fn one_larva_does_not_mean_all_slots_are_open() {
-        for (bases, expected) in [(0, 3.), (1, 3.), (2, 6.)] {
-            let PrimarySlots::Counts { open, total } =
-                primary_capacity(WorkerRace::Zerg, bases, 1, 0)
-            else {
-                panic!()
-            };
-            assert_eq!((open, total), (1., expected));
-        }
     }
 
     #[test]

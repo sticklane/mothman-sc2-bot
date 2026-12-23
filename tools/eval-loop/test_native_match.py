@@ -142,6 +142,82 @@ class NativeMatch(unittest.TestCase):
             ):
                 run_match(*self.arguments(), **{key: True})
 
+    def test_shadow_models_use_frozen_weights_without_expansion(self):
+        with (
+            patch(
+                "native_match.verify_models", return_value={"neural.bin": "one"}
+            ) as verify,
+            patch("native_match.subprocess.run") as launch,
+        ):
+            launch.return_value = self.response(
+                shadow_models=True,
+                neural=False,
+                expand=False,
+                strategy=[{"tick": t} for t in range(0, 256, 4)],
+            )
+            report = run_match(*self.arguments(), shadow_models=self.arena)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(report["model_sha256"], verify.return_value)
+            command = launch.call_args.args[0]
+            for name in ("neural.bin", "owm.bin"):
+                self.assertIn(f"{self.arena / name}:/{name}:ro", command)
+            self.assertEqual(command[-2:], ["256", "--shadow-models"])
+            launch.return_value = self.response()
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), shadow_models=self.arena)
+
+    def test_shadow_models_allow_twelve_pool_and_exclude_active_models(self):
+        args = list(self.arguments())
+        args[2], args[5] = "Zerg", "Protoss"
+        reply = self.response(
+            requested="Zerg",
+            opponent="Protoss",
+            gas=True,
+            expand=True,
+            twelve_pool=True,
+            neural=False,
+            shadow_models=True,
+            strategy=[{"tick": t} for t in range(0, 256, 4)],
+        )
+        with (
+            patch("native_match.verify_models", return_value={}),
+            patch("native_match.subprocess.run", return_value=reply) as launch,
+        ):
+            run_match(
+                *args, gas=True, expand=True, twelve_pool=True, shadow_models=self.arena
+            )
+            self.assertEqual(
+                launch.call_args.args[0][-4:],
+                ["--gas", "--expand", "--shadow-models", "--twelve-pool"],
+            )
+            with self.assertRaisesRegex(ValueError, "choose either"):
+                run_match(
+                    *args, expand=True, models=self.arena, shadow_models=self.arena
+                )
+            self.assertEqual(launch.call_count, 1)
+
+    def test_strategy_trace_covers_decisions_and_requires_opt_in(self):
+        with (
+            patch("native_match.verify_models", return_value={}),
+            patch("native_match.subprocess.run") as launch,
+        ):
+            rows = [{"tick": t} for t in range(0, 256, 4)]
+            for invalid in (
+                [],
+                rows[:-1],
+                rows[1:],
+                rows[:5] + rows[4:],
+                [{"tick": False}] + rows[1:],
+            ):
+                launch.return_value = self.response(
+                    shadow_models=True, neural=False, strategy=invalid
+                )
+                with self.assertRaisesRegex(ValueError, "strategy trace"):
+                    run_match(*self.arguments(), shadow_models=self.arena)
+            launch.return_value = self.response(strategy=rows)
+            with self.assertRaisesRegex(ValueError, "unexpected strategy"):
+                run_match(*self.arguments())
+
     def test_delayed_study_settings(self):
         with patch(
             "native_match.subprocess.run",
@@ -277,6 +353,8 @@ class NativeMatch(unittest.TestCase):
             "10",
             "--loop-limit",
             "256",
+            "--shadow-models",
+            str(self.arena),
         ]
         with (
             patch.object(sys, "argv", argv),
@@ -285,6 +363,7 @@ class NativeMatch(unittest.TestCase):
         ):
             main()
         self.assertEqual(run.call_args.args[:8], self.arguments())
+        self.assertEqual(run.call_args.kwargs["shadow_models"], self.arena)
 
     def test_replay_capture_is_mounted_privately_and_published(self):
         output = self.arena / "result.SC2Replay"
