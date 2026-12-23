@@ -33,10 +33,66 @@ pub(super) struct ActionError {
 pub(super) struct Observation {
     #[prost(message, optional, tag = "1")]
     pub player: Option<PlayerCommon>,
+    #[prost(message, optional, tag = "4")]
+    pub score: Option<Score>,
     #[prost(message, optional, tag = "5")]
     pub raw: Option<ObservationRaw>,
     #[prost(uint32, tag = "9")]
     pub tick: u32,
+}
+
+#[derive(Message)]
+pub(super) struct Score {
+    #[prost(int32, optional, tag = "6")]
+    pub score_type: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub total: Option<i32>,
+    #[prost(message, optional, tag = "8")]
+    pub details: Option<ScoreDetails>,
+}
+
+#[derive(Message)]
+pub(super) struct ScoreDetails {
+    #[prost(float, optional, tag = "5")]
+    pub killed_value_units: Option<f32>,
+    #[prost(float, optional, tag = "6")]
+    pub killed_value_structures: Option<f32>,
+    #[prost(message, optional, tag = "14")]
+    pub killed_minerals: Option<CategoryScore>,
+    #[prost(message, optional, tag = "15")]
+    pub killed_vespene: Option<CategoryScore>,
+    #[prost(message, optional, tag = "16")]
+    pub lost_minerals: Option<CategoryScore>,
+    #[prost(message, optional, tag = "17")]
+    pub lost_vespene: Option<CategoryScore>,
+    #[prost(message, optional, tag = "24")]
+    pub total_damage_dealt: Option<VitalScore>,
+    #[prost(message, optional, tag = "25")]
+    pub total_damage_taken: Option<VitalScore>,
+}
+
+#[derive(Message)]
+pub(super) struct CategoryScore {
+    #[prost(float, optional, tag = "1")]
+    pub none: Option<f32>,
+    #[prost(float, optional, tag = "2")]
+    pub army: Option<f32>,
+    #[prost(float, optional, tag = "3")]
+    pub economy: Option<f32>,
+    #[prost(float, optional, tag = "4")]
+    pub technology: Option<f32>,
+    #[prost(float, optional, tag = "5")]
+    pub upgrade: Option<f32>,
+}
+
+#[derive(Message)]
+pub(super) struct VitalScore {
+    #[prost(float, optional, tag = "1")]
+    pub life: Option<f32>,
+    #[prost(float, optional, tag = "2")]
+    pub shields: Option<f32>,
+    #[prost(float, optional, tag = "3")]
+    pub energy: Option<f32>,
 }
 
 #[derive(Message)]
@@ -177,6 +233,8 @@ pub(super) struct UnitType {
     pub attributes: Vec<i32>,
     #[prost(float, tag = "9")]
     pub movement_speed: f32,
+    #[prost(float, tag = "10")]
+    pub armor: f32,
     #[prost(message, repeated, tag = "11")]
     pub weapons: Vec<Weapon>,
     #[prost(uint32, tag = "12")]
@@ -195,8 +253,24 @@ pub(super) struct UnitType {
 pub(super) struct Weapon {
     #[prost(int32, tag = "1")]
     pub target_type: i32,
+    #[prost(float, tag = "2")]
+    pub damage: f32,
+    #[prost(message, repeated, tag = "3")]
+    pub damage_bonus: Vec<DamageBonus>,
+    #[prost(uint32, tag = "4")]
+    pub attacks: u32,
     #[prost(float, tag = "5")]
     pub range: f32,
+    #[prost(float, tag = "6")]
+    pub speed: f32,
+}
+
+#[derive(Message)]
+pub(super) struct DamageBonus {
+    #[prost(int32, tag = "1")]
+    pub attribute: i32,
+    #[prost(float, tag = "2")]
+    pub bonus: f32,
 }
 
 #[derive(Message)]

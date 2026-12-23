@@ -42,4 +42,10 @@ fn main() {
         println!("\nwaypoint{i} : canAppend {primary} {chain} {blocked} ≡ {result}");
         println!("unfolding canAppend\nwaypoint{i} = refl");
     }
+    for i in 0..16 {
+        let (prior, selected, funded, ok) = (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result = mothman::engagement::released(prior, selected, funded, ok);
+        println!("\nexit{i} : released {prior} {selected} {funded} {ok} ≡ {result}");
+        println!("unfolding released\nexit{i} = refl");
+    }
 }

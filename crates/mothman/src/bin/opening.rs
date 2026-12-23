@@ -1,6 +1,11 @@
 //! Native local SC2 smoke drill. Train one worker while cycling the camera.
+#[path = "opening/formation.rs"]
+mod formation;
 #[path = "opening/fronts.rs"]
 mod fronts;
+use formation::{Formation, Scenario};
+#[path = "opening/withdraw.rs"]
+mod withdraw;
 use fronts::Front;
 use mothman::{
     actions::Action,
@@ -16,41 +21,160 @@ use std::{env, error::Error, num::NonZeroU32};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let (args, active) = match args.as_slice() {
-        [head @ .., flag, site] if flag == "--active-site" => (head, Some(site.parse::<usize>()?)),
-        rest => (rest, None),
+    let [
+        port,
+        map_path,
+        requested,
+        seed,
+        apm,
+        epm,
+        burst,
+        options @ ..,
+    ] = args.as_slice()
+    else {
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON] [--observe-until LOOP]".into());
     };
-    let (args, skip) = match args {
-        [head @ .., flag, site] if flag == "--site" => (
-            head,
-            site.parse::<usize>()?
-                .checked_sub(1)
-                .ok_or("site starts at one")?,
-        ),
-        rest => (rest, 0),
-    };
-    let (args, n) = match args {
-        [head @ .., flag, count] if flag == "--fronts" => (head, count.parse::<usize>()?),
-        rest => (rest, 0),
-    };
-    if active.is_some_and(|s| s == 0 || s > n) || n > 5 || skip > 4 || (skip > 0 && n != 1) {
-        return Err("at most five fronts in this drill".into());
+    let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
+        (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
+    let mut formation = None;
+    let mut study = None;
+    let mut options = options.iter().map(String::as_str);
+    while let Some(flag) = options.next() {
+        let arg = options.next().ok_or("missing option argument")?;
+        match flag {
+            "--study" => study = Some(serde_json::from_str::<Vec<Formation>>(arg)?),
+            "--formation" => formation = Some(serde_json::from_str::<Formation>(arg)?),
+            "--fronts" => n = arg.parse()?,
+            "--site" => site = Some(arg.parse::<usize>()?),
+            "--active-site" => active = Some(arg.parse::<usize>()?),
+            "--policy" => policy = arg,
+            "--gap" => gap = arg.parse()?,
+            "--forces" => {
+                forces = [
+                    arg.parse()?,
+                    options.next().ok_or("missing attacker count")?.parse()?,
+                ]
+            }
+            "--observe-until" => horizon = arg.parse()?,
+            _ => return Err(format!("unexpected option {flag}").into()),
+        }
     }
-    let [port, map_path, requested, seed, apm, epm, burst] = args else {
-        return Err(
-            "usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--fronts N] [--site I | --active-site I]".into(),
-        );
+    if !matches!(
+        policy,
+        "defend" | "withdraw" | "volley-exit" | "passive" | "assess"
+    ) || !(3..=7).contains(&gap)
+        || !forces.iter().all(|n| (1..=5).contains(n))
+        || horizon > 560
+        || !horizon.is_multiple_of(4)
+        || n > 5
+        || (n == 0 && (policy != "defend" || gap != 4 || forces != [2, 3]))
+        || site.is_some_and(|s| n != 1 || !(1..=5).contains(&s) || active.is_some())
+        || active.is_some_and(|s| s == 0 || s > n)
+    {
+        return Err("invalid native opening configuration".into());
+    }
+    if let Some(spec) = &formation {
+        if n == 0 || forces != [2, 3] || gap != 4 {
+            return Err("formation sets both unit counts and offsets".into());
+        }
+        forces = spec.counts()?;
+    }
+    let scenario = Scenario {
+        formation,
+        gap,
+        forces,
     };
+    let skip = site.unwrap_or(1) - 1;
+    let seed = seed.parse()?;
+    let mut game = LocalGame::start(port.parse()?, map_path, requested, seed)?;
+    let spec = Trial {
+        requested,
+        seed,
+        caps: [apm, epm, burst],
+        n,
+        active,
+        skip,
+        horizon,
+    };
+    let report = if let Some(formations) = study {
+        if n == 0
+            || active.is_some()
+            || site.is_some()
+            || scenario.formation.is_some()
+            || policy != "defend"
+            || gap != 4
+            || forces != [2, 3]
+            || formations.is_empty()
+        {
+            return Err(
+                "study expects a nonempty list of formations with no scenario overrides".into(),
+            );
+        }
+        let mut trials = vec![];
+        for fixture in formations {
+            if !trials.is_empty() {
+                game.restart()?;
+            }
+            let formation = Scenario {
+                gap,
+                forces: fixture.counts()?,
+                formation: Some(fixture.clone()),
+            };
+            let pair = (|| -> Result<_, Box<dyn Error>> {
+                let defend = run(&mut game, &spec, &formation, "defend")?;
+                game.restart()?;
+                let assess = run(&mut game, &spec, &formation, "assess")?;
+                Ok(json!({"fixture":fixture,"defend":defend,"assess":assess}))
+            })();
+            trials.push(pair.unwrap_or_else(|e| json!({"fixture":fixture,"error":e.to_string()})));
+        }
+        json!({"trials":trials})
+    } else {
+        run(&mut game, &spec, &scenario, policy)?
+    };
+    game.close()?;
+    println!("{report}");
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Trial<'a> {
+    requested: &'a str,
+    seed: u32,
+    caps: [&'a str; 3],
+    n: usize,
+    active: Option<usize>,
+    skip: usize,
+    horizon: u32,
+}
+
+fn run(
+    game: &mut LocalGame,
+    spec: &Trial<'_>,
+    scenario: &Scenario,
+    policy: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let Trial {
+        requested,
+        seed,
+        caps: [apm, epm, burst],
+        n,
+        active,
+        skip,
+        horizon,
+    } = *spec;
+    let (gap, forces) = (scenario.gap, scenario.forces);
     let mut runtime = Runtime::new(Caps {
         apm: apm.parse()?,
         epm: epm.parse()?,
         burst_apm: burst.parse()?,
     })?;
-    let seed = seed.parse()?;
-    let mut game = LocalGame::start(port.parse()?, map_path, requested, seed)?;
     let (map, data) = game.load()?;
     let mut camera = CameraTour::default();
     let mut world = game.observe()?;
+    if world.tick != 0 {
+        return Err("SC2 failed to start at loop zero".into());
+    }
     let (race, worker) = world
         .allies
         .values()
@@ -61,7 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => None,
         })
         .ok_or("no starting town hall")?;
-    if requested != "Random" && requested != &format!("{race:?}") {
+    if requested != "Random" && requested != format!("{race:?}") {
         return Err("starting hall does not match requested race".into());
     }
     let count = |world: &mothman::world::World| {
@@ -71,26 +195,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             .filter(|u| u.kind == worker && u.progress >= 1.0 && u.health > 0.0)
             .count() as u32
     };
-    let spawns = fronts::layout(&map, &world, race, n + skip)?;
-    let spawns = &spawns[skip * 2..];
+    let sites = scenario.layout(&map, &world, race, n + skip)?;
+    let sites = &sites[skip..];
+    let spawns: Vec<_> = sites
+        .iter()
+        .flat_map(|site| site.spawns.iter().copied())
+        .collect();
     let mut fronts = Vec::<Front>::new();
     let mut groups = vec![];
     let mut deployed = false;
     let start = count(&world);
     let mut issued = None;
+    let mut completed = None;
     let mut moves = 0;
     let mut charged = 0;
     let start_tick = world.tick;
+    let initial_score = world.score.clone();
+    let mut charged_effective = 0;
+    let mut exited = std::collections::HashSet::<u64>::new();
     while world.tick - start_tick <= 560 {
         if !world.action_errors.is_empty() {
             return Err(format!("deferred SC2 error {:?}", world.action_errors).into());
         }
         if deployed && fronts.is_empty() {
-            fronts = spawns
-                .as_chunks::<2>()
-                .0
+            fronts = sites
                 .iter()
-                .map(|pair| Front::identify(&world, pair))
+                .map(|site| Front::identify(&world, &data, site))
                 .collect::<Result<Vec<_>, _>>()?;
             groups = fronts
                 .iter()
@@ -105,13 +235,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .collect();
         }
         for f in &mut fronts {
-            f.observe(&world, &data, &map);
+            f.observe(&world);
         }
-        if count(&world) == start + 1 && issued.is_some() && moves > 0 {
+        if count(&world) == start + 1 && issued.is_some() {
+            completed.get_or_insert(world.tick);
+        }
+        if completed.is_some() && world.tick >= horizon && moves > 0 {
             if fronts.len() != n
-                || fronts
-                    .iter()
-                    .any(|f| f.first_damage.is_none() || f.camera_visits == 0)
+                || fronts.iter().any(|f| f.camera_visits == 0)
                 || charged != 1 + fronts.iter().map(|f| f.commands).sum::<u32>()
             {
                 return Err(format!(
@@ -120,14 +251,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            game.close()?;
-            println!(
-                "{}",
+            return Ok(
                 json!({"status":"verified","race":format!("{race:?}"),"requested":requested,
-                "fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
-                "issued":issued,"completed":world.tick,"camera_moves":moves,"charged_events":charged})
+                "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,"end_tick":world.tick,"initial_score":initial_score,"score":world.score,
+                "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
+                "issued":issued,"completed":completed,"camera_moves":moves,"charged_events":charged}),
             );
-            return Ok(());
         }
         let production =
             WorkerProduction::observe(&world, &data, race, WorkerObservation::default(), |_| 0)
@@ -182,11 +311,32 @@ fn main() -> Result<(), Box<dyn Error>> {
                 });
             }
         }
-        let batch = runtime.step(FrameInput {
+        let mut planned = groups.clone();
+        let mut exit_tags = std::collections::HashSet::new();
+        for (group, front) in planned.iter_mut().zip(&fronts) {
+            group.tags.retain(|tag| !exited.contains(tag));
+            if group.tags.is_empty() {
+                continue;
+            }
+            if policy == "passive" {
+                group.tags.clear();
+                continue;
+            }
+            if (policy == "withdraw"
+                || (policy == "assess" && front.exchange.is_some_and(|e| e.prefer_exit(true)))
+                || (policy == "volley-exit" && front.fired()))
+                && let Some(order) = withdraw::exit_order(group, &world, &data, &map)
+            {
+                group.tags.retain(|tag| !order.tags.contains(tag));
+                exit_tags.extend(order.tags.iter().copied());
+                external.push(order);
+            }
+        }
+        let (batch, traces) = runtime.step_traced(FrameInput {
             world: &world,
             data: &data,
             map: &map,
-            groups: &groups,
+            groups: &planned,
             external: &external,
             camera: camera.step(&world),
             request_id: game.next_id()?,
@@ -205,6 +355,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if !batch.actions().is_empty() {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
+            for (action, receipt) in batch.actions().iter().zip(&ack.results) {
+                if let Action::UnitCommand {
+                    tags,
+                    queue: false,
+                    ability: 16,
+                    ..
+                } = action
+                {
+                    for tag in tags {
+                        if mothman::engagement::released(
+                            exited.contains(tag),
+                            exit_tags.contains(tag),
+                            true,
+                            receipt.accepted(),
+                        ) {
+                            exited.insert(*tag);
+                        }
+                    }
+                }
+            }
             if ack.results.iter().any(|r| !r.accepted()) {
                 return Err(format!("rejected at loop {} {:?}", world.tick, ack.results).into());
             }
@@ -216,14 +386,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .iter()
                 .filter(|origin| origin.is_none())
                 .count();
-            for (front, group) in fronts.iter_mut().zip(&groups) {
-                front.record(world.tick, group, &batch);
-            }
+            charged_effective += batch.spent.effective_events;
             charged += batch.spent.events;
+        }
+        for (front, group) in fronts.iter_mut().zip(&groups) {
+            front.record(world.tick, group, &batch, &traces);
         }
         // Debug spawns consume supply, so start worker production first.
         if n > 0 && !deployed && issued.is_some() {
-            game.spawn(spawns)?;
+            game.spawn(&spawns)?;
             deployed = true;
         }
         game.advance(4)?;

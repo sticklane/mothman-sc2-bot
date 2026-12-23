@@ -112,3 +112,31 @@ windowBound cap used spent prior fits = omega (prior, fits)
 windowRoom : (cap used spent : ℕ) → used ≤ cap →
   spent ≤ cap - used → ((cap - used) - spent) + (used + spent) ≡ cap
 windowRoom cap used spent prior fits = omega (prior, fits)
+
+-- Per-tag command ownership for a single, one-shot disengagement experiment.
+-- Inputs are prior release, selection for exit, funding and SC2 acceptance.
+released : Bool → Bool → Bool → Bool → Bool
+released true selected funded ok = true
+released false false funded ok = false
+released false true false ok = false
+released false true true ok = ok
+
+retainOther : (funded ok : Bool) → released false false funded ok ≡ false
+unfolding released
+retainOther funded ok = refl
+
+retainDenied : (ok : Bool) → released false true false ok ≡ false
+unfolding released
+retainDenied ok = refl
+
+retainRejected : released false true true false ≡ false
+unfolding released
+retainRejected = refl
+
+releaseOnce : released false true true true ≡ true
+unfolding released
+releaseOnce = refl
+
+releasePersists : (selected funded ok : Bool) → released true selected funded ok ≡ true
+unfolding released
+releasePersists selected funded ok = refl

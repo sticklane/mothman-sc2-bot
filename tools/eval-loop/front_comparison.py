@@ -15,13 +15,16 @@ def validate(report):
         or report["charged_events"] != 1 + sum(f["commands"] for f in fronts)
     ):
         raise ValueError("incomplete opening or inconsistent charges")
+    guards, attackers = report.get("forces", [2, 3])
+    if not (1 <= guards <= 5 and 1 <= attackers <= 5):
+        raise ValueError("invalid force size")
     for i, f in enumerate(fronts, 1):
         if (
-            len(f["guards"]) != 2
-            or len(f["attackers"]) != 3
-            or len(f["initial"]) != 5
+            len(set(f["guards"])) != guards
+            or len(set(f["attackers"])) != attackers
+            or len(f["initial"]) != guards + attackers
             or f["camera_visits"] < 1
-            or f["first_damage"] is None
+            or (f["first_damage"] is None and not f.get("samples"))
             or len(f["orders"]) != f["commands"]
             or f["first_order"] != (f["orders"][0][0] if f["orders"] else None)
             or not set(f["guards_lost"]) <= set(f["guards"])
@@ -44,6 +47,11 @@ def signature(report):
     )
     return (
         [report[k] for k in trial],
+        report.get("gap", 4),
+        report.get("forces", [2, 3]),
+        report.get("end_tick", report["completed"]),
+        report.get("fixture", "line"),
+        [f["samples"][0] if f.get("samples") else None for f in report["fronts"]],
         [
             [f[k] for k in ("center", "guards", "attackers", "initial")]
             for f in report["fronts"]
@@ -69,6 +77,8 @@ def compare(live, controls):
         site = run["active_site"]
         if type(site) is not int or not 1 <= site <= n or site in selected:
             raise ValueError("expected one distinct control per front")
+        if run.get("policy", "defend") != live.get("policy", "defend"):
+            raise ValueError("different control policy")
         if signature(run) != signature(live):
             raise ValueError(f"different opening or initial units for control {site}")
         selected[site] = run["fronts"][site - 1]

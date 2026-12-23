@@ -85,6 +85,80 @@ pub struct Effect {
     pub radius: f32,
 }
 
+/// Score counters supplied by SC2 for the observation's player perspective.
+/// The API reports killed unit value, without a kill count.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PlayerScore {
+    pub player_id: Option<u32>,
+    pub score_type: Option<i32>,
+    pub total: Option<i32>,
+    pub killed_value_units: Option<f32>,
+    pub killed_value_structures: Option<f32>,
+    pub killed_minerals: Option<CategoryScore>,
+    pub killed_vespene: Option<CategoryScore>,
+    pub lost_minerals: Option<CategoryScore>,
+    pub lost_vespene: Option<CategoryScore>,
+    pub total_damage_dealt: Option<VitalScore>,
+    pub total_damage_taken: Option<VitalScore>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct CategoryScore {
+    pub none: Option<f32>,
+    pub army: Option<f32>,
+    pub economy: Option<f32>,
+    pub technology: Option<f32>,
+    pub upgrade: Option<f32>,
+}
+
+impl From<wire::CategoryScore> for CategoryScore {
+    fn from(score: wire::CategoryScore) -> Self {
+        Self {
+            none: score.none,
+            army: score.army,
+            economy: score.economy,
+            technology: score.technology,
+            upgrade: score.upgrade,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct VitalScore {
+    pub life: Option<f32>,
+    pub shields: Option<f32>,
+    pub energy: Option<f32>,
+}
+
+impl From<wire::VitalScore> for VitalScore {
+    fn from(score: wire::VitalScore) -> Self {
+        Self {
+            life: score.life,
+            shields: score.shields,
+            energy: score.energy,
+        }
+    }
+}
+
+impl PlayerScore {
+    fn from_wire(score: wire::Score, player_id: u32) -> Self {
+        let details = score.details.unwrap_or_default();
+        Self {
+            player_id: (player_id != 0).then_some(player_id),
+            score_type: score.score_type,
+            total: score.total,
+            killed_value_units: details.killed_value_units,
+            killed_value_structures: details.killed_value_structures,
+            killed_minerals: details.killed_minerals.map(Into::into),
+            killed_vespene: details.killed_vespene.map(Into::into),
+            lost_minerals: details.lost_minerals.map(Into::into),
+            lost_vespene: details.lost_vespene.map(Into::into),
+            total_damage_dealt: details.total_damage_dealt.map(Into::into),
+            total_damage_taken: details.total_damage_taken.map(Into::into),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct World {
     pub tick: u32,
@@ -98,6 +172,7 @@ pub struct World {
     pub effects: Vec<Effect>,
     pub dead_units: Vec<u64>,
     pub action_errors: Vec<ActionError>,
+    pub score: Option<PlayerScore>,
 }
 
 impl World {
@@ -121,6 +196,9 @@ impl World {
             vespene: player.vespene,
             food_cap: player.food_cap,
             food_used: player.food_used,
+            score: observation
+                .score
+                .map(|score| PlayerScore::from_wire(score, player.player_id)),
             effects: raw
                 .effects
                 .into_iter()
@@ -221,6 +299,22 @@ pub struct UnitType {
     pub ability: u32,
     pub movement_speed: f32,
     pub structure: bool,
+    pub armor: f32,
+    pub attributes: Vec<i32>,
+    pub weapons: Vec<Weapon>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Weapon {
+    /// SC2 Weapon.TargetType. Ground is 1, air is 2, and any is 3.
+    pub target_type: i32,
+    pub damage: f32,
+    /// SC2 Attribute IDs and their bonus damage per hit.
+    pub bonuses: Vec<(i32, f32)>,
+    pub attacks: u32,
+    pub range: f32,
+    /// Time between attacks as supplied by ResponseData.
+    pub speed: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -245,8 +339,11 @@ impl UnitData {
                     ability: unit.ability,
                     movement_speed: unit.movement_speed,
                     structure: unit.attributes.contains(&STRUCTURE),
+                    armor: unit.armor,
+                    attributes: unit.attributes,
                     ..UnitType::default()
                 };
+                entry.weapons.reserve(unit.weapons.len());
                 for weapon in unit.weapons {
                     match weapon.target_type {
                         1 => entry.ground_range = entry.ground_range.max(weapon.range),
@@ -257,6 +354,18 @@ impl UnitData {
                         }
                         _ => {}
                     }
+                    entry.weapons.push(Weapon {
+                        target_type: weapon.target_type,
+                        damage: weapon.damage,
+                        bonuses: weapon
+                            .damage_bonus
+                            .into_iter()
+                            .map(|bonus| (bonus.attribute, bonus.bonus))
+                            .collect(),
+                        attacks: weapon.attacks,
+                        range: weapon.range,
+                        speed: weapon.speed,
+                    });
                 }
                 (unit.id, entry)
             })

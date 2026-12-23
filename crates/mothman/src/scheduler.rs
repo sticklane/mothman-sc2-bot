@@ -1,7 +1,7 @@
 //! Rolling fairplay budgets and per-frame arbitration for raw command batches.
 
 use crate::actions::{Action, Target};
-use crate::arbitration::{Frame, Intent, can_append};
+use crate::arbitration::{Decision, Frame, Intent, can_append};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -35,6 +35,68 @@ pub struct Candidate {
 pub struct Origin {
     pub candidate: usize,
     pub source: u32,
+}
+
+/// One row per proposal, including commands that emitted no tags. A source
+/// absent from the trace made no proposal. This describes scheduling, before
+/// the SC2 wire acknowledgement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandTrace {
+    /// The candidate index used by Batch origins, if it reached the scheduler.
+    pub candidate: Option<usize>,
+    pub source: u32,
+    pub ability: u32,
+    pub intent: Intent,
+    pub target: Target,
+    pub proposed_tags: Vec<u64>,
+    pub eligible_tags: Vec<u64>,
+    pub admitted_tags: Vec<u64>,
+    pub omissions: Vec<TagOmission>,
+}
+
+impl CommandTrace {
+    pub(crate) fn new(candidate: Option<usize>, proposal: &Candidate) -> Self {
+        Self {
+            candidate,
+            source: proposal.source,
+            ability: proposal.ability,
+            intent: proposal.intent,
+            target: proposal.target,
+            proposed_tags: proposal.tags.clone(),
+            eligible_tags: Vec::new(),
+            admitted_tags: Vec::new(),
+            omissions: Vec::new(),
+        }
+    }
+
+    fn omit(&mut self, tag: Option<u64>, reason: OmissionReason) {
+        self.omissions.push(TagOmission { tag, reason });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagOmission {
+    /// None identifies a whole-command validation failure.
+    pub tag: Option<u64>,
+    pub reason: OmissionReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmissionReason {
+    EmptySelection,
+    InvalidAbility,
+    InvalidTarget,
+    InvalidTag,
+    UncontrolledTag,
+    DuplicateTag,
+    AssignedToGroup { owner: u32 },
+    PrimaryClaimed { owner: u32 },
+    ContinueRecovery,
+    QueuePrimaryNotAdmitted,
+    QueuePrimaryOwned { owner: u32 },
+    QueueChainOwned { owner: u32 },
+    QueuePredecessorUnfunded,
+    Budget { apm: bool, epm: bool, burst: bool },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -162,6 +224,45 @@ impl Scheduler {
         recovering: &HashSet<u64>,
         camera: Option<(f32, f32, f32)>,
     ) -> Result<Batch, ScheduleError> {
+        self.schedule_inner::<false>(
+            tick,
+            candidates,
+            controlled,
+            recovering,
+            camera,
+            &mut Vec::new(),
+        )
+    }
+
+    pub fn schedule_traced(
+        &mut self,
+        tick: u32,
+        candidates: &[Candidate],
+        controlled: &HashSet<u64>,
+        recovering: &HashSet<u64>,
+        camera: Option<(f32, f32, f32)>,
+    ) -> Result<(Batch, Vec<CommandTrace>), ScheduleError> {
+        let mut traces = Vec::with_capacity(candidates.len());
+        let batch = self.schedule_inner::<true>(
+            tick,
+            candidates,
+            controlled,
+            recovering,
+            camera,
+            &mut traces,
+        )?;
+        Ok((batch, traces))
+    }
+
+    fn schedule_inner<const TRACE: bool>(
+        &mut self,
+        tick: u32,
+        candidates: &[Candidate],
+        controlled: &HashSet<u64>,
+        recovering: &HashSet<u64>,
+        camera: Option<(f32, f32, f32)>,
+        traces: &mut Vec<CommandTrace>,
+    ) -> Result<Batch, ScheduleError> {
         if let Some(previous) = self.last_tick
             && tick <= previous
         {
@@ -188,7 +289,7 @@ impl Scheduler {
         let mut primary = BinaryHeap::new();
         let mut queue = Queue::default();
         for (index, candidate) in candidates.iter().enumerate() {
-            let tags = eligible_tags(candidate, controlled);
+            let tags = eligible_tags::<TRACE>(index, candidate, controlled, traces);
             if tags.is_empty() {
                 continue;
             }
@@ -210,18 +311,36 @@ impl Scheduler {
         while let Some((rank, mut tags)) = primary.pop() {
             let candidate = &candidates[rank.index];
             if !room.fits(rank.events) {
+                if TRACE {
+                    let reason = self.budget_omission(rank.events, batch.spent, room);
+                    for &tag in &tags {
+                        traces[rank.index].omit(Some(tag), reason);
+                    }
+                }
                 continue;
             }
             tags.retain(|&tag| {
-                let issued = frame
-                    .admit(tag, candidate.intent, true, recovering.contains(&tag))
-                    .emits();
+                let decision = frame.admit(tag, candidate.intent, true, recovering.contains(&tag));
+                let issued = decision.emits();
+                if TRACE && !issued {
+                    let reason = match decision {
+                        Decision::ContinueRecovery => OmissionReason::ContinueRecovery,
+                        Decision::Claimed => OmissionReason::PrimaryClaimed {
+                            owner: primary_owner[&tag].expect("claimed primary has an owner"),
+                        },
+                        _ => unreachable!("funded primary decision"),
+                    };
+                    traces[rank.index].omit(Some(tag), reason);
+                }
                 if issued {
                     primary_owner.insert(tag, Some(candidate.source));
                 }
                 issued
             });
             if !tags.is_empty() {
+                if TRACE {
+                    traces[rank.index].admitted_tags.clone_from(&tags);
+                }
                 batch.emit(rank, candidate, tags, &mut room);
             }
         }
@@ -232,18 +351,39 @@ impl Scheduler {
             let candidate = &candidates[rank.index];
             let source = candidate.source;
             tags.retain(|tag| {
-                can_append(
-                    primary_owner
-                        .get(tag)
-                        .is_none_or(|owner| *owner == Some(source)),
-                    queue_owner.get(tag).is_none_or(|&owner| owner == source),
-                    blocked.contains(&(source, *tag)),
-                )
+                let primary = primary_owner.get(tag);
+                let queue = queue_owner.get(tag);
+                let blocked = blocked.contains(&(source, *tag));
+                let primary_allows = primary.is_none_or(|owner| *owner == Some(source));
+                let queue_allows = queue.is_none_or(|&owner| owner == source);
+                let allowed = can_append(primary_allows, queue_allows, blocked);
+                if TRACE && !allowed {
+                    let reason = if !primary_allows {
+                        match primary.copied().flatten() {
+                            Some(owner) => OmissionReason::QueuePrimaryOwned { owner },
+                            None => OmissionReason::QueuePrimaryNotAdmitted,
+                        }
+                    } else if !queue_allows {
+                        OmissionReason::QueueChainOwned {
+                            owner: queue.copied().expect("queue owner exists"),
+                        }
+                    } else {
+                        OmissionReason::QueuePredecessorUnfunded
+                    };
+                    traces[rank.index].omit(Some(*tag), reason);
+                }
+                allowed
             });
             if tags.is_empty() {
                 continue;
             }
             if !room.fits(rank.events) {
+                if TRACE {
+                    let reason = self.budget_omission(rank.events, batch.spent, room);
+                    for &tag in &tags {
+                        traces[rank.index].omit(Some(tag), reason);
+                    }
+                }
                 blocked.extend(tags.into_iter().map(|tag| (source, tag)));
                 continue;
             }
@@ -256,6 +396,9 @@ impl Scheduler {
                 queue_owner.insert(tag, source);
             }
             if !tags.is_empty() {
+                if TRACE {
+                    traces[rank.index].admitted_tags.clone_from(&tags);
+                }
                 batch.emit(rank, candidate, tags, &mut room);
             }
         }
@@ -265,24 +408,70 @@ impl Scheduler {
         self.last_tick = Some(tick);
         Ok(batch)
     }
+
+    fn budget_omission(&self, cost: u32, spent: Usage, room: Usage) -> OmissionReason {
+        OmissionReason::Budget {
+            apm: cost > self.limits.minute.events - self.minute.used.events - spent.events,
+            epm: room.effective_events == 0,
+            burst: cost > self.limits.burst_events - self.burst.used.events - spent.events,
+        }
+    }
 }
 
-fn eligible_tags(candidate: &Candidate, controlled: &HashSet<u64>) -> Vec<u64> {
+fn eligible_tags<const TRACE: bool>(
+    index: usize,
+    candidate: &Candidate,
+    controlled: &HashSet<u64>,
+    traces: &mut Vec<CommandTrace>,
+) -> Vec<u64> {
+    if TRACE {
+        traces.push(CommandTrace::new(Some(index), candidate));
+    }
     let valid = match candidate.target {
         Target::None => true,
         Target::Unit(tag) => tag != 0,
         Target::Point { x, y } => x.is_finite() && y.is_finite(),
     };
-    if !valid || candidate.ability == 0 || candidate.ability > i32::MAX as u32 {
+    let valid_ability = candidate.ability != 0 && candidate.ability <= i32::MAX as u32;
+    if !valid || !valid_ability {
+        if TRACE {
+            if !valid {
+                traces[index].omit(None, OmissionReason::InvalidTarget);
+            }
+            if !valid_ability {
+                traces[index].omit(None, OmissionReason::InvalidAbility);
+            }
+        }
         return Vec::new();
     }
+    if TRACE && candidate.tags.is_empty() {
+        traces[index].omit(None, OmissionReason::EmptySelection);
+    }
     let mut seen = HashSet::with_capacity(candidate.tags.len());
-    candidate
+    let tags: Vec<_> = candidate
         .tags
         .iter()
         .copied()
-        .filter(|tag| *tag != 0 && controlled.contains(tag) && seen.insert(*tag))
-        .collect()
+        .filter(|&tag| {
+            let reason = if tag == 0 {
+                OmissionReason::InvalidTag
+            } else if !controlled.contains(&tag) {
+                OmissionReason::UncontrolledTag
+            } else if !seen.insert(tag) {
+                OmissionReason::DuplicateTag
+            } else {
+                return true;
+            };
+            if TRACE {
+                traces[index].omit(Some(tag), reason);
+            }
+            false
+        })
+        .collect();
+    if TRACE {
+        traces[index].eligible_tags.clone_from(&tags);
+    }
+    tags
 }
 
 impl Usage {

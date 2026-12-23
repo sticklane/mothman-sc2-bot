@@ -32,7 +32,21 @@ shift
 
 
 def run_opening(
-    binary, map_path, race, seed, caps, timeout, fronts=0, site=None, active=None
+    binary,
+    map_path,
+    race,
+    seed,
+    caps,
+    timeout,
+    fronts=0,
+    site=None,
+    active=None,
+    policy="defend",
+    gap=4,
+    forces=(2, 3),
+    observe_until=0,
+    formation=None,
+    study=None,
 ):
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"expected an executable frozen binary at {binary}")
@@ -68,9 +82,23 @@ def run_opening(
         race,
         str(seed),
         *map(str, caps),
+        *(
+            ["--formation", json.dumps(formation, separators=(",", ":"))]
+            if formation is not None
+            else []
+        ),
+        *(
+            ["--study", json.dumps(study, separators=(",", ":"))]
+            if study is not None
+            else []
+        ),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
         *(["--active-site", str(active)] if active else []),
+        *(["--policy", policy] if policy != "defend" else []),
+        *(["--gap", str(gap)] if gap != 4 else []),
+        *(["--forces", *map(str, forces)] if tuple(forces) != (2, 3) else []),
+        *(["--observe-until", str(observe_until)] if observe_until else []),
     ]
     try:
         result = subprocess.run(
@@ -130,7 +158,46 @@ def main():
         choices=range(1, 6),
         help="Command just this group while keeping all encounters on the map",
     )
+    parser.add_argument(
+        "--policy",
+        choices=("defend", "withdraw", "volley-exit", "passive", "assess"),
+        default="defend",
+    )
+    parser.add_argument(
+        "--gap",
+        type=int,
+        choices=range(3, 8),
+        default=4,
+        help="Requested center spacing in tiles",
+    )
+    parser.add_argument(
+        "--forces",
+        nargs=2,
+        metavar=("DEFENDERS", "RAIDERS"),
+        type=int,
+        choices=range(1, 6),
+        default=[2, 3],
+    )
+    parser.add_argument(
+        "--observe-until",
+        type=int,
+        default=0,
+        help="Continue after worker completion up to this game loop",
+    )
+    parser.add_argument(
+        "--formation",
+        type=Path,
+        help="Replay-relative unit formation from mine_formations.py",
+    )
     args = parser.parse_args()
+    if args.formation and (not args.fronts or args.gap != 4 or args.forces != [2, 3]):
+        parser.error("--formation requires fronts and sets force counts and spacing")
+    if args.observe_until % 4 or not 0 <= args.observe_until <= 560:
+        parser.error("--observe-until requires a multiple of four up to 560")
+    if not args.fronts and args.forces != [2, 3]:
+        parser.error("--forces requires a front")
+    if not args.fronts and (args.policy != "defend" or args.gap != 4):
+        parser.error("a policy or gap requires at least one encounter")
     if args.active_site and (args.site or args.active_site > args.fronts):
         parser.error("--active-site requires a deployed site and excludes --site")
     if args.site and args.fronts != 1:
@@ -150,6 +217,11 @@ def main():
             args.fronts,
             args.site,
             args.active_site,
+            args.policy,
+            args.gap,
+            args.forces,
+            args.observe_until,
+            json.loads(args.formation.read_text()) if args.formation else None,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native opening: {error}\n")

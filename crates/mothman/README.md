@@ -52,12 +52,14 @@ export PYTHONPATH="$ARENA/pylibs:tools:tools/eval-loop"
 export MOTHMAN_TIMELINE="$CAPTURE/timeline.json"
 export MOTHMAN_DEFENSE_CAPTURE="$CAPTURE"
 export MOTHMAN_WORKER_GAME_DATA="$ARENA/eval-loop/runtime/checks/shroud-1741/data/data.pb"
+export MOTHMAN_WEAPON_DATA="$MOTHMAN_WORKER_GAME_DATA"
 export TMPDIR="$(mktemp -d "$ARENA/racket-test.XXXXXXXX")"
 export PLTCOMPILEDROOTS="$TMPDIR:"
 cargo fmt --manifest-path crates/mothman/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/mothman/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/mothman/Cargo.toml -- --include-ignored
-python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_front_comparison
+python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_front_comparison \
+    test_mine_formations test_engagement_comparison test_study_formations
 cargo xtask benchmark "$MOTHMAN_TIMELINE"
 cargo xtask replay --first-divergence "$MOTHMAN_TIMELINE" \
     "$CAPTURE/timelinesplit389.json" "$CAPTURE/timelineresume392.json"
@@ -88,8 +90,10 @@ cargo xtask verify
 
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The
-decision, acknowledgement and queue checks cover each combination
-of inputs to those finite Rust functions. The window lemmas assume that
+decision, acknowledgement, release and queue checks cover each combination
+of inputs to those finite Rust functions. Release applies per unit. An
+unsent or rejected withdrawal leaves that unit under control. The window
+lemmas assume that
 prior usage respects its cap and the batch fits the remaining allowance. The budget lemmas assume a funded reservation and a valid
 subset receipt. They establish natural-number conservation under these
 assumptions. Rust receipt validation, the surrounding scheduler, tactical
@@ -134,10 +138,79 @@ order, observed cooldown and confirmed deaths. Missing contacts can leave
 enemy deaths unconfirmed. A cooldown is evidence of firing. A missing new
 order alone cannot establish that a group was ignored.
 
-The diagnostic re-evaluates proposals before dispatch. Its filtered frame
-count covers frames where a group proposed work and received zero commands.
-It cannot detect a partially admitted group or prove why later orders changed.
-Exclude this extra analysis from timing measurements.
+The opening calls `Runtime::step_traced` to capture the actual proposals,
+eligible selections, admitted tags and per-tag omission reasons. Keep
+normal scheduling on `step` when traces are unnecessary. Compare those
+records with observed weapon cooldowns and orders. Automatic fire can
+continue for several observations without a new command.
+
+## Compare local engagement choices
+
+Use the same frozen binary, seed, roster and observation window for each
+choice. The default `defend` policy uses the tactical controller.
+`passive` leaves the group on automatic behavior. `withdraw` attempts a
+single retreat. `volley-exit` waits for cooldown evidence from every
+surviving defender before attempting it. `assess` estimates the time to
+exhaust each side assuming sustained focused fire from its starting force.
+It uses health, shields, armor, attacks, weapon period and bonuses from
+the current match. It checks which units are in range separately and
+keeps fighting if those units have at least an even exchange. It abstains
+on stationary weapons and missing attack profiles. This estimate omits
+movement, healing, spells, upgrades, deaths during the exchange and
+the value of holding ground.
+
+The drill grants permission to yield the location. Only units whose exit
+order SC2 accepted are released to finish that move and then act on their
+own. There is no return-to-duty rule in this experiment. Keep these
+choices out of live base defense until tested with actual objectives.
+
+```bash
+for mode in defend passive withdraw volley-exit assess
+do
+    cargo xtask drill opening "$RUN/opening" --seed 789 --race Terran \
+        --caps 540 260 900 --fronts 5 --forces 2 3 --gap 7 \
+        --observe-until 560 --policy "$mode" > "$RUN/choice-$mode.json"
+done
+python3 -B tools/eval-loop/engagement_comparison.py "$RUN"/choice-*.json
+```
+
+The gap is requested center spacing before collision resolution.
+The comparison checks actual starting positions, health and cooldowns.
+Inspect survival, elapsed loops alive, issued orders, killed value,
+resource losses and damage separately. SC2 score counters are per player.
+Only tag evidence localizes deaths to a site. Disappearance alone leaves
+an attacker unaccounted for.
+
+## Replay formations
+
+Extract small early encounters from the reviewed tracker cache. Both
+commands accept all nine ordered matchups and default to TvT. The first
+race is ours. The second identifies the replay opponents whose units we
+spawn. The SC2 computer still starts with a random race. To read raw
+replays, add `--pack DIRECTORY` to the miner. Only replays indexed in
+the reviewed cache qualify. Use separate directories for each sample.
+
+```bash
+python3 -B tools/eval-loop/mine_formations.py "$RUN/formations" --matchup PvZ
+python3 -B tools/eval-loop/study_formations.py "$RUN/opening" \
+    "$RUN/formations" "$RUN/study" --matchup PvZ --seed 789 --fronts 1 --caps 540 260 900 \
+    --observe-until 560 --jobs 3 --chunk-size 6 --timeout 280
+```
+
+Each formation records relative coordinates, both rosters, replay key,
+side, loop and patch. Tracker coordinates are rounded and sampling is
+sparse. Local games recreate the formation on open terrain with fresh
+units. They cannot recover prior damage, orders, fog, tech or terrain
+from a tracker sample. Each batch reuses an SC2 connection and restarts
+the game with a fresh runtime for each policy. An incomplete visible
+roster fails the pair. Review the failed cases in `summary.json` before
+using any aggregate. The net trade delta compares resources killed minus
+resources lost under assess against defend. It counts a unit of gas and
+a mineral equally. Positive values favor assess. It omits the value of
+the position and excludes missing scores from the count. Rerunning
+the same command reuses saved results.
+Use `--retry-errors` after correcting a transient problem. Pass a single
+fixture with `--formation FILE` to the opening drill to isolate a case.
 
 ## Paired live defense
 

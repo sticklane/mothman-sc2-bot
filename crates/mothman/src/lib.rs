@@ -5,6 +5,7 @@ pub mod arbitration;
 pub mod camera;
 pub mod defense;
 pub mod economy;
+pub mod engagement;
 pub mod features;
 pub mod neural;
 pub mod owm;

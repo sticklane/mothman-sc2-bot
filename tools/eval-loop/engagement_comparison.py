@@ -1,0 +1,507 @@
+"""Compare paired native SC2 engagement policies using saved reports only."""
+
+import argparse
+import json
+import math
+from collections import Counter, defaultdict
+from itertools import combinations
+from pathlib import Path
+
+from front_comparison import signature
+
+CATEGORIES = ("none", "army", "economy", "technology", "upgrade")
+VITALS = ("life", "shields", "energy")
+SCORE_GROUPS = {
+    **dict.fromkeys(
+        ("killed_minerals", "killed_vespene", "lost_minerals", "lost_vespene"),
+        CATEGORIES,
+    ),
+    **dict.fromkeys(("total_damage_dealt", "total_damage_taken"), VITALS),
+}
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def integer(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def numeric(value):
+    return (type(value) is int and abs(value).bit_length() <= 1023) or (
+        type(value) is float and math.isfinite(value)
+    )
+
+
+def tags(values):
+    check(
+        isinstance(values, list) and all(integer(t, 1) for t in values),
+        "invalid tag list",
+    )
+    result = set(values)
+    check(len(result) == len(values), "duplicate tag")
+    return result
+
+
+def delta_tree(before, after):
+    if isinstance(before, dict):
+        return {key: delta_tree(before[key], after[key]) for key in before}
+    return None if before is None or after is None else after - before
+
+
+def score_delta(report):
+    start, end = report["initial_score"], report["score"]
+    for score in (start, end):
+        check(isinstance(score, dict), "missing score")
+        check(
+            integer(score["player_id"], 1)
+            and integer(score["score_type"], 1)
+            and type(score["total"]) is int,
+            "invalid score perspective or total",
+        )
+    check(
+        all(start[k] == end[k] for k in ("player_id", "score_type")),
+        "score perspective changed",
+    )
+    rows = []
+    for score in (start, end):
+        row = {
+            k: score[k]
+            for k in ("total", "killed_value_units", "killed_value_structures")
+        }
+        check(
+            all(numeric(row[k]) and row[k] >= 0 for k in row if k != "total"),
+            "invalid killed value",
+        )
+        for name, fields in SCORE_GROUPS.items():
+            group = score.get(name)
+            check(
+                group is None or isinstance(group, dict), f"invalid score group {name}"
+            )
+            group = group or {}
+            row[name] = {key: group.get(key) for key in fields}
+            for key, value in row[name].items():
+                required = fields == VITALS and key in ("life", "shields")
+                check(
+                    (value is None and not required) or (numeric(value) and value >= 0),
+                    f"invalid score counter {name}.{key}",
+                )
+        rows.append(row)
+    delta = delta_tree(*rows)
+    for key, value in delta.items():
+        if key == "total":
+            continue
+        fields = value.values() if isinstance(value, dict) else (value,)
+        check(
+            all(v is None or v >= 0 for v in fields),
+            f"cumulative score decreased: {key}",
+        )
+    return delta
+
+
+def sample_units(rows, roster):
+    result = {}
+    for tag, x, y, hp, cooldown, order in rows:
+        check(
+            integer(tag, 1) and tag in roster and tag not in result,
+            "invalid sampled tag",
+        )
+        # SC2 can report a fractional negative cooldown after a weapon
+        # becomes ready. Only a positive value counts as firing evidence.
+        check(
+            all(numeric(v) for v in (x, y, hp, cooldown)) and hp >= 0,
+            "invalid sampled position, health or cooldown",
+        )
+        if order is not None:
+            ability, target, point = order
+            check(
+                integer(ability, 1)
+                and integer(target)
+                and (
+                    point is None
+                    or (not target and len(point) == 2 and all(map(numeric, point)))
+                ),
+                "invalid observed order",
+            )
+        result[tag] = (hp, cooldown, order)
+    return result
+
+
+def validate_orders(front, ticks, guards):
+    orders = front["orders"]
+    trace = []
+    for tick, ability, selection, target, queued in orders:
+        check(
+            tick in ticks
+            and tick < ticks[-1]
+            and integer(ability, 1)
+            and tags(selection) <= guards
+            and bool(selection)
+            and type(queued) is bool,
+            "invalid command",
+        )
+        check(
+            target is None
+            or integer(target, 1)
+            or (
+                isinstance(target, list)
+                and len(target) == 2
+                and all(map(numeric, target))
+            ),
+            "invalid command target",
+        )
+        trace.append((tick, ability, tuple(selection)))
+    check([t[0] for t in trace] == sorted(t[0] for t in trace), "commands out of order")
+    check(
+        front["commands"] == len(orders)
+        and front["first_order"] == (orders[0][0] if orders else None),
+        "command receipt disagrees with order trace",
+    )
+    proposed_frames, admitted_frames, admitted_rows = [], set(), []
+    partial = whole = 0
+    for row in front["admissions"]:
+        tick, ability = row["tick"], row["ability"]
+        proposed, eligible, admitted = (
+            tags(row[k]) for k in ("proposed", "eligible", "admitted")
+        )
+        check(
+            tick in ticks
+            and tick < ticks[-1]
+            and integer(ability, 1)
+            and admitted <= eligible <= proposed <= guards,
+            "invalid admission",
+        )
+        omitted = set()
+        whole_reason = False
+        for tag, reason in row["omissions"]:
+            check(
+                (tag is None or (integer(tag, 1) and tag in proposed))
+                and isinstance(reason, str)
+                and bool(reason),
+                "invalid admission omission",
+            )
+            if tag is None:
+                whole_reason = True
+            else:
+                omitted.add(tag)
+        check(
+            (not whole_reason or not admitted)
+            and (whole_reason or omitted == proposed - admitted),
+            "omissions disagree with admission",
+        )
+        proposed_frames.append(tick)
+        if admitted:
+            admitted_frames.add(tick)
+            admitted_rows.append((tick, ability, tuple(row["admitted"])))
+            partial += proposed != admitted
+        else:
+            whole += 1
+    check(
+        proposed_frames == sorted(proposed_frames)
+        and front["proposed_frames"] == len(set(proposed_frames))
+        and front["first_proposal"] == (proposed_frames[0] if proposed_frames else None)
+        and front["unfunded_or_filtered_frames"]
+        == len(set(proposed_frames) - admitted_frames)
+        and Counter(admitted_rows) == Counter(trace),
+        "admissions disagree with command receipts",
+    )
+    return {"partial": partial, "whole": whole}
+
+
+def summarize_front(front, expected_ticks, forces):
+    guards, attackers = tags(front["guards"]), tags(front["attackers"])
+    check(
+        (len(guards), len(attackers)) == forces
+        and not guards & attackers
+        and len(front["initial"]) == sum(forces)
+        and integer(front["camera_visits"], 1),
+        "invalid front roster",
+    )
+    check(
+        len(front["samples"]) == len(expected_ticks)
+        and all(
+            sample[0] == tick for sample, tick in zip(front["samples"], expected_ticks)
+        ),
+        "observation samples out of order or incomplete",
+    )
+    omissions = validate_orders(front, expected_ticks, guards)
+    losses, kills = tags(front["guards_lost"]), tags(front["confirmed_kills"])
+    check(losses <= guards and kills <= attackers, "death outside its front roster")
+    deaths = {tag: front["death_ticks"].get(str(tag)) for tag in losses | kills}
+    check(
+        len(deaths) == len(front["death_ticks"])
+        and all(v in expected_ticks for v in deaths.values()),
+        "invalid death ticks",
+    )
+    last_seen, fired, first_order, first_cooldown = {}, set(), None, None
+    for tick, own, enemy in front["samples"]:
+        own = sample_units(own, guards)
+        enemy = sample_units(enemy, attackers)
+        if tick == expected_ticks[0]:
+            check(own.keys() == guards, "initial guard observations incomplete")
+        for tag, (hp, _, _) in (own | enemy).items():
+            check(
+                tag not in deaths or tick <= deaths[tag],
+                "observed unit after its death",
+            )
+            last_seen[tag] = (tick, hp)
+        for tag, (_, cooldown, order) in own.items():
+            if order is not None and first_order is None:
+                first_order = tick
+            if cooldown > 0:
+                fired.add(tag)
+                if first_cooldown is None:
+                    first_cooldown = tick
+    check(
+        fired == tags(front["fired_tags"])
+        and first_order == front["first_observed_order"]
+        and first_cooldown == front["first_cooldown"],
+        "observed orders or fired tags disagree with samples",
+    )
+    if front["first_damage"] is not None:
+        check(
+            front["first_damage"] in expected_ticks,
+            "first damage is outside the samples",
+        )
+
+    def final_status(tag):
+        if tag in deaths:
+            return "dead"
+        if tag in last_seen and last_seen[tag][0] == expected_ticks[-1]:
+            return "alive"
+        return "unknown"
+
+    return {
+        "guard_deaths": len(losses),
+        "guard_survivors": sorted(
+            tag for tag in guards if final_status(tag) == "alive"
+        ),
+        "confirmed_attacker_deaths": sorted(kills),
+        "visible_attacker_survivors": sorted(
+            tag for tag in attackers if final_status(tag) == "alive"
+        ),
+        "unknown_attackers": sorted(
+            tag for tag in attackers if final_status(tag) == "unknown"
+        ),
+        "fired_tags": sorted(fired),
+        "omissions": omissions,
+        "units": {
+            tag: {
+                "status": final_status(tag),
+                "death_tick": deaths.get(tag),
+                "last_seen": last_seen.get(tag, (None, None))[0],
+                "last_seen_hp_and_shields": last_seen.get(tag, (None, None))[1],
+                "loops_alive_observed": (
+                    deaths.get(tag, last_seen.get(tag, (expected_ticks[0], None))[0])
+                    - expected_ticks[0]
+                    if tag in deaths or tag in last_seen
+                    else None
+                ),
+            }
+            for tag in sorted(guards | attackers)
+        },
+    }
+
+
+def summarize(report):
+    issued, completed = report["issued"], report["completed"]
+    end_tick = report.get("end_tick", completed)
+    forces = tuple(report.get("forces", (2, 3)))
+    check(
+        report["status"] == "verified"
+        and report["active_site"] is None
+        and integer(report["started"], 1)
+        and integer(report["workers"], 1)
+        and report["workers"] == report["started"] + 1
+        and integer(issued)
+        and integer(completed)
+        and completed > issued
+        and (completed - issued) % 4 == 0
+        and integer(end_tick, completed)
+        and end_tick < 2**32
+        and (end_tick - completed) % 4 == 0
+        and len(forces) == 2
+        and all(integer(n, 1) for n in forces)
+        and integer(report["camera_moves"], 1),
+        "incomplete worker opening or invalid observation interval",
+    )
+    fronts = report["fronts"]
+    check(
+        isinstance(fronts, list) and 1 <= len(fronts) <= 5, "invalid number of fronts"
+    )
+    ticks = range(issued + 4, end_tick + 1, 4)
+    sites = [summarize_front(front, ticks, forces) for front in fronts]
+    roster = [
+        tag for front in fronts for key in ("guards", "attackers") for tag in front[key]
+    ]
+    check(len(set(roster)) == len(roster), "overlapping front rosters")
+    commands = sum(front["commands"] for front in fronts)
+    check(
+        report["charged_events"] == report["charged_effective"] == commands + 1,
+        "charged receipts disagree with commands and completed worker",
+    )
+    return {
+        "score_delta": score_delta(report),
+        "initial_score": report["initial_score"],
+        "final_score": report["score"],
+        "worker": {
+            key: report[key]
+            for key in ("started", "workers", "issued", "completed", "minerals")
+        },
+        "end_tick": end_tick,
+        "forces": forces,
+        "sites": sites,
+        "totals": {
+            "guard_deaths": sum(row["guard_deaths"] for row in sites),
+            "guard_survivors": sum(len(row["guard_survivors"]) for row in sites),
+            "confirmed_attacker_deaths": sum(
+                len(row["confirmed_attacker_deaths"]) for row in sites
+            ),
+            "unknown_attackers": sum(len(row["unknown_attackers"]) for row in sites),
+            "fired_guards": sum(len(row["fired_tags"]) for row in sites),
+            "guard_loops_alive_observed": sum(
+                row["units"][tag]["loops_alive_observed"]
+                for row, front in zip(sites, fronts, strict=True)
+                for tag in front["guards"]
+            ),
+            "partial_omissions": sum(row["omissions"]["partial"] for row in sites),
+            "whole_omissions": sum(row["omissions"]["whole"] for row in sites),
+            "combat_commands": commands,
+        },
+    }
+
+
+def first_order_change(before, after):
+    by_tick = []
+    for front in (before, after):
+        timeline = defaultdict(list)
+        for order in front["orders"]:
+            timeline[order[0]].append(order)
+        by_tick.append(timeline)
+    baseline, candidate = by_tick
+    for tick in sorted(baseline.keys() | candidate.keys()):
+        if baseline[tick] != candidate[tick]:
+            return {"tick": tick, "defend": baseline[tick], "policy": candidate[tick]}
+    return None
+
+
+def compare(reports, *, include_raw=False):
+    groups = defaultdict(dict)
+    for report in reports:
+        if not isinstance(report, dict):
+            raise TypeError("expected a report object")
+        policy = report["policy"]
+        key = (
+            report["race"],
+            report["seed"],
+            report["gap"],
+            tuple(report.get("forces", [2, 3])),
+            json.dumps(report.get("fixture"), sort_keys=True),
+        )
+        check(
+            isinstance(key[0], str)
+            and integer(key[1], 1)
+            and numeric(key[2])
+            and key[2] > 0
+            and isinstance(policy, str)
+            and bool(policy),
+            "invalid race, seed, spacing or policy",
+        )
+        check(policy not in groups[key], f"duplicate {policy} for {key}")
+        groups[key][policy] = report
+    check(bool(groups), "no reports")
+    result = []
+    for (race, seed, gap, forces, fixture), runs in sorted(groups.items()):
+        if len(runs) < 2 and any(
+            key[:3] == (race, seed, gap) and key[3:] != (forces, fixture)
+            for key in groups
+        ):
+            raise ValueError(f"unmatched setup for {(race, seed, gap)}")
+        check(len(runs) >= 2, f"missing paired policy for {(race, seed, gap)}")
+        policies = sorted(runs, key=lambda policy: (policy != "defend", policy))
+        reference = runs[policies[0]]
+        setup = signature(reference)
+        summaries = {}
+        for policy in policies:
+            report = runs[policy]
+            summary = summarize(report)
+            check(
+                signature(report) == setup
+                and report["initial_score"] == reference["initial_score"],
+                f"unmatched setup for {policy}",
+            )
+            summary["first_order_change_from_defend"] = (
+                [
+                    first_order_change(a, b)
+                    for a, b in zip(
+                        runs["defend"]["fronts"], report["fronts"], strict=True
+                    )
+                ]
+                if "defend" in runs
+                else None
+            )
+            changes = summary["first_order_change_from_defend"] or []
+            summary["first_divergence"] = min(
+                (
+                    {"site": site, **change}
+                    for site, change in enumerate(changes, 1)
+                    if change
+                ),
+                key=lambda change: change["tick"],
+                default=None,
+            )
+            if include_raw:
+                summary["raw"] = report
+            summaries[policy] = summary
+        result.append(
+            {
+                "race": race,
+                "seed": seed,
+                "gap": gap,
+                "forces": forces,
+                "fixture": json.loads(fixture),
+                "binary_sha256": reference["binary_sha256"],
+                "policies": summaries,
+                "paired_deltas": [
+                    {
+                        "before": a,
+                        "after": b,
+                        "score": delta_tree(
+                            summaries[a]["score_delta"], summaries[b]["score_delta"]
+                        ),
+                        "totals": delta_tree(
+                            summaries[a]["totals"], summaries[b]["totals"]
+                        ),
+                    }
+                    for a, b in combinations(policies, 2)
+                ],
+            }
+        )
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reports", nargs="+", type=Path)
+    parser.add_argument(
+        "--include-raw", action="store_true", help="embed each original report"
+    )
+    args = parser.parse_args()
+    try:
+        reports = [json.loads(path.read_text()) for path in args.reports]
+        result = compare(reports, include_raw=args.include_raw)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        parser.error(str(exc))
+    print(
+        json.dumps(
+            {"inputs": [str(path) for path in args.reports], "groups": result},
+            indent=2,
+            allow_nan=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

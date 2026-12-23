@@ -3,7 +3,9 @@
 use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
 use crate::arbitration::Intent;
 use crate::defense;
-use crate::scheduler::{Batch, Candidate, Caps, ScheduleError, Scheduler};
+use crate::scheduler::{
+    Batch, Candidate, Caps, CommandTrace, OmissionReason, ScheduleError, Scheduler, TagOmission,
+};
 use crate::tactics::recovering;
 use crate::world::{MapInfo, UnitData, World};
 use std::collections::{HashMap, HashSet};
@@ -114,6 +116,22 @@ impl Runtime {
     /// Schedule one observation. Only live, controlled tags can be selected.
     /// External sources can supplement their own group or act on unassigned tags.
     pub fn step(&mut self, input: FrameInput<'_>) -> Result<Batch, RuntimeError> {
+        self.step_inner::<false>(input).map(|(batch, _)| batch)
+    }
+
+    /// Schedule the same batch as step and report each proposal's dispatch
+    /// outcome. This excludes SC2 acknowledgements and deferred errors.
+    pub fn step_traced(
+        &mut self,
+        input: FrameInput<'_>,
+    ) -> Result<(Batch, Vec<CommandTrace>), RuntimeError> {
+        self.step_inner::<true>(input)
+    }
+
+    fn step_inner<const TRACE: bool>(
+        &mut self,
+        input: FrameInput<'_>,
+    ) -> Result<(Batch, Vec<CommandTrace>), RuntimeError> {
         if let Some(pending) = &self.pending {
             return Err(RuntimeError::AwaitingAcknowledgement(pending.id));
         }
@@ -143,7 +161,16 @@ impl Runtime {
             })
             .map(|(&tag, _)| tag)
             .collect();
-        let candidates = proposals(world, data, map, groups, external, &controlled)?;
+        let mut prefiltered = Vec::new();
+        let candidates = proposals::<TRACE>(
+            world,
+            data,
+            map,
+            groups,
+            external,
+            &controlled,
+            &mut prefiltered,
+        )?;
         let recovering_tags = candidates
             .iter()
             .filter(|candidate| candidate.intent == Intent::Routine)
@@ -152,16 +179,38 @@ impl Runtime {
             .into_iter()
             .filter(|tag| recovering(world, data, map, &world.allies[tag]))
             .collect();
-        let batch = self
-            .scheduler
-            .schedule(
+        let (batch, mut traces) = if TRACE {
+            self.scheduler.schedule_traced(
                 world.tick,
                 &candidates,
                 &controlled,
                 &recovering_tags,
                 camera,
             )
-            .map_err(RuntimeError::Schedule)?;
+        } else {
+            self.scheduler
+                .schedule(
+                    world.tick,
+                    &candidates,
+                    &controlled,
+                    &recovering_tags,
+                    camera,
+                )
+                .map(|batch| (batch, Vec::new()))
+        }
+        .map_err(RuntimeError::Schedule)?;
+        if TRACE {
+            for mut row in prefiltered {
+                if let Some(index) = row.candidate {
+                    let trace = &mut traces[index];
+                    trace.proposed_tags = row.proposed_tags;
+                    row.omissions.append(&mut trace.omissions);
+                    trace.omissions = row.omissions;
+                } else {
+                    traces.push(row);
+                }
+            }
+        }
         self.reconcile(world);
         for &tag in &world.dead_units {
             self.primary.remove(&tag);
@@ -211,7 +260,7 @@ impl Runtime {
             });
             self.last_request_id = Some(request_id);
         }
-        Ok(batch)
+        Ok((batch, traces))
     }
 
     /// Associate this reply with the batch before changing primary history.
@@ -289,13 +338,14 @@ impl Runtime {
     }
 }
 
-fn proposals(
+fn proposals<const TRACE: bool>(
     world: &World,
     data: &UnitData,
     map: &MapInfo,
     groups: &[Group],
     external: &[Candidate],
     controlled: &HashSet<u64>,
+    prefiltered: &mut Vec<CommandTrace>,
 ) -> Result<Vec<Candidate>, RuntimeError> {
     let frame = crate::perception::FramePerception::new(world);
     let mut owners = HashMap::new();
@@ -352,6 +402,35 @@ fn proposals(
                 controlled.contains(tag) && owners.get(tag).is_none_or(|&id| id == proposal.source)
             })
             .collect();
+        if TRACE && (tags.len() != proposal.tags.len() || tags.is_empty()) {
+            let index = (!tags.is_empty()).then_some(candidates.len());
+            let mut row = CommandTrace::new(index, proposal);
+            if proposal.tags.is_empty() {
+                row.omissions.push(TagOmission {
+                    tag: None,
+                    reason: OmissionReason::EmptySelection,
+                });
+            }
+            for &tag in &proposal.tags {
+                if let Some(reason) = if tag == 0 {
+                    Some(OmissionReason::InvalidTag)
+                } else if !controlled.contains(&tag) {
+                    Some(OmissionReason::UncontrolledTag)
+                } else if let Some(&owner) =
+                    owners.get(&tag).filter(|&&owner| owner != proposal.source)
+                {
+                    Some(OmissionReason::AssignedToGroup { owner })
+                } else {
+                    None
+                } {
+                    row.omissions.push(TagOmission {
+                        tag: Some(tag),
+                        reason,
+                    });
+                }
+            }
+            prefiltered.push(row);
+        }
         if !tags.is_empty() {
             candidates.push(Candidate {
                 tags,

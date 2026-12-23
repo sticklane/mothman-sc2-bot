@@ -1,0 +1,266 @@
+//! Estimate a local exchange from the current observation and match data.
+//! These are sustained-fire estimates, assuming every shooter can focus the
+//! same target. They omit movement, cooldown phase, upgrades, healing and spells.
+//! The caller chooses the local participants and whether conceding ground is safe.
+
+use crate::world::{Unit, UnitData, UnitType, Weapon};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Exchange {
+    pub first_loss: f32,
+    pub first_kill: f32,
+    /// Time to exhaust each side if the starting attackers kept firing.
+    pub allied_endurance: f32,
+    pub enemy_endurance: f32,
+    /// Some contacts involve only the leading elements of two forces.
+    pub local_disadvantage: Option<bool>,
+}
+
+impl Exchange {
+    /// Only consider a retreat for an uncommitted encounter. The operation
+    /// controller owns objectives and the movement planner checks routes.
+    pub fn prefer_exit(&self, may_yield: bool) -> bool {
+        may_yield
+            && self.allied_endurance < self.enemy_endurance
+            && self.local_disadvantage != Some(false)
+    }
+}
+
+/// Per unit, for the lifetime of a single withdraw-and-release operation.
+/// The proposed and admitted selections may differ within a squad.
+pub fn released(prior: bool, selected: bool, admitted: bool, accepted: bool) -> bool {
+    prior || (selected && admitted && accepted)
+}
+
+fn rates(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
+    if weapon.speed <= 0. || weapon.attacks == 0 || weapon.damage <= 0. {
+        return None;
+    }
+    let damage = weapon.damage
+        + weapon
+            .bonuses
+            .iter()
+            .filter(|(kind, _)| target.attributes.contains(kind))
+            .map(|(_, extra)| *extra)
+            .sum::<f32>();
+    let frequency = weapon.attacks as f32 / weapon.speed;
+    let shield = frequency * damage;
+    let life = frequency * (damage - target.armor).max(0.5);
+    (shield.is_finite() && life.is_finite() && shield > 0. && life > 0.).then_some((shield, life))
+}
+
+fn exposure(shooters: &[&Unit], targets: &[&Unit], data: &UnitData) -> Option<(f32, f32)> {
+    let mut total = 0.;
+    let mut earliest = f32::INFINITY;
+    for target in targets {
+        let victim = data.units.get(&target.kind)?;
+        let mut shield = 0.;
+        let mut life = 0.;
+        for shooter in shooters {
+            // Do not add two alternative weapon modes as if both fired together.
+            let mut choices = data.units.get(&shooter.kind)?.weapons.iter().filter(|w| {
+                w.target_type == 3 || w.target_type == if target.flying { 2 } else { 1 }
+            });
+            let Some(weapon) = choices.next() else {
+                continue;
+            };
+            if choices.next().is_some() {
+                return None;
+            }
+            let (s, h) = rates(weapon, victim)?;
+            shield += s;
+            life += h;
+        }
+        if shield <= 0. || life <= 0. {
+            return None;
+        }
+        let time = target.shield / shield + target.health / life;
+        earliest = earliest.min(time);
+        total += time;
+    }
+    (total.is_finite() && earliest > 0.).then_some((earliest, total))
+}
+
+/// Unsupported contacts remain undecided. In particular, a missing or
+/// spell-only weapon profile must never be treated as a harmless enemy.
+pub fn estimate(allies: &[&Unit], enemies: &[&Unit], data: &UnitData) -> Option<Exchange> {
+    if allies.is_empty() || enemies.is_empty() {
+        return None;
+    }
+    let mut tags = std::collections::HashSet::new();
+    for u in allies.iter().chain(enemies) {
+        if !tags.insert(u.tag)
+            || u.hallucination
+            || u.health <= 0.
+            || !u.health.is_finite()
+            || u.shield < 0.
+            || !u.shield.is_finite()
+            // Deployed weapons can have an arc, a target zone or dead space
+            // that raw weapon range alone cannot describe.
+            || data.units.get(&u.kind)?.movement_speed <= 0.
+            || data.units.get(&u.kind)?.weapons.is_empty()
+        {
+            return None;
+        }
+    }
+    let (first_loss, allied_endurance) = exposure(enemies, allies, data)?;
+    let (first_kill, enemy_endurance) = exposure(allies, enemies, data)?;
+    // The initial estimate assumes everyone can concentrate fire. A distant
+    // supporting group may change it before that group can land a single hit.
+    // Check current firing positions separately. Before first contact only
+    // the full-force estimate is available.
+    let in_reach = |actor: &Unit, targets: &[&Unit]| {
+        let kind = &data.units[&actor.kind];
+        targets.iter().any(|target| {
+            let reach = if target.flying {
+                kind.air_range
+            } else {
+                kind.ground_range
+            };
+            reach > 0.
+                && (actor.x - target.x).hypot(actor.y - target.y)
+                    <= actor.radius + target.radius + reach
+        })
+    };
+    let firing: Vec<_> = allies
+        .iter()
+        .copied()
+        .filter(|a| in_reach(a, enemies))
+        .collect();
+    let incoming: Vec<_> = enemies
+        .iter()
+        .copied()
+        .filter(|e| in_reach(e, allies))
+        .collect();
+    let local_disadvantage = match (firing.is_empty(), incoming.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(false),
+        (true, false) => Some(true),
+        (false, false) => {
+            let (_, ours) = exposure(&incoming, &firing, data)?;
+            let (_, theirs) = exposure(&firing, &incoming, data)?;
+            Some(ours < theirs)
+        }
+    };
+    Some(Exchange {
+        local_disadvantage,
+        first_loss,
+        first_kill,
+        allied_endurance,
+        enemy_endurance,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn actor(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            health: 60.,
+            ..Default::default()
+        }
+    }
+    fn profiles() -> UnitData {
+        let fighter = UnitType {
+            movement_speed: 2.,
+            attributes: vec![1],
+            weapons: vec![Weapon {
+                target_type: 1,
+                attacks: 2,
+                damage: 4.,
+                speed: 1.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let armored = UnitType {
+            movement_speed: 2.,
+            armor: 1.,
+            weapons: vec![Weapon {
+                target_type: 3,
+                attacks: 1,
+                damage: 5.,
+                bonuses: vec![(1, 7.)],
+                speed: 2.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        UnitData {
+            units: [(1, fighter), (2, armored)].into(),
+        }
+    }
+    #[test]
+    fn armor_applies_per_hit_only_after_shields_and_bonuses_match_attributes() {
+        let a = actor(1, 1);
+        let mut b = actor(2, 2);
+        b.shield = 16.;
+        let x = estimate(&[&a], &[&b], &profiles()).unwrap();
+        assert_eq!(
+            x,
+            Exchange {
+                local_disadvantage: None,
+                first_loss: 10.,
+                first_kill: 12.,
+                allied_endurance: 10.,
+                enemy_endurance: 12.
+            }
+        );
+        assert!(x.prefer_exit(true));
+        assert!(!x.prefer_exit(false));
+        let support = actor(3, 1);
+        assert!(
+            !estimate(&[&a, &support], &[&b], &profiles())
+                .unwrap()
+                .prefer_exit(true)
+        );
+    }
+    #[test]
+    fn a_fragile_front_unit_does_not_decide_the_whole_fight() {
+        let mut a = actor(1, 1);
+        a.health = 3.;
+        let b = actor(2, 1);
+        let c = actor(3, 1);
+        let e = estimate(&[&a, &b], &[&c], &profiles()).unwrap();
+        assert!(e.first_loss < e.first_kill);
+        assert!(!e.prefer_exit(true));
+    }
+    #[test]
+    fn delayed_support_and_deployed_weapons_do_not_force_an_exit() {
+        let a = actor(1, 1);
+        let b = Unit {
+            x: 4.,
+            ..actor(2, 1)
+        };
+        let c = Unit {
+            x: 10.,
+            ..actor(3, 1)
+        };
+        let mut data = profiles();
+        data.units.get_mut(&1).unwrap().ground_range = 5.;
+        let exchange = estimate(&[&a], &[&b, &c], &data).unwrap();
+        assert!(exchange.allied_endurance < exchange.enemy_endurance);
+        assert_eq!(exchange.local_disadvantage, Some(false));
+        assert!(!exchange.prefer_exit(true));
+        let c = Unit { x: 4., ..c };
+        assert!(estimate(&[&a], &[&b, &c], &data).unwrap().prefer_exit(true));
+        data.units.get_mut(&1).unwrap().movement_speed = 0.;
+        assert!(estimate(&[&a], &[&b], &data).is_none());
+    }
+
+    #[test]
+    fn duplicate_invisible_and_unarmed_units_do_not_establish_a_trade() {
+        let a = actor(1, 1);
+        let b = actor(2, 1);
+        let data = profiles();
+        let x = estimate(&[&a], &[&b], &data).unwrap();
+        assert!(!x.prefer_exit(true));
+        assert!(estimate(&[&a], &[], &data).is_none());
+        assert!(estimate(&[&a, &a], &[&b], &data).is_none());
+        assert!(estimate(&[&a], &[&actor(3, 99)], &data).is_none());
+        assert!(estimate(&[&a], &[&Unit { flying: true, ..b }], &data).is_none());
+    }
+}

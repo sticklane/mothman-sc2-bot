@@ -8,7 +8,7 @@ use prost::Message;
 struct Request {
     #[prost(uint32, required, tag = "97")]
     id: u32,
-    #[prost(oneof = "Call", tags = "1,2,9,10,12,13,20")]
+    #[prost(oneof = "Call", tags = "1,2,3,9,10,12,13,20")]
     call: Option<Call>,
 }
 
@@ -18,6 +18,8 @@ enum Call {
     Create(Create),
     #[prost(message, tag = "2")]
     Join(Join),
+    #[prost(message, tag = "3")]
+    Restart(()),
     #[prost(message, tag = "9")]
     Info(()),
     #[prost(message, tag = "10")]
@@ -64,6 +66,8 @@ struct Join {
 struct Options {
     #[prost(bool, tag = "1")]
     raw: bool,
+    #[prost(bool, tag = "2")]
+    score: bool,
 }
 #[derive(Message)]
 struct Data {
@@ -115,10 +119,21 @@ struct Response {
     create: Option<Created>,
     #[prost(message, optional, tag = "2")]
     join: Option<Joined>,
+    #[prost(message, optional, tag = "3")]
+    restart: Option<Restarted>,
     #[prost(message, optional, tag = "12")]
     step: Option<()>,
     #[prost(message, optional, tag = "20")]
     debug: Option<()>,
+}
+#[derive(Message)]
+struct Restarted {
+    #[prost(int32, optional, tag = "1")]
+    error: Option<i32>,
+    #[prost(string, tag = "2")]
+    details: String,
+    #[prost(bool, tag = "3")]
+    need_hard_reset: bool,
 }
 #[derive(Message)]
 struct Created {
@@ -221,7 +236,10 @@ impl LocalGame {
         }
         let (_, response) = game.call(Call::Join(Join {
             race,
-            options: Options { raw: true },
+            options: Options {
+                raw: true,
+                score: true,
+            },
         }))?;
         let joined = response.join.ok_or("no SC2 join response")?;
         if joined.error.is_some() || joined.player == 0 {
@@ -270,6 +288,20 @@ impl LocalGame {
         Ok((map, data))
     }
 
+    pub fn restart(&mut self) -> Result<()> {
+        let restart = self
+            .call(Call::Restart(()))?
+            .1
+            .restart
+            .ok_or("missing restart response")?;
+        if restart.error.is_some() || restart.need_hard_reset {
+            return Err(
+                format!("SC2 restart failed {:?} {}", restart.error, restart.details).into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn observe(&mut self) -> Result<World> {
         Ok(World::decode(&self.call(Call::Observe(()))?.0, self.owner)?)
     }
@@ -314,6 +346,25 @@ mod tests {
         y: 7.5,
         count: 3,
     };
+
+    #[test]
+    fn join_options_request_raw_observation_and_scores() {
+        let request = Request {
+            id: 7,
+            call: Some(Call::Join(Join {
+                race: 3,
+                options: Options {
+                    raw: true,
+                    score: true,
+                },
+            })),
+        };
+        // Python s2clientprotocol Request(join_game=...).SerializeToString().
+        assert_eq!(
+            request.encode_to_vec(),
+            [18, 8, 8, 3, 26, 4, 8, 1, 16, 1, 136, 6, 7]
+        );
+    }
 
     #[test]
     fn spawn_request_matches_python_sc2_descriptor() {
