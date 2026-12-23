@@ -1078,6 +1078,16 @@ dropped none. Null means the trace lacks coverage. A worker withheld by
 the planner, including a builder reserved for production, never reaches
 the scheduler. Check rejected commands separately.
 
+When a raider disappears, check the next observation for an attack
+on another threat at the mineral line. Workers already assigned to
+defend can switch together when exactly one threat remains within
+their safe intercept distance. With multiple threats the group planner
+allocates workers. Each worker retains its original mineral patch
+until the fight ends. A brief assist still ends after one swing.
+Other controllers can take over by issuing a new order. Compare
+workers left and minerals gathered through loop 1344 as well as
+the first kill. A defense can fail after the first attacker dies.
+
 ### Check construction during builder travel
 
 For ordinary home production the planner asks SC2 for the chosen

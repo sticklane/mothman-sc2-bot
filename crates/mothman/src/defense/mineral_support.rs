@@ -138,11 +138,15 @@ impl MineralSupport {
         // A short swing ends with an uninterrupted trip back to the patch.
         // Reacquiring that same worker as soon as Gather becomes visible
         // can keep toggling orders without either mining or firing.
-        if ability == GATHER && previous.is_none_or(|a| a.brief) {
+        if ability == GATHER && previous.as_ref().is_none_or(|a| a.brief) {
             self.escaping.insert(tag, target);
         }
         if ability == ATTACK
-            && let Some(patch) = world.allies.get(&tag).and_then(|u| harvesting(world, u))
+            && let Some(patch) = world
+                .allies
+                .get(&tag)
+                .and_then(|u| harvesting(world, u))
+                .or_else(|| previous.map(|a| a.patch))
         {
             let brief = self.contact_proposals.remove(&tag) == Some(target);
             self.assignments.insert(
@@ -249,8 +253,9 @@ impl MineralSupport {
                     && !overlapping(w, &hazards)
                     && opens_hazards(xy(w), xy(e), w, &hazards))
         };
-        // Return to the original patch when our attack ends or the target
-        // leaves the short intercept window. Always yield to a new order.
+        // Keep a defender on the line if another raider is still in reach.
+        // Yield to new orders and preserve each worker's patch until release.
+        let mut switches = BTreeMap::<u64, Vec<u64>>::new();
         self.assignments.retain(|&tag, assignment| {
             let Assignment { target, patch, brief } = *assignment;
             let Some(u) = world.allies.get(&tag) else { return false };
@@ -274,10 +279,34 @@ impl MineralSupport {
                 })
             });
             if u.orders.is_empty() || !keep {
-                out.push(harvest(tag, patch, Intent::Routine));
+                // When several threats remain, let the normal group planner
+                // allocate workers instead of splitting them by proximity.
+                if self.line_only && !brief && !keep
+                    && !world.enemies.contains_key(&target)
+                    && let Some(k) = data.units.get(&u.kind)
+                    && let Some(next) = {
+                        let mut local = enemies.iter().copied().filter(|e| reaches(u, k, e));
+                        local.next().filter(|_| local.next().is_none())
+                    }
+                {
+                    switches.entry(next.tag).or_default().push(tag);
+                } else {
+                    out.push(harvest(tag, patch, Intent::Routine));
+                }
             }
             true
         });
+        for (target, tags) in switches {
+            out.push(Proposal {
+                tags,
+                order: Order {
+                    ability: ATTACK,
+                    target,
+                    point: None,
+                },
+                intent: Intent::Routine,
+            });
+        }
         if enemies.is_empty() {
             return out;
         }

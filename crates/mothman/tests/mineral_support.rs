@@ -432,6 +432,60 @@ fn line_defense_mobilizes_nearby_miners_only_against_melee_at_the_line() {
 }
 
 #[test]
+fn line_defenders_switch_together_then_resume_their_original_patches() {
+    let (mut world, mut data) = fixture();
+    let mut support = MineralSupport::line_defense();
+    let raider = data.units.get_mut(&REAPER).unwrap();
+    raider.ground_range = 0.1;
+    raider.weapons[0].range = 0.1;
+    let mut other = world.neutral[&PATCH].clone();
+    other.tag = PATCH + 1;
+    world.neutral.insert(other.tag, other);
+    world.allies.get_mut(&2).unwrap().orders = vec![order(GATHER, PATCH + 1)];
+    for tag in [1, 2, 3] {
+        support.accepted(&world, ATTACK, tag, RAIDER);
+        world.allies.get_mut(&tag).unwrap().orders = vec![order(ATTACK, RAIDER)];
+    }
+    // SC2 has cleared one order and another controller has taken the third.
+    world.allies.get_mut(&1).unwrap().orders.clear();
+    world.allies.get_mut(&3).unwrap().orders = vec![order(16, 0)];
+    let next = 20;
+    let mut enemy = world.enemies.remove(&RAIDER).unwrap();
+    enemy.tag = next;
+    world.enemies.insert(next, enemy);
+    let pressure = Pressure::default();
+    // Competing local targets require a new assignment from the group planner.
+    let mut second = world.enemies[&next].clone();
+    second.tag = next + 1;
+    world.enemies.insert(second.tag, second);
+    let contested = support.plan(&world, &data, &[], &pressure);
+    assert_eq!(contested.len(), 2);
+    assert!(
+        contested
+            .iter()
+            .all(|p| p.order == order(GATHER, PATCH) || p.order == order(GATHER, PATCH + 1))
+    );
+    world.enemies.get_mut(&(next + 1)).unwrap().x = 90.;
+    let mut switched = support.plan(&world, &data, &[], &pressure);
+    assert_eq!(switched.len(), 1);
+    assert_eq!(switched[0].tags, [1, 2]);
+    assert_eq!(switched[0].order, order(ATTACK, next));
+    // A missed proposal must not change the accepted target.
+    switched = support.plan(&world, &data, &[], &pressure);
+    assert_eq!(switched[0].tags, [1, 2]);
+    for tag in [1, 2] {
+        support.accepted(&world, ATTACK, tag, next);
+        world.allies.get_mut(&tag).unwrap().orders = vec![order(ATTACK, next)];
+    }
+    assert!(support.plan(&world, &data, &[], &pressure).is_empty());
+    world.enemies.clear();
+    let returns = support.plan(&world, &data, &[], &pressure);
+    assert_eq!(returns.len(), 2);
+    assert_eq!(returns[0].order, order(GATHER, PATCH));
+    assert_eq!(returns[1].order, order(GATHER, PATCH + 1));
+}
+
+#[test]
 fn line_defense_releases_only_its_own_orders_after_contact() {
     let (mut world, mut data) = fixture();
     let mut support = MineralSupport::line_defense();
