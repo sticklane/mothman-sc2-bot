@@ -3,10 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+mod combat_production;
 mod harvest;
 mod production_building;
 mod supply;
 mod workers;
+pub use combat_production::*;
 pub use harvest::idle_mining_orders;
 pub use production_building::*;
 pub use supply::*;
@@ -103,6 +105,7 @@ pub struct ResourceLedger {
     admitted_workers: [u32; 3],
     first_supply_committed: bool,
     opening_buildings_committed: HashSet<u32>,
+    opening_combat_committed: HashSet<u32>,
 }
 
 impl ResourceLedger {
@@ -127,6 +130,7 @@ impl ResourceLedger {
             admitted_workers: [0; 3],
             first_supply_committed: false,
             opening_buildings_committed: HashSet::new(),
+            opening_combat_committed: HashSet::new(),
         }
     }
 

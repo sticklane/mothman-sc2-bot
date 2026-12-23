@@ -91,4 +91,59 @@ fn main() {
             println!("unfolding saferShot\nshot{n} = refl");
         }
     }
+    army_cases();
+}
+
+fn army_cases() {
+    use mothman::economy::{ArmyEvent, ArmyPhase, ArmyTransitionError, advance_army};
+
+    let phase_name = |phase| match phase {
+        ArmyPhase::Planned => "plannedArmy",
+        ArmyPhase::Accepted => "acceptedArmy",
+        ArmyPhase::Observed => "observedArmy",
+        ArmyPhase::Complete => "completeArmy",
+    };
+    let mut index = 0;
+    for phase in [
+        ArmyPhase::Planned,
+        ArmyPhase::Accepted,
+        ArmyPhase::Observed,
+        ArmyPhase::Complete,
+    ] {
+        for expected in 0..=3 {
+            let observations = [false, true].into_iter().flat_map(|pending| {
+                [0, 1, 2, 3, u32::MAX]
+                    .into_iter()
+                    .map(move |completed| ArmyEvent::Observation { pending, completed })
+            });
+            for event in std::iter::once(ArmyEvent::Receipt).chain(observations) {
+                let event_term = match event {
+                    ArmyEvent::Receipt => "armyReceipt".to_owned(),
+                    ArmyEvent::Observation { pending, completed } => {
+                        format!("(armyObservation {pending} {completed})")
+                    }
+                };
+                let expected_term = match advance_army(phase, event, expected) {
+                    Ok(next) => format!("armyOk {}", phase_name(next)),
+                    Err(error) => match error {
+                        ArmyTransitionError::InvalidExpected => "invalidExpected",
+                        ArmyTransitionError::DuplicateReceipt => "duplicateReceipt",
+                        ArmyTransitionError::ExcessCompletion => "excessCompletion",
+                        ArmyTransitionError::WithoutReceipt => "withoutReceipt",
+                        ArmyTransitionError::UnobservedOrder => "unobservedOrder",
+                    }
+                    .to_owned(),
+                };
+                println!(
+                    "\narmyCase{index} : advanceArmy {} {event_term} {expected} ≡ {expected_term}",
+                    phase_name(phase)
+                );
+                println!(
+                    "unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount\narmyCase{index} = refl"
+                );
+                index += 1;
+            }
+        }
+    }
+    assert_eq!(index, 176);
 }

@@ -73,6 +73,23 @@ class Launcher(unittest.TestCase):
                 run_opening(*args, first_production=True, fronts=1)
             self.assertEqual(run.call_count, 1)
 
+    def test_first_army_requires_a_normal_opening(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"status":"verified"}'),
+        ) as run:
+            run_opening(*args, first_army=True, recover_workers=True)
+            command = run.call_args.args[0]
+            for flag in ("--first-army", "--first-production", "--first-supply", "--recover-workers"):
+                self.assertIn(flag, command)
+            for option in ({"fronts": 1}, {"formation": {}}, {"study": []}):
+                with self.assertRaisesRegex(ValueError, "normal starting army"):
+                    run_opening(*args, first_army=True, **option)
+            self.assertEqual(run.call_count, 1)
+
     def test_timeout_cleans_only_named_game(self):
         import sys
 

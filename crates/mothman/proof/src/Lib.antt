@@ -217,3 +217,91 @@ noUnreachable current alt true = refl
 noUnarmed : (current alt : ℕ) → (reachable : Bool) → saferShot current alt false reachable ≡ false
 unfolding saferShot
 noUnarmed current alt reachable = refl
+
+-- A single combat train request. The caller associates the SC2 receipt and
+-- subsequent observations with the requested unit type.
+data ArmyPhase : Type 0 where
+  plannedArmy : ArmyPhase
+  acceptedArmy : ArmyPhase
+  observedArmy : ArmyPhase
+  completeArmy : ArmyPhase
+
+data ArmyEvent : Type 0 where
+  armyReceipt : ArmyEvent
+  armyObservation : Bool → ℕ → ArmyEvent
+
+data ArmyOutcome : Type 0 where
+  armyOk : ArmyPhase → ArmyOutcome
+  invalidExpected : ArmyOutcome
+  duplicateReceipt : ArmyOutcome
+  excessCompletion : ArmyOutcome
+  withoutReceipt : ArmyOutcome
+  unobservedOrder : ArmyOutcome
+
+data ArmyCount : Type 0 where
+  noCompletion : ArmyCount
+  partialCompletion : ArmyCount
+  exactCompletion : ArmyCount
+  excessCount : ArmyCount
+
+-- Inputs: expected < completed, completed < expected, completed < 1.
+armyCount : Bool → Bool → Bool → ArmyCount
+armyCount true lo zero = excessCount
+armyCount false false zero = exactCompletion
+armyCount false true true = noCompletion
+armyCount false true false = partialCompletion
+
+armyObserve : ArmyPhase → Bool → ArmyCount → ArmyOutcome
+armyObserve phase pending excessCount = excessCompletion
+armyObserve plannedArmy false noCompletion = armyOk plannedArmy
+armyObserve plannedArmy pending count = withoutReceipt
+armyObserve acceptedArmy false noCompletion = armyOk acceptedArmy
+armyObserve acceptedArmy false count = unobservedOrder
+armyObserve acceptedArmy true exactCompletion = armyOk completeArmy
+armyObserve acceptedArmy true count = armyOk observedArmy
+armyObserve observedArmy pending exactCompletion = armyOk completeArmy
+armyObserve observedArmy pending count = armyOk observedArmy
+armyObserve completeArmy pending count = armyOk completeArmy
+
+armyAdvanceValid : ArmyPhase → ArmyEvent → ℕ → ArmyOutcome
+armyAdvanceValid plannedArmy armyReceipt expected = armyOk acceptedArmy
+armyAdvanceValid phase armyReceipt expected = duplicateReceipt
+armyAdvanceValid phase (armyObservation pending completed) expected =
+  armyObserve phase pending (armyCount (ltb expected completed) (ltb completed expected) (ltb completed 1))
+
+armyAdvanceChecked : Bool → Bool → ArmyPhase → ArmyEvent → ℕ → ArmyOutcome
+armyAdvanceChecked true high phase event expected = invalidExpected
+armyAdvanceChecked false true phase event expected = invalidExpected
+armyAdvanceChecked false false phase event expected = armyAdvanceValid phase event expected
+
+advanceArmy : ArmyPhase → ArmyEvent → ℕ → ArmyOutcome
+advanceArmy phase event expected =
+  armyAdvanceChecked (ltb expected 1) (ltb 2 expected) phase event expected
+
+armyReceiptOnly : advanceArmy plannedArmy armyReceipt 2 ≡ armyOk acceptedArmy
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid
+armyReceiptOnly = refl
+
+armyNoReceipt : advanceArmy plannedArmy (armyObservation true 2) 2 ≡ withoutReceipt
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyNoReceipt = refl
+
+armyMissingOrder : advanceArmy acceptedArmy (armyObservation false 2) 2 ≡ unobservedOrder
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyMissingOrder = refl
+
+armyPartialPair : (pending : Bool) → advanceArmy observedArmy (armyObservation pending 1) 2 ≡ armyOk observedArmy
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyPartialPair pending = refl
+
+armyExactPair : (pending : Bool) → advanceArmy observedArmy (armyObservation pending 2) 2 ≡ armyOk completeArmy
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyExactPair pending = refl
+
+armyExcessPair : (phase : ArmyPhase) (pending : Bool) → advanceArmy phase (armyObservation pending 3) 2 ≡ excessCompletion
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyExcessPair phase pending = refl
+
+armyCasualtyKeepsCompletion : (pending : Bool) → advanceArmy completeArmy (armyObservation pending 1) 2 ≡ armyOk completeArmy
+unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
+armyCasualtyKeepsCompletion pending = refl

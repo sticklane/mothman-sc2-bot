@@ -1,8 +1,21 @@
 //! Place independent encounters in open lanes, away from both starting bases.
 //! Contacts stay bound to their initial tags so disappearance is never a kill.
-use mothman::{actions::Action, runtime::Group, scheduler::Batch, world::World};
+use mothman::{
+    actions::{Action, Target},
+    runtime::Group,
+    scheduler::Batch,
+    world::World,
+};
 use serde::Serialize;
 use std::collections::BTreeSet;
+
+fn goal(target: Target) -> serde_json::Value {
+    match target {
+        Target::None => serde_json::Value::Null,
+        Target::Unit(tag) => serde_json::json!(tag),
+        Target::Point { x, y } => serde_json::json!([x, y]),
+    }
+}
 
 #[derive(Serialize)]
 pub struct Front {
@@ -200,7 +213,7 @@ impl Front {
                 .map(|o| (o.tag, format!("{:?}", o.reason)))
                 .collect();
             self.admissions.push(serde_json::json!({
-                "tick":tick,"ability":trace.ability,"proposed":trace.proposed_tags,
+                "tick":tick,"ability":trace.ability,"target":goal(trace.target),"proposed":trace.proposed_tags,
                 "eligible":trace.eligible_tags,"admitted":trace.admitted_tags,"omissions":omissions
             }));
         }
@@ -233,14 +246,13 @@ impl Front {
                     queue,
                 } = action
                 {
-                    use mothman::actions::Target;
-                    use serde_json::json;
-                    let goal = match target {
-                        Target::None => json!(null),
-                        Target::Unit(t) => json!(t),
-                        Target::Point { x, y } => json!([x, y]),
-                    };
-                    self.orders.push(json!([tick, ability, tags, goal, queue]));
+                    self.orders.push(serde_json::json!([
+                        tick,
+                        ability,
+                        tags,
+                        goal(*target),
+                        queue
+                    ]));
                 }
             }
         }

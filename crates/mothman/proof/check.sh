@@ -22,7 +22,9 @@ test "$(grep -c '^exit[0-9]* :' "$work/src/Lib.antt")" -eq 16
 test "$(grep -c '^supply[0-9]* :' "$work/src/Lib.antt")" -eq 12
 test "$(grep -c '^step[0-9]* :' "$work/src/Lib.antt")" -eq 16
 test "$(grep -c '^shot[0-9]* :' "$work/src/Lib.antt")" -eq 16
+test "$(grep -c '^armyCase[0-9]* :' "$work/src/Lib.antt")" -eq 176
 cd "$work"
 antt check src
 antt-core --allow-native-ext nat --show mothman.protected "$ANTT_CACHE_DIR" > "$work/checked"
-echo 'AnTT checked the order and budget invariants, 32 decisions, 64 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions, 16 reload decisions and 16 splash comparisons. Core checked the proof cache.'
+antt-core --allow-native-ext nat --show mothman.armyExactPair "$ANTT_CACHE_DIR" > "$work/checked-army"
+echo 'AnTT checked the order and budget invariants, 32 decisions, 64 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions, 16 reload decisions, 16 splash comparisons and 176 first-army transitions. Core checked the proof cache.'

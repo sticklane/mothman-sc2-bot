@@ -76,9 +76,10 @@ impl FirstBuilding {
         let hall = world
             .allies
             .values()
-            .find(|u| matches!(u.kind, 18 | 59 | 86))
+            .filter(|u| matches!(u.kind, 18 | 59 | 86) && u.progress >= 1. && !u.flying)
+            .min_by_key(|u| u.tag)
             .ok_or("no starting hall")?;
-        let points = if building.consumes_worker() {
+        let points = if building.kind() == 86 {
             expansion_sites(hall, world, data)
         } else {
             home_sites(hall, world)

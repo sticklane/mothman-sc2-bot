@@ -4,18 +4,24 @@ import argparse
 import json
 import math
 from collections import Counter, defaultdict
-from itertools import combinations
+from itertools import combinations, pairwise
 from pathlib import Path
 
 from front_comparison import signature
 
 CATEGORIES = ("none", "army", "economy", "technology", "upgrade")
 VITALS = ("life", "shields", "energy")
+ATTACK = {23, 3674}
+FOLLOWUP_LOOPS = 8
 SCORE_GROUPS = {
     **dict.fromkeys(
         (
-            "killed_minerals", "killed_vespene", "lost_minerals", "lost_vespene",
-            "friendly_fire_minerals", "friendly_fire_vespene",
+            "killed_minerals",
+            "killed_vespene",
+            "lost_minerals",
+            "lost_vespene",
+            "friendly_fire_minerals",
+            "friendly_fire_vespene",
         ),
         CATEGORIES,
     ),
@@ -132,6 +138,16 @@ def sample_units(rows, roster):
     return result
 
 
+def order_target(value, message):
+    check(
+        value is None
+        or (integer(value, 1) and value < 2**64)
+        or (isinstance(value, list) and len(value) == 2 and all(map(numeric, value))),
+        message,
+    )
+    return tuple(value) if isinstance(value, list) else value
+
+
 def validate_orders(front, ticks, guards):
     orders = front["orders"]
     trace = []
@@ -145,24 +161,22 @@ def validate_orders(front, ticks, guards):
             and type(queued) is bool,
             "invalid command",
         )
-        check(
-            target is None
-            or integer(target, 1)
-            or (
-                isinstance(target, list)
-                and len(target) == 2
-                and all(map(numeric, target))
-            ),
-            "invalid command target",
+        trace.append(
+            (
+                tick,
+                ability,
+                tuple(selection),
+                order_target(target, "invalid command target"),
+            )
         )
-        trace.append((tick, ability, tuple(selection)))
     check([t[0] for t in trace] == sorted(t[0] for t in trace), "commands out of order")
     check(
         front["commands"] == len(orders)
         and front["first_order"] == (orders[0][0] if orders else None),
         "command receipt disagrees with order trace",
     )
-    proposed_frames, admitted_frames, admitted_rows = [], set(), []
+    proposed_frames, admitted_frames = [], set()
+    known, legacy = Counter(), Counter()
     partial = whole = 0
     for row in front["admissions"]:
         tick, ability = row["tick"], row["ability"]
@@ -175,6 +189,12 @@ def validate_orders(front, ticks, guards):
             and integer(ability, 1)
             and admitted <= eligible <= proposed <= guards,
             "invalid admission",
+        )
+        has_target = "target" in row
+        target = (
+            order_target(row["target"], "invalid admission target")
+            if has_target
+            else None
         )
         omitted = set()
         whole_reason = False
@@ -197,20 +217,78 @@ def validate_orders(front, ticks, guards):
         proposed_frames.append(tick)
         if admitted:
             admitted_frames.add(tick)
-            admitted_rows.append((tick, ability, tuple(row["admitted"])))
+            command = (tick, ability, tuple(row["admitted"]))
+            if has_target:
+                known[(*command, target)] += 1
+            else:
+                legacy[command] += 1
             partial += proposed != admitted
         else:
             whole += 1
+    receipts = Counter(trace)
+    remaining = Counter()
+    for (tick, ability, selection, target), count in (receipts - known).items():
+        remaining[(tick, ability, selection)] += count
     check(
         proposed_frames == sorted(proposed_frames)
         and front["proposed_frames"] == len(set(proposed_frames))
         and front["first_proposal"] == (proposed_frames[0] if proposed_frames else None)
         and front["unfunded_or_filtered_frames"]
         == len(set(proposed_frames) - admitted_frames)
-        and Counter(admitted_rows) == Counter(trace),
+        and known <= receipts
+        and legacy == remaining,
         "admissions disagree with command receipts",
     )
     return {"partial": partial, "whole": whole}
+
+
+def denied_unit_attack_followup(admissions, own_samples):
+    denied = [
+        row for row in admissions if not row["admitted"] and row["ability"] in ATTACK
+    ]
+    if not any("target" in row for row in admissions) or any(
+        "target" not in row for row in denied
+    ):
+        return None
+
+    attempts = {
+        (row["tick"], tag, row["target"])
+        for row in denied
+        if integer(row["target"], 1)
+        for tag in row["proposed"]
+    }
+    result = dict.fromkeys(
+        (
+            "missing_actor_at_denial",
+            "already_attacking_target",
+            "cooldown_rises_within_8_loops",
+            "already_attacking_target_with_cooldown_rise",
+            "incomplete_followup",
+        ),
+        0,
+    )
+    result["actor_attempts"] = len(attempts)
+    for tick, tag, target in attempts:
+        current = own_samples[tick].get(tag)
+        order = current[2] if current else None
+        matches = bool(order and order[0] in ATTACK and order[1] == target)
+        result["already_attacking_target"] += matches
+        result["missing_actor_at_denial"] += current is None
+
+        # A rise relative to the denial sample or the next sample is evidence
+        # of firing, regardless of which target the unit actually fired at.
+        observed = [current] + [
+            own_samples.get(t, {}).get(tag)
+            for t in range(tick + 4, tick + FOLLOWUP_LOOPS + 1, 4)
+        ]
+        rose = any(
+            a is not None and b is not None and b[1] > 0 and b[1] > a[1] + 0.05
+            for a, b in pairwise(observed)
+        )
+        result["cooldown_rises_within_8_loops"] += rose
+        result["already_attacking_target_with_cooldown_rise"] += matches and rose
+        result["incomplete_followup"] += not rose and any(v is None for v in observed)
+    return result
 
 
 def summarize_front(front, expected_ticks, forces):
@@ -239,8 +317,10 @@ def summarize_front(front, expected_ticks, forces):
         "invalid death ticks",
     )
     last_seen, fired, first_order, first_cooldown = {}, set(), None, None
+    own_samples = {}
     for tick, own, enemy in front["samples"]:
         own = sample_units(own, guards)
+        own_samples[tick] = own
         enemy = sample_units(enemy, attackers)
         if tick == expected_ticks[0]:
             check(own.keys() == guards, "initial guard observations incomplete")
@@ -290,6 +370,9 @@ def summarize_front(front, expected_ticks, forces):
         ),
         "fired_tags": sorted(fired),
         "omissions": omissions,
+        "denied_unit_attack_followup": denied_unit_attack_followup(
+            front["admissions"], own_samples
+        ),
         "units": {
             tag: {
                 "status": final_status(tag),

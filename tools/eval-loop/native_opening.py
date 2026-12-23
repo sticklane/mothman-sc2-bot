@@ -54,11 +54,13 @@ def run_opening(
     alternative=DEFAULT_ALTERNATIVE,
     recover_workers=False,
     first_production=False,
+    first_army=False,
 ):
     if alternative not in STUDY_ALTERNATIVES:
         raise ValueError(f"unsupported native study alternative {alternative!r}")
     if alternative != DEFAULT_ALTERNATIVE and study is None:
         raise ValueError("a native study alternative requires --study")
+    first_production = first_production or first_army
     first_supply = first_supply or first_production
     if recover_workers and not first_supply:
         raise ValueError("worker recovery requires --first-supply")
@@ -112,6 +114,7 @@ def run_opening(
         *(["--recover-workers"] if recover_workers else []),
         *(["--first-supply"] if first_supply else []),
         *(["--first-production"] if first_production else []),
+        *(["--first-army"] if first_army else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
         *(["--active-site", str(active)] if active else []),
@@ -175,6 +178,11 @@ def main():
         action="store_true",
         help="Complete first supply, the first production site and the initial worker cap increase",
     )
+    parser.add_argument(
+        "--first-army",
+        action="store_true",
+        help="Use normal production to complete a Marine, Zealot or Zergling pair",
+    )
     parser.add_argument("--fronts", type=int, choices=range(6), default=0)
     parser.add_argument(
         "--site",
@@ -227,7 +235,7 @@ def main():
     args = parser.parse_args()
     if args.formation and (not args.fronts or args.gap != 4 or args.forces != [2, 3]):
         parser.error("--formation requires fronts and sets force counts and spacing")
-    limit = 4000 if args.first_production else 1800 if args.first_supply else 560
+    limit = 4000 if args.first_army or args.first_production else 1800 if args.first_supply else 560
     if args.observe_until % 4 or not 0 <= args.observe_until <= limit:
         parser.error(f"--observe-until requires a multiple of four up to {limit}")
     if not args.fronts and args.forces != [2, 3]:
@@ -260,6 +268,7 @@ def main():
             json.loads(args.formation.read_text()) if args.formation else None,
             first_supply=args.first_supply,
             first_production=args.first_production,
+            first_army=args.first_army,
             recover_workers=args.recover_workers,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

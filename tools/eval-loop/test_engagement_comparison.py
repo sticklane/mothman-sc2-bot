@@ -1,6 +1,6 @@
 import unittest
 
-from engagement_comparison import compare, first_order_change
+from engagement_comparison import compare, first_order_change, summarize
 
 
 def score(dealt=0):
@@ -185,6 +185,88 @@ class EngagementComparison(unittest.TestCase):
         self.assertEqual(summaries["assess"]["forces"], (1, 2))
         self.assertEqual(summaries["assess"]["totals"]["whole_omissions"], 1)
         self.assertEqual(summaries["passive"]["totals"]["whole_omissions"], 0)
+
+    def test_admission_targets_match_receipts_for_unit_point_and_none(self):
+        for target in (3, [0, 1.25], None):
+            with self.subTest(target=target):
+                defend = trial()
+                front = defend["fronts"][0]
+                front["orders"][0][3] = target
+                front["admissions"][0]["target"] = target
+                summary = compare([defend, trial("passive")])[0]["policies"]["defend"]
+                self.assertEqual(
+                    summary["sites"][0]["denied_unit_attack_followup"][
+                        "actor_attempts"
+                    ],
+                    0,
+                )
+                front["admissions"][0]["target"] = 4
+                with self.assertRaisesRegex(ValueError, "admissions disagree"):
+                    compare([defend, trial("passive")])
+
+    def test_mixed_legacy_and_current_admissions_validate_known_targets(self):
+        defend = trial()
+        defend.update(charged_events=3, charged_effective=3)
+        front = defend["fronts"][0]
+        front.update(commands=2)
+        front["orders"].append([4, 23, [1], 4, False])
+        front["admissions"].append(dict(front["admissions"][0], target=4))
+        compare([defend, trial("passive")])
+        front["admissions"][1]["target"] = 5
+        with self.assertRaisesRegex(ValueError, "admissions disagree"):
+            compare([defend, trial("passive")])
+
+    def test_denied_attack_followup_requires_target_telemetry(self):
+        defend = trial()
+        defend.update(charged_events=1, charged_effective=1)
+        front = defend["fronts"][0]
+        front.update(
+            orders=[],
+            commands=0,
+            first_order=None,
+            unfunded_or_filtered_frames=1,
+            first_observed_order=4,
+            first_cooldown=4,
+            fired_tags=[1, 2],
+        )
+        row = front["admissions"][0]
+        row.update(admitted=[], omissions=[[1, "budget"], [2, "budget"]])
+        front["samples"][0][1] = [
+            [1, 1, 1, 45, 2, [3674, 3, None]],
+            [2, 2, 1, 45, 12, [23, 4, None]],
+        ]
+        front["samples"][1][1] = [[1, 1, 1, 45, -0.4, None]]
+        front["samples"][2][1] = [[1, 1, 1, 45, 4, [23, 4, None]]]
+
+        def followup():
+            return summarize(defend)["sites"][0]["denied_unit_attack_followup"]
+
+        self.assertIsNone(followup())
+        for malformed in (True, 0, [1], [1, float("nan")], {"tag": 3}):
+            row["target"] = malformed
+            with (
+                self.subTest(malformed=malformed),
+                self.assertRaisesRegex(ValueError, "invalid admission target"),
+            ):
+                followup()
+
+        row["target"] = 3
+        front["admissions"].append(row.copy())
+        self.assertEqual(
+            followup(),
+            {
+                "actor_attempts": 2,
+                "missing_actor_at_denial": 0,
+                "already_attacking_target": 1,
+                "cooldown_rises_within_8_loops": 1,
+                "already_attacking_target_with_cooldown_rise": 1,
+                "incomplete_followup": 1,
+            },
+        )
+        # A point command is checked but supplies no unit-target attempts.
+        row["target"] = [0, 1.5]
+        front["admissions"][1]["target"] = [0, 1.5]
+        self.assertEqual(followup()["actor_attempts"], 0)
 
     def test_rejects_corruption_and_mismatched_setup(self):
         corruptions = (

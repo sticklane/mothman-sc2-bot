@@ -193,38 +193,60 @@ pub fn receipts(
 }
 
 pub enum PurchasePlan<'a> {
-    Building(BuildingReservation<'a>),
+    Building(OpeningBuilding, BuildingReservation<'a>),
+    Army(CombatReservation<'a>),
     Supply(SupplyReservation<'a>),
     Workers(WorkerReservation<'a>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Workers(u32),
+    Supply(ProducerTag),
+    Building(OpeningBuilding),
+    Army(ProducerTag),
 }
 
 impl PurchasePlan<'_> {
     pub fn commands(&self) -> Vec<(ProductionSlot, Action)> {
         match self {
-            Self::Building(r) => vec![(r.slot(), r.action())],
+            Self::Army(r) => vec![(r.slot(), r.action())],
+            Self::Building(_, r) => vec![(r.slot(), r.action())],
             Self::Supply(r) => vec![(r.slot(), r.action())],
             Self::Workers(r) => r.commands().collect(),
         }
     }
 
-    pub fn settle(self, slots: &[ProductionSlot]) -> Result<(), &'static str> {
+    pub fn settle(self, slots: &[ProductionSlot]) -> Result<Option<Admission>, &'static str> {
+        // Validate the scheduler receipt before updating the drill milestones.
+        let single = |slot| match slots {
+            [] => Ok(false),
+            [only] if *only == slot => Ok(true),
+            _ => Err("invalid production receipt"),
+        };
         match self {
-            Self::Building(r) => {
-                if !slots.is_empty() && slots != [r.slot()] {
-                    return Err("invalid building receipt");
-                }
-                r.commit(!slots.is_empty());
+            Self::Workers(r) => {
+                r.commit(slots).map_err(|_| "invalid worker receipt")?;
+                Ok((!slots.is_empty()).then_some(Admission::Workers(slots.len() as u32)))
+            }
+            Self::Army(r) => {
+                let slot = r.slot();
+                let accepted = single(slot)?;
+                r.commit(accepted);
+                Ok(accepted.then_some(Admission::Army(slot.producer)))
+            }
+            Self::Building(kind, r) => {
+                let accepted = single(r.slot())?;
+                r.commit(accepted);
+                Ok(accepted.then_some(Admission::Building(kind)))
             }
             Self::Supply(r) => {
-                let admitted = slots == [r.slot()];
-                if !admitted && !slots.is_empty() {
-                    return Err("invalid supply receipt");
-                }
-                r.commit(admitted);
+                let slot = r.slot();
+                let accepted = single(slot)?;
+                r.commit(accepted);
+                Ok(accepted.then_some(Admission::Supply(slot.producer)))
             }
-            Self::Workers(r) => r.commit(slots).map_err(|_| "invalid worker receipt")?,
         }
-        Ok(())
     }
 }
 
@@ -296,5 +318,61 @@ mod tests {
         assert_eq!(receipts(&batch, &[slot]).unwrap(), vec![slot]);
         assert!(receipts(&batch, &[]).is_err());
         assert!(receipts(&batch, &[slot, slot]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use mothman::world::{UnitData, UnitType};
+
+    #[test]
+    fn combat_requires_the_exact_reserved_producer_and_refunds_omissions() {
+        let mut world = World::default();
+        world.allies.insert(
+            7,
+            Unit {
+                tag: 7,
+                kind: 21,
+                progress: 1.,
+                health: 100.,
+                ..Default::default()
+            },
+        );
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ability: 560,
+                mineral_cost: 50,
+                food_required: 1.,
+                ..Default::default()
+            },
+        );
+        let plan = CombatProduction::observe(&world, &data, WorkerRace::Terran).unwrap();
+        let price = plan.price();
+        let mut ledger = ResourceLedger::new(price, plan.open_slots(), [], []);
+        let expected = ProductionSlot {
+            producer: ProducerTag(7),
+            index: 0,
+        };
+        let wrong = ProductionSlot {
+            producer: ProducerTag(8),
+            ..expected
+        };
+        for invalid in [&[wrong][..], &[expected, expected][..]] {
+            let r = PurchasePlan::Army(plan.reserve(&mut ledger).unwrap());
+            assert!(r.settle(invalid).is_err());
+            assert_eq!(ledger.available(), price);
+        }
+        let r = PurchasePlan::Army(plan.reserve(&mut ledger).unwrap());
+        assert_eq!(r.settle(&[]), Ok(None));
+        assert_eq!(ledger.available(), price);
+        let r = PurchasePlan::Army(plan.reserve(&mut ledger).unwrap());
+        assert_eq!(
+            r.settle(&[expected]),
+            Ok(Some(Admission::Army(expected.producer)))
+        );
+        assert_eq!(ledger.available(), Resources::default());
     }
 }

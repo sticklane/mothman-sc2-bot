@@ -44,8 +44,11 @@ the Lean models as independent references while migrating each controller.
   evidence and distinguishes likely Drone morphs from confirmed deaths.
   `EnemyStructureHistory` remembers buildings across fog, reconciles
   related forms and distinguishes reported deaths from structures missing
-  under direct vision. The opening reports both histories. Snapshot
-  ingestion, tech inference and live strategic directives remain incomplete.
+  under direct vision. The opening projects both histories into scouting
+  inputs. Missing expansion coordinates leave the enemy base count unknown.
+  Visible army value covers paid contacts seen at the end of the drill.
+  Contacts without a known price are counted separately. Snapshot ingestion,
+  army memory, tech inference and live strategic directives remain incomplete.
 
 ## Test and replay
 
@@ -116,7 +119,11 @@ Sixteen Rust comparisons include equal exposure and the u32 upper bound.
 This check assumes accurate inputs. It cannot predict where a unit will
 be when a shot lands. The supply model
 requires acceptance, an observed start and an increase in capacity, in
-order. The caller must associate the observations with the right order. Release applies per unit. An
+order. The first combat order also needs an accepted receipt and observed
+production before completion. A single Zergling leaves a pair unfinished.
+The checker compares the model with 176 generated Rust transitions across
+four phases, including invalid counts and duplicate receipts. The caller
+must associate observations with the right order. Release applies per unit. An
 unsent or rejected withdrawal leaves that unit under control. The window
 lemmas assume that
 prior usage respects its cap and the batch fits the remaining allowance. The budget lemmas assume a funded reservation and a valid
@@ -146,6 +153,7 @@ do
     drill=(cargo xtask drill opening "$RUN/opening" --seed 789 --race "$race" --caps 540 260 900)
     "${drill[@]}" --first-supply > "$RUN/$race-supply.json"
     "${drill[@]}" --first-production --recover-workers > "$RUN/$race-production.json"
+    "${drill[@]}" --first-army --recover-workers > "$RUN/$race-army.json"
     "${drill[@]}" --fronts 5 > "$RUN/$race-all.json"
     for site in 1 2 3 4 5
     do
@@ -180,6 +188,16 @@ Terran. Zerg tests half-tile centers near a separate mineral line with gas.
 SC2 validates the actual placements. This drill ends after the building
 and worker checks. It does not play the rest of the opening or reproduce
 a matchup-specific wall, proxy or cheese plan.
+
+Use `--first-army` for a longer run through one Marine, one Zealot or
+two Zerglings. It reserves room under the first increased cap and waits
+for 22 SCVs, 21 Probes or 21 Drones. Zerg starts a Spawning Pool on home
+creep at 17 supply after starting the Hatchery. Both consumed Drones must
+be replaced. The producer and required tech must be fully built. Workers
+and combat orders share the same ledger and Zerg Larvae. The report
+records the producer, price, receipt, observed order and completed batch.
+The drill exercises production mechanics without gas, upgrades or a
+matchup-specific build. Use normal starting units for all three milestones.
 
 For a paired mining test, run `--first-supply --observe-until 1400` with
 and without `--recover-workers` on the same seed. Compare minerals at the
@@ -235,6 +253,13 @@ bonuses and hits per attack. Ambiguous weapon data leaves the usual focus
 group intact. Projectiles in flight, splash, healing, upgrades and orders
 that the scheduler might drop can all change the result. Compare actual
 admitted tags and deaths during the first exchange as well as final scores.
+
+When a trace includes intended targets, the verifier checks them against
+the actual commands, including point targets and orders with no target.
+Each site reports `denied_unit_attack_followup` for fully omitted attempts
+by actor and target. An existing order may already match. A cooldown
+increase within eight loops suggests a shot, without identifying its target.
+Missing follow-up observations are counted separately.
 
 Two optional policies reassess the fight each observation. `skirmish`
 permits a short step during reload if the group is losing and has just
