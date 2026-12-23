@@ -13,8 +13,20 @@ pub(super) struct Response {
 
 #[derive(Message)]
 pub(super) struct ResponseObservation {
+    #[prost(message, repeated, tag = "2")]
+    pub action_errors: Vec<ActionError>,
     #[prost(message, optional, tag = "3")]
     pub observation: Option<Observation>,
+}
+
+#[derive(Message)]
+pub(super) struct ActionError {
+    #[prost(uint64, optional, tag = "1")]
+    pub unit_tag: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub ability: Option<u64>,
+    #[prost(int32, optional, tag = "3")]
+    pub result: Option<i32>,
 }
 
 #[derive(Message)]

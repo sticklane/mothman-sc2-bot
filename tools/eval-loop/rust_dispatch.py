@@ -1,11 +1,12 @@
 """Validate and relay a Rust dispatcher's SC2 action requests."""
 
-from collections import Counter
-from contextlib import contextmanager
+import asyncio
 import json
 import math
 import struct
 import subprocess
+from collections import Counter
+from contextlib import asynccontextmanager, contextmanager
 
 from google.protobuf.message import DecodeError
 from s2clientprotocol import error_pb2, sc2api_pb2
@@ -129,7 +130,7 @@ class _Dispatch:
         self._tick = None
         self._request = b""
         self._count = 0
-        self._counts = dict(plans=0, requests=0, commands=0, accepted=0, rejected=0)
+        self._counts = {"plans": 0, "requests": 0, "commands": 0, "accepted": 0, "rejected": 0}
 
     @property
     def pending(self):
@@ -156,7 +157,7 @@ class _Dispatch:
         except ValueError as exc:
             raise RuntimeError("Rust dispatcher returned invalid JSON") from exc
         if not isinstance(reply, dict):
-            raise RuntimeError("Rust dispatcher reply must be an object")
+            raise TypeError("Rust dispatcher reply must be an object")
         return reply
 
     def plan(self, tick, tags, orders):
@@ -238,3 +239,53 @@ def dispatch(binary, root, caps):
                 child.wait()
         child.stdin.close()
         child.stdout.close()
+
+
+class _Socket:
+    """Binary request/response framing to the native SC2 client."""
+
+    def __init__(self, child):
+        self.child = child
+        self.pending = False
+        self.calls = 0
+
+    async def send_bytes(self, data):
+        if self.pending or not 0 < len(data) <= 128 << 20:
+            raise ValueError("expected one SC2 request at a time")
+        self.pending = True
+        self.child.stdin.write(struct.pack(">I", len(data)) + data)
+        await asyncio.wait_for(self.child.stdin.drain(), 25)
+
+    async def receive_bytes(self, timeout):
+        if not self.pending:
+            raise RuntimeError("no pending SC2 call")
+        async def read():
+            header = await self.child.stdout.readexactly(4)
+            size, = struct.unpack(">I", header)
+            if not 0 < size <= 128 << 20:
+                raise RuntimeError("invalid SC2 reply size")
+            return await self.child.stdout.readexactly(size)
+        data = await asyncio.wait_for(read(), timeout + (5 if not self.calls else 0))
+        self.pending = False
+        self.calls += 1
+        return data
+
+
+@asynccontextmanager
+async def native_socket(binary, port):
+    child = await asyncio.create_subprocess_exec(
+        binary, "--socket", str(port),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        ws = _Socket(child)
+        yield ws
+        if ws.pending:
+            raise RuntimeError("unread SC2 reply")
+        child.stdin.close()
+        if await asyncio.wait_for(child.wait(), 5):
+            raise RuntimeError("Rust SC2 connection failed")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()

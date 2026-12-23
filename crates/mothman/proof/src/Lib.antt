@@ -81,3 +81,34 @@ conservation : (price bank reserved sent : ℕ) → price * reserved ≤ bank �
   sent ≤ reserved → (bank - price * sent) + price * sent ≡ bank
 conservation price bank reserved sent funded subset =
   omega (partialBudget price bank reserved sent funded subset)
+
+-- Queue continuation requires a compatible primary and waypoint chain.
+canAppend : Bool → Bool → Bool → Bool
+canAppend false chain blocked = false
+canAppend true false blocked = false
+canAppend true true true = false
+canAppend true true false = true
+
+otherPrimary : (chain blocked : Bool) → canAppend false chain blocked ≡ false
+unfolding canAppend
+otherPrimary chain blocked = refl
+
+otherChain : (primary blocked : Bool) → canAppend primary false blocked ≡ false
+unfolding canAppend
+otherChain false blocked = refl
+otherChain true blocked = refl
+
+blockedChain : (primary chain : Bool) → canAppend primary chain true ≡ false
+unfolding canAppend
+blockedChain false chain = refl
+blockedChain true false = refl
+blockedChain true true = refl
+
+-- Apply per window, with expired entries already subtracted from used.
+windowBound : (cap used spent : ℕ) → used ≤ cap →
+  spent ≤ cap - used → used + spent ≤ cap
+windowBound cap used spent prior fits = omega (prior, fits)
+
+windowRoom : (cap used spent : ℕ) → used ≤ cap →
+  spent ≤ cap - used → ((cap - used) - spent) + (used + spent) ≡ cap
+windowRoom cap used spent prior fits = omega (prior, fits)

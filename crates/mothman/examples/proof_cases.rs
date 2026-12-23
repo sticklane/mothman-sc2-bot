@@ -1,5 +1,5 @@
 //! Generate claims from the executable Rust arbiter for independent AnTT checking.
-use mothman::arbitration::{Decision, Intent, decide};
+use mothman::arbitration::{Decision, Intent, can_append, decide};
 
 fn main() {
     let mut index = 0;
@@ -36,4 +36,10 @@ fn main() {
         }
     }
     assert_eq!(index, 32);
+    for i in 0..8 {
+        let (primary, chain, blocked) = (i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result = can_append(primary, chain, blocked);
+        println!("\nwaypoint{i} : canAppend {primary} {chain} {blocked} ≡ {result}");
+        println!("unfolding canAppend\nwaypoint{i} = refl");
+    }
 }

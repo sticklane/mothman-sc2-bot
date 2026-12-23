@@ -248,3 +248,10 @@ fn gelu(x: f64) -> f64 {
         0.5 * (x * (1.0 + tanh(inner)))
     }
 }
+
+mod belief;
+
+pub use belief::{
+    AnalyticArmy, AnalyticEconomy, AttritionEvidence, BaseWorkerScouting, BeliefInput,
+    NegativeScouting, OpponentBelief, ScoutingEvidence, reconcile,
+};

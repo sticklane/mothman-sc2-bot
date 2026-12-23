@@ -20,6 +20,7 @@ struct Trial {
     keep_guard_spells: bool,
     caps: Option<[f64; 3]>,
     dispatch: Option<Receipts>,
+    native_exchanges: Option<usize>,
     from_release: bool,
     start: State,
     before: State,
@@ -115,6 +116,13 @@ pub(super) fn summarize(paths: &[String]) -> Result<()> {
         if t.status != "verified" || !t.from_release || !t.rejected.is_empty() {
             return Err(format!("unverified or incomplete pair in {path}").into());
         }
+        if let Some(calls) = t.native_exchanges
+            && t.dispatch
+                .as_ref()
+                .is_none_or(|d| calls < d.plans + d.requests)
+        {
+            return Err("incomplete native SC2 exchange count".into());
+        }
         if t.dispatch.is_some() != t.caps.is_some()
             || t.dispatch
                 .as_ref()
@@ -129,6 +137,7 @@ pub(super) fn summarize(paths: &[String]) -> Result<()> {
             t.rust_guards_sha256,
             t.keep_guard_spells,
             t.caps,
+            t.native_exchanges.is_some(),
             t.horizon,
         );
         if build.get_or_insert(identity.clone()) != &identity {

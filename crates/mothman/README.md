@@ -1,6 +1,7 @@
 # Mothman Rust migration
 
-This crate runs offline comparisons and a real SC2 defense experiment. The
+This crate runs offline comparisons, paired SC2 defense drills and native
+local openings with up to five simultaneous fights. The
 ladder builds still run Racket. Keep the Racket code, its test fixtures and
 the Lean models as independent references while migrating each controller.
 
@@ -17,16 +18,25 @@ the Lean models as independent references while migrating each controller.
   commands under rolling event limits, filters unit membership through
   `arbitration` and leaves camera actions free. `actions` encodes SC2
   protobufs and validates replies. An emitted order spends event budget.
-  Only an accepted primary updates history. Deferred errors and observed
-  movement still need reconciliation.
+  Only an accepted primary updates history. A delayed error can clear a
+  uniquely attributable primary when its order is no longer visible.
+  Repeated attempts with the same tag and ability remain ambiguous.
+* `transport` manages a loopback SC2 WebSocket connection. `LocalGame`
+  creates a local game, joins it under player vision and handles action,
+  observation and step requests. Debug unit creation is for drills only.
+  `camera` cycles through town halls and visible clusters independently
+  of command selections. It uses raw positions without an edge clamp.
 * `economy` reserves physical production slots and settles admitted work
-  against minerals, gas and half-supply. The caller supplies prices and
-  compatible parents. Production strategy and the actual macro loop still
-  run in Racket.
+  against minerals, gas and half-supply. Worker production matches
+  Larvae or grounded town halls to orders and prices them from game data.
+  The caller supplies strategic targets, protected budgets, safety flags
+  and any commands still awaiting confirmation.
 * `features`, `neural` and `owm` port the Goal Cortex inputs, its forward
   pass, and the opponent predictor with its physical decoder. Tests export
-  the existing trained parameters from Racket. The bot still needs causal
-  feature tracking, belief blending, directive generation and live wiring.
+  the existing trained parameters from Racket. Belief reconciliation
+  blends scouting, economic and combat evidence with the network prediction.
+  The caller still needs to track evidence, estimate the analytic inputs
+  and translate predictions into live directives.
 
 ## Test and replay
 
@@ -41,12 +51,13 @@ export CARGO_TARGET_DIR="$ARENA/rust-build"
 export PYTHONPATH="$ARENA/pylibs:tools:tools/eval-loop"
 export MOTHMAN_TIMELINE="$CAPTURE/timeline.json"
 export MOTHMAN_DEFENSE_CAPTURE="$CAPTURE"
+export MOTHMAN_WORKER_GAME_DATA="$ARENA/eval-loop/runtime/checks/shroud-1741/data/data.pb"
 export TMPDIR="$(mktemp -d "$ARENA/racket-test.XXXXXXXX")"
 export PLTCOMPILEDROOTS="$TMPDIR:"
 cargo fmt --manifest-path crates/mothman/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/mothman/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/mothman/Cargo.toml -- --include-ignored
-python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch
+python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_front_comparison
 cargo xtask benchmark "$MOTHMAN_TIMELINE"
 cargo xtask replay --first-divergence "$MOTHMAN_TIMELINE" \
     "$CAPTURE/timelinesplit389.json" "$CAPTURE/timelineresume392.json"
@@ -77,12 +88,56 @@ cargo xtask verify
 
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The
-decision and acknowledgement checks instantiate every input of the finite
-Rust kernel. The budget lemmas assume a funded reservation and a valid
+decision, acknowledgement and queue checks cover each combination
+of inputs to those finite Rust functions. The window lemmas assume that
+prior usage respects its cap and the batch fits the remaining allowance. The budget lemmas assume a funded reservation and a valid
 subset receipt. They establish natural-number conservation under these
 assumptions. Rust receipt validation, the surrounding scheduler, tactical
 facts, foreign code and the final binary do not have machine-checked proofs.
 Rattle compilation is a separate milestone.
+
+## Native opening and simultaneous fights
+
+The host launcher starts SC2 and the frozen binary inside an isolated
+container. Rust handles the entire game connection and worker purchase.
+The smoke drill checks that one additional worker completes. The temporary
+unit spawns consume supply, so the game starts worker production before
+deploying the encounters. Each site gets two Marines, Hydralisks or Adepts
+according to the starting race, against three Reapers under SC2 control.
+The encounters run until worker completion. This drill measures opening
+execution and short combat, without a full build order or ladder opponent.
+
+```bash
+export RUN="$(mktemp -d "$ARENA/opening.XXXXXXXX")"
+cargo +nightly-2026-08-15 build --locked --release --bin opening \
+    --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/opening" "$RUN/opening"
+for race in Terran Zerg Protoss Random
+do
+    drill=(cargo xtask drill opening "$RUN/opening" --seed 789 --race "$race" --caps 540 260 900)
+    "${drill[@]}" --fronts 5 > "$RUN/$race-all.json"
+    for site in 1 2 3 4 5
+    do
+        "${drill[@]}" --fronts 5 --active-site "$site" > "$RUN/$race-$site.json"
+    done
+    python3 -B tools/eval-loop/front_comparison.py "$RUN/$race-all.json" "$RUN/$race-"[1-5].json
+done
+```
+
+Omit `--fronts` for just the worker and camera check. Use `--fronts 1 --site 2`
+to spawn only the second site. Removing other units can change starting
+positions, health and auto-targets. For an attention comparison, keep the
+full roster and use `--active-site` to let SC2 handle the other fights.
+The comparison requires matching initial tags, locations, health, cooldowns,
+race, budget, binary, seed and completion loop. It reports the first differing
+order, observed cooldown and confirmed deaths. Missing contacts can leave
+enemy deaths unconfirmed. A cooldown is evidence of firing. A missing new
+order alone cannot establish that a group was ignored.
+
+The diagnostic re-evaluates proposals before dispatch. Its filtered frame
+count covers frames where a group proposed work and received zero commands.
+It cannot detect a partially admitted group or prove why later orders changed.
+Exclude this extra analysis from timing measurements.
 
 ## Paired live defense
 
@@ -139,6 +194,10 @@ unchanged. Both arms send the scripted raiders separately on the same loop.
 Only the original candidate trajectory uses the live dispatcher. Restarts
 play back recorded actions and require matching states and results.
 
+Add `--rust-socket` to run all WebSocket exchanges through the Rust
+client, including setup and restarts. Python still drives the paired
+experiment. The native opening above uses no Python in its game loop.
+
 The optional stale target check runs after scoring, using a new dispatcher
 and a worker that survived. It tries to attack a confirmed dead Reaper,
 then issues a move. The check reports the two result codes separately. If
@@ -146,6 +205,6 @@ no dead target or worker exists, the check reports that it was unavailable.
 Only a rejection followed by success qualifies as verified.
 
 Before promotion, integrate live macro and belief updates, check
-simultaneous locations in real SC2, and cover all nine matchups, Random,
+simultaneous assaults with competing macro spending, and cover all nine matchups, Random,
 variant and cheese profiles. Retain the existing release gates and verify
 all twelve live entries before retiring any Racket implementation.

@@ -89,6 +89,15 @@ fn emit(out: &mut impl Write, value: impl Serialize) -> Result<(), Box<dyn Error
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [mode, port] = args.as_slice()
+        && mode == "--socket"
+    {
+        let mut client = mothman::transport::Client::connect(port.parse()?)?;
+        mothman::transport::serve(io::stdin().lock(), io::stdout().lock(), |req| {
+            client.exchange(req)
+        })?;
+        return client.close();
+    }
     let [dir, apm, epm, burst_apm] = args.as_slice() else {
         return Err("usage: dispatch DIR APM EPM BURST_APM".into());
     };

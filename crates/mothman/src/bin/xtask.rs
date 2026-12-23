@@ -270,12 +270,19 @@ fn main() -> Result<()> {
         }
         [cmd, plan] if cmd == "benchmark" => benchmark(plan),
         [cmd, rest @ ..] if cmd == "compare" => results::summarize(rest),
-        [cmd, case, rest @ ..] if cmd == "drill" && case == "reaper-defense" => {
-            if !rest.iter().any(|arg| arg == "--reapers") {
+        [cmd, case, rest @ ..]
+            if cmd == "drill" && matches!(case.as_str(), "reaper-defense" | "opening") =>
+        {
+            if case == "reaper-defense" && !rest.iter().any(|arg| arg == "--reapers") {
                 return Err("reaper-defense requires --reapers COUNT".into());
             }
             let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tools/eval-loop/branch_drill.py");
+                .join("../../tools/eval-loop")
+                .join(if case == "opening" {
+                    "native_opening.py"
+                } else {
+                    "branch_drill.py"
+                });
             let status = Command::new("python3")
                 .arg("-B")
                 .arg(script)
@@ -298,7 +305,7 @@ fn main() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: cargo xtask replay [--first-divergence] PLAN BASELINE REFERENCE",
-            " | benchmark PLAN | drill reaper-defense ARGS | compare TRIAL... | verify"
+            " | benchmark PLAN | drill (opening|reaper-defense) ARGS | compare TRIAL... | verify"
         )
         .into()),
     }

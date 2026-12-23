@@ -3,6 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+mod workers;
+pub use workers::*;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Resources {
     pub minerals: u32,
@@ -91,6 +94,7 @@ pub struct ResourceLedger {
     slots: HashSet<ProductionSlot>,
     producers: HashMap<ProducerTag, ProducerUse>,
     upgrades: HashSet<UpgradeId>,
+    admitted_workers: [u32; 3],
 }
 
 impl ResourceLedger {
@@ -112,6 +116,7 @@ impl ResourceLedger {
                 .map(|tag| (tag, ProducerUse::Occupied))
                 .collect(),
             upgrades: unavailable_upgrades.into_iter().collect(),
+            admitted_workers: [0; 3],
         }
     }
 
@@ -249,7 +254,7 @@ pub struct Reservation<'a> {
     upgrade: Option<UpgradeId>,
 }
 
-impl Reservation<'_> {
+impl<'a> Reservation<'a> {
     pub fn slots(&self) -> &[ProductionSlot] {
         &self.slots
     }
@@ -257,6 +262,10 @@ impl Reservation<'_> {
     /// Spend and claim exactly the slots admitted for emission. An empty
     /// receipt releases everything. A malformed receipt changes no state.
     pub fn commit(self, admitted: &[ProductionSlot]) -> Result<(), InvalidReceipt> {
+        self.settle(admitted).map(|_| ())
+    }
+
+    fn settle(self, admitted: &[ProductionSlot]) -> Result<&'a mut ResourceLedger, InvalidReceipt> {
         validate_receipt(
             self.slots,
             admitted,
@@ -270,7 +279,7 @@ impl Reservation<'_> {
             admitted.len() as u32,
             admitted.iter().copied(),
         );
-        Ok(())
+        Ok(self.ledger)
     }
 }
 

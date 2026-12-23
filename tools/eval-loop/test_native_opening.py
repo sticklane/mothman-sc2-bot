@@ -1,0 +1,89 @@
+import asyncio
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from native_opening import run_opening
+
+
+class Launcher(unittest.TestCase):
+    def test_frozen_mounts_and_options(self):
+        # The test interpreter serves as an existing executable. Nothing is launched.
+        import sys
+
+        binary = Path(sys.executable)
+        game_map = Path(__file__)
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout=json.dumps({"status": "verified"})),
+        ) as run:
+            result = run_opening(
+                binary, game_map, "Terran", 456, [60, 30, 40], 90, 5, None, 2
+            )
+        command = run.call_args.args[0]
+        self.assertEqual(command[-4:], ["--fronts", "5", "--active-site", "2"])
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertEqual(
+            [a for a in command if a.endswith(":ro")],
+            [
+                f"{binary}:/opening:ro",
+                f"{game_map}:/root/StarCraftII/Maps/AcropolisAIE.SC2Map:ro",
+            ],
+        )
+        self.assertEqual(len(result["binary_sha256"]), 64)
+
+    def test_timeout_cleans_only_named_game(self):
+        import sys
+
+        with (
+            patch(
+                "native_opening.subprocess.run",
+                side_effect=[subprocess.TimeoutExpired("podman", 90), None],
+            ) as run,
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            run_opening(
+                Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90
+            )
+        command = run.call_args_list[0].args[0]
+        self.assertEqual(
+            run.call_args_list[1].args[0],
+            ["podman", "rm", "--force", command[command.index("--name") + 1]],
+        )
+
+
+class Framing(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        try:
+            from rust_dispatch import _Socket
+        except ModuleNotFoundError as e:
+            self.skipTest(str(e))
+        self.child = SimpleNamespace(
+            stdin=Mock(drain=AsyncMock()), stdout=asyncio.StreamReader()
+        )
+        self.ws = _Socket(self.child)
+
+    async def test_reply_and_sequencing(self):
+        with self.assertRaises(RuntimeError):
+            await self.ws.receive_bytes(1)
+        await self.ws.send_bytes(b"ab")
+        self.child.stdin.write.assert_called_once_with(b"\x00\x00\x00\x02ab")
+        with self.assertRaises(ValueError):
+            await self.ws.send_bytes(b"cd")
+        self.child.stdout.feed_data(b"\x00\x00\x00\x02ef")
+        self.assertEqual(await self.ws.receive_bytes(1), b"ef")
+        self.assertFalse(self.ws.pending)
+        self.assertEqual(self.ws.calls, 1)
+
+    async def test_partial_and_oversized_replies(self):
+        await self.ws.send_bytes(b"a")
+        self.child.stdout.feed_data(b"\xff" * 4)
+        with self.assertRaises(RuntimeError):
+            await self.ws.receive_bytes(1)
+        self.child.stdout.feed_data(b"\x00\x00\x00\x02e")
+        self.child.stdout.feed_eof()
+        with self.assertRaises(asyncio.IncompleteReadError):
+            await self.ws.receive_bytes(1)

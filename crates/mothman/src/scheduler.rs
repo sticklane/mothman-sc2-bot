@@ -1,7 +1,7 @@
 //! Rolling fairplay budgets and per-frame arbitration for raw command batches.
 
 use crate::actions::{Action, Target};
-use crate::arbitration::{Frame, Intent};
+use crate::arbitration::{Frame, Intent, can_append};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -232,11 +232,13 @@ impl Scheduler {
             let candidate = &candidates[rank.index];
             let source = candidate.source;
             tags.retain(|tag| {
-                primary_owner
-                    .get(tag)
-                    .is_none_or(|owner| *owner == Some(source))
-                    && queue_owner.get(tag).is_none_or(|&owner| owner == source)
-                    && !blocked.contains(&(source, *tag))
+                can_append(
+                    primary_owner
+                        .get(tag)
+                        .is_none_or(|owner| *owner == Some(source)),
+                    queue_owner.get(tag).is_none_or(|&owner| owner == source),
+                    blocked.contains(&(source, *tag)),
+                )
             });
             if tags.is_empty() {
                 continue;

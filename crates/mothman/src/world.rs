@@ -2,6 +2,7 @@
 
 mod wire;
 
+use crate::actions::{ActionError, ActionResult};
 use prost::Message;
 use std::collections::HashMap;
 use std::fmt;
@@ -96,15 +97,18 @@ pub struct World {
     pub neutral: HashMap<u64, Unit>,
     pub effects: Vec<Effect>,
     pub dead_units: Vec<u64>,
+    pub action_errors: Vec<ActionError>,
 }
 
 impl World {
     /// Decode an outer SC2 Response. Only units controlled by `owner` enter
     /// allies. Enemies must have current visual contact and a world position.
     pub fn decode(bytes: &[u8], owner: u32) -> Result<Self, DecodeError> {
-        let observation = wire::Response::decode(bytes)?
+        let response = wire::Response::decode(bytes)?
             .observation
-            .and_then(|response| response.observation)
+            .ok_or(DecodeError::Missing("observation"))?;
+        let observation = response
+            .observation
             .ok_or(DecodeError::Missing("observation"))?;
         let raw = observation
             .raw
@@ -129,6 +133,15 @@ impl World {
                 })
                 .collect(),
             dead_units: raw.event.map_or_else(Vec::new, |event| event.dead_units),
+            action_errors: response
+                .action_errors
+                .into_iter()
+                .map(|error| ActionError {
+                    unit_tag: error.unit_tag,
+                    ability: error.ability,
+                    result: error.result.map(ActionResult),
+                })
+                .collect(),
             ..Self::default()
         };
         for raw_unit in raw.units {
@@ -408,6 +421,7 @@ mod tests {
                     }),
                     ..wire::Observation::default()
                 }),
+                ..wire::ResponseObservation::default()
             }),
             ..wire::Response::default()
         };

@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod arbitration;
+pub mod camera;
 pub mod defense;
 pub mod economy;
 pub mod features;
@@ -11,4 +12,5 @@ pub mod perception;
 pub mod runtime;
 pub mod scheduler;
 pub mod tactics;
+pub mod transport;
 pub mod world;

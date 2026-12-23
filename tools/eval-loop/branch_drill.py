@@ -15,7 +15,7 @@ import math
 import struct
 import subprocess
 import tempfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -91,7 +91,7 @@ def validate_mining(miners, hall, patch_tags):
         if not (gathering or returning):
             raise RuntimeError("worker is not mining locally at release")
         returning_count += int(returning)
-    return dict(workers=len(miners), gathering=len(miners) - returning_count, returning=returning_count)
+    return {"workers": len(miners), "gathering": len(miners) - returning_count, "returning": returning_count}
 
 
 def visible(obs, owner, kind):
@@ -1001,7 +1001,13 @@ async def stale_target_check(root, game, runtime, result):
             "target": target, "actor": worker.tag, "results": codes}
 
 
-async def run(args, root):
+@asynccontextmanager
+async def connection(args):
+    if args.rust_socket:
+        from rust_dispatch import native_socket
+        async with native_socket(args.rust_guards, 5001) as ws:
+            yield ws
+        return
     import aiohttp
 
     async with aiohttp.ClientSession() as session:
@@ -1016,47 +1022,55 @@ async def run(args, root):
         else:
             raise RuntimeError("SC2 did not start")
         async with ws:
-            case = defense(args)
-            game = Game(ws, case)
-            start = await game.setup(args, root)
-            with ExitStack() as stack:
-                clients = {
-                    name: stack.enter_context(controller("/" + name, root, case))
-                    for name in ("before", "after")
-                }
-                guards = runtime = None
-                if args.dispatch_caps:
-                    from rust_dispatch import dispatch
-                    runtime = stack.enter_context(dispatch(args.rust_guards, root, tuple(args.dispatch_caps)))
-                    game.separate_raid = True
-                elif args.rust_guards:
-                    guards = stack.enter_context(subprocess.Popen(
-                        [args.rust_guards, root], stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, text=True,
-                    ))
-                step = drive(root, clients, guards, keep_spells=args.keep_guard_spells, runtime=runtime)
-                await game.release(step, clients)
-                result = dict(
-                    await compare(
-                        game,
-                        step,
-                        game.response,
-                        case,
-                        omissions=args.omit_moves,
-                        from_release=args.from_release,
-                        horizon=args.horizon,
-                        runtime=runtime,
-                    ),
-                    spawn=start,
-                    mining_line=game.mining_line,
-                    **({"dispatch": runtime.summary(), "caps": args.dispatch_caps} if runtime else {}),
-                )
-                if args.check_stale_target and result["status"] == "verified":
-                    # Use a fresh budget after the final replay. Keep this receipt
-                    # separate from the measured player and attacker commands.
-                    with dispatch(args.rust_guards, root, tuple(args.dispatch_caps)) as probe:
-                        result["stale_target"] = await stale_target_check(root, game, probe, result)
-                return result
+            yield ws
+
+
+async def run(args, root):
+    async with connection(args) as ws:
+        case = defense(args)
+        game = Game(ws, case)
+        start = await game.setup(args, root)
+        with ExitStack() as stack:
+            clients = {
+                name: stack.enter_context(controller("/" + name, root, case))
+                for name in ("before", "after")
+            }
+            guards = runtime = None
+            if args.dispatch_caps:
+                from rust_dispatch import dispatch
+                runtime = stack.enter_context(dispatch(args.rust_guards, root, tuple(args.dispatch_caps)))
+                game.separate_raid = True
+            elif args.rust_guards:
+                guards = stack.enter_context(await asyncio.to_thread(
+                    subprocess.Popen,
+                    [args.rust_guards, root], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, text=True,
+                ))
+            step = drive(root, clients, guards, keep_spells=args.keep_guard_spells, runtime=runtime)
+            await game.release(step, clients)
+            result = dict(
+                await compare(
+                    game,
+                    step,
+                    game.response,
+                    case,
+                    omissions=args.omit_moves,
+                    from_release=args.from_release,
+                    horizon=args.horizon,
+                    runtime=runtime,
+                ),
+                spawn=start,
+                mining_line=game.mining_line,
+                **({"dispatch": runtime.summary(), "caps": args.dispatch_caps} if runtime else {}),
+            )
+            if args.check_stale_target and result["status"] == "verified":
+                # Use a fresh budget after the final replay. Keep this receipt
+                # separate from the measured player and attacker commands.
+                with dispatch(args.rust_guards, root, tuple(args.dispatch_caps)) as probe:
+                    result["stale_target"] = await stale_target_check(root, game, probe, result)
+            if args.rust_socket:
+                result["native_exchanges"] = ws.calls
+            return result
 
 
 def launch(args):
@@ -1114,6 +1128,8 @@ def launch(args):
             cmd.append("--keep-guard-spells")
         if args.dispatch_caps:
             cmd.extend(["--dispatch-caps", *map(str, args.dispatch_caps)])
+            if args.rust_socket:
+                cmd.append("--rust-socket")
             if args.check_stale_target:
                 cmd.append("--check-stale-target")
     if args.split:
@@ -1156,6 +1172,8 @@ def main():
     )
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--rust-socket", action="store_true",
+                        help="Use the Rust WebSocket client for both arms and restarts")
     parser.add_argument("--check-stale-target", action="store_true",
                         help="After scoring, try a dead target and then a valid move")
     parser.add_argument("--dispatch-caps", nargs=3, type=float, metavar=("APM", "EPM", "BURST_APM"),
@@ -1214,6 +1232,8 @@ def main():
         help="Measured loops after the comparison starts (default 400)",
     )
     args = parser.parse_args()
+    if args.rust_socket and not args.dispatch_caps:
+        parser.error("--rust-socket requires --dispatch-caps")
     if args.check_stale_target and not args.dispatch_caps:
         parser.error("--check-stale-target requires --dispatch-caps")
     if args.dispatch_caps and (not args.rust_guards or not args.from_release

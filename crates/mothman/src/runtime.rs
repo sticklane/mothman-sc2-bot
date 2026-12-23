@@ -1,6 +1,6 @@
 //! Connect assigned defenses and external proposals to the SC2 command scheduler.
 
-use crate::actions::{Action, ActionAck, ActionCodecError, Target};
+use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
 use crate::arbitration::Intent;
 use crate::defense;
 use crate::scheduler::{Batch, Candidate, Caps, ScheduleError, Scheduler};
@@ -91,6 +91,8 @@ pub struct Runtime {
     pending: Option<Pending>,
     last_request_id: Option<u32>,
     primary: HashMap<u64, Primary>,
+    // An absent loop means the same ability was dispatched more than once for this tag.
+    attempts: HashMap<u64, HashMap<u32, Option<u32>>>,
 }
 
 struct Pending {
@@ -105,6 +107,7 @@ impl Runtime {
             pending: None,
             last_request_id: None,
             primary: HashMap::new(),
+            attempts: HashMap::new(),
         })
     }
 
@@ -159,7 +162,23 @@ impl Runtime {
                 camera,
             )
             .map_err(RuntimeError::Schedule)?;
-        self.primary.retain(|tag, _| !dead.contains(tag));
+        self.reconcile(world);
+        for &tag in &world.dead_units {
+            self.primary.remove(&tag);
+            self.attempts.remove(&tag);
+        }
+        for action in batch.actions() {
+            if let Action::UnitCommand { ability, tags, .. } = action {
+                for &tag in tags {
+                    self.attempts
+                        .entry(tag)
+                        .or_default()
+                        .entry(*ability)
+                        .and_modify(|first| *first = None)
+                        .or_insert(Some(world.tick));
+                }
+            }
+        }
         if !batch.actions().is_empty() {
             let primary = batch
                 .actions()
@@ -224,6 +243,49 @@ impl Runtime {
 
     pub fn last_primary(&self, tag: u64) -> Option<&Primary> {
         self.primary.get(&tag)
+    }
+
+    fn reconcile(&mut self, world: &World) {
+        for error in &world.action_errors {
+            let (Some(tag), Some(ability), Some(result)) =
+                (error.unit_tag, error.ability, error.result)
+            else {
+                continue;
+            };
+            if result.0 <= ActionResult::SUCCESS.0 {
+                continue;
+            }
+            let Some(primary) = self.primary.get(&tag) else {
+                continue;
+            };
+            if ability != u64::from(primary.ability) || world.tick <= primary.tick {
+                continue;
+            }
+            // Deferred errors identify only a tag and ability. A prior attempt
+            // or an append with the same signature makes attribution ambiguous.
+            let unique_loop = self
+                .attempts
+                .get(&tag)
+                .and_then(|abilities| abilities.get(&primary.ability).copied().flatten());
+            if unique_loop != Some(primary.tick) {
+                continue;
+            }
+            let still_observed = world
+                .allies
+                .get(&tag)
+                .and_then(|unit| unit.orders.first())
+                .is_some_and(|order| {
+                    let target = match (order.point, order.target) {
+                        (Some((x, y)), _) => Target::Point { x, y },
+                        (None, 0) => Target::None,
+                        (None, tag) => Target::Unit(tag),
+                    };
+                    order.ability == primary.ability && target == primary.target
+                });
+            if !still_observed {
+                self.primary.remove(&tag);
+            }
+        }
     }
 }
 
@@ -299,3 +361,6 @@ fn proposals(
     }
     Ok(candidates)
 }
+
+#[cfg(test)]
+mod action_errors_tests;

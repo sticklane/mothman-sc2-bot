@@ -33,6 +33,12 @@ impl Decision {
     }
 }
 
+/// Keep a queued waypoint only when both owners allow this source and
+/// no preceding waypoint has been lost to the budget.
+pub fn can_append(primary_allows: bool, chain_allows: bool, blocked: bool) -> bool {
+    primary_allows && chain_allows && !blocked
+}
+
 /// One decision per tag. A lower-priority proposal cannot replace an order
 /// already admitted this frame, even when it would override an older order.
 pub fn decide(intent: Intent, funded: bool, claimed: bool, recovering: bool) -> Decision {

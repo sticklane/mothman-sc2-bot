@@ -17,7 +17,8 @@ cp proof/src/Lib.antt "$work/src/Lib.antt"
 cargo run --locked --quiet --example proof_cases >> "$work/src/Lib.antt"
 test "$(grep -c '^case[0-9]* :' "$work/src/Lib.antt")" -eq 32
 test "$(grep -c '^ack[0-9]*[a-z]* :' "$work/src/Lib.antt")" -eq 64
+test "$(grep -c '^waypoint[0-9]* :' "$work/src/Lib.antt")" -eq 8
 cd "$work"
 antt check src
 antt-core --allow-native-ext nat --show mothman.protected "$ANTT_CACHE_DIR" > "$work/checked"
-echo 'AnTT checked the order and budget invariants, 32 decisions and 64 acknowledgements. Core checked the proof cache.'
+echo 'AnTT checked the order and budget invariants, 32 decisions, 64 acknowledgements and 8 waypoint cases. Core checked the proof cache.'
