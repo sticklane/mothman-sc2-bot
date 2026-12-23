@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "economy/combat_production.rs",
+        "prefer_advanced",
+        "idle && not (ltb gas needed) && not (ltb free supply)",
+    ),
+    (
         "bin/matchplay/operations.rs",
         "continue_assault",
         "alive && (assembled || active)",

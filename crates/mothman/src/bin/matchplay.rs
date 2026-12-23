@@ -34,6 +34,13 @@ struct Stats {
     workers_ordered: u32,
     providers_ordered: u32,
     buildings_ordered: u32,
+    gas_orders: u32,
+    last_gas_order: Option<u32>,
+    first_gas_income: Option<u32>,
+    peak_gas_workers: u32,
+    first_advanced: Option<u32>,
+    peak_advanced: usize,
+    army_by_kind: BTreeMap<u32, u32>,
     army_orders: u32,
     queens_ordered: u32,
     inject_orders: u32,
@@ -53,7 +60,12 @@ impl Stats {
     fn record(&mut self, tick: u32, receipt: Admission) {
         match receipt {
             Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
-            Admission::Army { .. } => {
+            Admission::Gas { .. } => {
+                self.gas_orders += 1;
+                self.last_gas_order = Some(tick);
+            }
+            Admission::Army { kind, .. } => {
+                *self.army_by_kind.entry(kind).or_default() += 1;
                 self.army_orders += 1;
                 self.first_army_order.get_or_insert(tick);
                 self.last_army_order = Some(tick);
@@ -105,6 +117,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let use_gas = args.last().is_some_and(|s| s == "--gas");
+    if use_gas {
+        args.pop();
+    }
     let [
         port,
         map_path,
@@ -119,7 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--study-from TICK] [--counterattack | --detachment]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--study-from TICK] [--counterattack | --detachment]"
                 .into(),
         );
     };
@@ -148,7 +164,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (map, data) = game.load()?;
     let mut operations = operations::Operations::default();
     let mut camera = CameraTour::default();
-    let mining = Mining::default();
+    let mut mining = Mining::default();
     let mut stats = Stats::default();
     let mut expected = 0u32;
     let mut race = None;
@@ -200,8 +216,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .or_default() += 1;
         }
         final_score = world.score.clone();
-        let frame = macro_plan::Frame::observe(&world, &data, race)?;
-        let army = frame.combat.completed_tags();
+        if use_gas {
+            mining.observe_gas(&world, race);
+        }
+        let occupancy = mining.gas_occupancy(&world);
+        let frame = macro_plan::Frame::observe(&world, &data, race, use_gas, occupancy.hidden)?;
+        let mut army = frame.combat.completed_tags().to_vec();
+        if let Some(advanced) = &frame.advanced {
+            let tags = advanced.completed_tags();
+            if !tags.is_empty() {
+                stats.first_advanced.get_or_insert(world.tick);
+            }
+            stats.peak_advanced = stats.peak_advanced.max(tags.len());
+            army.extend_from_slice(tags);
+            stats.peak_gas_workers = stats.peak_gas_workers.max(occupancy.assigned);
+            if world.vespene > 0 {
+                stats.first_gas_income.get_or_insert(world.tick);
+            }
+        }
         let queens = frame.queen.as_ref().map_or(&[][..], |q| q.completed_tags());
         let buffs = world
             .allies
@@ -218,7 +250,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         if world.tick % 448 == 0 || world.tick == limit {
             checkpoints.push(json!({
                 "tick":world.tick, "used":world.food_used, "cap":world.food_cap,
-                "minerals":world.minerals, "army":army.len(), "enemy":world.enemies.len(),
+                "minerals":world.minerals,"gas":world.vespene,"gas_workers":occupancy.assigned,
+                "hidden_workers":occupancy.hidden,"advanced":frame.advanced.as_ref().map_or(0,|a|a.completed_units()), "army":army.len(), "enemy":world.enemies.len(),
                 "orders":stats.army_orders,"queens":queens.len(),
                 "workers":world.allies.values().filter(|u|matches!(u.kind,45|84|104) && u.progress>=1.0 && u.health>0.).count(),
                 "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86) && u.health>0.).count()
@@ -228,10 +261,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             break ("Limit".to_owned(), world.tick, vec![]);
         }
         let mut ledger = frame.ledger(&world);
-        let plan = frame.reserve(&mut game, &world, &data, &mut ledger)?;
+        let plan = frame.reserve(&mut game, &world, &data, &mut ledger, stats.last_gas_order)?;
         let (slots, mut external) = production::proposals(plan.as_ref())?;
-        mining.propose(&world, race, &slots, &mut external);
-        let mut groups = operations.plan(&world, &data, &map, army, &mut external);
+        if use_gas {
+            mining.propose_with_gas(&world, race, &slots, &mut external);
+        } else {
+            mining.propose(&world, race, &slots, &mut external);
+        }
+        let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
             inject::propose(&world, queens, &mut external);
             groups.push(mothman::runtime::Group {
@@ -260,6 +297,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
             if let Some(study) = &mut study {
                 study.record(&batch, &ack);
+            }
+            if use_gas {
+                mining.record_accepted(world.tick, &batch, &ack);
             }
             for ((action, origin), result) in batch
                 .actions()
@@ -294,6 +334,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(order) = plan
             && let Some(receipt) = order.settle(&admitted)?
         {
+            if let Admission::Gas { builder, geyser } = &receipt
+                && race != WorkerRace::Zerg
+            {
+                mining.expect_gas_builder(builder.0, &world.neutral[geyser]);
+            }
             stats.record(world.tick, receipt);
         }
         game.advance(4)?;
@@ -309,7 +354,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut report = json!({
         "requested":requested,"race":format!("{race:?}"),"seed":seed,
         "opponent":opponent,"difficulty":difficulty.parse::<u32>()?,
-        "counterattack":counterattack,"detachment":detachment,
+        "gas":use_gas,"counterattack":counterattack,"detachment":detachment,
         "caps":[caps.apm,caps.epm,caps.burst_apm],
         "loop_limit":limit,"end_tick":end_tick,"result":result,
         "player_id":player_id,"player_results":results,"stats":stats,

@@ -21,6 +21,8 @@ pub enum OpeningBuilding {
     Gateway,
     Hatchery,
     SpawningPool,
+    CyberneticsCore,
+    RoachWarren,
 }
 
 impl OpeningBuilding {
@@ -45,6 +47,8 @@ impl OpeningBuilding {
         match self {
             Self::Barracks => 21,
             Self::Gateway => 62,
+            Self::CyberneticsCore => 72,
+            Self::RoachWarren => 97,
             Self::Hatchery => 86,
             Self::SpawningPool => 89,
         }
@@ -53,13 +57,16 @@ impl OpeningBuilding {
     fn builder_kind(self) -> u32 {
         match self {
             Self::Barracks => 45,
-            Self::Gateway => 84,
-            Self::Hatchery | Self::SpawningPool => 104,
+            Self::Gateway | Self::CyberneticsCore => 84,
+            Self::Hatchery | Self::SpawningPool | Self::RoachWarren => 104,
         }
     }
 
     pub fn consumes_worker(self) -> bool {
-        matches!(self, Self::Hatchery | Self::SpawningPool)
+        matches!(
+            self,
+            Self::Hatchery | Self::SpawningPool | Self::RoachWarren
+        )
     }
 
     fn matches_structure(self, kind: u32) -> bool {
@@ -76,6 +83,8 @@ impl OpeningBuilding {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
             Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery => true,
+            Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
+            Self::RoachWarren => unit.kind == 89,
             Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
         }
     }
@@ -215,6 +224,9 @@ impl ProductionBuilding {
     }
     pub fn prerequisites_ready(&self) -> bool {
         self.prerequisites_ready
+    }
+    pub fn goal_already_complete(&self) -> bool {
+        self.goal_already_complete
     }
     pub fn observed_pending(&self) -> bool {
         self.observed_pending

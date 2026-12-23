@@ -253,6 +253,7 @@ pub fn receipts(
 
 pub enum PurchasePlan<'a> {
     Building(OpeningBuilding, BuildingReservation<'a>),
+    Gas(GasReservation<'a>),
     Army(CombatReservation<'a>),
     Supply(SupplyReservation<'a>),
     Workers(WorkerReservation<'a>),
@@ -263,6 +264,7 @@ pub enum Admission {
     Workers(u32),
     Supply(ProducerTag),
     Building(OpeningBuilding),
+    Gas { builder: ProducerTag, geyser: u64 },
     Army { producer: ProducerTag, kind: u32 },
 }
 
@@ -270,6 +272,7 @@ impl PurchasePlan<'_> {
     pub fn commands(&self) -> Vec<(ProductionSlot, Action)> {
         match self {
             Self::Army(r) => vec![(r.slot(), r.action())],
+            Self::Gas(r) => vec![(r.slot(), r.action())],
             Self::Building(_, r) => vec![(r.slot(), r.action())],
             Self::Supply(r) => vec![(r.slot(), r.action())],
             Self::Workers(r) => r.commands().collect(),
@@ -296,6 +299,16 @@ impl PurchasePlan<'_> {
                 Ok(accepted.then_some(Admission::Army {
                     producer: slot.producer,
                     kind,
+                }))
+            }
+            Self::Gas(r) => {
+                let slot = r.slot();
+                let accepted = single(slot)?;
+                let geyser = r.geyser();
+                r.commit(accepted);
+                Ok(accepted.then_some(Admission::Gas {
+                    builder: slot.producer,
+                    geyser,
                 }))
             }
             Self::Building(kind, r) => {

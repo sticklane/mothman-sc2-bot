@@ -38,10 +38,13 @@ def run_match(
     timeout=180,
     *,
     replay=None,
+    gas=False,
     counterattack=False,
     detachment=False,
     study_from=None,
 ):
+    if type(gas) is not bool:
+        raise ValueError("invalid gas setting")
     if race not in RACES or opponent not in RACES:
         raise ValueError("invalid match race")
     if (
@@ -121,6 +124,7 @@ def run_match(
         opponent,
         str(difficulty),
         str(loop_limit),
+        *(["--gas"] if gas else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -168,6 +172,8 @@ def run_match(
             "loop_limit": loop_limit,
             "counterattack": counterattack,
         }
+        if gas or "gas" in report:
+            expected["gas"] = gas
         if detachment or "detachment" in report:
             expected["detachment"] = detachment
         study = report.get("study", {})
@@ -236,6 +242,11 @@ def main():
         type=int,
         help="Trace both arms and enable the chosen policy from this loop",
     )
+    parser.add_argument(
+        "--gas",
+        action="store_true",
+        help="Mine gas and train Reapers, Stalkers or Roaches",
+    )
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument(
         "--detachment",
@@ -261,6 +272,7 @@ def main():
             args.timeout,
             replay=args.replay,
             counterattack=args.counterattack,
+            gas=args.gas,
             detachment=args.detachment,
             study_from=args.study_from,
         )

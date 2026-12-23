@@ -1,6 +1,6 @@
 //! Measure mining gaps and route idle worker proposals through the scheduler.
 use crate::{
-    actions::{Action, Target},
+    actions::{Action, ActionAck, Target},
     arbitration::Intent,
     economy::{ProductionSlot, WorkerRace, idle_mining_orders},
     scheduler::{Batch, Candidate},
@@ -8,6 +8,9 @@ use crate::{
 };
 use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU32};
+
+mod gas;
+pub use gas::GasOccupancy;
 
 const MINING: u32 = u32::MAX;
 #[derive(Default, Serialize)]
@@ -19,6 +22,8 @@ pub struct Mining {
     pub idle_at_end: u32,
     #[serde(skip)]
     pub holds_builder: bool,
+    #[serde(skip)]
+    gas: Option<gas::GasMining>,
 }
 
 impl Mining {
@@ -55,12 +60,72 @@ impl Mining {
         if world.tick == 0 {
             return;
         }
+        self.minerals(world, race, &self.excluded(reserved, orders), orders);
+    }
+
+    /// An SCV or Probe can start gathering automatically at completion.
+    pub fn expect_gas_builder(&mut self, tag: u64, geyser: &crate::world::Unit) {
+        self.gas.get_or_insert_with(gas::GasMining::default).builder =
+            Some((tag, geyser.tag, geyser.x, geyser.y));
+    }
+
+    pub fn observe_gas(&mut self, world: &World, race: WorkerRace) {
+        self.gas
+            .get_or_insert_with(gas::GasMining::default)
+            .observe(world, race);
+    }
+
+    pub fn gas_occupancy(&self, world: &World) -> GasOccupancy {
+        self.gas
+            .as_ref()
+            .map_or_else(GasOccupancy::default, |gas| gas.occupancy(world))
+    }
+
+    pub fn propose_with_gas(
+        &mut self,
+        world: &World,
+        race: WorkerRace,
+        reserved: &[ProductionSlot],
+        orders: &mut Vec<Candidate>,
+    ) {
+        if world.tick == 0 {
+            return;
+        }
+        let mut excluded = self.excluded(reserved, orders);
+        self.observe_gas(world, race);
+        if let Some(state) = &mut self.gas {
+            for (worker, target) in state.propose(world, race, &mut excluded) {
+                orders.push(Candidate {
+                    source: MINING,
+                    intent: Intent::Routine,
+                    ability: gas::GATHER,
+                    tags: vec![worker],
+                    target: Target::Unit(target),
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
+        self.minerals(world, race, &excluded, orders);
+    }
+
+    fn excluded(&self, reserved: &[ProductionSlot], orders: &[Candidate]) -> HashSet<u64> {
         let mut excluded: HashSet<_> = reserved.iter().map(|s| s.producer.0).collect();
         excluded.extend(orders.iter().flat_map(|order| order.tags.iter().copied()));
         if self.holds_builder {
             excluded.extend(self.builder);
         }
-        for action in idle_mining_orders(world, race, &excluded) {
+        excluded
+    }
+
+    fn minerals(
+        &self,
+        world: &World,
+        race: WorkerRace,
+        excluded: &HashSet<u64>,
+        orders: &mut Vec<Candidate>,
+    ) {
+        for action in idle_mining_orders(world, race, excluded) {
             if let Action::UnitCommand {
                 ability,
                 tags,
@@ -82,16 +147,274 @@ impl Mining {
     }
 
     pub fn record(&mut self, tick: u32, batch: &Batch) {
-        for (action, origin) in batch.actions().iter().zip(batch.origins()) {
+        self.record_where(tick, batch, |_| true);
+    }
+
+    /// Credit only actions confirmed by a request-matched SC2 response.
+    pub fn record_accepted(&mut self, tick: u32, batch: &Batch, ack: &ActionAck) {
+        if ack.results.len() == batch.actions().len() {
+            self.record_where(tick, batch, |index| ack.results[index].accepted());
+        }
+    }
+
+    fn record_where(&mut self, tick: u32, batch: &Batch, accepted: impl Fn(usize) -> bool) {
+        for (index, (action, origin)) in batch.actions().iter().zip(batch.origins()).enumerate() {
             if origin.is_some_and(|o| o.source == MINING)
+                && accepted(index)
                 && let Action::UnitCommand {
                     tags,
                     target: Target::Unit(patch),
                     ..
                 } = action
             {
-                self.accepted.push((tick, tags[0], *patch));
+                for &tag in tags {
+                    self.accepted.push((tick, tag, *patch));
+                    if let Some(gas) = &mut self.gas {
+                        gas.record(tick, tag, *patch);
+                    }
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gas_tests {
+    use super::*;
+    use crate::{
+        economy::ProducerTag,
+        world::{Order, Unit},
+    };
+
+    fn unit(tag: u64, kind: u32, x: f32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            x,
+            health: 50.,
+            progress: 1.,
+            ..Unit::default()
+        }
+    }
+
+    fn fixture() -> World {
+        let mut world = World {
+            tick: 40,
+            ..World::default()
+        };
+        world.allies.extend([
+            (30, unit(30, 86, 5.)),
+            (
+                21,
+                Unit {
+                    vespene_contents: 1000,
+                    ..unit(21, 88, 5.)
+                },
+            ),
+            (
+                22,
+                Unit {
+                    vespene_contents: 1000,
+                    progress: 0.8,
+                    ..unit(22, 88, 5.)
+                },
+            ),
+        ]);
+        world.neutral.insert(
+            40,
+            Unit {
+                mineral_contents: 1000,
+                ..unit(40, 341, 6.)
+            },
+        );
+        world
+    }
+
+    fn worker(tag: u64, x: f32, target: Option<u64>) -> Unit {
+        Unit {
+            orders: target
+                .map(|target| Order {
+                    ability: gas::GATHER,
+                    target,
+                    point: None,
+                })
+                .into_iter()
+                .collect(),
+            ..unit(tag, 104, x)
+        }
+    }
+
+    #[test]
+    fn builder_can_enter_gas_before_a_gather_order_appears() {
+        for (race, field, kind) in [(WorkerRace::Protoss, 61, 84), (WorkerRace::Terran, 20, 45)] {
+            let mut world = fixture();
+            let mut mining = Mining::default();
+            mining.expect_gas_builder(1, &unit(77, 342, 5.));
+            world.allies.get_mut(&21).unwrap().kind = field;
+            for t in 2..=5 {
+                world.allies.insert(t, unit(t, kind, 6.));
+            }
+            if race == WorkerRace::Terran {
+                let mut scv = unit(1, kind, 5.);
+                scv.orders.push(Order {
+                    ability: 320,
+                    target: 77,
+                    point: None,
+                });
+                world.allies.insert(1, scv);
+            }
+            let mut orders = vec![];
+            mining.propose_with_gas(&world, race, &[], &mut orders);
+            assert_eq!(
+                orders
+                    .iter()
+                    .filter(|c| c.target == Target::Unit(21))
+                    .count(),
+                2
+            );
+            assert_eq!(mining.gas_occupancy(&world).assigned, 1);
+            world.tick += 4;
+            world.dead_units.push(1);
+            mining.observe_gas(&world, race);
+            assert_eq!(mining.gas_occupancy(&world).assigned, 0);
+        }
+    }
+
+    #[test]
+    fn gas_counts_orders_pending_and_temporarily_unobserved_workers() {
+        let mut world = fixture();
+        world.allies.extend([
+            (1, worker(1, 5., Some(21))),
+            (2, worker(2, 5.5, None)),
+            (3, worker(3, 6., None)),
+            (4, worker(4, 6.5, None)),
+        ]);
+        let mut state = gas::GasMining::default();
+        state.observe(&world, WorkerRace::Zerg);
+        assert_eq!(
+            state.occupancy(&world),
+            GasOccupancy {
+                assigned: 1,
+                hidden: 0
+            }
+        );
+        state.record(world.tick, 2, 21);
+        world.tick += 4;
+        world.allies.remove(&1);
+        state.observe(&world, WorkerRace::Zerg);
+        assert_eq!(
+            state.occupancy(&world),
+            GasOccupancy {
+                assigned: 2,
+                hidden: 1
+            }
+        );
+        let mut excluded = HashSet::new();
+        assert_eq!(
+            state.propose(&world, WorkerRace::Zerg, &mut excluded),
+            [(3, 21)]
+        );
+        assert!(excluded.contains(&2));
+        world.dead_units.push(1);
+        world.tick += 8;
+        state.observe(&world, WorkerRace::Zerg);
+        assert_eq!(state.occupancy(&world), GasOccupancy::default());
+        world.allies.get_mut(&21).unwrap().vespene_contents = 0;
+        assert!(
+            state
+                .propose(&world, WorkerRace::Zerg, &mut HashSet::new())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gas_prefers_idle_workers_and_reassigns_at_most_one_safe_miner() {
+        let mut world = fixture();
+        world.allies.extend([
+            (1, worker(1, 5.1, Some(40))),
+            (2, worker(2, 5.7, Some(40))),
+            (3, worker(3, 5.9, None)),
+            (4, worker(4, 6., None)),
+            (5, worker(5, 5.2, Some(40))),
+            (6, worker(6, 5.3, Some(40))),
+            (7, worker(7, 5.4, Some(40))),
+            (8, worker(8, 5.5, Some(40))),
+        ]);
+        world.allies.get_mut(&1).unwrap().buffs.push(271);
+        let queue = world.allies[&5].orders[0].clone();
+        world.allies.get_mut(&5).unwrap().orders.push(queue);
+        world.allies.get_mut(&6).unwrap().orders[0].ability = 23;
+        let mut mining = Mining {
+            holds_builder: true,
+            builder: Some(4),
+            ..Mining::default()
+        };
+        let reserved = [ProductionSlot {
+            producer: ProducerTag(7),
+            index: 0,
+        }];
+        let mut orders = vec![Candidate {
+            source: 10,
+            intent: Intent::Routine,
+            ability: 23,
+            tags: vec![8],
+            target: Target::None,
+            value: 1,
+            events: NonZeroU32::MIN,
+        }];
+        mining.propose_with_gas(&world, WorkerRace::Zerg, &reserved, &mut orders);
+        let candidates: Vec<_> = orders
+            .iter()
+            .filter(|o| o.source == MINING)
+            .map(|o| (o.tags[0], o.target))
+            .collect();
+        assert_eq!(candidates, [(3, Target::Unit(21)), (2, Target::Unit(21))]);
+        let mut legacy = Vec::new();
+        Mining::default().propose(&world, WorkerRace::Zerg, &[], &mut legacy);
+        assert!(legacy.iter().all(|o| o.target == Target::Unit(40)));
+    }
+    #[test]
+    fn only_acknowledged_gather_actions_credit_all_selected_workers() {
+        use crate::{
+            actions::ActionResult,
+            scheduler::{Caps, Scheduler},
+        };
+        let command = |tags: Vec<u64>, target, value| Candidate {
+            source: MINING,
+            intent: Intent::Routine,
+            ability: gas::GATHER,
+            tags,
+            target: Target::Unit(target),
+            value,
+            events: NonZeroU32::MIN,
+        };
+        let batch = Scheduler::new(Caps {
+            apm: 300.,
+            epm: 300.,
+            burst_apm: 300.,
+        })
+        .unwrap()
+        .schedule(
+            40,
+            &[command(vec![1, 2], 21, 2), command(vec![3], 40, 1)],
+            &HashSet::from([1, 2, 3]),
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        let mut mining = Mining::default();
+        let statuses = ActionAck {
+            id: None,
+            status: None,
+            results: vec![ActionResult(1)],
+        };
+        mining.record_accepted(40, &batch, &statuses);
+        assert!(mining.accepted.is_empty());
+        let statuses = ActionAck {
+            results: vec![ActionResult(1), ActionResult(2)],
+            ..statuses
+        };
+        mining.record_accepted(40, &batch, &statuses);
+        assert_eq!(mining.accepted, [(40, 1, 21), (40, 2, 21)]);
     }
 }

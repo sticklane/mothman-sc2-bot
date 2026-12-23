@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts eleven current Rust functions whose syntax is shared with Rattle
+extracts twelve current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -159,7 +159,10 @@ and for requesting a guard when a Drone purchase is denied.
 A tenth checks admission for a brief worker attack when a guard has
 engaged the same target and the miner can survive the projected volley.
 The eleventh checks that an assault continues with surviving forces and
-requires a fresh group to assemble after a wipe.
+requires a fresh group to assemble after a wipe. The twelfth checks
+the decision to save minerals for advanced production. It requires an
+idle eligible producer, enough gas and enough remaining half-supply.
+The ordinary ledger still checks minerals and settles the purchase.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -196,7 +199,7 @@ for both players and terminal loop. Use its loss and damage records to
 locate bursts of casualties in both wins and losses. The replay filename
 must be new and its parent must exist under the arena.
 
-The current plan mines one base, produces Marines, Zealots or Zergling
+The default plan mines one base, produces Marines, Zealots or Zergling
 pairs and uses a Queen for defense and injections. It shares placement,
 mining recovery, resource claims and action receipts with the drills.
 An idle producer can train while a separate producer is busy. A standing
@@ -211,9 +214,39 @@ approach must be short, walkable and clear of known hazards. Compare
 casualties and mining at the same clock as well as the final outcome.
 The default keeps the original target selection.
 
-This is a local baseline. It lacks gas, upgrades, expansion management,
+This is a local baseline. It lacks upgrades, expansion management,
 adaptive builds, full neural strategy control and ladder joining.
 A win against a computer opponent establishes no ladder rating.
+
+### Check gas collection and the first technology transition
+
+Use `--gas` to test a single gas structure after the first production
+site completes. It uses a standard geyser at an owned base and the
+same purchase ledger as workers and army production. The player can
+train Reapers at Barracks, Stalkers at powered Gateways after a powered
+Cybernetics Core, and Roaches from Larvae after a Roach Warren. Both
+kinds of combat unit join the existing operation. These recipes exercise
+the production path. They have no matchup selection or upgrades yet.
+
+```bash
+python3 -B tools/eval-loop/native_match.py "$RUN/matchplay" \
+    --race Protoss --opponent Terran --seed 3428 --difficulty 1 \
+    --caps 540 260 900 --map MagannathaAIE_v2.SC2Map --loop-limit 5600 \
+    --gas --replay "$RUN/tech.SC2Replay" > "$RUN/tech.json"
+python3 -B tools/eval-loop/gas_review.py "$RUN/tech.json"
+```
+
+Run this check on an unfinished opening long enough for a completed unit.
+It checks the replay hash and owner, building completion, first income,
+three assigned gas workers at peak, command errors and the first observed
+unit against its replay birth. Orders can outnumber births at the cutoff.
+Income and assignment counts come from player observations. A worker can
+be inside the structure and absent from the raw unit list. Checkpoints
+report visible and hidden workers separately. The builder may start
+harvesting automatically, so the planner accounts for that assignment
+before transferring mineral workers. Compare worker damage, production
+and later trade alongside first contact. A faster attack can leave fewer
+reinforcements.
 
 ### Replay an assault with three target choices
 

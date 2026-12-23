@@ -37,6 +37,7 @@ def run(source, binary, arena, out, start, end, jobs):
             end,
             replay=out / f"{policy}.SC2Replay",
             study_from=start,
+            gas=source.get("gas", False),
             counterattack=policy == "counterattack",
             detachment=policy == "detachment",
         )

@@ -416,3 +416,77 @@ fn idle_training_uses_another_lane_but_respects_the_shared_ledger() {
     assert_eq!(ledger.available(), funds(50, 2));
     assert!(plan.reserve_idle(&mut ledger).is_none());
 }
+
+#[test]
+fn advanced_choices_require_an_open_lane_and_enough_gas_and_supply() {
+    use mothman::economy::prefer_advanced;
+    for idle in [false, true] {
+        for gas in [0, 49, 50, u32::MAX] {
+            for free in [0, 3, 4, u32::MAX] {
+                assert_eq!(
+                    prefer_advanced(idle, gas, 50, free, 4),
+                    idle && gas > 49 && free > 3
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gas_units_share_the_basic_producers_and_require_live_tech() {
+    for (race, kind, producer, tech, gas) in [
+        (WorkerRace::Zerg, 110, 151, 97, 25),
+        (WorkerRace::Terran, 49, 21, 21, 50),
+        (WorkerRace::Protoss, 74, 62, 72, 50),
+    ] {
+        let mut data = catalog();
+        data.units.insert(
+            kind,
+            UnitType {
+                ability: 900,
+                food_required: 2.0,
+                mineral_cost: 75,
+                vespene_cost: gas,
+                ..Default::default()
+            },
+        );
+        let mut w = world([Unit {
+            powered: true,
+            ..unit(1, producer)
+        }]);
+        let observe = |w: &World| CombatProduction::observe_advanced(w, &data, race).unwrap();
+        if tech != producer {
+            assert!(!observe(&w).prerequisites_ready());
+            w.allies.insert(
+                2,
+                Unit {
+                    progress: 0.8,
+                    powered: true,
+                    ..unit(2, tech)
+                },
+            );
+            assert!(!observe(&w).prerequisites_ready());
+            w.allies.get_mut(&2).unwrap().progress = 1.;
+            if race == WorkerRace::Protoss {
+                w.allies.get_mut(&2).unwrap().powered = false;
+                assert!(!observe(&w).prerequisites_ready());
+                w.allies.get_mut(&2).unwrap().powered = true;
+            }
+        }
+        let a = observe(&w);
+        let mut bank = Resources {
+            minerals: 200,
+            gas: gas - 1,
+            supply_halves: 10,
+        };
+        assert!(a.reserve_idle(&mut ledger(&a, bank)).is_none());
+        bank.gas = gas;
+        let mut l = ledger(&a, bank);
+        a.reserve_idle(&mut l).unwrap().commit(true);
+        assert_eq!(l.available().gas, 0);
+        assert!(a.reserve_idle(&mut l).is_none());
+        assert_eq!(a.completed_units(), 0);
+        w.allies.insert(3, unit(3, kind));
+        assert_eq!(observe(&w).completed_tags(), [3]);
+    }
+}

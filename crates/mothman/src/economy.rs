@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 mod combat_production;
+mod gas;
 mod harvest;
 mod larva;
 mod production_building;
@@ -11,6 +12,7 @@ mod supply;
 mod survival;
 mod workers;
 pub use combat_production::*;
+pub use gas::{GasProduction, GasReservation};
 pub use harvest::{MiningDisruption, idle_mining_orders, mineral_target};
 pub use larva::*;
 pub use production_building::*;

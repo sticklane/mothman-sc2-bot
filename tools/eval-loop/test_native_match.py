@@ -75,6 +75,20 @@ class NativeMatch(unittest.TestCase):
         self.assertEqual(len(report["binary_sha256"]), 64)
         self.assertEqual(report["workers"], 17)
 
+    def test_gas_choice_is_explicit_and_checked(self):
+        with patch(
+            "native_match.subprocess.run", return_value=self.response(gas=True)
+        ) as launch:
+            run_match(*self.arguments(), gas=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--gas")
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments())
+        with (
+            patch("native_match.subprocess.run", return_value=self.response()),
+            self.assertRaises(ValueError),
+        ):
+            run_match(*self.arguments(), gas=True)
+
     def test_delayed_study_settings(self):
         with patch(
             "native_match.subprocess.run",

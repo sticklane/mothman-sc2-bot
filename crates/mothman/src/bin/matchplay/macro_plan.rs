@@ -1,4 +1,4 @@
-//! A continuous mineral-only production plan. Re-evaluate from the latest
+//! A continuous production plan. Re-evaluate from the latest
 //! observation each step. The shared ledger owns all physical purchases.
 use mothman::{
     economy::*,
@@ -12,6 +12,9 @@ use mothman::{
 use std::error::Error;
 
 pub struct Frame {
+    gas: Option<GasProduction>,
+    research: Option<(OpeningBuilding, ProductionBuilding)>,
+    pub advanced: Option<CombatProduction>,
     race: WorkerRace,
     workers: WorkerProduction,
     supply: SupplyProduction,
@@ -24,7 +27,13 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn observe(world: &World, data: &UnitData, race: WorkerRace) -> Result<Self, &'static str> {
+    pub fn observe(
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        use_gas: bool,
+        hidden: u32,
+    ) -> Result<Self, &'static str> {
         let workers =
             WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
                 .ok_or("missing worker data")?;
@@ -48,7 +57,38 @@ impl Frame {
             .values()
             .filter(|u| u.kind == building.kind() && u.health > 0. && u.progress >= 1.)
             .count() as u32;
+        let (gas, research, advanced) = if use_gas {
+            let gas =
+                GasProduction::observe(world, data, race).ok_or("missing gas structure data")?;
+            let research = match race {
+                WorkerRace::Terran => None,
+                WorkerRace::Zerg => Some(OpeningBuilding::RoachWarren),
+                WorkerRace::Protoss => Some(OpeningBuilding::CyberneticsCore),
+            };
+            let research = match research {
+                Some(tech) => Some((
+                    tech,
+                    ProductionBuilding::observe(world, data, tech)
+                        .ok_or("missing tech building data")?,
+                )),
+                None => None,
+            };
+            let advanced = CombatProduction::observe_advanced(world, data, race)
+                .ok_or("missing advanced army data")?;
+            (Some(gas), research, Some(advanced))
+        } else {
+            (None, None, None)
+        };
+        // SC2 can temporarily remove workers inside an extractor from the raw list.
+        let gas_workers = if gas.as_ref().is_some_and(GasProduction::completed) {
+            3u32.saturating_sub(hidden)
+        } else {
+            0
+        };
         Ok(Self {
+            gas,
+            research,
+            advanced,
             race,
             workers,
             supply,
@@ -57,7 +97,7 @@ impl Frame {
             combat,
             queen,
             sites,
-            workers_wanted: mineral_target(world),
+            workers_wanted: mineral_target(world) + gas_workers,
         })
     }
 
@@ -68,11 +108,19 @@ impl Frame {
                 .open_slots()
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
+                .chain(self.gas.iter().flat_map(GasProduction::open_slots))
+                .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
+                .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
                 .chain(self.combat.open_slots())
                 .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
             self.workers
                 .occupied_producers()
                 .chain(self.combat.occupied_producers())
+                .chain(
+                    self.advanced
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                )
                 .chain(
                     self.queen
                         .iter()
@@ -88,13 +136,19 @@ impl Frame {
         world: &World,
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
+        gas_receipt: Option<u32>,
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
             return Ok(None);
         }
         let bank = ledger.available();
         let first = FirstSupply::new(self.race, world.food_cap, &self.supply);
-        let demand = self.combat.price().supply_halves + self.workers.price().supply_halves;
+        let demand = self.combat.price().supply_halves.max(
+            self.advanced
+                .as_ref()
+                .filter(|a| a.prerequisites_ready())
+                .map_or(0, |a| a.price().supply_halves),
+        ) + self.workers.price().supply_halves;
         let has_home = world.allies.values().any(|u| {
             matches!(u.kind, 18 | 59 | 86) && u.health > 0. && u.progress >= 1. && !u.flying
         });
@@ -121,6 +175,31 @@ impl Frame {
         let need_first = self.sites == 0
             && (world.food_used >= trigger
                 || self.workers.workers_including_orders() >= self.workers_wanted);
+        if let Some(gas) = &self.gas
+            && has_home
+            && self.sites > 0
+        {
+            // Protect an accepted order for the first observation. Subsequent
+            // worker orders and the foundation carry the claim until completion.
+            if gas_receipt.is_none_or(|tick| world.tick.saturating_sub(tick) > 4)
+                && gas.open_slots().next().is_some()
+                && bank.minerals >= gas.price().minerals
+            {
+                return Ok(gas.reserve(ledger).map(PurchasePlan::Gas));
+            }
+            if gas.completed()
+                && let Some((tech, structure)) = &self.research
+                && !structure.goal_already_complete()
+                && !structure.observed_pending()
+                && structure.prerequisites_ready()
+                && structure.producer_tags().next().is_some()
+                && self.combat.completed_units() > 0
+            {
+                return Ok(FirstBuilding::default()
+                    .reserve(game, world, data, structure, trigger, ledger)?
+                    .map(|r| PurchasePlan::Building(*tech, r)));
+            }
+        }
         let expand = self.race != WorkerRace::Zerg
             && self.sites > 0
             && self.sites < 3
@@ -166,6 +245,17 @@ impl Frame {
                     },
                 )
                 .map(PurchasePlan::Workers));
+        }
+        if let Some(army) = &self.advanced
+            && prefer_advanced(
+                army.open_slots().next().is_some(),
+                bank.gas,
+                army.price().gas,
+                bank.supply_halves,
+                army.price().supply_halves,
+            )
+        {
+            return Ok(army.reserve_idle(ledger).map(PurchasePlan::Army));
         }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }

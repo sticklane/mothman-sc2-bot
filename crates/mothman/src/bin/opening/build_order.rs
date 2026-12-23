@@ -653,6 +653,7 @@ impl BuildOrder {
             return Ok(());
         };
         match admission {
+            Admission::Gas { .. } => return Err("unexpected gas order in mineral opening"),
             Admission::Workers(count) => {
                 if let Some(ref mut checkpoint) = self.checkpoint {
                     let already = self.workers_accepted - checkpoint.orders;

@@ -30,7 +30,23 @@ pub fn can_train_batch(repeat: bool, completed: bool, pending: bool, claimed: bo
     !((completed && !repeat) || pending || claimed)
 }
 
+/// Save minerals for the gas unit only if it can use an idle lane,
+/// the gas is in the bank, and the batch fits under the current cap.
+pub fn prefer_advanced(idle: bool, gas: u32, needed: u32, free: u32, supply: u32) -> bool {
+    idle && gas >= needed && free >= supply
+}
+
 impl CombatProduction {
+    /// Reaper from a Barracks, Stalker from a powered Gateway or Roach from Larva.
+    pub fn observe_advanced(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
+        let (unit, producer) = match race {
+            WorkerRace::Terran => (49, 21),
+            WorkerRace::Protoss => (74, 62),
+            WorkerRace::Zerg => (110, 151),
+        };
+        Self::observe_unit(world, data, unit, producer, race)
+    }
+
     /// Read the unit's command from match data and the physical producer from
     /// the current observation. This opening path uses one idle lane. Warp
     /// Gate placement and an occupied Reactor's second lane are separate.
@@ -61,10 +77,11 @@ impl CombatProduction {
             return None;
         }
         let price = command_price(kind == 105, target)?;
-        let tech_kind = if race == WorkerRace::Zerg {
-            89
-        } else {
-            producer_kind
+        let tech_kind = match kind {
+            74 => 72,  // Cybernetics Core
+            110 => 97, // Roach Warren
+            _ if race == WorkerRace::Zerg => 89,
+            _ => producer_kind,
         };
         let mut prerequisites_ready = false;
         let mut observed_pending = false;
@@ -92,7 +109,7 @@ impl CombatProduction {
             } else {
                 unit.kind == producer_kind
             };
-            let is_egg = kind == 105 && unit.kind == 103;
+            let is_egg = matches!(kind, 105 | 110) && unit.kind == 103;
             if !is_producer && !is_egg {
                 continue;
             }
