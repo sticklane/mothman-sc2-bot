@@ -2125,32 +2125,15 @@
         (define-values (locked-fp3-ws fresh-early-idle-ws)
           (if (<= cur-loop 336) ; physics: <=336f (15.0s) FP-3 opening close-patch lock returns post-build Probes to prior patch
               (partition (lambda (w)
-                           (define prev-m (hash-ref patch-assign-ht (sat-worker-info-tag w) #f))
-                           (and prev-m (hash-has-key? owned-min-by-tag prev-m)))
+                           (define prev (hash-ref patch-assign-ht (sat-worker-info-tag w) #f))
+                           (define patch (and prev (hash-ref owned-min-by-tag prev #f)))
+                           (and patch (can-reach-patch? w patch)))
                          early-idle-ws)
               (values '() early-idle-ws)))
-        (for ([w (in-list locked-fp3-ws)])
-          (define wtag (sat-worker-info-tag w))
-          (define bmtag (hash-ref patch-assign-ht wtag))
-          (set-add! commanded-this-frame wtag)
-          (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-          (stage-commit!
-           (list wtag)
-           3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-           (lambda (admitted)
-             (for ([atag (in-list admitted)])
-               (hash-set! idle-last-ht atag cur-loop)
-               (hash-set! patch-assign-ht atag bmtag))))
-          (emit-dir! 'harvest-gather (list wtag) bmtag #t 'idle-worker-recovery))
-        (when (and (pair? fresh-early-idle-ws) (pair? sorted-cand-mins))
-          (define best-min (pick-best-slot-patch (first fresh-early-idle-ws) sorted-cand-mins))
-          (define bmtag (sat-mineral-info-tag best-min))
-          (define wtags
-            (for/list ([w (in-list fresh-early-idle-ws)] #:when (can-reach-patch? w best-min))
-              (define wtag (sat-worker-info-tag w))
-              (set-add! commanded-this-frame wtag)
-              (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-              wtag))
+        (define (assign-early! wtags bmtag)
+          (for ([wtag (in-list wtags)])
+            (set-add! commanded-this-frame wtag)
+            (hash-update! patch-worker-counts bmtag add1 0))
           (stage-commit!
            wtags
            3666 ; physics: AbilityId.HARVEST_GATHER = 3666
@@ -2158,7 +2141,30 @@
              (for ([wtag (in-list admitted)])
                (hash-set! idle-last-ht wtag cur-loop)
                (hash-set! patch-assign-ht wtag bmtag))))
-          (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery))]
+          (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery))
+        (for ([w (in-list locked-fp3-ws)])
+          (define wtag (sat-worker-info-tag w))
+          (assign-early! (list wtag) (hash-ref patch-assign-ht wtag)))
+        (when (and (pair? fresh-early-idle-ws) (pair? sorted-cand-mins))
+          (define best-min (pick-best-slot-patch (first fresh-early-idle-ws) sorted-cand-mins))
+          ;; Keep the opening group click when possible. A worker on the
+          ;; other flank can have a different safe approach to the line.
+          (define (target w)
+            (cond
+              [(can-reach-patch? w best-min) (sat-mineral-info-tag best-min)]
+              [else
+               (define clear
+                 (reachable-patches w (remq best-min sorted-cand-mins)
+                                    (remq* sorted-cand-mins owned-base-minerals)))
+               (and (pair? clear) (sat-mineral-info-tag (pick-best-slot-patch w clear)))]))
+          (define jobs
+            (for/list ([w (in-list fresh-early-idle-ws)]
+                       #:do [(define tag (target w))] #:when tag)
+              (cons tag (sat-worker-info-tag w))))
+          (for ([batch (in-list (group-by car jobs eqv?))])
+            (define bmtag (caar batch))
+            (define wtags (map cdr batch))
+            (assign-early! wtags bmtag)))]
        [else
         (define idle-cd (if (> cur-loop 4032) 32 24)) ; governor-param: 32f post-3:00 vs 24f early idle retry cd
         (define idle-by-dst (make-hasheqv))

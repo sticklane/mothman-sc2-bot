@@ -336,3 +336,38 @@
   (check-true (and (cadr confirmed) (< (cadr confirmed) (car missing))))
   (check-equal? (exercise 'relief) '(#f #f))
   (check-equal? (car (exercise 'late)) 176))
+
+(test-case "A guarded crossing leaves a full local line available to an idle worker"
+  (define (target guarded?)
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define bases
+      (for/list ([x '(40.0 90.0)] [id '(200 201)])
+        (hash 'id id 'type 'hatchery 'x x 'y 40.0 'hp 1500 'build-progress 1.0
+              'assigned-harvesters (if (= id 200) 0 16) 'ideal-harvesters 16)))
+    (define patches
+      (for*/list ([x '(34.0 96.0)] [i (in-range 8)])
+        (hash 'id (+ (if (< x 40) 8000 9000) i) 'type 'mineral-field
+              'x x 'y (+ 36.5 i) 'minerals 1500 'mineral-contents 1500)))
+    (define workers
+      (for/list ([i (in-range 17)])
+        (hash 'id (+ i 100) 'type 'drone 'hp 40 'max-hp 40 'x 94.0 'y (+ 36.0 (* i 0.5))
+              'order-ability-id (if (= i 16) 0 1183)
+              'order-target-id (if (= i 16) 0 (+ 9000 (modulo i 8))))))
+    (define obs
+      (hash 'race 'Zerg 'enemy-race 'Terran 'base-x 40.0 'base-y 40.0
+            'natural-x 90.0 'natural-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+            'minerals 0 'gas 0 'supply-used 17 'supply-cap 24 'worker-supply 17
+            'expansion-pads '((40.0 . 40.0) (90.0 . 40.0))
+            'ally-buildings bases 'mineral-patches patches 'ally-units workers
+            'enemy-units (if guarded? (list (hash 'id 500 'type 'marine 'x 65.0 'y 40.0 'hp 45)) '())))
+    (for*/first ([frame (in-range 440 664 4)]
+                 [cmd (in-list (fairplay-step-result-wire-unit-commands
+                                (hash-ref (step-live-bot-runtime! rt (hash-set obs 'frame frame))
+                                          'fairplay-step-result)))]
+                 #:when (and (= 3666 (fairplay-unit-cmd-ability-id cmd))
+                             (memv 116 (fairplay-unit-cmd-unit-tags cmd))))
+      (fairplay-unit-cmd-target-unit-tag cmd)))
+  (define open (target #f))
+  (define guarded (target #t))
+  (check-true (and open (<= 8000 open 8007)))
+  (check-true (and guarded (<= 9000 guarded 9007))))

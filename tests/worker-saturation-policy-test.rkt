@@ -215,6 +215,61 @@
                (not (memv 312 all-cmd-tags)))
           (format "L66-WS(4): Sec 0b urgent coalesced evac + Sec 1 idle rescue skips excluded/leased (gds=~a)" gds)))
 
+;; The opening group click can be safe for only part of a mineral line.
+;; Recheck a returning builder's saved patch as well as new assignments.
+(let ()
+  (define (marine id x y) (hash 'id id 'type 'marine 'x x 'y y 'hp 45))
+  (define west (marine 800 31.0 40.0))
+  (define north (marine 801 40.0 50.0))
+  (define flank (marine 802 32.0 32.0))
+  (define local (mk-w 301 40.0 40.0))
+  (define remote (mk-w 302 38.0 25.0))
+  (define (recover frame enemies ws [st (make-worker-sat-state)])
+    (define ds
+      (evaluate-worker-saturation-policy!
+       st #:loop frame #:race 'Protoss #:minerals 50 #:gas 0
+       #:perception (build-frame-perception frame '() '() enemies '() #:race 'Protoss)
+       #:closed-loop? #t #:workers ws #:gas-buildings '()
+       #:bases (list (mk-b 1 40.0 40.0 #:patches '(501 502)))
+       #:minerals-fields (list (mk-m 501 34.0 40.0 #:owner 1)
+                               (mk-m 502 40.0 47.0 #:owner 1))))
+    (for/list ([d (in-list (gather-dirs ds))])
+      (cons (sat-directive-target-tag d) (sat-directive-unit-tags d))))
+  (define st (make-worker-sat-state))
+  (check! (equal? (recover 80 '() (list local) st) '((501 301))) "Start on the near patch")
+  (commit-worker-saturation-directives! st '((301 . 3666)))
+  (check! (equal? (recover 120 (list west) (list local) st) '((502 301)))
+          "Recheck an admitted opening patch after a raider arrives")
+  (commit-worker-saturation-directives! st '((301 . 3666)))
+  (check! (equal? (recover 160 '() (list local) st) '((502 301)))
+          "Keep the admitted replacement while its route stays clear")
+  (check! (equal? (recover 440 (list west) (list local)) '((502 301)))
+          "When the first patch is covered, gather at the other patch")
+  (check! (null? (recover 440 (list west north) (list local)))
+          "Wait when both approaches are covered")
+  (check! (equal? (recover 440 '() (list local remote)) '((501 301 302)))
+          "Keep one group click on a clear route")
+  (check! (equal? (recover 440 (list flank) (list local remote)) '((501 301) (502 302)))
+          "Split off only the worker with a blocked approach"))
+
+(let ()
+  (define fp (build-frame-perception 440 '() '()
+               (list (hash 'id 800 'type 'marine 'x 31.0 'y 40.0 'hp 45)) '() #:race 'Terran))
+  (define (assign threat)
+    (define ds
+      (evaluate-worker-saturation-policy!
+       (make-worker-sat-state) #:loop 440 #:race 'Terran #:minerals 50 #:gas 0
+       #:perception fp #:closed-loop? #t #:workers (list (mk-w 301 68.0 40.0 #:type 'scv))
+       #:gas-buildings '()
+       #:bases (list (mk-b 1 40.0 40.0 #:patches '(501) #:type 'command-center)
+                     (mk-b 2 70.0 40.0 #:patches '(502) #:type 'command-center
+                           #:asgn 16 #:threat threat))
+       #:minerals-fields (list (mk-m 501 34.0 40.0 #:owner 1)
+                               (mk-m 502 76.0 40.0 #:owner 2))))
+    (map sat-directive-target-tag (gather-dirs ds)))
+  (check! (equal? (assign #f) '(502)) "Mine locally when the vacant line is unreachable")
+  (check! (null? (assign 'lethal)) "Keep closed lines out of the fallback choices"))
+
 ;; A defense pull on one line should leave free workers at the other
 ;; line able to mine. A vacant distant line must not lure them away.
 (for ([frame '(1500 3400)])
