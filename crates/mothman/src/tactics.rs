@@ -115,19 +115,8 @@ fn clear_route(
 
 fn has_hazard(world: &World, unit: &Unit) -> bool {
     world.effects.iter().any(|effect| {
-        let friendly = matches!(effect.alliance, 1 | 2);
-        let default_radius = match effect.id {
-            1 => 2.0,                    // Psionic Storm
-            7 => 8.0,                    // Tactical Nuke
-            8 | 9 if !friendly => 5.0,   // Liberator Defender Zone
-            10 | 12 if !friendly => 2.0, // Blinding Cloud or Lurker Spines
-            11 => 1.5,                   // Corrosive Bile
-            _ => return false,
-        };
-        let radius = if effect.radius > 0.0 {
-            f64::from(effect.radius).max(1.2)
-        } else {
-            default_radius
+        let Some(radius) = effect.ground_hazard_radius() else {
+            return false;
         };
         effect
             .positions

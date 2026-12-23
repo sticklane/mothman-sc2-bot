@@ -107,13 +107,15 @@ impl SiegeMode {
             if world.tick < state.retry_at || external.iter().any(|c| c.tags.contains(&tank.tag)) {
                 continue;
             }
-            if tank.kind == TANK && in_range {
+            let exposed = world.in_defender_zone(tank);
+            if tank.kind == TANK && in_range && !exposed {
                 excluded.push(tank.tag);
                 siege.push(tank.tag);
             } else if tank.kind == SIEGED_TANK
-                && state
-                    .contact
-                    .is_none_or(|last| world.tick.saturating_sub(last) >= CONTACT_GRACE_LOOPS)
+                && (exposed
+                    || state
+                        .contact
+                        .is_none_or(|last| world.tick.saturating_sub(last) >= CONTACT_GRACE_LOOPS))
             {
                 unsiege.push(tank.tag);
             }
@@ -248,6 +250,31 @@ mod tests {
         world.allies.get_mut(&1).unwrap().kind = TANK;
         assert!(controller.propose(&world, &data, &mut external).is_empty());
         assert!(external.is_empty());
+    }
+
+    #[test]
+    fn leaves_an_enemy_zone_despite_ground_contact_and_cannot_redeploy_inside() {
+        let (mut world, data) = fixture();
+        let mut controller = SiegeMode::default();
+        let mut external = vec![];
+        world.enemies.insert(4, unit(4, 48, 6.));
+        world.allies.get_mut(&1).unwrap().kind = SIEGED_TANK;
+        world.effects.push(mothman::world::Effect {
+            id: 8,
+            alliance: 4,
+            positions: vec![(1., 0.)],
+            ..Default::default()
+        });
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert_eq!(external[0].ability, UNSIEGE);
+        external.clear();
+        world.effects[0].id = 9;
+        world.allies.get_mut(&1).unwrap().kind = TANK;
+        assert!(controller.propose(&world, &data, &mut external).is_empty());
+        assert!(external.is_empty());
+        world.effects.clear();
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert_eq!(external[0].ability, SIEGE);
     }
 
     #[test]

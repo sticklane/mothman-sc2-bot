@@ -438,6 +438,43 @@ class NativeDuelTest(unittest.TestCase):
                 self.assertFalse(replay.exists())
                 self.assertEqual(execute.call_count, 3)
 
+    def test_zone_guest_requires_terran_support_and_both_orders(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            options.update(host_race="Terran", guard_expansion=False)
+            host, guest = self.raid_reports()
+            host.update(
+                requested="Terran",
+                race="Terran",
+                guard_expansion=False,
+                support_tech={},
+                wait_for_support=True,
+            )
+            raid = options["raid"]
+            spec = json.loads(raid.read_text())
+            spec.update(waves=[], zone={"tick": 40, "release": 464})
+            guest["raid"].update(spawned=0, observed=0, issued=0, zone_orders=[44, 464])
+
+            def launch(command, **kwargs):
+                self.assertIn("--support-tech", command)
+                mount = next(arg for arg in command if arg.endswith(":/captures:rw"))
+                (Path(mount.split(":")[0]) / "match.SC2Replay").write_bytes(b"MPQtest")
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=lines(host, guest)
+                )
+
+            with patch("native_duel.subprocess.run", side_effect=launch) as execute:
+                with self.assertRaisesRegex(ValueError, "Terran host"):
+                    run_duel(binary, map_path, **options)
+                execute.assert_not_called()
+                raid.write_text(json.dumps(spec))
+                run_duel(binary, map_path, **options)
+                options["replay"].unlink()
+                guest["raid"]["zone_orders"].pop()
+                with self.assertRaisesRegex(ValueError, "raid evidence"):
+                    run_duel(binary, map_path, **options)
+                self.assertFalse(options["replay"].exists())
+
     def test_early_pair_is_host_only_and_guarded(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

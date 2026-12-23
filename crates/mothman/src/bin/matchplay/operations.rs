@@ -20,6 +20,8 @@ mod guard;
 pub(super) mod objective;
 #[path = "operations/retreat.rs"]
 mod retreat;
+#[path = "operations/zones.rs"]
+mod zones;
 
 use cohesion::Cohesion;
 
@@ -67,6 +69,7 @@ pub struct Operations {
     objective: Option<Point>,
     visited: Vec<Point>,
     retreat: retreat::Retreat,
+    zones: zones::Zones,
     cohesion: Option<Cohesion>,
 }
 
@@ -503,6 +506,11 @@ impl Operations {
         };
 
         let goal = (x, y);
+        self.zones
+            .screen(world, data, &self.retreat, &mut force, goal, external);
+        if force.is_empty() {
+            return groups;
+        }
         let prior_candidates = external.len();
         if let Some(cohesion) = &mut self.cohesion {
             cohesion.plan(&force, data, map, &visible, goal, external);

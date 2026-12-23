@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-nine current Rust functions whose syntax is shared with Rattle
+extracts fifty current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -1089,6 +1089,41 @@ Repeat on both starts. The `mobile` cases omit the enemy Tank. The
 shift the enemy Tank by 896 loops in each direction with
 `--last-wave-offset`. Inspect both worker losses and the later fight.
 The shorter opening drill can end before the first friendly Tank engages.
+
+### Check the approach to a Liberator zone
+
+A ground unit without anti-air can pause a strategic attack when
+its observed movement would take it into a visible enemy Defender
+Zone. A stopped unit waits near that zone until it clears. Active
+escape orders, attack targets and queues retain control. A Tank
+inside the zone can unsiege even with a ground enemy in range.
+The controller knows only the effects currently visible to our player.
+
+Use two frozen static `matchplay` builds with zone tracing and the same
+`raider` binary for both. The guest spawns three Tanks for the host
+and deploys a Liberator. A second guest attack is optional. Only the
+guest receives the script. The ordinary Terran host runs with gas,
+expansion, support tech and the opening support wait.
+
+```bash
+python3 -B tools/eval-loop/liberator_drill.py inner \
+    "$RUN/before/matchplay" "$RUN/after/matchplay" "$RUN/raider" \
+    "$RUN/inner-raid" --arena "$ARENA" --raid --release 384
+```
+
+Use a fresh directory for each pair. The `first` case uses the deployment
+point from the recorded TvT attack. Terrain may route the force around
+it. Check `path`, `outer`, `inner`, `center`, `close` and `reverse` for
+other approaches. The `moving` case adds a ground encounter before
+the zone. Compare the original Tanks' health at release, all Tank
+deaths at loop 704, worker deaths, minerals and accepted attack orders
+after release. A resumed order alone cannot establish safe passage.
+
+The report checks the active effect from player vision, replay hashes
+and each spawn. If `state_drift_through_change` has a loop number, the
+observations differ at or before the first changed unit command. Treat
+those comparisons as repeated scenarios. Repeat both builds before
+drawing conclusions about a particular command.
 
 ### Rehearse an independent v1 change
 

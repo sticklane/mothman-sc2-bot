@@ -1021,25 +1021,16 @@ struct Hazard {
     radius: f64,
 }
 
+/// Ground assault planning leaves enough room for a full escape move.
+pub const ESCAPE_STRIDE: f32 = STRIDE as f32;
+
 fn hazards(world: &World) -> Vec<Hazard> {
     let zones = world.effects.iter().flat_map(|effect| {
-        let friendly = matches!(effect.alliance, 1 | 2);
-        let default = match effect.id {
-            1 => 2.0,                    // Psionic Storm
-            7 => 8.0,                    // Tactical Nuke
-            8 | 9 if !friendly => 5.0,   // Liberator Defender Zone
-            10 | 12 if !friendly => 2.0, // Blinding Cloud or Lurker Spines
-            11 => 1.5,                   // Corrosive Bile
-            _ => 0.0,
-        };
+        let radius = effect.ground_hazard_radius();
         effect.positions.iter().filter_map(move |&(x, y)| {
-            (default > 0.0).then_some(Hazard {
+            Some(Hazard {
                 point: (f64::from(x), f64::from(y)),
-                radius: if effect.radius > 0.0 {
-                    f64::from(effect.radius).max(1.2)
-                } else {
-                    default
-                },
+                radius: radius?,
             })
         })
     });

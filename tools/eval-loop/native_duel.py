@@ -51,6 +51,7 @@ case "$host_option" in
         host_option=--guard-expansion; host_extra=--natural-battery; host_supply=--pair-supply; host_budget=--pair-budget ;;
     --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
+    --support-tech) host_extra=--wait-for-support ;;
     ""|--cohesion|--twelve-pool|--guard-expansion) ;;
     *) exit 2 ;;
 esac
@@ -330,7 +331,7 @@ def run_duel(
             raid is not None
             and (
                 guest_binary is None
-                or host_race != "Protoss"
+                or host_race not in ("Protoss", "Terran")
                 or guest_race != "Terran"
                 or study_from != 4
                 or not gas
@@ -443,8 +444,15 @@ def run_duel(
         raid_digest = sha256(raid)
         guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
+    zone_drill = raid is not None and host_race == "Terran"
+    if raid is not None:
+        zone = json.loads(raid.read_text()).get("zone")
+        if zone_drill != isinstance(zone, dict) or (zone_drill and guard_expansion):
+            raise ValueError("expected a Terran host for the Liberator drill")
     host_option = ""
-    if host_batch_waves:
+    if zone_drill:
+        host_option = "--support-tech"
+    elif host_batch_waves:
         host_option = "--twelve-pool-batch-waves"
     elif host_twelve_pool:
         host_option = "--twelve-pool"
@@ -592,7 +600,17 @@ def run_duel(
                 or evidence.get("focus") is not spec.get("focus", False)
                 or evidence.get("sentries") != 3
                 or type(evidence.get("issued")) is not int
-                or evidence["issued"] <= 0
+                or (planned > 0 and evidence["issued"] <= 0)
+                or (not planned and not zone_drill)
+                or (
+                    zone_drill
+                    and (
+                        evidence.get("zone_orders")
+                        != [zone["tick"] + 4, zone["release"]]
+                        or not isinstance(report["host"].get("support_tech"), dict)
+                        or report["host"].get("wait_for_support") is not True
+                    )
+                )
             ):
                 raise ValueError("missing guest raid evidence")
             for side in ("host", "guest"):

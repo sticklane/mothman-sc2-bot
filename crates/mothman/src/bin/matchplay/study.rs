@@ -33,6 +33,8 @@ struct Frame {
     maintained: Vec<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     batteries: Vec<(u64, bool, f32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    zones: Vec<(u32, u32, f32, f32, f32)>,
 }
 
 #[derive(Serialize)]
@@ -145,7 +147,19 @@ impl Study {
             );
             batteries.sort_unstable_by_key(|u| u.0);
         }
+        let zones = world
+            .effects
+            .iter()
+            .filter(|effect| units.is_some() && matches!(effect.id, 8 | 9))
+            .flat_map(|effect| {
+                effect
+                    .positions
+                    .iter()
+                    .map(|&(x, y)| (effect.id, effect.alliance, x, y, effect.radius))
+            })
+            .collect();
         self.frames.push(Frame {
+            zones,
             production: None,
             batteries,
             town_halls,

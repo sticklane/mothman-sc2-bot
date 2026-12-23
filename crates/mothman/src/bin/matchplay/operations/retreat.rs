@@ -24,6 +24,12 @@ impl Retreat {
         }
     }
 
+    pub(super) fn owns_route(&self, unit: &Unit) -> bool {
+        self.attacking.contains(&unit.tag)
+            && matches!(unit.orders.as_slice(),
+            [order] if matches!(order.ability, ATTACK | 3674) && order.point.is_some())
+    }
+
     pub(super) fn observe_deaths(&mut self, world: &World) -> Vec<Point> {
         self.attacking.retain(|t| world.allies.contains_key(t));
         let sites = world

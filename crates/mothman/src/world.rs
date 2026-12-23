@@ -88,6 +88,48 @@ pub struct Effect {
     pub radius: f32,
 }
 
+impl World {
+    pub fn in_defender_zone(&self, unit: &Unit) -> bool {
+        !unit.flying
+            && self.effects.iter().any(|effect| {
+                effect.enemy_liberator_radius().is_some_and(|radius| {
+                    effect
+                        .positions
+                        .iter()
+                        .any(|&(x, y)| (unit.x - x).hypot(unit.y - y) < radius + unit.radius)
+                })
+            })
+    }
+}
+
+impl Effect {
+    /// Match the in-game effect radius when available. Older observations
+    /// can omit it. Hostile setup and active zones have the same footprint.
+    pub fn ground_hazard_radius(&self) -> Option<f64> {
+        let friendly = matches!(self.alliance, 1 | 2);
+        let default = match self.id {
+            1 => 2.0,                    // Psionic Storm
+            7 => 8.0,                    // Tactical Nuke
+            8 | 9 if !friendly => 5.0,   // Liberator Defender Zone
+            10 | 12 if !friendly => 2.0, // Blinding Cloud or Lurker Spines
+            11 => 1.5,                   // Corrosive Bile
+            _ => return None,
+        };
+        Some(if self.radius > 0.0 {
+            f64::from(self.radius).max(1.2)
+        } else {
+            default
+        })
+    }
+
+    pub fn enemy_liberator_radius(&self) -> Option<f32> {
+        match self.id {
+            8 | 9 => self.ground_hazard_radius().map(|r| r as f32),
+            _ => None,
+        }
+    }
+}
+
 /// Score counters supplied by SC2 for the observation's player perspective.
 /// The API reports killed unit value, without a kill count.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]

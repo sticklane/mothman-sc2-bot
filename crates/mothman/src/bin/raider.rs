@@ -1,4 +1,4 @@
-//! Scripted local duel guest for repeatable Reaper defense drills.
+//! Scripted local guest for Reaper raids and simultaneous Liberator drills.
 #[path = "matchplay/ladder.rs"]
 mod ladder;
 
@@ -26,6 +26,43 @@ struct Raid {
     natural: [f32; 2],
     waves: Vec<Wave>,
     focus: bool,
+    zone: Option<Zone>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Zone {
+    tick: u32,
+    release: u32,
+    aircraft: [f32; 2],
+    target: [f32; 2],
+    tanks: [f32; 2],
+}
+
+impl Zone {
+    fn order(&self, world: &World) -> Result<Option<Action>, &'static str> {
+        let (kind, ability, target) = if world.tick == self.tick + 4 {
+            let [x, y] = self.target;
+            (689, 2558, Target::Point { x, y })
+        } else if world.tick == self.release {
+            (734, 2560, Target::None)
+        } else {
+            return Ok(None);
+        };
+        let mut aircraft = world.allies.values().filter(|u| u.kind == kind);
+        let unit = aircraft
+            .next()
+            .ok_or("missing Liberator in expected mode")?;
+        if aircraft.next().is_some() {
+            return Err("ambiguous Liberator");
+        }
+        Ok(Some(Action::UnitCommand {
+            ability,
+            target,
+            tags: vec![unit.tag],
+            queue: false,
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,7 +84,19 @@ impl Raid {
                 .into_iter()
                 .chain(self.natural)
                 .all(f32::is_finite)
-            || self.waves.is_empty()
+            || (self.waves.is_empty() && self.zone.is_none())
+            || self.zone.as_ref().is_some_and(|z| {
+                z.tick < STUDY_START
+                    || !z.tick.is_multiple_of(4)
+                    || !z.release.is_multiple_of(4)
+                    || z.release >= limit
+                    || z.release.saturating_sub(z.tick) < 64
+                    || z.aircraft
+                        .into_iter()
+                        .chain(z.target)
+                        .chain(z.tanks)
+                        .any(|x| !x.is_finite())
+            })
             || self.waves.len() > 64
             || self.waves.iter().any(|wave| {
                 wave.ally
@@ -94,6 +143,10 @@ impl Raid {
             |[x, y]: [f32; 2]| x >= 0. && y >= 0. && x < map.width as f32 && y < map.height as f32;
         if !inside(self.natural)
             || self
+                .zone
+                .as_ref()
+                .is_some_and(|z| !inside(z.aircraft) || !inside(z.target) || !inside(z.tanks))
+            || self
                 .waves
                 .iter()
                 .any(|wave| !inside([self.home[0] + wave.dx, self.home[1] + wave.dy]))
@@ -133,6 +186,8 @@ impl Raid {
 #[derive(Default, Serialize)]
 struct Stats {
     sentries: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    zone_orders: Vec<u32>,
     focus: bool,
     spawned: u32,
     issued: usize,
@@ -279,6 +334,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let mut actions = Vec::new();
         let mut commands = Vec::new();
+        if let Some(zone) = &raid.zone {
+            if world.tick == zone.tick {
+                game.spawn(&[
+                    Spawn {
+                        kind: 689,
+                        owner: player,
+                        x: zone.aircraft[0],
+                        y: zone.aircraft[1],
+                        count: 1,
+                    },
+                    Spawn {
+                        kind: 33,
+                        owner: 3 - player,
+                        x: zone.tanks[0],
+                        y: zone.tanks[1],
+                        count: 3,
+                    },
+                ])?;
+            }
+            if let Some(order) = zone.order(&world)? {
+                actions.push(order);
+                stats.zone_orders.push(world.tick);
+            }
+        }
         for actor in actors {
             if actor.health <= 0. {
                 continue;
@@ -304,7 +383,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let ack = ActionAck::decode(&game.send(&actions)?, Some(id), actions.len())?;
             if ack.results.iter().any(|result| !result.accepted()) {
                 return Err(format!(
-                    "Reaper command rejected at loop {}: {:?}",
+                    "raid command rejected at loop {}: {:?}",
                     world.tick, ack.results
                 )
                 .into());
@@ -319,7 +398,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     stats.observed_deaths = dead.len();
     if stats.spawned != raid.waves.iter().map(|wave| wave.count).sum::<u32>()
         || stats.observed != stats.spawned as usize
-        || stats.issued == 0
+        || (!raid.waves.is_empty() && stats.issued == 0)
+        || (raid.zone.is_some() && stats.zone_orders.len() != 2)
     {
         return Err(format!(
             "incomplete raid at loop {end_tick}: {} spawned, {} seen, {} commands",
@@ -348,6 +428,7 @@ mod tests {
     #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
+            zone: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![Wave {
@@ -371,6 +452,7 @@ mod tests {
     #[test]
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
+            zone: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![],
