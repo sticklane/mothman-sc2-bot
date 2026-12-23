@@ -29,6 +29,23 @@ def sample(tick, cooldown, *commands):
 
 
 class ReloadDrillTest(unittest.TestCase):
+    def test_supply_drills_change_only_one_gap_or_add_an_attack(self):
+        for name, race in (("depot", "Terran"), ("pylon", "Protoss")):
+            for side in ("nw", "se"):
+                closed, opened, raid = [
+                    scenario(f"{name}{case}-{side}")
+                    for case in ("closed", "open", "raid")
+                ]
+                self.assertEqual(host_race(f"{name}closed-{side}", closed), race)
+                self.assertEqual(closed["front"][:-1], opened["front"][:-1])
+                self.assertEqual(
+                    abs(closed["front"][-1]["dx"] - opened["front"][-1]["dx"]), 1
+                )
+                self.assertEqual(closed["front"], raid["front"][:-1])
+                self.assertTrue(all(w["ally"] for w in closed["front"]))
+                self.assertFalse(raid["front"][-1]["ally"])
+                self.assertEqual(raid["front"][-1]["tick"], 392)
+
     def test_exchanges_use_the_preceding_frame_and_local_orders(self):
         spec = scenario("roadraid-nw")
         units = [

@@ -8,8 +8,12 @@ FIRST_PRODUCTION = {
 }
 
 
-def construction(samples, race, errors):
-    ability, structure, worker = FIRST_PRODUCTION[race]
+SUPPLY = {"Terran": (319, 19, 45), "Protoss": (881, 60, 84)}
+
+
+def construction(samples, race, errors, *, supply=False):
+    ability, structure, worker = (SUPPLY if supply else FIRST_PRODUCTION)[race]
+    half_width = 1 if supply else 1.5
     allowed = {f"Some({ability})/Some(ActionResult({code}))" for code in (44, 208)}
     if set(errors) - allowed:
         raise ValueError(f"unexpected delayed errors {errors}")
@@ -27,7 +31,7 @@ def construction(samples, race, errors):
                     started = tick
                     site["foundation"] = tag
                     break
-                if enemy and offset <= 1.5:
+                if enemy and offset <= half_width:
                     site.setdefault("first_enemy_center", tick)
         if started is not None:
             continue

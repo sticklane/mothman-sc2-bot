@@ -37,7 +37,14 @@ VARIANTS = {
     "zealots": (73, 3, 105, 8),
     "range": (48, 6, 74, 3),
 }
-RACE = {48: "Terran", 73: "Protoss", 74: "Protoss", 110: "Zerg"}
+RACE = {
+    23: "Terran",
+    66: "Protoss",
+    48: "Terran",
+    73: "Protoss",
+    74: "Protoss",
+    110: "Zerg",
+}
 
 
 # Host race, raider type and count. The same home wave also runs beside
@@ -50,6 +57,35 @@ HOME = {
     "lings": ("Terran", 105, 6),
 }
 RAIDS = HOME.keys() | {"reserve", "roadraid"}
+
+
+# A replay showed eight failed Depot orders at (137, 37) on Acropolis.
+# Use same-size static structures so the fixture itself grants no supply.
+SUPPLY_CASES = {
+    building + layout: kind
+    for building, kind in (("depot", 23), ("pylon", 66))
+    for layout in ("closed", "open", "raid")
+}
+
+
+def supply_sites(name):
+    sites = [
+        (138, 33),
+        (142, 38),
+        (138, 35),
+        (139, 37),
+        (136, 35),
+        (135, 37),
+        (137, 39),
+        (144, 39),
+        (136, 33),
+        (136, 31),
+        (138, 31),
+        (135, 39),
+    ]
+    # Shift one building by a tile to open a walkable gap.
+    sites.append((140 if name.endswith("open") else 139, 39))
+    return sites
 
 
 def host_race(key, spec):
@@ -80,7 +116,12 @@ def scenario(key, start=40):
             }
         )
 
-    if name in ("road", "roadplus") or name in RAIDS:
+    if name in SUPPLY_CASES:
+        for x, y in supply_sites(name):
+            place(True, SUPPLY_CASES[name], 1, 176 - x, 172 - y)
+        if name.endswith("raid"):
+            place(False, 105, 2, 39.5, 128.5, 352)
+    elif name in ("road", "roadplus") or name in RAIDS:
         for kind, x, y in CONTACT:
             if name not in HOME and (name != "reserve" or kind == 48):
                 place(kind == 48, kind, 1, x, y)
@@ -270,6 +311,8 @@ def raid_window(samples, squad, kills, side, spec, start):
 def review(path, limit=480, start=40, *, track_build=False):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
+    name = path.stem.split("-")[0]
+    supply = name in SUPPLY_CASES
     spec = scenario(path.stem, start)
     raid = path.with_suffix(".raid")
     kind = spec["front"][0]["kind"]
@@ -292,7 +335,7 @@ def review(path, limit=480, start=40, *, track_build=False):
     ):
         raise ValueError("unexpected scenario or match settings")
     stats = host["stats"]
-    if stats["rejected"] or (stats["delayed_errors"] and not track_build):
+    if stats["rejected"] or (stats["delayed_errors"] and not (track_build or supply)):
         raise ValueError(
             f"{path}: rejected {stats['rejected']}, delayed {stats['delayed_errors']}"
         )
@@ -310,11 +353,19 @@ def review(path, limit=480, start=40, *, track_build=False):
     } - existing
     if len(squad) != expected:
         raise ValueError("missing friendly units after spawn")
-    name = path.stem.split("-")[0]
+    if supply:
+        expected_sites = {
+            (spec["home"][0] + w["dx"], spec["home"][1] + w["dy"])
+            for w in spec["front"]
+            if w["ally"]
+        }
+        actual_sites = {(u[3], u[4]) for u in samples[index]["units"] if u[0] in squad}
+        if actual_sites != expected_sites:
+            raise ValueError("SC2 displaced a supply drill blocker")
     metrics = {}
-    if track_build:
+    if track_build or supply:
         metrics["construction"] = construction(
-            samples, host["race"], stats["delayed_errors"]
+            samples, host["race"], stats["delayed_errors"], supply=supply
         )
     if name in RAIDS:
         metrics["defense"] = defense(samples, spec)
@@ -327,7 +378,7 @@ def review(path, limit=480, start=40, *, track_build=False):
         ):
             raise ValueError("reserve fired inside the comparison window")
         metrics["window"] = window
-    if name not in HOME and name != "reserve":
+    if not supply and name not in HOME and name != "reserve":
         metrics.update(cycles(samples[index:], kind, squad))
     return metrics | {
         "start": start,
@@ -391,7 +442,7 @@ if __name__ == "__main__":
     for arg in ("arena", "raider", "control", "candidate", "output"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("case")
-    parser.add_argument("--loops", type=int, choices=(480, 1344), default=480)
+    parser.add_argument("--loops", type=int, choices=(480, 1024, 1344), default=480)
     parser.add_argument("--start", type=int, default=40)
     parser.add_argument(
         "--track-build",
@@ -401,6 +452,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.start < 4 or args.start % 4 or args.start + 440 > args.loops:
         parser.error("use a positive multiple of four with 440 loops left to observe")
+    if args.case.split("-")[0] in SUPPLY_CASES and (
+        args.loops != 1024 or args.start != 40 or args.track_build
+    ):
+        parser.error(
+            "supply drills use --loops 1024 and default start, with automatic scoring"
+        )
     if args.track_build and args.loops != 1344:
         parser.error("construction drills need --loops 1344")
     root = args.output.resolve()

@@ -184,7 +184,12 @@ impl FirstSupply {
         for candidates in points.chunks(96) {
             let answers = game.placements(supply.ability(), builder.0, candidates)?;
             self.placements_checked += candidates.len();
-            if let Some((&(x, y), _)) = candidates.iter().zip(answers).find(|(_, ok)| *ok) {
+            if let Some(BuildingPlacement { builder, x, y }) = super::building::ranked_placement(
+                game,
+                &world.allies[&builder.0],
+                candidates,
+                answers,
+            )? {
                 self.placement = Some((x, y));
                 return Ok(Some(SupplyTarget::Placement { builder, x, y }));
             }

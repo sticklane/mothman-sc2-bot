@@ -4,6 +4,7 @@ use mothman::{
         BuildingPlacement, OpeningBuilding, ProducerTag, ProductionBuilding, SupplyProduction,
         SupplyTarget,
     },
+    local::building::ranked_placement,
     transport::game::LocalGame,
     world::{Unit, UnitData, World},
 };
@@ -169,20 +170,7 @@ impl Support {
             return Ok(None);
         }
         let answers = game.placements(ability, builder.0, &points)?;
-        let legal: Vec<_> = points
-            .into_iter()
-            .zip(answers)
-            .filter_map(|(p, ok)| ok.then_some(p))
-            .collect();
-        if legal.is_empty() {
-            return Ok(None);
-        }
-        let paths = game.path_distances(builder.0, &legal)?;
-        Ok(legal
-            .into_iter()
-            .zip(paths)
-            .find(|&(p, d)| d.is_finite() && (d > 0. || xy(&world.allies[&builder.0]) == p))
-            .map(|((x, y), _)| BuildingPlacement { builder, x, y }))
+        ranked_placement(game, &world.allies[&builder.0], &points, answers)
     }
 
     pub fn pylon(

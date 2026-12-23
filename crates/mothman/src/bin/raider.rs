@@ -92,7 +92,11 @@ impl Wave {
 
     fn front_kind(&self) -> bool {
         if self.ally {
-            matches!(self.kind, 107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33)
+            // Turrets and Cannons reproduce occupied 2x2 footprints without adding supply.
+            matches!(
+                self.kind,
+                107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33 | 23 | 66
+            )
         } else {
             is_front_defender(self.kind)
         }
@@ -608,6 +612,14 @@ mod tests {
         raid.focus = false;
         raid.front.as_mut().unwrap()[2].ally = false;
         assert!(raid.validate(16, "Zerg").is_ok());
+        for kind in [23, 66] {
+            raid.front.as_mut().unwrap()[1].kind = kind;
+            assert!(raid.validate(16, "Zerg").is_ok());
+            raid.front.as_mut().unwrap()[1].ally = false;
+            assert!(raid.validate(16, "Zerg").is_err());
+            raid.front.as_mut().unwrap()[1].ally = true;
+        }
+        raid.front.as_mut().unwrap()[1].kind = 129;
         raid.front.as_mut().unwrap()[1].ally = false;
         assert!(raid.validate(16, "Zerg").is_err());
     }

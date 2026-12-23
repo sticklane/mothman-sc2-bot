@@ -1088,6 +1088,33 @@ Other controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
 
+### Check a worker's route to a supply site
+
+A Terran replay showed eight attempts to place a Depot at (137, 37).
+SC2 accepted the footprint and later reported that the worker could
+not reach it. Depots, Pylons, batteries and sheltered buildings now
+check worker paths in a batch and keep the first reachable site in
+the plan's preferred order. The next observation can reopen a route.
+
+The following drills isolate that choice on Acropolis. Static Turrets
+or Cannons stand in for occupied tiles without increasing the supply
+cap. Moving one blocker one tile opens a gap. The raid variant adds
+two Zerglings at loop 392. The northwest start mirrors the layout,
+but the planner may prefer a different site there.
+
+```bash
+for case in depotclosed-se depotopen-se depotraid-se depotclosed-nw \
+            pylonclosed-se pylonopen-se pylonraid-se pylonclosed-nw; do
+  python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+    "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/access" "$case" --loops 1024
+done
+```
+
+Compare the first order, number of attempts, matching foundation,
+worker count and supply cap at the cutoff. An accepted order can
+still fail while the worker is walking. The early layout isolates
+access and does not recreate the original midgame economy.
+
 ### Check construction during builder travel
 
 For ordinary home production the planner asks SC2 for the chosen

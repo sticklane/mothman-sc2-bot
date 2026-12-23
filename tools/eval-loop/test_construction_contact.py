@@ -12,6 +12,33 @@ def order(ability, tag, point):
 
 
 class ConstructionTest(unittest.TestCase):
+    def test_supply_needs_a_matching_start_even_after_an_accepted_order(self):
+        for race, ability, worker, structure in (
+            ("Terran", 319, 45, 19),
+            ("Protoss", 881, 84, 60),
+        ):
+            with self.subTest(race=race):
+                builder = [1, False, worker, 4, 8]
+                attempts = [
+                    frame(12, builder, commands=[order(ability, 1, [10, 8])]),
+                    frame(
+                        16,
+                        builder,
+                        [2, True, 105, 11.25, 8],
+                        commands=[order(ability, 1, [14, 8])],
+                    ),
+                    frame(20, [3, False, structure, 10, 8]),
+                ]
+                errors = {f"Some({ability})/Some(ActionResult(208))": 1}
+                failed = construction(attempts, race, errors, supply=True)
+                self.assertIsNone(failed["first_foundation"])
+                self.assertNotIn("first_enemy_center", failed["orders"][0])
+                attempts.append(frame(24, [4, False, structure, 14, 8]))
+                result = construction(attempts, race, errors, supply=True)
+                self.assertEqual(result["delay"], 12)
+                self.assertTrue(result["present_at_cutoff"])
+                self.assertEqual(result["orders"][-1]["foundation"], 4)
+
     def test_retries_keep_the_full_delay_and_the_original_blocker(self):
         worker = [1, False, 45, 4, 8]
         samples = [

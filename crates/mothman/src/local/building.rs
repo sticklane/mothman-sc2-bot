@@ -345,25 +345,45 @@ impl SiteRequest {
             needs_addon_space,
             checked,
         )?;
-        let legal: Vec<_> = candidates
-            .into_iter()
-            .zip(answers)
-            .filter_map(|(site, ok)| ok.then_some(site))
-            .collect();
-        if legal.is_empty() {
-            return Ok(SiteChoice::Exposed(None));
-        }
-        let paths = game.path_distances(builder.0, &legal)?;
-        Ok(SiteChoice::Exposed(
-            legal
-                .into_iter()
-                .zip(paths)
-                .find(|&((x, y), path)| {
-                    path.is_finite() && (path > 0. || (x, y) == (worker.x, worker.y))
-                })
-                .map(|((x, y), _)| BuildingPlacement { builder, x, y }),
-        ))
+        Ok(SiteChoice::Exposed(ranked_placement(
+            game,
+            worker,
+            &candidates,
+            answers,
+        )?))
     }
+}
+
+/// Preserve the plan's ranking among sites this specific worker can reach.
+/// A successful placement query alone only establishes footprint legality.
+pub fn ranked_placement(
+    game: &mut LocalGame,
+    worker: &Unit,
+    sites: &[(f32, f32)],
+    answers: Vec<bool>,
+) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+    let legal: Vec<_> = sites
+        .iter()
+        .copied()
+        .zip(answers)
+        .filter_map(|(site, ok)| ok.then_some(site))
+        .collect();
+    let paths = game.path_distances(worker.tag, &legal)?;
+    Ok(
+        first_reachable(worker, &legal, &paths).map(|(x, y)| BuildingPlacement {
+            builder: ProducerTag(worker.tag),
+            x,
+            y,
+        }),
+    )
+}
+
+// SC2 also returns zero when the worker is already at the goal.
+fn first_reachable(worker: &Unit, sites: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)> {
+    sites.iter().copied().zip(paths).find_map(|(site, &path)| {
+        (path.is_finite() && (path > 0. || (path == 0. && site == (worker.x, worker.y))))
+            .then_some(site)
+    })
 }
 
 fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
@@ -1180,6 +1200,32 @@ mod tests {
         assert_eq!(
             first_reachable_per_line(&points, &[15., 3., 10.], [0..2, 2..3]),
             Some((15., 1., 10.))
+        );
+    }
+
+    #[test]
+    fn ranked_sites_skip_sealed_centers_and_reconsider_them_when_open() {
+        let worker = Unit {
+            x: 10.,
+            y: 4.,
+            ..Unit::default()
+        };
+        let sites = [(10., 8.), (14., 5.), (11., 5.)];
+        assert_eq!(
+            first_reachable(&worker, &sites, &[0., 6., 2.]),
+            Some(sites[1])
+        );
+        assert_eq!(
+            first_reachable(&worker, &sites, &[4., 6., 2.]),
+            Some(sites[0])
+        );
+        assert_eq!(
+            first_reachable(&worker, &sites, &[0., f32::NAN, f32::INFINITY]),
+            None
+        );
+        assert_eq!(
+            first_reachable(&worker, &[(10., 4.)], &[0.]),
+            Some((10., 4.))
         );
     }
 
