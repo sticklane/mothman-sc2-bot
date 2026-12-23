@@ -61,10 +61,106 @@ def target_point(command):
         or appended(command)
     ):
         return None
+    return command_point(command)
+
+
+def command_point(command):
     if "point" in command:
         return command["point"]
     point = POINT.search(command.get("action", ""))
     return tuple(map(float, point.groups())) if point else None
+
+
+def reserve_retention(
+    samples, home, kind, issue_tick, raid_tick, *, radius=14, attack_distance=24
+):
+    """Track newly visible local units on the four-loop player observation grid.
+
+    Retained tags stay alive and inside home in every observation from spawn
+    through the scheduled raid frame. Orders stop counting at visible contact
+    or at the raid frame, whichever comes first. Attack distance is measured
+    from home to the target. A unit-tag target needs an observed position.
+    """
+    if not 0 < radius <= attack_distance < math.inf:
+        raise ValueError(
+            "expected positive finite radii with attack target outside home"
+        )
+    spawn_tick = issue_tick + 4
+    if issue_tick < 0 or issue_tick % 4 or raid_tick % 4 or raid_tick < spawn_tick:
+        raise ValueError("expected raid frame on the four-loop grid at or after spawn")
+    window = [frame for frame in samples if issue_tick <= frame["tick"] <= raid_tick]
+    if [frame["tick"] for frame in window] != list(range(issue_tick, raid_tick + 1, 4)):
+        raise ValueError("missing, duplicated or off-grid reserve frames")
+    if any("units" not in frame or "commands" not in frame for frame in window):
+        raise ValueError("reserve frames must include units and commands")
+
+    existing = {
+        u[0]
+        for frame in samples
+        if frame["tick"] <= issue_tick
+        for u in frame.get("units", ())
+        if not u[1]
+    }
+    spawned = {
+        u[0]
+        for u in window[1]["units"]
+        if not u[1]
+        and u[2] == kind
+        and u[5] > 0
+        and u[0] not in existing
+        and math.dist(u[3:5], home) <= radius
+    }
+    retained = spawned.copy()
+    contact = None
+    long_orders = []
+    for frame in window:
+        tick = frame["tick"]
+        units = {u[0]: u for u in frame["units"] if u[5] > 0}
+        cells = dict(frame.get("enemy_cells", ()))
+        if contact is None and any(
+            u[1]
+            and u[2] in FIGHTERS | STATIC_DEFENSE | WORKER_TYPES
+            and cells.get(u[0], 2) == 2
+            and math.dist(u[3:5], home) <= radius
+            for u in units.values()
+        ):
+            contact = tick
+        if tick < spawn_tick:
+            continue
+        retained.intersection_update(
+            tag
+            for tag in retained
+            if tag in units and math.dist(units[tag][3:5], home) <= radius
+        )
+        if contact is not None or tick >= raid_tick:
+            continue
+        for command in frame["commands"]:
+            if command["code"] != 1 or command["ability"] not in ATTACK:
+                continue
+            tags = spawned.intersection(command["tags"])
+            if not tags:
+                continue
+            target = units.get(command["target"])
+            point = target[3:5] if target is not None else command_point(command)
+            if point is None:
+                continue
+            distance = math.dist(point, home)
+            if distance > attack_distance:
+                long_orders.append(
+                    {
+                        "tick": tick,
+                        "tags": sorted(tags),
+                        "target_distance": round(distance, 3),
+                    }
+                )
+    return {
+        "spawn_tick": spawn_tick,
+        "raid_tick": raid_tick,
+        "first_contact_tick": contact,
+        "spawned_tags": sorted(spawned),
+        "retained_tags": sorted(retained),
+        "long_attack_orders": long_orders,
+    }
 
 
 def mining_checkpoints(host, halls, first, last):

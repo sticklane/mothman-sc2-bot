@@ -26,6 +26,8 @@ pub(super) mod objective;
 mod raid;
 #[path = "operations/retreat.rs"]
 mod retreat;
+#[path = "operations/watch.rs"]
+mod watch;
 #[path = "operations/zones.rs"]
 mod zones;
 
@@ -61,6 +63,7 @@ pub struct Operations {
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
     guards: BTreeSet<u64>,
+    reserves: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
     home: Option<Point>,
@@ -381,6 +384,7 @@ impl Operations {
             self.first_departed |= self.departed;
         }
         if force.is_empty() || wave_lost {
+            self.reserves.clear();
             self.departed = false;
             if let Some(cohesion) = &mut self.cohesion {
                 *cohesion = Cohesion::default();
@@ -470,8 +474,15 @@ impl Operations {
         // A home raid can otherwise become the nearest strategic objective
         // for every idle reinforcement, even those across the map.
         let covered = if !recall && self.cohesion.is_none() {
-            self.cover_raids(world, data, &visible, &mut force, external)
+            let assigned = self.cover_raids(world, data, &visible, &mut force, external);
+            if !self.reserve && !self.guard_expansion && !self.protect_growth {
+                self.watch_lines(world, data, map, &visible, &mut force, external);
+            } else {
+                self.reserves.clear();
+            }
+            assigned
         } else {
+            self.reserves.clear();
             BTreeSet::new()
         };
         if force.is_empty() {
@@ -780,6 +791,59 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn local_watch_uses_idle_units_and_releases_them_when_the_front_is_gone() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        let base = world.allies.get_mut(&1).unwrap();
+        base.assigned_harvesters = 12;
+        base.radius = 2.5;
+        world.neutral.insert(
+            10,
+            Unit {
+                mineral_contents: 1500,
+                ..unit(10, 341, 9., 1.)
+            },
+        );
+        let mut queue = unit(20, 48, 2., 3.);
+        queue.orders = vec![
+            Order {
+                ability: ATTACK,
+                point: Some((10., 10.)),
+                ..Default::default()
+            };
+            2
+        ];
+        let guard = unit(21, 48, 2., 2.);
+        let fresh = unit(22, 48, 2., 2.);
+        let far: Vec<_> = (30..34).map(|t| unit(t, 48, 36., 2.)).collect();
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        let mut force = vec![&queue, &guard];
+        force.extend(far.iter());
+        ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [21]);
+        assert_eq!(orders[0].target, Target::Point { x: 5.5, y: 1. });
+        assert_eq!(force[0].tag, 20);
+        assert_eq!(ops.reserves, BTreeSet::from([21]));
+
+        let mut force = vec![&guard, &fresh, &far[0]];
+        ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(ops.reserves, BTreeSet::from([21]));
+        assert_eq!(force[0].tag, 22);
+        let mut force = vec![&guard, &fresh];
+        ops.watch_lines(&world, &data, &map, &[], &mut force, &mut orders);
+        assert!(ops.reserves.is_empty());
+        assert_eq!(force.len(), 2);
+
+        let enemy = unit(55, 105, 6., 1.);
+        force.extend(far.iter());
+        ops.watch_lines(&world, &data, &map, &[&enemy], &mut force, &mut orders);
+        assert!(ops.reserves.is_empty());
+        assert_eq!(force.len(), 6);
     }
 
     #[test]

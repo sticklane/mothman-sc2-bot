@@ -1,4 +1,4 @@
-"""Replay the Acropolis approach with three waves and optional detection."""
+"""Test an assault and a home raid with three waves and optional detection."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from assault_study import frames, replay, score
 from breakoff_review import trace_until_end
-from front_response import analyze
+from front_response import analyze, reserve_retention
 from native_duel import run_duel, validate_front_evidence
 from native_match import resolve_map, run_match
 from native_opening import sha256
@@ -22,9 +22,26 @@ ARMIES = {
 }
 HOME = [33.5, 138.5]
 AWAY = [142.5, 33.5]
+ACROPOLIS = "AcropolisAIE.SC2Map"
+TORCHES = "TorchesAIE_v4.SC2Map"
+# Each entry gives the home, opponent, natural, Lurker line, wave start
+# and the raid offset at the home mineral line.
+FIELDS = {
+    ACROPOLIS: (HOME, AWAY, [33.5, 113.5], (119, 71), (104, 80), (3.5, 3.5)),
+    TORCHES: (
+        [124.5, 159.5],
+        [124.5, 48.5],
+        [95.5, 157.5],
+        (100, 63),
+        (92, 61),
+        (-4.5, -4.5),
+    ),
+}
 
 
-def waves(army, detector, *, lurkers=3, wide=False, slow=False):
+def waves(army, detector, *, lurkers=3, wide=False, slow=False, field=ACROPOLIS):
+    _, away, _, defense, start, _ = FIELDS[field]
+
     # Relative to the defending main, on the approach in the ZvZ replay.
     def spawn(tick, kind, count, dx, dy, ally=False):
         return {
@@ -36,15 +53,18 @@ def waves(army, detector, *, lurkers=3, wide=False, slow=False):
             "ally": ally,
         }
 
+    x, y = defense[0] - away[0], defense[1] - away[1]
     result = []
     if lurkers:
-        result.append(spawn(40, 503, lurkers, -23.5, 37.5))
-    result.append(spawn(40, 107, 4, -23.5, 36.5))
+        result.append(spawn(40, 503, lurkers, x, y))
+    result.append(spawn(40, 107, 4, x, y - 1))
     if detector:
-        result.append(spawn(40, 129, 1, -27.5, 40.5, True))
+        result.append(spawn(40, 129, 1, x - 4, y + 3, True))
     _, kind, count = ARMIES[army]
     ticks = (40, 240, 440) if slow else (40, 144, 248)
-    dx, dy = (-42.5, 41.5) if wide else (-38.5, 46.5)
+    dx, dy = start[0] - away[0], start[1] - away[1]
+    if wide:
+        dx, dy = dx - 4, dy - 5
     result.extend(spawn(t, kind, count, dx, dy, True) for t in ticks)
     return result
 
@@ -93,34 +113,49 @@ def metrics(match, army, detector, samples, game, defended):
     }
 
 
-def front(army, detector, *, lurkers=3, raid=False, wide=False, slow=False, reserve=0):
+def front(
+    army,
+    detector,
+    *,
+    lurkers=3,
+    raid=False,
+    wide=False,
+    slow=False,
+    reserve=0,
+    reserve_wave=2,
+    raid_tick=144,
+    field=ACROPOLIS,
+):
     # The guest places units relative to the host, unlike the siege drill.
-    moves = waves(army, detector, lurkers=lurkers, wide=wide, slow=slow)
+    if reserve_wave not in (1, 2) or raid_tick not in (144, 248, 440):
+        raise ValueError("unsupported reserve or raid timing")
+    moves = waves(army, detector, lurkers=lurkers, wide=wide, slow=slow, field=field)
+    home, away, natural, _, _, offset = FIELDS[field]
     for w in moves:
-        w["dx"] += AWAY[0] - HOME[0]
-        w["dy"] += AWAY[1] - HOME[1]
+        w["dx"] += away[0] - home[0]
+        w["dy"] += away[1] - home[1]
     if reserve:
         # Split the same wave so a local response costs units at the front.
         if not 0 < reserve < ARMIES[army][2]:
             raise ValueError("reserve must leave attackers at the front")
-        wave = moves[-2]
+        wave = [w for w in moves if w["kind"] == ARMIES[army][1]][reserve_wave - 1]
         wave["count"] -= reserve
         moves.append(wave | {"count": reserve, "dx": -3.5, "dy": 0.0})
     if raid:
         moves.insert(
             next(i for i, w in enumerate(moves) if w["kind"] == ARMIES[army][1]),
             {
-                "tick": 144,
+                "tick": raid_tick,
                 "kind": 105,
                 "count": 4 if raid is True else raid,
-                "dx": 3.5,
-                "dy": 3.5,
+                "dx": offset[0],
+                "dy": offset[1],
                 "ally": False,
             },
         )
     return {
-        "home": HOME,
-        "natural": [33.5, 113.5],
+        "home": home,
+        "natural": natural,
         "focus": False,
         "waves": [],
         "front": moves,
@@ -138,16 +173,18 @@ def review_front(folder, army, detector, **options):
         or sha256(path) != host["raid_sha256"]
         or host["raid_sha256"] != guest["raid_sha256"]
         or host["opponent_binary_sha256"] != guest["binary_sha256"]
+        or host["map"] != options.get("field", ACROPOLIS)
         or host["race"] != race
         or host["opponent"] != "Zerg"
     ):
         raise ValueError("unexpected stationary drill setup")
     validate_front_evidence(guest["raid"], spec["front"])
+    home, away, *_ = FIELDS[options.get("field", ACROPOLIS)]
     game = replay(host)
     side = host["player_id"]
     if (
-        math.dist(game["bases"][str(side)][1:], HOME) > 1
-        or math.dist(game["bases"][str(3 - side)][1:], AWAY) > 1
+        math.dist(game["bases"][str(side)][1:], home) > 1
+        or math.dist(game["bases"][str(3 - side)][1:], away) > 1
     ):
         raise ValueError("wrong replay start")
     samples = trace_until_end(host)
@@ -162,12 +199,23 @@ def review_front(folder, army, detector, **options):
         for tag, enemy, unit, x, y, *_ in frame.get("units", []):
             if not enemy and unit == kind:
                 seen.add(tag)
-                if math.dist((x, y), AWAY) <= 15:
+                if math.dist((x, y), away) <= 15:
                     reached.setdefault(tag, frame["tick"])
     if len(seen) != 3 * count:
         raise ValueError("incomplete or additional attack waves")
+    if options.get("reserve"):
+        issued = spec["front"][-1]["tick"]
+        cutoff = options.get("raid_tick", 144)
+        if issued < cutoff:
+            detail = reserve_retention(samples, home, kind, issued, cutoff)
+            if (
+                len(detail["spawned_tags"]) != options["reserve"]
+                or detail["first_contact_tick"] is not None
+            ):
+                raise ValueError("missing pre-raid units or premature contact")
+            result["reserve"] = detail
     if options.get("raid"):
-        response = analyze(host, samples, game, HOME)
+        response = analyze(host, samples, game, home)
         if response["first_contact_tick"] is None:
             raise ValueError("no visible raid at the host mineral line")
         result["home_response"] = response
@@ -196,13 +244,19 @@ if __name__ == "__main__":
         "--raid", nargs="?", type=int, choices=(2, 4, 6, 8), const=4, default=0
     )
     parser.add_argument("--reserve", type=int, choices=range(5), default=0)
+    parser.add_argument("--map", choices=FIELDS, default=ACROPOLIS)
+    parser.add_argument("--reserve-wave", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--raid-tick", type=int, choices=(144, 248, 440), default=144)
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--slow", action="store_true")
     parser.add_argument("--limit", type=int, choices=(704, 1120), default=704)
     args = parser.parse_args()
     if not args.raider and (
-        args.lurkers != 3
+        args.map != ACROPOLIS
+        or args.lurkers != 3
         or args.reserve
+        or args.reserve_wave != 2
+        or args.raid_tick != 144
         or args.raid
         or args.wide
         or args.slow
@@ -215,12 +269,15 @@ if __name__ == "__main__":
         parser.error("use a new directory under the arena")
     out.mkdir(parents=True)
     race = ARMIES[args.army][0]
-    level = resolve_map(arena, "AcropolisAIE.SC2Map")
+    level = resolve_map(arena, args.map)
     if args.raider:
         options = {
+            "field": args.map,
             "lurkers": args.lurkers,
             "raid": args.raid,
             "reserve": args.reserve,
+            "reserve_wave": args.reserve_wave,
+            "raid_tick": args.raid_tick,
             "wide": args.wide,
             "slow": args.slow,
         }

@@ -101,7 +101,18 @@ impl Operations {
                     spare.push(u);
                 }
             }
-            defenders.extend(assigned.iter().copied().filter(|u| local(u)));
+            // A point attack can pull outnumbered melee guards out of the
+            // mineral line. Let the raiders close within one game second
+            // of a worker before sending that group out to meet them.
+            let here: Vec<_> = assigned.iter().copied().filter(|u| local(u)).collect();
+            let wait = !defenders.is_empty()
+                && !holds(&here, &raid, data)
+                && !raid.iter().any(|u| {
+                    defenders
+                        .iter()
+                        .any(|w| distance(xy(u), xy(w)) <= data.units[&u.kind].movement_speed)
+                });
+            defenders.extend(here);
             if !holds(&defenders, &raid, data) {
                 // Workers may be gone by the time distant relief arrives.
                 // Count responders already en route before sending more.
@@ -122,6 +133,7 @@ impl Operations {
             }
             let tags: Vec<_> = assigned
                 .iter()
+                .filter(|u| !(wait && local(u) && data.units[&u.kind].ground_range <= MELEE_RANGE))
                 .filter(|u| ready_for_route(u, point) && !in_local_combat(u, data, visible))
                 .map(|u| u.tag)
                 .collect();
@@ -177,6 +189,50 @@ mod tests {
             },
         );
         (world, data)
+    }
+
+    #[test]
+    fn outnumbered_melee_waits_until_raiders_are_close_to_miners() {
+        let (mut world, mut data) = fixture();
+        data.units.insert(104, data.units[&105].clone());
+        world.neutral.insert(
+            7,
+            Unit {
+                mineral_contents: 1100,
+                kind: 341,
+                ..unit(7, 4.)
+            },
+        );
+        world.allies.insert(
+            8,
+            Unit {
+                kind: 104,
+                orders: vec![Order {
+                    ability: 3666,
+                    target: 7,
+                    ..Default::default()
+                }],
+                ..unit(8, 4.)
+            },
+        );
+        let guard = unit(9, 7.);
+        let far = unit(10, 55.);
+        for (x, n) in [(18., 0), (6., 1)] {
+            let enemies = [unit(2, x), unit(3, x + 1.5)];
+            let mut force = vec![&guard, &far];
+            let mut orders = vec![];
+            let covered = Operations::default().cover_raids(
+                &world,
+                &data,
+                &[&enemies[0], &enemies[1]],
+                &mut force,
+                &mut orders,
+            );
+            assert_eq!(covered.len(), 2);
+            assert_eq!(orders.len(), n);
+            assert_eq!(force.len(), 1);
+            assert_eq!(force[0].tag, far.tag);
+        }
     }
 
     #[test]

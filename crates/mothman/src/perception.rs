@@ -12,7 +12,7 @@ pub fn enemy_visible(world: &World, enemy: &Unit) -> bool {
 
 // Mineral lines come from the nearest eight patches within the source's
 // classification radius. Only workers in the local owned-base area qualify.
-pub(crate) const MINERAL_RADIUS: f64 = 11.5;
+pub const MINERAL_RADIUS: f64 = 11.5;
 pub(crate) const LOCAL_WORKER_RADIUS: f64 = 14.5;
 
 const CELL_SIZE: f64 = 4.0;

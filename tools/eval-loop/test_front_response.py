@@ -1,6 +1,6 @@
 import unittest
 
-from front_response import analyze
+from front_response import analyze, reserve_retention
 
 
 def unit(tag, kind, x, *, enemy=False):
@@ -30,6 +30,57 @@ def attack(*tags, **changes):
 
 
 class FrontResponseTests(unittest.TestCase):
+    def test_reserve_tracks_new_local_tags_and_precontact_attack_orders(self):
+        old = unit(1, 105, 50)
+        local = unit(2, 105, 3)
+        other_local = unit(3, 105, 4)
+        front = unit(4, 105, 50)
+        raider = unit(5, 105, 5, enemy=True)
+        samples = [
+            frame(4, [old]),
+            frame(
+                8,
+                [unit(1, 105, 4), local, other_local, front, raider],
+                [
+                    attack(1, 2, 4, point=[30, 0]),
+                    attack(3, code=2, point=[30, 0]),
+                    attack(3),
+                ],
+                cells=[(5, 1)],
+            ),
+            frame(12, [local, unit(3, 105, 15)], [attack(2, point=[30, 0])]),
+            frame(16, [local, other_local], [attack(2, point=[30, 0])]),
+        ]
+        result = reserve_retention(samples, (0, 0), 105, 4, 16)
+        self.assertEqual(result["spawned_tags"], [2, 3])
+        self.assertEqual(result["retained_tags"], [2])
+        self.assertIsNone(result["first_contact_tick"])
+        self.assertEqual(
+            result["long_attack_orders"],
+            [
+                {"tick": 8, "tags": [2], "target_distance": 30},
+                {"tick": 12, "tags": [2], "target_distance": 30},
+            ],
+        )
+
+        samples[2]["units"].append(raider)
+        result = reserve_retention(samples, (0, 0), 105, 4, 16)
+        self.assertEqual(result["first_contact_tick"], 12)
+        self.assertEqual(
+            result["long_attack_orders"],
+            [
+                {"tick": 8, "tags": [2], "target_distance": 30},
+            ],
+        )
+
+    def test_reserve_requires_complete_observations(self):
+        samples = [frame(4, []), frame(12, [])]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            reserve_retention(samples, (0, 0), 105, 4, 12)
+        samples.insert(1, {"tick": 8, "commands": []})
+        with self.assertRaisesRegex(ValueError, "units and commands"):
+            reserve_retention(samples, (0, 0), 105, 4, 12)
+
     def test_distinguishes_raid_contact_orders_and_arrivals(self):
         hall = unit(1, 59, 0)
         local = unit(2, 73, 10)

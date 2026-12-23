@@ -170,8 +170,11 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty-four current Rust functions whose syntax is shared with Rattle
+extracts fifty-five current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
+The reserve contract lets a guard stay after losses at the front and
+releases it when no forward force remains. It checks a single eligibility
+decision. The observed units, routes and outcomes need SC2 tests.
 The mineral defense contract requires a close melee approach near an active
 patch with no overlapping hazard at the target.
 The expansion contract requires a defense force, enough workers, no
@@ -1202,6 +1205,43 @@ Unsupported encounters fall back to the existing strategic planner.
 The estimates omit pathing, blocking and upgrades. The tactical controller
 can mobilize nearby miners, respect builder reservations and existing
 queues, and return acknowledged attackers to their patches after contact.
+
+### Test a reserve before a raid is visible
+
+The second wave normally arrives at the same time as the raid. Use
+`--reserve-wave 1` to make defenders available at loop 40, before any
+attackers appear at home. The player decides where they go. Run this
+pair on both Acropolis and Torches. Use a new output folder per build.
+
+```bash
+for map in AcropolisAIE.SC2Map TorchesAIE_v4.SC2Map; do
+    for mode in clear raid; do
+        extra=()
+        if [[ $mode == raid ]]; then extra=(--raid 8); fi
+        PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/lurker_drill.py \
+            "$RUN/matchplay" "$ARENA" "$RUN/$map-$mode" lings \
+            --raider "$RUN/raider" --map "$map" --reserve 4 --reserve-wave 1 \
+            --raid-tick 144 --limit 1120 "${extra[@]}"
+    done
+done
+```
+
+Try 248 or 440 for a later raid. The same checkpoint applies to controls.
+The `reserve` section of `result.json` tracks newly observed local tags
+through the scheduled raid loop. A slow unit can still be nearby after
+it was ordered to leave. Compare `long_attack_orders` with `retained_tags`.
+The section appears only when the defenders spawn before the checkpoint.
+The maps have different geometry. Compare builds within the same scenario.
+
+When at least four army supply is more than two home radii away, the
+ordinary operations planner can keep a local group at a staffed base.
+It fills that group with idle ground attackers until it reaches four
+supply or runs out of eligible units. Existing guards can stay through a
+drop in forward strength. They rejoin the normal planning pool when the
+forward force is gone. The rally point follows the observed mineral arc.
+An active raid, an explicit assault wave and the separate expansion guard
+policy take precedence. The drill supplies units at fixed times. Full games
+test whether ordinary production supplies them in time.
 
 ### Check the approach to a Liberator zone
 

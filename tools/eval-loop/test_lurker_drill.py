@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from lurker_drill import HOME, front, summarize, waves
+from lurker_drill import HOME, TORCHES, front, summarize, waves
 
 
 class LurkerDrill(unittest.TestCase):
@@ -45,6 +45,23 @@ class LurkerDrill(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             front("stalkers", False, reserve=6)
+
+    def test_first_wave_can_leave_before_a_delayed_raid(self):
+        args = {"reserve": 4, "reserve_wave": 1, "raid_tick": 440, "field": TORCHES}
+        control = front("lings", False, **args)
+        trial = front("lings", False, raid=8, **args)
+        waves = trial["front"]
+        self.assertEqual(control["front"], waves[:2] + waves[3:])
+        self.assertEqual((waves[2]["tick"], waves[2]["count"]), (440, 8))
+        self.assertEqual(
+            [(w["tick"], w["count"]) for w in waves if w["ally"]],
+            [(40, 22), (144, 26), (248, 26), (40, 4)],
+        )
+        x, y = trial["home"]
+        self.assertEqual(
+            [(x + w["dx"], y + w["dy"]) for w in waves[:4]],
+            [(100, 63), (100, 62), (120, 155), (92, 61)],
+        )
 
     def test_multiple_spikes_share_one_frame_and_kill_credit_is_separate(self):
         match = {
