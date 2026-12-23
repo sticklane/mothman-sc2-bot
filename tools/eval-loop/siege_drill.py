@@ -127,6 +127,7 @@ def run(
     guards=None,
     race=None,
     recall=False,
+    reserve=False,
 ):
     level = resolve_map(arena, spec["map"])
     if sha256(level) != spec["map_sha256"]:
@@ -170,6 +171,7 @@ def run(
             waves=waves,
             recall=recall,
             shelter=name == "shelter",
+            reserve=name == "reserve",
             replay=out / f"{name}.SC2Replay",
         )
         if report["siege"]["home"] != spec["home"]:
@@ -178,7 +180,7 @@ def run(
         (out / f"{name}.json").write_text(json.dumps(report))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(arm, ("baseline", "shelter")))
+        list(pool.map(arm, ("baseline", "reserve" if reserve else "shelter")))
 
 
 def main():
@@ -198,6 +200,11 @@ def main():
     pair.add_argument("--limit", type=int)
     pair.add_argument("--offset", type=float, default=0.0)
     pair.add_argument("--guards", type=int, nargs=2, metavar=("KIND", "COUNT"))
+    pair.add_argument(
+        "--reserve",
+        action="store_true",
+        help="test keeping a home guard instead of shelter placement",
+    )
     pair.add_argument("--recall", action="store_true")
     pair.add_argument("--race", choices=["Terran", "Protoss", "Zerg"])
     args = parser.parse_args()
@@ -221,6 +228,7 @@ def main():
             guards=args.guards,
             race=args.race,
             recall=args.recall,
+            reserve=args.reserve,
         )
 
 

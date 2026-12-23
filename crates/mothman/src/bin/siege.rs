@@ -22,10 +22,15 @@ struct Setup {
     waves: Vec<Wave>,
     shelter: bool,
     recall: bool,
+    reserve: bool,
 }
 fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|s| s.starts_with('-')) || args.len() < 14 {
         return Err("siege requires a computer match and a study window".into());
+    }
+    let reserve = args.last().is_some_and(|v| v == "--reserve");
+    if reserve {
+        args.pop();
     }
     let recall = args.last().is_some_and(|v| v == "--recall");
     if recall {
@@ -37,7 +42,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     }
     let encoded = args.pop().ok_or("missing waves")?;
     if args.pop().as_deref() != Some("--waves") || encoded.len() > 16384 {
-        return Err("expected --waves JSON [--shelter] [--recall]".into());
+        return Err("expected --waves JSON [--shelter] [--recall] [--reserve]".into());
     }
     let waves: Vec<Wave> = serde_json::from_str(&encoded)?;
     let start = args
@@ -66,6 +71,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         waves,
         shelter,
         recall,
+        reserve,
     })
 }
 
@@ -77,51 +83,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         waves,
         shelter,
         recall,
+        reserve,
     } = parse(&mut args)?;
     let mut home = None;
     let mut count = 0;
-    let mut report = player::play(args, shelter, recall, |game, world, data| {
-        if world.tick == 0 {
-            home = world
-                .allies
-                .values()
-                .find(|u| matches!(u.kind, 18 | 59 | 86))
-                .map(|u| (u.x, u.y));
-        }
-        let (x, y) = home.ok_or("missing initial base")?;
-        let mut spawns = vec![];
-        for wave in waves.iter().filter(|w| w.tick == world.tick) {
-            if !data
-                .units
-                .get(&wave.kind)
-                .is_some_and(|k| !k.structure && k.ground_range > 0.)
-            {
-                return Err("expected a mobile ground attacker".into());
+    let mut report = player::play(
+        args,
+        player::Experiment {
+            shelter,
+            recall,
+            reserve,
+        },
+        |game, world, data| {
+            if world.tick == 0 {
+                home = world
+                    .allies
+                    .values()
+                    .find(|u| matches!(u.kind, 18 | 59 | 86))
+                    .map(|u| (u.x, u.y));
             }
-            let owner = if wave.ally {
-                game.player_id()
-            } else {
-                3 - game.player_id()
-            };
-            spawns.push(Spawn {
-                kind: wave.kind,
-                owner,
-                x: x + wave.dx as f32,
-                y: y + wave.dy as f32,
-                count: wave.count,
-            });
-        }
-        if !spawns.is_empty() {
-            game.spawn(&spawns)?;
-            count += spawns.len();
-        }
-        Ok(())
-    })?;
+            let (x, y) = home.ok_or("missing initial base")?;
+            let mut spawns = vec![];
+            for wave in waves.iter().filter(|w| w.tick == world.tick) {
+                if !data
+                    .units
+                    .get(&wave.kind)
+                    .is_some_and(|k| !k.structure && k.ground_range > 0.)
+                {
+                    return Err("expected a mobile ground attacker".into());
+                }
+                let owner = if wave.ally {
+                    game.player_id()
+                } else {
+                    3 - game.player_id()
+                };
+                spawns.push(Spawn {
+                    kind: wave.kind,
+                    owner,
+                    x: x + wave.dx as f32,
+                    y: y + wave.dy as f32,
+                    count: wave.count,
+                });
+            }
+            if !spawns.is_empty() {
+                game.spawn(&spawns)?;
+                count += spawns.len();
+            }
+            Ok(())
+        },
+    )?;
     if count != waves.len() {
         return Err("game ended before last wave".into());
     }
-    report["siege"] =
-        serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"home":home});
+    report["siege"] = serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"reserve":reserve,"home":home});
     println!("{report}");
     Ok(())
 }
@@ -144,7 +158,7 @@ mod tests {
         let mut both = args(row);
         both.extend(["--shelter".to_owned(), "--recall".to_owned()]);
         let setup = parse(&mut both).unwrap();
-        assert!(setup.shelter && setup.recall && setup.waves.len() == 1);
+        assert!(!setup.reserve && setup.shelter && setup.recall && setup.waves.len() == 1);
         for bad in [
             row.replace("800", "796"),
             row.replace("800", "802"),

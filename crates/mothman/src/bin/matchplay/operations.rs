@@ -17,6 +17,7 @@ use cohesion::Cohesion;
 pub(super) const ARMY: u32 = 2;
 const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
+const HOME_RADIUS: f32 = 14.5;
 const ARRIVAL_RADIUS: f32 = 4.0;
 type Point = (f32, f32);
 
@@ -29,6 +30,8 @@ struct Structure {
 #[derive(Default)]
 pub struct Operations {
     pub(super) recall: bool,
+    pub(super) reserve: bool,
+    guards: std::collections::BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
     home: Option<Point>,
@@ -110,7 +113,7 @@ impl Operations {
                         !building.flying
                             && building.health > 0.0
                             && data.units.get(&building.kind).is_some_and(|b| b.structure)
-                            && distance(base, xy(building)) <= 14.5
+                            && distance(base, xy(building)) <= HOME_RADIUS
                             && distance(xy(building), xy(enemy))
                                 <= kind.ground_range + enemy.radius + building.radius
                     })
@@ -146,6 +149,33 @@ impl Operations {
             .collect();
         attack_route(external, goal, tags);
         true
+    }
+
+    /// Keep a local group on duty before assigning outbound routes. Existing
+    /// orders and local combat still belong to the regular tactical controller.
+    fn hold_reserve(&mut self, force: &mut Vec<&Unit>, data: &UnitData) {
+        let Some(home) = self.home else { return };
+        self.guards
+            .retain(|tag| force.binary_search_by_key(tag, |u| u.tag).is_ok());
+        let mut held = force
+            .iter()
+            .filter(|u| self.guards.contains(&u.tag))
+            .map(|u| data.units[&u.kind].food_required)
+            .sum::<f32>();
+        for unit in force.iter() {
+            if held >= DEPARTURE_SUPPLY {
+                break;
+            }
+            let supply = data.units[&unit.kind].food_required;
+            if supply > 0.0
+                && unit.orders.is_empty()
+                && distance(home, xy(unit)) <= HOME_RADIUS
+                && self.guards.insert(unit.tag)
+            {
+                held += supply;
+            }
+        }
+        force.retain(|u| !self.guards.contains(&u.tag));
     }
 
     pub fn with_cohesion(enabled: bool) -> Self {
@@ -203,10 +233,6 @@ impl Operations {
             return groups;
         }
 
-        let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
-        let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
-        let ground_force = force.iter().any(|u| !u.flying);
-        let origin = self.home.unwrap_or_else(|| xy(force[0]));
         let visible: Vec<_> = world
             .enemies
             .values()
@@ -218,6 +244,16 @@ impl Operations {
         {
             return groups;
         }
+        if self.reserve {
+            self.hold_reserve(&mut force, data);
+            if force.is_empty() {
+                return groups;
+            }
+        }
+        let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
+        let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
+        let ground_force = force.iter().any(|u| !u.flying);
+        let origin = self.home.unwrap_or_else(|| xy(force[0]));
         let target = self
             .structures
             .iter()
@@ -518,6 +554,42 @@ mod tests {
         orders.clear();
         ops.plan(&world, &data, &map, &army, &mut orders);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn guards_stay_in_local_control_and_only_the_remainder_departs() {
+        let (mut world, data, map) = fixture();
+        let mut ops = Operations {
+            reserve: true,
+            recall: true,
+            ..Operations::default()
+        };
+        let mut orders = Vec::new();
+        let army = [2, 3, 4, 5, 6];
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+        world.allies.insert(6, unit(6, 48, 2., 6.));
+        let groups = ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(groups[0].tags, army);
+        assert_eq!(orders[0].tags, [6]);
+        orders.clear();
+        world.allies.remove(&2);
+        world.allies.get_mut(&6).unwrap().orders.push(Order {
+            ability: ATTACK,
+            point: Some((14., 14.)),
+            target: 0,
+        });
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+        assert_eq!(ops.guards.len(), 3);
+        assert!(!ops.guards.contains(&6));
+        world.allies.insert(7, unit(7, 48, 2., 4.));
+        ops.plan(&world, &data, &map, &[3, 4, 5, 6, 7], &mut orders);
+        assert!(orders.is_empty());
+        assert!(ops.guards.contains(&7));
+        world.enemies.insert(10, unit(10, 48, 6., 1.));
+        ops.plan(&world, &data, &map, &[3, 4, 5, 6, 7], &mut orders);
+        assert_eq!(orders[0].tags, [5]);
     }
 
     #[test]

@@ -128,6 +128,7 @@ class SiegeDrill(unittest.TestCase):
         )
         for name, switches, expected_recall in (
             ("default", {}, False),
+            ("holding", {"reserve": True, "recall": True}, True),
             (
                 "selected",
                 {
@@ -154,13 +155,16 @@ class SiegeDrill(unittest.TestCase):
                 run_match.side_effect = report
                 out = self.arena / name
                 run(spec, self.binary, self.arena, out, **switches)
+                experiment = "reserve" if switches.get("reserve") else "shelter"
                 calls = {
-                    call.kwargs["shelter"]: call for call in run_match.call_args_list
+                    call.kwargs[experiment]: call for call in run_match.call_args_list
                 }
                 self.assertEqual(run_match.call_count, 2)
                 self.assertEqual(set(calls), {False, True})
-                for shelter_flag, arm in ((False, "baseline"), (True, "shelter")):
-                    args, kwargs = calls[shelter_flag]
+                for flag, arm in ((False, "baseline"), (True, experiment)):
+                    args, kwargs = calls[flag]
+                    self.assertIs(kwargs["reserve"], arm == "reserve")
+                    self.assertIs(kwargs["shelter"], arm == "shelter")
                     self.assertEqual(
                         args,
                         (

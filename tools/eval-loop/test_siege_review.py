@@ -15,7 +15,104 @@ def frame(tick, commands=None):
     }
 
 
+def attack(tags, *, x=30, queue="false", code=1):
+    return {
+        "source": 2,
+        "ability": 23,
+        "tags": tags,
+        "target": None,
+        "code": code,
+        "action": (
+            f"UnitCommand {{ ability: 23, target: Point {{ x: {x}, y: 5 }}, "
+            f"tags: {tags}, queue: {queue} }}"
+        ),
+    }
+
+
 class SiegeReview(unittest.TestCase):
+    def test_reserve_comparison_accepts_pre_wave_reduction_without_unit_samples(self):
+        common = {
+            "map": "Map",
+            "map_sha256": "map",
+            "binary_sha256": "binary",
+            "seed": 42,
+            "player_id": 1,
+            "end_tick": 16,
+            "loop_limit": 16,
+            "result": "Limit",
+        }
+        siege = {
+            "home": [1.5, 1.5],
+            "waves": [{"tick": 12}],
+            "shelter": True,
+            "recall": True,
+        }
+        runs = []
+        for enabled, tags in ((False, [10, 20]), (True, [20])):
+            frames = [frame(t) for t in (0, 4, 8, 12, 16)]
+            frames[1]["commands"] = [attack(tags)]
+            del frames[0]["units"], frames[1]["units"]
+            runs.append(
+                dict(
+                    common,
+                    siege=dict(siege, reserve=enabled),
+                    study={
+                        "start": 8,
+                        "frames": frames,
+                    },
+                )
+            )
+        game = {
+            "patch": "4",
+            "build": 1,
+            "map": "Map",
+            "speed": 1,
+            "bases": {"1": ["T", 1, 1]},
+            "result": [0, 0],
+            "kills": [],
+        }
+        with (
+            patch("siege_review.replay", return_value=game),
+            patch("siege_review.end_state"),
+        ):
+            result = compare(*runs, reserve=True)
+            self.assertEqual(result["change"]["tick"], 4)
+            self.assertEqual(result["change"]["reserve"], [attack([20])])
+            self.assertTrue(result["shelter"])
+            self.assertTrue(result["recall"])
+            runs[1]["siege"]["shelter"] = False
+            with self.assertRaisesRegex(ValueError, "shelter"):
+                compare(*runs, reserve=True)
+
+    def test_reserve_removes_orders_but_rejects_additions_and_local_attacks(self):
+        command = attack([10, 20])
+        other = {"source": None, "ability": None, "tags": [], "target": None, "code": 1}
+
+        def change(before, after):
+            return first_change(
+                {4: frame(4, before)},
+                {4: frame(4, after)},
+                8,
+                4,
+                reserve=True,
+                home=(0.0, 0.0),
+            )
+
+        self.assertEqual(change([command, other], [other])["reserve"], [])
+        for before, after in (
+            ([command], [attack([10, 30])]),
+            ([command], [attack([10], x=40)]),
+            ([attack([10], x=1)], []),
+            ([attack([10], queue="true")], []),
+            ([attack([10], code=5)], []),
+            ([other, command], []),
+        ):
+            with (
+                self.subTest(before=before, after=after),
+                self.assertRaisesRegex(ValueError, "outbound"),
+            ):
+                change(before, after)
+
     def test_recall_must_match_and_older_records_default_to_off(self):
         siege = {"home": [1.5, 1.5], "waves": [{"tick": 4}]}
         common = {

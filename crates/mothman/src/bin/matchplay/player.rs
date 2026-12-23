@@ -110,10 +110,20 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
         .ok_or("no starting hall")
 }
 
+#[derive(Default)]
+pub struct Experiment {
+    pub shelter: bool,
+    pub recall: bool,
+    pub reserve: bool,
+}
+
 pub fn play(
     args: Vec<String>,
-    shelter: bool,
-    recall: bool,
+    Experiment {
+        shelter,
+        recall,
+        reserve,
+    }: Experiment,
     mut setup: impl FnMut(&mut LocalGame, &World, &UnitData) -> Result<(), Box<dyn Error>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let launch::Launch {
@@ -145,6 +155,7 @@ pub fn play(
     let (map, data) = game.load()?;
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.recall = recall;
+    operations.reserve = reserve;
     let mut planner = natural::Planner::new(neural)?;
     let mut starting_base = None;
     let mut expansion_base = None;

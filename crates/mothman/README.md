@@ -310,6 +310,21 @@ The review checks the first changed command, observations and casualties.
 Check the last common clock, remaining town hall health and worker count,
 then follow survivors through the next exchange. A limit is inconclusive.
 
+To separate the effect of a standing guard from a mid-fight recall, run
+the same drill with the following switches. Both arms enable recall and
+use ordinary placement. The second arm withholds one departure group's
+worth of supply from outbound routes. The army controller retains these
+units for local combat. The first command difference can precede the
+attack, so the review checks for a reduced outbound order and identical
+observations through that order. Compare the forces present at contact.
+
+```bash
+python3 -B tools/eval-loop/siege_drill.py run "$RUN/waves.json" \
+    "$RUN/siege" "$RUN/home" --limit 11648 --recall --reserve
+python3 -B tools/eval-loop/siege_review.py --reserve \
+    "$RUN/home/baseline.json" "$RUN/home/reserve.json"
+```
+
 ### Check an experimental native package
 
 ```bash
