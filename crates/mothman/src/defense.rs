@@ -129,6 +129,17 @@ pub(crate) fn plan_frame(
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
+    plan_orders(frame, None, data, map, tags, directive)
+}
+
+pub(crate) fn plan_orders(
+    frame: &FramePerception<'_>,
+    queued: Option<&std::collections::HashSet<u64>>,
+    data: &UnitData,
+    map: &MapInfo,
+    tags: &[u64],
+    directive: Directive,
+) -> Vec<Proposal> {
     let world = frame.world;
     let mut proposals = Vec::new();
     let mut shooters = Vec::new();
@@ -193,6 +204,21 @@ pub(crate) fn plan_frame(
             // The operation verified the active attack. Hazard movement
             // above still takes precedence, including during a reload.
             continue;
+        } else if directive == Directive::Hold
+            && unit.orders.len() > 1
+            && queued.is_some_and(|q| q.contains(&tag))
+        {
+            // Keep a confirmed follow-up through both reload and re-aim.
+            continue;
+        } else if directive == Directive::Hold
+            && !unit.flying
+            && unit.cooldown > 0.
+            && unit.cooldown <= READY_COOLDOWN
+            && matches!(unit.orders.as_slice(), [o] if o.ability == MOVE
+                && o.point.is_some_and(|(x,y)| distance_sq(xy(unit), (x.into(), y.into())) <= (2. * STRIDE).powi(2)))
+        {
+            // Do not cut a retreat short to pre-aim a weapon that cannot fire yet.
+            continue;
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));
         } else if matches!(unit.kind, 74 | 83 | 311)
@@ -207,6 +233,7 @@ pub(crate) fn plan_frame(
         {
             reloaders.push(unit);
         } else if directive == Directive::Hold
+            && spacing::available(unit, queued.is_none_or(|tags| tags.contains(&unit.tag)))
             && let Some(step) = spacing::kite(frame, data, map, unit, &enemies, &hazards)
         {
             proposals.push(step);
@@ -1403,9 +1430,8 @@ mod assault_tests {
             let unit = world.allies.get_mut(&1).unwrap();
             unit.kind = kind;
             unit.cooldown = 12.;
+            // Make space on the first reload, before taking any damage.
             unit.health_max = unit.health;
-            assert!(super::plan(&world, &data, &terrain(true), &[1]).is_empty());
-            world.allies.get_mut(&1).unwrap().health -= 8.;
             let moves = super::plan(&world, &data, &terrain(true), &[1]);
             assert_eq!(moves.len(), 1);
             assert_eq!(moves[0].order.ability, MOVE);
@@ -1414,9 +1440,13 @@ mod assault_tests {
             assert!(super::plan(&world, &data, &terrain(false), &[1]).is_empty());
 
             let unit = world.allies.get_mut(&1).unwrap();
+            unit.cooldown = 3.;
+            unit.x = 3.;
+            unit.orders = vec![moves[0].order.clone()];
+            assert!(super::plan(&world, &data, &terrain(true), &[1]).is_empty());
+            let unit = world.allies.get_mut(&1).unwrap();
             unit.cooldown = 0.;
             unit.x = 2.5;
-            unit.orders = vec![moves[0].order.clone()];
             let fire = super::plan(&world, &data, &terrain(true), &[1]);
             assert_eq!(fire[0].order.target, 3);
             assert_eq!(fire[0].intent, Intent::ReadyShot);
@@ -1452,6 +1482,57 @@ mod assault_tests {
     }
 
     #[test]
+    fn only_resume_auto_attacks_with_a_local_return_or_an_attack_move() {
+        let (mut w, mut d) = reloading_pair();
+        w.enemies.remove(&4);
+        d.units.get_mut(&48).unwrap().movement_speed = 2.;
+        d.units.get_mut(&74).unwrap().ground_range = 1.;
+        d.units.get_mut(&74).unwrap().movement_speed = 2.;
+        let u = w.allies.get_mut(&1).unwrap();
+        u.cooldown = 12.;
+        u.radius = 0.375;
+        u.orders.push(Order {
+            ability: MOVE,
+            point: Some((4.56, 4.)),
+            target: 0,
+        });
+        let steps = |w: &World, queued| {
+            let tags = if queued {
+                [1].into_iter().collect()
+            } else {
+                Default::default()
+            };
+            plan_orders(
+                &FramePerception::new(w),
+                Some(&tags),
+                &d,
+                &terrain(true),
+                &[1],
+                Directive::Hold,
+            )
+        };
+        assert!(plan(&w, &d, &terrain(true), &[1]).is_empty());
+        assert_eq!(steps(&w, false)[0].order.ability, MOVE);
+        assert!(steps(&w, true).is_empty());
+        w.allies.get_mut(&1).unwrap().orders[1].point = Some((9., 4.));
+        assert!(steps(&w, false).is_empty());
+        w.allies.get_mut(&1).unwrap().orders[1].ability = ATTACK;
+        assert_eq!(steps(&w, false)[0].order.ability, MOVE);
+        assert!(steps(&w, true).is_empty());
+        w.allies.get_mut(&1).unwrap().orders.push(Order::default());
+        assert!(steps(&w, false).is_empty());
+
+        // A real queue is also protected on the frame when a ready
+        // weapon would otherwise be redirected to the nearest threat.
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.cooldown = 0.;
+        actor.orders.pop();
+        actor.orders[0].target = 4;
+        assert!(steps(&w, true).is_empty());
+        assert_eq!(steps(&w, false)[0].order.target, 3);
+    }
+
+    #[test]
     fn spacing_respects_orders_speed_and_crossfire() {
         let (mut w, mut d) = reloading_pair();
         d.units.get_mut(&48).unwrap().movement_speed = 2.;
@@ -1464,6 +1545,9 @@ mod assault_tests {
         let orders = |w: &World, d: &UnitData| super::plan(w, d, &terrain(true), &[1]);
         assert_eq!(orders(&w, &d)[0].order.ability, MOVE);
         w.enemies.get_mut(&3).unwrap().x = 7.;
+        assert_eq!(orders(&w, &d)[0].order.ability, MOVE);
+        // No room for a step while keeping the target in reach.
+        w.enemies.get_mut(&3).unwrap().x = 9.;
         assert!(orders(&w, &d).is_empty());
         w.enemies.get_mut(&3).unwrap().x = 6.;
         w.allies.get_mut(&1).unwrap().orders[0].target = 4;

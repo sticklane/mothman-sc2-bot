@@ -12,6 +12,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 CONTRACTS = (
     (
         "defense/spacing.rs",
+        "may_resume",
+        "(not protected && attack_move) || (not protected && at_origin)",
+    ),
+    (
+        "defense/spacing.rs",
         "can_kite",
         "not (not longer_reach || not keeps_pace || busy || not reloading)",
     ),

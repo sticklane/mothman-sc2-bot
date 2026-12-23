@@ -992,13 +992,25 @@ python3 -B tools/eval-loop/native_standings.py --summary "$SUMMARY" \
 
 ### Measure movement between shots
 
-When a ground shooter has taken damage and is reloading, the default
-defense policy checks the nearest armed mobile opponent in reach.
-The shooter must outrange it, keep pace and risk being hit before
-the reload finishes. A different attack target, an unrelated order
-or queued work prevents the step. If nearby weapons can finish the
-target before the shooter falls, the shooter holds its position.
-This estimate assumes sustained fire using the observed weapon types
+During a reload, a ground shooter holding a position can step away
+from the nearest armed mobile opponent before taking damage. It needs
+longer range, enough speed to keep pace and enough room to move at
+least its radius without losing the next shot. A short move already
+in progress gets the remainder of the reload before the next attack.
+If nearby weapons can finish the target before the shooter falls,
+the shooter holds its position.
+
+An automatic attack in SC2 can leave two observed orders even when
+the bot sent no queue. The runtime records accepted appends per unit
+until a new primary command succeeds or the unit dies. On defense,
+an explicit follow-up protects the queue through reloading and aiming.
+An immediate hazard can still interrupt. Without a known append,
+a local attack can interrupt an attack-move or leave a return point
+within one body diameter. Longer queues, other targets, distant moves
+and casts still block the step. Without dispatch history all second
+orders block the step. Rattle checks the permission in `may_resume`.
+
+The exchange estimate assumes sustained fire using the observed weapon types
 and excludes distant reinforcements. Unknown damage leaves the range,
 movement and safety checks in control.
 
@@ -1035,6 +1047,14 @@ minerals collected. Check the supply and worker snapshots when a surviving
 unit could prevent another worker from starting. Cooldown rises approximate
 shots by the original squad. A move during reload can have other causes. Unit values estimate resource losses.
 Repeat both arms because identical seeds can give different fights.
+
+For each squad fight, compare `first_front_exchange.kill_after` with
+`loss_after`. Both count loops from squad spawn. Equal values mean a
+simultaneous trade. A null value means no such death was observed.
+At home, `defense.first_worker_targets` counts how many workers were
+assigned to each target on the first accepted defense attack frame.
+For example, [3, 3] means a split across two targets. An empty list
+means no attack, and null means the target was unavailable.
 
 For each death in the replay, `exchanges` shows the last observation
 strictly before it, up to four loops earlier. Compare enemy health

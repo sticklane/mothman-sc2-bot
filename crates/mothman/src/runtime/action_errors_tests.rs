@@ -237,3 +237,33 @@ fn queued_attempts_observed_orders_and_incomplete_errors_preserve_history() {
     step(&mut runtime, &later, &[]).unwrap();
     assert!(runtime.last_primary(2).is_some());
 }
+
+#[test]
+fn only_accepted_appends_protect_a_follow_up_until_the_next_primary() {
+    let mut rt = runtime();
+    let commands = [
+        candidate(23, 50, &[1, 2], Intent::Routine),
+        candidate(16, 60, &[1], Intent::Queue),
+    ];
+    let w = world(4);
+    let batch = rt
+        .step(FrameInput {
+            world: &w,
+            data: &UnitData::default(),
+            map: &map(),
+            groups: &[],
+            external: &commands,
+            camera: None,
+            request_id: 4,
+        })
+        .unwrap();
+    assert_eq!(batch.actions().len(), 2);
+    assert!(rt.queued.is_empty());
+    rt.acknowledge(&[0x5a, 4, 8, 1, 8, 9, 0x88, 6, 4]).unwrap();
+    assert!(rt.queued.is_empty());
+    step(&mut rt, &world(24), &commands).unwrap();
+    assert_eq!(rt.queued, HashSet::from([1]));
+    assert_eq!(rt.last_primary(1).unwrap().ability, 23);
+    step(&mut rt, &world(44), &commands[..1]).unwrap();
+    assert!(rt.queued.is_empty());
+}

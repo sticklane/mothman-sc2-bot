@@ -5,6 +5,28 @@ pub fn can_kite(longer_reach: bool, keeps_pace: bool, busy: bool, reloading: boo
     reloading && !busy && longer_reach && keeps_pace
 }
 
+/// A local auto-attack can leave its point order behind it. Only allow the
+/// return to the same footprint or resuming an attack-move. Without dispatch
+/// history, treat any second order as intentional.
+pub(super) fn available(unit: &Unit, protected: bool) -> bool {
+    let [_, tail] = unit.orders.as_slice() else {
+        return unit.orders.len() < 2;
+    };
+    let Some((x, y)) = tail.point else {
+        return false;
+    };
+    let nearby = distance_sq(xy(unit), (x.into(), y.into())) <= f64::from(2. * unit.radius).powi(2);
+    may_resume(
+        protected,
+        matches!(tail.ability, ATTACK | 3674),
+        tail.ability == MOVE && nearby,
+    )
+}
+
+pub fn may_resume(protected: bool, attack_move: bool, at_origin: bool) -> bool {
+    !protected && (attack_move || at_origin)
+}
+
 pub(super) fn kite(
     frame: &FramePerception<'_>,
     data: &UnitData,
@@ -14,9 +36,6 @@ pub(super) fn kite(
     hazards: &[Hazard],
 ) -> Option<Proposal> {
     let kind = &data.units[&unit.kind];
-    if unit.health >= unit.health_max && unit.shield >= unit.shield_max {
-        return None;
-    }
     if unit.flying || kind.movement_speed <= 0. || kind.ground_range <= 0. {
         return None;
     }
@@ -37,11 +56,10 @@ pub(super) fn kite(
         })
         .min_by(|a, b| by_distance(start, a, b))?;
     let foe = &data.units[&target.kind];
-    let busy = unit.orders.len() > 1
-        || unit
-            .orders
-            .first()
-            .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag);
+    let busy = unit
+        .orders
+        .first()
+        .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag);
     if !can_kite(
         kind.ground_range > foe.ground_range,
         kind.movement_speed >= foe.movement_speed,
@@ -55,12 +73,6 @@ pub(super) fn kite(
     // Keep the current target in range even if it stops advancing.
     let reach = f64::from(kind.ground_range + unit.radius + target.radius);
     let separation = distance_sq(start, xy(target)).sqrt();
-    // Only spend a command on a shooter the pursuer could hit this cycle.
-    let danger =
-        foe.ground_range + unit.radius + target.radius + foe.movement_speed * unit.cooldown / 16.;
-    if separation > f64::from(danger) {
-        return None;
-    }
     if finish_first(frame, data, unit, target, enemies) == Some(true) {
         return None;
     }

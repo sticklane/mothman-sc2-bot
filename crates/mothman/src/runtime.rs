@@ -1,7 +1,7 @@
 //! Connect assigned defenses and external proposals to the SC2 command scheduler.
 
 use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
-use crate::arbitration::Intent;
+use crate::arbitration::{Decision, Intent};
 use crate::defense;
 use crate::scheduler::{
     Batch, Candidate, Caps, CommandTrace, OmissionReason, ScheduleError, Scheduler, TagOmission,
@@ -93,13 +93,16 @@ pub struct Runtime {
     pending: Option<Pending>,
     last_request_id: Option<u32>,
     primary: HashMap<u64, Primary>,
+    // SC2 may insert an attack before the original point order. Track actual
+    // accepted appends separately so an acquisition never looks like our queue.
+    queued: HashSet<u64>,
     // An absent loop means the same ability was dispatched more than once for this tag.
     attempts: HashMap<u64, HashMap<u32, Option<u32>>>,
 }
 
 struct Pending {
     id: u32,
-    primary: Vec<Option<(Vec<u64>, Primary)>>,
+    commands: Vec<Option<(Vec<u64>, Primary, Decision)>>,
 }
 
 impl Runtime {
@@ -109,6 +112,7 @@ impl Runtime {
             pending: None,
             last_request_id: None,
             primary: HashMap::new(),
+            queued: HashSet::new(),
             attempts: HashMap::new(),
         })
     }
@@ -186,7 +190,13 @@ impl Runtime {
             .map(|(&tag, _)| tag)
             .collect();
         let mut prefiltered = Vec::new();
-        let candidates = proposals::<TRACE>(&input, directives, &controlled, &mut prefiltered)?;
+        let candidates = proposals::<TRACE>(
+            &input,
+            &self.queued,
+            directives,
+            &controlled,
+            &mut prefiltered,
+        )?;
         let recovering_tags = candidates
             .iter()
             .filter(|candidate| candidate.intent == Intent::Routine)
@@ -231,6 +241,7 @@ impl Runtime {
         for &tag in &world.dead_units {
             self.primary.remove(&tag);
             self.attempts.remove(&tag);
+            self.queued.remove(&tag);
         }
         for action in batch.actions() {
             if let Action::UnitCommand { ability, tags, .. } = action {
@@ -245,7 +256,7 @@ impl Runtime {
             }
         }
         if !batch.actions().is_empty() {
-            let primary = batch
+            let commands = batch
                 .actions()
                 .iter()
                 .zip(batch.origins())
@@ -255,7 +266,7 @@ impl Runtime {
                             ability,
                             target,
                             tags,
-                            queue: false,
+                            queue,
                         },
                         Some(origin),
                     ) => Some((
@@ -266,13 +277,18 @@ impl Runtime {
                             ability: *ability,
                             target: *target,
                         },
+                        if *queue {
+                            Decision::Append
+                        } else {
+                            Decision::Issue
+                        },
                     )),
                     _ => None,
                 })
                 .collect();
             self.pending = Some(Pending {
                 id: request_id,
-                primary,
+                commands,
             });
             self.last_request_id = Some(request_id);
         }
@@ -286,15 +302,20 @@ impl Runtime {
             .pending
             .as_ref()
             .ok_or(RuntimeError::NoPendingRequest)?;
-        let ack = ActionAck::decode(bytes, Some(pending.id), pending.primary.len())
+        let ack = ActionAck::decode(bytes, Some(pending.id), pending.commands.len())
             .map_err(RuntimeError::Acknowledgement)?;
         if let Some(pending) = self.pending.take() {
-            for (primary, result) in pending.primary.into_iter().zip(&ack.results) {
-                if let Some((tags, primary)) = primary
-                    && crate::arbitration::Decision::Issue.replaces(result.accepted())
-                {
-                    self.primary
-                        .extend(tags.into_iter().map(|tag| (tag, primary)));
+            for (command, result) in pending.commands.into_iter().zip(&ack.results) {
+                let Some((tags, primary, decision)) = command else {
+                    continue;
+                };
+                if decision.replaces(result.accepted()) {
+                    for tag in tags {
+                        self.queued.remove(&tag);
+                        self.primary.insert(tag, primary);
+                    }
+                } else if decision == Decision::Append && result.accepted() {
+                    self.queued.extend(tags);
                 }
             }
         }
@@ -356,6 +377,7 @@ impl Runtime {
 
 fn proposals<const TRACE: bool>(
     input: &FrameInput<'_>,
+    queued: &HashSet<u64>,
     directives: &[(u32, defense::Directive)],
     controlled: &HashSet<u64>,
     prefiltered: &mut Vec<CommandTrace>,
@@ -394,8 +416,9 @@ fn proposals<const TRACE: bool>(
             continue;
         }
         candidates.extend(
-            defense::plan_frame(
+            defense::plan_orders(
                 &frame,
+                Some(queued),
                 data,
                 map,
                 &tags,

@@ -5,6 +5,7 @@ from reload_drill import (
     cycles,
     defense,
     exchanges,
+    first_front_exchange,
     host_race,
     raid_window,
     scenario,
@@ -153,6 +154,39 @@ class ReloadDrillTest(unittest.TestCase):
         )
         self.assertEqual(
             defense(arrivals, spec)["initial_worker_distances"], [1.0, 5.0]
+        )
+
+    def test_worker_targets_distinguish_split_fire_from_missing_orders(self):
+        spec = scenario("lings-nw")
+        samples = [sample(tick, 0) for tick in range(0, 116, 4)]
+        row = samples[25]
+        row["units"] = [[t, True, 105, *spec["home"], 35, 0] for t in range(11, 17)]
+        self.assertEqual(defense(samples, spec)["first_worker_targets"], [])
+        row["commands"] = [command(23, 1, source=7)]
+        self.assertIsNone(defense(samples, spec)["first_worker_targets"])
+        row["commands"] = [
+            command(23, 1, 2, source=7) | {"target": 11},
+            command(23, 3, source=7) | {"target": 12},
+            command(23, 4, source=7) | {"target": 11},
+            command(23, 5, source=7, code=3),
+            command(23, 6),
+        ]
+        samples[26]["commands"] = [command(23, 7, source=7)]
+        self.assertEqual(defense(samples, spec)["first_worker_targets"], [3, 1])
+
+    def test_front_deaths_exclude_home_and_preserve_ties_and_survivors(self):
+        rows = [
+            {"location": "home", "tick": 41, "lost_by": "own"},
+            {"location": "front", "tick": 39, "lost_by": "own"},
+            {"location": "front", "tick": 81, "lost_by": "enemy"},
+            {"location": "front", "tick": 80, "lost_by": "enemy"},
+        ]
+        self.assertEqual(
+            first_front_exchange(rows, 40), {"loss_after": None, "kill_after": 40}
+        )
+        rows.append({"location": "front", "tick": 80, "lost_by": "own"})
+        self.assertEqual(
+            first_front_exchange(rows, 40), {"loss_after": 40, "kill_after": 40}
         )
 
     def test_late_reserve_attack_does_not_change_the_comparison_window(self):

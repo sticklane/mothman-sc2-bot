@@ -304,6 +304,32 @@ def worker_reloads(samples):
     return moves
 
 
+def first_front_exchange(rows, start):
+    """Report replay deaths relative to squad spawn, including simultaneous deaths."""
+    times = {"own": None, "enemy": None}
+    for row in rows:
+        if row["location"] != "front" or row["tick"] < start:
+            continue
+        elapsed = row["tick"] - start
+        side = row["lost_by"]
+        if times[side] is None or elapsed < times[side]:
+            times[side] = elapsed
+    return {"loss_after": times["own"], "kill_after": times["enemy"]}
+
+
+def first_worker_targets(support, tick):
+    """Number assigned per target at the first accepted defense attack."""
+    if tick is None:
+        return []
+    counts = Counter()
+    for t, command in support:
+        if t == tick and command["ability"] == 23:
+            if not command.get("target"):
+                return None
+            counts[command["target"]] += len(command["tags"])
+    return sorted(counts.values(), reverse=True)
+
+
 def defense(samples, spec):
     wave = spec["front"][-1]
     index = wave["tick"] // 4 + 1
@@ -325,11 +351,13 @@ def defense(samples, spec):
         for c in f["commands"]
         if c["source"] == 7 and c["code"] == 1
     ]
+    first = next((t for t, c in support if c["ability"] == 23), None)
     return {
         "contact": samples[index]["tick"],
         "initial_worker_distances": gaps,
         "worker_reloads": worker_reloads(samples[index:]),
-        "first_attack": next((t for t, c in support if c["ability"] == 23), None),
+        "first_attack": first,
+        "first_worker_targets": first_worker_targets(support, first),
         "workers_sent": len(
             {tag for _, c in support if c["ability"] == 23 for tag in c["tags"]}
         ),
@@ -433,12 +461,14 @@ def review(path, limit=480, start=40, *, track_build=False):
         ):
             raise ValueError("reserve fired inside the comparison window")
         metrics["window"] = window
+    rows = exchanges(samples, game["kills"], spec, side)
     if not supply and name not in HOME and name != "reserve":
+        metrics["first_front_exchange"] = first_front_exchange(rows, start)
         metrics.update(cycles(samples[index:], kind, squad))
     return metrics | {
         "start": start,
         "locations": by_location(game["kills"], spec, side),
-        "exchanges": exchanges(samples, game["kills"], spec, side),
+        "exchanges": rows,
         "own": score(game["kills"], side),
         "enemy": score(game["kills"], 3 - side),
         "events": host["stats"]["charged_events"],
