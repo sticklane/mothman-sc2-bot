@@ -47,6 +47,32 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_support_wait_archive_reports_the_flag_only_when_enabled(self):
+        host, guest = reports()
+        guest.update(requested="Zerg", race="Zerg", wait_for_support=True)
+        policy = {"gas": True, "expand": False, "wait_for_support": True}
+
+        def check(binding):
+            return validate(
+                lines(host, guest),
+                "Terran",
+                "Zerg",
+                CAPS,
+                1024,
+                OPTIONS,
+                guest_archive_policy=binding,
+            )
+
+        check(policy)
+        with self.assertRaisesRegex(ValueError, "requested support wait"):
+            check({"gas": True, "expand": False})
+        guest["wait_for_support"] = False
+        with self.assertRaisesRegex(ValueError, "join report"):
+            check(policy)
+        del guest["wait_for_support"]
+        with self.assertRaisesRegex(ValueError, "join report"):
+            check(policy)
+
     def test_support_tech_archive_reports_stats_after_a_random_zerg_draw(self):
         host, guest = reports()
         guest.update(requested="Random", race="Zerg", support_tech={})

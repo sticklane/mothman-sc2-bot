@@ -52,14 +52,14 @@ class StageComparisonTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.stage_native(self.slots)
 
-    def stage_native(self, destination, *, support_tech=False):
+    def stage_native(self, destination, **options):
         with (
             patch.object(native_archive, "load_binary", side_effect=Path.read_bytes),
             patch.object(
                 native_archive, "load_caps", return_value=("pro", ("540", "260", "900"))
             ),
         ):
-            stage_native_v1.stage(self.binary, destination, support_tech=support_tech)
+            stage_native_v1.stage(self.binary, destination, **options)
 
     def test_stages_matched_v1_and_v2_packages_and_map(self):
         output = stage_comparison.stage(
@@ -141,6 +141,33 @@ class StageComparisonTests(unittest.TestCase):
             (self.slots / "Mothman-Z.zip").read_bytes(),
             (experimental / "Mothman-Z.zip").read_bytes(),
         )
+
+    def test_support_wait_applies_to_all_races_independently_of_support_tech(self):
+        for tech in (False, True):
+            with self.subTest(support_tech=tech):
+                staged = self.slots.with_name(f"wait-{tech}")
+                destination = self.destination.with_name(f"compare-wait-{tech}")
+                self.stage_native(staged, support_tech=tech, wait_for_support=True)
+                with self.assertRaisesRegex(ValueError, "manifest does not match"):
+                    stage_comparison.stage(
+                        staged, destination, self.reference, self.map, support_tech=tech
+                    )
+                output = stage_comparison.stage(
+                    staged,
+                    destination,
+                    self.reference,
+                    self.map,
+                    support_tech=tech,
+                    wait_for_support=True,
+                )
+                for name, slot in json.loads(output.read_bytes())["slots"].items():
+                    policy = slot["rust_dry_run"]["policy"]
+                    self.assertIs(policy["wait_for_support"], True)
+                    self.assertEqual(
+                        "support_tech" in policy, tech and name != "Mothman-Z"
+                    )
+                    with zipfile.ZipFile(destination / slot["rust_archive"]) as archive:
+                        self.assertIn(b" --wait-for-support", archive.read(name))
 
     def test_rejects_mismatched_source_or_rebuilt_release_md5(self):
         original = json.loads(self.reference.read_bytes())

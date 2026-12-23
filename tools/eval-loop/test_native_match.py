@@ -126,6 +126,27 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "boolean"):
                 run_match(*self.arguments(), mineral_support=1)
 
+    def test_departure_requires_gas_and_matching_report(self):
+        with patch("native_match.subprocess.run") as launch:
+            with self.assertRaisesRegex(ValueError, "standard gas"):
+                run_match(*self.arguments(), wait_for_support=True)
+            launch.assert_not_called()
+            launch.return_value = self.response(
+                gas=True, support_tech={}, wait_for_support=True
+            )
+            run_match(
+                *self.arguments(), gas=True, support_tech=True, wait_for_support=True
+            )
+            self.assertEqual(
+                launch.call_args.args[0][-3:],
+                ["--gas", "--support-tech", "--wait-for-support"],
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected wait_for_support"):
+                run_match(*self.arguments(), gas=True, support_tech=True)
+            launch.return_value = self.response(gas=True)
+            with self.assertRaisesRegex(ValueError, "requested settings"):
+                run_match(*self.arguments(), gas=True, wait_for_support=True)
+
     def test_support_tech_requires_gas_and_an_opt_in_report_object(self):
         with patch("native_match.subprocess.run") as launch:
             with self.assertRaisesRegex(ValueError, "requires --gas"):

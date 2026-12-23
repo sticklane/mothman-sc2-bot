@@ -154,6 +154,7 @@ def run_match(
     shadow_book=None,
     book_gas=None,
     support_tech=False,
+    wait_for_support=False,
 ):
     if book_gas is not None and (shadow_book is not None or not gas):
         raise ValueError("book gas requires gas and excludes shadow mode")
@@ -278,6 +279,10 @@ def run_match(
         raise ValueError(
             "12 Pool requires ZvP with gas and expansion and no cohesion or expansion timing override"
         )
+    if type(wait_for_support) is not bool or (
+        wait_for_support and (not gas or twelve_pool)
+    ):
+        raise ValueError("wait_for_support requires a standard gas opening")
     if type(at_opponent) is not bool or (at_opponent and waves is None):
         raise ValueError("at_opponent requires siege waves")
     if steady and waves is None:
@@ -390,6 +395,7 @@ def run_match(
         *(["--pylon-only"] if pylon_only else []),
         *(["--mineral-support"] if mineral_support else []),
         *(["--support-tech"] if support_tech else []),
+        *(["--wait-for-support"] if wait_for_support else []),
         *(["--shadow-book", shadow_book] if shadow_book is not None else []),
         *(["--book-gas", book_gas] if book_gas is not None else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
@@ -479,6 +485,10 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
+        if wait_for_support:
+            expected["wait_for_support"] = True
+        elif "wait_for_support" in report:
+            raise ValueError("unexpected wait_for_support report")
         if mineral_support:
             expected["mineral_support"] = True
         elif "mineral_support" in report:
@@ -707,6 +717,16 @@ def main():
         "--reserve", action="store_true", help="Keep defenders home in siege drills"
     )
     parser.add_argument(
+        "--at-opponent",
+        action="store_true",
+        help="Place drill waves relative to the opposing start",
+    )
+    parser.add_argument(
+        "--wait-for-support",
+        action="store_true",
+        help="Test a coordinated first departure",
+    )
+    parser.add_argument(
         "--siege-waves",
         type=Path,
         help="File containing the JSON array of relative waves for the local siege binary",
@@ -755,6 +775,8 @@ def main():
             pair_budget=args.pair_budget,
             split_fire=args.split_fire,
             waves=waves,
+            at_opponent=args.at_opponent,
+            wait_for_support=args.wait_for_support,
             recall=args.recall,
             reserve=args.reserve,
             mineral_support=args.mineral_support,

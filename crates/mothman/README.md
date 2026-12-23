@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-six current Rust functions whose syntax is shared with Rattle
+extracts forty-seven current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -953,6 +953,68 @@ python3 -B tools/eval-loop/native_match.py "$RUN/siege" \
     --siege-waves tools/eval-loop/tank_contacts.json \
     --replay "$RUN/contact.SC2Replay" > "$RUN/contact.json"
 ```
+
+### Compare the first departure
+
+The experiment holds the first melee group while longer-ranged support
+is in production or expected from a working gas and tech path. Local
+defense continues. Specialized waves, reserves and expansion guards
+keep their own launch rules. Use `--wait-for-support` on both staging
+commands to enable it independently of `--support-tech`.
+
+The paired drill runner freezes the opponent, opening settings, map,
+seed and executable within each pair. It records two replays and
+reports. The case suffix describes the opposing spawn. Use a fresh
+output directory for each invocation.
+
+```bash
+python3 -B tools/eval-loop/departure_drill.py "$RUN/siege" screen-nw \
+    "$RUN/screen-nw" --arena-dir "$ARENA" --caps 540 260 900
+python3 -B tools/eval-loop/departure_review.py \
+    "$RUN/screen-nw/baseline.json" "$RUN/screen-nw/trial.json"
+```
+
+On AcropolisAIE, `screen` approximates the two Stalkers and Sentry facing
+the first Zealots in the Rust versus Racket replays. `light` adds a
+Zealot instead. `reinforced` adds a second pair of Stalkers.
+`immortals` adds the later Immortal arrivals to the original defense.
+`queens` exercises a Zergling attack against Queens and Roaches.
+Each has `-nw` and `-se` variants. The built-in opponent still produces
+its own units. The drill recreates a local encounter in a running economy.
+
+Inspect the first changed order and departure composition. A null
+change means the option never affected commands. Local net trade counts
+known casualty costs within 18 tiles of the first injected defense for
+896 loops starting at the first local death. Incomplete windows have
+no local score. Whole-map net trade covers the complete fixed interval.
+Both subtract our losses from enemy losses and list unpriced units.
+A positive delta favors the trial. Compare worker deaths, expansion
+time and absolute results too. Repeated runs of one start and defense
+count as one distinct situation.
+
+### Rehearse an independent v1 change
+
+Use one numeric v1 ID, its exact previous Racket archive and a complete
+competition 38 snapshot from the release verifier. The ID mapping is
+1458 Zerg, 1459 Terran, 1460 Protoss and 1461 Random. A shared ZIP in
+the working tree may already contain a different v2 candidate. Staging
+rejects a rollback package whose checksum differs from the named entry.
+
+```bash
+python3 -B crates/mothman/tools/stage_native_rollout.py stage \
+    "$RUN/slots" 1458 "$PRIOR_ZIP" "$RATINGS" "$RUN/plan-z"
+python3 -B crates/mothman/tools/stage_native_rollout.py check \
+    "$RUN/plan-z" "$RATINGS"
+```
+
+The plan pins one native ZIP, one rollback ZIP and all 12 previous
+checksums. The check reports the single selected path and expected
+roster. For reversal, pass `--rollback` with a fresh verified snapshot
+of the post-change roster. A changed control invalidates that plan.
+Both commands run offline. They do not upload or authorize promotion.
+The existing Racket workflow still owns all live slots. A live split
+requires isolating v1 from subsequent Racket promotion dispatches,
+release smoke tests and fresh verification of all 12 live entries.
 
 ### Select an individual package
 

@@ -1,0 +1,48 @@
+{
+  "screen-nw": {"race": "Protoss", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -1, "dy": -26},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -1, "dy": -24}
+  ]},
+  "light-nw": {"race": "Protoss", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 4100, "kind": 73, "count": 1, "ally": false, "dx": -1, "dy": -26}
+  ]},
+  "reinforced-nw": {"race": "Protoss", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -1, "dy": -26},
+    {"tick": 4752, "kind": 74, "count": 2, "ally": false, "dx": -1, "dy": -24}
+  ]},
+  "immortals-nw": {"race": "Protoss", "seed": 6791, "anchor": [33.5, 138.5], "limit": 8800, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -1, "dy": -26},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -1, "dy": -24},
+    {"tick": 6480, "kind": 83, "count": 1, "ally": false, "dx": 5, "dy": -36},
+    {"tick": 7648, "kind": 83, "count": 1, "ally": false, "dx": 5, "dy": -36}
+  ]},
+  "queens-nw": {"race": "Zerg", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 3300, "kind": 105, "count": 6, "ally": false, "dx": 2, "dy": -26},
+    {"tick": 3584, "kind": 126, "count": 1, "ally": false, "dx": 3, "dy": -34},
+    {"tick": 4700, "kind": 126, "count": 1, "ally": false, "dx": 4, "dy": -34},
+    {"tick": 5448, "kind": 110, "count": 2, "ally": false, "dx": 4, "dy": -36}
+  ]},
+  "screen-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -6, "dy": 15},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -5, "dy": 13}
+  ]},
+  "light-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 4100, "kind": 73, "count": 1, "ally": false, "dx": -6, "dy": 15}
+  ]},
+  "reinforced-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -6, "dy": 15},
+    {"tick": 4752, "kind": 74, "count": 2, "ally": false, "dx": -5, "dy": 13}
+  ]},
+  "immortals-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 8800, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -6, "dy": 15},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -5, "dy": 13},
+    {"tick": 6480, "kind": 83, "count": 1, "ally": false, "dx": -5, "dy": 36},
+    {"tick": 7648, "kind": 83, "count": 1, "ally": false, "dx": -5, "dy": 36}
+  ]},
+  "queens-se": {"race": "Zerg", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 3300, "kind": 105, "count": 6, "ally": false, "dx": -2, "dy": 26},
+    {"tick": 3584, "kind": 126, "count": 1, "ally": false, "dx": -3, "dy": 34},
+    {"tick": 4700, "kind": 126, "count": 1, "ally": false, "dx": -4, "dy": 34},
+    {"tick": 5448, "kind": 110, "count": 2, "ally": false, "dx": -4, "dy": 36}
+  ]}
+}

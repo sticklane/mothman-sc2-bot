@@ -88,19 +88,24 @@ cat "$scratch/host.json" "$scratch/guest.json"
 
 
 def validate_archive_policy(policy):
-    if (
-        not isinstance(policy, dict)
+    if not isinstance(policy, dict) or any(
+        type(enabled) is not bool for enabled in policy.values()
+    ):
+        raise ValueError("invalid archive policy")
+    standard = {"gas", "expand"}
+    optional = policy.keys() - standard
+    if standard <= policy.keys() and (
+        not optional
         or (
-            policy.keys() != {"gas", "expand"}
-            and policy != {"gas": True, "expand": True, "twelve_pool": True}
-            and policy != {"gas": True, "expand": True, "auto_opening": True}
-            and not (
-                policy.keys() == {"gas", "expand", "support_tech"}
-                and policy["gas"] is True
-                and policy["support_tech"] is True
-            )
+            optional <= {"support_tech", "wait_for_support"}
+            and policy["gas"]
+            and all(policy[flag] for flag in optional)
         )
-        or any(type(enabled) is not bool for enabled in policy.values())
+    ):
+        return policy
+    if policy not in (
+        {"gas": True, "expand": True, "twelve_pool": True},
+        {"gas": True, "expand": True, "auto_opening": True},
     ):
         raise ValueError("invalid archive policy")
     return policy
@@ -192,6 +197,12 @@ def validate(
                 or (not support_tech and "support_tech" in report)
             ):
                 raise ValueError("join report does not match requested support tech")
+            if (
+                "wait_for_support" not in guest_archive_policy
+                and isinstance(report, dict)
+                and "wait_for_support" in report
+            ):
+                raise ValueError("join report does not match requested support wait")
             if guest_archive_policy.get("auto_opening") and isinstance(report, dict):
                 expected["opponent_requested"] = host_race
                 expected["twelve_pool"] = (

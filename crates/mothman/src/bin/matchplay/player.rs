@@ -179,6 +179,7 @@ pub fn play(
         batch_waves,
         expand,
         neural,
+        wait_for_support,
         mineral_support,
         support_tech,
         book_gas,
@@ -525,6 +526,12 @@ pub fn play(
             let excluded = siege.propose(&world, &data, &mut external);
             army.retain(|tag| excluded.binary_search(tag).is_err());
         }
+        operations.wait_for_support = wait_for_support
+            && frame.expects_support(
+                &world,
+                &data,
+                occupancy.assigned > 0 || occupancy.hidden > 0,
+            );
         let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
             inject::propose(&world, queens, &mut external);
@@ -744,6 +751,9 @@ pub fn play(
     }
     if mineral_support {
         report["mineral_support"] = json!(true);
+    }
+    if wait_for_support {
+        report["wait_for_support"] = json!(true);
     }
     if support_tech {
         report["support_tech"] = json!(tech_stats);

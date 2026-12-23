@@ -219,6 +219,14 @@ class NativeArchiveSmokeTests(unittest.TestCase):
             {"gas": 1, "expand": False},
             {"gas": True, "expand": False, "cohesion": True},
             {"gas": False, "expand": True, "support_tech": True},
+            {"gas": False, "expand": True, "wait_for_support": True},
+            {"gas": True, "expand": True, "wait_for_support": False},
+            {
+                "gas": True,
+                "expand": True,
+                "wait_for_support": True,
+                "auto_opening": True,
+            },
         ):
             with self.subTest(policy=policy):
                 self.manifest["policy"] = policy
@@ -228,7 +236,12 @@ class NativeArchiveSmokeTests(unittest.TestCase):
                 self.assertFalse((self.root / "matchplay").exists())
 
     def test_accepts_support_tech_on_standard_random_archive(self):
-        self.manifest["policy"] = {"gas": True, "expand": False, "support_tech": True}
+        self.manifest["policy"] = {
+            "gas": True,
+            "expand": False,
+            "support_tech": True,
+            "wait_for_support": True,
+        }
         entry, manifest = extract_archive(self.archive, self.write_archive(), self.root)
         self.assertEqual(entry.name, "Mothman-X")
         self.assertEqual(manifest["policy"], self.manifest["policy"])

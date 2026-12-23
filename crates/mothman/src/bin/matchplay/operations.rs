@@ -28,6 +28,8 @@ const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
 const HOME_RADIUS: f32 = 14.5;
 const ARRIVAL_RADIUS: f32 = 4.0;
+const MELEE_RANGE: f32 = 2.0;
+const ASSEMBLY_RADIUS: f32 = 2.0 * ARRIVAL_RADIUS;
 type Point = (f32, f32);
 
 #[derive(Clone, Copy)]
@@ -43,6 +45,7 @@ pub struct Operations {
     pub(super) guard_expansion: bool,
     pub(super) guard_step: bool,
     pub(super) escort_battery: bool,
+    pub wait_for_support: bool,
     reserve_formed: bool,
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
@@ -51,6 +54,7 @@ pub struct Operations {
     proposed: Option<Point>,
     home: Option<Point>,
     departed: bool,
+    first_departed: bool,
     wave: Option<(u32, u32, u32)>,
     wave_aborted: bool,
     wave_routes: Vec<Candidate>,
@@ -67,6 +71,10 @@ pub struct Operations {
 /// threshold. A replacement force must assemble again after a wipe.
 pub fn continue_assault(active: bool, alive: bool, assembled: bool) -> bool {
     (active || assembled) && alive
+}
+
+pub fn initial_assault_ready(has_melee: bool, nearby_ranged: bool) -> bool {
+    !has_melee || nearby_ranged
 }
 
 /// Start a wave only when its live supply and game loop reach the thresholds.
@@ -342,8 +350,17 @@ impl Operations {
                 .iter()
                 .map(|u| data.units[&u.kind].food_required)
                 .sum::<f32>();
-            self.departed =
-                continue_assault(self.departed, !force.is_empty(), supply >= DEPARTURE_SUPPLY);
+            let mut assembled = supply >= DEPARTURE_SUPPLY;
+            if assembled
+                && self.wait_for_support
+                && !self.first_departed
+                && !self.reserve
+                && !self.guard_expansion
+            {
+                assembled = supported_departure(&force, data);
+            }
+            self.departed = continue_assault(self.departed, !force.is_empty(), assembled);
+            self.first_departed |= self.departed;
         }
         if force.is_empty() || wave_lost {
             self.departed = false;
@@ -628,6 +645,19 @@ fn ready_for_route(unit: &Unit, goal: Point) -> bool {
     unit.orders.is_empty() && distance(xy(unit), goal) > 0.25
 }
 
+fn supported_departure(force: &[&Unit], data: &UnitData) -> bool {
+    let (melee, ranged): (Vec<_>, Vec<_>) = force
+        .iter()
+        .copied()
+        .filter(|unit| !unit.lifted() && data.units[&unit.kind].ground_range > 0.)
+        .partition(|unit| data.units[&unit.kind].ground_range <= MELEE_RANGE);
+    let nearby = |a: &Unit, b: &Unit| distance(xy(a), xy(b)) <= ASSEMBLY_RADIUS;
+    let nearby_ranged = melee
+        .iter()
+        .any(|unit| ranged.iter().any(|support| nearby(unit, support)));
+    initial_assault_ready(!melee.is_empty(), nearby_ranged)
+}
+
 fn in_local_combat(unit: &Unit, data: &UnitData, enemies: &[&Unit]) -> bool {
     let kind = &data.units[&unit.kind];
     enemies.iter().any(|enemy| {
@@ -691,6 +721,68 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn first_departure_keeps_defense_and_waits_for_nearby_ranged_support() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                food_required: 2.,
+                ..UnitType::default()
+            },
+        );
+        world.allies.insert(2, unit(2, 73, 2., 2.));
+        world.allies.insert(3, unit(3, 73, 2., 3.));
+        world.allies.insert(4, unit(4, 48, 14., 13.));
+        let mut ops = Operations {
+            wait_for_support: true,
+            ..Operations::default()
+        };
+        let mut external = Vec::new();
+
+        let defense = ops.plan(&world, &data, &map, &[2, 3, 4], &mut external);
+        assert_eq!(defense[0].tags, [2, 3, 4]);
+        assert!(external.is_empty());
+
+        world.allies.get_mut(&4).unwrap().x = 5.;
+        world.allies.get_mut(&4).unwrap().y = 3.;
+        ops.plan(&world, &data, &map, &[2, 3, 4], &mut external);
+        assert!(route_for(&external, 2).is_some());
+        assert!(route_for(&external, 4).is_some());
+
+        external.clear();
+        ops.plan(&world, &data, &map, &[], &mut external);
+        assert!(!ops.departed);
+        ops.plan(&world, &data, &map, &[2, 3], &mut external);
+        assert!(route_for(&external, 2).is_some());
+    }
+
+    #[test]
+    fn grouped_melee_waits_until_support_stops_being_expected() {
+        let (mut world, mut data, map) = fixture();
+        let melee = data.units.get_mut(&48).unwrap();
+        melee.ground_range = 0.1;
+        melee.food_required = 2.;
+        world.allies.get_mut(&5).unwrap().x = 14.;
+        world.allies.get_mut(&5).unwrap().y = 13.;
+        let mut ops = Operations {
+            wait_for_support: true,
+            ..Operations::default()
+        };
+        let mut external = Vec::new();
+
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut external);
+        assert!(external.is_empty());
+        world.allies.get_mut(&5).unwrap().x = 2.;
+        world.allies.get_mut(&5).unwrap().y = 5.;
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut external);
+        assert!(external.is_empty());
+        ops.wait_for_support = false;
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut external);
+        assert!(route_for(&external, 2).is_some());
     }
 
     #[test]

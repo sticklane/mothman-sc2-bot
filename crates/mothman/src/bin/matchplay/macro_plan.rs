@@ -176,6 +176,23 @@ impl Frame {
         })
     }
 
+    // Only delay departure while a longer-ranged unit is available or
+    // its production path is live. A broken gas line must not strand melee.
+    pub fn expects_support(&self, world: &World, data: &UnitData, mining_gas: bool) -> bool {
+        self.advanced.as_ref().is_some_and(|army| {
+            data.units[&army.kind()].ground_range > data.units[&self.combat.kind()].ground_range
+                && (army.completed_units() > 0
+                    || army.observed_pending()
+                    || (self.sites > 0
+                        && (mining_gas || world.vespene >= army.price().gas)
+                        && (army.prerequisites_ready()
+                            || self
+                                .research
+                                .as_ref()
+                                .is_some_and(|(_, site)| site.observed_pending()))))
+        })
+    }
+
     fn upgrade_slot(&self, world: &World) -> Option<ProductionSlot> {
         let opening = self.opening?;
         if opening.research_pending || opening.speed_done {

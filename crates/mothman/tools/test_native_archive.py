@@ -49,6 +49,23 @@ class NativeArchiveTests(unittest.TestCase):
                 self.binary, self.source, self.output, support_tech=True
             )
 
+    def test_support_wait_requires_gas_and_a_standard_profile(self):
+        with self.assertRaisesRegex(ValueError, "--wait-for-support requires --gas"):
+            native_archive.build_archive(
+                self.binary, self.source, self.output, wait_for_support=True
+            )
+        with self.assertRaisesRegex(ValueError, "requires a standard profile"):
+            native_archive.build_archive(
+                self.binary,
+                self.source,
+                self.output,
+                name="Mothman-XC",
+                cheese_profile="auto",
+                gas=True,
+                expand=True,
+                wait_for_support=True,
+            )
+
     def test_manager_argv_cwd_and_exit_status_from_clean_extraction(self):
         self.write_profile()
         with patch.object(

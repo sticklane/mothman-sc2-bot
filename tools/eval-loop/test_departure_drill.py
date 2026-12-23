@@ -1,0 +1,50 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import departure_drill as drill
+
+
+class MatchedDrill(unittest.TestCase):
+    def test_layouts_and_wave_clock(self):
+        cases = json.loads(drill.CASES.read_text())
+        self.assertEqual(len(cases), 10)
+        for name, case in cases.items():
+            waves = case["waves"]
+            self.assertTrue(waves)
+            self.assertTrue(
+                all(
+                    w["tick"] % 4 == 0 and 4 <= w["tick"] < case["limit"] for w in waves
+                )
+            )
+            other = cases[name[:-2] + ("se" if name.endswith("nw") else "nw")]
+            self.assertNotEqual(case["anchor"], other["anchor"])
+            self.assertEqual(
+                [[w["kind"], w["count"], w["tick"]] for w in waves],
+                [[w["kind"], w["count"], w["tick"]] for w in other["waves"]],
+            )
+
+    @patch("departure_drill.resolve_map", return_value="map")
+    @patch("departure_drill.run_match")
+    @patch("departure_drill.compare", return_value={"total_delta": 1})
+    def test_spawns_must_match_and_output_is_immutable(self, compare, run, _):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "paired"
+            args = ("siege", root, out, "screen-nw", [1, 2, 3])
+            run.return_value = {"siege": {"anchor": [33.5, 138.5]}}
+            result = drill.pair(*args)
+            self.assertEqual(json.loads(result.read_text())["case"], "screen-nw")
+            a, b = run.call_args_list
+            self.assertEqual(a.args, b.args)
+            self.assertFalse(a.kwargs["wait_for_support"])
+            self.assertTrue(b.kwargs["wait_for_support"])
+            self.assertNotEqual(a.kwargs["replay"], b.kwargs["replay"])
+            with self.assertRaises(FileExistsError):
+                drill.pair(*args)
+            run.return_value = {"siege": {"anchor": [142.5, 33.5]}}
+            with self.assertRaisesRegex(ValueError, "spawn"):
+                drill.pair("siege", root, root / "wrong", "screen-nw", [1, 2, 3])
+            compare.assert_called_once()

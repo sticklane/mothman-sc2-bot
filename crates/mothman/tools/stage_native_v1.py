@@ -32,10 +32,11 @@ def verify_archive(
     fairplay_hash,
     *,
     support_tech=False,
+    wait_for_support=False,
 ):
-    policy = dict(POLICY)
-    if support_tech and race != "Zerg":
-        policy["support_tech"] = True
+    policy = native_archive.standard_policy(
+        race, **POLICY, support_tech=support_tech, wait_for_support=wait_for_support
+    )
     expected_config = {"BotName": name, "BotRace": race, "BotPath": name}
     members = {name, "matchplay", "native_manifest.json", *native_archive.CONFIG_NAMES}
     with zipfile.ZipFile(path) as archive:
@@ -98,7 +99,7 @@ def verify_archive(
     return manifest, report
 
 
-def stage(binary, destination, *, support_tech=False):
+def stage(binary, destination, *, support_tech=False, wait_for_support=False):
     destination = destination.parent.resolve() / destination.name
     if destination.is_symlink() or destination.exists():
         raise FileExistsError(f"destination already exists: {destination}")
@@ -141,6 +142,7 @@ def stage(binary, destination, *, support_tech=False):
                 native_archive.FAIRPLAY_SOURCE,
                 ladder_bot_id=bot_id,
                 support_tech=support_tech,
+                wait_for_support=wait_for_support,
                 **POLICY,
             )
             runtime = output / "runtime" / name
@@ -154,6 +156,7 @@ def stage(binary, destination, *, support_tech=False):
                 control,
                 fairplay_hash,
                 support_tech=support_tech,
+                wait_for_support=wait_for_support,
             )
             report["slots"][name] = {
                 "archive": archive.name,
@@ -191,9 +194,21 @@ def main():
         action="store_true",
         help="enable support units for Terran and Protoss",
     )
+    parser.add_argument(
+        "--wait-for-support",
+        action="store_true",
+        help="wait for support before attacking",
+    )
     args = parser.parse_args()
     try:
-        print(stage(args.binary, args.destination, support_tech=args.support_tech))
+        print(
+            stage(
+                args.binary,
+                args.destination,
+                support_tech=args.support_tech,
+                wait_for_support=args.wait_for_support,
+            )
+        )
     except (
         ValueError,
         TypeError,

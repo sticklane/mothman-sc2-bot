@@ -62,7 +62,16 @@ def rebuild_v2(source, destination, name, target):
             rebuilt.writestr(entry, data)
 
 
-def stage(slots, destination, reference, map_path, seed=6791, *, support_tech=False):
+def stage(
+    slots,
+    destination,
+    reference,
+    map_path,
+    seed=6791,
+    *,
+    support_tech=False,
+    wait_for_support=False,
+):
     destination = destination.parent.resolve() / destination.name
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"destination already exists: {destination}")
@@ -141,6 +150,7 @@ def stage(slots, destination, reference, map_path, seed=6791, *, support_tech=Fa
                 control,
                 staged["fairplay_source_sha256"],
                 support_tech=support_tech,
+                wait_for_support=wait_for_support,
             )
             if manifest != record["manifest"] or dry_run != record["dry_run"]:
                 raise ValueError(
@@ -192,6 +202,11 @@ def main():
         action="store_true",
         help="require Rust archives staged with support units",
     )
+    parser.add_argument(
+        "--wait-for-support",
+        action="store_true",
+        help="require Rust archives staged to wait for support",
+    )
     args = parser.parse_args()
     try:
         print(
@@ -202,6 +217,7 @@ def main():
                 args.map_path,
                 args.seed,
                 support_tech=args.support_tech,
+                wait_for_support=args.wait_for_support,
             )
         )
     except (

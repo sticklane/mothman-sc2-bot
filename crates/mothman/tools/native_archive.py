@@ -274,6 +274,15 @@ def json_bytes(data):
     return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def standard_policy(race, *, gas, expand, support_tech=False, wait_for_support=False):
+    policy = {"gas": gas, "expand": expand}
+    if support_tech and race != "Zerg":
+        policy["support_tech"] = True
+    if wait_for_support:
+        policy["wait_for_support"] = True
+    return policy
+
+
 def build_archive(
     binary,
     profile_source,
@@ -284,14 +293,21 @@ def build_archive(
     gas=False,
     expand=False,
     support_tech=False,
+    wait_for_support=False,
     cheese_profile=None,
     ladder_bot_id=None,
 ):
-    policy = {"gas": gas, "expand": expand}
-    if any(type(enabled) is not bool for enabled in (gas, expand, support_tech)):
+    if any(
+        type(enabled) is not bool
+        for enabled in (gas, expand, support_tech, wait_for_support)
+    ):
         raise ValueError("native archive policy flags must be booleans")
     if support_tech and not gas:
         raise ValueError("--support-tech requires --gas")
+    if wait_for_support and not gas:
+        raise ValueError("--wait-for-support requires --gas")
+    if wait_for_support and name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
+        raise ValueError("--wait-for-support requires a standard profile")
     if ladder_bot_id is not None:
         if name is not None:
             raise ValueError("choose either --ladder-bot-id or --name")
@@ -307,8 +323,13 @@ def build_archive(
     race = profile["BotRace"]
     if support_tech and name == RANDOM_CHEESE_NAME:
         raise ValueError("--support-tech requires the standard Random profile")
-    if support_tech and race != "Zerg":
-        policy["support_tech"] = True
+    policy = standard_policy(
+        race,
+        gas=gas,
+        expand=expand,
+        support_tech=support_tech,
+        wait_for_support=wait_for_support,
+    )
     cheese = {}
     if name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
         required_profile = CHEESE_PROFILE if name == CHEESE_NAME else AUTO_PROFILE
@@ -401,6 +422,11 @@ def main():
         help="enable support units for Terran and Protoss",
     )
     parser.add_argument(
+        "--wait-for-support",
+        action="store_true",
+        help="wait for support before attacking",
+    )
+    parser.add_argument(
         "--expand", action="store_true", help="bake in native expansion"
     )
     args = parser.parse_args()
@@ -417,6 +443,7 @@ def main():
                 gas=args.gas,
                 expand=args.expand,
                 support_tech=args.support_tech,
+                wait_for_support=args.wait_for_support,
                 cheese_profile=args.cheese_profile,
                 ladder_bot_id=args.ladder_bot_id,
             )

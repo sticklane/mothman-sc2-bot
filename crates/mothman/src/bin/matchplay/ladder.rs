@@ -15,6 +15,7 @@ pub struct Options {
     pub host: Option<(String, u32)>,
     pub gas: bool,
     pub support_tech: bool,
+    pub wait_for_support: bool,
     pub expand: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
@@ -83,11 +84,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--support-tech" | "--expand" | "--cohesion" | "--twelve-pool"
-            | "--batch-waves" | "--guard-expansion" | "--early-pair" | "--boost-pair"
-            | "--guard-step" | "--split-fire" | "--pair-budget" | "--pair-supply"
-            | "--escort-battery" | "--pylon-only" | "--natural-battery" | "--auto-opening"
-            | "--intercept" => {}
+            "--gas" | "--wait-for-support" | "--support-tech" | "--expand" | "--cohesion"
+            | "--twelve-pool" | "--batch-waves" | "--guard-expansion" | "--early-pair"
+            | "--boost-pair" | "--guard-step" | "--split-fire" | "--pair-budget"
+            | "--pair-supply" | "--escort-battery" | "--pylon-only" | "--natural-battery"
+            | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -128,6 +129,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         return Err(
             "automatic XC opening requires Random, gas and expansion without a fixed policy".into(),
         );
+    }
+    let wait_for_support = seen.contains("--wait-for-support");
+    if wait_for_support && (!seen.contains("--gas") || twelve_pool || auto_opening) {
+        return Err("coordinated departure requires a standard gas opening".into());
     }
     let support_tech = seen.contains("--support-tech");
     if support_tech && !seen.contains("--gas") {
@@ -230,6 +235,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         host,
         gas: seen.contains("--gas"),
         support_tech,
+        wait_for_support,
         expand: seen.contains("--expand"),
         cohesion: seen.contains("--cohesion"),
         intercept: seen.contains("--intercept"),
