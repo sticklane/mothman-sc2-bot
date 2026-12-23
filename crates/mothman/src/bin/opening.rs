@@ -47,18 +47,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut goal = Goal::Worker;
     let mut recover_workers = false;
     let mut raid_spec = None;
+    let mut approach = false;
     let mut formation = None;
     let mut study = None;
     let mut alternative = None;
     let mut options = options.iter().map(String::as_str);
     while let Some(flag) = options.next() {
+        if flag == "--approach" {
+            approach = true;
+            continue;
+        }
         if flag == "--recover-workers" {
             recover_workers = true;
             continue;
@@ -107,6 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !matches!(
         policy,
         "defend"
+            | "assist"
             | "withdraw"
             | "volley-exit"
             | "passive"
@@ -124,12 +130,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "assess" | "skirmish" | "reinforce" | "passive" | "split-fire" | "focus-fire"
                 )
         })
+        || ((policy == "assist" || approach) && raid_spec.is_none())
         || (recover_workers && goal == Goal::Worker)
         || horizon > goal.limit()
         || !horizon.is_multiple_of(4)
         || n > 5
         || (goal != Goal::Worker && n != 0)
-        || (raid_spec.is_some() && (horizon != 0 || !matches!(policy, "passive" | "defend")))
+        || (raid_spec.is_some()
+            && (horizon != 0 || !matches!(policy, "passive" | "defend" | "assist")))
         || (n == 0 && ((raid_spec.is_none() && policy != "defend") || gap != 4 || forces != [2, 3]))
         || site.is_some_and(|s| n != 1 || !(1..=5).contains(&s) || active.is_some())
         || active.is_some_and(|s| s == 0 || s > n)
@@ -160,6 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         horizon,
         goal,
         raid_spec,
+        approach,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -215,6 +224,7 @@ struct Trial<'a> {
     horizon: u32,
     goal: Goal,
     raid_spec: Option<(u32, u32)>,
+    approach: bool,
     recover_workers: bool,
 }
 
@@ -234,6 +244,7 @@ fn run(
         horizon,
         goal,
         raid_spec,
+        approach,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -293,6 +304,7 @@ fn run(
     let initial_score = world.score.clone();
     let mut charged_effective = 0;
     let mut history = mothman::owm::EnemyWorkerHistory::default();
+    let mut support = mothman::defense::MineralSupport::default();
     let mut pressure = mothman::engagement::Pressure::default();
     let mut exited = std::collections::HashSet::<u64>::new();
     while world.tick - start_tick <= limit {
@@ -332,6 +344,13 @@ fn run(
                 if !attack.all_seen() {
                     return Err("incomplete initial raid contact".into());
                 }
+                if approach
+                    && !attack
+                        .minimum_worker_clearance
+                        .is_some_and(|gap| gap.is_finite() && gap > 0.)
+                {
+                    return Err("raid approach overlaps a worker".into());
+                }
                 raid_contact = Some(raid::snapshot(&world));
             }
             disruption
@@ -349,7 +368,10 @@ fn run(
                 return Err("raid requires a unit with a ground weapon".into());
             }
             let combat = build.army.as_ref().ok_or("raid requires first army")?.kind;
-            let (attack, spawn) = Raid::start(&world, worker, combat, kind, number)?;
+            let (mut attack, mut spawn) = Raid::start(&world, worker, combat, kind, number)?;
+            if approach {
+                attack.approach(&mut spawn, &world, &map)?;
+            }
             raid_initial = Some(raid::snapshot(&world));
             disruption = Some(MiningDisruption::start(&world, worker));
             game.spawn(&[spawn])?;
@@ -365,7 +387,7 @@ fn run(
                 || charged
                     != build.charged()
                         + fronts.iter().map(|f| f.commands).sum::<u32>()
-                        + raid.as_ref().map_or(0, |a| a.commands)
+                        + raid.as_ref().map_or(0, |a| a.commands + a.support_commands)
             {
                 return Err(format!(
                     "incomplete front or inconsistent budget {}",
@@ -391,6 +413,7 @@ fn run(
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
             if let Some(raid) = raid {
+                report["approach"] = json!(approach);
                 report["raid_spec"] = json!(raid_spec);
                 report["raid_initial"] = json!(raid_initial);
                 report["raid_contact"] = json!(raid_contact);
@@ -426,18 +449,32 @@ fn run(
                 });
             }
         }
-        if recover_workers {
-            build.mining.propose(&world, race, &slots, &mut external);
-        }
         let mut planned = groups.clone();
         if let Some(attack) = &raid
-            && policy == "defend"
+            && matches!(policy, "defend" | "assist")
         {
+            let guards = attack.guards(&world);
+            if policy == "assist" {
+                for order in support.plan(&world, &data, &guards, &pressure) {
+                    external.push(Candidate {
+                        source: 3,
+                        intent: order.intent,
+                        ability: order.order.ability,
+                        tags: order.tags,
+                        target: mothman::actions::Target::Unit(order.order.target),
+                        value: 1,
+                        events: NonZeroU32::MIN,
+                    });
+                }
+            }
             planned.push(mothman::runtime::Group {
                 id: 2,
                 value: 1,
-                tags: attack.guards(&world),
+                tags: guards,
             });
+        }
+        if recover_workers {
+            build.mining.propose(&world, race, &slots, &mut external);
         }
         let mut exit_tags = std::collections::HashSet::new();
         for (group, front) in planned.iter_mut().zip(&fronts) {
@@ -522,6 +559,20 @@ fn run(
             }
             if let Some(attack) = &mut raid {
                 attack.record(world.tick, &batch);
+                for (action, origin) in batch.actions().iter().zip(batch.origins()) {
+                    if origin.is_some_and(|o| o.source == 3)
+                        && let Action::UnitCommand {
+                            ability,
+                            tags,
+                            target: mothman::actions::Target::Unit(target),
+                            ..
+                        } = action
+                    {
+                        for &tag in tags {
+                            support.accepted(&world, *ability, tag, *target);
+                        }
+                    }
+                }
             }
             build.mining.record(world.tick, &batch);
             moves += batch
@@ -548,7 +599,7 @@ fn run(
         if next.tick != world.tick + 4 {
             return Err("SC2 clock changed unexpectedly".into());
         }
-        if matches!(policy, "skirmish" | "reinforce") {
+        if matches!(policy, "skirmish" | "reinforce" | "assist") {
             pressure = mothman::engagement::Pressure::between(&world, &next);
         }
         world = next;

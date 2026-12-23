@@ -1,10 +1,11 @@
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from native_opening import run_opening
+from native_opening import MAP, main, resolve_map, run_opening
 from raid_comparison import compare
 
 
@@ -38,6 +39,11 @@ def report(policy):
             "known_raider_kills": {},
             "commands": 0,
             "orders": [],
+            **(
+                {"support_commands": 0, "support_orders": []}
+                if policy == "assist"
+                else {}
+            ),
             "first_contact": 2404,
             "first_guard_shot": None,
         },
@@ -107,3 +113,206 @@ class RaidComparison(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     run_opening(*args, raid=spec)
             self.assertEqual(run.call_count, 1)
+
+    def test_assist_comparisons_keep_guard_and_support_orders_separate(self):
+        assist = report("assist")
+        assist["raid"].update(
+            commands=1,
+            orders=[{"loop": 2404}],
+            support_commands=3,
+            support_orders=[
+                [2404, 23, [2], 10, False],
+                [2408, 3666, [2], 111, False],
+                [2412, 23, [2], 10, False],
+            ],
+        )
+        for baseline in ("defend", "passive"):
+            result = compare(report(baseline), assist)
+            self.assertEqual(result["assist"]["combat_commands"], 1)
+            self.assertEqual(result[f"assist_minus_{baseline}"]["support_commands"], 3)
+        with self.assertRaises(ValueError):
+            compare(assist, report("defend"))
+        malformed = report("passive")
+        malformed["raid"]["support_commands"] = 1
+        with self.assertRaises(ValueError):
+            compare(malformed, assist)
+
+    def test_map_metadata_must_match_if_present(self):
+        before, after = report("passive"), report("defend")
+        self.assertIn("defend_minus_passive", compare(before, after))
+        after.update(map="Local.SC2Map", map_sha256="a" * 64)
+        with self.assertRaisesRegex(ValueError, "map identity"):
+            compare(before, after)
+        before.update(map="Local.SC2Map", map_sha256="a" * 64)
+        self.assertEqual(compare(before, after)["map"], "Local.SC2Map")
+        for key, value in (("map", "Elsewhere.SC2Map"), ("map_sha256", "b" * 64)):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "map identity"),
+            ):
+                compare(before, {**after, key: value})
+
+    def test_map_resolution_and_assist_launch(self):
+        with TemporaryDirectory() as root:
+            arena = Path(root)
+            maps = arena / "maps"
+            maps.mkdir()
+            custom = maps / "Another Map.SC2Map"
+            custom.write_bytes(b"custom map")
+            (maps / "Outside.SC2Map").symlink_to(arena / "Outside.SC2Map")
+            for name in (
+                "/abs.SC2Map",
+                "../escape.SC2Map",
+                "dir/bad.SC2Map",
+                r"dir\bad.SC2Map",
+                "mount:bad.SC2Map",
+                "bad.txt",
+                "Outside.SC2Map",
+            ):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    resolve_map(arena, name)
+            self.assertEqual(resolve_map(arena, MAP), maps / MAP)
+            args = (
+                Path(sys.executable),
+                resolve_map(arena, custom.name),
+                "Terran",
+                456,
+                [60, 30, 40],
+                90,
+            )
+            with patch(
+                "native_opening.subprocess.run",
+                return_value=SimpleNamespace(stdout="{}"),
+            ) as run:
+                result = run_opening(*args, raid=[49, 1], policy="assist")
+                self.assertEqual(result["map"], custom.name)
+                self.assertEqual(len(result["map_sha256"]), 64)
+                command = run.call_args.args[0]
+                self.assertTrue(
+                    any(
+                        part.startswith(f"{custom}:") and part.endswith(":ro")
+                        for part in command
+                    )
+                )
+                self.assertEqual(command[-2:], ["--policy", "assist"])
+                with self.assertRaisesRegex(ValueError, "requires --raid"):
+                    run_opening(*args, fronts=1, policy="assist")
+
+    def test_cli_custom_map_and_assist_policy_reach_runner(self):
+        with TemporaryDirectory() as root:
+            arena = Path(root)
+            argv = [
+                "native_opening",
+                sys.executable,
+                "--seed",
+                "456",
+                "--race",
+                "Terran",
+                "--caps",
+                "60",
+                "30",
+                "40",
+                "--arena-dir",
+                root,
+                "--map",
+                "Example.SC2Map",
+                "--raid",
+                "49",
+                "1",
+                "--policy",
+                "assist",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch("native_opening.run_opening", return_value={}) as runner,
+                patch("builtins.print"),
+            ):
+                main()
+            self.assertEqual(
+                runner.call_args.args[1], arena / "maps" / "Example.SC2Map"
+            )
+            self.assertEqual(runner.call_args.args[9], "assist")
+            self.assertEqual(runner.call_args.kwargs["raid"], [49, 1])
+
+    def test_approach_requires_raid_and_forwards_flag(self):
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run", return_value=SimpleNamespace(stdout="{}")
+        ) as run:
+            with self.assertRaisesRegex(ValueError, "approach requires --raid"):
+                run_opening(*args, approach=True)
+            run.assert_not_called()
+            run_opening(*args, raid=[49, 1], approach=True)
+            self.assertEqual(
+                run.call_args.args[0][-4:], ["--raid", "49", "1", "--approach"]
+            )
+
+    def test_approach_pairs_require_positive_finite_clearance(self):
+        before, after = report("passive"), report("assist")
+        self.assertIs(compare(before, after)["approach"], False)
+        before["approach"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched approach"):
+            compare(before, after)
+        after["approach"] = True
+        before["raid"]["minimum_worker_clearance"] = 2.0
+        for invalid in (None, 0, -1, True, "3", float("nan"), float("inf")):
+            after["raid"]["minimum_worker_clearance"] = invalid
+            with (
+                self.subTest(clearance=invalid),
+                self.assertRaisesRegex(ValueError, "clearance"),
+            ):
+                compare(before, after)
+        after["raid"]["minimum_worker_clearance"] = 2.0
+        self.assertIs(compare(before, after)["approach"], True)
+
+    def test_support_trace_rejects_unverified_orders(self):
+        bad_orders = [
+            None,
+            {"tick": 2404},
+            [2404],
+            [2401, 23, [2], 10, False],
+            [2848, 23, [2], 10, False],
+            [2404, 1, [2], 10, False],
+            [2404, 23, [7], 10, False],
+            [2404, 23, [2, 2], 10, False],
+            [2404, 23, [], 10, False],
+            [2404, 23, [2], 99, False],
+            [2404, 3666, [2], 10, False],
+            [2404, 23, [2], 10, True],
+        ]
+        for order in bad_orders:
+            with (
+                self.subTest(order=order),
+                self.assertRaisesRegex(ValueError, "support"),
+            ):
+                after = report("assist")
+                after["raid"].update(support_commands=1, support_orders=[order])
+                compare(report("defend"), after)
+        after = report("assist")
+        del after["raid"]["support_orders"]
+        with self.assertRaisesRegex(ValueError, "support"):
+            compare(report("defend"), after)
+
+    def test_start_and_contact_placement_samples_must_match(self):
+        from copy import deepcopy
+
+        before = report("defend")
+        before["raid"]["samples"] = [
+            [2400, [[7, 24.0, 36.0]], [], [[2, 23.5, 37.0]]],
+            [2404, [[7, 24.0, 36.0]], [[10, 24.0, 38.0]], [[2, 23.5, 37.0]]],
+        ]
+        after = deepcopy(before)
+        after["policy"] = "assist"
+        after["raid"].update(support_commands=0, support_orders=[])
+        compare(before, after)
+        for frame, column in ((0, 1), (0, 3), (1, 1), (1, 2), (1, 3)):
+            modified = deepcopy(after)
+            modified["raid"]["samples"][frame][column][0][1] += 0.5
+            with (
+                self.subTest(frame=frame, column=column),
+                self.assertRaisesRegex(ValueError, "initial raid samples"),
+            ):
+                compare(before, modified)
+        del after["raid"]["samples"]
+        with self.assertRaisesRegex(ValueError, "initial raid samples"):
+            compare(before, after)

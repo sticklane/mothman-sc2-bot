@@ -4,7 +4,7 @@ use mothman::{
     perception::enemy_visible,
     scheduler::Batch,
     transport::game::Spawn,
-    world::{Unit, World},
+    world::{MapInfo, Unit, World},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,13 +12,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const ENEMY_PLAYER: u32 = 2;
 const RAID_GROUP: u32 = 2;
+const SUPPORT_GROUP: u32 = 3;
 const MINERAL_LINE_RADIUS: f32 = 8.0;
+
+type ObservedOrder = (u32, u64, Option<(f32, f32)>);
+type ObservedUnit = (u64, f32, f32, f32, f32, f32, Option<ObservedOrder>);
+
+#[derive(Serialize)]
+struct Sample(u32, Vec<ObservedUnit>, Vec<ObservedUnit>, Vec<ObservedUnit>);
 
 #[derive(Serialize)]
 pub struct Raid {
     pub center: (f32, f32),
     pub started_tick: u32,
     pub commands: u32,
+    pub support_commands: u32,
+    pub minimum_worker_clearance: Option<f32>,
     workers_at_start: BTreeSet<u64>,
     workers_visible_at_end: usize,
     worker_deaths: BTreeMap<u64, u32>,
@@ -32,8 +41,16 @@ pub struct Raid {
     first_contact: Option<u32>,
     contact_frames: u32,
     first_guard_shot: Option<u32>,
+    first_raider_shot: Option<u32>,
+    first_observed_raider_threat: Option<(u32, u64, u64)>,
+    samples: Vec<Sample>,
     first_order: Option<u32>,
     orders: Vec<Value>,
+    support_orders: Vec<Value>,
+    #[serde(skip)]
+    worker_kind: u32,
+    #[serde(skip)]
+    raider_cooldowns: BTreeMap<u64, f32>,
     #[serde(skip)]
     combat_kind: u32,
     #[serde(skip)]
@@ -84,6 +101,8 @@ impl Raid {
                 center: (x, y),
                 started_tick: world.tick,
                 commands: 0,
+                support_commands: 0,
+                minimum_worker_clearance: None,
                 workers_at_start: workers.iter().map(|u| u.tag).collect(),
                 workers_visible_at_end: workers.len(),
                 worker_deaths: BTreeMap::new(),
@@ -97,8 +116,19 @@ impl Raid {
                 first_contact: None,
                 contact_frames: 0,
                 first_guard_shot: None,
+                first_raider_shot: None,
+                first_observed_raider_threat: None,
+                samples: vec![Sample(
+                    world.tick,
+                    unit_samples(guards.iter().copied()),
+                    Vec::new(),
+                    unit_samples(workers.iter().copied()),
+                )],
                 first_order: None,
                 orders: Vec::new(),
+                support_orders: Vec::new(),
+                worker_kind: worker,
+                raider_cooldowns: BTreeMap::new(),
                 combat_kind: combat,
                 raider_kind,
                 previous_cooldown: guards.iter().map(|u| (u.tag, u.cooldown)).collect(),
@@ -111,6 +141,95 @@ impl Raid {
 
     pub fn all_seen(&self) -> bool {
         self.raiders_seen.len() == self.requested_raiders as usize
+    }
+
+    /// Move the spawn to a visible, walkable edge of the same mineral line.
+    /// The line center stays fixed for camera focus and raider association.
+    pub fn approach(
+        &mut self,
+        spawn: &mut Spawn,
+        world: &World,
+        map: &MapInfo,
+    ) -> Result<(), &'static str> {
+        let (x, y) = self
+            .approach_point(spawn.kind, world, |x, y| {
+                world.visibility(x, y) == Some(2) && map.pathable(x, y)
+            })
+            .ok_or("no visible, walkable raid approach clear of the mineral line")?;
+        spawn.x = x;
+        spawn.y = y;
+        Ok(())
+    }
+
+    fn approach_point(
+        &self,
+        raider_kind: u32,
+        world: &World,
+        usable: impl Fn(f32, f32) -> bool,
+    ) -> Option<(f32, f32)> {
+        let (cx, cy) = self.center;
+        let workers: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| completed(u, self.worker_kind) && !world.dead_units.contains(&u.tag))
+            .collect();
+        let blockers: Vec<_> = world
+            .neutral
+            .values()
+            .chain(
+                world
+                    .allies
+                    .values()
+                    .chain(world.enemies.values())
+                    .filter(|u| u.health > 0.0),
+            )
+            .filter(|u| !u.flying && !world.dead_units.contains(&u.tag))
+            .collect();
+        // A matching visible unit supplies the actual footprint when available.
+        // Otherwise use a half-tile placement margin and measure after spawning.
+        let radius = blockers
+            .iter()
+            .filter(|u| u.kind == raider_kind)
+            .map(|u| u.radius)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .reduce(f32::max)
+            .unwrap_or(0.5);
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for dx in -6..=6 {
+            for dy in -6..=6 {
+                let (dx, dy) = (dx as f32 * 0.5, dy as f32 * 0.5);
+                if dx.hypot(dy) > 3.0 {
+                    continue;
+                }
+                let (x, y) = (cx + dx, cy + dy);
+                let nearest = workers
+                    .iter()
+                    .map(|u| (u.x - x).hypot(u.y - y))
+                    .reduce(f32::min)?;
+                if !(2.0..=3.0).contains(&nearest)
+                    || ![
+                        (0.0, 0.0),
+                        (radius, 0.0),
+                        (-radius, 0.0),
+                        (0.0, radius),
+                        (0.0, -radius),
+                    ]
+                    .into_iter()
+                    .all(|(a, b)| usable(x + a, y + b))
+                    || blockers.iter().any(|u| {
+                        let footprint = if u.radius > 0.0 { u.radius } else { 0.5 };
+                        (u.x - x).hypot(u.y - y) <= footprint + radius
+                    })
+                {
+                    continue;
+                }
+                let score = (nearest - 2.5).abs();
+                if best.is_none_or(|(current, _)| score < current) {
+                    best = Some((score, (x, y)));
+                }
+            }
+        }
+        best.map(|(_, point)| point)
     }
 
     pub fn guards(&self, world: &World) -> Vec<u64> {
@@ -132,12 +251,13 @@ impl Raid {
         if world.tick <= self.last_tick {
             return;
         }
+        let first_after_spawn = self.last_tick == self.started_tick;
         self.last_tick = world.tick;
         let guards = self.guards(world);
         self.guards_completed.extend(guards.iter().copied());
         self.guards_visible_at_end = guards.len();
         let mut cooldowns = BTreeMap::new();
-        for tag in guards {
+        for &tag in &guards {
             let cooldown = world.allies[&tag].cooldown;
             if cooldown > 0.0 && cooldown > self.previous_cooldown.get(&tag).copied().unwrap_or(0.0)
             {
@@ -147,7 +267,7 @@ impl Raid {
         }
         self.previous_cooldown = cooldowns;
 
-        self.raiders_visible_at_end = 0;
+        let mut visible_raiders = Vec::new();
         for unit in world.enemies.values() {
             if unit.kind != self.raider_kind
                 || unit.health <= 0.0
@@ -163,13 +283,67 @@ impl Raid {
             {
                 continue;
             }
-            self.raiders_seen.insert(unit.tag);
-            self.raiders_visible_at_end += 1;
+            visible_raiders.push(unit);
         }
-        if self.raiders_visible_at_end > 0 {
+        if first_after_spawn {
+            self.minimum_worker_clearance = visible_raiders
+                .iter()
+                .flat_map(|raider| {
+                    world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            completed(u, self.worker_kind) && !world.dead_units.contains(&u.tag)
+                        })
+                        .map(move |worker| distance(raider, worker) - raider.radius - worker.radius)
+                })
+                .filter(|clearance| clearance.is_finite())
+                .reduce(f32::min);
+        }
+        self.raiders_visible_at_end = visible_raiders.len();
+        if !visible_raiders.is_empty() {
             self.first_contact.get_or_insert(world.tick);
             self.contact_frames += 1;
         }
+
+        visible_raiders.sort_unstable_by_key(|unit| unit.tag);
+        let mut raider_cooldowns = BTreeMap::new();
+        for unit in &visible_raiders {
+            let first_seen = self.raiders_seen.insert(unit.tag);
+            let rose = self
+                .raider_cooldowns
+                .get(&unit.tag)
+                .is_some_and(|&previous| unit.cooldown > previous);
+            if unit.cooldown > 0.0 && (first_seen || rose) {
+                self.first_raider_shot.get_or_insert(world.tick);
+            }
+            raider_cooldowns.insert(unit.tag, unit.cooldown);
+            if let Some(order) = unit.orders.first()
+                && matches!(order.ability, 23 | 3674)
+                && world.allies.get(&order.target).is_some_and(|target| {
+                    target.health > 0.0
+                        && (target.kind == self.worker_kind || guards.contains(&target.tag))
+                })
+            {
+                self.first_observed_raider_threat.get_or_insert((
+                    world.tick,
+                    unit.tag,
+                    order.target,
+                ));
+            }
+        }
+        self.raider_cooldowns = raider_cooldowns;
+        self.samples.push(Sample(
+            world.tick,
+            unit_samples(guards.iter().map(|tag| &world.allies[tag])),
+            unit_samples(visible_raiders),
+            unit_samples(
+                world
+                    .allies
+                    .values()
+                    .filter(|u| completed(u, self.worker_kind)),
+            ),
+        ));
 
         for &tag in &world.dead_units {
             if self.workers_at_start.contains(&tag) {
@@ -194,26 +368,57 @@ impl Raid {
 
     pub fn record(&mut self, tick: u32, batch: &Batch) {
         for (action, origin) in batch.actions().iter().zip(batch.origins()) {
-            if origin.is_some_and(|origin| origin.source == RAID_GROUP)
-                && let Action::UnitCommand {
+            if let (
+                Action::UnitCommand {
                     ability,
                     target,
                     tags,
                     queue,
-                } = action
+                },
+                Some(origin),
+            ) = (action, origin)
             {
-                self.commands += 1;
-                self.first_order.get_or_insert(tick);
+                let (commands, orders) = match origin.source {
+                    RAID_GROUP => {
+                        self.first_order.get_or_insert(tick);
+                        (&mut self.commands, &mut self.orders)
+                    }
+                    SUPPORT_GROUP => (&mut self.support_commands, &mut self.support_orders),
+                    _ => continue,
+                };
+                *commands += 1;
                 let target = match target {
                     Target::None => Value::Null,
                     Target::Unit(tag) => json!(tag),
                     Target::Point { x, y } => json!([x, y]),
                 };
-                self.orders
-                    .push(json!([tick, ability, tags, target, queue]));
+                orders.push(json!([tick, ability, tags, target, queue]));
             }
         }
     }
+}
+
+fn unit_samples<'a>(units: impl IntoIterator<Item = &'a Unit>) -> Vec<ObservedUnit> {
+    let mut samples: Vec<_> = units
+        .into_iter()
+        .map(|unit| {
+            let order = unit
+                .orders
+                .first()
+                .map(|order| (order.ability, order.target, order.point));
+            (
+                unit.tag,
+                unit.x,
+                unit.y,
+                unit.health,
+                unit.shield,
+                unit.cooldown,
+                order,
+            )
+        })
+        .collect();
+    samples.sort_unstable_by_key(|unit| unit.0);
+    samples
 }
 
 fn completed(unit: &Unit, kind: u32) -> bool {
@@ -365,6 +570,51 @@ mod tests {
     }
 
     #[test]
+    fn approach_stays_on_the_original_line_and_rejects_blocked_ground() {
+        let mut world = opening();
+        let (raid, spawn) = Raid::start(&world, 45, 48, 49, 3).unwrap();
+        world.neutral.insert(
+            50,
+            Unit {
+                radius: 1.0,
+                ..unit(50, 342, 7.5)
+            },
+        );
+        let open = |x, y| x >= 8.0 && y >= 8.0;
+        let point = raid.approach_point(spawn.kind, &world, open).unwrap();
+        assert_eq!(raid.approach_point(spawn.kind, &world, open), Some(point));
+        assert!((2.0..=3.0).contains(&(point.0 - 10.0).hypot(point.1 - 10.0)));
+        assert!((point.0 - 7.5).hypot(point.1 - 10.0) > 1.5);
+        assert_eq!(raid.center, (10.0, 10.0));
+        assert!(
+            raid.approach_point(spawn.kind, &world, |_, _| false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn clearance_uses_actual_radii_only_on_first_observation() {
+        let mut world = opening();
+        world.allies.get_mut(&2).unwrap().radius = 0.25;
+        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 2).unwrap();
+        world.tick = 84;
+        world.enemies.insert(
+            20,
+            Unit {
+                radius: 0.5,
+                ..unit(20, 49, 13.0)
+            },
+        );
+        world.enemies.insert(21, unit(21, 49, 15.0));
+        raid.observe(&world);
+        assert_eq!(raid.minimum_worker_clearance, Some(0.25));
+        world.tick = 88;
+        world.enemies.get_mut(&20).unwrap().x = 12.0;
+        raid.observe(&world);
+        assert_eq!(raid.minimum_worker_clearance, Some(0.25));
+    }
+
+    #[test]
     fn tracks_new_guards_and_requires_death_evidence_after_visibility_loss() {
         let mut world = opening();
         world.enemies.insert(19, unit(19, 49, 10.0));
@@ -395,5 +645,70 @@ mod tests {
         assert_eq!(raid.worker_deaths, BTreeMap::from([(1, 92)]));
         assert_eq!(raid.known_raider_kills, BTreeMap::from([(20, 92)]));
         assert_eq!(raid.contact_frames, 1);
+    }
+    #[test]
+    fn samples_visible_threats_and_routes_worker_commands_separately() {
+        use mothman::{
+            arbitration::Intent,
+            scheduler::{Candidate, Caps, Scheduler},
+        };
+        use std::num::NonZeroU32;
+
+        let mut world = opening();
+        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        world.tick = 84;
+        world.enemies.insert(
+            20,
+            Unit {
+                shield: 5.0,
+                cooldown: 10.0,
+                orders: vec![Order {
+                    ability: 23,
+                    target: 1,
+                    point: None,
+                }],
+                ..unit(20, 49, 12.0)
+            },
+        );
+        world.allies.get_mut(&1).unwrap().health -= 5.0;
+        raid.observe(&world);
+        let proposal = |source, tag| Candidate {
+            source,
+            intent: Intent::Routine,
+            ability: 23,
+            target: Target::Unit(20),
+            tags: vec![tag],
+            value: 1,
+            events: NonZeroU32::MIN,
+        };
+        let batch = Scheduler::new(Caps {
+            apm: 540.0,
+            epm: 260.0,
+            burst_apm: 900.0,
+        })
+        .unwrap()
+        .schedule(
+            84,
+            &[proposal(2, 4), proposal(3, 1), proposal(5, 2)],
+            &[1, 2, 4].into_iter().collect(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        raid.record(84, &batch);
+
+        let report = serde_json::to_value(&raid).unwrap();
+        assert_eq!(report["commands"], 1);
+        assert_eq!(report["support_commands"], 1);
+        assert_eq!(report["orders"][0], json!([84, 23, [4], 20, false]));
+        assert_eq!(report["support_orders"][0], json!([84, 23, [1], 20, false]));
+        assert_eq!(report["first_raider_shot"], 84);
+        assert_eq!(report["first_observed_raider_threat"], json!([84, 20, 1]));
+        assert_eq!(report["samples"][0][3][0][3], 45.0);
+        assert_eq!(report["samples"][1][3][0][3], 40.0);
+        assert_eq!(
+            report["samples"][1][2][0],
+            json!([20, 12.0, 10.0, 45.0, 5.0, 10.0, [23, 1, null]])
+        );
     }
 }

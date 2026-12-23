@@ -146,11 +146,12 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts four current Rust functions whose syntax is shared with Rattle
+extracts five current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
-movement while reloading and the safer splash target comparison. The
-extractor fails on missing or ambiguous functions and nested blocks.
+movement while reloading, safer splash targeting and permission for a
+ready, empty-handed miner to join a fight on a safe route while free of
+an active mineral escape. The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
 caller correctly derived the inputs, including target reach and estimated
@@ -270,13 +271,34 @@ done
 python3 -B tools/eval-loop/raid_comparison.py "$RUN/raid-passive.json" "$RUN/raid-defend.json"
 ```
 
-The comparison requires identical binary, settings, pre-raid state and
-first contact snapshot. The reported deltas subtract passive outcomes
-from active ones. Look at worker and guard deaths, raiders killed, time
+To measure the effect of pulling workers, use the same command with
+`for policy in defend assist` and compare `raid-defend.json` first and
+`raid-assist.json` second. For a Reaper approaching from outside the
+workers' collision circles, pass `--raid 49 1 --approach` to both arms.
+Use `--map MagannathaAIE_v2.SC2Map` to select another installed map.
+An approach trial requires a positive observed gap at first contact.
+
+The comparison checks the binary, map digest, settings, pre-raid state,
+first contact and initial unit samples. It subtracts the first policy's
+outcomes from the second's. Look at worker and guard deaths, raiders killed, time
 to first guard shot, and actual minerals collected across the whole player.
 A disappearance alone cannot confirm a kill. Missing collection counters
 leave income unknown. The bank change is reported separately. The worker
 activity estimate holds each observation for the next four loops.
+
+In `assist`, a miner taking damage can gather from another local patch
+if the route clears visible weapons. When guards project a losing first
+exchange, ready workers can attack from melee range or a short step away.
+The controller takes the nearest workers until the estimated first kill
+precedes or ties the first loss. It leaves queued orders intact and only
+recalls an attack it saw accepted. Mining and combat share a command budget.
+
+Inspect `raid.support_orders` alongside `raid.samples`. Each sample has
+a tick, guards, visible attackers and workers. Unit rows give tag, position,
+health, shields, weapon cooldown and first visible order. Enemy orders and
+cooldowns can be absent or zero even as friendly units take damage.
+Use friendly health changes to check the exchange. They cannot identify
+the shooter by themselves.
 
 Idle mobile ground guards may intercept a visible enemy with a weapon in
 reach of a friendly worker. A short step remains preferable on open ground.

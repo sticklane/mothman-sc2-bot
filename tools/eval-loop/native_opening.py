@@ -15,7 +15,14 @@ SC2 = f"{SC2_HOME}/Versions/Base75689/SC2_x64"
 PORT = "5001"
 BINARY = "/opening"
 DEFAULT_ALTERNATIVE = "assess"
-STUDY_ALTERNATIVES = (DEFAULT_ALTERNATIVE, "skirmish", "reinforce", "passive", "split-fire", "focus-fire")
+STUDY_ALTERNATIVES = (
+    DEFAULT_ALTERNATIVE,
+    "skirmish",
+    "reinforce",
+    "passive",
+    "split-fire",
+    "focus-fire",
+)
 RUN_OPENING = """
 set -eu
 scratch=$(mktemp -d)
@@ -31,6 +38,25 @@ trap 'exit 143' TERM
 shift
 /opening "$@"
 """
+
+
+def resolve_map(arena_dir, name):
+    if (
+        Path(name).name != name
+        or not name.endswith(".SC2Map")
+        or any(char in name for char in (":", "\\", "\x00"))
+    ):
+        raise ValueError("expected an SC2Map basename within arena/maps")
+    maps = (arena_dir / "maps").resolve()
+    path = (maps / name).resolve()
+    if path.parent != maps:
+        raise ValueError("SC2 map resolves outside arena/maps")
+    return path
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def run_opening(
@@ -56,11 +82,16 @@ def run_opening(
     first_production=False,
     first_army=False,
     raid=None,
+    approach=False,
 ):
     if alternative not in STUDY_ALTERNATIVES:
         raise ValueError(f"unsupported native study alternative {alternative!r}")
     if alternative != DEFAULT_ALTERNATIVE and study is None:
         raise ValueError("a native study alternative requires --study")
+    if approach and raid is None:
+        raise ValueError("approach requires --raid")
+    if policy == "assist" and raid is None:
+        raise ValueError("assist requires --raid")
     if raid is not None:
         if (
             len(raid) != 2
@@ -68,9 +99,11 @@ def run_opening(
             or not 0 < raid[0] < 2**32
             or not 1 <= raid[1] <= 5
             or observe_until
-            or policy not in ("defend", "passive")
+            or policy not in ("defend", "passive", "assist")
         ):
-            raise ValueError("raid requires a ground attacker type, 1 to 5 units and a fixed horizon")
+            raise ValueError(
+                "raid requires a ground attacker type, 1 to 5 units and a fixed horizon"
+            )
         first_army = True
     first_production = first_production or first_army
     first_supply = first_supply or first_production
@@ -82,8 +115,10 @@ def run_opening(
         raise ValueError(f"expected an executable frozen binary at {binary}")
     if not map_path.is_file():
         raise ValueError(f"missing SC2 map {map_path}")
-    with binary.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if any(":" in str(path) for path in (binary, map_path)):
+        raise ValueError("mount source paths cannot contain colons")
+    digest = sha256(binary)
+    map_digest = sha256(map_path) if raid is not None else None
     name = f"mothman-opening-{uuid.uuid4().hex}"
     command = [
         "podman",
@@ -128,6 +163,7 @@ def run_opening(
         *(["--first-production"] if first_production else []),
         *(["--first-army"] if first_army else []),
         *(["--raid", *map(str, raid)] if raid is not None else []),
+        *(["--approach"] if approach else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
         *(["--active-site", str(active)] if active else []),
@@ -159,15 +195,19 @@ def run_opening(
     report = json.loads(result.stdout)
     if not isinstance(report, dict):
         raise TypeError("native opening must report a JSON object")
-    with binary.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-            raise ValueError("frozen binary changed while the opening ran")
+    if sha256(binary) != digest:
+        raise ValueError("frozen binary changed while the opening ran")
+    if map_digest is not None:
+        if sha256(map_path) != map_digest:
+            raise ValueError("SC2 map changed while the opening ran")
+        report.update(map=map_path.name, map_sha256=map_digest)
     return {**report, "binary_sha256": digest}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--map", default=MAP, help="SC2Map basename within arena/maps")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument(
         "--race", choices=("Terran", "Zerg", "Protoss", "Random"), required=True
@@ -197,8 +237,14 @@ def main():
         help="Use normal production to complete a Marine, Zealot or Zergling pair",
     )
     parser.add_argument(
-        "--raid", type=int, nargs=2, metavar=("UNIT_TYPE", "COUNT"),
-        help="Run 448 loops of mineral-line defense after the first army, with --policy defend or passive",
+        "--raid",
+        type=int,
+        nargs=2,
+        metavar=("UNIT_TYPE", "COUNT"),
+        help="Run 448 loops of mineral-line defense after the first army, with --policy defend, passive or assist",
+    )
+    parser.add_argument(
+        "--approach", action="store_true", help="Start the raid at an approach point"
     )
     parser.add_argument("--fronts", type=int, choices=range(6), default=0)
     parser.add_argument(
@@ -215,7 +261,7 @@ def main():
     )
     parser.add_argument(
         "--policy",
-        choices=("defend", "withdraw", "volley-exit", *STUDY_ALTERNATIVES),
+        choices=("defend", "assist", "withdraw", "volley-exit", *STUDY_ALTERNATIVES),
         default="defend",
     )
     parser.add_argument(
@@ -252,12 +298,20 @@ def main():
     args = parser.parse_args()
     if args.formation and (not args.fronts or args.gap != 4 or args.forces != [2, 3]):
         parser.error("--formation requires fronts and sets force counts and spacing")
-    limit = 4000 if args.first_army or args.first_production else 1800 if args.first_supply else 560
+    limit = (
+        4000
+        if args.first_army or args.first_production
+        else 1800
+        if args.first_supply
+        else 560
+    )
     if args.observe_until % 4 or not 0 <= args.observe_until <= limit:
         parser.error(f"--observe-until requires a multiple of four up to {limit}")
     if not args.fronts and args.forces != [2, 3]:
         parser.error("--forces requires a front")
-    if not args.fronts and ((args.policy != "defend" and not args.raid) or args.gap != 4):
+    if not args.fronts and (
+        (args.policy != "defend" and not args.raid) or args.gap != 4
+    ):
         parser.error("a policy or gap requires at least one encounter")
     if args.active_site and (args.site or args.active_site > args.fronts):
         parser.error("--active-site requires a deployed site and excludes --site")
@@ -270,7 +324,7 @@ def main():
     try:
         report = run_opening(
             args.binary.resolve(),
-            (args.arena_dir / "maps" / MAP).resolve(),
+            resolve_map(args.arena_dir, args.map),
             args.race,
             args.seed,
             args.caps,
@@ -287,6 +341,7 @@ def main():
             first_production=args.first_production,
             first_army=args.first_army,
             raid=args.raid,
+            approach=args.approach,
             recover_workers=args.recover_workers,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

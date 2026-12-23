@@ -11,10 +11,7 @@ use super::WorkerRace;
 
 // SC2 ability for a unit-target mineral gather; shared across the three races.
 const HARVEST_GATHER: u32 = 3666;
-// Mineral lines come from the nearest eight patches within the source's
-// classification radius. Only workers in the local owned-base area qualify.
-const MINERAL_RADIUS: f64 = 11.5;
-const LOCAL_WORKER_RADIUS: f64 = 14.5;
+use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS};
 const PATCHES_PER_BASE: usize = 8;
 const MAX_MINERS_PER_PATCH: u8 = 3;
 

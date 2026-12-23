@@ -1,5 +1,9 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
+mod mineral_escape;
+mod mineral_support;
+use mineral_escape::escape_patch;
+pub use mineral_support::MineralSupport;
 mod skirmish;
 mod splash;
 pub use splash::safer_shot;

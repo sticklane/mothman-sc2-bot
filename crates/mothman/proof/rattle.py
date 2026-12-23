@@ -1,4 +1,4 @@
-"""Build contracts over four straight-line Rust functions in a separate Rattle module."""
+"""Build contracts over straight-line Rust functions in a separate Rattle module."""
 
 import argparse
 import json
@@ -10,6 +10,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
+    (
+        "defense/mineral_support.rs",
+        "can_assist",
+        "mining && not loaded && ready && not escaping && safe",
+    ),
     ("arbitration.rs", "can_append", "primary_allows && chain_allows && not blocked"),
     ("engagement.rs", "released", "prior || (selected && admitted && accepted)"),
     ("engagement.rs", "reload_step", "reloading && exposed && not busy && not hazard"),

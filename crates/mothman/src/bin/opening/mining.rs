@@ -56,6 +56,7 @@ impl Mining {
             return;
         }
         let mut excluded: HashSet<_> = reserved.iter().map(|s| s.producer.0).collect();
+        excluded.extend(orders.iter().flat_map(|order| order.tags.iter().copied()));
         if self.holds_builder {
             excluded.extend(self.builder);
         }
