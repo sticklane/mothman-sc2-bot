@@ -5805,12 +5805,15 @@
       (hash-set! state 'v2-prev-ally-by-tag ally-bt-top)
       (hash-set! state 'v2-worker-death-sites losses)
       losses))
-  (define recent-bldg-death-sites
+  ;; Keep exact add-on pad losses alongside the general placement corpse sites.
+  (define-values (recent-bldg-death-sites recent-addon-death-sites)
     (let ([kept (filter (lambda (v) (and (vector? v) (> (vector-ref v 2) frame)))
-                        (hash-ref (rt-l2-scratch rt) 'v2-recent-bldg-death-sites '()))])
+                        (hash-ref (rt-l2-scratch rt) 'v2-recent-bldg-death-sites '()))]
+          [addon-kept (filter (lambda (site) (placement:addon-pad-loss-active? site frame))
+                              (hash-ref (rt-l2-scratch rt) 'v2-recent-addon-death-sites '()))])
       (if (or cold-init-or-rewind? synth-snapshot-jump?)
-          kept
-          (for/fold ([acc kept]) ([(bid pvec) (in-hash prev-bldgs-ht)])
+          (values kept '())
+          (for/fold ([acc kept] [addon-losses addon-kept]) ([(bid pvec) (in-hash prev-bldgs-ht)])
             (define psym (vector-ref pvec 0))
             (define pbx (vector-ref pvec 1))
             (define pby (vector-ref pvec 2))
@@ -5825,11 +5828,13 @@
                                                                   (exact->inexact (hash-ref cb 'y -9999.0)))
                                                      2.5))) ; physics: 2.5t same-pad morph replacement radius
                                           ally-bldgs)))))
-                (cons (vector pbx pby (+ frame placement:destroyed-site-lifetime) psym
-                              (vector-ref pvec 4))
-                      (filter (lambda (v) (> (fast-dist2d pbx pby (vector-ref v 0) (vector-ref v 1)) 3.0)) acc))
-                acc)))))
+                (let ([site (vector pbx pby (+ frame placement:destroyed-site-lifetime) psym
+                                    (vector-ref pvec 4))])
+                  (values (placement:record-building-loss acc site)
+                          (placement:record-addon-pad-loss addon-losses site)))
+                (values acc addon-losses))))))
   (hash-set! (rt-l2-scratch rt) 'v2-recent-bldg-death-sites recent-bldg-death-sites)
+  (hash-set! (rt-l2-scratch rt) 'v2-recent-addon-death-sites recent-addon-death-sites)
   (define recent-th-death-sites
     (placement:update-destroyed-th-pads
      (hash-ref (rt-l2-scratch rt) 'v2-recent-th-death-sites '())
@@ -6538,7 +6543,7 @@
        obs map-grids (fp-enemy-near-th-26? step-fp)
        (eq? (live-bot-runtime-posture rt) 'defend-rush)
        terran-fam-airborne? terran-rax-floor-blocked?
-       #:perception step-fp #:recent-building-losses recent-bldg-death-sites))
+       #:perception step-fp #:recent-building-losses recent-addon-death-sites))
     (define step-terran-addons
       (if (eq? race 'Terran)
           (for/fold ([acc '()]) ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))

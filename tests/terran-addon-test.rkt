@@ -10,6 +10,30 @@
 (define (u id type x y [progress 1.0])
   (hash 'id id 'type type 'x x 'y y 'build-progress progress 'hp 100 'max-hp 100))
 
+(define (make-loss-trace)
+  (define rt (make-live-bot-runtime #:race 'Terran))
+  (lambda (frame buildings dead-tags #:general-sites [general-sites #f])
+    (step-live-bot-runtime!
+     rt (hash 'frame frame 'race 'Terran 'enemy-race 'Terran
+              'base-x 37.5 'base-y 34.5 'enemy-x 37.5 'enemy-y 144.5
+              'ally-buildings (cons (u 1 'orbital-command 37.5 34.5) buildings)
+              'dead-unit-tags dead-tags))
+    (define state (rt-l2-scratch rt))
+    (when general-sites
+      (define losses (hash-ref state 'v2-recent-bldg-death-sites))
+      (check-equal? (map (lambda (site) (vector-ref site 0)) losses) general-sites))
+    (hash-ref state 'v2-recent-addon-death-sites)))
+
+(define (trace-pad-open? frame losses x y)
+  (define facility (u 2 'factory x y))
+  (define fp (build-frame-perception frame '() (list facility) '() '() #:race 'Terran))
+  (define-values (open? clear? _lift-blocked?)
+    (make-terran-addon-checks (hash) #f #f #f (lambda (_) #f) (lambda () #f)
+                              #:perception fp #:recent-building-losses losses))
+  (define eligible? (open? facility 'factory))
+  (check-equal? (clear? x y) eligible?)
+  eligible?)
+
 (define (barracks-commands blocked? #:established? [ready? #f] #:siege? [siege? #f]
                            #:other-ready? [other? #f] #:tag [tag 2])
   (define start (if ready? 4600 3944))
@@ -90,6 +114,40 @@
      (check-pad 18080 '() (lost 'supply-depot) #t)
      (check-pad 18100 '() (lost 'factory-techlab) #t)
      (check-pad 18100 (list tank) (lost 'factory-techlab) #f))
+   (test-case "Two observed add-on deaths in one frame close both nearby pads"
+     (define step (make-loss-trace))
+     (step 18000 (list (u 10 'factory-techlab 61.0 77.0 0.2)
+                       (u 11 'factory-reactor 61.0 80.0 0.2)) '())
+     (define losses (step 18004 '() '(10 11)))
+     (check-false (trace-pad-open? 18008 losses 58.5 77.5))
+     (check-false (trace-pad-open? 18008 losses 58.5 80.5))
+     (check-true (trace-pad-open? 18008 losses 58.5 83.5))
+     (check-false (trace-pad-open? 18100 (step 18100 '() '()) 58.5 77.5))
+     (define expired (step 18101 '() '()))
+     (check-true (trace-pad-open? 18101 expired 58.5 77.5))
+     (check-equal? expired '()))
+   (test-case "A nearby ordinary building death preserves the pad cooldown"
+     (define step (make-loss-trace))
+     (define pad (u 10 'factory-techlab 61.0 77.0 0.2))
+     (define first-depot (u 11 'supply-depot 61.0 79.0))
+     (define next-depot (u 12 'supply-depot 63.0 79.0))
+     (step 18000 (list pad first-depot next-depot) '())
+     (step 18004 (list first-depot next-depot) '(10))
+     (step 18008 (list next-depot) '(11))
+     (define losses (step 18012 '() '(12) #:general-sites '(63.0)))
+     (check-false (trace-pad-open? 18012 losses 58.5 77.5)))
+   (test-case "A different add-on destroyed on the same pad refreshes its cooldown"
+     (define step (make-loss-trace))
+     (step 18000 (list (u 10 'factory-techlab 61.0 77.0 0.2)) '())
+     (step 18004 '() '(10))
+     (step 18060 (list (u 11 'factory-reactor 61.0 77.0 0.2)) '())
+     (define losses (step 18064 '() '(11)))
+     (check-equal? (length losses) 1)
+     (check-false (trace-pad-open? 18101 losses 58.5 77.5))
+     (check-true (trace-pad-open? 18161 losses 58.5 77.5))
+     (define rewound (step 18060 '() '()))
+     (check-true (trace-pad-open? 18060 rewound 58.5 77.5))
+     (check-equal? rewound '()))
    (test-case "Pending lifts change eligibility without rebuilding the frame index"
      (define pending '())
      (define-values (add! airborne? blocked?) (make-terran-lift-checks (lambda () pending)))

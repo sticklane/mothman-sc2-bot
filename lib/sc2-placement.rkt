@@ -76,6 +76,7 @@
  terran-addon-pad-aabb
  terran-addon-pad-clear?
  make-terran-addon-checks make-terran-lift-checks
+ record-addon-pad-loss addon-pad-loss-active?
  footprint-on-creep?
  extract-simcity-creep-ref
  footprint-free-of-creep?
@@ -108,6 +109,7 @@
  pad->xy
  pad-already-owned?
  pad-camped-posterior
+ record-building-loss
  update-destroyed-th-pads
  update-worker-death-sites
  destroyed-site-lifetime
@@ -4227,6 +4229,25 @@
   ;; Allow two siege volleys for a hidden attacker to reappear.
   (SC2-SECONDS->FRAMES (* 2 (hash-ref (sc2-unit-combat-stats 'siege-tank-sieged) 'weapon-period))))
 
+(define (addon-pad-key x y) (cons (exact-round x) (exact-round y)))
+
+(define (addon-loss-key site)
+  (and (memq (vector-ref site 3)
+             '(barracks-techlab barracks-tech-lab barracks-reactor
+               factory-techlab factory-tech-lab factory-reactor
+               starport-techlab starport-tech-lab starport-reactor
+               techlab tech-lab reactor))
+       (addon-pad-key (vector-ref site 0) (vector-ref site 1))))
+
+(define (addon-pad-loss-active? site frame)
+  (<= 0 (- frame (- (vector-ref site 2) destroyed-site-lifetime)) addon-retry-delay))
+
+(define (record-addon-pad-loss losses site)
+  (define key (addon-loss-key site))
+  (if key
+      (cons site (filter (lambda (prior) (not (equal? key (addon-loss-key prior)))) losses))
+      losses))
+
 (define (make-terran-addon-checks obs map-grids under-siege? defending? airborne? rax-floor-blocked?
                                   #:perception [fp #f] #:recent-building-losses [losses '()])
   (define pads (make-hasheq))
@@ -4237,26 +4258,19 @@
         (and (eq? family 'barracks) (or defend-now? (rax-floor-blocked?)))))
   ;; Index by the physical pad. A Reactor on a lost Tech Lab's footprint
   ;; faces the same gun. Do not close the other production slots.
-  (define (pad-key x y) (cons (exact-round x) (exact-round y)))
   (define lost
     (and fp (pair? losses)
          (for/hash ([site (in-list losses)]
-                    #:when (and (memq (vector-ref site 3)
-                                      '(barracks-techlab barracks-tech-lab barracks-reactor
-                                        factory-techlab factory-tech-lab factory-reactor
-                                        starport-techlab starport-tech-lab starport-reactor
-                                        techlab tech-lab reactor))
-                                (<= 0 (- (frame-perception-frame fp)
-                                         (- (vector-ref site 2) destroyed-site-lifetime))
-                                    addon-retry-delay)))
-           (values (pad-key (vector-ref site 0) (vector-ref site 1)) #t))))
+                    #:do [(define key (addon-loss-key site))]
+                    #:when (and key (addon-pad-loss-active? site (frame-perception-frame fp))))
+           (values key #t))))
   (define (status-at bx by)
     (cond
       [(not (and (real? bx) (real? by))) 'unknown]
       [else
        (define-values (x y) (terran-addon-pad-pos bx by))
        (cond
-         [(or (and lost (hash-ref lost (pad-key x y) #f))
+         [(or (and lost (hash-ref lost (addon-pad-key x y) #f))
               (and fp (structure-site-under-fire? fp x y 'tech-lab))) 'exposed]
          [(and map-grids (not (terran-addon-pad-clear? bx by obs))) 'blocked]
          [else 'clear])]))
@@ -5269,6 +5283,13 @@
 ;; Keep one count per site, even when the general structure list coalesces
 ;; losses at the same coordinates.
 (define destroyed-site-lifetime (SC2-SECONDS->FRAMES 120.0))
+
+(define (record-building-loss losses site)
+  (define x (vector-ref site 0))
+  (define y (vector-ref site 1))
+  (cons site
+        (filter (lambda (prior) (> (dist2d x y (vector-ref prior 0) (vector-ref prior 1)) 3.0))
+                losses)))
 
 ;; Use the previous perception index for the last position of each confirmed
 ;; casualty. Missing tags alone can be miners in gas or passengers in transit.
