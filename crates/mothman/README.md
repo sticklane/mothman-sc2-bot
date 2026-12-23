@@ -47,7 +47,9 @@ the Lean models as independent references while migrating each controller.
   under direct vision. The opening projects both histories into scouting
   inputs. Missing expansion coordinates leave the enemy base count unknown.
   Visible army value covers paid contacts seen at the end of the drill.
-  Contacts without a known price are counted separately. Snapshot ingestion,
+  Contacts without a known price are counted separately. Military contact
+  age remains unknown until the first sighting. Transports count toward
+  investment without refreshing this clock. Snapshot ingestion,
   army memory, tech inference and live strategic directives remain incomplete.
 
 ## Test and replay
@@ -70,7 +72,7 @@ export PLTCOMPILEDROOTS="$TMPDIR:"
 cargo fmt --manifest-path crates/mothman/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/mothman/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/mothman/Cargo.toml -- --include-ignored
-python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_front_comparison \
+python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_raid_comparison test_front_comparison \
     test_mine_formations test_engagement_comparison test_study_formations test_mine_contact_formations
 cargo xtask proposals "$MOTHMAN_TIMELINE" "$CAPTURE/timelineresume392.json"
 cargo xtask benchmark "$MOTHMAN_TIMELINE"
@@ -221,6 +223,44 @@ eligible selections, admitted tags and per-tag omission reasons. Keep
 normal scheduling on `step` when traces are unnecessary. Compare those
 records with observed weapon cooldowns and orders. Automatic fire can
 continue for several observations without a new command.
+
+## Defend a working mineral line
+
+Use `--raid UNIT_TYPE COUNT` to continue from the completed opening for
+448 loops. Only the one to five attackers are spawned. The real workers
+keep mining, the first combat units defend, and no further units are
+purchased. This tests a sudden incursion at the line. Approach scouting,
+reinforcements and the opponent's micro are outside this drill.
+
+Run each policy in a fresh local game. The control keeps SC2 automatic
+behavior, worker recovery and the free camera tour. For example, to test
+two Zerglings against a naturally produced Zealot, use the frozen binary
+from the opening example.
+
+```bash
+for policy in passive defend
+do
+    cargo xtask drill opening "$RUN/opening" --seed 789 --race Protoss \
+        --caps 540 260 900 --recover-workers --raid 105 2 --policy "$policy" \
+        > "$RUN/raid-$policy.json"
+done
+python3 -B tools/eval-loop/raid_comparison.py "$RUN/raid-passive.json" "$RUN/raid-defend.json"
+```
+
+The comparison requires identical binary, settings, pre-raid state and
+first contact snapshot. The reported deltas subtract passive outcomes
+from active ones. Look at worker and guard deaths, raiders killed, time
+to first guard shot, and actual minerals collected across the whole player.
+A disappearance alone cannot confirm a kill. Missing collection counters
+leave income unknown. The bank change is reported separately. The worker
+activity estimate holds each observation for the next four loops.
+
+Idle mobile ground guards may intercept a visible enemy with a weapon in
+reach of a friendly worker. A short step remains preferable on open ground.
+If a structure blocks the step and there are no observed hazards, a point
+attack lets SC2 route to the fight without following a retreating target.
+The intercept respects active casts, queued commands and existing point
+attacks. Ready shots and emergency escapes still have priority.
 
 ## Compare local engagement choices
 

@@ -192,12 +192,14 @@ pub(crate) fn plan_frame(
     if !shooters.is_empty() {
         let threats = worker_threats(frame, data, attack_enemies);
         for (unit, kind) in shooters {
-            if let Some(point) =
+            if let Some(order) =
                 pursue_worker_threat(world, data, map, unit, kind, &threats, &hazards)
             {
-                let mut proposal = move_proposal(vec![unit.tag], point);
-                proposal.intent = Intent::Routine;
-                proposals.push(proposal);
+                proposals.push(Proposal {
+                    tags: vec![unit.tag],
+                    order,
+                    intent: Intent::Routine,
+                });
             }
         }
     }
@@ -314,10 +316,19 @@ fn pursue_worker_threat(
     kind: &UnitType,
     threats: &[(&Unit, bool)],
     hazards: &[Hazard],
-) -> Option<Point> {
+) -> Option<Order> {
     // A short ground intercept lets combat regain the decision next frame.
     // Never issue a persistent attack on an out-of-range raider.
-    if unit.flying || kind.movement_speed <= 0.0 || !matches!(unit.kind, 74 | 83 | 311) {
+    if unit.flying || kind.movement_speed <= 0.0 || crate::perception::worker(unit) {
+        return None;
+    }
+    // Preserve queued work, active casts, and point attacks. An in-range
+    // shot or emergency escape is decided earlier and can still intervene.
+    if unit.orders.len() > 1
+        || unit.orders.first().is_some_and(|o| {
+            o.ability != MOVE && (!matches!(o.ability, ATTACK | 3674) || o.target == 0)
+        })
+    {
         return None;
     }
     let start = xy(unit);
@@ -375,7 +386,28 @@ fn pursue_worker_threat(
     let standoff = f64::from(weapon_range(kind, enemy) + enemy.radius);
     let stride = STRIDE.min(distance_sq(start, target).sqrt() - standoff);
     let point = step(start, direction(start, target), stride);
-    (stride > 0.0 && safe(point)).then_some(point)
+    if stride <= 0.0 {
+        return None;
+    }
+    if safe(point) {
+        return Some(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((point.0 as f32, point.1 as f32)),
+        });
+    }
+    // A home structure can obstruct a straight step from the production
+    // site. Let SC2 route an idle guard to the observed fight location.
+    // A point order cannot follow a retreating raider across the map.
+    (unit.orders.is_empty()
+        && hazards.is_empty()
+        && !enemy.flying
+        && map.pathable(enemy.x.floor(), enemy.y.floor()))
+    .then_some(Order {
+        ability: ATTACK,
+        target: 0,
+        point: Some((enemy.x, enemy.y)),
+    })
 }
 
 fn focus<'a>(

@@ -55,11 +55,23 @@ def run_opening(
     recover_workers=False,
     first_production=False,
     first_army=False,
+    raid=None,
 ):
     if alternative not in STUDY_ALTERNATIVES:
         raise ValueError(f"unsupported native study alternative {alternative!r}")
     if alternative != DEFAULT_ALTERNATIVE and study is None:
         raise ValueError("a native study alternative requires --study")
+    if raid is not None:
+        if (
+            len(raid) != 2
+            or any(type(n) is not int for n in raid)
+            or not 0 < raid[0] < 2**32
+            or not 1 <= raid[1] <= 5
+            or observe_until
+            or policy not in ("defend", "passive")
+        ):
+            raise ValueError("raid requires a ground attacker type, 1 to 5 units and a fixed horizon")
+        first_army = True
     first_production = first_production or first_army
     first_supply = first_supply or first_production
     if recover_workers and not first_supply:
@@ -115,6 +127,7 @@ def run_opening(
         *(["--first-supply"] if first_supply else []),
         *(["--first-production"] if first_production else []),
         *(["--first-army"] if first_army else []),
+        *(["--raid", *map(str, raid)] if raid is not None else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
         *(["--active-site", str(active)] if active else []),
@@ -183,6 +196,10 @@ def main():
         action="store_true",
         help="Use normal production to complete a Marine, Zealot or Zergling pair",
     )
+    parser.add_argument(
+        "--raid", type=int, nargs=2, metavar=("UNIT_TYPE", "COUNT"),
+        help="Run 448 loops of mineral-line defense after the first army, with --policy defend or passive",
+    )
     parser.add_argument("--fronts", type=int, choices=range(6), default=0)
     parser.add_argument(
         "--site",
@@ -240,7 +257,7 @@ def main():
         parser.error(f"--observe-until requires a multiple of four up to {limit}")
     if not args.fronts and args.forces != [2, 3]:
         parser.error("--forces requires a front")
-    if not args.fronts and (args.policy != "defend" or args.gap != 4):
+    if not args.fronts and ((args.policy != "defend" and not args.raid) or args.gap != 4):
         parser.error("a policy or gap requires at least one encounter")
     if args.active_site and (args.site or args.active_site > args.fronts):
         parser.error("--active-site requires a deployed site and excludes --site")
@@ -269,6 +286,7 @@ def main():
             first_supply=args.first_supply,
             first_production=args.first_production,
             first_army=args.first_army,
+            raid=args.raid,
             recover_workers=args.recover_workers,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

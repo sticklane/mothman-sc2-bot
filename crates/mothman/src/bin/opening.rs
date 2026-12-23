@@ -3,18 +3,20 @@
 mod build_order;
 #[path = "opening/building.rs"]
 mod building;
-#[path = "opening/mining.rs"]
-mod mining;
-#[path = "opening/production.rs"]
-mod production;
-use build_order::{BuildOrder, Goal};
 #[path = "opening/formation.rs"]
 mod formation;
 #[path = "opening/fronts.rs"]
 mod fronts;
-use formation::{Formation, Scenario};
+#[path = "opening/mining.rs"]
+mod mining;
+#[path = "opening/production.rs"]
+mod production;
+#[path = "opening/raid.rs"]
+mod raid;
 #[path = "opening/withdraw.rs"]
 mod withdraw;
+use build_order::{BuildOrder, Goal};
+use formation::{Formation, Scenario};
 use fronts::Front;
 use mothman::{
     actions::Action,
@@ -26,8 +28,11 @@ use mothman::{
     scheduler::{Candidate, Caps},
     transport::game::LocalGame,
 };
+use raid::Raid;
 use serde_json::json;
 use std::{env, error::Error, num::NonZeroU32};
+
+const RAID_LOOPS: u32 = 448;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -42,12 +47,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut goal = Goal::Worker;
     let mut recover_workers = false;
+    let mut raid_spec = None;
     let mut formation = None;
     let mut study = None;
     let mut alternative = None;
@@ -69,6 +75,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let arg = options.next().ok_or("missing option argument")?;
         match flag {
+            "--raid" => {
+                let kind = arg.parse::<u32>()?;
+                let count = options.next().ok_or("missing raid count")?.parse::<u32>()?;
+                if kind == 0
+                    || !(1..=5).contains(&count)
+                    || raid_spec.replace((kind, count)).is_some()
+                {
+                    return Err("expected one enemy type and 1 to 5 attackers".into());
+                }
+                goal = Goal::Army;
+            }
             "--study" => study = Some(serde_json::from_str::<Vec<Formation>>(arg)?),
             "--formation" => formation = Some(serde_json::from_str::<Formation>(arg)?),
             "--fronts" => n = arg.parse()?,
@@ -112,7 +129,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         || !horizon.is_multiple_of(4)
         || n > 5
         || (goal != Goal::Worker && n != 0)
-        || (n == 0 && (policy != "defend" || gap != 4 || forces != [2, 3]))
+        || (raid_spec.is_some() && (horizon != 0 || !matches!(policy, "passive" | "defend")))
+        || (n == 0 && ((raid_spec.is_none() && policy != "defend") || gap != 4 || forces != [2, 3]))
         || site.is_some_and(|s| n != 1 || !(1..=5).contains(&s) || active.is_some())
         || active.is_some_and(|s| s == 0 || s > n)
     {
@@ -141,6 +159,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         skip,
         horizon,
         goal,
+        raid_spec,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -195,6 +214,7 @@ struct Trial<'a> {
     skip: usize,
     horizon: u32,
     goal: Goal,
+    raid_spec: Option<(u32, u32)>,
     recover_workers: bool,
 }
 
@@ -213,6 +233,7 @@ fn run(
         skip,
         horizon,
         goal,
+        raid_spec,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -259,7 +280,12 @@ fn run(
     let start = count(&world);
     let mut build = BuildOrder::new(&world, &data, race, start, goal)?;
     let mut structures = mothman::owm::EnemyStructureHistory::default();
-    let limit = goal.limit();
+    let mut raid: Option<Raid> = None;
+    let mut disruption: Option<MiningDisruption> = None;
+    let mut contacts = mothman::owm::OwmContactHistory::default();
+    let mut raid_initial = None;
+    let mut raid_contact = None;
+    let limit = goal.limit() + if raid_spec.is_some() { RAID_LOOPS } else { 0 };
     let mut completed = None;
     let mut moves = 0;
     let mut charged = 0;
@@ -295,15 +321,51 @@ fn run(
         }
         let enemy_workers = history.observe(&world, &data);
         let enemy_structures = structures.observe(&world, &data);
+        contacts.observe(&world, &data);
         let frame = build.observe(&world, &data, worker)?;
         if build.finished(count(&world)) {
             completed.get_or_insert(world.tick);
         }
-        if completed.is_some() && world.tick >= horizon && moves > 0 {
+        if let Some(attack) = &mut raid {
+            attack.observe(&world);
+            if raid_contact.is_none() {
+                if !attack.all_seen() {
+                    return Err("incomplete initial raid contact".into());
+                }
+                raid_contact = Some(raid::snapshot(&world));
+            }
+            disruption
+                .as_mut()
+                .ok_or("missing mining observations")?
+                .observe(&world);
+        } else if let Some((kind, number)) = raid_spec
+            && completed.is_some()
+        {
+            if !data
+                .units
+                .get(&kind)
+                .is_some_and(|u| !u.structure && u.ground_range > 0.)
+            {
+                return Err("raid requires a unit with a ground weapon".into());
+            }
+            let combat = build.army.as_ref().ok_or("raid requires first army")?.kind;
+            let (attack, spawn) = Raid::start(&world, worker, combat, kind, number)?;
+            raid_initial = Some(raid::snapshot(&world));
+            disruption = Some(MiningDisruption::start(&world, worker));
+            game.spawn(&[spawn])?;
+            raid = Some(attack);
+        }
+        let done = raid.as_ref().map_or(world.tick >= horizon, |a| {
+            world.tick - a.started_tick >= RAID_LOOPS
+        });
+        if completed.is_some() && done && moves > 0 {
             if fronts.len() != n
                 || fronts.iter().any(|f| f.camera_visits == 0)
-                || !build.finished(count(&world))
-                || charged != build.charged() + fronts.iter().map(|f| f.commands).sum::<u32>()
+                || (raid.is_none() && !build.finished(count(&world)))
+                || charged
+                    != build.charged()
+                        + fronts.iter().map(|f| f.commands).sum::<u32>()
+                        + raid.as_ref().map_or(0, |a| a.commands)
             {
                 return Err(format!(
                     "incomplete front or inconsistent budget {}",
@@ -313,11 +375,12 @@ fn run(
             }
             let scouting =
                 mothman::owm::OwmScouting::from_histories(enemy_workers, &structures, &[]);
-            return Ok(json!({
+            let mut report = json!({
                 "status":"verified","race":format!("{race:?}"),"requested":requested,
                 "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,
                 "end_tick":world.tick,"initial_score":initial_score,"score":world.score,
-                "owm_visible_army":mothman::owm::OwmVisibleArmy::from_world(&world,&data),
+                "owm_visible_army":contacts.current(),"owm_last_contact":contacts.last_contact_tick(),
+                "owm_contact_age_seconds":contacts.staleness_seconds(),
                 "enemy_workers":enemy_workers,"enemy_structures":enemy_structures,"owm_scouting":scouting,
                 "first_production":build.first,"spawning_pool":build.pool,"first_army":build.army,
                 "consumed_workers":build.consumed(),"mining":build.supply.as_ref().map(|_| &build.mining),
@@ -326,7 +389,15 @@ fn run(
                 "fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
-            }));
+            });
+            if let Some(raid) = raid {
+                report["raid_spec"] = json!(raid_spec);
+                report["raid_initial"] = json!(raid_initial);
+                report["raid_contact"] = json!(raid_contact);
+                report["raid"] = json!(raid);
+                report["mining_disruption"] = json!(disruption);
+            }
+            return Ok(report);
         }
         let mut ledger = frame.ledger(&world);
         let reservation = build.reserve(&frame, game, &world, &data, &mut ledger)?;
@@ -359,6 +430,15 @@ fn run(
             build.mining.propose(&world, race, &slots, &mut external);
         }
         let mut planned = groups.clone();
+        if let Some(attack) = &raid
+            && policy == "defend"
+        {
+            planned.push(mothman::runtime::Group {
+                id: 2,
+                value: 1,
+                tags: attack.guards(&world),
+            });
+        }
         let mut exit_tags = std::collections::HashSet::new();
         for (group, front) in planned.iter_mut().zip(&fronts) {
             group.tags.retain(|tag| !exited.contains(tag));
@@ -439,6 +519,9 @@ fn run(
                     _ => None,
                 };
                 return Err(format!("{policy} rejected at loop {} {result:?} {action:?} visibility {:?} target {target:?} deaths {:?}",world.tick,target.and_then(|u|world.visibility(u.x,u.y)),world.dead_units).into());
+            }
+            if let Some(attack) = &mut raid {
+                attack.record(world.tick, &batch);
             }
             build.mining.record(world.tick, &batch);
             moves += batch

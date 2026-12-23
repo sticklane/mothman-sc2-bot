@@ -358,3 +358,77 @@ fn idle_guards_agree_on_first_contact_without_stealing_an_active_move() {
     });
     assert!(plan(&world, &data, &map(), &[1, 10]).is_empty());
 }
+
+#[test]
+fn idle_guards_can_route_around_a_structure_to_an_exposed_worker() {
+    let (mut world, mut data) = defense();
+    world.allies.insert(
+        6,
+        Unit {
+            tag: 6,
+            kind: 84,
+            x: 3.,
+            y: 7.,
+            health: 20.,
+            ..Default::default()
+        },
+    );
+    world.allies.get_mut(&2).unwrap().x = 7.;
+    let map = map();
+    for (id, range) in [(48, 5.), (73, 0.1), (105, 0.1)] {
+        data.units.insert(
+            id,
+            UnitType {
+                ground_range: range,
+                movement_speed: 3.,
+                ..Default::default()
+            },
+        );
+        let guard = world.allies.get_mut(&1).unwrap();
+        guard.kind = id;
+        guard.x = 10.;
+        guard.orders.clear();
+        let orders = plan(&world, &data, &map, &[1]);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].intent, Intent::Routine);
+        assert_eq!(
+            orders[0].order,
+            Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some((2., 7.))
+            }
+        );
+        world.allies.get_mut(&1).unwrap().orders = vec![orders[0].order.clone()];
+        assert!(plan(&world, &data, &map, &[1]).is_empty());
+        world.allies.get_mut(&1).unwrap().orders = vec![
+            Order {
+                ability: 16,
+                point: Some((11., 7.)),
+                ..Default::default()
+            };
+            2
+        ];
+        assert!(plan(&world, &data, &map, &[1]).is_empty());
+    }
+    let guard = world.allies.get_mut(&1).unwrap();
+    guard.orders.clear();
+    guard.kind = 84;
+    data.units.insert(
+        84,
+        UnitType {
+            ground_range: 0.1,
+            movement_speed: 3.,
+            ..Default::default()
+        },
+    );
+    assert!(plan(&world, &data, &map, &[1]).is_empty());
+    world.allies.get_mut(&1).unwrap().kind = 48;
+    world.effects.push(Effect {
+        id: 11,
+        positions: vec![(6., 7.)],
+        radius: 1.25,
+        ..Default::default()
+    });
+    assert!(plan(&world, &data, &map, &[1]).is_empty());
+}

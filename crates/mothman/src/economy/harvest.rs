@@ -172,3 +172,205 @@ fn distance_squared(a: &Unit, b: &Unit) -> f64 {
     let dy = f64::from(a.y) - f64::from(b.y);
     dx * dx + dy * dy
 }
+
+/// Mineral-line exposure for the workers present near a ready base at start.
+/// Per-state worker loops use the previous observation over each sample interval.
+#[derive(Debug, serde::Serialize)]
+pub struct MiningDisruption {
+    worker_kind: u32,
+    start_tick: u32,
+    end_tick: u32,
+    initial_workers: usize,
+    income_source: &'static str,
+    collected_minerals_delta: Option<f32>,
+    collected_vespene_delta: Option<f32>,
+    net_mineral_bank_change: i64,
+    worker_loops: MiningExposure,
+    samples: Vec<MiningSample>,
+    uncertainties: [&'static str; 3],
+    #[serde(skip)]
+    start_minerals: u32,
+    #[serde(skip)]
+    score_counters: [Option<(f32, f32)>; 2],
+    #[serde(skip)]
+    perspective: Option<(u32, i32)>,
+    #[serde(skip)]
+    workers: Vec<u64>,
+    #[serde(skip)]
+    dead: HashSet<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+struct MiningExposure {
+    gathering: u64,
+    returning_minerals: u64,
+    idle: u64,
+    other_order: u64,
+    missing: u64,
+    confirmed_dead: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct MiningSample {
+    tick: u32,
+    workers: MiningExposure,
+    mineral_bank: u32,
+}
+
+impl MiningDisruption {
+    pub fn start(world: &World, worker: u32) -> Self {
+        let town_halls: &[u32] = match worker {
+            45 => &[18, 130, 132],
+            84 => &[59],
+            104 => &[86, 100, 101],
+            _ => &[],
+        };
+        let bases: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                town_halls.contains(&u.kind)
+                    && ready_ground_unit(u)
+                    && !world.dead_units.contains(&u.tag)
+                    && world.neutral.values().any(|patch| {
+                        patch.mineral_contents > 0
+                            && distance_squared(u, patch) <= MINERAL_RADIUS.powi(2)
+                    })
+            })
+            .collect();
+        let mut workers: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == worker
+                    && ready_ground_unit(u)
+                    && !world.dead_units.contains(&u.tag)
+                    && bases
+                        .iter()
+                        .any(|base| distance_squared(u, base) <= LOCAL_WORKER_RADIUS.powi(2))
+            })
+            .map(|u| u.tag)
+            .collect();
+        workers.sort_unstable();
+        workers.dedup();
+        let (perspective, counters) = collection_score(world);
+        let mut tracker = Self {
+            worker_kind: worker,
+            start_tick: world.tick,
+            end_tick: world.tick,
+            initial_workers: workers.len(),
+            income_source: "net_mineral_bank_change",
+            collected_minerals_delta: None,
+            collected_vespene_delta: None,
+            net_mineral_bank_change: 0,
+            worker_loops: MiningExposure::default(),
+            samples: Vec::new(),
+            start_minerals: world.minerals,
+            score_counters: counters.map(|v| v.map(|v| (v, v))),
+            perspective,
+            workers,
+            dead: HashSet::new(),
+            uncertainties: [
+                "Collection score is player-wide. Mineral bank change includes spending and is not gross mining income.",
+                "A missing worker is not a confirmed death. Only the observation death feed confirms death.",
+                "Orders and mineral cargo indicate mining activity, not deposits. Cohort is fixed at start, with previous samples held across intervals.",
+            ],
+        };
+        tracker.observe(world);
+        tracker
+    }
+
+    pub fn observe(&mut self, world: &World) {
+        if let Some(previous) = self.samples.last() {
+            if world.tick <= previous.tick {
+                return;
+            }
+            let dt = u64::from(world.tick - previous.tick);
+            let prior = previous.workers;
+            self.worker_loops.gathering += dt * prior.gathering;
+            self.worker_loops.returning_minerals += dt * prior.returning_minerals;
+            self.worker_loops.idle += dt * prior.idle;
+            self.worker_loops.other_order += dt * prior.other_order;
+            self.worker_loops.missing += dt * prior.missing;
+            self.worker_loops.confirmed_dead += dt * prior.confirmed_dead;
+        }
+        self.end_tick = world.tick;
+        self.net_mineral_bank_change = i64::from(world.minerals) - i64::from(self.start_minerals);
+        let (perspective, counters) = collection_score(world);
+        let deltas = std::array::from_fn(|index| {
+            if perspective.is_none() || perspective != self.perspective {
+                return None;
+            }
+            let current = counters[index]?;
+            let (baseline, last) = self.score_counters[index]?;
+            if current < last {
+                self.score_counters[index] = None;
+                return None;
+            }
+            self.score_counters[index] = Some((baseline, current));
+            Some(current - baseline)
+        });
+        [self.collected_minerals_delta, self.collected_vespene_delta] = deltas;
+        self.income_source = if self.collected_minerals_delta.is_some() {
+            "player_collection_score"
+        } else {
+            "net_mineral_bank_change"
+        };
+        for &tag in &world.dead_units {
+            if self.workers.binary_search(&tag).is_ok() {
+                self.dead.insert(tag);
+            }
+        }
+        let mut exposure = MiningExposure::default();
+        for tag in &self.workers {
+            if self.dead.contains(tag) {
+                exposure.confirmed_dead += 1;
+                continue;
+            }
+            let Some(unit) = world
+                .allies
+                .get(tag)
+                .filter(|u| u.kind == self.worker_kind && u.health > 0.0)
+            else {
+                exposure.missing += 1;
+                continue;
+            };
+            match unit.orders.first() {
+                None => exposure.idle += 1,
+                Some(order)
+                    if matches!(order.ability, 1 | 295 | 298 | 1183 | HARVEST_GATHER)
+                        && world
+                            .neutral
+                            .get(&order.target)
+                            .is_some_and(|patch| patch.mineral_contents > 0) =>
+                {
+                    exposure.gathering += 1
+                }
+                // Mineral cargo buffs (normal and rich). Do not count gas delivery.
+                Some(order)
+                    if matches!(order.ability, 296 | 299 | 1184 | 3667)
+                        && unit.buffs.iter().any(|buff| matches!(buff, 271 | 272)) =>
+                {
+                    exposure.returning_minerals += 1
+                }
+                Some(_) => exposure.other_order += 1,
+            }
+        }
+        self.samples.push(MiningSample {
+            tick: world.tick,
+            workers: exposure,
+            mineral_bank: world.minerals,
+        });
+    }
+}
+
+fn collection_score(world: &World) -> (Option<(u32, i32)>, [Option<f32>; 2]) {
+    let Some(score) = &world.score else {
+        return (None, [None; 2]);
+    };
+    (
+        score.player_id.zip(score.score_type),
+        [score.collected_minerals, score.collected_vespene]
+            .map(|value| value.filter(|&counter| counter.is_finite() && counter >= 0.0)),
+    )
+}

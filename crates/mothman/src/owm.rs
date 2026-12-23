@@ -255,12 +255,14 @@ fn gelu(x: f64) -> f64 {
 
 mod army;
 mod belief;
+mod contacts;
 mod history;
 mod observations;
 mod scouting;
 mod structures;
 
 pub use army::OwmVisibleArmy;
+pub use contacts::OwmContactHistory;
 pub use observations::OwmObservation;
 
 pub use belief::{

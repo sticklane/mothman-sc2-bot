@@ -23,6 +23,7 @@ fn score_preserves_perspective_and_missing_values() {
             "total": -1,
             "killed_value_units": 125.5,
             "killed_value_structures": 0.0,
+            "collected_minerals": null, "collected_vespene": null,
             "killed_minerals": {"none": 12.0, "army": 100.25, "economy": 25.0, "technology": 17.0, "upgrade": 0.0},
             "killed_vespene": {"none": null, "army": 32.0, "economy": null, "technology": null, "upgrade": null},
             "lost_minerals": {"none": null, "army": null, "economy": 50.0, "technology": null, "upgrade": null},

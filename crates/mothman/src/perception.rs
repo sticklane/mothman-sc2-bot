@@ -171,6 +171,6 @@ fn positioned(unit: &Unit) -> bool {
     unit.x.is_finite() && unit.y.is_finite()
 }
 
-fn worker(unit: &Unit) -> bool {
+pub(crate) fn worker(unit: &Unit) -> bool {
     matches!(unit.kind, 45 | 84 | 104 | 268) && unit.health > 0.0 && !unit.hallucination
 }

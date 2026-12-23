@@ -27,7 +27,7 @@ def score(obs):
         "player_id": obs.player_common.player_id or None,
         "score_type": field(msg, "score_type"),
         "total": field(msg, "score"),
-        **{name: field(details, name) for name in ("killed_value_units", "killed_value_structures")},
+        **{name: field(details, name) for name in ("killed_value_units", "killed_value_structures", "collected_minerals", "collected_vespene")},
         **{
             name: breakdown(details, name)
             for name in (

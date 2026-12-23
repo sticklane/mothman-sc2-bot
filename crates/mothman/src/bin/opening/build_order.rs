@@ -34,7 +34,7 @@ impl Goal {
 
 #[derive(Debug, Serialize)]
 pub struct FirstArmy {
-    kind: u32,
+    pub kind: u32,
     count: u32,
     minerals: u32,
     supply_halves: u32,

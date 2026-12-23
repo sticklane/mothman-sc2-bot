@@ -18,6 +18,11 @@ impl OwmVisibleArmy {
     /// Use paid nonworker, nonstructure contacts, matching the scope of
     /// `vis-enemy-army-w` in `lib/opponent-world-model.rkt`.
     pub fn from_world(world: &World, data: &UnitData) -> Self {
+        Self::scan(world, data).0
+    }
+
+    pub(super) fn scan(world: &World, data: &UnitData) -> (Self, bool) {
+        let mut military = false;
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         let mut evidence = Self::default();
         for (&tag, unit) in &world.enemies {
@@ -39,6 +44,12 @@ impl OwmVisibleArmy {
             {
                 continue;
             }
+            // Transports count toward visible investment without resetting
+            // the military contact clock in the live opponent model.
+            military |= !matches!(unit.kind, 54 | 81 | 136)
+                && data.units.get(&unit.kind).is_some_and(|kind| {
+                    kind.mineral_cost > 0 || kind.vespene_cost > 0 || matches!(unit.kind, 501 | 687)
+                });
             if let Some((weighted, unweighted)) = contact_value(data, unit.kind) {
                 evidence.weighted += weighted;
                 evidence.unweighted += unweighted;
@@ -47,7 +58,7 @@ impl OwmVisibleArmy {
                 evidence.unvalued_contacts += 1;
             }
         }
-        evidence
+        (evidence, military)
     }
 
     /// The visible force is part of the retained force. Preserve a higher

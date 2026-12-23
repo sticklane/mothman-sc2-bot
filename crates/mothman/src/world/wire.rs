@@ -57,6 +57,10 @@ pub(super) struct ScoreDetails {
     pub killed_value_units: Option<f32>,
     #[prost(float, optional, tag = "6")]
     pub killed_value_structures: Option<f32>,
+    #[prost(float, optional, tag = "7")]
+    pub collected_minerals: Option<f32>,
+    #[prost(float, optional, tag = "8")]
+    pub collected_vespene: Option<f32>,
     #[prost(message, optional, tag = "14")]
     pub killed_minerals: Option<CategoryScore>,
     #[prost(message, optional, tag = "15")]
