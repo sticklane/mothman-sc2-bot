@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run with ANTT_ROOT pointing at the antt directory of anthropics/rattle.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ANTT_ROOT:?Set ANTT_ROOT to the pinned Rattle checkout under antt}"
+root=$(realpath "$ANTT_ROOT")
+test -d "$root/lib/src"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export ANTT_CACHE_DIR="$work/cache"
+mkdir -p "$work/src" "$ANTT_CACHE_DIR"
+python3 - "$root" > "$work/antt-project.json" <<'PY'
+import json, sys
+print(json.dumps({"name": "mothman", "mounts": {"std": sys.argv[1] + "/lib", "native": sys.argv[1] + "/lib/native"}, "native-extensions": ["nat"]}))
+PY
+cp proof/src/Lib.antt "$work/src/Lib.antt"
+cargo run --locked --quiet --example proof_cases >> "$work/src/Lib.antt"
+test "$(grep -c '^case[0-9]* :' "$work/src/Lib.antt")" -eq 32
+test "$(grep -c '^ack[0-9]*[a-z]* :' "$work/src/Lib.antt")" -eq 64
+cd "$work"
+antt check src
+antt-core --allow-native-ext nat --show mothman.protected "$ANTT_CACHE_DIR" > "$work/checked"
+echo 'AnTT checked the order and budget invariants, 32 decisions and 64 acknowledgements. Core checked the proof cache.'

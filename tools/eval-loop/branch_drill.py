@@ -8,9 +8,11 @@ This measures a short tactical response, not ladder strength.
 
 import argparse
 import asyncio
+import hashlib
 import itertools
 import json
 import math
+import struct
 import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -27,6 +29,7 @@ PROBE, DRONE, LING = 84, 104, 105
 SCV, MARINE, ADEPT = 45, 48, 311
 SHADE = 801
 REAPER = 49
+SHIELD_BATTERY = 1910
 CAST_SHADE = 2544
 CANCEL_SHADE = 2594
 CANCEL_AT = 112  # Fixture timing in loops from release, before the transfer.
@@ -99,6 +102,11 @@ def visible(obs, owner, kind):
     ]
 
 
+def death_events(obs):
+    event = getattr(obs.raw_data, "event", None)
+    return tuple(sorted(event.dead_units)) if event is not None else ()
+
+
 def state(obs):
     """The caller checks the clock. Ignore enumeration order. Keep exact values."""
     units = sorted(
@@ -116,11 +124,12 @@ def state(obs):
             u.engaged_target_tag,
             tuple(u.buff_ids),
             tuple(order.SerializeToString() for order in u.orders),
+            u.is_powered if u.unit_type == SHIELD_BATTERY else None,
         )
         for u in obs.raw_data.units
         if u.owner in (1, 2) and u.display_type == 1
     )
-    return obs.player_common.minerals, units
+    return obs.player_common.minerals, units, death_events(obs)
 
 
 def summary(obs, case=DEFAULT):
@@ -159,8 +168,13 @@ def details(obs, case):
     if case.worker == DRONE:
         return {"drones": units(obs, 1, DRONE), "raiders": units(obs, 2, PROBE)}
     if case.attacker == REAPER:
-        return {"probes": units(obs, 1, PROBE), "guards": units(obs, 1, ADEPT),
-                "raiders": units(obs, 2, REAPER)}
+        return {
+            "probes": units(obs, 1, PROBE),
+            "guards": units(obs, 1, ADEPT),
+            "raiders": units(obs, 2, REAPER),
+            "batteries": units(obs, 1, SHIELD_BATTERY),
+            "dead_units": list(death_events(obs)),
+        }
     if case.worker == PROBE:
         return {"probes": units(obs, 1, PROBE)}
     return {
@@ -179,6 +193,8 @@ def units(obs, owner, kind):
             "shield": u.shield,
             "cooldown": u.weapon_cooldown,
             "engaged": u.engaged_target_tag,
+            **({"energy": u.energy, "powered": u.is_powered}
+               if kind == SHIELD_BATTERY else {}),
             "order": u.orders[0].ability_id if u.orders else None,
             "target": u.orders[0].target_unit_tag if u.orders else None,
         }
@@ -242,6 +258,21 @@ def raid_step(obs, case, retreat, base, age):
     return orders
 
 
+def command_target(cmd):
+    if cmd.get("target"):
+        return cmd["target"]
+    if cmd.get("point") or cmd.get("x") or cmd.get("y"):
+        return cmd["x"], cmd["y"]
+    return None
+
+
+def command_key(cmd):
+    target = command_target(cmd)
+    if isinstance(target, tuple):
+        target = struct.pack("<ff", *target)
+    return cmd["ability"], tuple(cmd["units"]), bool(cmd.get("queued")), target
+
+
 def command_results(game):
     return {
         "rejected": game.rejected,
@@ -283,7 +314,7 @@ async def compare(
         initial = controllers(response, tick, controls)
         if response.observation.observation.game_loop != tick:
             raise RuntimeError("drill clock drifted in common prefix")
-        if from_release or initial["before"] != initial["after"]:
+        if from_release or game.order_keys(initial["before"]) != game.order_keys(initial["after"]):
             break
         if not visible(response.observation.observation, 1, case.worker):
             return {"status": "unchanged", "rejected": rejected}
@@ -362,12 +393,22 @@ async def compare(
                     )
         histories[side] = frames
         result[side] = dict(summary(obs, case), **details(obs, case))
+        if case.attacker == REAPER:
+            raiders = set(trace[0]["raiders"])
+            deaths = {}
+            for row in [*trace, result[side]]:
+                for tag in raiders.intersection(row["dead_units"]):
+                    deaths.setdefault(tag, row.get("elapsed", horizon))
+            result[side]["reaper_deaths"] = deaths
     result["first_order_change"] = None
     for a, b in zip(result["trace"]["before"], result["trace"]["after"], strict=True):
-        if a["orders"] != b["orders"]:
+        if game.order_keys(a["orders"]) != game.order_keys(b["orders"]):
             result["first_order_change"] = a["elapsed"]
             break
-        if a != b:
+        if (
+            dict(a, orders=None, rejected=None) != dict(b, orders=None, rejected=None)
+            or game.rejection_keys(a["rejected"]) != game.rejection_keys(b["rejected"])
+        ):
             return dict(result, status="prefix_mismatch", elapsed=a["elapsed"])
     change = first_change(histories["before"], histories["after"])
     first = result["first_order_change"]
@@ -490,13 +531,14 @@ def first_change(before, after):
             continue
         units_a = {u[0]: u for u in left[1]}
         units_b = {u[0]: u for u in right[1]}
+        deaths = set(left[2] if len(left) > 2 else ()) ^ set(right[2] if len(right) > 2 else ())
         return {
             "elapsed": index * STEP,
             "minerals_changed": left[0] != right[0],
             "changed_tags": sorted(
                 tag
-                for tag in units_a.keys() | units_b.keys()
-                if units_a.get(tag) != units_b.get(tag)
+                for tag in units_a.keys() | units_b.keys() | deaths
+                if tag in deaths or units_a.get(tag) != units_b.get(tag)
             ),
         }
     return None
@@ -550,14 +592,48 @@ def controller(build, root, case, *, ladder=None):
             raise RuntimeError(f"controller exited with {proc.returncode} in {build}")
 
 
-def drive(root, clients):
+def assign_guards(original, tags, replacement):
+    """One owner for guard orders, including mixed worker/guard selections."""
+    assigned = set(tags)
+    seen = set()
+    for cmd in replacement:
+        if not cmd["units"]:
+            raise ValueError("empty guard selection")
+        for tag in cmd["units"]:
+            if tag not in assigned or tag in seen:
+                raise ValueError("invalid or repeated guard")
+            seen.add(tag)
+    remaining = []
+    for cmd in original:
+        others = [tag for tag in cmd["units"] if tag not in assigned]
+        if others:
+            remaining.append(dict(cmd, units=others))
+    return remaining + replacement
+
+
+def guard_assignment(obs, orders, keep_spells):
+    casting = {tag for cmd in orders if keep_spells and cmd["ability"] in (CAST_SHADE, CANCEL_SHADE)
+               for tag in cmd["units"]}
+    return sorted(u.tag for u in visible(obs, 1, ADEPT) if u.tag not in casting)
+
+
+def drive(root, clients, guards=None, *, keep_spells=False):
     def step(response, tick, sides):
         if response.observation.observation.game_loop != tick:
             raise RuntimeError("controller clock mismatch")
         (root / f"{tick}.pb").write_bytes(response.SerializeToString())
         for side in sides:
             print(tick, file=clients[side].stdin, flush=True)
-        return {side: json.loads(clients[side].stdout.readline()) for side in sides}
+        commands = {side: json.loads(clients[side].stdout.readline()) for side in sides}
+        if guards and "after" in commands and tick >= RELEASE:
+            tags = guard_assignment(response.observation.observation, commands["after"], keep_spells)
+            print(json.dumps({"tick": tick, "tags": tags}), file=guards.stdin, flush=True)
+            replacement = json.loads(guards.stdout.readline())
+            for cmd in replacement:
+                if cmd["ability"] == 16 and not cmd.get("target"):
+                    cmd["point"] = True
+            commands["after"] = assign_guards(commands["after"], tags, replacement)
+        return commands
 
     return step
 
@@ -592,6 +668,14 @@ class Game:
         await self.release()
         return self.response
 
+    @staticmethod
+    def order_keys(commands):
+        return [command_key(cmd) for cmd in commands]
+
+    @staticmethod
+    def rejection_keys(rejected):
+        return [(command_key(row), row["result"], row["target_type"]) for row in rejected]
+
     async def send(self, commands, bot_count=None):
         from s2clientprotocol import raw_pb2
 
@@ -606,11 +690,11 @@ class Game:
                 unit_tags=cmd["units"],
                 queue_command=cmd.get("queued", False),
             )
-            if cmd.get("target"):
-                order.target_unit_tag = cmd["target"]
-            elif cmd.get("x") or cmd.get("y"):
-                order.target_world_space_pos.x = cmd["x"]
-                order.target_world_space_pos.y = cmd["y"]
+            target = command_target(cmd)
+            if isinstance(target, tuple):
+                order.target_world_space_pos.x, order.target_world_space_pos.y = target
+            elif target is not None:
+                order.target_unit_tag = target
             request.actions.add().action_raw.unit_command.CopyFrom(order)
         codes = (await self.call(action=request)).action.result
         for i, (code, cmd) in enumerate(zip(codes, commands, strict=True)):
@@ -753,11 +837,11 @@ class Game:
             defenses = [spawn(PROBE, case.miners - 12, -3, 0), spawn(60, 1, 3.5, 3.5),
                         spawn(ADEPT, 2, 2.2, -2.0)]
             if not self.no_battery:
-                defenses.append(spawn(1910, 1, -1.5, 3.5))
+                defenses.append(spawn(SHIELD_BATTERY, 1, -1.5, 3.5))
         else:
             defenses = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
             if not self.no_battery:
-                defenses.append(spawn(1910, 1, 2, 0))
+                defenses.append(spawn(SHIELD_BATTERY, 1, 2, 0))
             defenses.extend([spawn(311, 1, 4, 0), spawn(74, 2, 3, 1)])
         await self.call(debug=s.RequestDebug(debug=defenses))
         obs = (await self.observe(STEP)).observation.observation
@@ -825,7 +909,7 @@ class Game:
             expected = {SCV: 16, MARINE: 2, case.hall: 1}
         elif case.attacker == REAPER:
             expected = {PROBE: case.miners, ADEPT: 2, case.hall: 1, 60: 1,
-                        1910: int(not self.no_battery)}
+                        SHIELD_BATTERY: int(not self.no_battery)}
         else:
             expected = {
                 PROBE: 12,
@@ -835,7 +919,7 @@ class Game:
                 60: 1,
                 62: 1,
                 72: 1,
-                1910: int(not self.no_battery),
+                SHIELD_BATTERY: int(not self.no_battery),
             }
         if (
             obs.game_loop != RELEASE
@@ -885,7 +969,13 @@ async def run(args, root):
                     name: stack.enter_context(controller("/" + name, root, case))
                     for name in ("before", "after")
                 }
-                step = drive(root, clients)
+                guards = None
+                if args.rust_guards:
+                    guards = stack.enter_context(subprocess.Popen(
+                        [args.rust_guards, root], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, text=True,
+                    ))
+                step = drive(root, clients, guards, keep_spells=args.keep_guard_spells)
                 await game.release(step, clients)
                 return dict(
                     await compare(
@@ -919,6 +1009,9 @@ def launch(args):
             "/study/drill-orders.rkt",
         ),
     ]
+    rust_guards = args.rust_guards.resolve() if args.rust_guards else None
+    if rust_guards:
+        bindings.append((rust_guards, "/study/guards"))
     for path, _ in bindings:
         if not path.exists():
             raise FileNotFoundError(path)
@@ -946,6 +1039,10 @@ def launch(args):
         cmd.extend(["--reapers", str(args.reapers)])
     else:
         cmd.extend(["--lings", str(args.lings)])
+    if args.rust_guards:
+        cmd.extend(["--rust-guards", "/study/guards"])
+        if args.keep_guard_spells:
+            cmd.append("--keep-guard-spells")
     if args.split:
         cmd.append("--split")
     if args.flank:
@@ -963,12 +1060,18 @@ def launch(args):
         cmd.append("--shade")
     if args.omit_moves:
         cmd.append("--omit-moves")
+    rust_sha256 = hashlib.sha256(rust_guards.read_bytes()).hexdigest() if rust_guards else None
     data = subprocess.check_output(
         cmd,
         text=True,
         timeout=(600 if args.omit_moves else 150) * max(1, args.horizon / HORIZON),
     )
-    return dict(json.loads(data), before_build=str(before), after_build=str(after))
+    result = dict(json.loads(data), before_build=str(before), after_build=str(after))
+    if rust_guards:
+        result["rust_guards"] = str(rust_guards)
+        result["rust_guards_sha256"] = rust_sha256
+        result["keep_guard_spells"] = args.keep_guard_spells
+    return result
 
 
 def main():
@@ -980,6 +1083,10 @@ def main():
     )
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--keep-guard-spells", action="store_true",
+                        help="Keep any Shade casts from the candidate controller")
+    parser.add_argument("--rust-guards", type=Path,
+                        help="Use a frozen Rust binary for candidate guard micro only")
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--lings", type=int, default=22, help="Protoss vs Zerglings (default 22)"
@@ -1030,6 +1137,10 @@ def main():
         help="Measured loops after the comparison starts (default 400)",
     )
     args = parser.parse_args()
+    if args.keep_guard_spells and not args.rust_guards:
+        parser.error("--keep-guard-spells requires --rust-guards")
+    if args.rust_guards and args.reapers is None:
+        parser.error("--rust-guards requires --reapers")
     if args.horizon <= 0 or args.horizon % STEP:
         parser.error("--horizon requires a positive multiple of four loops")
     if args.split and (args.reapers is None or args.reapers < 2):

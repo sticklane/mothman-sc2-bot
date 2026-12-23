@@ -1,0 +1,435 @@
+use mothman::actions::{Action, ActionCodecError, Target, encode_request};
+use mothman::arbitration::Intent;
+use mothman::runtime::{FrameInput, Group, Runtime, RuntimeError};
+use mothman::scheduler::{Candidate, Caps, ScheduleError};
+use mothman::world::{MapInfo, Order, Unit, UnitData, UnitType, World};
+use std::num::NonZeroU32;
+
+fn map() -> MapInfo {
+    let mut raw = vec![
+        0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+    ];
+    raw.extend([0xff; 32]);
+    MapInfo::decode(&raw).unwrap()
+}
+
+fn fights(count: u32) -> (World, UnitData, Vec<Group>) {
+    let mut world = World {
+        tick: 1,
+        ..World::default()
+    };
+    let mut data = UnitData::default();
+    data.units.insert(
+        311,
+        UnitType {
+            ground_range: 4.0,
+            movement_speed: 3.5,
+            ..UnitType::default()
+        },
+    );
+    data.units.insert(
+        49,
+        UnitType {
+            ground_range: 5.0,
+            ..UnitType::default()
+        },
+    );
+    data.units.insert(
+        1910,
+        UnitType {
+            structure: true,
+            ..UnitType::default()
+        },
+    );
+    let mut groups = Vec::new();
+    for id in 1..=count {
+        let tag = u64::from(id);
+        let y = (id * 3 - 1) as f32;
+        world.allies.insert(
+            tag,
+            Unit {
+                tag,
+                kind: 311,
+                x: 8.0,
+                y,
+                radius: 0.5,
+                health: 70.0,
+                shield: 30.0,
+                shield_max: 70.0,
+                ..Unit::default()
+            },
+        );
+        world.enemies.insert(
+            tag + 100,
+            Unit {
+                tag: tag + 100,
+                kind: 49,
+                x: 4.0,
+                y,
+                radius: 0.375,
+                health: 60.0,
+                ..Unit::default()
+            },
+        );
+        groups.push(Group {
+            id,
+            value: u64::from(id),
+            tags: vec![tag],
+        });
+    }
+    (world, data, groups)
+}
+
+fn runtime(burst_events: u32) -> Runtime {
+    Runtime::new(Caps {
+        apm: 100.0,
+        epm: 100.0,
+        burst_apm: f64::from(burst_events) * 12.0,
+    })
+    .unwrap()
+}
+
+fn candidate(source: u32, intent: Intent, tags: &[u64]) -> Candidate {
+    Candidate {
+        source,
+        intent,
+        ability: 16,
+        target: Target::Point { x: 1.0, y: 4.0 },
+        tags: tags.into(),
+        value: 100,
+        events: NonZeroU32::MIN,
+    }
+}
+
+fn reply(id: u8, results: &[u8]) -> Vec<u8> {
+    // SC2 Response.action with repeated (unpacked) ActionResult, followed by Response.id.
+    let mut bytes = vec![0x5a, (2 * results.len()) as u8];
+    bytes.extend(results.iter().flat_map(|code| [8, *code]));
+    bytes.extend([0x88, 6, id]);
+    bytes
+}
+
+#[test]
+fn runs_three_four_and_five_simultaneous_fights_through_the_actual_planner() {
+    let map = map();
+    for count in [3, 4, 5] {
+        let (world, data, groups) = fights(count);
+        for funded in [count, count - 1] {
+            let mut runtime = runtime(funded);
+            let batch = runtime
+                .step(FrameInput {
+                    world: &world,
+                    data: &data,
+                    map: &map,
+                    groups: &groups,
+                    external: &[],
+                    camera: None,
+                    request_id: 1,
+                })
+                .unwrap();
+            assert_eq!(batch.actions().len(), funded as usize);
+            for (idx, id) in (count - funded + 1..=count).rev().enumerate() {
+                let tag = u64::from(id);
+                assert_eq!(
+                    batch.actions()[idx],
+                    Action::UnitCommand {
+                        ability: 23,
+                        target: Target::Unit(100 + tag),
+                        tags: vec![tag],
+                        queue: false,
+                    }
+                );
+                assert_eq!(batch.origins()[idx].unwrap().source, id);
+                assert!(runtime.last_primary(tag).is_none());
+                assert!(world.allies[&tag].orders.is_empty());
+            }
+            assert!(encode_request(batch.actions(), Some(1)).is_ok());
+        }
+    }
+}
+
+#[test]
+fn worker_orders_cannot_take_another_sources_guard_and_recovery_filters_mixed_groups() {
+    let map = map();
+    let (mut world, data, groups) = fights(3);
+    let guard = world.allies.get_mut(&1).unwrap();
+    guard.cooldown = 20.0;
+    guard.orders = vec![Order {
+        ability: 16,
+        target: 0,
+        point: Some((10.0, guard.y)),
+    }];
+    world.allies.insert(
+        20,
+        Unit {
+            tag: 20,
+            kind: 84,
+            health: 20.0,
+            ..Unit::default()
+        },
+    );
+    world.allies.insert(
+        21,
+        Unit {
+            tag: 21,
+            kind: 84,
+            health: 20.0,
+            ..Unit::default()
+        },
+    );
+    world.allies.insert(
+        22,
+        Unit {
+            tag: 22,
+            kind: 1910,
+            x: 15.0,
+            y: 2.0,
+            health: 150.0,
+            energy: 10.0,
+            progress: 1.0,
+            powered: true,
+            ..Unit::default()
+        },
+    );
+    let mut runtime = runtime(10);
+    let external = [
+        candidate(99, Intent::Routine, &[1, 2, 20, 20, 100, 101]),
+        candidate(1, Intent::Routine, &[1, 21]),
+    ];
+    let batch = runtime
+        .step(FrameInput {
+            world: &world,
+            data: &data,
+            map: &map,
+            groups: &groups,
+            external: &external,
+            camera: None,
+            request_id: 1,
+        })
+        .unwrap();
+    let tags: Vec<_> = batch
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            Action::UnitCommand { tags, .. } => Some(tags.as_slice()),
+            Action::CameraMove { .. } => None,
+        })
+        .collect();
+    assert_eq!(tags, [vec![20], vec![21], vec![3], vec![2]]);
+    assert_eq!(
+        batch
+            .origins()
+            .iter()
+            .flatten()
+            .map(|o| o.source)
+            .collect::<Vec<_>>(),
+        [99, 1, 3, 2]
+    );
+}
+
+#[test]
+fn commits_only_accepted_primary_slots_and_does_not_replace_observation() {
+    let map = map();
+    let (mut world, data, groups) = fights(3);
+    let mut runtime = runtime(10);
+    let external = [candidate(1, Intent::Queue, &[1])];
+    let batch = runtime
+        .step(FrameInput {
+            world: &world,
+            data: &data,
+            map: &map,
+            groups: &groups,
+            external: &external,
+            camera: Some((4.0, 6.0, 0.0)),
+            request_id: 7,
+        })
+        .unwrap();
+    assert_eq!(batch.actions().len(), 5);
+    assert!(runtime.last_primary(1).is_none());
+    assert!(matches!(
+        runtime.acknowledge(&reply(8, &[1, 1, 1, 1, 1])),
+        Err(RuntimeError::Acknowledgement(
+            ActionCodecError::RequestId { .. }
+        ))
+    ));
+    assert!(matches!(
+        runtime.acknowledge(&reply(7, &[1, 1, 1, 1])),
+        Err(RuntimeError::Acknowledgement(
+            ActionCodecError::ResultCount { .. }
+        ))
+    ));
+    assert!(runtime.last_primary(1).is_none());
+    // Camera, guards 3/2/1, and a queued waypoint for guard 1 respectively.
+    runtime.acknowledge(&reply(7, &[1, 1, 3, 1, 1])).unwrap();
+    assert_eq!(runtime.last_primary(1).unwrap().target, Target::Unit(101));
+    assert_eq!(runtime.last_primary(3).unwrap().source, 3);
+    assert!(runtime.last_primary(2).is_none());
+    assert!(world.allies[&1].orders.is_empty());
+    assert!(matches!(
+        runtime.acknowledge(&reply(7, &[1, 1, 3, 1, 1])),
+        Err(RuntimeError::NoPendingRequest)
+    ));
+
+    let previous = *runtime.last_primary(1).unwrap();
+    world.tick += 112;
+    world.enemies.clear();
+    let external = [
+        candidate(1, Intent::Escape, &[1]),
+        candidate(1, Intent::Queue, &[1]),
+    ];
+    runtime
+        .step(FrameInput {
+            world: &world,
+            data: &data,
+            map: &map,
+            groups: &groups,
+            external: &external,
+            camera: None,
+            request_id: 8,
+        })
+        .unwrap();
+    runtime.acknowledge(&reply(8, &[3, 1])).unwrap();
+    assert_eq!(runtime.last_primary(1), Some(&previous));
+}
+
+#[test]
+fn ownership_tick_pending_and_dead_unit_guards_leave_valid_work_retryable() {
+    let map = map();
+    let (mut world, data, mut groups) = fights(3);
+    let mut runtime = runtime(10);
+    groups[1].tags.push(1);
+    let step = |runtime: &mut Runtime, world: &World, groups: &[Group], id| {
+        runtime.step(FrameInput {
+            world,
+            data: &data,
+            map: &map,
+            groups,
+            external: &[],
+            camera: None,
+            request_id: id,
+        })
+    };
+    assert!(matches!(
+        step(&mut runtime, &world, &groups, 1),
+        Err(RuntimeError::OverlappingGroups { tag: 1, .. })
+    ));
+    groups[1].tags.pop();
+    groups[1].id = 1;
+    assert!(matches!(
+        step(&mut runtime, &world, &groups, 1),
+        Err(RuntimeError::DuplicateGroup(1))
+    ));
+    groups[1].id = 2;
+    assert_eq!(
+        step(&mut runtime, &world, &groups, 1)
+            .unwrap()
+            .actions()
+            .len(),
+        3
+    );
+    assert!(matches!(
+        step(&mut runtime, &world, &groups, 2),
+        Err(RuntimeError::AwaitingAcknowledgement(1))
+    ));
+    assert_eq!(runtime.abandon_pending(), Some(1));
+    assert!(matches!(
+        step(&mut runtime, &world, &groups, 1),
+        Err(RuntimeError::NonIncreasingRequestId { .. })
+    ));
+    assert!(matches!(
+        step(&mut runtime, &world, &groups, 2),
+        Err(RuntimeError::Schedule(
+            ScheduleError::NonIncreasingTick { .. }
+        ))
+    ));
+    world.tick += 1;
+    assert_eq!(
+        step(&mut runtime, &world, &groups, 2)
+            .unwrap()
+            .actions()
+            .len(),
+        3
+    );
+    assert!(matches!(
+        runtime.acknowledge(&reply(1, &[1, 1, 1])),
+        Err(RuntimeError::Acknowledgement(
+            ActionCodecError::RequestId { .. }
+        ))
+    ));
+    runtime.acknowledge(&reply(2, &[1, 1, 1])).unwrap();
+    assert!(runtime.last_primary(1).is_some());
+    world.tick += 1;
+    world.dead_units.push(1);
+    assert_eq!(
+        step(&mut runtime, &world, &groups, 3)
+            .unwrap()
+            .actions()
+            .len(),
+        2
+    );
+    assert!(runtime.last_primary(1).is_none());
+}
+
+#[test]
+#[ignore = "requires MOTHMAN_TIMELINE with saved SC2 captures"]
+fn runtime_consumes_real_observation_loops() {
+    use std::{env, fs, path::Path};
+
+    let timeline = env::var("MOTHMAN_TIMELINE").unwrap();
+    let fixture: serde_json::Value = serde_json::from_slice(&fs::read(timeline).unwrap()).unwrap();
+    let game = &fixture["games"][0];
+    let root = Path::new(game["path"].as_str().unwrap());
+    let data = UnitData::decode(&fs::read(root.join("data.pb")).unwrap()).unwrap();
+    let map = MapInfo::decode(&fs::read(root.join("info.pb")).unwrap()).unwrap();
+    let owner = game["side"].as_u64().unwrap() as u32;
+    let start = game["start"].as_u64().unwrap();
+    let mut runtime = runtime(75);
+    let mut count = 0;
+    for (index, tick) in game["ticks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .filter(|&tick| (start..start + 160).contains(&tick))
+        .enumerate()
+    {
+        let world =
+            World::decode(&fs::read(root.join(format!("{tick}.pb"))).unwrap(), owner).unwrap();
+        let group = Group {
+            id: 1,
+            value: 1,
+            tags: world
+                .allies
+                .values()
+                .filter(|u| matches!(u.kind, 74 | 83 | 311))
+                .map(|u| u.tag)
+                .collect(),
+        };
+        let id = index as u8 + 1;
+        let input = || FrameInput {
+            world: &world,
+            data: &data,
+            map: &map,
+            groups: std::slice::from_ref(&group),
+            external: &[],
+            camera: None,
+            request_id: u32::from(id),
+        };
+        let batch = runtime.step(input()).unwrap();
+        if !batch.actions().is_empty() {
+            assert!(encode_request(batch.actions(), Some(u32::from(id))).is_ok());
+            let ack = reply(id, &vec![1; batch.actions().len()]);
+            runtime.acknowledge(&ack).unwrap();
+            count += batch.actions().len();
+        }
+        let mut duplicate = input();
+        duplicate.request_id += 100;
+        assert!(matches!(
+            runtime.step(duplicate),
+            Err(RuntimeError::Schedule(
+                ScheduleError::NonIncreasingTick { .. }
+            ))
+        ));
+    }
+    assert!(count > 0);
+}

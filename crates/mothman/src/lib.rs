@@ -1,0 +1,14 @@
+#![forbid(unsafe_code)]
+
+pub mod actions;
+pub mod arbitration;
+pub mod defense;
+pub mod economy;
+pub mod features;
+pub mod neural;
+pub mod owm;
+pub mod perception;
+pub mod runtime;
+pub mod scheduler;
+pub mod tactics;
+pub mod world;

@@ -1,0 +1,445 @@
+//! Per-frame state and static map and unit data from SC2 raw API responses.
+
+mod wire;
+
+use prost::Message;
+use std::collections::HashMap;
+use std::fmt;
+
+const VISIBLE: i32 = 1;
+const SELF: i32 = 1;
+const NEUTRAL: i32 = 3;
+const ENEMY: i32 = 4;
+const STRUCTURE: i32 = 8;
+
+#[derive(Debug)]
+pub enum DecodeError {
+    Protobuf(prost::DecodeError),
+    Missing(&'static str),
+    InvalidPathing,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protobuf(err) => write!(f, "SC2 protobuf decode failed: {err}"),
+            Self::Missing(field) => write!(f, "SC2 response is missing {field}"),
+            Self::InvalidPathing => write!(f, "SC2 map has an invalid pathing image"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protobuf(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<prost::DecodeError> for DecodeError {
+    fn from(err: prost::DecodeError) -> Self {
+        Self::Protobuf(err)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Order {
+    pub ability: u32,
+    pub target: u64,
+    pub point: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unit {
+    pub tag: u64,
+    pub kind: u32,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub health: f32,
+    pub health_max: f32,
+    pub shield: f32,
+    pub shield_max: f32,
+    pub energy: f32,
+    pub progress: f32,
+    pub cooldown: f32,
+    pub powered: bool,
+    pub flying: bool,
+    pub hallucination: bool,
+    pub cloak: u32,
+    pub buffs: Vec<u32>,
+    pub mineral_contents: i32,
+    pub vespene_contents: i32,
+    pub orders: Vec<Order>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Effect {
+    pub id: u32,
+    pub positions: Vec<(f32, f32)>,
+    pub owner: u32,
+    pub alliance: u32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct World {
+    pub tick: u32,
+    pub minerals: u32,
+    pub vespene: u32,
+    pub food_cap: u32,
+    pub food_used: u32,
+    pub allies: HashMap<u64, Unit>,
+    pub enemies: HashMap<u64, Unit>,
+    pub neutral: HashMap<u64, Unit>,
+    pub effects: Vec<Effect>,
+    pub dead_units: Vec<u64>,
+}
+
+impl World {
+    /// Decode an outer SC2 Response. Only units controlled by `owner` enter
+    /// allies. Enemies must have current visual contact and a world position.
+    pub fn decode(bytes: &[u8], owner: u32) -> Result<Self, DecodeError> {
+        let observation = wire::Response::decode(bytes)?
+            .observation
+            .and_then(|response| response.observation)
+            .ok_or(DecodeError::Missing("observation"))?;
+        let raw = observation
+            .raw
+            .ok_or(DecodeError::Missing("raw observation"))?;
+        let player = observation.player.unwrap_or_default();
+        let owner = if owner == 0 { player.player_id } else { owner };
+        let mut world = Self {
+            tick: observation.tick,
+            minerals: player.minerals,
+            vespene: player.vespene,
+            food_cap: player.food_cap,
+            food_used: player.food_used,
+            effects: raw
+                .effects
+                .into_iter()
+                .map(|effect| Effect {
+                    id: effect.id,
+                    positions: effect.positions.into_iter().map(wire::Point::xy).collect(),
+                    owner: effect.owner.max(0) as u32,
+                    alliance: effect.alliance,
+                    radius: effect.radius,
+                })
+                .collect(),
+            dead_units: raw.event.map_or_else(Vec::new, |event| event.dead_units),
+            ..Self::default()
+        };
+        for raw_unit in raw.units {
+            let units = if raw_unit.alliance == NEUTRAL {
+                &mut world.neutral
+            } else if owner == 0 && raw_unit.alliance == SELF
+                || owner != 0 && raw_unit.owner as u32 == owner
+            {
+                &mut world.allies
+            } else if raw_unit.alliance == ENEMY
+                && raw_unit.display_type == VISIBLE
+                && !raw_unit.blip
+            {
+                &mut world.enemies
+            } else {
+                continue;
+            };
+            if let Some(unit) = Unit::from_wire(raw_unit) {
+                units.insert(unit.tag, unit);
+            }
+        }
+        Ok(world)
+    }
+}
+
+impl Unit {
+    fn from_wire(unit: wire::Unit) -> Option<Self> {
+        let (x, y) = unit.pos?.xy();
+        Some(Self {
+            tag: unit.tag,
+            kind: unit.kind,
+            x,
+            y,
+            radius: unit.radius,
+            health: unit.health,
+            health_max: unit.health_max,
+            shield: unit.shield,
+            shield_max: unit.shield_max,
+            energy: unit.energy,
+            progress: unit.progress,
+            cooldown: unit.cooldown,
+            powered: unit.powered,
+            flying: unit.flying,
+            hallucination: unit.hallucination,
+            cloak: unit.cloak,
+            buffs: unit.buffs,
+            mineral_contents: unit.mineral_contents,
+            vespene_contents: unit.vespene_contents,
+            orders: unit
+                .orders
+                .into_iter()
+                .map(|order| {
+                    let (target, point) = match order.target {
+                        Some(wire::Target::Point(pos)) => (0, Some(pos.xy())),
+                        Some(wire::Target::Unit(tag)) => (tag, None),
+                        None => (0, None),
+                    };
+                    Order {
+                        ability: order.ability,
+                        target,
+                        point,
+                    }
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UnitType {
+    pub mineral_cost: u32,
+    pub vespene_cost: u32,
+    pub ground_range: f32,
+    pub air_range: f32,
+    pub food_required: f32,
+    pub food_provided: f32,
+    pub ability: u32,
+    pub movement_speed: f32,
+    pub structure: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnitData {
+    pub units: HashMap<u32, UnitType>,
+}
+
+impl UnitData {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let data = wire::Response::decode(bytes)?
+            .data
+            .ok_or(DecodeError::Missing("unit data"))?;
+        let units = data
+            .units
+            .into_iter()
+            .map(|unit| {
+                let mut entry = UnitType {
+                    mineral_cost: unit.mineral_cost,
+                    vespene_cost: unit.vespene_cost,
+                    food_required: unit.food_required,
+                    food_provided: unit.food_provided,
+                    ability: unit.ability,
+                    movement_speed: unit.movement_speed,
+                    structure: unit.attributes.contains(&STRUCTURE),
+                    ..UnitType::default()
+                };
+                for weapon in unit.weapons {
+                    match weapon.target_type {
+                        1 => entry.ground_range = entry.ground_range.max(weapon.range),
+                        2 => entry.air_range = entry.air_range.max(weapon.range),
+                        3 => {
+                            entry.ground_range = entry.ground_range.max(weapon.range);
+                            entry.air_range = entry.air_range.max(weapon.range);
+                        }
+                        _ => {}
+                    }
+                }
+                (unit.id, entry)
+            })
+            .collect();
+        Ok(Self { units })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MapInfo {
+    pub width: u32,
+    pub height: u32,
+    pub start_locations: Vec<(f32, f32)>,
+    pathing: Grid,
+}
+
+impl MapInfo {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let raw = wire::Response::decode(bytes)?
+            .info
+            .and_then(|info| info.start_raw)
+            .ok_or(DecodeError::Missing("raw game info"))?;
+        let mut pathing =
+            Grid::from_wire(raw.pathing.ok_or(DecodeError::Missing("pathing grid"))?)?;
+        let start_locations: Vec<_> = raw
+            .start_locations
+            .into_iter()
+            .map(wire::Point::xy)
+            .collect();
+        // Start pads are buildable, but the town hall footprint can block pathing.
+        if let Some(mut placement) = raw.placement.and_then(|image| Grid::from_wire(image).ok()) {
+            placement.calibrate(&start_locations);
+            pathing.flip_y = placement.flip_y;
+            pathing.lsb_first = placement.lsb_first;
+        }
+        Ok(Self {
+            width: pathing.width as u32,
+            height: pathing.height as u32,
+            start_locations,
+            pathing,
+        })
+    }
+
+    pub fn pathable(&self, x: f32, y: f32) -> bool {
+        x.is_finite() && y.is_finite() && self.pathing.read(x.floor() as i32, y.floor() as i32)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Grid {
+    width: i32,
+    height: i32,
+    packed: bool,
+    flip_y: bool,
+    lsb_first: bool,
+    pixels: Vec<u8>,
+}
+
+impl Grid {
+    fn from_wire(image: wire::Image) -> Result<Self, DecodeError> {
+        let size = image.size.ok_or(DecodeError::InvalidPathing)?;
+        if size.width <= 0 || size.height <= 0 {
+            return Err(DecodeError::InvalidPathing);
+        }
+        let count = (size.width as usize)
+            .checked_mul(size.height as usize)
+            .ok_or(DecodeError::InvalidPathing)?;
+        let expected = match image.bits_per_pixel {
+            1 => count.div_ceil(8),
+            8 => count,
+            _ => return Err(DecodeError::InvalidPathing),
+        };
+        if image.pixels.len() != expected {
+            return Err(DecodeError::InvalidPathing);
+        }
+        Ok(Self {
+            width: size.width,
+            height: size.height,
+            packed: image.bits_per_pixel == 1,
+            flip_y: false,
+            lsb_first: false,
+            pixels: image.pixels,
+        })
+    }
+
+    fn read(&self, x: i32, y: i32) -> bool {
+        if !(0..self.width).contains(&x) || !(0..self.height).contains(&y) {
+            return false;
+        }
+        let row = if self.flip_y { self.height - 1 - y } else { y };
+        let index = row as usize * self.width as usize + x as usize;
+        if self.packed {
+            let bit = if self.lsb_first {
+                index % 8
+            } else {
+                7 - index % 8
+            };
+            self.pixels[index / 8] & (1 << bit) != 0
+        } else {
+            self.pixels[index] != 0
+        }
+    }
+
+    fn calibrate(&mut self, starts: &[(f32, f32)]) {
+        let mut best = None;
+        for flip_y in [false, true] {
+            self.flip_y = flip_y;
+            for lsb_first in [false, true] {
+                self.lsb_first = lsb_first;
+                let score = starts
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (x, y) = (x.floor() as i32, y.floor() as i32);
+                        (-2..=2)
+                            .flat_map(|dy| (-2..=2).map(move |dx| (dx, dy)))
+                            .filter(|&(dx, dy)| {
+                                self.read(x.saturating_add(dx), y.saturating_add(dy))
+                            })
+                            .count()
+                    })
+                    .sum::<usize>();
+                if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                    best = Some((score, flip_y, lsb_first));
+                }
+            }
+        }
+        if let Some((_, flip_y, lsb_first)) = best {
+            self.flip_y = flip_y;
+            self.lsb_first = lsb_first;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_currently_visible_enemy_contacts_enter_the_world() {
+        let enemy = |tag, display_type, blip, has_pos: bool| wire::Unit {
+            tag,
+            display_type,
+            blip,
+            alliance: ENEMY,
+            owner: 2,
+            pos: has_pos.then_some(wire::Point { x: 3.5, y: 4.5 }),
+            ..wire::Unit::default()
+        };
+        let observation = wire::Response {
+            observation: Some(wire::ResponseObservation {
+                observation: Some(wire::Observation {
+                    raw: Some(wire::ObservationRaw {
+                        units: vec![
+                            enemy(1, VISIBLE, false, true),
+                            enemy(2, 2, false, true),      // Fog snapshot
+                            enemy(3, 3, false, true),      // Hidden shimmer
+                            enemy(4, 4, false, true),      // Placeholder
+                            enemy(5, VISIBLE, true, true), // Radar blip
+                            enemy(6, VISIBLE, false, false),
+                        ],
+                        ..wire::ObservationRaw::default()
+                    }),
+                    ..wire::Observation::default()
+                }),
+            }),
+            ..wire::Response::default()
+        };
+        let world = World::decode(&observation.encode_to_vec(), 1).unwrap();
+        assert_eq!(world.enemies.len(), 1);
+        assert_eq!(world.enemies[&1].x, 3.5);
+    }
+
+    #[test]
+    fn pathing_uses_world_cells_and_rejects_out_of_bounds_points() {
+        let info = wire::Response {
+            info: Some(wire::GameInfo {
+                start_raw: Some(wire::StartRaw {
+                    pathing: Some(wire::Image {
+                        bits_per_pixel: 1,
+                        size: Some(wire::Size {
+                            width: 4,
+                            height: 2,
+                        }),
+                        pixels: vec![0b1000_0100],
+                    }),
+                    ..wire::StartRaw::default()
+                }),
+            }),
+            ..wire::Response::default()
+        };
+        let map = MapInfo::decode(&info.encode_to_vec()).unwrap();
+        assert!(map.pathable(0.5, 0.5));
+        assert!(map.pathable(1.9, 1.5));
+        assert!(!map.pathable(1.0, 0.5));
+        assert!(!map.pathable(-0.1, 0.5));
+        assert!(!map.pathable(4.0, 1.5));
+        assert!(!map.pathable(0.0, f32::NAN));
+    }
+}

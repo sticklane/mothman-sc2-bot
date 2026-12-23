@@ -38,3 +38,6 @@ ladder/.cache/init_probe/
 *.key
 *.pem
 *.zo
+
+# Local builds of the Rust runtime
+crates/mothman/target/

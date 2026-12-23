@@ -1,0 +1,610 @@
+//! Observation-driven initiatives for a group already assigned to home defense.
+
+use crate::arbitration::Intent;
+use crate::perception::{FramePerception, Units};
+use crate::tactics::{already_attacking, recovering};
+use crate::world::{MapInfo, Order, Unit, UnitData, UnitType, World};
+use std::collections::BTreeSet;
+use std::f64::consts::FRAC_PI_8;
+
+const MOVE: u32 = 16;
+const ATTACK: u32 = 23;
+const SHIELD_BATTERY: u32 = 1910;
+const NEXUS: u32 = 59;
+const STRIDE: f64 = 2.2;
+const BEAM: f64 = 6.0;
+const THREAT_SCAN: f64 = 6.0 + STRIDE;
+const DEFENSE_PERIMETER: f64 = 18.0;
+const READY_COOLDOWN: f32 = 5.5;
+
+type Point = (f64, f64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposal {
+    pub tags: Vec<u64>,
+    pub order: Order,
+    pub intent: Intent,
+}
+
+pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
+    plan_frame(&FramePerception::new(world), data, map, tags)
+}
+
+pub(crate) fn plan_frame(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    map: &MapInfo,
+    tags: &[u64],
+) -> Vec<Proposal> {
+    let world = frame.world;
+    let mut proposals = Vec::new();
+    let mut shooters = Vec::new();
+    let mut reloaders = Vec::new();
+    let hazards = hazards(world);
+    // Gather local contacts for every member, including separated wings.
+    // Keep at least the existing 28-tile tactical scan or full weapon reach.
+    let mut contacts = std::collections::BTreeMap::new();
+    for guard in tags.iter().filter_map(|tag| world.allies.get(tag)) {
+        let Some(kind) = data.units.get(&guard.kind) else {
+            continue;
+        };
+        let reach = kind.ground_range.max(kind.air_range) + guard.radius + frame.max_enemy_radius;
+        for enemy in frame.query_radius(Units::Enemies, guard.x, guard.y, reach.max(28.0)) {
+            if enemy.tag != 0 && !enemy.hallucination && enemy.cloak != 1 {
+                contacts.insert(enemy.tag, enemy);
+            }
+        }
+    }
+    let enemies: Vec<_> = contacts.into_values().collect();
+
+    for tag in tags.iter().copied().collect::<BTreeSet<_>>() {
+        let Some(unit) = world.allies.get(&tag) else {
+            continue;
+        };
+        let Some(kind) = data.units.get(&unit.kind) else {
+            continue;
+        };
+        if unit.health <= 0.0 || unit.hallucination || kind.structure {
+            continue;
+        }
+        // A hazard interrupts a reload. Do not issue a shot while a ground
+        // defender is in an observed impact zone, even if its route is sealed.
+        if !unit.flying && overlapping(unit, &hazards) {
+            if kind.movement_speed > 0.0
+                && let Some(point) = escape(world, data, map, unit, &hazards)
+            {
+                proposals.push(move_proposal(vec![tag], point));
+            }
+        } else if unit.cooldown <= READY_COOLDOWN {
+            shooters.push((unit, kind));
+        } else if matches!(unit.kind, 74 | 83 | 311)
+            && !recovering(world, data, map, unit)
+            && enemies.iter().any(|enemy| {
+                distance_sq(xy(unit), xy(enemy)) <= 28.0_f64.powi(2)
+                    && data.units.get(&enemy.kind).is_some_and(|enemy_kind| {
+                        !enemy_kind.structure
+                            && enemy_kind.ground_range > kind.ground_range.max(kind.air_range)
+                    })
+            })
+        {
+            reloaders.push(unit);
+        }
+    }
+
+    while let Some((enemy, ready)) = focus(data, &enemies, &shooters) {
+        let tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
+        if !already_attacking(world, &tags, enemy.tag) {
+            proposals.push(Proposal {
+                tags,
+                order: Order {
+                    ability: ATTACK,
+                    target: enemy.tag,
+                    point: None,
+                },
+                intent: Intent::ReadyShot,
+            });
+        }
+        shooters.retain(|(unit, _)| !ready.iter().any(|ready| ready.tag == unit.tag));
+    }
+
+    if let Some(point) = battery_step(world, data, map, &enemies, &reloaders, &hazards) {
+        let mut proposal = move_proposal(reloaders.iter().map(|unit| unit.tag).collect(), point);
+        proposal
+            .tags
+            .retain(|tag| world.allies[tag].orders.first() != Some(&proposal.order));
+        if !proposal.tags.is_empty() {
+            proposals.push(proposal);
+        }
+    }
+    if let Some(volley) = opening_volley(data, map, &enemies, &shooters, &hazards) {
+        shooters.retain(|(unit, _)| !volley.tags.contains(&unit.tag));
+        proposals.push(volley);
+    }
+    if !shooters.is_empty() {
+        let threats = worker_threats(frame, data, &enemies);
+        for (unit, kind) in shooters {
+            if let Some(point) =
+                pursue_worker_threat(world, data, map, unit, kind, &threats, &hazards)
+            {
+                let mut proposal = move_proposal(vec![unit.tag], point);
+                proposal.intent = Intent::Routine;
+                proposals.push(proposal);
+            }
+        }
+    }
+    proposals
+}
+
+/// Two idle defenders can agree on a target before either fires. Require
+/// direct approaches of at most one stride. A current order stays in force.
+fn opening_volley(
+    data: &UnitData,
+    map: &MapInfo,
+    enemies: &[&Unit],
+    shooters: &[(&Unit, &UnitType)],
+    hazards: &[Hazard],
+) -> Option<Proposal> {
+    if shooters.len() < 2 {
+        return None;
+    }
+    enemies
+        .iter()
+        .filter(|enemy| {
+            targetable(enemy)
+                && data
+                    .units
+                    .get(&enemy.kind)
+                    .is_some_and(|k| !k.structure && k.ground_range > 0.0)
+        })
+        .filter_map(|enemy| {
+            let mut tags = Vec::new();
+            let mut travel = 0.0;
+            for &(unit, kind) in shooters {
+                if unit.flying || !unit.orders.is_empty() || kind.movement_speed <= 0.0 {
+                    continue;
+                }
+                let range = weapon_range(kind, enemy);
+                if range <= 0.0 {
+                    continue;
+                }
+                let start = xy(unit);
+                let dist = distance_sq(start, xy(enemy)).sqrt();
+                let gap = dist - f64::from(range + unit.radius + enemy.radius);
+                if !(0.0..=STRIDE).contains(&gap) {
+                    continue;
+                }
+                let end = step(start, direction(start, xy(enemy)), gap);
+                if walkable(map, start, end) && opens_hazards(start, end, unit, hazards) {
+                    tags.push(unit.tag);
+                    travel += gap;
+                }
+            }
+            (tags.len() > 1).then_some((enemy.tag, tags, travel))
+        })
+        .min_by(|(at, a, ad), (bt, b, bd)| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| ad.total_cmp(bd))
+                .then_with(|| at.cmp(bt))
+        })
+        .map(|(target, tags, _)| Proposal {
+            tags,
+            order: Order {
+                ability: ATTACK,
+                target,
+                point: None,
+            },
+            intent: Intent::Routine,
+        })
+}
+
+fn worker_threats<'a>(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    enemies: &[&'a Unit],
+) -> Vec<(&'a Unit, bool)> {
+    enemies
+        .iter()
+        .filter_map(|&enemy| {
+            let kind = data.units.get(&enemy.kind)?;
+            if kind.structure || kind.ground_range <= 0.0 || !targetable(enemy) {
+                return None;
+            }
+            let mut exposed = false;
+            let mut targeted = false;
+            let reach = kind.ground_range + enemy.radius + frame.max_worker_radius;
+            for worker in frame.query_radius(Units::Workers, enemy.x, enemy.y, reach) {
+                if in_reach(enemy, kind, worker) {
+                    exposed = true;
+                    targeted |= enemy.orders.first().is_some_and(|order| {
+                        matches!(order.ability, 23 | 3674) && order.target == worker.tag
+                    });
+                }
+            }
+            exposed.then_some((enemy, targeted))
+        })
+        .collect()
+}
+
+fn pursue_worker_threat(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    kind: &UnitType,
+    threats: &[(&Unit, bool)],
+    hazards: &[Hazard],
+) -> Option<Point> {
+    // A short ground intercept lets combat regain the decision next frame.
+    // Never issue a persistent attack on an out-of-range raider.
+    if unit.flying || kind.movement_speed <= 0.0 || !matches!(unit.kind, 74 | 83 | 311) {
+        return None;
+    }
+    let start = xy(unit);
+    // An active shot just beyond range can close during the ready window.
+    // A pursuit Move would cancel it even when the current target is visible.
+    if let Some(order) = unit.orders.first()
+        && matches!(order.ability, ATTACK | 3674)
+        && let Some(current) = world.enemies.get(&order.target)
+        && targetable(current)
+        && current.cloak != 1
+        && !current.hallucination
+    {
+        let range = weapon_range(kind, current);
+        let close = kind.movement_speed * READY_COOLDOWN / 22.4;
+        let reach = f64::from(range + unit.radius + current.radius + close);
+        if range > 0.0 && distance_sq(start, xy(current)) <= reach.powi(2) {
+            return None;
+        }
+    }
+    let (enemy, _) = threats
+        .iter()
+        .copied()
+        .filter(|(enemy, _)| {
+            weapon_range(kind, enemy) > 0.0
+                && distance_sq(start, xy(enemy)) <= DEFENSE_PERIMETER.powi(2)
+        })
+        .min_by(|(a, a_targeted), (b, b_targeted)| {
+            b_targeted
+                .cmp(a_targeted)
+                .then_with(|| by_distance(start, a, b))
+        })?;
+    if already_attacking(world, &[unit.tag], enemy.tag) {
+        return None;
+    }
+    let target = xy(enemy);
+    let safe = |point| {
+        clear_footprint(world, data, point)
+            && walkable(map, start, point)
+            && opens_hazards(start, point, unit, hazards)
+    };
+    // Keep advancing on a safe local move already headed into this fight.
+    if let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
+        && let Some((x, y)) = order.point
+    {
+        let point = (f64::from(x), f64::from(y));
+        if distance_sq(start, point) <= STRIDE.powi(2)
+            && distance_sq(point, target) < distance_sq(start, target)
+            && safe(point)
+        {
+            return None;
+        }
+    }
+    // Aim one guard radius inside the reach boundary so a rounded endpoint
+    // leaves an actual shot window.
+    let standoff = f64::from(weapon_range(kind, enemy) + enemy.radius);
+    let stride = STRIDE.min(distance_sq(start, target).sqrt() - standoff);
+    let point = step(start, direction(start, target), stride);
+    (stride > 0.0 && safe(point)).then_some(point)
+}
+
+fn focus<'a>(
+    data: &UnitData,
+    enemies: &[&'a Unit],
+    shooters: &[(&'a Unit, &UnitType)],
+) -> Option<(&'a Unit, Vec<&'a Unit>)> {
+    enemies
+        .iter()
+        .filter_map(|&enemy| {
+            if !targetable(enemy) {
+                return None;
+            }
+            let ready: Vec<_> = shooters
+                .iter()
+                .filter(|(unit, kind)| in_reach(unit, kind, enemy))
+                .map(|&(unit, _)| unit)
+                .collect();
+            let active = ready
+                .iter()
+                .filter(|unit| {
+                    unit.orders.first().is_some_and(|order| {
+                        matches!(order.ability, 23 | 3674) && order.target == enemy.tag
+                    })
+                })
+                .count();
+            let armed = data
+                .units
+                .get(&enemy.kind)
+                .is_some_and(|kind| kind.ground_range > 0.0 || kind.air_range > 0.0);
+            let hp = enemy.health + enemy.shield;
+            (!ready.is_empty()).then_some((enemy, ready, armed, hp, active))
+        })
+        .max_by(
+            |(a, shots_a, armed_a, hp_a, active_a), (b, shots_b, armed_b, hp_b, active_b)| {
+                armed_a
+                    .cmp(armed_b)
+                    .then(shots_a.len().cmp(&shots_b.len()))
+                    .then_with(|| hp_b.total_cmp(hp_a))
+                    .then(active_a.cmp(active_b))
+                    .then(b.tag.cmp(&a.tag))
+            },
+        )
+        .map(|(enemy, ready, _, _, _)| (enemy, ready))
+}
+
+fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
+    let weapon = weapon_range(kind, enemy);
+    let reach = f64::from(weapon + unit.radius + enemy.radius);
+    let distance = distance_sq(xy(unit), xy(enemy));
+    weapon > 0.0 && distance <= reach * reach && (unit.kind != 32 || distance >= 4.0)
+}
+
+fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
+    if enemy.flying {
+        kind.air_range
+    } else if enemy.kind == 4 {
+        kind.ground_range.max(kind.air_range) // Colossus takes either weapon.
+    } else {
+        kind.ground_range
+    }
+}
+
+fn targetable(enemy: &Unit) -> bool {
+    // Ephemeral shades, charges, and novas cannot take a weapon target.
+    !matches!(enemy.kind, 733 | 801 | 824 | 830 | 2588)
+}
+
+fn battery_step(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    enemies: &[&Unit],
+    units: &[&Unit],
+    hazards: &[Hazard],
+) -> Option<Point> {
+    if !units.iter().any(|unit| unit.shield < unit.shield_max) {
+        return None;
+    }
+    let (x, y) = units.iter().fold((0.0, 0.0), |(x, y), unit| {
+        (x + f64::from(unit.x), y + f64::from(unit.y))
+    });
+    let center = (x / units.len() as f64, y / units.len() as f64);
+    if units
+        .iter()
+        .any(|unit| distance_sq(center, xy(unit)) > STRIDE.powi(2))
+        || hazards
+            .iter()
+            .any(|hazard| distance_sq(center, hazard.point) <= 16.0_f64.powi(2))
+    {
+        return None;
+    }
+    let battery = world
+        .allies
+        .values()
+        .filter(|unit| {
+            unit.kind == SHIELD_BATTERY
+                && unit.health > 0.0
+                && !unit.hallucination
+                && unit.powered
+                && unit.progress >= 0.999
+                && unit.energy > 0.0
+        })
+        .min_by(|a, b| by_distance(center, a, b))?;
+    let start_distance = distance_sq(center, xy(battery));
+    if start_distance <= BEAM.powi(2) || start_distance >= (BEAM + 2.0 * STRIDE).powi(2) {
+        return None;
+    }
+    let threats: Vec<_> = enemies
+        .iter()
+        .copied()
+        .filter(|unit| {
+            data.units
+                .get(&unit.kind)
+                .is_some_and(|kind| kind.ground_range > 0.0)
+        })
+        .collect();
+    if threats
+        .iter()
+        .filter(|unit| distance_sq(center, xy(unit)) <= THREAT_SCAN.powi(2))
+        .take(3)
+        .count()
+        < 3
+    {
+        return None;
+    }
+    let closest = enemies.iter().min_by(|a, b| by_distance(center, a, b))?;
+    let away = direction(xy(closest), center);
+    [0, 1, -1, 2, -2, 3, -3]
+        .into_iter()
+        .map(|index| step(center, away + f64::from(index) * FRAC_PI_8, STRIDE))
+        .filter(|&point| {
+            distance_sq(point, xy(battery)) < start_distance
+                && clear_footprint(world, data, point)
+                && units.iter().all(|unit| {
+                    let start = xy(unit);
+                    let (dx, dy) = (point.0 - start.0, point.1 - start.1);
+                    walkable(map, start, point)
+                        && threats.iter().all(|enemy| {
+                            let (ex, ey) = xy(enemy);
+                            distance_sq(start, (ex, ey)) > THREAT_SCAN.powi(2)
+                                || (ex - start.0) * dx + (ey - start.1) * dy <= 0.0
+                        })
+                })
+        })
+        .min_by(|&a, &b| distance_sq(a, xy(battery)).total_cmp(&distance_sq(b, xy(battery))))
+}
+
+struct Hazard {
+    point: Point,
+    radius: f64,
+}
+
+fn hazards(world: &World) -> Vec<Hazard> {
+    let zones = world.effects.iter().flat_map(|effect| {
+        let friendly = matches!(effect.alliance, 1 | 2);
+        let default = match effect.id {
+            1 => 2.0,                    // Psionic Storm
+            7 => 8.0,                    // Tactical Nuke
+            8 | 9 if !friendly => 5.0,   // Liberator Defender Zone
+            10 | 12 if !friendly => 2.0, // Blinding Cloud or Lurker Spines
+            11 => 1.5,                   // Corrosive Bile
+            _ => 0.0,
+        };
+        effect.positions.iter().filter_map(move |&(x, y)| {
+            (default > 0.0).then_some(Hazard {
+                point: (f64::from(x), f64::from(y)),
+                radius: if effect.radius > 0.0 {
+                    f64::from(effect.radius).max(1.2)
+                } else {
+                    default
+                },
+            })
+        })
+    });
+    let novas = world
+        .allies
+        .values()
+        .chain(world.enemies.values())
+        .filter(|unit| unit.kind == 733)
+        .map(|unit| Hazard {
+            point: xy(unit),
+            radius: 2.2,
+        });
+    let charges = world
+        .enemies
+        .values()
+        .filter(|unit| matches!(unit.kind, 830 | 2588))
+        .map(|unit| Hazard {
+            point: xy(unit),
+            radius: 2.0,
+        });
+    zones.chain(novas).chain(charges).collect()
+}
+
+fn overlapping(unit: &Unit, hazards: &[Hazard]) -> bool {
+    hazards.iter().any(|hazard| {
+        distance_sq(xy(unit), hazard.point) < (hazard.radius + f64::from(unit.radius)).powi(2)
+    })
+}
+
+fn escape(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    hazards: &[Hazard],
+) -> Option<Point> {
+    let start = xy(unit);
+    let clearance = |point| {
+        hazards
+            .iter()
+            .map(|hazard| distance_sq(point, hazard.point).sqrt() - hazard.radius)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let initial = clearance(start);
+    if let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
+        && let Some((x, y)) = order.point
+    {
+        let point = (f64::from(x), f64::from(y));
+        if clearance(point) >= f64::from(unit.radius)
+            && walkable(map, start, point)
+            && opens_hazards(start, point, unit, hazards)
+        {
+            return None;
+        }
+    }
+    (0..16)
+        .map(|index| step(start, f64::from(index) * FRAC_PI_8, STRIDE))
+        .filter(|&point| {
+            clearance(point) > initial
+                && clear_footprint(world, data, point)
+                && walkable(map, start, point)
+                && opens_hazards(start, point, unit, hazards)
+        })
+        .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))
+}
+
+fn opens_hazards(start: Point, point: Point, unit: &Unit, hazards: &[Hazard]) -> bool {
+    let (dx, dy) = (point.0 - start.0, point.1 - start.1);
+    let length = dx * dx + dy * dy;
+    length > 0.0
+        && hazards.iter().all(|hazard| {
+            let (hx, hy) = (hazard.point.0 - start.0, hazard.point.1 - start.1);
+            let t = ((hx * dx + hy * dy) / length).clamp(0.0, 1.0);
+            let nearest = (start.0 + t * dx, start.1 + t * dy);
+            let hit = (hazard.radius + f64::from(unit.radius)).powi(2);
+            distance_sq(nearest, hazard.point) + 1e-9 >= hit.min(distance_sq(start, hazard.point))
+        })
+}
+
+fn clear_footprint(world: &World, data: &UnitData, point: Point) -> bool {
+    !world.allies.values().any(|unit| {
+        !unit.flying
+            && (matches!(unit.kind, NEXUS | SHIELD_BATTERY)
+                || data
+                    .units
+                    .get(&unit.kind)
+                    .is_some_and(|kind| kind.structure))
+            && distance_sq(xy(unit), point)
+                < if unit.kind == NEXUS {
+                    3.5_f64.powi(2)
+                } else {
+                    4.0
+                }
+    })
+}
+
+fn move_proposal(tags: Vec<u64>, point: Point) -> Proposal {
+    Proposal {
+        tags,
+        order: Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((point.0 as f32, point.1 as f32)),
+        },
+        intent: Intent::Escape,
+    }
+}
+
+fn walkable(map: &MapInfo, from: Point, to: Point) -> bool {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let samples = (2.0 * dx.abs().max(dy.abs())).ceil().max(1.0) as u32;
+    (1..=samples).all(|i| {
+        let t = f64::from(i) / f64::from(samples);
+        let x = (from.0 + t * dx).floor() as f32;
+        let y = (from.1 + t * dy).floor() as f32;
+        map.pathable(x, y)
+    })
+}
+
+fn by_distance(center: Point, a: &Unit, b: &Unit) -> std::cmp::Ordering {
+    distance_sq(center, xy(a))
+        .total_cmp(&distance_sq(center, xy(b)))
+        .then(a.tag.cmp(&b.tag))
+}
+
+fn xy(unit: &Unit) -> Point {
+    (f64::from(unit.x), f64::from(unit.y))
+}
+
+fn distance_sq((x, y): Point, (tx, ty): Point) -> f64 {
+    (tx - x).powi(2) + (ty - y).powi(2)
+}
+
+fn direction(from: Point, to: Point) -> f64 {
+    (to.1 - from.1).atan2(to.0 - from.0)
+}
+
+fn step((x, y): Point, angle: f64, stride: f64) -> Point {
+    (x + stride * angle.cos(), y + stride * angle.sin())
+}

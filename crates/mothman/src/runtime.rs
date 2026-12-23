@@ -1,0 +1,301 @@
+//! Connect assigned defenses and external proposals to the SC2 command scheduler.
+
+use crate::actions::{Action, ActionAck, ActionCodecError, Target};
+use crate::arbitration::Intent;
+use crate::defense;
+use crate::scheduler::{Batch, Candidate, Caps, ScheduleError, Scheduler};
+use crate::tactics::recovering;
+use crate::world::{MapInfo, UnitData, World};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::num::NonZeroU32;
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub id: u32,
+    pub value: u64,
+    pub tags: Vec<u64>,
+}
+
+pub struct FrameInput<'a> {
+    pub world: &'a World,
+    pub data: &'a UnitData,
+    pub map: &'a MapInfo,
+    pub groups: &'a [Group],
+    pub external: &'a [Candidate],
+    pub camera: Option<(f32, f32, f32)>,
+    /// Use this ID to encode the returned batch. IDs for sent batches increase within a match.
+    pub request_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Primary {
+    pub tick: u32,
+    pub source: u32,
+    pub ability: u32,
+    pub target: Target,
+}
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    Schedule(ScheduleError),
+    Acknowledgement(ActionCodecError),
+    DuplicateGroup(u32),
+    OverlappingGroups { tag: u64, first: u32, second: u32 },
+    AwaitingAcknowledgement(u32),
+    NoPendingRequest,
+    NonIncreasingRequestId { previous: u32, request_id: u32 },
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Schedule(error) => error.fmt(f),
+            Self::Acknowledgement(error) => error.fmt(f),
+            Self::DuplicateGroup(id) => write!(f, "duplicate defense group ID {id}"),
+            Self::OverlappingGroups { tag, first, second } => {
+                write!(
+                    f,
+                    "unit {tag} is assigned to defense groups {first} and {second}"
+                )
+            }
+            Self::AwaitingAcknowledgement(id) => {
+                write!(f, "SC2 action request {id} is still pending")
+            }
+            Self::NoPendingRequest => f.write_str("there is no pending SC2 action request"),
+            Self::NonIncreasingRequestId {
+                previous,
+                request_id,
+            } => {
+                write!(
+                    f,
+                    "SC2 action request ID {request_id} must follow {previous}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Schedule(error) => Some(error),
+            Self::Acknowledgement(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub struct Runtime {
+    scheduler: Scheduler,
+    pending: Option<Pending>,
+    last_request_id: Option<u32>,
+    primary: HashMap<u64, Primary>,
+}
+
+struct Pending {
+    id: u32,
+    primary: Vec<Option<(Vec<u64>, Primary)>>,
+}
+
+impl Runtime {
+    pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            scheduler: Scheduler::new(caps).map_err(RuntimeError::Schedule)?,
+            pending: None,
+            last_request_id: None,
+            primary: HashMap::new(),
+        })
+    }
+
+    /// Schedule one observation. Only live, controlled tags can be selected.
+    /// External sources can supplement their own group or act on unassigned tags.
+    pub fn step(&mut self, input: FrameInput<'_>) -> Result<Batch, RuntimeError> {
+        if let Some(pending) = &self.pending {
+            return Err(RuntimeError::AwaitingAcknowledgement(pending.id));
+        }
+        let FrameInput {
+            world,
+            data,
+            map,
+            groups,
+            external,
+            camera,
+            request_id,
+        } = input;
+        if let Some(previous) = self.last_request_id
+            && request_id <= previous
+        {
+            return Err(RuntimeError::NonIncreasingRequestId {
+                previous,
+                request_id,
+            });
+        }
+        let dead: HashSet<_> = world.dead_units.iter().copied().collect();
+        let controlled: HashSet<_> = world
+            .allies
+            .iter()
+            .filter(|(tag, unit)| {
+                **tag != 0 && **tag == unit.tag && unit.health > 0.0 && !dead.contains(tag)
+            })
+            .map(|(&tag, _)| tag)
+            .collect();
+        let candidates = proposals(world, data, map, groups, external, &controlled)?;
+        let recovering_tags = candidates
+            .iter()
+            .filter(|candidate| candidate.intent == Intent::Routine)
+            .flat_map(|candidate| candidate.tags.iter().copied())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|tag| recovering(world, data, map, &world.allies[tag]))
+            .collect();
+        let batch = self
+            .scheduler
+            .schedule(
+                world.tick,
+                &candidates,
+                &controlled,
+                &recovering_tags,
+                camera,
+            )
+            .map_err(RuntimeError::Schedule)?;
+        self.primary.retain(|tag, _| !dead.contains(tag));
+        if !batch.actions().is_empty() {
+            let primary = batch
+                .actions()
+                .iter()
+                .zip(batch.origins())
+                .map(|(action, origin)| match (action, origin) {
+                    (
+                        Action::UnitCommand {
+                            ability,
+                            target,
+                            tags,
+                            queue: false,
+                        },
+                        Some(origin),
+                    ) => Some((
+                        tags.clone(),
+                        Primary {
+                            tick: world.tick,
+                            source: origin.source,
+                            ability: *ability,
+                            target: *target,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            self.pending = Some(Pending {
+                id: request_id,
+                primary,
+            });
+            self.last_request_id = Some(request_id);
+        }
+        Ok(batch)
+    }
+
+    /// Associate this reply with the batch before changing primary history.
+    /// A malformed or unrelated response leaves the pending batch available for its real reply.
+    pub fn acknowledge(&mut self, bytes: &[u8]) -> Result<ActionAck, RuntimeError> {
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or(RuntimeError::NoPendingRequest)?;
+        let ack = ActionAck::decode(bytes, Some(pending.id), pending.primary.len())
+            .map_err(RuntimeError::Acknowledgement)?;
+        if let Some(pending) = self.pending.take() {
+            for (primary, result) in pending.primary.into_iter().zip(&ack.results) {
+                if let Some((tags, primary)) = primary
+                    && crate::arbitration::Decision::Issue.replaces(result.accepted())
+                {
+                    self.primary
+                        .extend(tags.into_iter().map(|tag| (tag, primary)));
+                }
+            }
+        }
+        Ok(ack)
+    }
+
+    /// Clear a lost or unsent dispatch without recording it as an accepted primary.
+    pub fn abandon_pending(&mut self) -> Option<u32> {
+        self.pending.take().map(|pending| pending.id)
+    }
+
+    pub fn last_primary(&self, tag: u64) -> Option<&Primary> {
+        self.primary.get(&tag)
+    }
+}
+
+fn proposals(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    groups: &[Group],
+    external: &[Candidate],
+    controlled: &HashSet<u64>,
+) -> Result<Vec<Candidate>, RuntimeError> {
+    let frame = crate::perception::FramePerception::new(world);
+    let mut owners = HashMap::new();
+    let mut group_ids = HashSet::new();
+    let mut candidates = Vec::new();
+    for group in groups {
+        if !group_ids.insert(group.id) {
+            return Err(RuntimeError::DuplicateGroup(group.id));
+        }
+        let mut tags = Vec::new();
+        for &tag in group.tags.iter().filter(|tag| controlled.contains(tag)) {
+            match owners.insert(tag, group.id) {
+                Some(first) if first != group.id => {
+                    return Err(RuntimeError::OverlappingGroups {
+                        tag,
+                        first,
+                        second: group.id,
+                    });
+                }
+                None => tags.push(tag),
+                _ => {}
+            }
+        }
+        if tags.is_empty() {
+            continue;
+        }
+        candidates.extend(
+            defense::plan_frame(&frame, data, map, &tags)
+                .into_iter()
+                .map(|proposal| {
+                    let target = match (proposal.order.point, proposal.order.target) {
+                        (Some((x, y)), _) => Target::Point { x, y },
+                        (None, 0) => Target::None,
+                        (None, tag) => Target::Unit(tag),
+                    };
+                    Candidate {
+                        source: group.id,
+                        intent: proposal.intent,
+                        ability: proposal.order.ability,
+                        tags: proposal.tags,
+                        target,
+                        value: group.value,
+                        events: NonZeroU32::MIN,
+                    }
+                }),
+        );
+    }
+    for proposal in external {
+        let tags: Vec<_> = proposal
+            .tags
+            .iter()
+            .copied()
+            .filter(|tag| {
+                controlled.contains(tag) && owners.get(tag).is_none_or(|&id| id == proposal.source)
+            })
+            .collect();
+        if !tags.is_empty() {
+            candidates.push(Candidate {
+                tags,
+                ..proposal.clone()
+            });
+        }
+    }
+    Ok(candidates)
+}

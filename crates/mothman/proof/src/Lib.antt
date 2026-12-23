@@ -1,0 +1,83 @@
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Nat use mul-le-mul_left
+
+data Intent : Type 0 where
+  routine : Intent
+  escape : Intent
+  readyShot : Intent
+  queue : Intent
+
+data Decision : Type 0 where
+  noBudget : Decision
+  claimed : Decision
+  continueRecovery : Decision
+  append : Decision
+  issue : Decision
+
+-- Arguments after intent are funding, prior claim in this frame, active recovery.
+decide : Intent → Bool → Bool → Bool → Decision
+decide i false c r = noBudget
+decide queue true c r = append
+decide routine true true r = claimed
+decide escape true true r = claimed
+decide readyShot true true r = claimed
+decide routine true false true = continueRecovery
+decide routine true false false = issue
+decide escape true false r = issue
+decide readyShot true false r = issue
+
+replaces : Decision → Bool → Bool
+replaces d false = false
+replaces issue true = true
+replaces append true = false
+replaces noBudget true = false
+replaces claimed true = false
+replaces continueRecovery true = false
+
+rejected : (d : Decision) → replaces d false ≡ false
+unfolding replaces
+rejected d = refl
+
+unfunded : (i : Intent) (c r ok : Bool) → replaces (decide i false c r) ok ≡ false
+unfolding decide replaces
+unfunded i c r false = refl
+unfunded i c r true = refl
+
+queued : (c r ok : Bool) → replaces (decide queue true c r) ok ≡ false
+unfolding decide replaces
+queued c r false = refl
+queued c r true = refl
+
+exclusive : (i : Intent) (r : Bool) → replaces (decide i true true r) true ≡ false
+unfolding decide replaces
+exclusive routine r = refl
+exclusive escape r = refl
+exclusive readyShot r = refl
+exclusive queue r = refl
+
+protected : replaces (decide routine true false true) true ≡ false
+unfolding decide replaces
+protected = refl
+
+escapeWins : (r : Bool) → replaces (decide escape true false r) true ≡ true
+unfolding decide replaces
+escapeWins r = refl
+
+readyWins : (r : Bool) → replaces (decide readyShot true false r) true ≡ true
+unfolding decide replaces
+readyWins r = refl
+
+-- Apply once to each of minerals, gas and half-supply. The reservation
+-- establishes funded, and a duplicate-free subset receipt establishes subset.
+
+partialBudget : (price bank reserved sent : ℕ) → price * reserved ≤ bank →
+  sent ≤ reserved → price * sent ≤ bank
+partialBudget price bank reserved sent funded subset =
+  omega (funded, mul-le-mul_left price subset)
+
+conservation : (price bank reserved sent : ℕ) → price * reserved ≤ bank →
+  sent ≤ reserved → (bank - price * sent) + price * sent ≡ bank
+conservation price bank reserved sent funded subset =
+  omega (partialBudget price bank reserved sent funded subset)

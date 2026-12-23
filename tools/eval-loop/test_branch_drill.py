@@ -33,6 +33,14 @@ def response(worker, clock=drill.RELEASE):
 
 
 class Game:
+    @staticmethod
+    def order_keys(orders):
+        return [drill.command_key(cmd) if isinstance(cmd, dict) else cmd for cmd in orders]
+
+    @staticmethod
+    def rejection_keys(rejected):
+        return rejected
+
     def __init__(self, fault=None):
         self.fault = fault
         self.restarts = self.position = 0
@@ -63,7 +71,7 @@ class Game:
             self.rejected = [{"result": 63}]
         if self.fault == "side_effect" and self.restarts >= 2:
             self.position += 1
-        self.position += sum(orders)
+        self.position += sum(cmd["ability"] if isinstance(cmd, dict) else cmd for cmd in orders)
         if self.fault == "move" and self.restarts == 1 and self.clock > drill.RELEASE:
             self.position += 1
         if self.fault == "load" and self.restarts == 2 and self.clock == drill.RELEASE:
@@ -132,6 +140,32 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed["tick"], drill.RELEASE)
         self.assertEqual(changed["first_order_change"], 4)
         self.assertEqual(changed["first_observed_change"]["elapsed"], 8)
+
+    async def test_equal_wire_orders_do_not_start_the_comparison(self):
+        before = {"ability": 16, "units": [7], "x": 8.0, "y": 32.0}
+        after = dict(before, x=8.0000001, point=True, queued=False)
+        different = dict(after, x=9.0)
+
+        def controls(_, tick, sides):
+            candidate = after if tick == drill.RELEASE else different
+            return {side: [before if side == "before" else candidate] for side in sides}
+
+        for from_release in (False, True):
+            result = await drill.compare(
+                Game(), controls, response(unit(7)), from_release=from_release,
+            )
+            self.assertEqual(result["status"], "verified")
+            self.assertEqual(result["first_order_change"], 4 if from_release else 0)
+
+    def test_wire_order_keys_preserve_target_presence_and_order(self):
+        move = {"ability": 16, "units": [1], "x": 0, "y": 0}
+        self.assertIsNone(drill.command_target(move))  # Legacy Racket no-target sentinel.
+        point = dict(move, point=True)
+        self.assertEqual(drill.command_target(point), (0, 0))
+        self.assertNotEqual(drill.command_key(move), drill.command_key(point))
+        attack = dict(point, ability=23, target=2)
+        self.assertEqual(drill.command_key(attack), drill.command_key(dict(attack, x=5)))
+        self.assertNotEqual(drill.Game.order_keys([point, attack]), drill.Game.order_keys([attack, point]))
 
     async def test_identical_orders_cannot_explain_different_observations(self):
         result = await drill.compare(
@@ -220,6 +254,39 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["adepts"], result["visible_reapers"]), (1, 2))
         self.assertEqual(list(result["guards"]), [2])
         self.assertEqual(result["visible_reaper_hp"], 40)
+        self.assertFalse(result["batteries"])
+        battery = unit(4, 0, kind=1910)
+        battery.is_powered = True
+        battery.energy = 15.5
+        obs.raw_data.units.append(battery)
+        status = drill.details(obs, case)["batteries"][4]
+        self.assertEqual((status["energy"], status["powered"]), (15.5, True))
+        before = drill.state(obs)
+        battery.is_powered = False
+        self.assertNotEqual(before, drill.state(obs))
+        before = drill.state(obs)
+        obs.raw_data.event = Record(dead_units=[11, 10])
+        self.assertEqual(drill.details(obs, case)["dead_units"], [10, 11])
+        change = drill.first_change([before], [drill.state(obs)])
+        self.assertEqual(change["changed_tags"], [10, 11])
+
+    def test_casts_can_retain_guard_ownership(self):
+        obs = response(unit(1, kind=311)).observation.observation
+        obs.raw_data.units.extend([unit(2, kind=311), unit(3), unit(4, owner=2, kind=311)])
+        casting = [{"ability": 2544, "units": [1]}, {"ability": 23, "units": [2]}]
+        self.assertEqual(drill.guard_assignment(obs, casting, True), [2])
+        self.assertEqual(drill.guard_assignment(obs, casting, False), [1, 2])
+
+    def test_rust_guards_replace_only_assigned_units(self):
+        attack = {"ability": 23, "units": [5, 7, 8], "target": 11}
+        move = {"ability": 16, "units": [7], "x": 3}
+        self.assertEqual(drill.assign_guards([attack], [7, 8], [move]),
+                         [dict(attack, units=[5]), move])
+        self.assertEqual(attack["units"], [5, 7, 8])
+        self.assertEqual(drill.assign_guards([move], [7], []), [])
+        for bad in ([move, move], [attack], [dict(move, units=[])]):
+            with self.assertRaises(ValueError):
+                drill.assign_guards([], [7], bad)
 
     def test_probes_attack_their_nearest_drone_with_stable_ties(self):
         case = drill.defense(Record(probes=3))
@@ -309,6 +376,8 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
         for flags in (
             ["--lings", "4", "--adepts", "3"],
             ["--flank"],
+            ["--rust-guards", "binary"],
+            ["--keep-guard-spells"],
             ["--reapers", "1", "--split"],
             ["--split"],
             ["--reapers", "8", "--adepts", "3"],

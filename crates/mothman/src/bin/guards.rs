@@ -1,0 +1,67 @@
+//! Interactive tactical drill adapter. The harness owns the scenario and
+//! provides the assigned guard tags, frozen map data and full observations.
+use mothman::{
+    arbitration::{Frame, Intent},
+    defense,
+    world::{MapInfo, UnitData, World},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{self, BufRead, Write},
+    path::PathBuf,
+};
+
+#[derive(Deserialize)]
+struct Request {
+    tick: u32,
+    tags: Vec<u64>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let path = PathBuf::from(
+        env::args_os()
+            .nth(1)
+            .ok_or("missing observation directory")?,
+    );
+    let data = UnitData::decode(&fs::read(path.join("data.pb"))?)?;
+    let map = MapInfo::decode(&fs::read(path.join("info.pb"))?)?;
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let req: Request = serde_json::from_str(&line?)?;
+        let world = World::decode(&fs::read(path.join(format!("{}.pb", req.tick)))?, 1)?;
+        if world.tick != req.tick || req.tags.iter().any(|tag| !world.allies.contains_key(tag)) {
+            return Err("stale observation or guard selection".into());
+        }
+        let mut frame = Frame::default();
+        let mut commands = Vec::new();
+        for p in defense::plan(&world, &data, &map, &req.tags) {
+            let mut units = Vec::new();
+            for tag in p.tags {
+                if !req.tags.contains(&tag) {
+                    return Err("controller exceeded assignment".into());
+                }
+                let protected = p.intent == Intent::Routine
+                    && mothman::tactics::recovering(&world, &data, &map, &world.allies[&tag]);
+                // This isolated controller measures unconstrained guard micro.
+                if frame.admit(tag, p.intent, true, protected).emits() {
+                    units.push(tag);
+                }
+            }
+            if !units.is_empty() {
+                let (x, y) = p.order.point.unwrap_or_default();
+                commands.push(
+                    json!({"units":units,"ability":p.order.ability,"target":p.order.target,
+                    "x":x,"y":y,"queued":p.intent==Intent::Queue}),
+                );
+            }
+        }
+        serde_json::to_writer(&mut out, &commands)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+    Ok(())
+}

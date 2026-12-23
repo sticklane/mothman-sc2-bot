@@ -1,0 +1,2 @@
+[alias]
+xtask = "run --locked --release --manifest-path crates/mothman/Cargo.toml --bin xtask --"

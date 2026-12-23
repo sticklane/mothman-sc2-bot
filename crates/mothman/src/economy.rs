@@ -1,0 +1,363 @@
+//! Frame-local macro spending and physical production claims.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Resources {
+    pub minerals: u32,
+    pub gas: u32,
+    /// Supply in half-supply units. A unit that costs 2 supply uses 4 here.
+    pub supply_halves: u32,
+}
+
+impl Resources {
+    fn affordable_count(self, price: Self, limit: u32) -> u32 {
+        limit
+            .min(self.minerals.checked_div(price.minerals).unwrap_or(limit))
+            .min(self.gas.checked_div(price.gas).unwrap_or(limit))
+            .min(
+                self.supply_halves
+                    .checked_div(price.supply_halves)
+                    .unwrap_or(limit),
+            )
+    }
+
+    fn spend(&mut self, price: Self, count: u32) {
+        self.minerals -= price.minerals * count;
+        self.gas -= price.gas * count;
+        self.supply_halves -= price.supply_halves * count;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProducerTag(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct UpgradeId(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProductionSlot {
+    pub producer: ProducerTag,
+    pub index: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Claim {
+    /// Use one independent physical slot, for example a Reactor lane.
+    Slot,
+    /// Use an idle producer and block all its slots, for example for a morph.
+    Producer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Purchase<'a> {
+    /// Price of one command from the current patch. One command can start
+    /// several game units through a single slot, such as a Zergling pair.
+    pub price: Resources,
+    pub count: u32,
+    /// Ready, compatible candidates in caller preference order. Requests for
+    /// the same physical slot must use the same ID across all action types.
+    pub candidates: &'a [ProductionSlot],
+    pub claim: Claim,
+    /// A research request must have count 1. This ID is global across producers.
+    pub upgrade: Option<UpgradeId>,
+}
+
+pub type ProductionPair = [ProductionSlot; 2];
+
+#[derive(Clone, Copy, Debug)]
+pub struct PairPurchase<'a> {
+    /// Patch price for one command consuming both producers.
+    pub price: Resources,
+    pub count: u32,
+    /// Compatible pairs in caller preference order. Selection skips busy,
+    /// unavailable, and already claimed producers.
+    pub candidates: &'a [ProductionPair],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProducerUse {
+    Occupied,
+    Exclusive,
+}
+
+/// The sole owner of the available bank and open slots for an observed frame.
+/// Use the same ledger across macro passes. Start the next frame from its
+/// observation, accounting for any pending commands before supplying open slots.
+#[derive(Debug)]
+pub struct ResourceLedger {
+    available: Resources,
+    slots: HashSet<ProductionSlot>,
+    producers: HashMap<ProducerTag, ProducerUse>,
+    upgrades: HashSet<UpgradeId>,
+}
+
+impl ResourceLedger {
+    /// Open slots already exclude unavailable, unready, or filled lanes.
+    /// Occupied producers may still have independent open slots. Their presence
+    /// here prevents a whole-producer claim while a live order is running.
+    /// Unavailable upgrades include both pending and completed research.
+    pub fn new(
+        available: Resources,
+        open_slots: impl IntoIterator<Item = ProductionSlot>,
+        occupied_producers: impl IntoIterator<Item = ProducerTag>,
+        unavailable_upgrades: impl IntoIterator<Item = UpgradeId>,
+    ) -> Self {
+        Self {
+            available,
+            slots: open_slots.into_iter().collect(),
+            producers: occupied_producers
+                .into_iter()
+                .map(|tag| (tag, ProducerUse::Occupied))
+                .collect(),
+            upgrades: unavailable_upgrades.into_iter().collect(),
+        }
+    }
+
+    pub fn available(&self) -> Resources {
+        self.available
+    }
+
+    /// Return the largest affordable, compatible prefix of eligible candidates
+    /// in caller preference order, skipping unavailable and duplicate slots.
+    pub fn preview(&self, purchase: Purchase<'_>) -> Vec<ProductionSlot> {
+        self.select(purchase, self.available)
+    }
+
+    /// Is one command feasible if additional minerals become available?
+    /// Candidate prerequisites and local safety are supplied by the caller.
+    pub fn ready_except_minerals(&self, purchase: Purchase<'_>) -> bool {
+        if purchase.count == 0 || (purchase.upgrade.is_some() && purchase.count != 1) {
+            return false;
+        }
+        let first = Purchase {
+            count: 1,
+            ..purchase
+        };
+        let resources = Resources {
+            minerals: u32::MAX,
+            ..self.available
+        };
+        !self.select(first, resources).is_empty()
+    }
+
+    /// Hold the funded slot selection while the command admission layer decides
+    /// which commands to emit. Only one reservation can be open at a time.
+    pub fn reserve(&mut self, purchase: Purchase<'_>) -> Option<Reservation<'_>> {
+        let slots = self.preview(purchase);
+        if slots.is_empty() {
+            return None;
+        }
+        Some(Reservation {
+            ledger: self,
+            slots,
+            price: purchase.price,
+            claim: purchase.claim,
+            upgrade: purchase.upgrade,
+        })
+    }
+
+    /// Select disjoint, affordable pairs in caller preference order.
+    pub fn preview_pairs(&self, purchase: PairPurchase<'_>) -> Vec<ProductionPair> {
+        let limit = self
+            .available
+            .affordable_count(purchase.price, purchase.count) as usize;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        let mut selected = HashSet::new();
+        for &pair in purchase.candidates {
+            if pair[0].producer == pair[1].producer
+                || pair.iter().any(|slot| {
+                    !self.slots.contains(slot)
+                        || self.producers.contains_key(&slot.producer)
+                        || selected.contains(&slot.producer)
+                })
+            {
+                continue;
+            }
+            selected.extend(pair.map(|slot| slot.producer));
+            pairs.push(pair);
+            if pairs.len() == limit {
+                break;
+            }
+        }
+        pairs
+    }
+
+    pub fn reserve_pairs(&mut self, purchase: PairPurchase<'_>) -> Option<PairReservation<'_>> {
+        let pairs = self.preview_pairs(purchase);
+        if pairs.is_empty() {
+            return None;
+        }
+        Some(PairReservation {
+            ledger: self,
+            pairs,
+            price: purchase.price,
+        })
+    }
+
+    fn select(&self, purchase: Purchase<'_>, available: Resources) -> Vec<ProductionSlot> {
+        if let Some(upgrade) = purchase.upgrade
+            && (purchase.count != 1 || self.upgrades.contains(&upgrade))
+        {
+            return Vec::new();
+        }
+        let limit = available.affordable_count(purchase.price, purchase.count) as usize;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut slots = Vec::new();
+        let mut seen_slots = HashSet::new();
+        let mut seen_producers = HashSet::new();
+        for &slot in purchase.candidates {
+            if !self.slots.contains(&slot) || !seen_slots.insert(slot) {
+                continue;
+            }
+            let producer_use = self.producers.get(&slot.producer);
+            let eligible = match purchase.claim {
+                Claim::Slot => producer_use != Some(&ProducerUse::Exclusive),
+                Claim::Producer => producer_use.is_none() && seen_producers.insert(slot.producer),
+            };
+            if eligible {
+                slots.push(slot);
+                if slots.len() == limit {
+                    break;
+                }
+            }
+        }
+        slots
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidReceipt {
+    UnreservedSlot(ProductionSlot),
+    RepeatedSlot(ProductionSlot),
+}
+
+/// Dropping a reservation before settlement leaves the bank and slots intact.
+#[must_use = "settle the reservation with the commands admitted for emission"]
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    ledger: &'a mut ResourceLedger,
+    slots: Vec<ProductionSlot>,
+    price: Resources,
+    claim: Claim,
+    upgrade: Option<UpgradeId>,
+}
+
+impl Reservation<'_> {
+    pub fn slots(&self) -> &[ProductionSlot] {
+        &self.slots
+    }
+
+    /// Spend and claim exactly the slots admitted for emission. An empty
+    /// receipt releases everything. A malformed receipt changes no state.
+    pub fn commit(self, admitted: &[ProductionSlot]) -> Result<(), InvalidReceipt> {
+        validate_receipt(
+            self.slots,
+            admitted,
+            InvalidReceipt::UnreservedSlot,
+            InvalidReceipt::RepeatedSlot,
+        )?;
+        self.ledger.spend_admitted(
+            self.price,
+            self.claim,
+            self.upgrade,
+            admitted.len() as u32,
+            admitted.iter().copied(),
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidPairReceipt {
+    UnreservedPair(ProductionPair),
+    RepeatedPair(ProductionPair),
+}
+
+/// Each admitted pair consumes both producers and pays for one command.
+#[must_use = "settle the reservation with the pairs admitted for emission"]
+#[derive(Debug)]
+pub struct PairReservation<'a> {
+    ledger: &'a mut ResourceLedger,
+    pairs: Vec<ProductionPair>,
+    price: Resources,
+}
+
+impl PairReservation<'_> {
+    pub fn pairs(&self) -> &[ProductionPair] {
+        &self.pairs
+    }
+
+    /// Report the admitted pairs exactly as returned by the reservation.
+    /// Unreported pairs are released. An invalid receipt changes no state.
+    pub fn commit(self, admitted: &[ProductionPair]) -> Result<(), InvalidPairReceipt> {
+        validate_receipt(
+            self.pairs,
+            admitted,
+            InvalidPairReceipt::UnreservedPair,
+            InvalidPairReceipt::RepeatedPair,
+        )?;
+        self.ledger.spend_admitted(
+            self.price,
+            Claim::Producer,
+            None,
+            admitted.len() as u32,
+            admitted.iter().copied().flatten(),
+        );
+        Ok(())
+    }
+}
+
+fn validate_receipt<T: Copy + Eq + Hash, E>(
+    reserved: Vec<T>,
+    admitted: &[T],
+    unreserved: impl FnOnce(T) -> E,
+    repeated: impl FnOnce(T) -> E,
+) -> Result<(), E> {
+    let reserved: HashSet<_> = reserved.into_iter().collect();
+    let mut emitted = HashSet::with_capacity(admitted.len());
+    for &command in admitted {
+        if !reserved.contains(&command) {
+            return Err(unreserved(command));
+        }
+        if !emitted.insert(command) {
+            return Err(repeated(command));
+        }
+    }
+    Ok(())
+}
+
+impl ResourceLedger {
+    fn spend_admitted(
+        &mut self,
+        price: Resources,
+        claim: Claim,
+        upgrade: Option<UpgradeId>,
+        command_count: u32,
+        admitted_slots: impl IntoIterator<Item = ProductionSlot>,
+    ) {
+        if command_count == 0 {
+            return;
+        }
+
+        // A validated receipt contains at most the funded u32 command count.
+        self.available.spend(price, command_count);
+        let producer_use = match claim {
+            Claim::Slot => ProducerUse::Occupied,
+            Claim::Producer => ProducerUse::Exclusive,
+        };
+        for slot in admitted_slots {
+            self.slots.remove(&slot);
+            self.producers.insert(slot.producer, producer_use);
+        }
+        if let Some(upgrade) = upgrade {
+            self.upgrades.insert(upgrade);
+        }
+    }
+}

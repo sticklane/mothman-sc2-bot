@@ -1,0 +1,222 @@
+// Subset of the SC2 API protobuf messages used by the observation layer.
+use prost::Message;
+
+#[derive(Message)]
+pub(super) struct Response {
+    #[prost(message, optional, tag = "9")]
+    pub info: Option<GameInfo>,
+    #[prost(message, optional, tag = "10")]
+    pub observation: Option<ResponseObservation>,
+    #[prost(message, optional, tag = "13")]
+    pub data: Option<ResponseData>,
+}
+
+#[derive(Message)]
+pub(super) struct ResponseObservation {
+    #[prost(message, optional, tag = "3")]
+    pub observation: Option<Observation>,
+}
+
+#[derive(Message)]
+pub(super) struct Observation {
+    #[prost(message, optional, tag = "1")]
+    pub player: Option<PlayerCommon>,
+    #[prost(message, optional, tag = "5")]
+    pub raw: Option<ObservationRaw>,
+    #[prost(uint32, tag = "9")]
+    pub tick: u32,
+}
+
+#[derive(Message)]
+pub(super) struct PlayerCommon {
+    #[prost(uint32, tag = "1")]
+    pub player_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub minerals: u32,
+    #[prost(uint32, tag = "3")]
+    pub vespene: u32,
+    #[prost(uint32, tag = "4")]
+    pub food_cap: u32,
+    #[prost(uint32, tag = "5")]
+    pub food_used: u32,
+}
+
+#[derive(Message)]
+pub(super) struct ObservationRaw {
+    #[prost(message, repeated, tag = "2")]
+    pub units: Vec<Unit>,
+    #[prost(message, optional, tag = "4")]
+    pub event: Option<Event>,
+    #[prost(message, repeated, tag = "5")]
+    pub effects: Vec<Effect>,
+}
+
+#[derive(Message)]
+pub(super) struct Event {
+    #[prost(uint64, repeated, packed = "false", tag = "1")]
+    pub dead_units: Vec<u64>,
+}
+
+#[derive(Message)]
+pub(super) struct Effect {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(message, repeated, tag = "2")]
+    pub positions: Vec<Point>,
+    #[prost(uint32, tag = "3")]
+    pub alliance: u32,
+    #[prost(int32, tag = "4")]
+    pub owner: i32,
+    #[prost(float, tag = "5")]
+    pub radius: f32,
+}
+
+#[derive(Message)]
+pub(super) struct Unit {
+    #[prost(int32, tag = "1")]
+    pub display_type: i32,
+    #[prost(int32, tag = "2")]
+    pub alliance: i32,
+    #[prost(uint64, tag = "3")]
+    pub tag: u64,
+    #[prost(uint32, tag = "4")]
+    pub kind: u32,
+    #[prost(int32, tag = "5")]
+    pub owner: i32,
+    #[prost(message, optional, tag = "6")]
+    pub pos: Option<Point>,
+    #[prost(float, tag = "8")]
+    pub radius: f32,
+    #[prost(float, tag = "9")]
+    pub progress: f32,
+    #[prost(uint32, tag = "10")]
+    pub cloak: u32,
+    #[prost(bool, tag = "13")]
+    pub blip: bool,
+    #[prost(float, tag = "14")]
+    pub health: f32,
+    #[prost(float, tag = "15")]
+    pub health_max: f32,
+    #[prost(float, tag = "16")]
+    pub shield: f32,
+    #[prost(float, tag = "17")]
+    pub energy: f32,
+    #[prost(int32, tag = "18")]
+    pub mineral_contents: i32,
+    #[prost(int32, tag = "19")]
+    pub vespene_contents: i32,
+    #[prost(bool, tag = "20")]
+    pub flying: bool,
+    #[prost(message, repeated, tag = "22")]
+    pub orders: Vec<Order>,
+    #[prost(uint32, repeated, packed = "false", tag = "27")]
+    pub buffs: Vec<u32>,
+    #[prost(float, tag = "30")]
+    pub cooldown: f32,
+    #[prost(bool, tag = "35")]
+    pub powered: bool,
+    #[prost(float, tag = "36")]
+    pub shield_max: f32,
+    #[prost(bool, tag = "38")]
+    pub hallucination: bool,
+}
+
+#[derive(Message)]
+pub(super) struct Point {
+    #[prost(float, tag = "1")]
+    pub x: f32,
+    #[prost(float, tag = "2")]
+    pub y: f32,
+}
+
+impl Point {
+    pub(super) fn xy(self) -> (f32, f32) {
+        (self.x, self.y)
+    }
+}
+
+#[derive(Message)]
+pub(super) struct Order {
+    #[prost(uint32, tag = "1")]
+    pub ability: u32,
+    #[prost(oneof = "Target", tags = "2, 3")]
+    pub target: Option<Target>,
+}
+
+#[derive(prost::Oneof)]
+pub(super) enum Target {
+    #[prost(message, tag = "2")]
+    Point(Point),
+    #[prost(uint64, tag = "3")]
+    Unit(u64),
+}
+
+#[derive(Message)]
+pub(super) struct ResponseData {
+    #[prost(message, repeated, tag = "2")]
+    pub units: Vec<UnitType>,
+}
+
+#[derive(Message)]
+pub(super) struct UnitType {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(int32, repeated, packed = "false", tag = "8")]
+    pub attributes: Vec<i32>,
+    #[prost(float, tag = "9")]
+    pub movement_speed: f32,
+    #[prost(message, repeated, tag = "11")]
+    pub weapons: Vec<Weapon>,
+    #[prost(uint32, tag = "12")]
+    pub mineral_cost: u32,
+    #[prost(uint32, tag = "13")]
+    pub vespene_cost: u32,
+    #[prost(float, tag = "14")]
+    pub food_required: f32,
+    #[prost(uint32, tag = "15")]
+    pub ability: u32,
+    #[prost(float, tag = "18")]
+    pub food_provided: f32,
+}
+
+#[derive(Message)]
+pub(super) struct Weapon {
+    #[prost(int32, tag = "1")]
+    pub target_type: i32,
+    #[prost(float, tag = "5")]
+    pub range: f32,
+}
+
+#[derive(Message)]
+pub(super) struct GameInfo {
+    #[prost(message, optional, tag = "4")]
+    pub start_raw: Option<StartRaw>,
+}
+
+#[derive(Message)]
+pub(super) struct StartRaw {
+    #[prost(message, optional, tag = "2")]
+    pub pathing: Option<Image>,
+    #[prost(message, optional, tag = "4")]
+    pub placement: Option<Image>,
+    #[prost(message, repeated, tag = "6")]
+    pub start_locations: Vec<Point>,
+}
+
+#[derive(Message)]
+pub(super) struct Image {
+    #[prost(int32, tag = "1")]
+    pub bits_per_pixel: i32,
+    #[prost(message, optional, tag = "2")]
+    pub size: Option<Size>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Message)]
+pub(super) struct Size {
+    #[prost(int32, tag = "1")]
+    pub width: i32,
+    #[prost(int32, tag = "2")]
+    pub height: i32,
+}
