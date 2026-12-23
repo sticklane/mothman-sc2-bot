@@ -44,5 +44,25 @@
     {"tick": 3584, "kind": 126, "count": 1, "ally": false, "dx": -3, "dy": 34},
     {"tick": 4700, "kind": 126, "count": 1, "ally": false, "dx": -4, "dy": 34},
     {"tick": 5448, "kind": 110, "count": 2, "ally": false, "dx": -4, "dy": 36}
+  ]},
+  "crossfire-nw": {"race": "Protoss", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -1, "dy": -26},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -1, "dy": -24},
+    {"tick": 5448, "kind": 73, "count": 2, "ally": false, "home": true, "dx": 5, "dy": -3}
+  ]},
+  "factory-nw": {"race": "Terran", "seed": 6791, "anchor": [33.5, 138.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": 3, "dy": -26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": 3, "dy": -30},
+    {"tick": 6536, "kind": 32, "count": 1, "ally": false, "dx": 3, "dy": -36}
+  ]},
+  "crossfire-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 74, "count": 2, "ally": false, "dx": -6, "dy": 15},
+    {"tick": 4232, "kind": 77, "count": 1, "ally": false, "dx": -5, "dy": 13},
+    {"tick": 5448, "kind": 73, "count": 2, "ally": false, "home": true, "dx": -5, "dy": 3}
+  ]},
+  "factory-se": {"race": "Terran", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": -3, "dy": 26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": -3, "dy": 30},
+    {"tick": 6536, "kind": 32, "count": 1, "ally": false, "dx": -3, "dy": 36}
   ]}
 }

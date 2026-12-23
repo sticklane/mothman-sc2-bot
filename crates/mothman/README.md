@@ -913,7 +913,21 @@ python3 -B tools/run-local-sc2-arena.py --repo-dir "$RUN/versus" --arena-dir "$R
     --mothman-mode zip --maps all --container-runtime podman --network none \
     --concurrency 4 --schedule-order sequential --max-game-time 33600 \
     --timeout-sec 540 --run-id comparison
+PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/native_round_review.py "$RUN/versus/runs/comparison"
 ```
+
+The review expects all four scheduled games and checks the staged map,
+schedule and archive hashes. It checks the replay names, actual races,
+commands from both players, clock and outcome. A crash, missing game or
+replay mismatch stops the report. The manifest records the files on disk.
+It cannot attest which process ran on a remote server.
+
+For each Rust slot, read `before_rust_worker_loss` to separate the opening
+from the final economic collapse. It counts priced and unpriced deaths
+strictly before the first Rust worker loss, or through the end if no worker
+died. The forward subset uses straight-line distance to both starting
+town halls. Check the replay before blaming an attack order. A defensive
+fight at a forward base can also end up in that subset.
 
 Read `runs/comparison/results.json` under the comparison directory. A
 tie at the cap is a censored result. Check the actual race rolled by
@@ -979,8 +993,20 @@ the first Zealots in the Rust versus Racket replays. `light` adds a
 Zealot instead. `reinforced` adds a second pair of Stalkers.
 `immortals` adds the later Immortal arrivals to the original defense.
 `queens` exercises a Zergling attack against Queens and Roaches.
+`factory` brings in a Reaper, Hellion and sieged Tank in TvT.
+`crossfire` combines the original front with two Zealots at the home
+mineral line at loop 5448. A wave with `"home": true` uses the player's
+initial base as its origin even when the others use the opponent's start.
 Each has `-nw` and `-se` variants. The built-in opponent still produces
 its own units. The drill recreates a local encounter in a running economy.
+
+Run `crossfire-nw` and `crossfire-se` with and without `--shelter` in
+separate directories. Each pair fixes worker shelter in both games and
+varies only the first departure. Home casualties cover the radius around
+our main from the first raid through the end. The economy fields cover
+both bases over the whole game. Positive `extra_workers_lost_at_home`
+means the delayed departure lost more workers. Check minerals collected,
+final worker count and buildings lost even if the forward trade improves.
 
 Inspect the first changed order and departure composition. A null
 change means the option never affected commands. Local net trade counts

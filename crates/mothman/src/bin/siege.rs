@@ -16,6 +16,9 @@ struct Wave {
     dy: f64,
     #[serde(default)]
     ally: bool,
+    // In an attack drill a simultaneous raid may use the other start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    home: bool,
 }
 
 struct Setup {
@@ -140,7 +143,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     start
                 });
             }
-            let (x, y) = anchor.ok_or("missing initial base")?;
             let mut spawns = vec![];
             for wave in waves.iter().filter(|w| w.tick == world.tick) {
                 // Only the local 12 Pool drill can place an opposing proxy.
@@ -158,6 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     3 - game.player_id()
                 };
+                let (x, y) = if wave.home { home } else { anchor }.ok_or("missing initial base")?;
                 spawns.push(Spawn {
                     kind: wave.kind,
                     owner,
@@ -232,6 +235,26 @@ mod tests {
         let mut guest = args(row);
         guest[0] = "--GamePort".to_owned();
         assert!(parse(&mut guest).is_err());
+    }
+
+    #[test]
+    fn home_and_opposing_waves_can_fire_together() {
+        let rows = r#"[{"tick":800,"kind":74,"count":2,"dx":2,"dy":1,"ally":false},{"tick":800,"kind":73,"count":2,"dx":1,"dy":1,"ally":false,"home":true}]"#;
+        let mut args: Vec<_> =
+            "5001 Map Protoss 1 540 260 900 Protoss 1 1200 --study-from 800 --waves"
+                .split_whitespace()
+                .map(String::from)
+                .collect();
+        args.extend([rows.into(), "--at-opponent".into()]);
+        let setup = parse(&mut args).unwrap();
+        assert!(setup.at_opponent && !setup.waves[0].home && setup.waves[1].home);
+        assert!(
+            serde_json::to_value(&setup.waves[0])
+                .unwrap()
+                .get("home")
+                .is_none()
+        );
+        assert_eq!(setup.waves[0].tick, setup.waves[1].tick);
     }
 
     #[test]

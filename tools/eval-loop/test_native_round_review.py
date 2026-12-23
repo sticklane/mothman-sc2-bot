@@ -1,0 +1,144 @@
+import hashlib
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from native_round_review import before_worker_loss, review, sha256
+
+
+class NativeRound(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.folder = root / "runs" / "comparison"
+        (self.folder / "replays").mkdir(parents=True)
+        self.results = {
+            "mothman_mode": "zip",
+            "max_game_time": 200,
+            "concurrency": 4,
+            "matches": [],
+        }
+        (root / "map").write_bytes(b"map")
+        schedule = []
+        manifest = {
+            "map": {"path": "map", "sha256": sha256(root / "map")},
+            "slots": {},
+            "release_snapshot": "control",
+            "matchplay_sha256": "binary",
+        }
+        self.games = {}
+        for i, race in enumerate("PTZX"):
+            name = "Mothman-" + race
+            names = [name, name + "2"]
+            replay = self.folder / "replays" / name
+            replay.write_bytes(name.encode())
+            self.games[replay] = {
+                "names": names,
+                "end": 200,
+                "map": "Test Map",
+                "kills": [],
+                "bases": {
+                    "1": [race if i != 3 else "Z", 1, 1],
+                    "2": [race if i != 3 else "P", 20, 20],
+                },
+                "result": [0, 0],
+            }
+            for n in names:
+                (root / n).write_bytes(n.encode())
+            manifest["slots"][name] = {
+                "rust_archive": name,
+                "rust_archive_sha256": sha256(root / name),
+                "racket_archive": names[1],
+                "racket_archive_md5": hashlib.md5(
+                    names[1].encode(), usedforsecurity=False
+                ).hexdigest(),
+            }
+            schedule.append(
+                {"bot": name, "opponent": names[1], "map": "TestMap", "random_seed": i}
+            )
+            self.results["matches"].append(
+                {
+                    "bot1": name,
+                    "bot2": names[1],
+                    "game_steps": 200,
+                    "map": "TestMap",
+                    "random_seed": i,
+                    "raw_result": "Tie",
+                    "outcome": "Tie",
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "replay_path": str(replay),
+                    "bot1_avg_step_ms": 0.5,
+                    "bot2_avg_step_ms": 8.1,
+                }
+            )
+        (root / "matches.json").write_text(json.dumps(schedule))
+        manifest["matches_sha256"] = sha256(root / "matches.json")
+        (root / "comparison_manifest.json").write_text(json.dumps(manifest))
+        self.commands = self.enterContext(
+            patch("native_round_review.check_commands", return_value=[])
+        )
+        self.enterContext(
+            patch(
+                "native_round_review.parse_losses", side_effect=self.games.__getitem__
+            )
+        )
+
+    def run_review(self):
+        (self.folder / "results.json").write_text(json.dumps(self.results))
+        return review(self.folder)
+
+    def test_counts_only_confirmed_wins_and_keeps_random_races(self):
+        self.results["matches"][0].update(raw_result="Player1Win", outcome="Win")
+        next(iter(self.games.values()))["result"] = [1, 2]
+        games = self.run_review()["games"]
+        self.assertEqual(games["Mothman-P"]["outcome"], "Win")
+        self.assertEqual(games["Mothman-X"]["matchup"], "ZvP")
+        self.assertEqual(games["Mothman-X"]["outcome"], "capped")
+
+    def test_rejects_a_fault_silent_bot_or_early_tie(self):
+        row = self.results["matches"][0]
+        for key, value in [
+            ("raw_result", "Player2Crash"),
+            ("exit_code", 1),
+            ("random_seed", 42),
+            ("outcome", "Loss"),
+        ]:
+            with (
+                self.subTest(key=key),
+                patch.dict(row, {key: value}),
+                self.assertRaises(ValueError),
+            ):
+                self.run_review()
+        with (
+            patch.dict(self.results, {"max_game_time": 300}),
+            self.assertRaisesRegex(ValueError, "early tie"),
+        ):
+            self.run_review()
+        self.commands.return_value = [2]
+        with self.assertRaisesRegex(ValueError, "participation"):
+            self.run_review()
+
+    def test_rejects_mixed_archives_and_incomplete_rounds(self):
+        (self.folder.parents[1] / "Mothman-T2").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            self.run_review()
+        self.results["matches"].pop()
+        with self.assertRaisesRegex(ValueError, "each v1"):
+            self.run_review()
+
+    def test_does_not_attribute_late_collapse_to_the_opening(self):
+        game = next(iter(self.games.values()))
+        game["kills"] = [
+            [4, 1, "Zealot", 18, 18, "Immortal", False],
+            [5, 1, "Probe", 2, 2, "Zealot", False],
+            [5, 1, "Stalker", 18, 18, "Immortal", False],
+            [6, 2, "Probe", 20, 20, "Zealot", False],
+        ]
+        early = before_worker_loss(game)
+        self.assertEqual(early["first_worker_loss"], 5)
+        self.assertEqual(early["rust_nearer_enemy_start"]["known_value"], 100)
+        self.assertEqual(early["racket"]["worker_losses"], 0)

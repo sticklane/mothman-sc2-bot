@@ -41,20 +41,42 @@ def arm(match, samples, radius, window):
     setup = match["siege"]
     # Anchor both sides to the same injected defense. Count all casualties
     # at the fixed endpoint as well, including those outside this encounter.
-    wave = min((w for w in setup["waves"] if not w["ally"]), key=lambda w: w["tick"])
+    wave = min(
+        (w for w in setup["waves"] if not w["ally"] and not w.get("home")),
+        key=lambda w: w["tick"],
+    )
     center = [a + wave[d] for a, d in zip(setup["anchor"], ("dx", "dy"), strict=True)]
     end = match["end_tick"]
     rows = nearby(game["kills"], center, radius, wave["tick"] - 1, end)
     first = min((r[0] for r in rows), default=None)
     full = first is not None and first + window <= end
     local = trade([r for r in rows if r[0] <= first + window], side) if full else None
-    return {
+    result = {
         "departure": launch(samples),
         "first_local_death": first,
         "local": local,
         "total": trade(game["kills"], side),
         "expansion": match["stats"]["expansion_complete"],
     }
+
+    raids = [w["tick"] for w in setup["waves"] if w.get("home") and not w["ally"]]
+    if raids:
+        start = min(raids)
+        if not 0 < start < end:
+            raise ValueError("incomplete home raid")
+        result["home"] = trade(
+            nearby(game["kills"], setup["home"], radius, start - 1, end), side
+        )
+        result["home"]["start"] = start
+        # Economy is the whole player. The natural can mask a devastated main.
+        result["economy"] = {
+            "minerals_collected": match["score"]["collected_minerals"],
+            "gas_collected": match["score"]["collected_vespene"],
+            "workers": next(
+                (c["workers"] for c in match["checkpoints"] if c["tick"] == end), None
+            ),
+        }
+    return result
 
 
 def compare(base, trial, *, radius=18, window=896):
@@ -73,8 +95,9 @@ def compare(base, trial, *, radius=18, window=896):
         or enabled(base, left) is not False
         or enabled(trial, right) is not True
         or left != right
+        or base["end_tick"] != trial["end_tick"]
         or left.get("at_opponent") is not True
-        or not any(not w["ally"] for w in left["waves"])
+        or not any(not w["ally"] and not w.get("home") for w in left["waves"])
         or base["study"]["start"] != trial["study"]["start"]
         or any(base[k] != trial[k] for k in MATCH_KEYS)
         or any(
@@ -102,7 +125,7 @@ def compare(base, trial, *, radius=18, window=896):
             return None
         return b[key]["known_net"] - a[key]["known_net"]
 
-    return {
+    result = {
         "first_change": change,
         "radius": radius,
         "window": window,
@@ -111,6 +134,16 @@ def compare(base, trial, *, radius=18, window=896):
         "local_delta": delta("local"),
         "total_delta": delta("total"),
     }
+
+    if "home" in a:
+        result["home_delta"] = delta("home")
+        result["extra_workers_lost_at_home"] = (
+            b["home"]["ours"]["worker_losses"] - a["home"]["ours"]["worker_losses"]
+        )
+        result["minerals_collected_delta"] = (
+            b["economy"]["minerals_collected"] - a["economy"]["minerals_collected"]
+        )
+    return result
 
 
 if __name__ == "__main__":

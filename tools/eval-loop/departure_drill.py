@@ -10,7 +10,7 @@ from native_match import resolve_map, run_match
 CASES = Path(__file__).with_name("departure_drills.json")
 
 
-def pair(binary, arena, output, case, caps):
+def pair(binary, arena, output, case, caps, *, shelter=False):
     scenario = json.loads(CASES.read_text())[case]
     arena = arena.resolve()
     output = output.resolve()
@@ -34,6 +34,7 @@ def pair(binary, arena, output, case, caps):
             support_tech=True,
             study_from=4,
             at_opponent=True,
+            shelter=shelter,
             waves=scenario["waves"],
             wait_for_support=arm == "trial",
             replay=output / f"{arm}.SC2Replay",
@@ -62,5 +63,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--caps", type=int, nargs=3, required=True, metavar=("APM", "EPM", "BURST")
     )
+    parser.add_argument(
+        "--shelter", action="store_true", help="Enable worker shelter in both arms"
+    )
     args = parser.parse_args()
-    print(pair(args.binary, args.arena_dir, args.output, args.case, args.caps))
+    print(
+        pair(
+            args.binary,
+            args.arena_dir,
+            args.output,
+            args.case,
+            args.caps,
+            shelter=args.shelter,
+        )
+    )

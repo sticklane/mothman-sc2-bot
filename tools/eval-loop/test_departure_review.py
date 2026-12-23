@@ -92,3 +92,36 @@ class DepartureReview(unittest.TestCase):
         self.assertIsNone(result["first_change"]["tick"])
         self.assertIsNone(result["local_delta"])
         self.assertEqual(result["total_delta"], 0)
+
+    @patch("departure_review.replay")
+    def test_home_and_away_use_their_own_clock_and_location(self, parse):
+        a, b = report(False), report(True)
+        for row in (a, b):
+            row["siege"]["waves"].insert(
+                0, {"ally": False, "home": True, "dx": 1, "dy": 1, "tick": 4}
+            )
+            row["score"] = {"collected_minerals": 100, "collected_vespene": 12}
+            row["checkpoints"] = [{"tick": 16, "workers": 8}]
+        b["score"]["collected_minerals"] = 80
+        parse.side_effect = [
+            {"kills": []},
+            {
+                "kills": [
+                    [2, 1, "Probe", 1, 1, "Zealot", False],
+                    [4, 1, "Probe", 1, 1, "Zealot", False],
+                    [10, 2, "Zealot", 31, 30, "Zealot", False],
+                    [20, 1, "Probe", 1, 1, "Zealot", False],
+                ]
+            },
+        ]
+        pair = compare(a, b, window=8)
+        self.assertEqual(pair["trial"]["first_local_death"], 10)
+        self.assertEqual(pair["trial"]["local"]["known_net"], 100)
+        self.assertEqual(pair["home_delta"], -100)
+        self.assertEqual(pair["extra_workers_lost_at_home"], 2)
+        self.assertEqual(pair["minerals_collected_delta"], -20)
+        self.assertIsNone(pair["trial"]["economy"]["workers"])
+        for row in (a, b):
+            row["siege"]["waves"].pop()
+        with self.assertRaisesRegex(ValueError, "matched"):
+            compare(a, b)
