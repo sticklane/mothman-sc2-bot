@@ -152,6 +152,29 @@ class ReviewTest(unittest.TestCase):
         del row["two_base_setup"]["natural"]["mining_line"]
         self.assertIn("Natural · Start unverified", mining_start(row, 34))
 
+    def test_damage_and_stops_after_moving_follow_the_starting_cohort(self):
+        row = {
+            "two_base_setup": {"main": {"workers": 18}, "natural": {"workers": 16}},
+            "two_base": {"main": {"workers_lost": 18}, "natural": {"workers_lost": 1}},
+        }
+        self.assertNotIn("idle after moving", mining_start(row, 34))
+        pauses = [
+            dict(tag=4, from_loop=20, last_idle_loop=244, outcome="open"),
+            dict(tag=8, from_loop=8, last_idle_loop=16, outcome="ordered", hp_drops=7),
+            dict(tag=8, from_loop=28, last_idle_loop=40, outcome="absent", hp_drops=3),
+            dict(tag=7, from_loop=244, last_idle_loop=244, outcome="open"),
+            dict(tag=9, from_loop=4, last_idle_loop=200, outcome="ordered", exit_hp_drop=5),
+        ]
+        row["two_base"]["natural"]["pauses_after_move"] = pauses
+        self.assertIn("1 took damage while idle", mining_start(row, 34))
+        self.assertIn("1 still idle after moving (longest 10.0s)", mining_start(row, 34))
+        pauses.append(dict(tag=5, from_loop=188, last_idle_loop=244, outcome="open"))
+        self.assertIn("2 still idle after moving", mining_start(row, 34))
+        pauses.append(pauses[0])
+        self.assertNotIn("idle after moving", mining_start(row, 34))
+        row["two_base"]["main"]["pauses_after_move"] = pauses[:1]
+        self.assertNotIn("idle after moving", mining_start(row, 34))
+
     def test_worker_start_uses_the_release_observation(self):
         line = {
             "loop": 76,

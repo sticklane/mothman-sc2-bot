@@ -64,6 +64,36 @@ def defenses(folder):
     return results
 
 
+def stalled_workers(line, count, lost):
+    """Count each miner once. Damage on the first new order is ambiguous."""
+    pauses = line.get("pauses_after_move")
+    if not isinstance(pauses, list):
+        return ""
+    hurt, idle = set(), {}
+    for event in pauses:
+        if not isinstance(event, dict):
+            return ""
+        tag, start, end = (event.get(k) for k in ("tag", "from_loop", "last_idle_loop"))
+        if any(type(n) is not int or n < 0 for n in (tag, start, end)) or end < start:
+            return ""
+        if end == start:
+            continue
+        drops = event.get("hp_drops")
+        if type(drops) in (int, float) and drops > 0:
+            hurt.add(tag)
+        if event.get("outcome") == "open":
+            if tag in idle:
+                return ""
+            idle[tag] = end - start
+    if len(hurt | idle.keys()) > count or len(idle) > count - lost:
+        return ""
+    text = f" · {len(hurt)} took damage while idle after moving" if hurt else ""
+    if idle:
+        seconds = max(idle.values()) / 22.4
+        text += f" · {len(idle)} still idle after moving (longest {seconds:.1f}s)"
+    return text
+
+
 def mining_start(row, workers):
     setup = row.get("two_base_setup")
     if isinstance(setup, dict):
@@ -95,6 +125,8 @@ def mining_start(row, workers):
                     details += f" · {n} picked up minerals at the other base"
                     if left < n:
                         details += f" ({left} survived)"
+            if type(lost) is int and 0 <= lost <= count:
+                details += stalled_workers(end, count, lost)
             parts.append(f"{site.capitalize()} · {details}")
         return "<br>".join(parts) if total == workers else "Check worker count across both bases"
     return line_start(row.get("mining_line"), row.get("start_loop"), workers)
@@ -177,5 +209,5 @@ def panel(rows):
             f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost{income_a}</td><td>{escape(after)} · {b} of {n} lost{income_b}</td></tr>"
         )
     return f"""<h3>What did it cost to defend the mineral line?</h3>
-    <p>Check that both runs started with the same number of workers mining at a standard base. Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce.</p>
+    <p>Check that both runs started with the same number of workers mining at a standard base. Compare minerals gathered even when both sides lose the same number of workers. The mining percentage counts active gather and return orders across the starting workforce. Damage during a pause counts only between two idle observations after a move.</p>
     <table><thead><tr><th>Defense</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(output)}</tbody></table>"""
