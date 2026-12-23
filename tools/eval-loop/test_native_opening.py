@@ -279,3 +279,90 @@ class SecondArmyLauncher(unittest.TestCase):
                         command[command.index("--second-army") + 1], "--forecast-supply"
                     )
             self.assertEqual(run.call_count, 4)
+
+    def test_deficit_response_requires_zerg_second_army_raid_and_shadow_models(self):
+        import sys
+
+        binary, arena = Path(sys.executable), Path(__file__)
+        folder = Path("/tmp/staged models")
+        options = {"second_army": True, "shadow_models": folder, "raid": [49, 1]}
+
+        def launch(race="Zerg", **overrides):
+            return run_opening(
+                binary, arena, race, 456, [60, 30, 40], 90, **(options | overrides)
+            )
+
+        with (
+            patch(
+                "native_opening.verify_models", return_value={"neural": "a", "owm": "b"}
+            ),
+            patch(
+                "native_opening.subprocess.run",
+                return_value=SimpleNamespace(stdout='{"shadow":[{"tick":4}]}'),
+            ) as run,
+        ):
+            for race, changed in (
+                ("Terran", {}),
+                ("Random", {}),
+                ("Zerg", {"raid": None}),
+                ("Zerg", {"second_army": False}),
+                ("Zerg", {"shadow_models": None}),
+            ):
+                with (
+                    self.subTest(race=race, changed=changed),
+                    self.assertRaisesRegex(ValueError, "--respond-to-deficit requires"),
+                ):
+                    launch(race, respond_to_deficit=True, **changed)
+            run.assert_not_called()
+            launch()
+            self.assertNotIn("--respond-to-deficit", run.call_args.args[0])
+            launch(respond_to_deficit=True)
+            self.assertEqual(run.call_args.args[0].count("--respond-to-deficit"), 1)
+
+    def test_shadow_models_mount_only_verified_payloads(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        folder = Path("/tmp/staged models")
+        digests = {"neural": "a" * 64, "owm": "b" * 64}
+        with (
+            patch("native_opening.verify_models", return_value=digests) as verify,
+            patch(
+                "native_opening.subprocess.run",
+                return_value=SimpleNamespace(stdout='{"shadow":[{"tick":4}]}'),
+            ) as run,
+        ):
+            with self.assertRaisesRegex(ValueError, "requires --second-army"):
+                run_opening(*args, shadow_models=folder)
+            with self.assertRaisesRegex(ValueError, "cannot contain colons"):
+                run_opening(
+                    *args, second_army=True, shadow_models=Path("/tmp/bad:path")
+                )
+            run.assert_not_called()
+            result = run_opening(
+                *args, second_army=True, raid=[49, 1], shadow_models=folder
+            )
+            command = run.call_args.args[0]
+            self.assertEqual(command.count("--shadow-models"), 1)
+            self.assertEqual(command[command.index("--shadow-models") + 1], "--raid")
+            self.assertEqual(
+                [arg for arg in command if arg.startswith(str(folder))],
+                [
+                    f"{folder}/neural.bin:/neural.bin:ro",
+                    f"{folder}/owm.bin:/owm.bin:ro",
+                ],
+            )
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(result["shadow"], [{"tick": 4}])
+            self.assertEqual(result["model_sha256"], digests)
+
+            verify.side_effect = [digests, {**digests, "owm": "c" * 64}]
+            with self.assertRaisesRegex(ValueError, "changed while"):
+                run_opening(*args, second_army=True, shadow_models=folder)
+            verify.side_effect = None
+            run.return_value = SimpleNamespace(stdout='{"shadow":[]}')
+            with self.assertRaisesRegex(ValueError, "shadow list"):
+                run_opening(*args, second_army=True, shadow_models=folder)
+            run.return_value = SimpleNamespace(stdout="{}")
+            with self.assertRaisesRegex(ValueError, "shadow list"):
+                run_opening(*args, second_army=True, shadow_models=folder)

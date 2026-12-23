@@ -87,16 +87,17 @@ pub struct BuildOrder {
     pub first: Option<FirstBuilding>,
     pub pool: Option<FirstBuilding>,
     pub army: Option<FirstArmy>,
+    pub reinforcements: Vec<FirstArmy>,
     pub mining: Mining,
     pub workers_accepted: u32,
     pub issued: Option<u32>,
 }
 
 pub struct Frame {
-    workers: WorkerProduction,
+    pub(super) workers: WorkerProduction,
     supply: Option<SupplyProduction>,
     buildings: Vec<(OpeningBuilding, ProductionBuilding)>,
-    army: Option<CombatProduction>,
+    pub(super) army: Option<CombatProduction>,
 }
 
 impl Frame {
@@ -175,6 +176,7 @@ impl BuildOrder {
             checkpoint: None,
             supply,
             army,
+            reinforcements: Vec::new(),
             first: (goal >= Goal::Production).then(FirstBuilding::default),
             pool: (goal >= Goal::Army && race == WorkerRace::Zerg).then(FirstBuilding::default),
             mining: Mining::default(),
@@ -227,6 +229,29 @@ impl BuildOrder {
         Ok(())
     }
 
+    /// Arm another combat train after the current batch has fully completed.
+    /// Use the frame from the current observation before making reservations.
+    pub fn reinforce(&mut self, frame: &Frame) -> Result<bool, &'static str> {
+        if self.checkpoint.is_none() || self.supply.as_ref().is_some_and(|s| !s.finished()) {
+            return Ok(false);
+        }
+        let prior = self.active_army().ok_or("missing prior army batch")?;
+        let plan = frame.army.as_ref().ok_or("missing reinforcement data")?;
+        let Some(reinforcement) = FirstArmy::reinforcement(plan, prior)? else {
+            return Ok(false);
+        };
+        self.reinforcements.push(reinforcement);
+        Ok(true)
+    }
+
+    fn active_army(&self) -> Option<&FirstArmy> {
+        self.reinforcements.last().or(self.army.as_ref())
+    }
+
+    fn active_army_mut(&mut self) -> Option<&mut FirstArmy> {
+        self.reinforcements.last_mut().or(self.army.as_mut())
+    }
+
     pub fn consumed(&self) -> u32 {
         if self.race != WorkerRace::Zerg {
             return 0;
@@ -266,6 +291,11 @@ impl BuildOrder {
             + u32::from(self.first.is_some())
             + u32::from(self.pool.is_some())
             + u32::from(self.army.as_ref().is_some_and(|a| a.accepted.is_some()))
+            + self
+                .reinforcements
+                .iter()
+                .filter(|a| a.accepted.is_some())
+                .count() as u32
             + self.mining.accepted.len() as u32
     }
 
@@ -275,6 +305,7 @@ impl BuildOrder {
         data: &UnitData,
         worker: u32,
     ) -> Result<Frame, &'static str> {
+        FirstArmy::expire_unaccepted(&mut self.reinforcements);
         let race = self.race;
         let workers =
             WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
@@ -313,7 +344,7 @@ impl BuildOrder {
         if supply.is_some() || self.checkpoint.is_some() {
             self.mining.observe(world, worker);
         }
-        let army = if let Some(state) = &mut self.army {
+        let army = if let Some(state) = self.active_army_mut() {
             let current =
                 CombatProduction::observe(world, data, race).ok_or("missing combat data")?;
             state.observe(&current, world.tick)?;
@@ -419,38 +450,48 @@ impl BuildOrder {
         }
         if let Some(plan) = &frame.army
             && plan.prerequisites_ready()
-            && self.army.as_ref().is_some_and(|a| a.accepted.is_none())
+            && self.active_army().is_some_and(|a| a.accepted.is_none())
         {
-            let reservation = if self.checkpoint.is_some() {
-                plan.reserve_next(ledger)
-            } else {
-                plan.reserve(ledger)
-            };
-            return Ok(reservation.map(PurchasePlan::Army));
+            if self.checkpoint.is_none() {
+                return Ok(plan.reserve(ledger).map(PurchasePlan::Army));
+            }
+            if self.reinforcements.is_empty()
+                || !ledger
+                    .preview(Purchase {
+                        price: plan.price(),
+                        count: 1,
+                        candidates: &plan.open_slots().collect::<Vec<_>>(),
+                        claim: Claim::Producer,
+                        upgrade: None,
+                    })
+                    .is_empty()
+            {
+                return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
+            }
         }
-        let ordered = self.expected_workers();
         Ok(frame
             .workers
-            .reserve_workers(
-                ledger,
-                WorkerPlan {
-                    target: self.target,
-                    priority: if request_workers(
-                        ordered,
-                        frame.workers.workers_including_orders(),
-                        self.target,
-                    ) {
-                        WorkerPriority::Normal
-                    } else {
-                        WorkerPriority::Paused
-                    },
-                    home_under_attack: false,
-                    below_army_safety_floor: false,
-                    keep_available: Resources::default(),
-                    preserve_bare_command_centers: false,
-                },
-            )
+            .reserve_workers(ledger, self.worker_plan(frame))
             .map(PurchasePlan::Workers))
+    }
+
+    pub fn worker_plan(&self, frame: &Frame) -> WorkerPlan {
+        WorkerPlan {
+            target: self.target,
+            priority: if request_workers(
+                self.expected_workers(),
+                frame.workers.workers_including_orders(),
+                self.target,
+            ) {
+                WorkerPriority::Normal
+            } else {
+                WorkerPriority::Paused
+            },
+            home_under_attack: false,
+            below_army_safety_floor: false,
+            keep_available: Resources::default(),
+            preserve_bare_command_centers: false,
+        }
     }
 
     pub fn settle(
@@ -500,7 +541,7 @@ impl BuildOrder {
                 self.mining.holds_builder = true;
             }
             Admission::Army(producer) => {
-                let state = self.army.as_mut().ok_or("missing army state")?;
+                let state = self.active_army_mut().ok_or("missing army state")?;
                 state.record(ArmyEvent::Receipt, tick)?;
                 state.producer = Some(producer.0);
             }

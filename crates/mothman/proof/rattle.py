@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "economy/larva.rs",
+        "guard_larva",
+        "capped && saturated && deficit && below",
+    ),
+    (
+        "economy/larva.rs",
+        "replace_drone_with_guard",
+        "denied && affordable && deficit && below && staffed",
+    ),
+    (
         "bin/opening/build_order.rs",
         "request_workers",
         "not (ltb observed expected) && ltb observed target",

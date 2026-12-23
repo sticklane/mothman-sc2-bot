@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -59,6 +60,18 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_models(folder):
+    tools = Path(__file__).resolve().parent
+    repo_tool = (
+        tools.parent.parent / "crates" / "mothman" / "tools" / "freeze_models.py"
+    )
+    verifier = repo_tool if repo_tool.is_file() else tools / "freeze_models.py"
+    spec = importlib.util.spec_from_file_location("freeze_models", verifier)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.verify(folder)
+
+
 def run_opening(
     binary,
     map_path,
@@ -83,9 +96,22 @@ def run_opening(
     first_army=False,
     second_army=False,
     forecast_supply=False,
+    shadow_models=None,
+    respond_to_deficit=False,
     raid=None,
     approach=False,
 ):
+    if respond_to_deficit and not (
+        raid is not None
+        and second_army
+        and shadow_models is not None
+        and race == "Zerg"
+    ):
+        raise ValueError(
+            "--respond-to-deficit requires --raid, --second-army, --shadow-models and --race Zerg"
+        )
+    if shadow_models is not None and not second_army:
+        raise ValueError("--shadow-models requires --second-army")
     if forecast_supply and not second_army:
         raise ValueError("forecast supply requires --second-army")
     if second_army:
@@ -138,6 +164,15 @@ def run_opening(
         raise ValueError(f"missing SC2 map {map_path}")
     if any(":" in str(path) for path in (binary, map_path)):
         raise ValueError("mount source paths cannot contain colons")
+    model_mounts = []
+    model_digests = None
+    if shadow_models is not None:
+        shadow_models = Path(shadow_models).resolve()
+        if ":" in str(shadow_models):
+            raise ValueError("mount source paths cannot contain colons")
+        model_digests = verify_models(shadow_models)
+        for model in ("neural.bin", "owm.bin"):
+            model_mounts.extend(["-v", f"{shadow_models / model}:/{model}:ro"])
     digest = sha256(binary)
     map_digest = sha256(map_path) if raid is not None or second_army else None
     name = f"mothman-opening-{uuid.uuid4().hex}"
@@ -158,6 +193,7 @@ def run_opening(
         f"{binary}:{BINARY}:ro",
         "-v",
         f"{map_path}:{SC2_HOME}/Maps/{MAP}:ro",
+        *model_mounts,
         IMAGE,
         "-c",
         RUN_OPENING,
@@ -185,6 +221,8 @@ def run_opening(
         *(["--first-army"] if first_army else []),
         *(["--second-army"] if second_army else []),
         *(["--forecast-supply"] if forecast_supply else []),
+        *(["--shadow-models"] if shadow_models is not None else []),
+        *(["--respond-to-deficit"] if respond_to_deficit else []),
         *(["--raid", *map(str, raid)] if raid is not None else []),
         *(["--approach"] if approach else []),
         *(["--fronts", str(fronts)] if fronts else []),
@@ -224,6 +262,12 @@ def run_opening(
         if sha256(map_path) != map_digest:
             raise ValueError("SC2 map changed while the opening ran")
         report.update(map=map_path.name, map_sha256=map_digest)
+    if shadow_models is not None:
+        if verify_models(shadow_models) != model_digests:
+            raise ValueError("shadow models changed while the opening ran")
+        if not isinstance(report.get("shadow"), list) or not report["shadow"]:
+            raise ValueError("native opening must report a nonempty shadow list")
+        report["model_sha256"] = model_digests
     return {**report, "binary_sha256": digest}
 
 
@@ -268,6 +312,14 @@ def main():
         "--forecast-supply",
         action="store_true",
         help="Forecast supply during --second-army",
+    )
+    parser.add_argument(
+        "--shadow-models", type=Path, help="Verified model folder for --second-army"
+    )
+    parser.add_argument(
+        "--respond-to-deficit",
+        action="store_true",
+        help="Enable the Zerg Larva deficit response during a second-army raid with shadow models",
     )
     parser.add_argument(
         "--raid",
@@ -378,6 +430,8 @@ def main():
             first_army=args.first_army,
             second_army=args.second_army,
             forecast_supply=args.forecast_supply,
+            shadow_models=args.shadow_models,
+            respond_to_deficit=args.respond_to_deficit,
             raid=args.raid,
             approach=args.approach,
             recover_workers=args.recover_workers,

@@ -15,6 +15,8 @@ mod mining;
 mod production;
 #[path = "opening/raid.rs"]
 mod raid;
+#[path = "opening/shadow.rs"]
+mod shadow;
 #[path = "opening/withdraw.rs"]
 mod withdraw;
 use build_order::{BuildOrder, Goal};
@@ -52,13 +54,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army [--forecast-supply]] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [[--first-supply | --first-production | --first-army | --second-army [--forecast-supply] [--shadow-models [--respond-to-deficit]]] [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--raid UNIT_TYPE COUNT [--approach]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut goal = Goal::Worker;
     let mut recover_workers = false;
     let mut forecast_supply = false;
+    let mut shadow_models = false;
+    let mut respond_to_deficit = false;
     let mut raid_spec = None;
     let mut approach = false;
     let mut formation = None;
@@ -68,6 +72,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     while let Some(flag) = options.next() {
         if flag == "--approach" {
             approach = true;
+            continue;
+        }
+        if flag == "--respond-to-deficit" {
+            respond_to_deficit = true;
+            continue;
+        }
+        if flag == "--shadow-models" {
+            shadow_models = true;
             continue;
         }
         if flag == "--forecast-supply" {
@@ -145,7 +157,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
         })
         || ((policy == "assist" || approach) && raid_spec.is_none())
-        || (forecast_supply && goal != Goal::SecondArmy)
+        || (respond_to_deficit && (!shadow_models || raid_spec.is_none() || requested != "Zerg"))
+        || ((forecast_supply || shadow_models) && goal != Goal::SecondArmy)
         || (goal == Goal::SecondArmy && horizon != 0)
         || (recover_workers && goal == Goal::Worker)
         || horizon > goal.limit()
@@ -186,6 +199,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         raid_spec,
         approach,
         forecast_supply,
+        shadow_models,
+        respond_to_deficit,
         recover_workers,
     };
     let report = if let Some(formations) = study {
@@ -243,6 +258,8 @@ struct Trial<'a> {
     raid_spec: Option<(u32, u32)>,
     approach: bool,
     forecast_supply: bool,
+    shadow_models: bool,
+    respond_to_deficit: bool,
     recover_workers: bool,
 }
 
@@ -264,6 +281,8 @@ fn run(
         raid_spec,
         approach,
         forecast_supply,
+        shadow_models,
+        respond_to_deficit,
         recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
@@ -272,6 +291,7 @@ fn run(
         epm: epm.parse()?,
         burst_apm: burst.parse()?,
     })?;
+    let mut shadow = shadow_models.then(shadow::Shadow::load).transpose()?;
     let (map, data) = game.load()?;
     let mut camera = CameraTour::default();
     let mut world = game.observe()?;
@@ -446,6 +466,12 @@ fn run(
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
+            if let Some(shadow) = shadow {
+                shadow.report(&mut report);
+                if respond_to_deficit {
+                    report["deficit_reinforcements"] = json!(build.reinforcements);
+                }
+            }
             if forecast_supply {
                 report["forecast_supply"] = json!(true);
             }
@@ -488,6 +514,35 @@ fn run(
                 report["mining_disruption"] = json!(disruption);
             }
             return Ok(report);
+        }
+        // Snapshot the untouched frame ledger. Shadow reservations never
+        // enter the scheduler and cannot claim a production slot.
+        let mut probe = if let Some(shadow) = shadow.as_ref()
+            && build.checkpoint.is_some()
+        {
+            let scouting =
+                mothman::owm::OwmScouting::from_histories(enemy_workers, &structures, &[]);
+            let context = shadow::Context {
+                race,
+                worker,
+                world: &world,
+                data: &data,
+                frame: &frame,
+                build: &build,
+                contacts: &contacts,
+                scouting,
+            };
+            Some(shadow.evaluate(&context)?)
+        } else {
+            None
+        };
+        if respond_to_deficit
+            && let Some(candidate) = &mut probe
+            && candidate.guard
+        {
+            // Preview never spends. A real purchase must pass the usual
+            // build order, shared ledger, scheduler and receipt checks.
+            candidate.row["requested_guard"] = json!(build.reinforce(&frame)?);
         }
         let mut ledger = frame.ledger(&world);
         let reservation = build.reserve(&frame, game, &world, &data, &mut ledger)?;
@@ -649,6 +704,9 @@ fn run(
                 .count();
             charged_effective += batch.spent.effective_events;
             charged += batch.spent.events;
+        }
+        if let (Some(shadow), Some(probe)) = (&mut shadow, probe) {
+            shadow.record(probe.row, reservation.as_ref(), &admitted);
         }
         if let Some(reservation) = reservation {
             build.settle(reservation, &admitted, world.tick)?;

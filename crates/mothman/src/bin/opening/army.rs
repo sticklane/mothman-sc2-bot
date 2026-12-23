@@ -20,6 +20,12 @@ pub(super) struct FirstArmy {
 }
 
 impl FirstArmy {
+    /// Extra purchases require fresh permission on each observation. A
+    /// budget miss must never become a standing order for a later frame.
+    pub(super) fn expire_unaccepted(batches: &mut Vec<Self>) {
+        batches.pop_if(|order| order.accepted.is_none());
+    }
+
     pub(super) fn new(plan: &CombatProduction) -> Result<Self, &'static str> {
         if plan.observed_pending() || plan.completed_units() != 0 {
             return Err("first army requires an unmodified starting force");
@@ -32,6 +38,21 @@ impl FirstArmy {
             return Err("second army requires the completed first batch and no pending order");
         }
         Ok(Self::from_plan(plan, true))
+    }
+
+    pub(super) fn reinforcement(
+        plan: &CombatProduction,
+        prior: &Self,
+    ) -> Result<Option<Self>, &'static str> {
+        if plan.kind() != prior.kind || plan.units_per_command() != prior.count {
+            return Err("unexpected reinforcement type");
+        }
+        if prior.completed.is_none() || plan.observed_pending() || !plan.prerequisites_ready() {
+            return Ok(None);
+        }
+        // Earlier batches may have suffered losses. Only the current roster
+        // defines the live baseline for this new order.
+        Ok(Some(Self::from_plan(plan, true)))
     }
 
     fn from_plan(plan: &CombatProduction, repeat: bool) -> Self {
@@ -207,6 +228,114 @@ mod tests {
         assert_eq!(
             serde_json::to_value(army).unwrap()["completed_tags"],
             serde_json::json!([3, 4])
+        );
+    }
+
+    #[test]
+    fn expire_only_an_unaccepted_reinforcement() {
+        let data = zerg_data();
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 105));
+        world.allies.insert(2, unit(2, 105));
+        let plan = CombatProduction::observe(&world, &data, WorkerRace::Zerg).unwrap();
+        let mut batches = vec![FirstArmy::next(&plan).unwrap()];
+        FirstArmy::expire_unaccepted(&mut batches);
+        assert!(batches.is_empty());
+        let mut accepted = FirstArmy::next(&plan).unwrap();
+        accepted.record(ArmyEvent::Receipt, 12).unwrap();
+        batches.push(accepted);
+        FirstArmy::expire_unaccepted(&mut batches);
+        assert_eq!(batches.len(), 1);
+    }
+
+    #[test]
+    fn reinforcement_preserves_completed_batch_after_losses_and_requires_ready_tech() {
+        let data = zerg_data();
+        let observe =
+            |world: &World| CombatProduction::observe(world, &data, WorkerRace::Zerg).unwrap();
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 105));
+        world.allies.insert(2, unit(2, 105));
+        let mut prior = FirstArmy::next(&observe(&world)).unwrap();
+        prior.record(ArmyEvent::Receipt, 4).unwrap();
+        world.allies.insert(
+            9,
+            Unit {
+                orders: vec![Order {
+                    ability: 1343,
+                    ..Order::default()
+                }],
+                ..unit(9, 103)
+            },
+        );
+        prior.observe(&observe(&world), 8).unwrap();
+        assert!(
+            FirstArmy::reinforcement(&observe(&world), &prior)
+                .unwrap()
+                .is_none()
+        );
+        world.allies.remove(&9);
+        world.allies.insert(3, unit(3, 105));
+        world.allies.insert(4, unit(4, 105));
+        prior.observe(&observe(&world), 12).unwrap();
+        let saved = serde_json::to_value(&prior).unwrap();
+
+        world.allies.retain(|&tag, _| tag == 4);
+        assert!(
+            FirstArmy::reinforcement(&observe(&world), &prior)
+                .unwrap()
+                .is_none()
+        );
+        world.allies.insert(10, unit(10, 89));
+        world.allies.insert(
+            9,
+            Unit {
+                orders: vec![Order {
+                    ability: 1343,
+                    ..Order::default()
+                }],
+                ..unit(9, 103)
+            },
+        );
+        assert!(
+            FirstArmy::reinforcement(&observe(&world), &prior)
+                .unwrap()
+                .is_none()
+        );
+        world.allies.remove(&9);
+
+        let mut additional = FirstArmy::reinforcement(&observe(&world), &prior)
+            .unwrap()
+            .unwrap();
+        additional.observe(&observe(&world), 16).unwrap();
+        assert!(additional.completed.is_none());
+        additional.record(ArmyEvent::Receipt, 20).unwrap();
+        world.allies.insert(5, unit(5, 105));
+        world.allies.insert(
+            9,
+            Unit {
+                orders: vec![Order {
+                    ability: 1343,
+                    ..Order::default()
+                }],
+                ..unit(9, 103)
+            },
+        );
+        additional.observe(&observe(&world), 24).unwrap();
+        world.allies.remove(&9);
+        world.allies.remove(&5);
+        world.allies.insert(6, unit(6, 105));
+        additional.observe(&observe(&world), 28).unwrap();
+        assert_eq!(additional.completed, Some(28));
+        assert_eq!(
+            serde_json::to_value(&additional).unwrap()["completed_tags"],
+            serde_json::json!([5, 6])
+        );
+        assert_eq!(serde_json::to_value(&prior).unwrap(), saved);
+        assert!(
+            FirstArmy::reinforcement(&observe(&world), &additional)
+                .unwrap()
+                .is_some()
         );
     }
 }

@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts seven current Rust functions whose syntax is shared with Rattle
+extracts nine current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -154,6 +154,8 @@ ready, empty-handed miner to join a fight on a safe route while free of
 an active mineral escape. They also check that repeat training still
 respects pending and claimed orders and that worker demand waits until
 the observed population, including orders, accounts for previous receipts.
+Two additional contracts check the conditions for limiting a Drone batch
+and for requesting a guard when a Drone purchase is denied.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -379,6 +381,52 @@ If a structure blocks the step and there are no observed hazards, a point
 attack lets SC2 route to the fight without following a retreating target.
 The intercept respects active casts, queued commands and existing point
 attacks. Ready shots and emergency escapes still have priority.
+
+### Check which Drone purchases compete with defense
+
+Freeze the trained weights from the checkout used for the comparison.
+Use a fresh directory outside the repository and the same native binary
+for all three arms. Set `REV` to the source commit ID reported by
+`jj log -r main --no-graph -T commit_id` for a clean checkout of main.
+
+```bash
+mkdir -p "$RUN/plain" "$RUN/trace" "$RUN/response"
+python3 -B crates/mothman/tools/freeze_models.py "$RUN/models" --source-revision "$REV"
+args=("$RUN/opening" --seed 789 --race Zerg --map AcropolisAIE.SC2Map
+      --caps 540 260 900 --second-army --raid 49 2 --approach --policy defend)
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" > "$RUN/plain/raid.json"
+args+=(--shadow-models "$RUN/models")
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" > "$RUN/trace/raid.json"
+python3 -B crates/mothman/tools/check_larva.py --controls "$RUN/plain" "$RUN/trace/raid.json"
+python3 -B tools/eval-loop/native_opening.py "${args[@]}" --respond-to-deficit > "$RUN/response/raid.json"
+python3 -B tools/eval-loop/raid_comparison.py "$RUN/trace/raid.json" "$RUN/response/raid.json"
+```
+
+The trace uses a separate ledger before the first purchase every four
+loops after the opening checkpoint. The checker verifies that gameplay
+reports match the controls and reloads both models from the checkout.
+For each frame it sends Racket the normalized features, effective workers
+including observed orders, threat floors, open slots, quota and bank.
+Racket recomputes the worker and army activations, their flow weights,
+the worker share and the affordable Drone count using the production
+governor expressions and ledger. The checker also verifies the base
+quota against the reference share. It reports the first accepted Drone
+purchase that the first pass would have reduced.
+
+A zero quota can still leave room for workers after combat spending.
+The response experiment requests another guard batch only when the
+first pass denies an affordable Drone, both army value and supply are
+below their floors, a guard batch fits and at least 16 Drones are alive.
+Eggs count toward future demand. They cannot mine yet. Previous training
+must have finished. The order goes through the same resource and command limits.
+Check `deficit_reinforcements` for receipts and completions. Compare
+survivors and income over the same horizon, including unspent resources.
+
+These tests cover a local opening. The opponent estimate precedes full
+belief reconciliation. The safety calculation uses visible pressure at
+home. It lacks the full fog, build and posture inputs. Other reservations,
+composition overrides and later worker purchases can change the ladder
+decision. The Racket comparison starts at the recorded inputs.
 
 ## Compare local engagement choices
 

@@ -6,6 +6,9 @@
 use std::array;
 use std::fmt;
 
+mod flow;
+pub use flow::goal_flow;
+
 pub const GOAL_FEATURES: usize = 28;
 pub const GOAL_HEADS: usize = 10;
 const HIDDEN_1: usize = 32;

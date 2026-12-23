@@ -101,6 +101,130 @@ def supply_completion(supply, earliest, latest):
     return completed
 
 
+def deficit_batches(report, initial_guards, normal_army):
+    extra = report.get("deficit_reinforcements", [])
+    if not isinstance(extra, list):
+        raise TypeError("unverified deficit reinforcement list")
+    if not extra:
+        return set(), 0, 0
+    raid = report["raid"]
+    start, end = raid["started_tick"], report["end_tick"]
+    rows = report.get("shadow")
+    if not isinstance(rows, list):
+        raise TypeError("missing reinforcement shadow decisions")
+    approvals = {}
+    for row in rows:
+        tick = row["tick"]
+        if type(tick) is not int or tick in approvals:
+            raise ValueError("ambiguous reinforcement shadow decisions")
+        approvals[tick] = row
+
+    first_seen = {}
+    for tick, guards, _, _ in raid["samples"]:
+        for unit in guards:
+            first_seen.setdefault(unit[0], tick)
+    roster = initial_guards | tags(normal_army["completed_tags"])
+    additions = set()
+    previous_completion = normal_army["completed"]
+    accepted_count = completed_count = 0
+    for batch in extra:
+        if not isinstance(batch, dict):
+            raise TypeError("unverified deficit reinforcement")
+        if any(
+            type(batch[key]) is not int or batch[key] != normal_army[key]
+            for key in ("kind", "count", "minerals", "supply_halves")
+        ):
+            raise ValueError("inconsistent deficit reinforcement batch")
+        observed, completed, accepted = (
+            batch[key] for key in ("observed", "completed", "accepted")
+        )
+        producer = batch["producer"]
+        new = tags(batch["completed_tags"])
+        if (
+            previous_completion is None
+            or new & (roster | additions)
+            or len(new) > batch["count"]
+            or (len(new) == batch["count"]) != (completed is not None)
+            or any(
+                type(tick) is not int or not start <= tick <= end or (tick - start) % 4
+                for tick in (accepted, observed, completed)
+                if tick is not None
+            )
+            or (accepted is not None and not previous_completion <= accepted < end)
+            or (observed is not None and (accepted is None or observed <= accepted))
+            or (completed is not None and (observed is None or completed < observed))
+            or (accepted is None and producer is not None)
+            or (observed is None and new)
+        ):
+            raise ValueError("nonchronological deficit reinforcement or reused tags")
+        if accepted is not None:
+            approval = approvals.get(accepted, {})
+            workers = approval.get("observed_workers")
+            minimum = report.get("shadow_scope", {}).get("guard_minimum")
+            larva = approval.get("larva", {})
+            ally_supply, safe_supply = (
+                larva.get("ally_supply"),
+                larva.get("safe_supply"),
+            )
+            if (
+                type(producer) is not int
+                or producer <= 0
+                or approval.get("guard_candidate") is not True
+                or approval.get("requested_guard") is not True
+                or (
+                    minimum is not None
+                    and (
+                        minimum != "one mineral line of live Drones"
+                        or type(workers) is not int
+                        or workers < 16
+                    )
+                )
+                or approval.get("purchase") != "army"
+                or approval.get("accepted_producers") != [producer]
+                or producer not in approval.get("open_producers", [])
+                or not tags(approval.get("unrestricted"))
+                or any(
+                    type(n) not in (int, float) or not math.isfinite(n) or n < 0
+                    for n in (ally_supply, safe_supply)
+                )
+                or ally_supply >= safe_supply
+                or larva.get("early_survival_deficit") is not True
+                or larva.get("proposal") != []
+            ):
+                raise ValueError(
+                    "missing or inconsistent deficit reinforcement approval"
+                )
+            accepted_count += 1
+        if any(
+            not observed <= first_seen.get(tag, 0) <= (completed or end) for tag in new
+        ):
+            raise ValueError("unobserved deficit reinforcement tags")
+        if completed is not None:
+            if max(first_seen[tag] for tag in new) != completed:
+                raise ValueError("nonchronological deficit reinforcement completion")
+            completed_count += 1
+        additions.update(new)
+        previous_completion = completed
+    return additions, accepted_count, completed_count
+
+
+def check_army_receipts(report):
+    production = report["raid_production"]
+    batches = [production["army"], *report.get("deficit_reinforcements", [])]
+    expected = [
+        (batch["accepted"], [batch["producer"]])
+        for batch in batches
+        if batch["accepted"] is not None
+    ]
+    actual = [
+        (row["tick"], row["accepted_producers"])
+        for row in report["shadow"]
+        if row.get("purchase") == "army" and row.get("accepted_producers")
+    ]
+    if actual != expected:
+        raise ValueError("shadow army receipts disagree with serial batches")
+
+
 def production_outcomes(report):
     raid, production = report["raid"], report["raid_production"]
     army = production["army"]
@@ -112,6 +236,10 @@ def production_outcomes(report):
         tags(army["completed_tags"]),
     )
     target_workers, target_guards = production_targets(report)
+    extra_guards, extra_orders, extra_completed = deficit_batches(
+        report, initial_guards, army
+    )
+    all_new_guards = new_guards | extra_guards
     worker_orders = production["worker_orders"]
     start, end = raid["started_tick"], report["end_tick"]
     accepted, completed = army["accepted"], army["completed"]
@@ -123,7 +251,7 @@ def production_outcomes(report):
         or army["kind"] != report["first_army"]["kind"]
         or (len(new_guards) == target_guards) != (completed is not None)
         or initial_workers | new_workers != workers
-        or initial_guards | new_guards != guards
+        or initial_guards | all_new_guards != guards
         or initial_workers & new_workers
         or initial_guards & new_guards
         or workers & guards
@@ -214,7 +342,9 @@ def production_outcomes(report):
         "initial_workers_lost": len(
             initial_workers & set(map(int, raid["worker_deaths"]))
         ),
-        "reinforcements_lost": len(new_guards & set(map(int, raid["guard_deaths"]))),
+        "reinforcements_lost": len(
+            all_new_guards & set(map(int, raid["guard_deaths"]))
+        ),
         "loops_to_reinforcement": completed - start if completed is not None else None,
         "loops_to_army_order_accepted": accepted - start
         if accepted is not None
@@ -233,7 +363,16 @@ def production_outcomes(report):
         else None,
         "post_raid_worker_orders": worker_orders,
         "new_workers_completed": len(new_workers),
-        "new_guards_completed": len(new_guards),
+        "new_guards_completed": len(all_new_guards),
+        **(
+            {
+                "deficit_army_orders": extra_orders,
+                "deficit_batches_completed": extra_completed,
+                "deficit_guards_completed": len(extra_guards),
+            }
+            if "deficit_reinforcements" in report
+            else {}
+        ),
         "army_order_accepted": int(accepted is not None),
         "army_production_completed": int(completed is not None),
     }
@@ -312,14 +451,53 @@ def outcomes(report):
 
 def compare(control, treatment):
     baseline, policy = control["policy"], treatment["policy"]
-    if (baseline, policy) not in (
-        ("passive", "defend"),
-        ("passive", "assist"),
-        ("defend", "assist"),
-    ) or (baseline == "passive" and control["raid"]["commands"]):
+    deficit = "deficit_reinforcements" in treatment
+    if "deficit_reinforcements" in control or (
+        deficit
+        and (
+            baseline != policy
+            or baseline not in ("defend", "assist")
+            or any(
+                r["race"] != "Zerg"
+                or r["requested"] != "Zerg"
+                or "raid_production" not in r
+                for r in (control, treatment)
+            )
+        )
+    ):
+        raise ValueError(
+            "deficit reinforcement requires a same-policy Zerg production raid"
+        )
+    if not deficit and (
+        (baseline, policy)
+        not in (
+            ("passive", "defend"),
+            ("passive", "assist"),
+            ("defend", "assist"),
+        )
+        or (baseline == "passive" and control["raid"]["commands"])
+    ):
         raise ValueError(
             "expected passive vs defend, passive vs assist, or defend vs assist"
         )
+    models = control.get("model_sha256")
+    if models != treatment.get("model_sha256") or (
+        deficit
+        and (
+            not isinstance(models, dict)
+            or set(models) != {"neural", "owm"}
+            or any(
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(c not in "0123456789abcdef" for c in value)
+                for value in models.values()
+            )
+            or not control.get("shadow")
+            or not treatment.get("shadow")
+            or control.get("shadow_scope") != treatment.get("shadow_scope")
+        )
+    ):
+        raise ValueError("unmatched shadow models or scope")
     approach = control.get("approach", False)
     if approach != treatment.get("approach", False):
         raise ValueError("unmatched approach")
@@ -371,7 +549,22 @@ def compare(control, treatment):
     ):
         raise ValueError("unmatched initial worker clearance")
     before, after = outcomes(control), outcomes(treatment)
+    if deficit:
+        check_army_receipts(control)
+        check_army_receipts(treatment)
+        for key in (
+            "deficit_army_orders",
+            "deficit_batches_completed",
+            "deficit_guards_completed",
+        ):
+            before[key] = 0
+        baseline, policy = "shadow", "respond_to_deficit"
     return {
+        **(
+            {"tactics_policy": treatment["policy"], "model_sha256": models}
+            if deficit
+            else {}
+        ),
         "race": treatment["race"],
         "seed": treatment["seed"],
         "attackers": treatment["raid_spec"],

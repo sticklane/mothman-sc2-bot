@@ -91,6 +91,72 @@ def extended(policy):
     return result
 
 
+def deficit_pair():
+    control, treatment = extended("defend"), extended("defend")
+    for arm in (control, treatment):
+        arm.update(
+            race="Zerg",
+            requested="Zerg",
+            model_sha256={"neural": "a" * 64, "owm": "b" * 64},
+            shadow_scope={"guard_minimum": "one mineral line of live Drones"},
+        )
+        arm["first_army"]["kind"] = 105
+        arm["raid_production"]["target_guards"] = 2
+        arm["raid_production"]["army"].update(
+            kind=105,
+            count=2,
+            minerals=50,
+            supply_halves=2,
+            producer=70,
+            accepted=2412,
+            observed=2416,
+            completed=2796,
+            completed_tags=[11, 12],
+        )
+        arm["raid"]["guards_completed"] = [7, 11, 12]
+        arm["raid"]["samples"] = [[2400, [], [], []], [2404, [], [], []]]
+        arm["shadow"] = [{"tick": 2412, "purchase": "army", "accepted_producers": [70]}]
+    extra = dict(treatment["raid_production"]["army"])
+    extra.update(
+        producer=71,
+        accepted=2800,
+        observed=2804,
+        completed=3184,
+        completed_tags=[13, 14],
+    )
+    pending = dict(
+        extra,
+        producer=72,
+        accepted=3200,
+        observed=3204,
+        completed=None,
+        completed_tags=[],
+    )
+    treatment["deficit_reinforcements"] = [extra, pending]
+    treatment["raid"]["guards_completed"].extend([13, 14])
+    treatment["raid"]["samples"].append([3184, [[13], [14]], [], []])
+    for tick, producer in ((2800, 71), (3200, 72)):
+        treatment["shadow"].append(
+            {
+                "tick": tick,
+                "guard_candidate": True,
+                "requested_guard": True,
+                "observed_workers": 16,
+                "purchase": "army",
+                "accepted_producers": [producer],
+                "open_producers": [producer],
+                "unrestricted": [producer],
+                "larva": {
+                    "early_survival_deficit": True,
+                    "proposal": [],
+                    "ally_supply": 1.0,
+                    "safe_supply": 2.0,
+                },
+            }
+        )
+    return control, treatment
+
+
 class RaidComparison(unittest.TestCase):
     def test_absent_income_or_shot_is_unknown_and_deaths_use_tags(self):
         before, after = report("passive"), report("defend")
@@ -392,6 +458,84 @@ class RaidComparison(unittest.TestCase):
             compare(before, after)
         with self.assertRaisesRegex(ValueError, "production targets"):
             compare(report("defend"), after)
+
+    def test_deficit_comparison_pairs_serial_batches_separately_from_tactics(self):
+        control, treatment = deficit_pair()
+        result = compare(control, treatment)
+        self.assertEqual(result["tactics_policy"], "defend")
+        self.assertEqual(result["shadow"]["deficit_army_orders"], 0)
+        self.assertEqual(result["respond_to_deficit"]["deficit_army_orders"], 2)
+        self.assertEqual(result["respond_to_deficit"]["deficit_batches_completed"], 1)
+        self.assertEqual(result["respond_to_deficit"]["new_guards_completed"], 4)
+        self.assertEqual(result["respond_to_deficit"]["deficit_guards_completed"], 2)
+        self.assertEqual(
+            result["respond_to_deficit_minus_shadow"]["new_guards_completed"], 2
+        )
+
+        control, treatment = deficit_pair()
+        treatment["deficit_reinforcements"] = []
+        treatment["shadow"] = control["shadow"]
+        treatment["raid"]["guards_completed"] = control["raid"]["guards_completed"]
+        result = compare(control, treatment)
+        self.assertEqual(result["respond_to_deficit"]["deficit_army_orders"], 0)
+
+    def test_deficit_comparison_rejects_unmatched_or_unverified_evidence(self):
+        corruptions = (
+            (lambda r: r.update(policy="assist"), "same-policy"),
+            (
+                lambda r: r["model_sha256"].update(neural="c" * 64),
+                "unmatched shadow models",
+            ),
+            (lambda r: r["raid_initial"].update(minerals=30), "unmatched raid_initial"),
+            (
+                lambda r: r["deficit_reinforcements"][1].update(accepted=3180),
+                "nonchronological",
+            ),
+            (
+                lambda r: r["deficit_reinforcements"][0].update(
+                    completed_tags=[11, 13]
+                ),
+                "reused tags",
+            ),
+            (
+                lambda r: r["deficit_reinforcements"][0].update(completed=3188),
+                "nonchronological",
+            ),
+            (
+                lambda r: r["raid"]["guards_completed"].remove(13),
+                "completed unit rosters",
+            ),
+            (
+                lambda r: r["shadow"][1].update(observed_workers=15),
+                "reinforcement approval",
+            ),
+            (
+                lambda r: r["shadow"][1].update(requested_guard=False),
+                "reinforcement approval",
+            ),
+            (
+                lambda r: r["shadow"][1].update(guard_candidate=False),
+                "reinforcement approval",
+            ),
+            (
+                lambda r: r["shadow"][1].update(accepted_producers=[79]),
+                "reinforcement approval",
+            ),
+            (
+                lambda r: r["shadow"].append(
+                    {"tick": 3400, "purchase": "army", "accepted_producers": [90]}
+                ),
+                "shadow army receipts",
+            ),
+        )
+        for mutate, reason in corruptions:
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                control, treatment = deficit_pair()
+                mutate(treatment)
+                compare(control, treatment)
 
     def test_forecast_modes_and_initial_supply_must_match(self):
         before, after = extended("defend"), extended("assist")

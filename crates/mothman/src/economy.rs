@@ -5,13 +5,17 @@ use std::hash::Hash;
 
 mod combat_production;
 mod harvest;
+mod larva;
 mod production_building;
 mod supply;
+mod survival;
 mod workers;
 pub use combat_production::*;
 pub use harvest::{MiningDisruption, idle_mining_orders};
+pub use larva::*;
 pub use production_building::*;
 pub use supply::*;
+pub use survival::*;
 pub use workers::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
