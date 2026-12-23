@@ -116,6 +116,31 @@ fn decodes_observation_action_errors_with_proto2_field_presence() {
 }
 
 #[test]
+fn a_phoenix_lift_blocks_only_the_affected_actor_until_release() {
+    let mut runtime = runtime();
+    let mut obs = world(4);
+    obs.allies.get_mut(&1).unwrap().buffs.push(5);
+    obs.allies.get_mut(&2).unwrap().buffs.push(116);
+    let solo = candidate(23, 50, &[1], Intent::Routine);
+    assert!(
+        step(&mut runtime, &obs, std::slice::from_ref(&solo))
+            .unwrap()
+            .actions()
+            .is_empty()
+    );
+    obs.tick = 8;
+    let mixed = candidate(23, 50, &[1, 2], Intent::Routine);
+    assert_eq!(
+        step(&mut runtime, &obs, &[mixed]).unwrap().actions().len(),
+        1
+    );
+    assert!(runtime.last_primary(1).is_none());
+    assert_eq!(runtime.last_primary(2).unwrap().target, Target::Unit(50));
+    step(&mut runtime, &world(12), &[solo]).unwrap();
+    assert_eq!(runtime.last_primary(1).unwrap().target, Target::Unit(50));
+}
+
+#[test]
 fn a_delayed_group_failure_invalidates_only_the_matching_tag() {
     let mut runtime = runtime();
     let command = candidate(23, 50, &[1, 2], Intent::Routine);

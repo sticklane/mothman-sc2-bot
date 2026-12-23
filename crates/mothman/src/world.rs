@@ -306,6 +306,13 @@ impl VisibilityMap {
 }
 
 impl Unit {
+    /// Phoenix lifts can leave stale attack orders and a ground movement flag.
+    /// The observed buff, including its removal, determines command availability.
+    pub fn lifted(&self) -> bool {
+        const GRAVITON_BEAM: u32 = 5;
+        self.buffs.contains(&GRAVITON_BEAM)
+    }
+
     fn from_wire(unit: wire::Unit) -> Option<Self> {
         let (x, y) = unit.pos?.xy();
         Some(Self {

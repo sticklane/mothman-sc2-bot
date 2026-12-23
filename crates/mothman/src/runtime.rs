@@ -177,7 +177,11 @@ impl Runtime {
             .allies
             .iter()
             .filter(|(tag, unit)| {
-                **tag != 0 && **tag == unit.tag && unit.health > 0.0 && !dead.contains(tag)
+                **tag != 0
+                    && **tag == unit.tag
+                    && unit.health > 0.0
+                    && !dead.contains(tag)
+                    && !unit.lifted()
             })
             .map(|(&tag, _)| tag)
             .collect();
