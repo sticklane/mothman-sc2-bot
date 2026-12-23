@@ -1,4 +1,4 @@
-"""Change one reserved v1 slot and verify the entire competition roster."""
+"""Change selected v1 slots and verify the entire competition roster."""
 
 import fcntl
 import json
@@ -61,7 +61,41 @@ def selection(root, action):
     return folder, rollback, prior, expected_hashes(folder, rollback=rollback), archive
 
 
+COHORT = ("deploy-v1", "rollback-v1")
+
+
+def cohort(root, action):
+    """All four independently checked plans must share a Racket baseline."""
+    if action not in COHORT:
+        raise ValueError("Unknown cohort action")
+    baseline = None
+    archives = {}
+    for bot_id in V1_SLOTS:
+        individual = action.replace("v1", str(bot_id))
+        _, rollback, prior, after, archive = selection(root, individual)
+        original = after if rollback else prior
+        if baseline is None:
+            baseline = original.copy()
+            native = original.copy()
+        if original != baseline:
+            raise ValueError("Different release baselines")
+        native[archive.stem] = (prior if rollback else after)[archive.stem]
+        archives[archive.stem] = archive
+    return (native, baseline, archives) if rollback else (baseline, native, archives)
+
+
 def smoke(action):
+    if action in COHORT:
+        cohort(ROOT, action)
+        for bot_id in V1_SLOTS:
+            smoke_slot(
+                action.replace("v1", str(bot_id)), shared=bot_id == min(V1_SLOTS)
+            )
+        return
+    smoke_slot(action, shared=True)
+
+
+def smoke_slot(action, *, shared):
     """Run before the authenticated step. Test both directions and shared packages."""
     from tools.arena_policy import versions
 
@@ -127,7 +161,8 @@ def smoke(action):
             [entry, "--dry-run"], cwd=dest, timeout=45, text=True
         ):
             raise ValueError("Rollback launcher failed")
-    arena_release.smoke(ROOT, versions(ROOT))
+    if shared:
+        arena_release.smoke(ROOT, versions(ROOT))
 
 
 def live_roster(get):
@@ -157,7 +192,31 @@ def live_roster(get):
     return live
 
 
+def publish_cohort(root, action, get, upload):
+    prior, expected, archives = cohort(root, action)
+    live = live_roster(get)
+    # A restart may find a mix of old and new v1 packages. Fail before
+    # uploading anything if any slot has an unrelated digest.
+    for name, (digest, _) in live.items():
+        if digest not in (prior[name], expected[name]):
+            raise ValueError(f"Unexpected live package for {name}")
+    for name, archive in archives.items():
+        if live[name][0] == expected[name]:
+            continue
+        upload(ROSTER[name], archive)
+        after = live_roster(get)
+        if after[name][0] != expected[name] or any(
+            after[k] != live[k] for k in live if k != name
+        ):
+            raise ValueError(f"Unexpected roster after updating {name}")
+        live = after
+        print(f"Verified {name}, 11 unchanged", flush=True)
+    print(f"Verified {action}, all 12 active")
+
+
 def publish(root, action, get, upload):
+    if action in COHORT:
+        return publish_cohort(root, action, get, upload)
     folder, rollback, _, expected, archive = selection(root, action)
     before = live_roster(get)
     hashes = {k: v[0] for k, v in before.items()}
@@ -180,6 +239,7 @@ def publish(root, action, get, upload):
 
 def reconcile(reference, ratings, name, prior, expected, *, rollback=False):
     """Update observed deployment state without changing the Racket benchmark."""
+    targets = {name} if isinstance(name, str) else set(name)
     if reference["md5"] not in (prior, expected):
         raise ValueError("Recorded reference differs from the native plan")
     observed = {b["name"]: b for b in ratings["bots"]}
@@ -195,15 +255,16 @@ def reconcile(reference, ratings, name, prior, expected, *, rollback=False):
             or bot["active"] is not True
             or not bot["updated"]
             or bot["md5"] != expected[slot]
-            or (slot != name and bot["updated"] != reference["uploads"][slot])
+            or (slot not in targets and bot["updated"] != reference["uploads"][slot])
         ):
             raise ValueError(f"Unexpected live entry for {slot}")
     # Keep the Racket source pin separate from the live native v1 digest.
     sources = reference.get("racket_sources", {}).copy()
-    if rollback:
-        sources.pop(name, None)
-    else:
-        sources[name] = prior[name]
+    for target in targets:
+        if rollback:
+            sources.pop(target, None)
+        else:
+            sources[target] = prior[target]
     return dict(
         reference,
         md5=expected,
@@ -221,7 +282,12 @@ def sync(state, head, action):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if (state / "pending.json").exists():
             raise RuntimeError("Finish the pending release first")
-        _, rollback, prior, expected, archive = selection(ROOT, action)
+        if action in COHORT:
+            prior, expected, archives = cohort(ROOT, action)
+            rollback, targets = action == "rollback-v1", set(archives)
+        else:
+            _, rollback, prior, expected, archive = selection(ROOT, action)
+            targets = {archive.stem}
         reference = json.loads((state / "reference.json").read_text())
         run = release.watch(
             release.FETCH,
@@ -235,7 +301,7 @@ def sync(state, head, action):
             summary = json.loads((Path(temp) / "all_bots_summary.json").read_text())
         ratings = release.verified_snapshot(summary, expected, run)
         updated = reconcile(
-            reference, ratings, archive.stem, prior, expected, rollback=rollback
+            reference, ratings, targets, prior, expected, rollback=rollback
         )
         release.check_head(head)
         release.save(state.parent / "ratings" / f"{run}.json", ratings)

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       native_action:
-        description: "Single v1 plan on main, deploy-1458 or rollback-1458 etc. Overrides all other inputs."
+        description: "Use deploy-v1, rollback-v1 or a single v1 ID such as deploy-1458. Overrides other inputs."
         required: false
         default: ""
       bots:
@@ -48,7 +48,7 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Check the independent v1 package and rollback without credentials
+      - name: Check v1 packages and rollbacks without credentials
         if: inputs.native_action != ''
         env:
           NATIVE_ACTION: ${{ inputs.native_action }}

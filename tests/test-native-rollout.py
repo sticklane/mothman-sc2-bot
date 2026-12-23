@@ -148,6 +148,52 @@ class NativeRolloutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected live entry"):
             native_deploy.reconcile(reference, ratings, self.name, self.before, after)
 
+    def test_cohort_resumes_and_checks_other_slots_after_every_patch(self):
+        repo = self.prepare_deploy()
+        archives = {
+            name: Path(name + ".zip") for name, _ in native_deploy.V1_SLOTS.values()
+        }
+        target = self.before | {
+            name: hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()
+            for name in archives
+        }
+        calls = []
+
+        def upload(bot_id, archive):
+            calls.append(bot_id)
+            bot = next(b for b in self.bots if b["id"] == bot_id)
+            self.assertEqual(archive.stem, bot["name"])
+            bot["bot_zip_md5hash"] = target[archive.stem]
+
+        with patch.object(
+            native_deploy, "cohort", return_value=(self.before, target, archives)
+        ):
+
+            def interrupted(bot_id, archive):
+                upload(bot_id, archive)
+                raise TimeoutError
+
+            with self.assertRaises(TimeoutError):
+                native_deploy.publish(repo, "deploy-v1", self.entries.get, interrupted)
+            native_deploy.publish(repo, "deploy-v1", self.entries.get, upload)
+            self.assertEqual(calls, list(native_deploy.V1_SLOTS))
+            native_deploy.publish(repo, "deploy-v1", self.entries.get, self.fail)
+            control = next(b for b in self.bots if b["name"] == "Mothman-ZC")
+            control["bot_zip_md5hash"] = "a" * 32
+            with self.assertRaisesRegex(ValueError, "Mothman-ZC"):
+                native_deploy.publish(repo, "deploy-v1", self.entries.get, self.fail)
+            control["bot_zip_md5hash"] = self.before["Mothman-ZC"]
+            for b in self.bots:
+                b["bot_zip_md5hash"] = self.before[b["name"]]
+
+            def drift(bot_id, archive):
+                upload(bot_id, archive)
+                control["bot_zip_updated"] = "replaced"
+
+            with self.assertRaisesRegex(ValueError, "after updating"):
+                native_deploy.publish(repo, "deploy-v1", self.entries.get, drift)
+            self.assertEqual(len(calls), 5)
+
     def test_workflow_single_patch_survives_lost_response(self):
         repo = self.prepare_deploy()
         path = (

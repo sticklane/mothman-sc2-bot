@@ -1,0 +1,29 @@
+{
+  "before": {
+    "Mothman-P": "b72708858057997aa45f7d6b25f28fdf",
+    "Mothman-P2": "0ed4ccc2d992ae5fce3bee12636788c4",
+    "Mothman-PC": "3d3ee7df31dfa52c7ecf2be2466a688a",
+    "Mothman-T": "ccf56e8b9bdbd39b1ecaca4df0d388a4",
+    "Mothman-T2": "2f0eca5617b4194e3f67b0e63a24beb9",
+    "Mothman-TC": "f1e19256c8ab67c7692db480d80e7a49",
+    "Mothman-X": "e11066f0207e56c9d567ee79cc631a15",
+    "Mothman-X2": "08db33d8ba3359e046347d8cc5a6baf6",
+    "Mothman-XC": "225404eb3d4b142fc75e06ffa99e9763",
+    "Mothman-Z": "d81836b1b8191b62d66754988e6c7377",
+    "Mothman-Z2": "862d25d3d01f839a94ee8052c995293b",
+    "Mothman-ZC": "43accb6eeaacdf42f219e11491807b98"
+  },
+  "bot_id": 1458,
+  "format_version": 1,
+  "name": "Mothman-Z",
+  "native": {
+    "md5": "d429848c6e962446bc54e053cf59da92",
+    "sha256": "fb95e5c7bc794f49c4fb6b25d5d5d12d000826d21078ef7bf244394e442b4512"
+  },
+  "ratings_run": 50168700415,
+  "recorded_at": "2026-12-17T22:06:09Z",
+  "rollback": {
+    "md5": "d81836b1b8191b62d66754988e6c7377",
+    "sha256": "a8b650941f9f7623f739f1f6f3ce3b8a76ebb87420121e2ec976cec874a11b2f"
+  }
+}
