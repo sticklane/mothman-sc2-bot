@@ -1,4 +1,6 @@
 //! Native local SC2 opening and combat drills.
+#[path = "opening/mining.rs"]
+mod mining;
 #[path = "opening/production.rs"]
 mod production;
 use production::{FirstSupply, PurchasePlan};
@@ -14,6 +16,7 @@ use mothman::{
     actions::Action,
     arbitration::Intent,
     camera::CameraTour,
+    defense::Directive,
     economy::*,
     runtime::{FrameInput, Runtime},
     scheduler::{Candidate, Caps},
@@ -35,15 +38,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         options @ ..,
     ] = args.as_slice()
     else {
-        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--first-supply | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON] [--observe-until LOOP]".into());
+        return Err("usage: opening PORT MAP RACE SEED APM EPM BURST_APM [--first-supply [--recover-workers] | --fronts N] [--site I | --active-site I] [--policy MODE] [--gap TILES] [--forces OURS THEIRS] [--formation JSON | --study JSON [--alternative MODE]] [--observe-until LOOP]".into());
     };
     let (mut n, mut site, mut active, mut policy, mut gap, mut forces, mut horizon) =
         (0usize, None, None, "defend", 4u32, [2u32, 3], 0u32);
     let mut first_supply = false;
+    let mut recover_workers = false;
     let mut formation = None;
     let mut study = None;
+    let mut alternative = None;
     let mut options = options.iter().map(String::as_str);
     while let Some(flag) = options.next() {
+        if flag == "--recover-workers" {
+            recover_workers = true;
+            continue;
+        }
         if flag == "--first-supply" {
             first_supply = true;
             continue;
@@ -55,6 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--fronts" => n = arg.parse()?,
             "--site" => site = Some(arg.parse::<usize>()?),
             "--active-site" => active = Some(arg.parse::<usize>()?),
+            "--alternative" => alternative = Some(arg),
             "--policy" => policy = arg,
             "--gap" => gap = arg.parse()?,
             "--forces" => {
@@ -69,10 +79,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if !matches!(
         policy,
-        "defend" | "withdraw" | "volley-exit" | "passive" | "assess"
+        "defend" | "withdraw" | "volley-exit" | "passive" | "assess" | "skirmish" | "reinforce"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
-        || horizon > 560
+        || alternative.is_some_and(|mode| {
+            study.is_none() || !matches!(mode, "assess" | "skirmish" | "reinforce" | "passive")
+        })
+        || (recover_workers && !first_supply)
+        || horizon > if first_supply { 1800 } else { 560 }
         || !horizon.is_multiple_of(4)
         || n > 5
         || (first_supply && n != 0)
@@ -105,6 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         skip,
         horizon,
         first_supply,
+        recover_workers,
     };
     let report = if let Some(formations) = study {
         if n == 0
@@ -120,6 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "study expects a nonempty list of formations with no scenario overrides".into(),
             );
         }
+        let alternative = alternative.unwrap_or("assess");
         let mut trials = vec![];
         for fixture in formations {
             if !trials.is_empty() {
@@ -133,8 +149,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let pair = (|| -> Result<_, Box<dyn Error>> {
                 let defend = run(&mut game, &spec, &formation, "defend")?;
                 game.restart()?;
-                let assess = run(&mut game, &spec, &formation, "assess")?;
-                Ok(json!({"fixture":fixture,"defend":defend,"assess":assess}))
+                let experimental = run(&mut game, &spec, &formation, alternative)?;
+                Ok(json!({"fixture":fixture,"defend":defend,(alternative):experimental}))
             })();
             trials.push(pair.unwrap_or_else(|e| json!({"fixture":fixture,"error":e.to_string()})));
         }
@@ -157,6 +173,7 @@ struct Trial<'a> {
     skip: usize,
     horizon: u32,
     first_supply: bool,
+    recover_workers: bool,
 }
 
 fn run(
@@ -174,6 +191,7 @@ fn run(
         skip,
         horizon,
         first_supply,
+        recover_workers,
     } = *spec;
     let (gap, forces) = (scenario.gap, scenario.forces);
     let mut runtime = Runtime::new(Caps {
@@ -234,6 +252,9 @@ fn run(
     let start_tick = world.tick;
     let initial_score = world.score.clone();
     let mut charged_effective = 0;
+    let mut mining = mining::Mining::default();
+    let mut history = mothman::owm::EnemyWorkerHistory::default();
+    let mut pressure = mothman::engagement::Pressure::default();
     let mut exited = std::collections::HashSet::<u64>::new();
     while world.tick - start_tick <= limit {
         if !world.action_errors.is_empty() {
@@ -259,10 +280,13 @@ fn run(
         for f in &mut fronts {
             f.observe(&world);
         }
+        let enemy_workers = history.observe(&world, &data);
         let provider = if let Some(state) = supply.as_mut() {
             let current =
                 SupplyProduction::observe(&world, &data, race).ok_or("missing supply data")?;
             state.observe(&world, current.ability());
+            mining.holds_builder = state.builder_busy(race);
+            mining.observe(&world, worker);
             Some(current)
         } else {
             None
@@ -280,6 +304,7 @@ fn run(
                 || charged
                     != workers_accepted
                         + u32::from(first_supply)
+                        + mining.accepted.len() as u32
                         + fronts.iter().map(|f| f.commands).sum::<u32>()
             {
                 return Err(format!(
@@ -291,7 +316,7 @@ fn run(
             return Ok(
                 json!({"status":"verified","race":format!("{race:?}"),"requested":requested,
                 "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,"end_tick":world.tick,"initial_score":initial_score,"score":world.score,
-                "first_supply":supply,"food_cap":world.food_cap,"worker_orders":workers_accepted, "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
+                "enemy_workers":enemy_workers,"mining":first_supply.then_some(&mining),"recover_workers":recover_workers,"first_supply":supply,"food_cap":world.food_cap,"worker_orders":workers_accepted, "charged_effective":charged_effective,"fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],"started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":issued,"completed":completed,"camera_moves":moves,"charged_events":charged}),
             );
         }
@@ -376,6 +401,9 @@ fn run(
                 });
             }
         }
+        if recover_workers {
+            mining.propose(&world, race, &slots, &mut external);
+        }
         let mut planned = groups.clone();
         let mut exit_tags = std::collections::HashSet::new();
         for (group, front) in planned.iter_mut().zip(&fronts) {
@@ -397,22 +425,28 @@ fn run(
                 external.push(order);
             }
         }
-        let (batch, traces) = runtime.step_traced(FrameInput {
-            world: &world,
-            data: &data,
-            map: &map,
-            groups: &planned,
-            external: &external,
-            camera: camera.step(&world),
-            request_id: game.next_id()?,
-        })?;
-        let admitted: Vec<_> = batch
-            .origins()
+        let directives: Vec<_> = planned
             .iter()
-            .flatten()
-            .filter(|origin| origin.source == 1)
-            .map(|origin| slots[origin.candidate])
+            .filter(|g| pressure.affects(&g.tags))
+            .filter_map(|group| match policy {
+                "skirmish" => Some((group.id, Directive::Yield)),
+                "reinforce" => Some((group.id, Directive::Reinforce)),
+                _ => None,
+            })
             .collect();
+        let (batch, traces) = runtime.step_traced_with_directives(
+            FrameInput {
+                world: &world,
+                data: &data,
+                map: &map,
+                groups: &planned,
+                external: &external,
+                camera: camera.step(&world),
+                request_id: game.next_id()?,
+            },
+            &directives,
+        )?;
+        let admitted = production::receipts(&batch, &slots)?;
         if !batch.actions().is_empty() {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
             for (action, receipt) in batch.actions().iter().zip(&ack.results) {
@@ -435,11 +469,27 @@ fn run(
                     }
                 }
             }
-            if ack.results.iter().any(|r| !r.accepted()) {
-                return Err(format!("rejected at loop {} {:?}", world.tick, ack.results).into());
+            if let Some((action, result)) = batch
+                .actions()
+                .iter()
+                .zip(&ack.results)
+                .find(|(_, r)| !r.accepted())
+            {
+                let target = match action {
+                    Action::UnitCommand {
+                        target: mothman::actions::Target::Unit(tag),
+                        ..
+                    } => world.enemies.get(tag),
+                    _ => None,
+                };
+                return Err(format!("{policy} rejected at loop {} {result:?} {action:?} visibility {:?} target {target:?} deaths {:?}",world.tick,target.and_then(|u|world.visibility(u.x,u.y)),world.dead_units).into());
             }
+            mining.record(world.tick, &batch);
             if !admitted.is_empty() {
                 if due {
+                    if race != WorkerRace::Zerg {
+                        mining.builder = Some(admitted[0].producer.0);
+                    }
                     supply
                         .as_mut()
                         .ok_or("missing supply admission")?
@@ -472,6 +522,9 @@ fn run(
         let next = game.observe()?;
         if next.tick != world.tick + 4 {
             return Err("SC2 clock changed unexpectedly".into());
+        }
+        if matches!(policy, "skirmish" | "reinforce") {
+            pressure = mothman::engagement::Pressure::between(&world, &next);
         }
         world = next;
     }

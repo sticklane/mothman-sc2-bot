@@ -3,8 +3,42 @@
 //! same target. They omit movement, cooldown phase, upgrades, healing and spells.
 //! The caller chooses the local participants and whether conceding ground is safe.
 
-use crate::world::{Unit, UnitData, UnitType, Weapon};
+use crate::world::{Unit, UnitData, UnitType, Weapon, World};
 use serde::Serialize;
+use std::collections::HashSet;
+
+/// Direct evidence of incoming damage since the preceding observation.
+/// A missing ally may be in a transport. Only explicit deaths count.
+#[derive(Default)]
+pub struct Pressure(HashSet<u64>);
+
+impl Pressure {
+    pub fn between(before: &World, now: &World) -> Self {
+        if now.tick <= before.tick {
+            return Self::default();
+        }
+        let mut hits: HashSet<_> = now
+            .dead_units
+            .iter()
+            .copied()
+            .filter(|tag| before.allies.contains_key(tag))
+            .collect();
+        for (tag, a) in &before.allies {
+            if now
+                .allies
+                .get(tag)
+                .is_some_and(|b| a.kind == b.kind && a.health + a.shield > b.health + b.shield)
+            {
+                hits.insert(*tag);
+            }
+        }
+        Self(hits)
+    }
+
+    pub fn affects(&self, tags: &[u64]) -> bool {
+        tags.iter().any(|t| self.0.contains(t))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Exchange {
@@ -25,6 +59,12 @@ impl Exchange {
             && self.allied_endurance < self.enemy_endurance
             && self.local_disadvantage != Some(false)
     }
+}
+
+/// Only consider an elective step after the group is allowed to yield.
+/// Existing work and hazards take precedence over this maneuver.
+pub fn reload_step(reloading: bool, exposed: bool, busy: bool, hazard: bool) -> bool {
+    reloading && exposed && !busy && !hazard
 }
 
 /// Per unit, for the lifetime of a single withdraw-and-release operation.

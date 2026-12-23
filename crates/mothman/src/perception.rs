@@ -3,6 +3,13 @@
 use crate::world::{Unit, World};
 use std::collections::HashMap;
 
+/// A raw contact can outlive vision of its tile. Keep the sighting for
+/// threat estimates, but do not spend a direct attack on a known fog cell.
+/// Old captures without MapState still have the raw display-type check.
+pub fn enemy_visible(world: &World, enemy: &Unit) -> bool {
+    !matches!(world.visibility(enemy.x, enemy.y), Some(0 | 1))
+}
+
 const CELL_SIZE: f64 = 4.0;
 
 type Cell = (i32, i32);

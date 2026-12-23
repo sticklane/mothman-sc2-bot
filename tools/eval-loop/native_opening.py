@@ -14,6 +14,8 @@ SC2_HOME = "/root/StarCraftII"
 SC2 = f"{SC2_HOME}/Versions/Base75689/SC2_x64"
 PORT = "5001"
 BINARY = "/opening"
+DEFAULT_ALTERNATIVE = "assess"
+STUDY_ALTERNATIVES = (DEFAULT_ALTERNATIVE, "skirmish", "reinforce", "passive")
 RUN_OPENING = """
 set -eu
 scratch=$(mktemp -d)
@@ -48,7 +50,16 @@ def run_opening(
     formation=None,
     study=None,
     first_supply=False,
+    *,
+    alternative=DEFAULT_ALTERNATIVE,
+    recover_workers=False,
 ):
+    if alternative not in STUDY_ALTERNATIVES:
+        raise ValueError(f"unsupported native study alternative {alternative!r}")
+    if alternative != DEFAULT_ALTERNATIVE and study is None:
+        raise ValueError("a native study alternative requires --study")
+    if recover_workers and not first_supply:
+        raise ValueError("worker recovery requires --first-supply")
     if first_supply and (fronts or study is not None or formation is not None):
         raise ValueError("first supply requires a normal starting army")
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -95,6 +106,8 @@ def run_opening(
             if study is not None
             else []
         ),
+        *(["--alternative", alternative] if alternative != DEFAULT_ALTERNATIVE else []),
+        *(["--recover-workers"] if recover_workers else []),
         *(["--first-supply"] if first_supply else []),
         *(["--fronts", str(fronts)] if fronts else []),
         *(["--site", str(site)] if site else []),
@@ -169,7 +182,7 @@ def main():
     )
     parser.add_argument(
         "--policy",
-        choices=("defend", "withdraw", "volley-exit", "passive", "assess"),
+        choices=("defend", "withdraw", "volley-exit", *STUDY_ALTERNATIVES),
         default="defend",
     )
     parser.add_argument(
@@ -198,11 +211,17 @@ def main():
         type=Path,
         help="Replay-relative unit formation from mine_formations.py",
     )
+    parser.add_argument(
+        "--recover-workers",
+        action="store_true",
+        help="Return idle workers to minerals after production or construction",
+    )
     args = parser.parse_args()
     if args.formation and (not args.fronts or args.gap != 4 or args.forces != [2, 3]):
         parser.error("--formation requires fronts and sets force counts and spacing")
-    if args.observe_until % 4 or not 0 <= args.observe_until <= 560:
-        parser.error("--observe-until requires a multiple of four up to 560")
+    limit = 1800 if args.first_supply else 560
+    if args.observe_until % 4 or not 0 <= args.observe_until <= limit:
+        parser.error(f"--observe-until requires a multiple of four up to {limit}")
     if not args.fronts and args.forces != [2, 3]:
         parser.error("--forces requires a front")
     if not args.fronts and (args.policy != "defend" or args.gap != 4):
@@ -232,6 +251,7 @@ def main():
             args.observe_until,
             json.loads(args.formation.read_text()) if args.formation else None,
             first_supply=args.first_supply,
+            recover_workers=args.recover_workers,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native opening: {error}\n")

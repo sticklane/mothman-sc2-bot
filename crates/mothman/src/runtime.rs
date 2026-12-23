@@ -116,7 +116,7 @@ impl Runtime {
     /// Schedule one observation. Only live, controlled tags can be selected.
     /// External sources can supplement their own group or act on unassigned tags.
     pub fn step(&mut self, input: FrameInput<'_>) -> Result<Batch, RuntimeError> {
-        self.step_inner::<false>(input).map(|(batch, _)| batch)
+        self.step_inner::<false>(input, &[]).map(|(batch, _)| batch)
     }
 
     /// Schedule the same batch as step and report each proposal's dispatch
@@ -125,12 +125,23 @@ impl Runtime {
         &mut self,
         input: FrameInput<'_>,
     ) -> Result<(Batch, Vec<CommandTrace>), RuntimeError> {
-        self.step_inner::<true>(input)
+        self.step_inner::<true>(input, &[])
+    }
+
+    /// The operation assigns specific groups a local response for
+    /// this observation only. Other groups keep their existing assignments.
+    pub fn step_traced_with_directives(
+        &mut self,
+        input: FrameInput<'_>,
+        directives: &[(u32, defense::Directive)],
+    ) -> Result<(Batch, Vec<CommandTrace>), RuntimeError> {
+        self.step_inner::<true>(input, directives)
     }
 
     fn step_inner<const TRACE: bool>(
         &mut self,
         input: FrameInput<'_>,
+        directives: &[(u32, defense::Directive)],
     ) -> Result<(Batch, Vec<CommandTrace>), RuntimeError> {
         if let Some(pending) = &self.pending {
             return Err(RuntimeError::AwaitingAcknowledgement(pending.id));
@@ -139,8 +150,8 @@ impl Runtime {
             world,
             data,
             map,
-            groups,
-            external,
+            groups: _,
+            external: _,
             camera,
             request_id,
         } = input;
@@ -162,15 +173,7 @@ impl Runtime {
             .map(|(&tag, _)| tag)
             .collect();
         let mut prefiltered = Vec::new();
-        let candidates = proposals::<TRACE>(
-            world,
-            data,
-            map,
-            groups,
-            external,
-            &controlled,
-            &mut prefiltered,
-        )?;
+        let candidates = proposals::<TRACE>(&input, directives, &controlled, &mut prefiltered)?;
         let recovering_tags = candidates
             .iter()
             .filter(|candidate| candidate.intent == Intent::Routine)
@@ -339,14 +342,19 @@ impl Runtime {
 }
 
 fn proposals<const TRACE: bool>(
-    world: &World,
-    data: &UnitData,
-    map: &MapInfo,
-    groups: &[Group],
-    external: &[Candidate],
+    input: &FrameInput<'_>,
+    directives: &[(u32, defense::Directive)],
     controlled: &HashSet<u64>,
     prefiltered: &mut Vec<CommandTrace>,
 ) -> Result<Vec<Candidate>, RuntimeError> {
+    let FrameInput {
+        world,
+        data,
+        map,
+        groups,
+        external,
+        ..
+    } = *input;
     let frame = crate::perception::FramePerception::new(world);
     let mut owners = HashMap::new();
     let mut group_ids = HashSet::new();
@@ -373,33 +381,47 @@ fn proposals<const TRACE: bool>(
             continue;
         }
         candidates.extend(
-            defense::plan_frame(&frame, data, map, &tags)
-                .into_iter()
-                .map(|proposal| {
-                    let target = match (proposal.order.point, proposal.order.target) {
-                        (Some((x, y)), _) => Target::Point { x, y },
-                        (None, 0) => Target::None,
-                        (None, tag) => Target::Unit(tag),
-                    };
-                    Candidate {
-                        source: group.id,
-                        intent: proposal.intent,
-                        ability: proposal.order.ability,
-                        tags: proposal.tags,
-                        target,
-                        value: group.value,
-                        events: NonZeroU32::MIN,
-                    }
-                }),
+            defense::plan_frame(
+                &frame,
+                data,
+                map,
+                &tags,
+                directives
+                    .iter()
+                    .find(|(id, _)| *id == group.id)
+                    .map(|(_, d)| *d)
+                    .unwrap_or_default(),
+            )
+            .into_iter()
+            .map(|proposal| {
+                let target = match (proposal.order.point, proposal.order.target) {
+                    (Some((x, y)), _) => Target::Point { x, y },
+                    (None, 0) => Target::None,
+                    (None, tag) => Target::Unit(tag),
+                };
+                Candidate {
+                    source: group.id,
+                    intent: proposal.intent,
+                    ability: proposal.order.ability,
+                    tags: proposal.tags,
+                    target,
+                    value: group.value,
+                    events: NonZeroU32::MIN,
+                }
+            }),
         );
     }
     for proposal in external {
+        let fogged_attack = matches!((proposal.ability,proposal.target),(23|3674,Target::Unit(tag))
+            if world.enemies.get(&tag).is_some_and(|enemy|!crate::perception::enemy_visible(world,enemy)));
         let tags: Vec<_> = proposal
             .tags
             .iter()
             .copied()
             .filter(|tag| {
-                controlled.contains(tag) && owners.get(tag).is_none_or(|&id| id == proposal.source)
+                !fogged_attack
+                    && controlled.contains(tag)
+                    && owners.get(tag).is_none_or(|&id| id == proposal.source)
             })
             .collect();
         if TRACE && (tags.len() != proposal.tags.len() || tags.is_empty()) {
@@ -420,6 +442,8 @@ fn proposals<const TRACE: bool>(
                     owners.get(&tag).filter(|&&owner| owner != proposal.source)
                 {
                     Some(OmissionReason::AssignedToGroup { owner })
+                } else if fogged_attack {
+                    Some(OmissionReason::InvalidTarget)
                 } else {
                     None
                 } {

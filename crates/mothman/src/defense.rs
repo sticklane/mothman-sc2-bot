@@ -1,5 +1,6 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
+mod skirmish;
 use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units};
 use crate::tactics::{already_attacking, recovering};
@@ -26,8 +27,23 @@ pub struct Proposal {
     pub intent: Intent,
 }
 
+/// A local assignment, renewed by the operation controller each frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Directive {
+    #[default]
+    Hold,
+    Yield,
+    Reinforce,
+}
+
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
-    plan_frame(&FramePerception::new(world), data, map, tags)
+    plan_frame(
+        &FramePerception::new(world),
+        data,
+        map,
+        tags,
+        Directive::Hold,
+    )
 }
 
 pub(crate) fn plan_frame(
@@ -35,6 +51,7 @@ pub(crate) fn plan_frame(
     data: &UnitData,
     map: &MapInfo,
     tags: &[u64],
+    directive: Directive,
 ) -> Vec<Proposal> {
     let world = frame.world;
     let mut proposals = Vec::new();
@@ -50,7 +67,11 @@ pub(crate) fn plan_frame(
         };
         let reach = kind.ground_range.max(kind.air_range) + guard.radius + frame.max_enemy_radius;
         for enemy in frame.query_radius(Units::Enemies, guard.x, guard.y, reach.max(28.0)) {
-            if enemy.tag != 0 && !enemy.hallucination && enemy.cloak != 1 {
+            if enemy.tag != 0
+                && !enemy.hallucination
+                && enemy.cloak != 1
+                && crate::perception::enemy_visible(world, enemy)
+            {
                 contacts.insert(enemy.tag, enemy);
             }
         }
@@ -131,6 +152,17 @@ pub(crate) fn plan_frame(
                 proposals.push(proposal);
             }
         }
+    }
+    if directive == Directive::Yield
+        && let Some(order) =
+            skirmish::fallback(frame, data, map, tags, &enemies, &hazards, &proposals)
+    {
+        proposals.push(order);
+    }
+    if directive == Directive::Reinforce {
+        proposals.extend(skirmish::support(
+            frame, data, map, tags, &enemies, &hazards, &proposals,
+        ));
     }
     proposals
 }

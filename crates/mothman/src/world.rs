@@ -173,9 +173,16 @@ pub struct World {
     pub dead_units: Vec<u64>,
     pub action_errors: Vec<ActionError>,
     pub score: Option<PlayerScore>,
+    pub visibility_map: Option<VisibilityMap>,
 }
 
 impl World {
+    /// SC2 player visibility at the cell containing this world point.
+    /// Values are 0 (unseen), 1 (fog), and 2 (currently visible).
+    pub fn visibility(&self, x: f32, y: f32) -> Option<u8> {
+        self.visibility_map.as_ref()?.at(x, y)
+    }
+
     /// Decode an outer SC2 Response. Only units controlled by `owner` enter
     /// allies. Enemies must have current visual contact and a world position.
     pub fn decode(bytes: &[u8], owner: u32) -> Result<Self, DecodeError> {
@@ -199,6 +206,10 @@ impl World {
             score: observation
                 .score
                 .map(|score| PlayerScore::from_wire(score, player.player_id)),
+            visibility_map: raw
+                .map_state
+                .and_then(|state| state.visibility)
+                .and_then(VisibilityMap::from_wire),
             effects: raw
                 .effects
                 .into_iter()
@@ -242,6 +253,47 @@ impl World {
             }
         }
         Ok(world)
+    }
+}
+
+/// The byte-per-cell visibility image supplied with this player observation.
+#[derive(Debug, Clone)]
+pub struct VisibilityMap {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl VisibilityMap {
+    fn from_wire(image: wire::Image) -> Option<Self> {
+        let size = image.size?;
+        let width = usize::try_from(size.width).ok()?;
+        let height = usize::try_from(size.height).ok()?;
+        if image.bits_per_pixel != 8
+            || width == 0
+            || height == 0
+            || width.checked_mul(height)? != image.pixels.len()
+            || image.pixels.iter().any(|&value| value > 2)
+        {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            pixels: image.pixels,
+        })
+    }
+
+    fn at(&self, x: f32, y: f32) -> Option<u8> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let (x, y) = (x.floor() as usize, y.floor() as usize);
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        // The raw image rows follow increasing SC2 world y.
+        Some(self.pixels[y * self.width + x])
     }
 }
 

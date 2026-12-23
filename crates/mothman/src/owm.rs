@@ -254,6 +254,7 @@ fn gelu(x: f64) -> f64 {
 }
 
 mod belief;
+mod history;
 mod observations;
 
 pub use observations::OwmObservation;
@@ -262,3 +263,5 @@ pub use belief::{
     AnalyticArmy, AnalyticEconomy, AttritionEvidence, BaseWorkerScouting, BeliefInput,
     NegativeScouting, OpponentBelief, ScoutingEvidence, reconcile,
 };
+
+pub use history::{EnemyWorkerEvidence, EnemyWorkerHistory};

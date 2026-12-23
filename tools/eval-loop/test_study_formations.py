@@ -24,9 +24,9 @@ def formation(tick):
     }
 
 
-def result(fixture, race="Terran"):
-    defend, assess = trial(), trial("passive")
-    for report, policy in ((defend, "defend"), (assess, "assess")):
+def result(fixture, race="Terran", alternative="assess"):
+    defend, candidate = trial(), trial("passive")
+    for report, policy in ((defend, "defend"), (candidate, alternative)):
         report.pop("binary_sha256")
         report.update(
             fixture=fixture,
@@ -35,7 +35,7 @@ def result(fixture, race="Terran"):
             race=race,
             requested=race,
         )
-    return {"fixture": fixture, "defend": defend, "assess": assess}
+    return {"fixture": fixture, "defend": defend, alternative: candidate}
 
 
 class StudyFormations(unittest.TestCase):
@@ -194,3 +194,60 @@ class StudyFormations(unittest.TestCase):
         self.assertEqual(
             runner.call_args.kwargs["study"], [dict(formation(0), matchup="PvZ")]
         )
+
+    def test_skirmish_labels_and_cache_are_isolated_from_default(self):
+        def fake(binary, *args, study, alternative, observe_until):
+            self.assertEqual(observe_until, 12)
+            return {
+                "binary_sha256": sha(binary),
+                "trials": [
+                    result(fixture, alternative=alternative) for fixture in study
+                ],
+            }
+
+        default = self.runner()
+        assess = self.study(default)
+        self.assertNotIn("alternative", assess["config"])
+        skirmish_runner = Mock(side_effect=fake)
+        skirmish = self.study(skirmish_runner, alternative="skirmish")
+        self.assertEqual(skirmish_runner.call_args.kwargs["alternative"], "skirmish")
+        self.assertEqual(skirmish["errors"], 0)
+        self.assertEqual(skirmish["config"]["alternative"], "skirmish")
+        self.assertEqual(skirmish["aggregate"]["changed_commands"], 3)
+        comparison = skirmish["trials"][0]["comparison"]
+        self.assertEqual(set(comparison["policies"]), {"defend", "skirmish"})
+        self.assertEqual(comparison["paired_deltas"][0]["after"], "skirmish")
+        aggregate = skirmish["aggregate"]["deltas"]["score"]["total_damage_dealt"][
+            "life"
+        ]
+        self.assertIn("skirmish_higher", aggregate)
+        self.assertNotIn("assess_higher", aggregate)
+        self.assertNotEqual(
+            Path(assess["trials"][0]["raw_batch"]).parent.parent,
+            Path(skirmish["trials"][0]["raw_batch"]).parent.parent,
+        )
+        self.assertEqual(self.study(default), assess)
+        self.assertEqual(self.study(skirmish_runner, alternative="skirmish"), skirmish)
+        self.assertEqual(default.call_count, 2)
+        self.assertEqual(skirmish_runner.call_count, 2)
+        passive = self.study(fake, alternative="passive")
+        self.assertEqual(passive["errors"], 0)
+        pair = passive["trials"][0]["comparison"]["paired_deltas"][0]
+        self.assertEqual((pair["before"], pair["after"]), ("defend", "passive"))
+
+    def test_skirmish_rejects_assess_record_or_mislabeled_policy(self):
+        def fake(binary, *args, study, **kwargs):
+            wrong_policy = [
+                result(fixture, alternative="skirmish") for fixture in study[1:]
+            ]
+            for row in wrong_policy:
+                row["skirmish"]["policy"] = "assess"
+            return {
+                "binary_sha256": sha(binary),
+                "trials": [result(study[0]), *wrong_policy],
+            }
+
+        summary = self.study(fake, alternative="skirmish")
+        self.assertEqual(summary["errors"], 3)
+        self.assertIn("only the skirmish alternative", summary["trials"][0]["error"])
+        self.assertIn("skirmish report does not match", summary["trials"][1]["error"])

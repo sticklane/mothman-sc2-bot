@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+mod harvest;
 mod supply;
 mod workers;
+pub use harvest::idle_mining_orders;
 pub use supply::*;
 pub use workers::*;
 

@@ -47,7 +47,14 @@ class Launcher(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-1], "--first-supply")
             with self.assertRaises(ValueError):
                 run_opening(*args, first_supply=True, fronts=1)
+            with self.assertRaises(ValueError):
+                run_opening(*args, recover_workers=True)
             self.assertEqual(run.call_count, 1)
+            run_opening(
+                *args, first_supply=True, recover_workers=True, observe_until=1400
+            )
+            self.assertIn("--recover-workers", run.call_args.args[0])
+            self.assertIn("1400", run.call_args.args[0])
 
     def test_timeout_cleans_only_named_game(self):
         import sys
@@ -67,6 +74,32 @@ class Launcher(unittest.TestCase):
             run.call_args_list[1].args[0],
             ["podman", "rm", "--force", command[command.index("--name") + 1]],
         )
+
+    def test_skirmish_alternative_is_forwarded_only_in_study_mode(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        study = [{"key": "fixture"}]
+        with patch(
+            "native_opening.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"trials":[]}'),
+        ) as run:
+            run_opening(*args, fronts=1, study=study)
+            command = run.call_args.args[0]
+            self.assertNotIn("--alternative", command)
+            run_opening(*args, fronts=1, study=study, alternative="skirmish")
+            command = run.call_args.args[0]
+            study_index = command.index("--study")
+            self.assertEqual(json.loads(command[study_index + 1]), study)
+            self.assertEqual(
+                command[study_index + 2 : study_index + 4],
+                ["--alternative", "skirmish"],
+            )
+            with self.assertRaisesRegex(ValueError, "requires --study"):
+                run_opening(*args, fronts=1, alternative="skirmish")
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                run_opening(*args, fronts=1, study=study, alternative="unrecognized")
+            self.assertEqual(run.call_count, 2)
 
 
 class Framing(unittest.IsolatedAsyncioTestCase):

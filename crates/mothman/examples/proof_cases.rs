@@ -73,4 +73,10 @@ fn main() {
             n += 1;
         }
     }
+    for i in 0..16 {
+        let (reloading, exposed, busy, hazard) = (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result = mothman::engagement::reload_step(reloading, exposed, busy, hazard);
+        println!("\nstep{i} : reloadStep {reloading} {exposed} {busy} {hazard} ≡ {result}");
+        println!("unfolding reloadStep\nstep{i} = refl");
+    }
 }

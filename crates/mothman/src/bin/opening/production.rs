@@ -88,6 +88,14 @@ impl FirstSupply {
         }
     }
 
+    pub fn builder_busy(&self, race: WorkerRace) -> bool {
+        match race {
+            WorkerRace::Terran => self.accepted.is_some() && !self.finished(),
+            WorkerRace::Protoss => self.accepted.is_some() && self.observed.is_none(),
+            WorkerRace::Zerg => false,
+        }
+    }
+
     pub fn finished(&self) -> bool {
         self.completed.is_some()
     }
@@ -158,6 +166,32 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     sites
 }
 
+/// Scheduler proposal indices also include tactical orders. Resolve a
+/// production receipt from the actual producing tag on the wire instead.
+pub fn receipts(
+    batch: &mothman::scheduler::Batch,
+    slots: &[ProductionSlot],
+) -> Result<Vec<ProductionSlot>, &'static str> {
+    let mut admitted = vec![];
+    for (action, origin) in batch.actions().iter().zip(batch.origins()) {
+        if !origin.is_some_and(|o| o.source == 1) {
+            continue;
+        }
+        let Action::UnitCommand { tags, .. } = action else {
+            return Err("unexpected production action");
+        };
+        for &tag in tags {
+            let mut matches = slots.iter().filter(|s| s.producer.0 == tag);
+            let slot = *matches.next().ok_or("unreserved producer")?;
+            if matches.next().is_some() || admitted.contains(&slot) {
+                return Err("ambiguous production receipt");
+            }
+            admitted.push(slot);
+        }
+    }
+    Ok(admitted)
+}
+
 pub enum PurchasePlan<'a> {
     Supply(SupplyReservation<'a>),
     Workers(WorkerReservation<'a>),
@@ -215,5 +249,44 @@ mod tests {
                 && y.fract() == 0.
                 && (x - 15.5).hypot(y - 10.5) > 5.)
         );
+    }
+    #[test]
+    fn receipts_match_the_producer_with_tactical_commands_in_front() {
+        use mothman::{
+            actions::Target,
+            arbitration::Intent,
+            scheduler::{Candidate, Caps, Scheduler},
+        };
+        let mut engine = Scheduler::new(Caps {
+            apm: 100.,
+            epm: 100.,
+            burst_apm: 100.,
+        })
+        .unwrap();
+        let candidate = |source, tag| Candidate {
+            source,
+            intent: Intent::Routine,
+            tags: vec![tag],
+            ability: 16,
+            target: Target::Point { x: 1., y: 2. },
+            value: 1,
+            events: std::num::NonZeroU32::MIN,
+        };
+        let batch = engine
+            .schedule(
+                4,
+                &[candidate(2, 9), candidate(1, 7)],
+                &[7, 9].into(),
+                &Default::default(),
+                None,
+            )
+            .unwrap();
+        let slot = ProductionSlot {
+            producer: ProducerTag(7),
+            index: 0,
+        };
+        assert_eq!(receipts(&batch, &[slot]).unwrap(), vec![slot]);
+        assert!(receipts(&batch, &[]).is_err());
+        assert!(receipts(&batch, &[slot, slot]).is_err());
     }
 }

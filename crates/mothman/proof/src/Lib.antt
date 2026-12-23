@@ -176,3 +176,22 @@ supplyComplete = refl
 supplyStable : (e : SupplyEvent) → advanceSupply finishedSupply e ≡ finishedSupply
 unfolding advanceSupply
 supplyStable e = refl
+
+-- Per actor in a disadvantaged group allowed to yield this observation.
+-- Inputs are weapon recovery, enemy reach, another commitment, hazard.
+reloadStep : Bool → Bool → Bool → Bool → Bool
+reloadStep false exposed busy hazard = false
+reloadStep true false busy hazard = false
+reloadStep true true true hazard = false
+reloadStep true true false true = false
+reloadStep true true false false = true
+
+keepReadyShot : (exposed busy hazard : Bool) → reloadStep false exposed busy hazard ≡ false
+unfolding reloadStep
+keepReadyShot exposed busy hazard = refl
+
+keepCommitment : (reloading exposed hazard : Bool) → reloadStep reloading exposed true hazard ≡ false
+unfolding reloadStep
+keepCommitment false exposed hazard = refl
+keepCommitment true false hazard = refl
+keepCommitment true true hazard = refl

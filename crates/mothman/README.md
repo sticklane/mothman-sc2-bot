@@ -38,8 +38,10 @@ the Lean models as independent references while migrating each controller.
   estimate of resources still unaccounted for. `predict_observation`
   evaluates these inputs and applies direct evidence. Belief reconciliation
   blends scouting, economic and combat evidence with the network prediction.
-  The caller still needs to track evidence, estimate the analytic inputs
-  and translate predictions into live directives.
+  `EnemyWorkerHistory` tracks sightings under player vision, discounts old
+  evidence and distinguishes likely Drone morphs from confirmed deaths.
+  The opening reports this evidence. Scouting history for other units,
+  analytic estimates and live strategic directives remain incomplete.
 
 ## Test and replay
 
@@ -62,7 +64,8 @@ cargo fmt --manifest-path crates/mothman/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/mothman/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/mothman/Cargo.toml -- --include-ignored
 python3 -B -m unittest test_branch_drill test_drill_orders test_rust_dispatch test_native_opening test_front_comparison \
-    test_mine_formations test_engagement_comparison test_study_formations
+    test_mine_formations test_engagement_comparison test_study_formations test_mine_contact_formations
+cargo xtask proposals "$MOTHMAN_TIMELINE" "$CAPTURE/timelineresume392.json"
 cargo xtask benchmark "$MOTHMAN_TIMELINE"
 cargo xtask replay --first-divergence "$MOTHMAN_TIMELINE" \
     "$CAPTURE/timelinesplit389.json" "$CAPTURE/timelineresume392.json"
@@ -79,6 +82,13 @@ first change per game when requested. Later observations are fixed even
 when the two controllers disagree. The eight historical captures still
 show differences in targeting, follow-up movements and offscreen protection.
 
+Use `proposals` to compare fresh Rust orders before scheduling. It gives
+Rust every active allied Adept, Stalker and Immortal in the capture. The
+recorded controller has its own assignments. Read the active-frame counts
+separately from shared idle frames. Attack diagnostics group missed
+actor-target pairs by range, cooldown, current orders and Rust's choice.
+Use paired drills to measure playing strength separately.
+
 ## Proof checks
 
 Use [Anthropic Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56)
@@ -93,8 +103,10 @@ cargo xtask verify
 
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The
-decision, acknowledgement, release, queue and supply checks cover each
-combination of inputs to those finite Rust functions. The supply model
+decision, acknowledgement, release, queue, reload and supply checks cover each
+combination of inputs to those finite Rust functions. The reload proof
+rules out a recovery step when a weapon is ready or the unit is committed
+to another action. The supply model
 requires acceptance, an observed start and an increase in capacity, in
 order. The caller must associate the observations with the right order. Release applies per unit. An
 unsent or rejected withdrawal leaves that unit under control. The window
@@ -145,6 +157,13 @@ separates the order receipt, first observed egg or foundation and cap
 increase. Run this with a normal starting army because debug spawns
 consume supply.
 
+For a paired mining test, run `--first-supply --observe-until 1400` with
+and without `--recover-workers` on the same seed. Compare minerals at the
+fixed cutoff, idle worker intervals sampled every four loops, accepted
+gather orders and worker completion times. This tests returning idle
+workers to minerals after construction. A Drone becoming a structure
+leaves no worker to redirect.
+
 Omit both flags for just the worker and camera check. Use `--fronts 1 --site 2`
 to spawn only the second site. Removing other units can change starting
 positions, health and auto-targets. For an attention comparison, keep the
@@ -176,7 +195,13 @@ on stationary weapons and missing attack profiles. This estimate omits
 movement, healing, spells, upgrades, deaths during the exchange and
 the value of holding ground.
 
-The drill grants permission to yield the location. Only units whose exit
+Two optional policies reassess the fight each observation. `skirmish`
+permits a short step during reload if the group is losing and has just
+taken damage or lost a unit. It checks the path and preserves other work.
+`reinforce` tries to move idle support toward a threatened ally. Measure
+the effect on friendly losses and enemy kills as well as the first shot.
+
+For the retreat policies the drill grants permission to yield the location. Only units whose exit
 order SC2 accepted are released to finish that move and then act on their
 own. There is no return-to-duty rule in this experiment. Keep these
 choices out of live base defense until tested with actual objectives.
@@ -214,6 +239,26 @@ python3 -B tools/eval-loop/study_formations.py "$RUN/opening" \
     --observe-until 560 --jobs 3 --chunk-size 6 --timeout 280
 ```
 
+For a recorded bot encounter, set `CONTACTS` to the trial's
+`contacts.jsonl.gz` and `MATCH` to a unique substring of the game log path.
+Supply the verified game patch and the matching game data. For example,
+to center two fights on the same type of deployed Tank, run
+
+```bash
+PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python python3 -B tools/eval-loop/mine_contact_formations.py \
+    "$CONTACTS" "$MOTHMAN_WEAPON_DATA" --out "$RUN/contact" --log-match "$MATCH" \
+    --from-loop 16800 --through-loop 17471 --matchup TvT --patch 4.10.0 --anchor-kind 32
+python3 -B tools/eval-loop/study_formations.py "$RUN/opening" "$RUN/contact" "$RUN/control" \
+    --matchup TvT --seed 789 --fronts 1 --caps 540 260 900 --observe-until 560 \
+    --alternative passive --chunk-size 2 --jobs 1 --timeout 240
+```
+
+The default radii of 8 and 10 tiles can sample the same event twice.
+Keep them together when splitting training and evaluation games. The
+contact miner preserves fractional offsets for up to 64 units per side.
+Inspect the exclusions in the fixture before drawing conclusions about
+missing support or structures.
+
 Each formation records relative coordinates, both rosters, replay key,
 side, loop and patch. Tracker coordinates are rounded and sampling is
 sparse. Local games recreate the formation on open terrain with fresh
@@ -222,8 +267,9 @@ from a tracker sample. Each batch reuses an SC2 connection and restarts
 the game with a fresh runtime for each policy. An incomplete visible
 roster fails the pair. Review the failed cases in `summary.json` before
 using any aggregate. The net trade delta compares resources killed minus
-resources lost under assess against defend. It counts a unit of gas and
-a mineral equally. Positive values favor assess. It omits the value of
+resources lost under the alternative against defend. Alternatives are
+`assess` (default), `skirmish`, `reinforce` and `passive`. It counts a unit
+of gas and a mineral equally. Positive values favor the alternative. It omits the value of
 the position and excludes missing scores from the count. Rerunning
 the same command reuses saved results.
 Use `--retry-errors` after correcting a transient problem. Pass a single

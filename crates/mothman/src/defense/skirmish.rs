@@ -1,0 +1,161 @@
+//! A short step during weapon recovery, when the operation can yield ground.
+//! Every observation can restore normal targeting.
+use super::*;
+
+pub(super) fn fallback(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    map: &MapInfo,
+    tags: &[u64],
+    enemies: &[&Unit],
+    hazards: &[Hazard],
+    prior: &[Proposal],
+) -> Option<Proposal> {
+    let world = frame.world;
+    let allies: Vec<_> = tags.iter().filter_map(|t| world.allies.get(t)).collect();
+    let mut threats = vec![];
+    for &enemy in enemies {
+        if !targetable(enemy) || enemy.health <= 0. {
+            continue;
+        }
+        let foe = data.units.get(&enemy.kind)?;
+        if allies.iter().any(|a| {
+            let reach = weapon_range(foe, a).max(
+                data.units
+                    .get(&a.kind)
+                    .map_or(0., |kind| weapon_range(kind, enemy)),
+            );
+            distance_sq(xy(a), xy(enemy))
+                <= (f64::from(a.radius + enemy.radius + reach) + STRIDE).powi(2)
+        }) {
+            threats.push(enemy);
+        }
+    }
+    let exchange = crate::engagement::estimate(&allies, &threats, data)?;
+    if !exchange.prefer_exit(true) {
+        return None;
+    }
+    let mut actors = vec![];
+    for a in allies {
+        let committed = prior.iter().any(|p| p.tags.contains(&a.tag))
+            || a.orders.len() > 1
+            || a.orders
+                .first()
+                .is_some_and(|o| !matches!(o.ability, ATTACK | 3674));
+        if a.flying
+            || !crate::engagement::reload_step(
+                a.cooldown > READY_COOLDOWN,
+                threats.iter().any(|e| in_reach(e, &data.units[&e.kind], a)),
+                committed,
+                overlapping(a, hazards),
+            )
+        {
+            continue;
+        }
+        actors.push(a);
+    }
+    if actors.is_empty() {
+        return None;
+    }
+    let clearance = |p: Point| {
+        threats
+            .iter()
+            .filter_map(|e| {
+                let reach = data.units[&e.kind].ground_range;
+                (reach > 0.).then(|| distance_sq(p, xy(e)).sqrt() - f64::from(reach + e.radius))
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    // A common destination must improve clearance for every selected tag.
+    // Avoid issuing a sequence of redundant moves as the formation travels.
+    let n = actors.len() as f64;
+    let center = actors.iter().fold((0., 0.), |(x, y), a| {
+        (x + f64::from(a.x) / n, y + f64::from(a.y) / n)
+    });
+    let point = (0..16)
+        .map(|i| step(center, f64::from(i) * FRAC_PI_8, STRIDE))
+        .filter(|&p| {
+            clear_footprint(world, data, p)
+                && actors.iter().all(|a| {
+                    let start = xy(a);
+                    clearance(p) > clearance(start)
+                        && distance_sq(start, p) <= (2. * STRIDE).powi(2)
+                        && walkable(map, start, p)
+                        && opens_hazards(start, p, a, hazards)
+                })
+        })
+        .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))?;
+    Some(move_proposal(actors.iter().map(|u| u.tag).collect(), point))
+}
+
+/// Bring idle support into the current exchange. Aim at the ally already
+/// in contact so a fleeing target cannot pull the squad across the map.
+pub(super) fn support(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    map: &MapInfo,
+    tags: &[u64],
+    enemies: &[&Unit],
+    hazards: &[Hazard],
+    prior: &[Proposal],
+) -> Vec<Proposal> {
+    let world = frame.world;
+    let allies: Vec<_> = tags
+        .iter()
+        .filter_map(|tag| world.allies.get(tag))
+        .collect();
+    let mut actions = vec![];
+    for actor in &allies {
+        let Some(kind) = data.units.get(&actor.kind) else {
+            continue;
+        };
+        if actor.flying
+            || actor.hallucination
+            || actor.health <= 0.
+            || kind.movement_speed <= 0.
+            || !actor.orders.is_empty()
+            || actor.cooldown > READY_COOLDOWN
+            || overlapping(actor, hazards)
+            || prior.iter().any(|p| p.tags.contains(&actor.tag))
+            || enemies.iter().any(|e| in_reach(actor, kind, e))
+        {
+            continue;
+        }
+        let start = xy(actor);
+        let anchors = allies.iter().copied().filter(|ally| {
+            ally.tag != actor.tag
+                && !ally.flying
+                && !ally.hallucination
+                && ally.health > 0.
+                && distance_sq(start, xy(ally)) <= DEFENSE_PERIMETER.powi(2)
+                && enemies.iter().any(|e| {
+                    targetable(e)
+                        && e.health > 0.
+                        && weapon_range(kind, e) > 0.
+                        && data
+                            .units
+                            .get(&e.kind)
+                            .is_some_and(|foe| in_reach(e, foe, ally))
+                        && distance_sq(xy(ally), xy(e)) < distance_sq(start, xy(e))
+                })
+        });
+        let Some(anchor) = anchors.min_by(|a, b| by_distance(start, a, b)) else {
+            continue;
+        };
+        let dest = xy(anchor);
+        let length = distance_sq(start, dest).sqrt() - f64::from(actor.radius + anchor.radius);
+        if length <= 0. {
+            continue;
+        }
+        let point = step(start, direction(start, dest), length.min(STRIDE));
+        if walkable(map, start, point)
+            && opens_hazards(start, point, actor, hazards)
+            && clear_footprint(world, data, point)
+        {
+            let mut order = move_proposal(vec![actor.tag], point);
+            order.intent = Intent::Routine;
+            actions.push(order);
+        }
+    }
+    actions
+}

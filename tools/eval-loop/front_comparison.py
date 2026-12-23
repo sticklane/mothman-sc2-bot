@@ -16,7 +16,13 @@ def validate(report):
     ):
         raise ValueError("incomplete opening or inconsistent charges")
     guards, attackers = report.get("forces", [2, 3])
-    if not (1 <= guards <= 5 and 1 <= attackers <= 5):
+    fixture = report.get("fixture")
+    limit = (
+        64
+        if isinstance(fixture, dict) and isinstance(fixture.get("contact"), dict)
+        else 5
+    )
+    if not (1 <= guards <= limit and 1 <= attackers <= limit):
         raise ValueError("invalid force size")
     for i, f in enumerate(fronts, 1):
         if (

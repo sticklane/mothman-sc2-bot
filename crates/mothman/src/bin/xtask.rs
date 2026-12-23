@@ -1,5 +1,7 @@
 //! Offline evaluation. A policy sees the current observation and the original
 //! selection. The counterfactual trace is used only for scoring.
+#[path = "xtask/proposals.rs"]
+mod proposals;
 #[path = "xtask/results.rs"]
 mod results;
 
@@ -268,6 +270,7 @@ fn main() -> Result<()> {
         [cmd, flag, plan, base, reference] if cmd == "replay" && flag == "--first-divergence" => {
             compare(plan, base, reference, true)
         }
+        [cmd, plan, reference] if cmd == "proposals" => proposals::compare(plan, reference),
         [cmd, plan] if cmd == "benchmark" => benchmark(plan),
         [cmd, rest @ ..] if cmd == "compare" => results::summarize(rest),
         [cmd, case, rest @ ..]
@@ -305,7 +308,7 @@ fn main() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: cargo xtask replay [--first-divergence] PLAN BASELINE REFERENCE",
-            " | benchmark PLAN | drill (opening|reaper-defense) ARGS | compare TRIAL... | verify"
+            " | proposals PLAN REFERENCE | benchmark PLAN | drill (opening|reaper-defense) ARGS | compare TRIAL... | verify"
         )
         .into()),
     }

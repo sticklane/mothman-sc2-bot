@@ -83,6 +83,38 @@ def trial(policy="defend", gap=4):
 
 
 class EngagementComparison(unittest.TestCase):
+    def test_skirmish_report_can_resume_attack_after_withdrawing(self):
+        skirmish = trial("skirmish")
+        skirmish.update(charged_events=3, charged_effective=3)
+        front = skirmish["fronts"][0]
+        front.update(
+            commands=2,
+            proposed_frames=2,
+            first_observed_order=8,
+            first_cooldown=12,
+            fired_tags=[1],
+            orders=[[4, 16, [1], [0, 1], False], [8, 23, [1], 3, False]],
+        )
+        front["admissions"][0]["ability"] = 16
+        front["admissions"].append(
+            {
+                "tick": 8,
+                "ability": 23,
+                "proposed": [1],
+                "eligible": [1],
+                "admitted": [1],
+                "omissions": [],
+            }
+        )
+        front["samples"][1][1] = [[1, 1, 1, 45, 0, [16, 0, [0, 1]]]]
+        front["samples"][2][1] = [[1, 1, 1, 45, 10, [23, 3, None]]]
+        comparison = compare([trial(), skirmish], include_raw=True)[0]
+        observed = comparison["policies"]["skirmish"]
+        self.assertEqual(observed["first_divergence"]["tick"], 4)
+        self.assertEqual(observed["totals"]["fired_guards"], 1)
+        self.assertEqual(observed["raw"]["fronts"][0]["orders"][1][1], 23)
+        self.assertEqual(comparison["paired_deltas"][0]["after"], "skirmish")
+
     def test_negative_cooldown_does_not_imply_a_shot(self):
         defend, passive = trial(), trial("passive")
         rows = defend["fronts"][0]["samples"][1][1]

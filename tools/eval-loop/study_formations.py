@@ -11,9 +11,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from engagement_comparison import compare
-from native_opening import IMAGE, MAP, SC2, run_opening
+from native_opening import (
+    DEFAULT_ALTERNATIVE,
+    IMAGE,
+    MAP,
+    SC2,
+    STUDY_ALTERNATIVES,
+    run_opening,
+)
 
-POLICIES = ("defend", "assess")
 RACES = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}
 MATCHUPS = {f"{own}v{enemy}": race for own, race in RACES.items() for enemy in RACES}
 DEFAULT_MATCHUP = "TvT"
@@ -74,8 +80,11 @@ def fixtures(folder, matchup):
 def summarize_trial(row, fixture_key, config):
     if row.get("error") is not None:
         return {"error": str(row["error"])}
+    alternative = config.get("alternative", DEFAULT_ALTERNATIVE)
+    if set(STUDY_ALTERNATIVES).intersection(row) != {alternative}:
+        raise ValueError(f"native trial must report only the {alternative} alternative")
     reports = []
-    for policy in POLICIES:
+    for policy in ("defend", alternative):
         report = row[policy]
         if (
             report["policy"] != policy
@@ -114,6 +123,11 @@ def batch(run, binary, map_path, selected, config, timeout):
             config["fronts"],
             observe_until=config["observe_until"],
             study=[item["fixture"] for item in selected.values()],
+            **(
+                {"alternative": config["alternative"]}
+                if "alternative" in config
+                else {}
+            ),
         )
         try:
             identity(response)
@@ -164,7 +178,7 @@ def net_trade(score):
     return total
 
 
-def aggregate(records):
+def aggregate(records, alternative=DEFAULT_ALTERNATIVE):
     def collect(values):
         if isinstance(values[0], dict):
             return {key: collect([row[key] for row in values]) for key in values[0]}
@@ -172,7 +186,7 @@ def aggregate(records):
         return {
             "n": len(known),
             "sum": sum(known) if known else None,
-            "assess_higher": sum(value > 0 for value in known),
+            f"{alternative}_higher": sum(value > 0 for value in known),
             "defend_higher": sum(value < 0 for value in known),
             "ties": sum(value == 0 for value in known),
         }
@@ -184,7 +198,8 @@ def aggregate(records):
     return {
         "paired": len(valid),
         "changed_commands": sum(
-            item["policies"]["assess"]["first_divergence"] is not None for item in valid
+            item["policies"][alternative]["first_divergence"] is not None
+            for item in valid
         ),
         "deltas": {
             "net_trade": collect([net_trade(pair["score"]) for pair in pairs]),
@@ -205,6 +220,7 @@ def run_study(
     fronts,
     observe_until,
     matchup=DEFAULT_MATCHUP,
+    alternative=DEFAULT_ALTERNATIVE,
     chunk_size=4,
     jobs=1,
     timeout=180,
@@ -213,6 +229,8 @@ def run_study(
 ):
     if matchup not in MATCHUPS:
         raise ValueError(f"unsupported matchup {matchup!r}")
+    if alternative not in STUDY_ALTERNATIVES:
+        raise ValueError(f"unsupported native study alternative {alternative!r}")
     selected, invalid = fixtures(formation_dir, matchup)
     if not selected and not invalid:
         raise ValueError("no formation JSON files")
@@ -230,6 +248,9 @@ def run_study(
         "matchup": matchup,
         "race": MATCHUPS[matchup],
     }
+    # Older default studies use the same binary arguments and frozen cache key.
+    if alternative != DEFAULT_ALTERNATIVE:
+        config["alternative"] = alternative
     freeze = hashlib.sha256(identity(config).encode()).hexdigest()
     store = output / freeze
     store.mkdir(parents=True, exist_ok=True)
@@ -242,10 +263,20 @@ def run_study(
         paths[key] = path
         try:
             saved = json.loads(path.read_text())
+            comparison = saved.get("comparison") if isinstance(saved, dict) else None
+            policies = (
+                comparison.get("policies") if isinstance(comparison, dict) else None
+            )
             if (
                 saved["config"] == config
                 and identity(saved["fixture"]) == key
-                and ("comparison" in saved or ("error" in saved and not retry_errors))
+                and (
+                    (
+                        isinstance(policies, dict)
+                        and policies.keys() == {"defend", alternative}
+                    )
+                    or ("error" in saved and not retry_errors)
+                )
             ):
                 records[key] = {**saved, "sources": entry["sources"]}
                 continue
@@ -296,7 +327,7 @@ def run_study(
     summary = {
         "config": config,
         "trials": trials,
-        "aggregate": aggregate(trials),
+        "aggregate": aggregate(trials, alternative),
         "errors": sum("error" in row for row in trials),
     }
     write_json(output / "summary.json", summary)
@@ -318,6 +349,9 @@ def main():
     parser.add_argument("--fronts", type=int, required=True, choices=range(1, 6))
     parser.add_argument("--observe-until", type=int, required=True)
     parser.add_argument("--matchup", choices=MATCHUPS, default=DEFAULT_MATCHUP)
+    parser.add_argument(
+        "--alternative", choices=STUDY_ALTERNATIVES, default=DEFAULT_ALTERNATIVE
+    )
     parser.add_argument("--chunk-size", type=int, default=4)
     parser.add_argument("--jobs", type=int, default=1, choices=range(1, 4))
     parser.add_argument(
@@ -347,6 +381,7 @@ def main():
             fronts=args.fronts,
             observe_until=args.observe_until,
             matchup=args.matchup,
+            alternative=args.alternative,
             chunk_size=args.chunk_size,
             jobs=args.jobs,
             timeout=args.timeout,

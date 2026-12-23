@@ -113,10 +113,18 @@ pub(super) struct PlayerCommon {
 pub(super) struct ObservationRaw {
     #[prost(message, repeated, tag = "2")]
     pub units: Vec<Unit>,
+    #[prost(message, optional, tag = "3")]
+    pub map_state: Option<MapState>,
     #[prost(message, optional, tag = "4")]
     pub event: Option<Event>,
     #[prost(message, repeated, tag = "5")]
     pub effects: Vec<Effect>,
+}
+
+#[derive(Message)]
+pub(super) struct MapState {
+    #[prost(message, optional, tag = "1")]
+    pub visibility: Option<Image>,
 }
 
 #[derive(Message)]

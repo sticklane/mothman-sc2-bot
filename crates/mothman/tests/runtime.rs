@@ -433,3 +433,142 @@ fn runtime_consumes_real_observation_loops() {
     }
     assert!(count > 0);
 }
+
+#[test]
+fn skirmish_only_moves_the_permitted_reloader_and_returns_control() {
+    let (mut world, mut data, groups) = fights(2);
+    for &(id, damage) in &[(311, 4.), (49, 16.)] {
+        let kind = data.units.get_mut(&id).unwrap();
+        kind.movement_speed = 3.;
+        kind.weapons.push(mothman::world::Weapon {
+            target_type: 1,
+            attacks: 1,
+            damage,
+            speed: 1.,
+            range: kind.ground_range,
+            ..Default::default()
+        });
+    }
+    let map = map();
+    let run = |rt: &mut Runtime, world: &World, permitted: &[u32]| {
+        rt.step_traced_with_directives(
+            FrameInput {
+                world,
+                data: &data,
+                map: &map,
+                groups: &groups,
+                external: &[],
+                camera: None,
+                request_id: world.tick,
+            },
+            &permitted
+                .iter()
+                .map(|&id| (id, mothman::defense::Directive::Yield))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .0
+    };
+    for ally in world.allies.values_mut() {
+        ally.cooldown = 18.;
+    }
+    assert!(run(&mut runtime(10), &world, &[]).actions().is_empty());
+    let mut rt = runtime(10);
+    let first = run(&mut rt, &world, &[1]);
+    let [
+        Action::UnitCommand {
+            ability: 16,
+            tags,
+            target: Target::Point { x, y },
+            ..
+        },
+    ] = first.actions()
+    else {
+        panic!("{:?}", first.actions())
+    };
+    assert_eq!(tags, &[1]);
+    assert!(*x > 8.);
+    rt.acknowledge(&reply(1, &[1])).unwrap();
+    let moving = Order {
+        ability: 16,
+        point: Some((*x, *y)),
+        target: 0,
+    };
+    for order in [
+        moving.clone(),
+        Order {
+            ability: 1000,
+            ..Default::default()
+        },
+    ] {
+        world.tick += 4;
+        world.allies.get_mut(&1).unwrap().orders = vec![order];
+        assert!(run(&mut rt, &world, &[1]).actions().is_empty());
+    }
+    world.tick += 4;
+    let actor = world.allies.get_mut(&1).unwrap();
+    actor.orders = vec![moving];
+    actor.cooldown = 0.;
+    let ready = run(&mut rt, &world, &[1]);
+    assert!(matches!(ready.actions(),[Action::UnitCommand{ability:23,tags,..}] if tags==&[1]));
+}
+
+#[test]
+fn pressure_requires_damage_or_a_visible_death_on_the_same_front() {
+    use mothman::engagement::Pressure;
+    let (before, _, _) = fights(3);
+    let mut now = before.clone();
+    now.tick += 4;
+    now.allies.get_mut(&1).unwrap().shield -= 1.;
+    now.allies.remove(&2);
+    now.allies.remove(&3);
+    now.dead_units.push(3);
+    let changed = Pressure::between(&before, &now);
+    assert!(changed.affects(&[1]));
+    assert!(!changed.affects(&[2]));
+    assert!(changed.affects(&[3]));
+    assert!(!Pressure::between(&now, &before).affects(&[1, 2, 3]));
+    assert!(!Pressure::between(&now, &now).affects(&[1, 2, 3]));
+}
+
+#[test]
+fn support_only_moves_idle_allies_outside_the_exchange() {
+    let (mut world, data, mut groups) = fights(1);
+    let map = map();
+    let mut support = world.allies[&1].clone();
+    support.tag = 2;
+    support.x = 13.;
+    world.allies.insert(2, support);
+    groups[0].tags.push(2);
+    let run = |world: &World| {
+        let mut rt = runtime(10);
+        rt.step_traced_with_directives(
+            FrameInput {
+                world,
+                data: &data,
+                map: &map,
+                groups: &groups,
+                external: &[],
+                camera: None,
+                request_id: 1,
+            },
+            &[(1, mothman::defense::Directive::Reinforce)],
+        )
+        .unwrap()
+        .0
+    };
+    let batch = run(&world);
+    assert!(
+        batch
+            .actions()
+            .iter()
+            .any(|a| matches!(a,Action::UnitCommand{ability:23,tags,..} if tags==&[1]))
+    );
+    assert!(batch.actions().iter().any(|a|matches!(a,Action::UnitCommand{ability:16,tags,target:Target::Point{x,..},..} if tags==&[2] && *x>8. && *x<13.)));
+    world.allies.get_mut(&2).unwrap().orders.push(Order {
+        ability: 16,
+        point: Some((12., 2.)),
+        ..Default::default()
+    });
+    assert_eq!(run(&world).actions().len(), 1);
+}

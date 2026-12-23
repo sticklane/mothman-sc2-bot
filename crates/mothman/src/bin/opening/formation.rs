@@ -7,6 +7,23 @@ use mothman::{
 };
 use serde::{Deserialize, Serialize};
 
+// Keep integer tracker tiles and fractional contact coordinates distinct
+// when echoing a fixture for the paired study's exact identity check.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(untagged)]
+enum Offset {
+    Tile(i32),
+    Contact(f64),
+}
+impl Offset {
+    fn value(self) -> f64 {
+        match self {
+            Self::Tile(n) => f64::from(n),
+            Self::Contact(x) => x,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Formation {
     key: String,
@@ -15,7 +32,9 @@ pub struct Formation {
     patch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matchup: Option<String>,
-    units: Vec<(u32, u32, i32, i32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contact: Option<serde_json::Map<String, serde_json::Value>>,
+    units: Vec<(u32, u32, Offset, Offset)>,
 }
 
 impl Formation {
@@ -36,10 +55,11 @@ impl Formation {
     }
 
     pub fn counts(&self) -> Result<[u32; 2], &'static str> {
+        let limit = if self.contact.is_some() { 64 } else { 5 };
         if self.key.is_empty()
             || self.patch.is_empty()
             || !(1..=2).contains(&self.side)
-            || self.units.len() > 10
+            || self.units.len() > 2 * limit as usize
         {
             return Err("invalid replay metadata or formation size");
         }
@@ -47,15 +67,15 @@ impl Formation {
         for &(owner, kind, dx, dy) in &self.units {
             if !(1..=2).contains(&owner)
                 || kind == 0
-                || dx.unsigned_abs() > 12
-                || dy.unsigned_abs() > 12
+                || !(-12.0..=12.0).contains(&dx.value())
+                || !(-12.0..=12.0).contains(&dy.value())
             {
                 return Err("invalid owner, unit type or formation offset");
             }
             counts[owner as usize - 1] += 1;
         }
-        if counts.iter().any(|n| !(1..=5).contains(n)) {
-            return Err("expected one to five units per side");
+        if counts.iter().any(|n| !(1..=limit).contains(n)) {
+            return Err("formation has an empty or oversized side");
         }
         Ok(counts)
     }
@@ -66,8 +86,8 @@ impl Formation {
             .map(|&(owner, kind, dx, dy)| Spawn {
                 kind,
                 owner,
-                x: x + dx as f32,
-                y: y + dy as f32,
+                x: x + dx.value() as f32,
+                y: y + dy.value() as f32,
                 count: 1,
             })
             .collect()
@@ -185,10 +205,14 @@ mod tests {
             side: 2,
             patch: "test".into(),
             matchup: None,
-            units: vec![(1, 48, 0, 0), (1, 49, -8, 0)],
+            contact: None,
+            units: vec![
+                (1, 48, Offset::Tile(0), Offset::Tile(0)),
+                (1, 49, Offset::Tile(-8), Offset::Tile(0)),
+            ],
         };
         assert!(f.counts().is_err());
-        f.units.push((2, 53, 5, -2));
+        f.units.push((2, 53, Offset::Tile(5), Offset::Tile(-2)));
         assert_eq!(f.counts(), Ok([2, 1]));
         let units = f.translated(50., 80.);
         assert_eq!((units[1].x, units[2].y), (42., 78.));
@@ -198,8 +222,26 @@ mod tests {
             (1, 0, 0, 0),
             (1, 48, i32::MIN, 0),
         ] {
-            f.units[0] = bad;
+            f.units[0] = (bad.0, bad.1, Offset::Tile(bad.2), Offset::Tile(bad.3));
             assert!(f.counts().is_err());
         }
+    }
+
+    #[test]
+    fn fractional_contacts_keep_identity_and_support_larger_forces() {
+        let units: Vec<_> = (0..66)
+            .map(|i| serde_json::json!([if i < 64 { 1 } else { 2 }, 48, -0.4375, 0.0]))
+            .collect();
+        let original = serde_json::json!({"key":"k","tick":2,"side":1,"patch":"p","units":units,"contact":{"radius":9.5}});
+        let mut f: Formation = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(f.counts(), Ok([64, 2]));
+        assert_eq!(serde_json::to_value(&f).unwrap(), original);
+        assert_eq!(f.translated(10., 5.)[0].x, 9.5625);
+        f.units[64].0 = 1;
+        assert!(f.counts().is_err());
+        f.units.truncate(12);
+        f.units[6..].iter_mut().for_each(|u| u.0 = 2);
+        f.contact = None;
+        assert!(f.counts().is_err());
     }
 }
