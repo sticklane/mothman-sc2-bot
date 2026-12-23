@@ -96,21 +96,10 @@ impl FirstBuilding {
         building: &ProductionBuilding,
         compare_routes: bool,
     ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
-        let cost = building.price();
-        if self.accepted.is_some()
-            || building.observed_pending()
-            || !building.prerequisites_ready()
-            || world.minerals < cost.minerals
-            || world.vespene < cost.gas
-        {
+        if !self.can_place(world, building) {
             return Ok(None);
         }
-        let Some(hall) = world
-            .allies
-            .values()
-            .filter(|u| town_hall(u, world) && u.progress.is_finite() && u.progress >= 1.)
-            .min_by_key(|u| u.tag)
-        else {
+        let Some(hall) = home_hall(world) else {
             return Ok(None);
         };
         let expansion = building.is_expansion();
@@ -158,6 +147,192 @@ impl FirstBuilding {
         };
         Ok(Some(BuildingPlacement { builder, x, y }))
     }
+
+    /// Find a home production site beyond the reach of visible ground weapons.
+    /// Path queries confirm reachability. The straight approach screens for
+    /// exposure because SC2 returns route lengths without waypoints.
+    pub fn find_sheltered(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+    ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+        if building.is_expansion() || !self.can_place(world, building) {
+            return Ok(None);
+        }
+        let Some(hall) = home_hall(world) else {
+            return Ok(None);
+        };
+        let request = SiteRequest {
+            sites: home_sites(hall, world),
+            half_width: 1.5,
+            builders: building.producer_tags().collect(),
+            ability: building.ability(),
+        };
+        match request.choose(game, world, data, &mut self.placements_checked)? {
+            SiteChoice::Unthreatened => self.find_placement(game, world, data, building, false),
+            SiteChoice::Exposed(site) => Ok(site),
+        }
+    }
+
+    fn can_place(&self, world: &World, building: &ProductionBuilding) -> bool {
+        let cost = building.price();
+        self.accepted.is_none()
+            && !building.observed_pending()
+            && building.prerequisites_ready()
+            && world.minerals >= cost.minerals
+            && world.vespene >= cost.gas
+    }
+}
+
+pub(super) struct SiteRequest {
+    pub sites: Vec<(f32, f32)>,
+    pub half_width: f32,
+    pub builders: Vec<ProducerTag>,
+    pub ability: u32,
+}
+
+pub(super) enum SiteChoice {
+    Unthreatened,
+    Exposed(Option<BuildingPlacement>),
+}
+
+impl SiteRequest {
+    pub fn choose(
+        self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        checked: &mut usize,
+    ) -> Result<SiteChoice, Box<dyn Error>> {
+        let sites = self.sites;
+        let Some(&first) = sites.first() else {
+            return Ok(SiteChoice::Exposed(None));
+        };
+        let threats = ground_threats(world, data);
+        let foundation_radius = self.half_width.hypot(self.half_width);
+        let affected = threats.iter().any(|threat| {
+            sites.iter().any(|&site| {
+                threat.covers(site, site, foundation_radius)
+                    || self.builders.iter().any(|p| {
+                        let worker = &world.allies[&p.0];
+                        threat.covers((worker.x, worker.y), site, worker.radius)
+                    })
+            })
+        });
+        if !affected {
+            return Ok(SiteChoice::Unthreatened);
+        }
+        let sites = rank_sheltered_sites(&sites, &threats, foundation_radius);
+        let mut builders: Vec<_> = self
+            .builders
+            .into_iter()
+            .filter(|p| can_leave_line(world, &world.allies[&p.0]))
+            .collect();
+        builders.sort_by(|a, b| {
+            distance(first, &world.allies[&a.0])
+                .total_cmp(&distance(first, &world.allies[&b.0]))
+                .then(a.0.cmp(&b.0))
+        });
+        // Pick the preferred worker who can approach the most sheltered site.
+        // SC2 placement checks are specific to the worker, so query one batch
+        // for that worker and try their remaining centers in shelter order.
+        let Some(builder) = sites.iter().find_map(|&site| {
+            builders
+                .iter()
+                .copied()
+                .find(|p| safe_approach(&world.allies[&p.0], site, &threats))
+        }) else {
+            return Ok(SiteChoice::Exposed(None));
+        };
+        let worker = &world.allies[&builder.0];
+        let candidates: Vec<_> = sites
+            .into_iter()
+            .filter(|&site| safe_approach(worker, site, &threats))
+            .collect();
+        let answers = game.placements(self.ability, builder.0, &candidates)?;
+        *checked += candidates.len();
+        let legal: Vec<_> = candidates
+            .into_iter()
+            .zip(answers)
+            .filter_map(|(site, ok)| ok.then_some(site))
+            .collect();
+        if legal.is_empty() {
+            return Ok(SiteChoice::Exposed(None));
+        }
+        let paths = game.path_distances(builder.0, &legal)?;
+        Ok(SiteChoice::Exposed(
+            legal
+                .into_iter()
+                .zip(paths)
+                .find(|&((x, y), path)| {
+                    path.is_finite() && (path > 0. || (x, y) == (worker.x, worker.y))
+                })
+                .map(|((x, y), _)| BuildingPlacement { builder, x, y }),
+        ))
+    }
+}
+struct GroundThreat {
+    x: f32,
+    y: f32,
+    reach: f32,
+}
+
+impl GroundThreat {
+    fn covers(&self, start: (f32, f32), end: (f32, f32), radius: f32) -> bool {
+        let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+        let length_sq = dx * dx + dy * dy;
+        let fraction = if length_sq > 0. {
+            (((self.x - start.0) * dx + (self.y - start.1) * dy) / length_sq).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let (x, y) = (start.0 + dx * fraction, start.1 + dy * fraction);
+        (x - self.x).hypot(y - self.y) <= self.reach + radius
+    }
+}
+
+fn safe_approach(worker: &Unit, site: (f32, f32), threats: &[GroundThreat]) -> bool {
+    threats
+        .iter()
+        .all(|t| !t.covers((worker.x, worker.y), site, worker.radius))
+}
+
+fn rank_sheltered_sites(
+    points: &[(f32, f32)],
+    threats: &[GroundThreat],
+    footprint_radius: f32,
+) -> Vec<(f32, f32)> {
+    let mut ranked: Vec<_> = points
+        .iter()
+        .copied()
+        .filter_map(|(x, y)| {
+            let clearance = threats
+                .iter()
+                .map(|t| (x - t.x).hypot(y - t.y) - (t.reach + footprint_radius))
+                .fold(f32::INFINITY, f32::min);
+            (clearance > 0.).then_some(((x, y), clearance))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.into_iter().map(|(point, _)| point).collect()
+}
+
+fn ground_threats(world: &World, data: &UnitData) -> Vec<GroundThreat> {
+    world
+        .enemies
+        .values()
+        .filter(|u| !u.hallucination && !world.dead_units.contains(&u.tag))
+        .filter_map(|u| {
+            let kind = data.units.get(&u.kind)?;
+            (kind.ground_range.is_finite() && kind.ground_range > 0.).then_some(GroundThreat {
+                x: u.x,
+                y: u.y,
+                reach: kind.ground_range + u.radius,
+            })
+        })
+        .collect()
 }
 
 // Long trips should not take a gas worker, discard cargo, or replace a queue.
@@ -221,6 +396,14 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     }
     sites.sort_by(|a, b| a.1.total_cmp(&b.1));
     sites.into_iter().map(|(p, _)| p).collect()
+}
+
+fn home_hall(world: &World) -> Option<&Unit> {
+    world
+        .allies
+        .values()
+        .filter(|u| town_hall(u, world) && u.progress.is_finite() && u.progress >= 1.)
+        .min_by_key(|u| u.tag)
 }
 
 fn town_hall(unit: &Unit, world: &World) -> bool {
@@ -339,6 +522,76 @@ fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32,
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn sites_rank_by_the_nearest_weapon_boundary_and_keep_order_on_ties() {
+        let threats = [
+            GroundThreat {
+                x: 0.,
+                y: 0.,
+                reach: 4.,
+            },
+            GroundThreat {
+                x: 12.,
+                y: 0.,
+                reach: 2.,
+            },
+        ];
+        let sites = [(6., 0.), (0., -10.), (5., 0.), (12., 6.), (0., 10.)];
+        assert_eq!(
+            rank_sheltered_sites(&sites, &threats, 1.),
+            [(0., -10.), (0., 10.), (12., 6.), (6., 0.)]
+        );
+        assert_eq!(rank_sheltered_sites(&sites, &[], 1.), sites);
+    }
+
+    #[test]
+    fn visible_ground_reach_includes_flying_attackers_and_checks_the_approach() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            1,
+            UnitType {
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            2,
+            UnitType {
+                air_range: 4.,
+                ..Default::default()
+            },
+        );
+        for (tag, kind, hallucination) in
+            [(1, 1, false), (2, 2, false), (3, 1, true), (4, 1, false)]
+        {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x: 10.,
+                    y: 10.,
+                    radius: 1.,
+                    flying: true,
+                    hallucination,
+                    ..Default::default()
+                },
+            );
+        }
+        world.dead_units.push(4);
+        let threats = ground_threats(&world, &data);
+        let [threat] = threats.as_slice() else {
+            panic!("expected one live ground attacker");
+        };
+        let site = (17., 10.);
+        assert!(threat.covers(site, site, 1.5_f32.hypot(1.5)));
+        assert!(!threat.covers(site, site, 0.5));
+        assert!(threat.covers((3., 10.), site, 0.5));
+        assert!(!threat.covers((17., 3.), site, 0.5));
+        assert!(threat.covers((4.5, 10.), (3., 10.), 0.5));
+    }
 
     #[test]
     fn only_free_or_empty_handed_mineral_workers_can_leave() {

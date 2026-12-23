@@ -82,7 +82,18 @@ def run_match(
     counterattack=False,
     detachment=False,
     study_from=None,
+    waves=None,
+    shelter=False,
+    recall=False,
 ):
+    if type(recall) is not bool or (recall and waves is None):
+        raise ValueError("recall requires siege waves")
+    if type(shelter) is not bool or (shelter and waves is None):
+        raise ValueError("shelter requires siege waves")
+    if waves is not None and (
+        study_from is None or not isinstance(waves, list) or not waves
+    ):
+        raise ValueError("siege requires waves and --study-from")
     if type(expand) is not bool or type(cohesion) is not bool:
         raise ValueError("invalid expansion or cohesion setting")
     if models is not None and not expand:
@@ -174,6 +185,9 @@ def run_match(
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
+        *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
+        *(["--shelter"] if shelter else []),
+        *(["--recall"] if recall else []),
     ]
     with replay_capture(command, replay, arena) as capture:
         try:
@@ -200,6 +214,16 @@ def run_match(
         report = json.loads(result.stdout)
         if not isinstance(report, dict):
             raise TypeError("native match must report a JSON object")
+        if waves is not None:
+            setup = report.get("siege", {})
+            if (
+                setup.get("recall", False) is not recall
+                or setup.get("shelter") is not shelter
+                or setup.get("waves") != waves
+            ):
+                raise ValueError("siege configuration differs from request")
+        elif "siege" in report:
+            raise ValueError("unexpected siege setup")
         expected = {
             "requested": race,
             "seed": seed,

@@ -7,7 +7,7 @@ use crate::{
     economy::*,
     scheduler::Candidate,
     transport::game::LocalGame,
-    world::{Unit, World},
+    world::{Unit, UnitData, World},
 };
 use serde::Serialize;
 use std::error::Error;
@@ -125,6 +125,41 @@ impl FirstSupply {
 
     pub fn due(&self, world: &World) -> bool {
         self.accepted.is_none() && world.food_used >= self.due_at
+    }
+
+    pub fn sheltered_target(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        supply: &SupplyProduction,
+    ) -> Result<Option<SupplyTarget>, Box<dyn Error>> {
+        use super::building::{SiteChoice, SiteRequest};
+        if race == WorkerRace::Zerg {
+            return Ok(Some(SupplyTarget::Larva));
+        }
+        let Some(hall) = world
+            .allies
+            .values()
+            .filter(|u| matches!(u.kind, 18 | 59) && u.progress >= 1. && u.health > 0. && !u.flying)
+            .min_by_key(|u| u.tag)
+        else {
+            return Ok(None);
+        };
+        let request = SiteRequest {
+            sites: home_sites(hall, world),
+            half_width: 1.,
+            builders: supply.producer_tags().collect(),
+            ability: supply.ability(),
+        };
+        match request.choose(game, world, data, &mut self.placements_checked)? {
+            SiteChoice::Unthreatened => self.target(game, world, race, supply),
+            SiteChoice::Exposed(site) => Ok(site.map(|BuildingPlacement { builder, x, y }| {
+                self.placement = Some((x, y));
+                SupplyTarget::Placement { builder, x, y }
+            })),
+        }
     }
 
     pub fn target(

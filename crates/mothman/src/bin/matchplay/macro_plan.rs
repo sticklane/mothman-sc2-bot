@@ -12,6 +12,7 @@ use mothman::{
 use std::error::Error;
 
 pub struct Frame {
+    pub(super) shelter: bool,
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
@@ -96,6 +97,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            shelter: false,
             natural,
             gas,
             research,
@@ -175,10 +177,20 @@ impl Frame {
                 return Ok(None);
             }
             let mut state = first;
-            return Ok(state
-                .target(game, world, self.race, &self.supply)?
-                .and_then(|target| self.supply.reserve(ledger, target))
-                .map(PurchasePlan::Supply));
+            let target = if self.shelter {
+                state.sheltered_target(game, world, data, self.race, &self.supply)?
+            } else {
+                state.target(game, world, self.race, &self.supply)?
+            };
+            if let Some(target) = target {
+                return Ok(self
+                    .supply
+                    .reserve(ledger, target)
+                    .map(PurchasePlan::Supply));
+            }
+            if !self.shelter {
+                return Ok(None);
+            }
         }
         let trigger = if self.race == WorkerRace::Zerg {
             14
@@ -217,9 +229,17 @@ impl Frame {
                 && structure.producer_tags().next().is_some()
                 && self.combat.completed_units() > 0
             {
-                return Ok(FirstBuilding::default()
-                    .reserve(game, world, data, structure, trigger, ledger)?
-                    .map(|r| PurchasePlan::Building(*tech, r)));
+                let mut state = FirstBuilding::default();
+                if !self.shelter || bank.minerals < structure.price().minerals {
+                    return Ok(state
+                        .reserve(game, world, data, structure, trigger, ledger)?
+                        .map(|r| PurchasePlan::Building(*tech, r)));
+                }
+                if let Some(place) = state.find_sheltered(game, world, data, structure)? {
+                    return Ok(structure
+                        .reserve(ledger, place)
+                        .map(|r| PurchasePlan::Building(*tech, r)));
+                }
             }
         }
         let expand = self.race != WorkerRace::Zerg
@@ -233,9 +253,18 @@ impl Frame {
             && self.building.producer_tags().next().is_some()
         {
             let mut state = FirstBuilding::default();
-            return Ok(state
-                .reserve(game, world, data, &self.building, trigger, ledger)?
-                .map(|order| PurchasePlan::Building(self.tech, order)));
+            if !self.shelter || bank.minerals < self.building.price().minerals {
+                return Ok(state
+                    .reserve(game, world, data, &self.building, trigger, ledger)?
+                    .map(|order| PurchasePlan::Building(self.tech, order)));
+            }
+            if let Some(place) = state.find_sheltered(game, world, data, &self.building)? {
+                return Ok(self
+                    .building
+                    .reserve(ledger, place)
+                    .map(|order| PurchasePlan::Building(self.tech, order)));
+            }
+            // No safe construction this frame. Keep producing from surviving sites.
         }
         if let Some(plan) = &self.queen
             && plan.completed_units() == 0

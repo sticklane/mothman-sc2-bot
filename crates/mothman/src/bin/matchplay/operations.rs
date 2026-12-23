@@ -1,6 +1,6 @@
 //! Assign the native army to local combat and a persistent strategic objective.
 use mothman::{
-    actions::Target,
+    actions::{Action, Target},
     arbitration::Intent,
     perception::enemy_visible,
     runtime::Group,
@@ -28,6 +28,9 @@ struct Structure {
 
 #[derive(Default)]
 pub struct Operations {
+    pub(super) recall: bool,
+    outbound: BTreeMap<u64, Point>,
+    proposed: Option<Point>,
     home: Option<Point>,
     departed: bool,
     structures: BTreeMap<u64, Structure>,
@@ -42,7 +45,109 @@ pub fn continue_assault(active: bool, alive: bool, assembled: bool) -> bool {
     (active || assembled) && alive
 }
 
+/// An interrupted route must be our own and the unit must be free to fight.
+pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> bool {
+    (idle || outbound) && capable && !engaged
+}
+
 impl Operations {
+    // Remember only accepted strategic attack moves. Micro, queued orders,
+    // and a return to base all relinquish ownership of the outbound route.
+    pub fn record(&mut self, action: &Action, army: bool) {
+        if let Action::UnitCommand {
+            tags,
+            ability,
+            target,
+            queue,
+        } = action
+        {
+            for tag in tags {
+                self.outbound.remove(tag);
+                if army
+                    && !queue
+                    && *ability == ATTACK
+                    && let Target::Point { x, y } = target
+                    && self.proposed == Some((*x, *y))
+                {
+                    self.outbound.insert(*tag, (*x, *y));
+                }
+            }
+        }
+    }
+
+    fn defend(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        force: &[&Unit],
+        visible: &[&Unit],
+        external: &mut Vec<Candidate>,
+    ) -> bool {
+        self.outbound.retain(|tag, point| {
+            let Some(unit) = world.allies.get(tag) else {
+                return false;
+            };
+            let [order] = unit.orders.as_slice() else {
+                return false;
+            };
+            matches!(order.ability, ATTACK | 3674)
+                && order.target == 0
+                && order.point.is_some_and(|p| distance(p, *point) <= 0.01)
+        });
+        let Some(base) = self.home else { return false };
+        // Restrict the alert to a visible attacker in reach of a home building.
+        let Some(threat) = visible
+            .iter()
+            .copied()
+            .filter(|enemy| {
+                let Some(kind) = data.units.get(&enemy.kind) else {
+                    return false;
+                };
+                !kind.structure
+                    && kind.ground_range > 0.0
+                    && world.allies.values().any(|building| {
+                        !building.flying
+                            && building.health > 0.0
+                            && data.units.get(&building.kind).is_some_and(|b| b.structure)
+                            && distance(base, xy(building)) <= 14.5
+                            && distance(xy(building), xy(enemy))
+                                <= kind.ground_range + enemy.radius + building.radius
+                    })
+            })
+            .min_by(|a, b| {
+                distance(base, xy(a))
+                    .total_cmp(&distance(base, xy(b)))
+                    .then_with(|| a.tag.cmp(&b.tag))
+            })
+        else {
+            return false;
+        };
+        let Some(goal) = approach(map, xy(threat), force.iter().any(|u| !u.flying)) else {
+            return false;
+        };
+        let tags = force
+            .iter()
+            .filter(|u| {
+                let kind = &data.units[&u.kind];
+                let capable = if threat.flying {
+                    kind.air_range > 0.0
+                } else {
+                    kind.ground_range > 0.0
+                };
+                can_recall(
+                    u.orders.is_empty(),
+                    self.outbound.contains_key(&u.tag),
+                    in_local_combat(u, data, visible),
+                    capable,
+                ) && distance(xy(u), goal) > 0.25
+            })
+            .map(|u| u.tag)
+            .collect();
+        attack_route(external, goal, tags);
+        true
+    }
+
     pub fn with_cohesion(enabled: bool) -> Self {
         Self {
             cohesion: enabled.then(Cohesion::default),
@@ -58,6 +163,7 @@ impl Operations {
         army: &[u64],
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
+        self.proposed = None;
         self.home = self.home.or_else(|| home(world));
         self.observe_structures(world, data);
         let mut force: Vec<_> = army
@@ -93,7 +199,7 @@ impl Operations {
             value: 2,
             tags: force.iter().map(|u| u.tag).collect(),
         }];
-        if !self.departed {
+        if !self.departed && !self.recall {
             return groups;
         }
 
@@ -107,6 +213,11 @@ impl Operations {
             .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
             .collect();
 
+        if self.recall
+            && (self.defend(world, data, map, &force, &visible, external) || !self.departed)
+        {
+            return groups;
+        }
         let target = self
             .structures
             .iter()
@@ -161,6 +272,9 @@ impl Operations {
                 })
                 .map(|unit| unit.tag)
                 .collect();
+            if self.recall {
+                self.proposed = Some(goal);
+            }
             attack_route(external, goal, tags);
         }
         groups
@@ -354,6 +468,74 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn recall_preserves_unowned_queued_targeted_and_local_orders() {
+        let (mut world, data, map) = fixture();
+        let mut ops = Operations {
+            recall: true,
+            ..Operations::default()
+        };
+        for tag in 2..=7 {
+            world.allies.insert(tag, unit(tag, 48, 12.0, 10.0));
+        }
+        let army = [2, 3, 4, 5, 6, 7];
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders.len(), 1);
+        let route = Action::UnitCommand {
+            ability: ATTACK,
+            target: Target::Point { x: 14.0, y: 14.0 },
+            tags: vec![2, 3, 4, 5, 6],
+            queue: false,
+        };
+        ops.record(&route, true);
+        let outbound = Order {
+            ability: 3674,
+            target: 0,
+            point: Some((14.0, 14.0)),
+        };
+        for tag in army {
+            world
+                .allies
+                .get_mut(&tag)
+                .unwrap()
+                .orders
+                .push(outbound.clone());
+        }
+        world.allies.get_mut(&3).unwrap().orders.push(outbound);
+        world.allies.get_mut(&4).unwrap().orders[0].target = 10;
+        world.allies.get_mut(&5).unwrap().orders[0].point = Some((7.0, 13.0));
+        world.allies.insert(6, unit(6, 48, 4.0, 2.0));
+        world.enemies.insert(10, unit(10, 48, 3.0, 2.0));
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].target, Target::Point { x: 3.0, y: 2.0 });
+        ops.record(&route, false);
+        orders.clear();
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn small_force_can_defend_before_it_can_depart() {
+        let (mut world, data, map) = fixture();
+        let mut ops = Operations {
+            recall: true,
+            ..Operations::default()
+        };
+        world.allies.insert(2, unit(2, 48, 10.0, 11.0));
+        let mut orders = Vec::new();
+        world.enemies.insert(10, unit(10, 48, 13.0, 1.0));
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert!(orders.is_empty());
+        world.enemies.insert(10, unit(10, 48, 4.0, 1.0));
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert_eq!(orders[0].tags, [2]);
+        assert!(!ops.departed);
     }
 
     #[test]

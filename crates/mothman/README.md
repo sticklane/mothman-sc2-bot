@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fourteen current Rust functions whose syntax is shared with Rattle
+extracts fifteen current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -167,6 +167,9 @@ builder, policy approval and the bank. The second permits releasing a
 claim after failure or builder death only in the absence of a pending
 or completed expansion. The caller matches SC2 errors to unit and ability.
 The ordinary ledger still checks minerals and settles the purchase.
+The recall contract requires an idle unit or an owned outbound order,
+a compatible weapon and no local engagement. Rust tests check how the
+caller recognizes one accepted route and excludes queues and changed targets.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -255,6 +258,76 @@ This guest is for local, stepped games. It requires an explicit race and
 caps, accepts loopback ladder addresses and ignores opponent metadata.
 An AI Arena entry still needs a profile, its policy and budgets, a tested
 archive launcher and all existing release checks.
+
+### Reproduce an attack on a base
+
+Run `tools/eval-loop/construction_losses.py` on a flat replay folder to find
+repeated enemy kills of unfinished structures. Defaults group the same type
+within six tiles and twenty seconds. Review Terran add-ons separately.
+A nearby restart can belong to a different parent.
+
+Use a native report and its saved replay to select a player and interval.
+The example takes the host of a duel on a map that reproduces its start.
+Omit `--player host` for a computer match. Pick a window with one completed
+town hall at the beginning. Run from the repository root with the arena
+and build directories above.
+
+```bash
+export PYTHONPATH="$ARENA/pylibs:tools:tools/eval-loop"
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+cargo +nightly-2026-08-15 build --release --locked --bin siege \
+    --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/siege" "$RUN/"
+python3 -B tools/eval-loop/siege_drill.py mine "$RUN/duel.json" 6384 7552 \
+    --player host --radius 14 > "$RUN/waves.json"
+for mode in ordinary response
+do
+    opts=()
+    if [ "$mode" = response ]; then opts+=(--recall); fi
+    python3 -B tools/eval-loop/siege_drill.py run "$RUN/waves.json" \
+        "$RUN/siege" "$RUN/$mode" --limit 9632 "${opts[@]}"
+    python3 -B tools/eval-loop/siege_review.py \
+        "$RUN/$mode/baseline.json" "$RUN/$mode/shelter.json"
+done
+python3 -B tools/eval-loop/siege_review.py --recall \
+    "$RUN/ordinary/baseline.json" "$RUN/response/baseline.json"
+```
+
+Mining verifies map and replay hashes and samples player vision every four
+loops. It records the first local appearance of each mobile enemy with a
+ground weapon. The separate `siege` executable spawns fresh units at those
+relative positions in a computer game. Health, previous orders, economic
+state and enemy decisions can all differ from the source. Use new output
+directories for a nearby start (`--offset 1.5` shifts the attack along Y),
+additional defenders (`--guards 48 6`), or a later cutoff.
+
+The two arms compare ordinary construction with sites screened for visible
+weapon reach and exposure along a straight builder route. SC2 returns path
+lengths, so actual detours can cross danger. Optional recall applies to both
+arms. A visible attacker in reach of a home building can redirect idle
+defenders and accepted outbound attack moves. Local combat takes priority.
+The review checks the first changed command, observations and casualties.
+Check the last common clock, remaining town hall health and worker count,
+then follow survivors through the next exchange. A limit is inconclusive.
+
+### Check an experimental native package
+
+```bash
+python3 -B crates/mothman/tools/native_archive.py --binary "$RUN/matchplay" \
+    --profile-source ladder/Mothman-T.zip --output-dir "$RUN/native"
+zip="$RUN/native/Mothman-T.zip"
+digest=$(sha256sum "$zip" | cut -d' ' -f1)
+python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
+    --archive-sha256 "$digest" --replay "$RUN/guest.SC2Replay" > "$RUN/guest.json"
+python3 -B tools/eval-loop/duel_review.py "$RUN/guest.json"
+```
+
+The local launcher imports the race and fair-play budgets for P, T, X or Z.
+Run the extracted named launcher with `--dry-run` to check the bundled
+digests and read its profile without starting SC2. The guest smoke checks
+1,024 loops on loopback. It exercises the native mineral opening only.
+The production profile policies, cheese variants and full release checks
+are still required before deployment.
 
 ### Check gas collection and the first technology transition
 
