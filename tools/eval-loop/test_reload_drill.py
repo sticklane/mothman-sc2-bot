@@ -1,6 +1,14 @@
 import unittest
 
-from reload_drill import by_location, cycles, defense, host_race, raid_window, scenario
+from reload_drill import (
+    by_location,
+    cycles,
+    defense,
+    exchanges,
+    host_race,
+    raid_window,
+    scenario,
+)
 
 
 def command(ability, *tags, code=1, source=2):
@@ -21,6 +29,38 @@ def sample(tick, cooldown, *commands):
 
 
 class ReloadDrillTest(unittest.TestCase):
+    def test_exchanges_use_the_preceding_frame_and_local_orders(self):
+        spec = scenario("roadraid-nw")
+        units = [
+            [1, False, 48, 82, 87, 5, 8, 4],
+            [2, False, 45, *spec["home"], 45, 0, 4],
+            [3, True, 73, *spec["home"], 90, 0, None],
+            [4, True, 73, 82, 87, 12, 0, None],
+        ]
+        samples = [{"tick": 116, "units": units}, {"tick": 120, "units": []}]
+        kills = [
+            (120, 2, "Marine", 82, 87, "Zealot", False),
+            (119, 1, "Zealot", *spec["home"], "SCV", False),
+        ]
+        home, front = exchanges(samples, kills, spec, 2)
+        self.assertEqual((home["location"], home["lost_by"]), ("home", "enemy"))
+        self.assertEqual(home["observation"]["enemies"][0]["friendly_orders"], 0)
+        self.assertEqual((front["location"], front["lost_by"]), ("front", "own"))
+        self.assertEqual(front["observation"]["tick"], 116)
+        self.assertEqual(
+            front["observation"]["enemies"],
+            [{"tag": 4, "kind": 73, "hp_and_shields": 12, "friendly_orders": 1}],
+        )
+
+    def test_missing_frames_orders_and_lost_vision_stay_distinct(self):
+        spec = scenario("home-nw")
+        samples = [sample(100, 0), {"tick": 104, "units": []}]
+        kills = [(t, 1, "SCV", *spec["home"], "Zealot", False) for t in (100, 101, 108)]
+        missing, legacy, empty = exchanges(samples, kills, spec, 1)
+        self.assertIsNone(missing["observation"])
+        self.assertIsNone(legacy["observation"]["enemies"][0]["friendly_orders"])
+        self.assertEqual(empty["observation"]["enemies"], [])
+
     def test_raid_controls_maintain_the_same_home_contact(self):
         home, reserve, fight = [
             scenario(name + "-se") for name in ("home", "reserve", "roadraid")

@@ -1019,6 +1019,16 @@ unit could prevent another worker from starting. Cooldown rises approximate
 shots by the original squad. A move during reload can have other causes. Unit values estimate resource losses.
 Repeat both arms because identical seeds can give different fights.
 
+For each death in the replay, `exchanges` shows the last observation
+strictly before it, up to four loops earlier. Compare enemy health
+plus shields and the number of local friendly units targeting each
+enemy in their first order. A target can stay selected during reload.
+Use the count to check targeting. It cannot establish which shots landed.
+Tags identify units within one game.
+A missing sample or unavailable target counts appear as null. An empty
+enemy list means no enemy was observed there. Only the replay confirms
+deaths. Check the home and front exchanges separately during a raid.
+
 ### Isolate worker defense during a second fight
 
 Use the same two Zealots near a mining town hall in all three cases.

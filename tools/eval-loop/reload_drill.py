@@ -142,25 +142,80 @@ def cycles(samples, kind, squad):
     }
 
 
-def by_location(kills, spec, side):
-    # Attribute deaths by their location, independent of the killer or camera.
+def front_center(spec):
     home = spec["home"]
     squad = [w for w in spec["front"] if w["ally"]]
     if not squad:
-        return {"home": {"own": score(kills, side), "enemy": score(kills, 3 - side)}}
-    front = [
+        return None
+    return [
         origin + sum(w[axis] for w in squad) / len(squad)
         for origin, axis in zip(home, ("dx", "dy"), strict=True)
     ]
-    zones = {"home": [], "front": []}
+
+
+def location(pos, home, front):
+    if front is None or math.dist(pos, home) < math.dist(pos, front):
+        return "home"
+    return "front"
+
+
+def by_location(kills, spec, side):
+    # Attribute deaths by their location, independent of the killer or camera.
+    front = front_center(spec)
+    zones = {"home": []}
+    if front is not None:
+        zones["front"] = []
     for death in kills:
-        pos = death[3:5]
-        zone = "home" if math.dist(pos, home) < math.dist(pos, front) else "front"
+        zone = location(death[3:5], spec["home"], front)
         zones[zone].append(death)
     return {
         zone: {"own": score(rows, side), "enemy": score(rows, 3 - side)}
         for zone, rows in zones.items()
     }
+
+
+def exchanges(samples, kills, spec, side):
+    """Pair each tracker death with the last local observation before it."""
+    home, front = spec["home"], front_center(spec)
+    seen = {f["tick"]: f["units"] for f in samples if f.get("units") is not None}
+    rows = []
+    for tick, owner, kind, x, y, killer, _ in sorted(kills, key=lambda k: k[0]):
+        zone = location((x, y), home, front)
+        prior = (tick - 1) // 4 * 4
+        row = {
+            "tick": tick,
+            "location": zone,
+            "lost_by": "own" if owner == side else "enemy",
+            "unit": kind,
+            "killer": killer,
+            "observation": None,
+        }
+        if prior in seen:
+            local = [u for u in seen[prior] if location(u[3:5], home, front) == zone]
+            # Orders can persist through a reload and may never deal damage.
+            allies = [u for u in local if not u[1]]
+            targets = (
+                Counter(u[7] for u in allies if u[7])
+                if all(len(u) > 7 for u in allies)
+                else None
+            )
+            row["observation"] = {
+                "tick": prior,
+                "enemies": [
+                    {
+                        "tag": u[0],
+                        "kind": u[2],
+                        "hp_and_shields": u[5],
+                        "friendly_orders": targets[u[0]]
+                        if targets is not None
+                        else None,
+                    }
+                    for u in local
+                    if u[1]
+                ],
+            }
+        rows.append(row)
+    return rows
 
 
 def defense(samples, spec):
@@ -277,6 +332,7 @@ def review(path, limit=480, start=40, *, track_build=False):
     return metrics | {
         "start": start,
         "locations": by_location(game["kills"], spec, side),
+        "exchanges": exchanges(samples, game["kills"], spec, side),
         "own": score(game["kills"], side),
         "enemy": score(game["kills"], 3 - side),
         "events": host["stats"]["charged_events"],
