@@ -463,17 +463,17 @@
    (test-case "Guards protect exposed workers while reinforcements keep the assigned intercept"
      (define (orders cam-y #:zealot [zx 44] #:tempest [ty 60] #:second [second 41]
                      #:width [width +inf.0] #:budget [budget 1]
-                     #:race [race 'Zerg] #:swap? [swap? #f]
+                     #:race [race 'Zerg] #:swap? [swap? #f] #:cd [cd 0.0]
                      #:risk [risk 'workers-exposed] #:upgrades [upgrades '()])
        (define frame 6644)
        (define reg (make-squad-registry))
        (define sq (hash-ref (squad-registry-squads reg) 'home-defense))
-       (define-values (guard hall)
+       (define-values (guard hall worker)
          (case race
-           [(Zerg) (values 'hydralisk 'hatchery)]
-           [(Terran) (values 'marine 'command-center)]
-           [(Protoss) (values 'stalker 'nexus)]))
-       (define own (list (mk-unit 1 guard 40 40) (mk-unit 2 guard second 40)))
+           [(Zerg) (values 'hydralisk 'hatchery 'drone)]
+           [(Terran) (values 'marine 'command-center 'scv)]
+           [(Protoss) (values 'stalker 'nexus 'probe)]))
+       (define own (list (mk-unit 1 guard 40 40 #:cd cd) (mk-unit 2 guard second 40 #:cd cd)))
        (for ([tag '(1 2)]) (hash-set! (squad-registry-tag-owner reg) tag 'home-defense))
        (hash-set! (squad-registry-tether-map reg) 0
                   (hasheq 'base-x 40.0 'base-y 65.0 'nat-x 40.0 'nat-y 40.0
@@ -487,7 +487,8 @@
        (set-squad-record-anchor-y! sq 65.0)
        (define fp
          (build-frame-perception
-          frame own (list (mk-bldg 101 hall 40 65) (mk-bldg 102 hall 37 40))
+          frame (if (and zx (eq? risk 'workers-exposed)) (cons (mk-unit 3 worker 45 40) own) own)
+          (list (mk-bldg 101 hall 40 65) (mk-bldg 102 hall 37 40))
           (cons (mk-unit 302 (if swap? 'zealot 'tempest) 40 ty)
                 (if zx (list (mk-unit 301 (if swap? 'tempest 'zealot) zx 40)) '()))
           '() #:race race))
@@ -524,6 +525,20 @@
        (check-equal? (target (orders cam #:zealot 48.5 #:second 40 #:upgrades '(grooved-spines))) 301)
        (check-equal? (target (orders cam #:zealot 50)) 302)
        (check-equal? (target (orders cam #:tempest 44)) 302))
+     ;; Reload movement follows the same assignment as the next volley.
+     ;; The remote artillery remains visible to both groups.
+     (define (steps bs)
+       (sort (append-map tactical-command-batch-unit-tags
+                         (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs)) <))
+     (for ([race '(Zerg Protoss Terran)])
+       (check-equal? (target (orders 40.0 #:race race #:cd 9.0)) 301))
+     (check-equal? (steps (orders 40.0 #:cd 9.0 #:risk 'perimeter)) '(1 2))
+     (check-equal? (steps (orders 40.0 #:cd 9.0 #:second 34 #:budget 2)) '(2))
+     (check-equal? (steps (orders 40.0 #:cd 9.0 #:zealot #f)) '(1 2))
+     ;; When the artillery is at the second line, the distant
+     ;; reinforcement must not dive toward it during cooldown.
+     (check-false (memv 2 (steps (orders 40.0 #:cd 9.0 #:second 34 #:swap? #t #:budget 2))))
+     (check-equal? (steps (orders 40.0 #:cd 9.0 #:tempest 46)) '(1 2))
      (check-equal? (target (orders 40.0 #:width 24.0)) 301))
 
    (test-case "A returning raider cannot take the defense group back to an enemy base"

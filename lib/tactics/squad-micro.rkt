@@ -7467,13 +7467,18 @@
               (frame-perception-ally-all-grid fp) (fp-entry-x ee) (fp-entry-y ee)
               16.0 ; physics: Tempest anti-air range plus weapon clearance
               (lambda (ae d2)
-                (when (and (hash-ref sv-tag-set (fp-entry-tag ae) #f)
-                           (or (if (miners-exposed? ee)
-                                   (guard-contact? (fp-entry-unit ae) ee)
-                                   (in-contact? ae ee d2))
-                               (in-contact? ee ae d2)))
-                  (set! contact? #t)
-                  (hash-set! field-fighters (fp-entry-tag ae) #t)))
+                (define tag (fp-entry-tag ae))
+                (when (hash-ref sv-tag-set tag #f)
+                  (define exposed? (miners-exposed? ee))
+                  (define can-engage?
+                    (if exposed?
+                        (guard-contact? (fp-entry-unit ae) ee)
+                        (in-contact? ae ee d2)))
+                  (when (or can-engage? (in-contact? ee ae d2))
+                    (set! contact? #t)
+                    (if (and exposed? can-engage? (fp-entry-combat? ee))
+                        (hash-set! field-fighters tag 'guard)
+                        (hash-ref! field-fighters tag #t)))))
               #:include-bldgs? #f)
              contact?)))
      (define th-18t-leash-active?
@@ -9117,7 +9122,12 @@
               (and (not cannon-standoff)
                    (not (memq sym BACKLINE-NO-DIVE-SYMS))
                    (for/fold ([best-ee #f] [best-d 999.0] #:result best-ee)
-                             ([ee (in-list siege-targets)])
+                             ([ee (in-list siege-targets)]
+                              ;; A reload step toward siege at another base can
+                              ;; pull a guard out of the fight before its next shot.
+                              #:unless (and (or (eq? (hash-ref field-fighters (uh-tag u) #f) 'guard)
+                                                (miners-exposed? ee))
+                                            (not (guard-contact? u ee))))
                      (define esym (fp-entry-sym ee))
                      (define ep (lookup-sim-unit-profile esym))
                      (define e-rng-vs-u
