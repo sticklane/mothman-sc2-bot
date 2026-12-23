@@ -623,18 +623,22 @@ pub fn play(
             retained_frames += 1;
             first_retention.get_or_insert(world.tick);
         }
-        let batch = runtime.step_with_directives(
-            FrameInput {
-                world: &world,
-                data: &data,
-                map: &map,
-                groups: &groups,
-                external: &external,
-                camera: camera.step(&world),
-                request_id: game.next_id()?,
-            },
-            directives.as_slice(),
-        )?;
+        let input = FrameInput {
+            world: &world,
+            data: &data,
+            map: &map,
+            groups: &groups,
+            external: &external,
+            camera: camera.step(&world),
+            request_id: game.next_id()?,
+        };
+        let batch = if let Some(trace) = study.as_mut().filter(|_| active) {
+            let (batch, proposals) = runtime.step_traced_with_directives(input, &directives)?;
+            trace.omissions(&proposals);
+            batch
+        } else {
+            runtime.step_with_directives(input, &directives)?
+        };
         let mut admitted = production::receipts(&batch, &slots)?;
         if !batch.actions().is_empty() {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;

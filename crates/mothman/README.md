@@ -1019,6 +1019,38 @@ unit could prevent another worker from starting. Cooldown rises approximate
 shots by the original squad. A move during reload can have other causes. Unit values estimate resource losses.
 Repeat both arms because identical seeds can give different fights.
 
+### Isolate worker defense during a second fight
+
+Use the same two Zealots near a mining town hall in all three cases.
+The first has only workers. The second adds a squad elsewhere so it
+consumes supply. The third adds enemies beside that squad. The home
+raid arrives at loop 96 in each game. Try both starts and repeat with
+`--start 896` after early production.
+
+```bash
+for case in home-nw reserve-nw roadraid-nw home-se reserve-se roadraid-se; do
+  python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+    "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/mining" "$case" --loops 1344
+done
+```
+
+Compare the home losses in `window` through 440 loops after the squad
+spawns. The reserve can travel across the map and fire later in the
+game. The reviewer rejects reserve fire inside that window and reports
+the first observed weapon cooldown. Treat full runs as follow-up evidence.
+
+Use `probes` or `drones` in place of `home` to change the worker race.
+Use `single` for one Zealot or `lings` for six Zerglings. Compare worker
+losses, survivors, home kills and minerals over the same interval.
+A high kill count on the road can hide a lost mining base.
+
+The defense record includes the first accepted attack and the number
+of distinct workers sent by mineral support. Scheduler omissions count
+tag decisions after the visible raid. An empty object means the scheduler
+dropped none. Null means the trace lacks coverage. A worker withheld by
+the planner, including a builder reserved for production, never reaches
+the scheduler. Check rejected commands separately.
+
 ### Regroup after losing the front
 
 Run the same drill on the parent and candidate binaries. A forward group

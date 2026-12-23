@@ -1,6 +1,6 @@
 import unittest
 
-from reload_drill import by_location, cycles, scenario
+from reload_drill import by_location, cycles, defense, host_race, raid_window, scenario
 
 
 def command(ability, *tags, code=1, source=2):
@@ -21,6 +21,46 @@ def sample(tick, cooldown, *commands):
 
 
 class ReloadDrillTest(unittest.TestCase):
+    def test_raid_controls_maintain_the_same_home_contact(self):
+        home, reserve, fight = [
+            scenario(name + "-se") for name in ("home", "reserve", "roadraid")
+        ]
+        self.assertEqual(home["front"], fight["front"][-1:])
+        self.assertEqual(
+            reserve["front"], [w for w in fight["front"] if w["ally"]] + home["front"]
+        )
+        self.assertEqual(host_race("home-se", home), "Terran")
+        for key, race in [("probes-nw", "Protoss"), ("drones-se", "Zerg")]:
+            self.assertEqual(host_race(key, scenario(key)), race)
+
+    def test_raid_review_requires_visible_contacts_and_preserves_missing_data(self):
+        spec = scenario("home-nw")
+        wave = spec["front"][-1]
+        arrivals = [sample(i, 0) for i in range(0, wave["tick"] + 16, 4)]
+        row = arrivals[-3]
+        with self.assertRaisesRegex(ValueError, "visible raid"):
+            defense(arrivals, spec)
+        row["units"] = [[t, True, 73, *spec["home"], 150, 0] for t in (11, 12)]
+        row["commands"] = [command(23, 1, 2, source=7), command(23, 3, source=2)]
+        self.assertIsNone(defense(arrivals, spec)["scheduler_omissions"])
+        row["omissions"] = []
+        arrivals[-2]["omissions"] = [
+            {"source": 7, "reason": "Claimed"},
+            {"source": 2, "reason": "Budget"},
+        ]
+        result = defense(arrivals, spec)
+        self.assertEqual(result["scheduler_omissions"], {"Claimed": 1})
+        self.assertEqual(result["workers_sent"], 2)
+        self.assertEqual(result["first_attack"], 100)
+
+    def test_late_reserve_attack_does_not_change_the_comparison_window(self):
+        spec = scenario("reserve-nw")
+        rows = [(t, 1, "SCV", *spec["home"], "Zealot", False) for t in (480, 484)]
+        window = raid_window([sample(480, 0), sample(664, 10)], {1}, rows, 1, spec, 40)
+        self.assertEqual(window["through"], 480)
+        self.assertEqual(window["first_squad_cooldown"], 664)
+        self.assertEqual(window["losses"]["own"]["worker_losses"], 1)
+
     def test_mirror_includes_the_raid_at_the_mining_base(self):
         left = scenario("roadraid-nw")
         right = scenario("roadraid-se")

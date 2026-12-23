@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 from assault_study import frames, replay, score
@@ -38,6 +39,23 @@ VARIANTS = {
 RACE = {48: "Terran", 73: "Protoss", 74: "Protoss", 110: "Zerg"}
 
 
+# Host race, raider type and count. The same home wave also runs beside
+# a reserve squad or a simultaneous fight at the original contact.
+HOME = {
+    "home": ("Terran", 73, 2),
+    "probes": ("Protoss", 73, 2),
+    "drones": ("Zerg", 73, 2),
+    "single": ("Terran", 73, 1),
+    "lings": ("Terran", 105, 6),
+}
+RAIDS = HOME.keys() | {"reserve", "roadraid"}
+
+
+def host_race(key, spec):
+    name = key.split("-")[0]
+    return HOME[name][0] if name in HOME else RACE[spec["front"][0]["kind"]]
+
+
 def scenario(key, start=40):
     name, side = key.split("-")
     if side not in ("nw", "se"):
@@ -61,13 +79,15 @@ def scenario(key, start=40):
             }
         )
 
-    if name in ("road", "roadplus", "roadraid"):
+    if name in ("road", "roadplus") or name in RAIDS:
         for kind, x, y in CONTACT:
-            place(kind == 48, kind, 1, x, y)
+            if name not in HOME and (name != "reserve" or kind == 48):
+                place(kind == 48, kind, 1, x, y)
         if name == "roadplus":
             place(False, 74, 1, 91, 85)
-        if name == "roadraid":
-            place(False, 73, 2, 35, 136, 56)
+        if name in RAIDS:
+            _, kind, count = HOME.get(name, HOME["home"])
+            place(False, kind, count, 35, 136, 56)
     else:
         kind, count, enemy, defenders = VARIANTS[name]
         place(True, kind, count, 79, 89)
@@ -125,6 +145,8 @@ def by_location(kills, spec, side):
     # Attribute deaths by their location, independent of the killer or camera.
     home = spec["home"]
     squad = [w for w in spec["front"] if w["ally"]]
+    if not squad:
+        return {"home": {"own": score(kills, side), "enemy": score(kills, 3 - side)}}
     front = [
         origin + sum(w[axis] for w in squad) / len(squad)
         for origin, axis in zip(home, ("dx", "dy"), strict=True)
@@ -137,6 +159,55 @@ def by_location(kills, spec, side):
     return {
         zone: {"own": score(rows, side), "enemy": score(rows, 3 - side)}
         for zone, rows in zones.items()
+    }
+
+
+def defense(samples, spec):
+    wave = spec["front"][-1]
+    index = wave["tick"] // 4 + 1
+    local = [u for u in samples[index]["units"] if math.dist(u[3:5], spec["home"]) < 10]
+    if sum(u[1] and u[2] == wave["kind"] for u in local) != wave["count"]:
+        raise ValueError("missing visible raid at the base")
+    active = samples[index:-1]
+    support = [
+        (f["tick"], c)
+        for f in active
+        for c in f["commands"]
+        if c["source"] == 7 and c["code"] == 1
+    ]
+    return {
+        "contact": samples[index]["tick"],
+        "first_attack": next((t for t, c in support if c["ability"] == 23), None),
+        "workers_sent": len(
+            {tag for _, c in support if c["ability"] == 23 for tag in c["tags"]}
+        ),
+        "scheduler_omissions": Counter(
+            item["reason"]
+            for f in active
+            for item in f["omissions"]
+            if item["source"] == 7
+        )
+        if active and all("omissions" in f for f in active)
+        else None,
+    }
+
+
+def raid_window(samples, squad, kills, side, spec, start):
+    # The reserve can cross the map and attack the opposite base. Compare a
+    # fixed window and reject reserve contacts before that checkpoint.
+    end = start + 440
+    first_fire = next(
+        (
+            f["tick"]
+            for f in samples
+            if any(u[0] in squad and u[6] > 0 for u in f.get("units", ()))
+        ),
+        None,
+    )
+    return {
+        "through": end,
+        "first_squad_cooldown": first_fire,
+        "losses": by_location([r for r in kills if r[0] <= end], spec, side)["home"],
     }
 
 
@@ -160,12 +231,13 @@ def review(path, limit=480, start=40):
         or guest["seed"] != host["seed"]
         or host["seed"] != seed_for(path.stem)
         or host["map"] != MAP
-        or host["race"] != RACE[kind]
+        or host["race"] != host_race(path.stem, spec)
         or host["loop_limit"] != limit
-        or host["stats"]["rejected"]
-        or host["stats"]["delayed_errors"]
     ):
-        raise ValueError("unexpected scenario or rejected orders")
+        raise ValueError("unexpected scenario or match settings")
+    for key in ("rejected", "delayed_errors"):
+        if host["stats"][key]:
+            raise ValueError(f"{path}: {key} {host['stats'][key]}")
     validate_front_evidence(guest["raid"], spec["front"])
     game = replay(host)
     side = host["player_id"]
@@ -180,7 +252,22 @@ def review(path, limit=480, start=40):
     } - existing
     if len(squad) != expected:
         raise ValueError("missing friendly units after spawn")
-    return cycles(samples[index:], kind, squad) | {
+    name = path.stem.split("-")[0]
+    metrics = {}
+    if name in RAIDS:
+        metrics["defense"] = defense(samples, spec)
+        window = raid_window(samples, squad, game["kills"], side, spec, start)
+        first_fire = window["first_squad_cooldown"]
+        if (
+            name == "reserve"
+            and first_fire is not None
+            and first_fire <= window["through"]
+        ):
+            raise ValueError("reserve fired inside the comparison window")
+        metrics["window"] = window
+    if name not in HOME and name != "reserve":
+        metrics.update(cycles(samples[index:], kind, squad))
+    return metrics | {
         "start": start,
         "locations": by_location(game["kills"], spec, side),
         "own": score(game["kills"], side),
@@ -221,7 +308,7 @@ def run(binary, raider, arena, out, key, limit, start):
     match = run_duel(
         binary,
         resolve_map(arena, MAP),
-        host_race=RACE[spec["front"][0]["kind"]],
+        host_race=host_race(key, spec),
         guest_race="Zerg",
         seed=seed_for(key),
         loop_limit=limit,

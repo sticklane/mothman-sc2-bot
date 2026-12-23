@@ -3,7 +3,7 @@
 use mothman::local::observation::digest;
 use mothman::{
     actions::{Action, ActionAck, Target},
-    scheduler::Batch,
+    scheduler::{Batch, CommandTrace},
     world::{Unit, World},
 };
 use serde::Serialize;
@@ -23,6 +23,8 @@ struct Frame {
     digest: String,
     neutral_tags: String,
     commands: Vec<Command>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omissions: Option<Vec<Omission>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     units: Option<Vec<UnitSample>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -53,6 +55,14 @@ struct ProductionSample {
     pylons: Vec<(u64, f32)>,
     nexuses: Vec<(u64, f32)>,
     gas_cargo: Vec<(u64, u32, u64)>,
+}
+
+#[derive(Serialize)]
+struct Omission {
+    source: u32,
+    ability: u32,
+    tag: Option<u64>,
+    reason: String,
 }
 
 #[derive(Serialize)]
@@ -181,8 +191,24 @@ impl Study {
             tick: world.tick,
             digest: digest(world),
             commands: Vec::new(),
+            omissions: None,
             units,
         });
+    }
+
+    pub fn omissions(&mut self, proposals: &[CommandTrace]) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        let omissions = frame.omissions.get_or_insert_with(Vec::new);
+        for row in proposals {
+            omissions.extend(row.omissions.iter().map(|item| Omission {
+                source: row.source,
+                ability: row.ability,
+                tag: item.tag,
+                reason: format!("{:?}", item.reason),
+            }));
+        }
     }
 
     pub fn production(&mut self, world: &World, plan: &super::macro_plan::Frame) {
@@ -301,6 +327,45 @@ impl Study {
 mod tests {
     use super::*;
     use mothman::actions::{ActionError, ActionResult};
+
+    #[test]
+    fn distinguish_skipped_work_from_an_untraced_frame() {
+        use mothman::arbitration::Intent;
+        use mothman::scheduler::{OmissionReason, TagOmission};
+        let mut trace = Study::new(4, 12).unwrap();
+        let mut world = World::default();
+        trace.observe(&world);
+        world.tick = 4;
+        trace.observe(&world);
+        trace.omissions(&[]);
+        world.tick = 8;
+        trace.observe(&world);
+        trace.omissions(&[CommandTrace {
+            candidate: Some(0),
+            source: 7,
+            ability: 23,
+            intent: Intent::Routine,
+            target: Target::Unit(42),
+            proposed_tags: vec![1, 2],
+            eligible_tags: vec![1, 2],
+            admitted_tags: vec![1],
+            omissions: vec![TagOmission {
+                tag: Some(2),
+                reason: OmissionReason::PrimaryClaimed { owner: 1 },
+            }],
+        }]);
+        let rows = &serde_json::to_value(trace).unwrap()["frames"];
+        assert!(rows[0].get("omissions").is_none());
+        assert_eq!(rows[1]["omissions"], serde_json::json!([]));
+        assert_eq!(rows[2]["omissions"][0]["tag"], 2);
+        assert_eq!(rows[2]["omissions"][0]["source"], 7);
+        assert!(
+            rows[2]["omissions"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("PrimaryClaimed")
+        );
+    }
 
     #[test]
     fn trace_sorts_map_entries_and_detects_deferred_errors() {
