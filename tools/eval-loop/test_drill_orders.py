@@ -20,6 +20,7 @@ from drill_orders import (
     main,
     observation,
     plan,
+    pursuit_windows,
     recorded_window,
     reload_turns,
     response_history,
@@ -34,6 +35,49 @@ from drill_orders import (
 
 
 class DrillOrders(unittest.TestCase):
+    def test_pursuit_requires_continuous_visible_alternatives_and_a_ready_attack(self):
+        with patch.dict(os.environ, PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION="python"):
+            try:
+                from s2clientprotocol import sc2api_pb2 as sc
+            except ImportError:
+                self.skipTest("requires the arena replay libraries")
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "data.pb"
+            data = sc.Response()
+            data.data.units.add(unit_id=74).weapons.add(type=1, range=6)
+            data.data.units.add(unit_id=49).weapons.add(type=1, range=5)
+            path.write_bytes(data.SerializeToString())
+            game = dict(path=folder, data=str(path), side=1)
+            frames = []
+            for tick in range(0, 60, 4):
+                frames.append(dict(tick=tick))
+                packet = sc.Response()
+                obs = packet.observation.observation
+                obs.game_loop = tick
+                obs.player_common.player_id = 1
+                own = obs.raw_data.units.add(tag=11, owner=1, alliance=1, unit_type=74,
+                                             radius=0.5, weapon_cooldown=1 if tick == 8 else 0)
+                own.orders.add(ability_id=16 if tick == 16 else 23, target_unit_tag=41)
+                for tag, x in [(41, 6.8 if tick == 36 else 9), (42, 6.75)]:
+                    e = obs.raw_data.units.add(tag=tag, alliance=4, display_type=1,
+                                               unit_type=49, radius=0.375)
+                    e.pos.x = x
+                    if tag == 42:
+                        e.is_flying = tick == 20
+                        e.is_hallucination = tick == 24
+                        e.cloak = 1 if tick == 28 else 3
+                        e.display_type = 2 if tick == 32 else 1
+                    if tag == 41 and tick == 44:
+                        e.display_type = 2
+                (Path(folder) / f"{tick}.pb").write_bytes(packet.SerializeToString())
+            rows = list(pursuit_windows(game, frames))
+            self.assertEqual([(r["start"], r["last"], r["samples"]) for r in rows],
+                             [(0, 4, 2), (48, 56, 3)])
+            self.assertEqual(rows[0]["first_alternative"], 42)
+            self.assertAlmostEqual(rows[0]["initial_gap"], 2.125)
+            self.assertAlmostEqual(rows[0]["initial_margin"], 0.125)
+
     def test_reload_turns_require_three_accepted_orders_and_one_observed_reload(self):
         def cmd(ability, target=0):
             return dict(ability=ability, units=[7], target=target, x=3.1, y=1,

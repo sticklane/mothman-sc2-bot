@@ -204,6 +204,23 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "locally"):
                 validate()
 
+    def test_reapers_split_between_guards_and_probes_and_ignore_shades(self):
+        case = drill.defense(Record(probes=None, adepts=None, reapers=2))
+        self.assertEqual((case.race, case.worker, case.miners), ("Protoss", 84, 18))
+        obs = response(unit(1, 2)).observation.observation
+        obs.raw_data.units.extend([
+            unit(2, 9, kind=311), unit(3, 10, kind=801),
+            unit(10, 10, 2, 49), unit(11, 1, 2, 49),
+        ])
+        self.assertEqual(drill.raid_order(obs, case), [
+            {"ability": 23, "units": [10], "target": 2},
+            {"ability": 23, "units": [11], "target": 1},
+        ])
+        result = dict(drill.summary(obs, case), **drill.details(obs, case))
+        self.assertEqual((result["adepts"], result["visible_reapers"]), (1, 2))
+        self.assertEqual(list(result["guards"]), [2])
+        self.assertEqual(result["visible_reaper_hp"], 40)
+
     def test_probes_attack_their_nearest_drone_with_stable_ties(self):
         case = drill.defense(Record(probes=3))
         self.assertEqual((case.race, case.miners, case.worker), ("Zerg", 16, 104))
@@ -291,6 +308,10 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
     def test_invalid_drill_combinations_fail_before_launch(self):
         for flags in (
             ["--lings", "4", "--adepts", "3"],
+            ["--flank"],
+            ["--reapers", "1", "--split"],
+            ["--split"],
+            ["--reapers", "8", "--adepts", "3"],
             ["--adepts", "0"],
             ["--omit-moves"],
             ["--shade"],

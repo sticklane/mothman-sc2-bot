@@ -655,6 +655,28 @@ Only emitted unit orders go to SC2. The controllers keep their camera,
 selection and budget state internally. This drill cannot validate camera
 motion on the wire.
 
+For a Reaper raid, run two Adepts and 18 mining Probes with a Pylon and
+Shield Battery. Eight Reapers approaching together can kill the guards
+before the workers join the fight. Add `--split` to put one Reaper at the
+workers at release, or `--flank` to turn the approach of the main group.
+Each visible Reaper attacks the nearest Probe or Adept. The formations
+use offsets from the Acropolis two-Adept defense recordings. This fixture
+uses its own mining warmup and attacker policy.
+
+```sh
+for seed in 789 1155284125; do
+  python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
+    --seed "$seed" --reapers 7 --split --flank --from-release --horizon 560 \
+    > "$out/reapers-$seed.json"
+done
+```
+
+Check `status`, `first_order_change` and `first_observed_change` before
+attributing a result to the candidate. A verified run with identical
+orders measures repeatability. Compare surviving guards, workers and
+minerals after the first change. An enemy leaving vision can reduce
+`visible_reapers` without a kill.
+
 To test a ranged raid, run the same two builds as Terran. Sixteen SCVs
 and two Marines defend the main. The first command keeps all visible
 Adepts attacking. The second orders each visible Adept back to its spawn
@@ -3415,6 +3437,16 @@ another group's retreat canceling a shot. For live comparisons, match
 the actual spawn, start loop and tracking duration, then check each
 site's outcome, losses and mining. A drop in shared moves alone does
 not show that a group should have stayed in the fight.
+
+With `--attack-history`, check `pursuit_windows` for a ready unit
+pursuing the same enemy outside its base weapon range on consecutive
+observations. Each sample has a visible armed alternative within range.
+The first alternative can change during the window. The gap and margin
+at the first sample include both unit radii. Subtract `start` from
+`last` for the observed span in game loops. Review the recorded orders,
+cooldown and next shot before calling this a mistake. The calculation
+uses the captured unit data and omits range upgrades, minimum range,
+terrain and special targeting rules.
 
 For a captured duel, combine `--recorded` and `--attack-history` on
 `drill_orders.py attention` to find `reload_turns`. Each row follows one

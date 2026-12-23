@@ -6134,7 +6134,7 @@
   focus-ee)
 
 (define (step-pulled-worker-melee-defense!
-         sq sid fp budget frame rem-units enemy-entries ex ey home-x home-y
+         sq sid fp budget frame rem-units enemy-entries ex ey home-x home-y ally-upgrades
          neutral-units try-emit! try-emit-point! rem-fn
          #:nat-x [nat-x home-x]
          #:nat-y [nat-y home-y]
@@ -6266,11 +6266,27 @@
                pack))
         (define merge-non-ws? (and (not contact) (pair? non-ws) (< (length non-ws) 4)
                                    (andmap unit-can-hit-ground? non-ws)))
-        (define atk-cohort (if merge-non-ws? (append healthy-ws non-ws) healthy-ws))
+        (define focus-ee
+          (and (> (rem-fn) 0) (not contact) (pair? gnd-es)
+               (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es thx thy thz)))
+        ;; Workers focus the intruder they can surround. A ranged escort
+        ;; with a shot elsewhere must not chase that intruder across the line.
+        ;; Return it to squad micro for normal focus, reload and retreat orders.
+        (define-values (independent joined)
+          (cond
+            [(not merge-non-ws?) (values non-ws '())]
+            [(and focus-ee (pair? (cdr gnd-es)))
+             (define primary (seteq focus-ee))
+             (define contacts (list->seteq (filter fp-entry-combat? gnd-es)))
+             (partition
+              (lambda (u)
+                (and (> (unit-max-range u) 1.5) ; physics: ranged escort
+                     (not (standoff-shot? fp u primary ally-upgrades))
+                     (standoff-shot? fp u contacts ally-upgrades)))
+              non-ws)]
+            [else (values '() non-ws)]))
+        (define atk-cohort (append healthy-ws joined))
         (when (and (> (rem-fn) 0) (pair? atk-cohort))
-          (define focus-ee
-            (and (not contact) (pair? gnd-es)
-                 (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es thx thy thz)))
           (cond
             [contact
              (hash-remove! SQUAD-WORKER-RUSH-STICKY-TABLE sq)
@@ -6369,7 +6385,7 @@
                 (try-emit-point! 'batch-move 'move (map uh-tag crit-ws)
                                  (fl+ wcx (fl* 3.5 (fl/ dxh dh))) ; physics: 3.5t individual critical-HP worker pullback
                                  (fl+ wcy (fl* 3.5 (fl/ dyh dh)))))))
-        (if merge-non-ws? '() non-ws)])]))
+        independent])]))
 
 ;; Ensures any MOVE (16) batch containing a Colossus within 18.5t of enemy Siege Tanks
 ;; or Tempests never steps any Colossus inward toward artillery fire (applies to both
@@ -10470,7 +10486,7 @@
          [else
           (set! rem-units
                 (step-pulled-worker-melee-defense!
-                 sq sid fp budget frame rem-units enemy-entries ex ey home-x home-y
+                 sq sid fp budget frame rem-units enemy-entries ex ey home-x home-y ally-upgrades
                  neutral-units try-emit! try-emit-point! (lambda () rem)
                  #:nat-x nat-x #:nat-y nat-y #:known-enemy-pts known-enemy-pts))
           (when (and (memq st '(commit stage)) (not early-wipe-disengage-arg?))

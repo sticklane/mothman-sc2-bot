@@ -26,6 +26,7 @@ RELEASE = 144
 PROBE, DRONE, LING = 84, 104, 105
 SCV, MARINE, ADEPT = 45, 48, 311
 SHADE = 801
+REAPER = 49
 CAST_SHADE = 2544
 CANCEL_SHADE = 2594
 CANCEL_AT = 112  # Fixture timing in loops from release, before the transfer.
@@ -61,6 +62,8 @@ def defense(args):
             args.shade,
             args.guards_first,
         )
+    if args.reapers is not None:
+        return DEFAULT._replace(miners=18, attacker=REAPER, count=args.reapers)
     return DEFAULT._replace(count=args.lings)
 
 
@@ -129,7 +132,7 @@ def summary(obs, case=DEFAULT):
         "attacking": sum(
             bool(u.orders) and u.orders[0].ability_id == 23 for u in miners
         ),
-        {ADEPT: "visible_adepts", LING: "visible_lings", PROBE: "visible_probes"}[case.attacker]: len(pack),
+        {ADEPT: "visible_adepts", REAPER: "visible_reapers", LING: "visible_lings", PROBE: "visible_probes"}[case.attacker]: len(pack),
         "minerals": obs.player_common.minerals,
     }
 
@@ -142,12 +145,22 @@ def summary(obs, case=DEFAULT):
             marine_hp=sum(u.health for u in guns),
             visible_adept_hp_shields=sum(u.health + u.shield for u in pack),
         )
+    if case.attacker == REAPER:
+        guards = visible(obs, 1, ADEPT)
+        result.update(
+            adepts=len(guards),
+            adept_hp_shields=sum(u.health + u.shield for u in guards),
+            visible_reaper_hp=sum(u.health for u in pack),
+        )
     return result
 
 
 def details(obs, case):
     if case.worker == DRONE:
         return {"drones": units(obs, 1, DRONE), "raiders": units(obs, 2, PROBE)}
+    if case.attacker == REAPER:
+        return {"probes": units(obs, 1, PROBE), "guards": units(obs, 1, ADEPT),
+                "raiders": units(obs, 2, REAPER)}
     if case.worker == PROBE:
         return {"probes": units(obs, 1, PROBE)}
     return {
@@ -178,6 +191,8 @@ def raid_order(obs, case=DEFAULT, retreat=None):
     pack = visible(obs, 2, case.attacker)
     guards = visible(obs, 1, MARINE) if case.guards_first else []
     targets = guards or visible(obs, 1, case.worker)
+    if case.attacker == REAPER:
+        targets.extend(visible(obs, 1, ADEPT))
     orders = []
     if case.withdraw_hp:
         # The healthier attackers keep pressuring the line. Use current
@@ -189,8 +204,8 @@ def raid_order(obs, case=DEFAULT, retreat=None):
             pack = [u for u in pack if u.health + u.shield > case.withdraw_hp]
     if not targets or not pack:
         return orders
-    if case.attacker == PROBE:
-        # Each attacker chooses a nearby Drone. Stable ties matter on restart.
+    if case.attacker in (PROBE, REAPER):
+        # Each attacker chooses a nearby target. Stable ties matter on restart.
         groups = {}
         for attacker in sorted(pack, key=lambda u: u.tag):
             target = min(targets, key=lambda u: (
@@ -663,7 +678,7 @@ class Game:
         )
         case = self.case
         race = getattr(c, case.race)
-        other = c.Zerg if case.attacker == LING else c.Protoss
+        other = {LING: c.Zerg, REAPER: c.Terran}.get(case.attacker, c.Protoss)
         create.player_setup.add(type=s.Participant, race=race)
         create.player_setup.add(type=s.Computer, race=other, difficulty=s.VeryEasy)
         result = (await self.call(create_game=create)).create_game
@@ -692,6 +707,8 @@ class Game:
             (root / f"{name}.pb").write_bytes(
                 (await self.call(**request)).SerializeToString()
             )
+        self.flank = args.flank
+        self.split = args.split
         self.guard_start = args.guard_start
         self.no_battery = args.no_battery
         self.spawn = await self.populate()
@@ -732,6 +749,11 @@ class Game:
             }
             defenses = [spawn(MARINE, *pos) for pos in formations[self.guard_start]]
             defenses.append(spawn(SCV, 4, -3, 0))
+        elif case.attacker == REAPER:
+            defenses = [spawn(PROBE, case.miners - 12, -3, 0), spawn(60, 1, 3.5, 3.5),
+                        spawn(ADEPT, 2, 2.2, -2.0)]
+            if not self.no_battery:
+                defenses.append(spawn(1910, 1, -1.5, 3.5))
         else:
             defenses = [spawn(60, 1, 2, -3), spawn(62, 1, 4, -2), spawn(72, 1, 4, 2)]
             if not self.no_battery:
@@ -759,20 +781,25 @@ class Game:
         self.patch_tags = {u.tag for u in patches}
         self.geysers = len(geysers)
         miners = sorted(visible(obs, 1, case.worker), key=lambda u: u.tag)
-        if len(miners) != case.miners or len(patches) < case.miners // 2:
+        if len(miners) != case.miners:
             raise RuntimeError("missing workers or minerals")
-        await self.send(
-            [
-                {"ability": 3666, "units": [u.tag], "target": patches[i // 2].tag}
-                for i, u in enumerate(miners)
-            ]
-        )
+        # Pair the first sixteen miners, then send extras to separate patches.
+        slots = [p.tag for p in patches for _ in range(2)] + [p.tag for p in patches]
+        await self.send([
+            {"ability": 3666, "units": [u.tag], "target": slots[i]}
+            for i, u in enumerate(miners)
+        ])
         # Move to the same playable approach used to spawn this wave.
-        offset = 10 if case.attacker == ADEPT else 7
-        self.retreat = (x + direction * offset, y)
-        self.wave = s.RequestDebug(
-            debug=[spawn(case.attacker, case.count, offset, 0, 2)]
-        )
+        dx, dy = (10 if case.attacker == ADEPT else 7), 0
+        if case.attacker == REAPER:
+            # Relative to the Acropolis Nexus in the two-Adept defense captures.
+            dx, dy = (2.8, -10.5) if self.flank else (8.2, -7.3)
+        self.retreat = (x + direction * dx, y + direction * dy)
+        wave = [spawn(case.attacker, case.count - int(self.split), dx, dy, 2)]
+        if self.split:
+            # One raider has already crossed the line. The others engage the guards.
+            wave.append(spawn(REAPER, 1, -5, 2, 2))
+        self.wave = s.RequestDebug(debug=wave)
         return [x, y]
 
     async def release(self, step=None, clients=None):
@@ -796,6 +823,9 @@ class Game:
             expected = {DRONE: case.miners, case.hall: 1}
         elif case.worker == SCV:
             expected = {SCV: 16, MARINE: 2, case.hall: 1}
+        elif case.attacker == REAPER:
+            expected = {PROBE: case.miners, ADEPT: 2, case.hall: 1, 60: 1,
+                        1910: int(not self.no_battery)}
         else:
             expected = {
                 PROBE: 12,
@@ -912,8 +942,14 @@ def launch(args):
         cmd.extend(
             ["--adepts", str(args.adepts), "--withdraw-hp", str(args.withdraw_hp)]
         )
+    elif args.reapers is not None:
+        cmd.extend(["--reapers", str(args.reapers)])
     else:
         cmd.extend(["--lings", str(args.lings)])
+    if args.split:
+        cmd.append("--split")
+    if args.flank:
+        cmd.append("--flank")
     if args.no_battery:
         cmd.append("--no-battery")
     cmd.extend(["--horizon", str(args.horizon)])
@@ -948,6 +984,7 @@ def main():
     group.add_argument(
         "--lings", type=int, default=22, help="Protoss vs Zerglings (default 22)"
     )
+    group.add_argument("--reapers", type=int, help="18 mining Probes and two Adepts vs Reapers")
     group.add_argument("--probes", type=int, help="16 mining Drones vs this many Probes")
     group.add_argument(
         "--adepts", type=int, help="Terran with two Marines vs this many Adepts"
@@ -958,6 +995,8 @@ def main():
         default=0,
         help="Adept health plus shields at which to move back (0 disables)",
     )
+    parser.add_argument("--split", action="store_true", help="Start one Reaper at the miners")
+    parser.add_argument("--flank", action="store_true", help="Use the flanking Reaper approach")
     parser.add_argument("--no-battery", action="store_true")
     parser.add_argument(
         "--omit-moves",
@@ -993,6 +1032,10 @@ def main():
     args = parser.parse_args()
     if args.horizon <= 0 or args.horizon % STEP:
         parser.error("--horizon requires a positive multiple of four loops")
+    if args.split and (args.reapers is None or args.reapers < 2):
+        parser.error("--split requires at least two Reapers")
+    if args.flank and args.reapers is None:
+        parser.error("--flank requires --reapers")
     if args.guard_start and args.adepts is None:
         parser.error("--guard-start requires --adepts")
     if args.adepts is not None and not args.guard_start:
@@ -1051,6 +1094,8 @@ def main():
                 result.update(guards_first=True)
             if args.shade:
                 result.update(shade_cancel_at=CANCEL_AT)
+        elif args.reapers is not None:
+            result.update(reapers=args.reapers, flank=args.flank, split=args.split, battery=not args.no_battery)
         else:
             result.update(lings=args.lings, battery=not args.no_battery)
     elif args.before and args.after:

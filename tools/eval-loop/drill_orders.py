@@ -954,6 +954,63 @@ def reload_turns(game, frames, recorded):
                     yield {"tag": tag, "type": u.unit_type, "orders": [a, b, row]}
 
 
+def pursuit_windows(game, frames):
+    """Flag sustained pursuit in the observations, independent of new proposals."""
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    data = sc.Response.FromString(Path(game["data"]).read_bytes()).data
+    if not data.units:
+        raise ValueError("missing unit data for pursuit analysis")
+    guns = {u.unit_id: u.weapons for u in data.units if u.weapons}
+
+    def gap(unit, enemy):
+        layer = 2 if enemy.is_flying else 1  # Air or Ground, Any is 3
+        reach = max((w.range for w in guns.get(unit.unit_type, ())
+                     if w.type in (layer, 3)), default=0)
+        if reach <= 0:
+            return None
+        return (math.hypot(unit.pos.x - enemy.pos.x, unit.pos.y - enemy.pos.y)
+                - unit.radius - enemy.radius - reach)
+
+    active = {}
+    for f in frames:
+        tick = f["tick"]
+        units = observation(game, tick).observation.raw_data.units
+        enemies = {e.tag: e for e in units if e.alliance == 4 and e.display_type == 1
+                   and e.cloak not in (1, 4) and not e.is_hallucination}
+        current = {}
+        for u in units:
+            if (u.alliance != 1 or u.owner != game["side"] or u.is_hallucination
+                    or u.weapon_cooldown > 0 or not u.orders
+                    or u.orders[0].ability_id not in (23, 3674)):
+                continue
+            target = enemies.get(u.orders[0].target_unit_tag)
+            if target is None:
+                continue
+            distance = gap(u, target)
+            if distance is None or distance <= 0:
+                continue
+            options = [(g, e.tag) for e in enemies.values() if e.unit_type in guns
+                       and (g := gap(u, e)) is not None and g <= 0]
+            if not options:
+                continue
+            key = (u.tag, target.tag)
+            row = active.pop(key, None)
+            if row is None:
+                near, tag = min(options)
+                row = dict(start=tick, unit=u.tag, unit_type=u.unit_type,
+                           target=target.tag, target_type=target.unit_type,
+                           initial_gap=distance, first_alternative=tag,
+                           alternative_type=enemies[tag].unit_type,
+                           initial_margin=-near, samples=0)
+            row["last"] = tick
+            row["samples"] += 1
+            current[key] = row
+        yield from (r for r in active.values() if r["samples"] > 1)
+        active = current
+    yield from (r for r in active.values() if r["samples"] > 1)
+
+
 def attack_history(game, frames):
     """Compare reconstructed decisions with original observations at that tick."""
     attacks, moves = {}, {}
@@ -1232,6 +1289,7 @@ def main():
             if args.response_source:
                 row["responses"] = response_history(game, row["frames"], args.response_source)
             if args.attack_history:
+                row["pursuit_windows"] = list(pursuit_windows(game, row["frames"]))
                 row["attack_history"] = list(attack_history(game, row["frames"]))
                 if args.recorded and row["recorded"]["source"] == "proxy_requests":
                     row["reload_turns"] = list(reload_turns(game, row["frames"], row["recorded"]))

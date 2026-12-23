@@ -232,6 +232,26 @@
        (check-true (advance? sid 50.0 '() (list (mk-bldg 502 'spore-crawler 23.0 40.0))))
        (check-false (advance? sid 50.0 '() (list (mk-bldg 502 'spore-crawler 53.0 53.0))))))
 
+   (test-case "A worker pull does not take a reachable shot away from a ranged escort"
+     (define (orders #:x [x 80] #:cd [cd 0.0] #:budget [budget 3]
+                     #:guard [guard 'stalker] #:other [other 'reaper] #:extra [extra '()])
+       (bio-orders (append `((probe 89 88) (probe 89 89) (,guard ,x 88)) extra)
+                   `((reaper 90 88) (,other 83 88)) cd
+                   #:race 'Protoss #:sid 'home-defense #:budget budget
+                   #:bases (list (mk-bldg 82 'nexus 86 92))))
+     (define (target bs tag)
+       (for/or ([b (in-list bs)] #:when (memv tag (tactical-command-batch-unit-tags b)))
+         (tactical-command-batch-target-tag b)))
+     (define split (orders #:extra '((stalker 86 88))))
+     (for ([tag '(1 2 4)]) (check-equal? (target split tag) 301))
+     (check-equal? (target split 3) 302)
+     (check-equal? (target (orders #:guard 'marine) 3) 302)
+     (check-equal? (target (orders #:x 84) 3) 301)
+     (check-equal? (target (orders #:cd 16.0) 3) 301)
+     (check-equal? (target (orders #:other 'adept-phase-shift) 3) 301)
+     (check-equal? (target (orders #:budget 1) 1) 301)
+     (check-false (target (orders #:budget 1) 3)))
+
    (test-case "Defenders keep firing when a worker is closer to the raider"
      (define (retreat? worker-x #:order [order 23] #:second? [second? #f] #:sid [sid 'home-defense])
        (define actions
