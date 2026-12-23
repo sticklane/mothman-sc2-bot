@@ -35,6 +35,7 @@ pub(super) struct Launch {
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub auto_opening: bool,
+    pub rush_goal: bool,
     pub guard_expansion: bool,
     pub early_pair: bool,
     pub boost_pair: bool,
@@ -62,6 +63,7 @@ impl Launch {
         self.mode.annotate(report);
         for (name, enabled) in [
             ("mineral_support", self.mineral_support),
+            ("rush_goal", self.rush_goal),
             ("wait_for_support", self.wait_for_support),
             ("shadow_models", self.shadow_models),
             ("reinforce_models", self.reinforce_models),
@@ -151,8 +153,19 @@ impl Mode {
 }
 
 pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
+    let rush_flags = args.iter().filter(|arg| *arg == "--rush-goal").count();
+    if rush_flags > 1 {
+        return Err("duplicate --rush-goal".into());
+    }
+    let rush_goal = rush_flags == 1;
+    if rush_goal {
+        args.retain(|arg| arg != "--rush-goal");
+    }
     if args.first().is_some_and(|a| a.starts_with("--")) {
         let opts = ladder::parse(&args)?;
+        if rush_goal && (opts.twelve_pool || opts.auto_opening || opts.guard_expansion) {
+            return Err("--rush-goal requires sole opening control".into());
+        }
         let start = opts.start_port;
         let mode = match opts.host {
             Some((map, seed)) => Mode::Host { start, map, seed },
@@ -172,6 +185,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
             auto_opening: opts.auto_opening,
+            rush_goal,
             guard_expansion: opts.guard_expansion,
             early_pair: opts.early_pair,
             boost_pair: opts.boost_pair,
@@ -297,10 +311,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
+    if rush_goal && (twelve_pool || guard_expansion) {
+        return Err("--rush-goal requires sole opening control".into());
+    }
     if wait_for_support && (!use_gas || twelve_pool) {
         return Err("coordinated departure requires a standard gas opening".into());
     }
@@ -392,6 +409,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         cohesion,
         twelve_pool,
         auto_opening: false,
+        rush_goal,
         finish_site,
         book_gas,
         shadow_book,
@@ -422,6 +440,30 @@ mod tests {
     use super::*;
     fn options(args: &str) -> Launch {
         parse(args.split_whitespace().map(String::from).collect()).unwrap()
+    }
+
+    #[test]
+    fn rush_goal_is_opt_in_for_all_races_and_excludes_other_opening_plans() {
+        for race in ["Terran", "Protoss", "Zerg", "Random"] {
+            for base in [
+                format!("5001 Map {race} 789 540 260 900 Terran 1 6200"),
+                format!("--GamePort 5002 --StartPort 5100 --race {race} --caps 540 260 900"),
+            ] {
+                assert!(!options(&base).rush_goal);
+                assert!(options(&format!("{base} --gas --expand --rush-goal")).rush_goal);
+                let duplicate = format!("{base} --rush-goal --rush-goal");
+                assert!(parse(duplicate.split_whitespace().map(String::from).collect()).is_err());
+            }
+        }
+        for base in [
+            "5001 Map Zerg 789 540 260 900 Protoss 1 6200 --gas --expand --twelve-pool",
+            "--GamePort 5002 --StartPort 5100 --race Zerg --caps 540 260 900 --gas --expand --twelve-pool",
+            "--GamePort 5002 --StartPort 5100 --race Random --caps 540 260 900 --gas --expand --auto-opening",
+        ] {
+            assert!(!options(base).rush_goal);
+            let conflict = format!("{base} --rush-goal");
+            assert!(parse(conflict.split_whitespace().map(String::from).collect()).is_err());
+        }
     }
 
     #[test]

@@ -599,6 +599,129 @@ class NativeArchiveTests(unittest.TestCase):
             native_archive.load_caps(source, "Zerg")[1], ("600.0", "260.0", "900.0")
         )
 
+    def test_rush_aliases_preserve_race_and_pin_launcher_policy(self):
+        races = {"Z": "Zerg", "T": "Terran", "P": "Protoss", "X": "Random"}
+        with (
+            patch.object(
+                native_archive, "load_binary", return_value=self.binary.read_bytes()
+            ),
+            patch.object(
+                native_archive,
+                "load_caps",
+                return_value=("pro", ("540", "260", "900")),
+            ) as load_caps,
+        ):
+            for suffix, race in races.items():
+                with self.subTest(race=race):
+                    base = f"Mothman-{suffix}"
+                    name = f"{base}R"
+                    self.config.update(BotName=base, BotRace=race)
+                    self.write_profile()
+                    result = native_archive.build_archive(
+                        self.binary,
+                        self.source,
+                        self.output,
+                        name=name,
+                        rush_goal=True,
+                        gas=True,
+                        expand=True,
+                    )
+                    load_caps.assert_called_with(native_archive.FAIRPLAY_SOURCE, race)
+                    self.assertEqual(result.name, f"{name}.zip")
+                    extracted = self.root / name
+                    with zipfile.ZipFile(result) as archive:
+                        self.assertNotIn(base, archive.namelist())
+                        config = {
+                            "BotName": name,
+                            "BotPath": name,
+                            "BotRace": race,
+                            "CheeseMode": True,
+                            "CheeseProfile": "rush-goal",
+                        }
+                        for member in native_archive.CONFIG_NAMES:
+                            self.assertEqual(json.loads(archive.read(member)), config)
+                        manifest = json.loads(archive.read("native_manifest.json"))
+                        archive.extractall(extracted)
+                    self.assertNotIn("ladder_bot_id", manifest)
+                    self.assertEqual(manifest["profile_archive_config"], self.config)
+                    self.assertEqual(manifest["cheese_profile"], "rush-goal")
+                    self.assertIs(manifest["cheese_mode"], True)
+                    self.assertEqual(
+                        manifest["policy"],
+                        {"rush_goal": True, "gas": True, "expand": True},
+                    )
+                    entry = extracted / name
+                    entry.chmod(0o755)
+                    preview = subprocess.run(
+                        [entry, "--dry-run"], check=True, capture_output=True, timeout=5
+                    )
+                    report = json.loads(preview.stdout)
+                    self.assertEqual(report["bot_name"], name)
+                    self.assertEqual(report["resolved_race"], race)
+                    self.assertIs(report["started_as_random"], race == "Random")
+                    self.assertNotIn("ladder_bot_id", report)
+                    for key in ("cheese_mode", "cheese_profile", "policy", "caps"):
+                        self.assertEqual(report[key], manifest[key])
+                    manager_args = ["--GamePort", "5002", "--OpponentId", "opaque id"]
+                    run = subprocess.run(
+                        [entry, *manager_args],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(run.returncode, 19, run.stderr)
+                    self.assertEqual(
+                        run.stdout.splitlines(),
+                        [
+                            str(extracted),
+                            "--race",
+                            race,
+                            "--caps",
+                            "540.0",
+                            "260.0",
+                            "900.0",
+                            "--rush-goal",
+                            "--gas",
+                            "--expand",
+                            *manager_args,
+                        ],
+                    )
+
+    def test_rush_requires_matching_base_and_only_rush_policy_flags(self):
+        self.write_profile()
+        options = {
+            "name": "Mothman-XR",
+            "rush_goal": True,
+            "gas": True,
+            "expand": True,
+        }
+        for overrides in (
+            {"name": None},
+            {"name": "Mothman-X"},
+            {"name": "Mothman-X2"},
+            {"name": "Mothman-XC"},
+            {"name": "Mothman-ZR"},
+            {"rush_goal": False},
+            {"gas": False},
+            {"expand": False},
+            {"cheese_profile": "auto"},
+            {"support_tech": True},
+            {"wait_for_support": True},
+            {"name": None, "ladder_bot_id": 1461},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                native_archive.build_archive(
+                    self.binary, self.source, self.output, **(options | overrides)
+                )
+        self.config["BotName"] = "Mothman-X2"
+        self.write_profile()
+        with self.assertRaisesRegex(ValueError, "require their matching explicit name"):
+            native_archive.build_archive(
+                self.binary, self.source, self.output, **options
+            )
+        self.assertFalse(self.output.exists())
+
     def test_rejects_non_native_or_dynamic_binary(self):
         with self.assertRaises(subprocess.CalledProcessError):
             native_archive.load_binary(self.binary)

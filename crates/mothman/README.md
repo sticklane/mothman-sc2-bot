@@ -1,8 +1,7 @@
 # Mothman Rust migration
 
 This crate runs offline comparisons, paired SC2 defense drills, native
-openings with up to five simultaneous fights and complete local games. The
-ladder builds still run Racket. Keep the Racket code, its test fixtures and
+openings with up to five simultaneous fights and complete local games. The v2 and Version C controls run Racket. Keep the Racket code, its test fixtures and
 the Lean models as independent references while migrating each controller.
 
 ## What runs where
@@ -604,6 +603,48 @@ Count a squadmate once and only within weapon reach. Lifted units and
 ground units escaping an impact zone provide no support. Equal counts
 use the ordinary focus decision. Compare several seeds, inspect each
 front and check whether extra kills persist beyond the first cutoff.
+
+### Research speed during ordinary Zerg production
+
+Gas openings can buy Metabolic Boost when Zerglings and Roaches are
+alive, both resources are on hand and the expansion planner is not
+saving. The 12 Pool keeps its book supply trigger and may save minerals
+after collecting the gas. Both modes use the game's upgrade cost and
+the same ledger, idle Spawning Pool selection and retry logic. A receipt
+holds the slot briefly. Only a visible research order or a completed
+upgrade counts toward the opening transition.
+
+When reviewing a change, compare the first Roach, Drone and army
+production, expansion timing and worker losses at equal clocks. Check
+the replay upgrade against the reported completion. Faster movement can
+cost enough production to lose a fight elsewhere.
+
+### Run the native rush opening
+
+The same controller reads a goal for the race of our first town hall.
+It caps workers, prioritizes supply and production, and assembles the
+first wave from completed units. An accepted launch returns the economy
+to ordinary gas and expansion goals. A timeout at loop 4704 also releases
+the economy if the first attack could not launch. Check the exit reason
+in the Rust report before scoring a rush.
+
+| Race | Worker cap | Production sites | First attack |
+|---|---:|---:|---|
+| Protoss | 14 | 2 | 4 Zealots |
+| Terran | 14 | 2 | 6 Marines |
+| Zerg | 12 | 1 | 10 Zerglings |
+
+Build each archive from the matching base profile. The R suffix
+identifies the native rush cohort. The C suffix remains the Racket
+cheese control.
+
+```bash
+for race in P T Z X; do
+    python3 -B crates/mothman/tools/native_archive.py --binary "$RUN/matchplay" \
+        --profile-source "ladder/Mothman-$race.zip" --output-dir "$RUN/rush" \
+        --name "Mothman-${race}R" --rush-goal --gas --expand
+done
+```
 
 ### Audit a ZvP 12 Pool opening
 
@@ -1306,6 +1347,23 @@ and each spawn. If `state_drift_through_change` has a loop number, the
 observations differ at or before the first changed unit command. Treat
 those comparisons as repeated scenarios. Repeat both builds before
 drawing conclusions about a particular command.
+
+### Deploy the four v1 packages together
+
+Use four plans staged from the same verified Racket roster.
+`python3 -B -m tools.native_deploy deploy-v1` checks the packages and
+their rollbacks offline. Dispatch `deploy-v1` or `rollback-v1` on main
+using the native action input. The job reads back the roster after
+each change and stops on an unrelated change. Retrying skips slots
+already in the requested state. Sync the release with the same action
+and exact main commit after success.
+
+The separate `register-rush` action creates missing native rush entries
+in competition 38 and checks existing identities and hashes before
+activation. It will not replace a different upload. Run
+`python3 -B -m tools.native_register --check` to validate all four
+tracked archives in `ladder/rush` offline. The status readback covers
+the twelve pre-existing entries and four rush entries.
 
 ### Rehearse an independent v1 change
 

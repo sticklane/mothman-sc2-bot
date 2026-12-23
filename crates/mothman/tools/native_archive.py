@@ -21,14 +21,17 @@ RACES = {
     "Mothman-Z": "Zerg",
 }
 V2_NAMES = {f"{name}2": name for name in RACES}
+RUSH_NAMES = tuple(f"{name}R" for name in RACES)
 CHEESE_NAME = "Mothman-ZC"
 RANDOM_CHEESE_NAME = "Mothman-XC"
 CHEESE_PROFILE = "zvp-12pool-ling-flood"
 AUTO_PROFILE = "auto"
+RUSH_PROFILE = "rush-goal"
 STRATEGY = {
     None: "Native matchplay. Racket v1, v2, and cheese strategies are not included.",
     CHEESE_PROFILE: "Experimental native 12 Pool. The chosen opening runs without matchup selection.",
     AUTO_PROFILE: "Experimental matchup selection. Use native 12 Pool in ZvP and standard play otherwise.",
+    RUSH_PROFILE: "Native rush opening for the race played.",
 }
 # Active v1 and v2 slots in .github/workflows/deploy-aiarena.yml.
 LADDER_NAMES = {
@@ -115,6 +118,8 @@ def load_profile(source, *, name=None, cheese_profile=None):
                 "native v2 profile sources require their matching explicit name"
             )
         valid_names = {source_name, f"{base}2"}
+        if source_name in RACES:
+            valid_names.add(f"{source_name}R")
         if source_name == "Mothman-Z":
             valid_names.add(CHEESE_NAME)
         if source_name == "Mothman-X" and cheese_profile == AUTO_PROFILE:
@@ -294,12 +299,13 @@ def build_archive(
     expand=False,
     support_tech=False,
     wait_for_support=False,
+    rush_goal=False,
     cheese_profile=None,
     ladder_bot_id=None,
 ):
     if any(
         type(enabled) is not bool
-        for enabled in (gas, expand, support_tech, wait_for_support)
+        for enabled in (gas, expand, support_tech, wait_for_support, rush_goal)
     ):
         raise ValueError("native archive policy flags must be booleans")
     if support_tech and not gas:
@@ -316,6 +322,15 @@ def build_archive(
             profile_source = LADDER_SOURCE / f"{V2_NAMES.get(name, name)}.zip"
     if profile_source is None:
         raise ValueError("--profile-source is required without --ladder-bot-id")
+    if name in RUSH_NAMES:
+        if not (rush_goal and gas and expand):
+            raise ValueError(f"{name} requires --rush-goal, --gas, and --expand")
+        if cheese_profile is not None or support_tech or wait_for_support:
+            raise ValueError(
+                f"{name} uses only --rush-goal, --gas, and --expand as policy flags"
+            )
+    elif rush_goal:
+        raise ValueError("--rush-goal requires a matching Mothman rush archive name")
     profile, profile_digest = load_profile(
         profile_source, name=name, cheese_profile=cheese_profile
     )
@@ -331,7 +346,11 @@ def build_archive(
         wait_for_support=wait_for_support,
     )
     cheese = {}
-    if name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
+    if rush_goal:
+        policy = {"rush_goal": True, **policy}
+        cheese_profile = RUSH_PROFILE
+        cheese = {"cheese_mode": True, "cheese_profile": cheese_profile}
+    elif name in (CHEESE_NAME, RANDOM_CHEESE_NAME):
         required_profile = CHEESE_PROFILE if name == CHEESE_NAME else AUTO_PROFILE
         if cheese_profile != required_profile:
             raise ValueError(f"{name} requires --cheese-profile {required_profile}")
@@ -403,8 +422,8 @@ def main():
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument(
         "--name",
-        choices=(*RACES, *V2_NAMES, CHEESE_NAME, RANDOM_CHEESE_NAME),
-        help="archive entry point name, including a same-race v2 alias or experimental ZC/XC",
+        choices=(*RACES, *V2_NAMES, CHEESE_NAME, RANDOM_CHEESE_NAME, *RUSH_NAMES),
+        help="archive entry point name, including same-race v2, cheese, and rush aliases",
     )
     identity.add_argument(
         "--ladder-bot-id", type=int, help="active v1 or v2 AI Arena bot ID"
@@ -416,6 +435,11 @@ def main():
     )
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
+    parser.add_argument(
+        "--rush-goal",
+        action="store_true",
+        help="bake in the native rush opening for the matching rush archive",
+    )
     parser.add_argument(
         "--support-tech",
         action="store_true",
@@ -444,6 +468,7 @@ def main():
                 expand=args.expand,
                 support_tech=args.support_tech,
                 wait_for_support=args.wait_for_support,
+                rush_goal=args.rush_goal,
                 cheese_profile=args.cheese_profile,
                 ladder_bot_id=args.ladder_bot_id,
             )

@@ -22,6 +22,19 @@ pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
     capacity && tech && funded
 }
 
+// A scripted speed timing may wait for minerals after its gas is ready.
+// Normal macro needs live beneficiaries and ranged cover before spending.
+pub fn prioritize_speed(
+    book: bool,
+    gas: bool,
+    minerals: bool,
+    saving: bool,
+    melee: bool,
+    ranged: bool,
+) -> bool {
+    gas && (book || (minerals && !saving && melee && ranged))
+}
+
 pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool {
     finishing && sufficient && !threatened
 }
@@ -70,7 +83,9 @@ pub struct Frame {
     pub(super) battery: Option<super::battery::Support>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
+    pub(super) speed: Option<mothman::world::Upgrade>,
     pub(super) opening: Option<super::pool::Opening>,
+    rush: Option<super::rush::Goal>,
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
@@ -180,6 +195,8 @@ impl Frame {
             shelter: false,
             prefer_army: false,
             opening: None,
+            rush: None,
+            speed: None,
             natural,
             gas,
             research,
@@ -194,6 +211,20 @@ impl Frame {
             sites,
             workers_wanted: mineral_target(world) + gas_workers,
         })
+    }
+
+    pub fn commit_rush(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        goal: super::rush::Goal,
+    ) -> Result<(), &'static str> {
+        self.workers_wanted = self.workers_wanted.min(goal.worker_cap);
+        self.building =
+            ProductionBuilding::observe_goal(world, data, self.tech, goal.production_sites)
+                .ok_or("missing rush production data")?;
+        self.rush = Some(goal);
+        Ok(())
     }
 
     // Only delay departure while a longer-ranged unit is available or
@@ -214,10 +245,7 @@ impl Frame {
     }
 
     fn upgrade_slot(&self, world: &World) -> Option<ProductionSlot> {
-        let opening = self.opening?;
-        if opening.research_pending || opening.speed_done {
-            return None;
-        }
+        self.speed?;
         world
             .allies
             .values()
@@ -320,19 +348,35 @@ impl Frame {
                 && u.progress >= 1.
                 && !u.flying
         });
-        let mut first_due = world.food_cap <= 15 && first.due(world);
+        let mut first_due = world.food_cap <= 15
+            && self.rush.map_or_else(
+                || first.due(world),
+                |goal| world.food_used >= goal.first_supply_at || world.food_used >= world.food_cap,
+            );
+        let pool_supply = self
+            .opening
+            .map(|opening| opening.book.pool_supply)
+            .or_else(|| {
+                self.rush
+                    .filter(|_| self.race == WorkerRace::Zerg)
+                    .map(|goal| goal.first_production_at)
+            });
+        // A pool-first goal commits the pool before Drones or the Overlord.
+        if let Some(pool_supply) = pool_supply
+            && self.sites == 0
+            && !self.building.observed_pending()
+            && has_home
+        {
+            if bank.minerals < self.building.price().minerals {
+                return Ok(None);
+            }
+            return Ok(FirstBuilding::default()
+                .reserve(game, world, data, &self.building, pool_supply, ledger)?
+                .map(|r| PurchasePlan::Building(self.tech, r)));
+        }
         let mut wave_due = false;
         if let Some(opening) = self.opening {
             let book = opening.book;
-            // Commit the pool before training Drones or reserving an Overlord.
-            if self.sites == 0 && !self.building.observed_pending() && has_home {
-                if bank.minerals < self.building.price().minerals {
-                    return Ok(None);
-                }
-                return Ok(FirstBuilding::default()
-                    .reserve(game, world, data, &self.building, book.pool_supply, ledger)?
-                    .map(|r| PurchasePlan::Building(self.tech, r)));
-            }
             first_due = world.food_cap <= 15
                 && (world.food_used >= book.overlord_supply || world.food_used >= world.food_cap);
             wave_due = opening.started < book.first_lings;
@@ -388,11 +432,16 @@ impl Frame {
                 return Ok(None);
             }
         }
-        let trigger = if self.race == WorkerRace::Zerg {
-            14
-        } else {
-            self.tech.trigger_supply()
-        };
+        let trigger = self.rush.map_or_else(
+            || {
+                if self.race == WorkerRace::Zerg {
+                    14
+                } else {
+                    self.tech.trigger_supply()
+                }
+            },
+            |goal| goal.first_production_at,
+        );
         let need_first = self.sites == 0
             && (world.food_used >= trigger
                 || self.workers.workers_including_orders() >= self.workers_wanted);
@@ -517,8 +566,9 @@ impl Frame {
                 }
             }
         }
-        if let Some((ability, price, candidates)) =
-            self.orbital_purchase(world, data, bank, build_natural)
+        if self.rush.is_none()
+            && let Some((ability, price, candidates)) =
+                self.orbital_purchase(world, data, bank, build_natural)
         {
             let purchase = Purchase {
                 price,
@@ -560,14 +610,22 @@ impl Frame {
             }
             // No safe construction this frame. Keep producing from surviving sites.
         }
-        if let Some(o) = self.opening
-            && world.food_used >= o.book.speed_supply
+        if let Some(speed) = self.speed
             && let Some(slot) = self.upgrade_slot(world)
-            && bank.gas >= o.speed.gas
+            && prioritize_speed(
+                self.opening.is_some(),
+                bank.gas >= speed.gas,
+                bank.minerals >= speed.minerals,
+                build_natural == super::natural::Action::Save,
+                self.combat.completed_units() > 0,
+                self.advanced
+                    .as_ref()
+                    .is_some_and(|army| army.completed_units() > 0),
+            )
         {
             let price = Resources {
-                minerals: o.speed.minerals,
-                gas: o.speed.gas,
+                minerals: speed.minerals,
+                gas: speed.gas,
                 supply_halves: 0,
             };
             return Ok(ledger
@@ -576,11 +634,12 @@ impl Frame {
                     count: 1,
                     candidates: &[slot],
                     claim: Claim::Producer,
-                    upgrade: Some(UpgradeId(o.speed.id)),
+                    upgrade: Some(UpgradeId(speed.id)),
                 })
-                .map(|r| PurchasePlan::Research(r, o.speed)));
+                .map(|r| PurchasePlan::Research(r, speed)));
         }
-        if let Some(plan) = &self.queen
+        if self.rush.is_none()
+            && let Some(plan) = &self.queen
             && self.opening.is_none_or(|o| {
                 !wave_due
                     && world.food_used >= o.book.queen_supply
@@ -628,7 +687,7 @@ impl Frame {
         if workers_due
             && !hold_worker
             && !can_reinforce
-            && (self.combat.completed_units() > 0
+            && ((self.rush.is_none() && self.combat.completed_units() > 0)
                 || !self.combat.prerequisites_ready()
                 || self.combat.open_slots().next().is_none())
         {
@@ -684,6 +743,26 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn speed_respects_expansion_savings_and_live_army_outside_the_book() {
+        assert!(prioritize_speed(false, true, true, false, true, true));
+        for (gas, minerals, saving, melee, ranged) in [
+            (false, true, false, true, true),
+            (true, false, false, true, true),
+            (true, true, true, true, true),
+            (true, true, false, false, true),
+            (true, true, false, true, false),
+        ] {
+            assert!(!prioritize_speed(
+                false, gas, minerals, saving, melee, ranged
+            ));
+            assert_eq!(
+                prioritize_speed(true, gas, minerals, saving, melee, ranged),
+                gas
+            );
+        }
+    }
 
     #[test]
     fn imminent_supply_requires_a_live_unthreatened_unfinished_nexus() {

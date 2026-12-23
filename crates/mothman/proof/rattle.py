@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/macro_plan.rs",
+        "prioritize_speed",
+        "(book && gas) || (gas && minerals && not saving && melee && ranged)",
+    ),
+    (
         "bin/matchplay/operations/watch.rs",
         "keep_reserve",
         "away && (assembled || assigned) && free && capable",

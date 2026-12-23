@@ -20,6 +20,8 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "rush.rs"]
+mod rush;
 #[path = "scanner.rs"]
 mod scanner;
 #[path = "siege_mode.rs"]
@@ -178,6 +180,7 @@ pub fn play(
         use_gas,
         twelve_pool: fixed_pool,
         auto_opening,
+        rush_goal,
         finish_site,
         guard_expansion,
         early_pair,
@@ -214,6 +217,8 @@ pub fn play(
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
     let mut pool = None;
+    let mut rush = None;
+    let mut speed = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -299,12 +304,18 @@ pub fn play(
                     opponent == Some(mothman::transport::game::Sc2Race::Protoss),
                 )
             {
-                pool = Some(pool::State::new(game.upgrade(66)?));
+                pool = Some(pool::State::new());
             }
+            if own == WorkerRace::Zerg && (use_gas || pool.is_some()) {
+                speed = Some(pool::Speed::new(game.upgrade(66)?));
+            }
+            rush = rush_goal.then(|| rush::State::new(own));
             race = Some(own);
         }
         let race = race.ok_or("missing initial race")?;
         let twelve_pool = pool.is_some();
+        let rush_commit = rush.as_mut().and_then(|state| state.observe(world.tick));
+        let macro_gas = use_gas && rush_commit.is_none();
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
         }
@@ -315,12 +326,18 @@ pub fn play(
                 .or_default() += 1;
         }
         final_score = world.score.clone();
-        if use_gas {
+        if macro_gas {
             mining.observe_gas(&world, race);
         }
         let occupancy = mining.gas_occupancy(&world);
         let mut frame =
-            macro_plan::Frame::observe(&world, &data, race, use_gas, expand, occupancy.hidden)?;
+            macro_plan::Frame::observe(&world, &data, race, macro_gas, expand, occupancy.hidden)?;
+        if let Some(goal) = rush_commit {
+            frame.commit_rush(&world, &data, goal)?;
+        }
+        if rush.is_some() {
+            operations.set_wave(rush_commit.map(|goal| goal.wave(&frame.combat)));
+        }
         frame.shelter = shelter;
         frame.pair_supply = pair_supply && battery_order.is_some() && first_pair.len() < 2;
         if natural_battery && let Some(trace) = study.as_mut() {
@@ -351,9 +368,15 @@ pub fn play(
         } else {
             threats::Threats::default()
         };
+        let research = speed.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
-            frame.opening =
-                state.update(&world, danger, &mut stats, frame.combat.units_per_command());
+            frame.opening = state.update(
+                &world,
+                danger,
+                &mut stats,
+                frame.combat.units_per_command(),
+                research.ok_or("missing pool research data")?,
+            );
             if let Some(cap) = state.worker_cap(&world, &data, stats.first_army.is_some()) {
                 frame.workers_wanted = frame
                     .workers_wanted
@@ -366,8 +389,17 @@ pub fn play(
                 stats.cheese_launch.is_some(),
             );
         }
+        if rush_commit.is_none()
+            && research == Some(pool::Research::Available)
+            && (frame
+                .opening
+                .is_some_and(|o| world.food_used >= o.book.speed_supply)
+                || !twelve_pool)
+        {
+            frame.speed = speed.as_ref().map(|s| s.upgrade);
+        }
         let mut army = frame.combat.completed_tags().to_vec();
-        if support_tech && race != WorkerRace::Zerg {
+        if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
@@ -464,7 +496,7 @@ pub fn play(
             } else {
                 None
             };
-            if expand {
+            if expand && rush_commit.is_none() {
                 planner.observe(
                     &world,
                     census,
@@ -531,7 +563,7 @@ pub fn play(
         if expand {
             mining.propose_expansion(&world, race, &slots, &mut external);
         }
-        if use_gas {
+        if macro_gas {
             mining.propose_with_gas(&world, race, &slots, &mut external);
         } else {
             mining.propose(&world, race, &slots, &mut external);
@@ -626,13 +658,21 @@ pub fn play(
                         result.0,
                     );
                 }
-                if twelve_pool
+                if (twelve_pool || rush_commit.is_some())
                     && result.accepted()
                     && origin.is_some_and(|o| o.source == operations::ARMY)
                     && operations.is_wave_launch(action)
                     && let Action::UnitCommand { tags, .. } = action
                 {
-                    stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
+                    if let Some(state) = rush.as_mut() {
+                        state.launch_accepted(
+                            world.tick,
+                            frame.combat.completed_units(),
+                            tags.len(),
+                        );
+                    } else {
+                        stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
+                    }
                 }
                 if result.accepted()
                     && origin.is_some_and(|o| o.source == SUPPORT)
@@ -718,16 +758,18 @@ pub fn play(
             {
                 planner.accepted(admitted[0].producer.0, world.tick);
             }
-            if let Some(state) = pool.as_mut() {
-                match &receipt {
-                    Admission::Building(mothman::economy::OpeningBuilding::SpawningPool) => {
-                        stats.pool_order.get_or_insert_with(||json!({"tick":world.tick,"food_used":world.food_used,"live_drones":world.allies.values().filter(|u|u.kind==104 && u.health>0. && u.progress>=1.).count()}));
-                    }
-                    Admission::Research(_) => {
-                        state.research_accepted(admitted[0].producer.0, world.tick)
-                    }
-                    _ => {}
-                }
+            if twelve_pool
+                && matches!(
+                    &receipt,
+                    Admission::Building(mothman::economy::OpeningBuilding::SpawningPool)
+                )
+            {
+                stats.pool_order.get_or_insert_with(||json!({"tick":world.tick,"food_used":world.food_used,"live_drones":world.allies.values().filter(|u|u.kind==104 && u.health>0. && u.progress>=1.).count()}));
+            }
+            if let Some(state) = speed.as_mut()
+                && matches!(&receipt, Admission::Research(_))
+            {
+                state.research_accepted(admitted[0].producer.0, world.tick);
             }
             if guard_expansion
                 && advanced_orders < 4
@@ -780,6 +822,9 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     launch.annotate(&mut report);
+    if let Some(state) = rush {
+        report["rush"] = json!(state);
+    }
     if let Some(trace) = books {
         report["book_trace"] = trace.finish();
         if book_gas {

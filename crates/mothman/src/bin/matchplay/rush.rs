@@ -1,0 +1,115 @@
+//! Early mineral-only build goals and the handoff to ordinary macro.
+use mothman::economy::{CombatProduction, WorkerRace};
+use serde::Serialize;
+
+// Three minutes and thirty seconds on the SC2 game clock.
+const DEADLINE: u32 = 4704;
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Goal {
+    pub worker_cap: u32,
+    pub first_supply_at: u32,
+    pub first_production_at: u32,
+    pub production_sites: u32,
+    pub wave_units: u32,
+}
+
+impl Goal {
+    fn for_race(race: WorkerRace) -> Self {
+        let (worker_cap, first_production_at, production_sites, wave_units) = match race {
+            WorkerRace::Terran => (14, 13, 2, 6),
+            WorkerRace::Protoss => (14, 13, 2, 4),
+            WorkerRace::Zerg => (12, 12, 1, 10),
+        };
+        Self {
+            worker_cap,
+            first_supply_at: 13,
+            first_production_at,
+            production_sites,
+            wave_units,
+        }
+    }
+
+    pub fn wave(self, combat: &CombatProduction) -> (u32, u32, u32) {
+        let halves = self.wave_units * combat.price().supply_halves / combat.units_per_command();
+        (combat.kind(), halves, 0)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Exit {
+    Launched {
+        tick: u32,
+        live_units: u32,
+        ordered_units: usize,
+    },
+    TimedOut {
+        tick: u32,
+    },
+}
+
+#[derive(Serialize)]
+pub(super) struct State {
+    goal: Goal,
+    exit: Option<Exit>,
+}
+
+impl State {
+    pub fn new(race: WorkerRace) -> Self {
+        Self {
+            goal: Goal::for_race(race),
+            exit: None,
+        }
+    }
+
+    pub fn observe(&mut self, tick: u32) -> Option<Goal> {
+        if tick >= DEADLINE && self.exit.is_none() {
+            self.exit = Some(Exit::TimedOut { tick });
+        }
+        self.exit.is_none().then_some(self.goal)
+    }
+
+    pub fn launch_accepted(&mut self, tick: u32, live_units: u32, ordered_units: usize) {
+        if self.exit.is_none() {
+            self.exit = Some(Exit::Launched {
+                tick,
+                live_units,
+                ordered_units,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_start_releases_only_on_an_accepted_launch_or_deadline() {
+        for (race, wave_units) in [
+            (WorkerRace::Terran, 6),
+            (WorkerRace::Protoss, 4),
+            (WorkerRace::Zerg, 10),
+        ] {
+            let mut rush = State::new(race);
+            assert_eq!(rush.observe(0).unwrap().wave_units, wave_units);
+            assert!(rush.observe(DEADLINE - 4).is_some());
+            rush.launch_accepted(DEADLINE - 4, wave_units, 1);
+            assert!(rush.observe(DEADLINE).is_none());
+            assert_eq!(
+                rush.exit,
+                Some(Exit::Launched {
+                    tick: DEADLINE - 4,
+                    live_units: wave_units,
+                    ordered_units: 1,
+                })
+            );
+
+            let mut interrupted = State::new(race);
+            assert!(interrupted.observe(DEADLINE).is_none());
+            interrupted.launch_accepted(DEADLINE + 4, wave_units, 1);
+            assert_eq!(interrupted.exit, Some(Exit::TimedOut { tick: DEADLINE }));
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! State of the optional ZvP 12 Pool opening. Only the frame ledger can spend.
+//! Spawning Pool research and the optional ZvP 12 Pool opening. Only the frame ledger can spend.
 use super::{Stats, threats::Threats};
 use mothman::world::{Upgrade, World};
 use serde::{Deserialize, Serialize};
@@ -41,17 +41,12 @@ pub enum Exit {
 #[derive(Clone, Copy)]
 pub struct Opening {
     pub book: Book,
-    pub speed: Upgrade,
     pub started: u32,
-    pub research_pending: bool,
-    pub speed_done: bool,
 }
 
 pub struct State {
     book: Book,
-    speed: Upgrade,
     pub exit: Option<(u32, Exit)>,
-    pending: Option<(u64, u32)>,
     structures: mothman::owm::EnemyStructureHistory,
     pub release: Option<u32>,
 }
@@ -70,13 +65,70 @@ pub fn release_cap(tick: u32, deadline: u32, pivot: u32, expanded: bool, started
     tick >= deadline || (expanded && started && tick >= pivot)
 }
 
+// Both openings use the same observation and retry rules. A command
+// receipt alone cannot satisfy the 12 Pool transition.
+pub struct Speed {
+    pub upgrade: Upgrade,
+    pending: Option<(u64, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Research {
+    Available,
+    Pending,
+    Started,
+    Complete,
+}
+
+impl Speed {
+    pub fn new(upgrade: Upgrade) -> Self {
+        Self {
+            upgrade,
+            pending: None,
+        }
+    }
+
+    pub fn research_accepted(&mut self, producer: u64, tick: u32) {
+        self.pending = Some((producer, tick));
+    }
+
+    pub fn observe(&mut self, w: &World, stats: &mut Stats) -> Research {
+        if w.upgrades.contains(&self.upgrade.id) {
+            stats.speed_complete.get_or_insert(w.tick);
+            self.pending = None;
+            return Research::Complete;
+        }
+        let researching = w
+            .allies
+            .values()
+            .any(|u| u.kind == 89 && u.orders.iter().any(|o| o.ability == self.upgrade.ability));
+        // Hold a receipt until the next observation catches up. A destroyed pool,
+        // interrupted research or an explicit failure must allow another attempt.
+        if let Some((tag, tick)) = self.pending
+            && (w.tick > tick.saturating_add(4)
+                || w.dead_units.contains(&tag)
+                || w.action_errors.iter().any(|e| {
+                    e.unit_tag == Some(tag) && e.ability == Some(self.upgrade.ability.into())
+                }))
+        {
+            self.pending = None;
+        }
+        if researching {
+            self.pending = None;
+            Research::Started
+        } else if self.pending.is_some() {
+            Research::Pending
+        } else {
+            Research::Available
+        }
+    }
+}
+
 impl State {
-    pub fn new(speed: Upgrade) -> Self {
+    pub fn new() -> Self {
         Self {
             book: Book::load(),
-            speed,
             exit: None,
-            pending: None,
             structures: Default::default(),
             release: None,
         }
@@ -112,21 +164,14 @@ impl State {
         Some(self.book.worker_cap)
     }
 
-    pub fn research_accepted(&mut self, producer: u64, tick: u32) {
-        self.pending = Some((producer, tick));
-    }
-
     pub fn update(
         &mut self,
         w: &World,
         threats: Threats,
         stats: &mut Stats,
         pair: u32,
+        research: Research,
     ) -> Option<Opening> {
-        let speed_done = w.upgrades.contains(&self.speed.id);
-        if speed_done {
-            stats.speed_complete.get_or_insert(w.tick);
-        }
         if self.exit.is_some() {
             return None;
         }
@@ -134,21 +179,6 @@ impl State {
         let unsafe_now = threats.unsafe_natural && w.tick >= book.unsafe_tick;
         let late_rush = threats.rush && w.tick >= book.rush_tick;
         let started = stats.army_by_kind.get(&105).copied().unwrap_or(0) * pair;
-        let researching = w
-            .allies
-            .values()
-            .any(|u| u.kind == 89 && u.orders.iter().any(|o| o.ability == self.speed.ability));
-        // Hold a receipt until the next observation catches up. A destroyed pool,
-        // interrupted research or an explicit failure must allow another attempt.
-        if let Some((tag, tick)) = self.pending
-            && (w.tick > tick.saturating_add(4)
-                || w.dead_units.contains(&tag)
-                || w.action_errors.iter().any(|e| {
-                    e.unit_tag == Some(tag) && e.ability == Some(self.speed.ability.into())
-                }))
-        {
-            self.pending = None;
-        }
         let reason = if must_defend(threats.workers, threats.cannons, unsafe_now, late_rush) {
             Some(if threats.workers {
                 Exit::WorkerRush
@@ -162,7 +192,7 @@ impl State {
         } else if w.tick >= book.fallback_tick {
             Some(Exit::Timeout)
         } else if started >= book.total_lings
-            && (researching || speed_done)
+            && matches!(research, Research::Started | Research::Complete)
             && stats.queens_ordered > 0
             && stats.expansion_order.is_some()
         {
@@ -174,13 +204,7 @@ impl State {
             self.exit = Some((w.tick, reason));
             return None;
         }
-        Some(Opening {
-            book,
-            speed: self.speed,
-            started,
-            research_pending: researching || self.pending.is_some(),
-            speed_done,
-        })
+        Some(Opening { book, started })
     }
     pub fn configure(
         &self,
@@ -223,7 +247,7 @@ mod tests {
         assert!(!release_cap(8063, 8064, 4480, false, true));
         assert!(release_cap(4480, 8064, 4480, true, true));
         assert!(release_cap(8064, 8064, 4480, false, false));
-        let mut s = state();
+        let mut s = State::new();
         s.exit = Some((4100, Exit::Complete));
         let mut w = World {
             tick: 4104,
@@ -252,8 +276,8 @@ mod tests {
         );
     }
 
-    fn state() -> State {
-        State::new(Upgrade {
+    fn speed() -> Speed {
+        Speed::new(Upgrade {
             id: 66,
             ability: 1253,
             minerals: 100,
@@ -298,42 +322,83 @@ mod tests {
             ),
             (b.fallback_tick, Threats::default(), Exit::Timeout),
         ] {
-            let mut s = state();
+            let mut s = State::new();
             let mut stats = Stats::default();
             let mut w = World::default();
             if t > 0 {
                 w.tick = t - 1;
-                assert!(s.update(&w, threat, &mut stats, 2).is_some());
+                assert!(
+                    s.update(&w, threat, &mut stats, 2, Research::Available)
+                        .is_some()
+                );
             }
             w.tick = t;
-            assert!(s.update(&w, threat, &mut stats, 2).is_none());
+            assert!(
+                s.update(&w, threat, &mut stats, 2, Research::Available)
+                    .is_none()
+            );
             assert_eq!(s.exit, Some((t, why)));
             w.tick += 4;
-            assert!(s.update(&w, Threats::default(), &mut stats, 2).is_none());
+            assert!(
+                s.update(&w, Threats::default(), &mut stats, 2, Research::Available)
+                    .is_none()
+            );
         }
     }
     #[test]
     fn pair_receipts_do_not_claim_a_live_army_or_completed_research() {
-        let mut s = state();
+        let mut s = State::new();
         let mut stats = Stats::default();
         let mut w = World::default();
         stats.army_by_kind.insert(105, 5);
-        s.research_accepted(7, 0);
+        let mut speed = speed();
+        speed.research_accepted(7, 0);
         w.tick = 4;
-        let o = s.update(&w, Threats::default(), &mut stats, 2).unwrap();
+        let status = speed.observe(&w, &mut stats);
+        assert_eq!(status, Research::Pending);
+        let o = s
+            .update(&w, Threats::default(), &mut stats, 2, status)
+            .unwrap();
         assert_eq!(o.started, 10);
-        assert!(o.research_pending && !o.speed_done);
         w.tick = 8;
-        assert!(
-            !s.update(&w, Threats::default(), &mut stats, 2)
-                .unwrap()
-                .research_pending
-        );
+        assert_eq!(speed.observe(&w, &mut stats), Research::Available);
         w.upgrades.push(66);
-        assert!(
-            s.update(&w, Threats::default(), &mut stats, 2)
-                .unwrap()
-                .speed_done
+        assert_eq!(speed.observe(&w, &mut stats), Research::Complete);
+        assert_eq!(stats.speed_complete, Some(8));
+    }
+
+    #[test]
+    fn all_pools_share_one_upgrade_and_interruption_allows_retry() {
+        use mothman::world::{Order, Unit};
+        let mut w = World::default();
+        let mut stats = Stats::default();
+        let mut speed = speed();
+        w.allies.insert(
+            7,
+            Unit {
+                kind: 89,
+                tag: 7,
+                orders: vec![Order {
+                    ability: speed.upgrade.ability,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
         );
+        w.allies.insert(
+            8,
+            Unit {
+                kind: 89,
+                tag: 8,
+                ..Default::default()
+            },
+        );
+        assert_eq!(speed.observe(&w, &mut stats), Research::Started);
+        w.allies.remove(&7);
+        assert_eq!(speed.observe(&w, &mut stats), Research::Available);
+        speed.research_accepted(8, 0);
+        w.dead_units.push(8);
+        assert_eq!(speed.observe(&w, &mut stats), Research::Available);
+        assert!(stats.speed_complete.is_none());
     }
 }

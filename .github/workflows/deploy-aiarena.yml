@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       native_action:
-        description: "Use deploy-v1, rollback-v1 or a single v1 ID such as deploy-1458. Overrides other inputs."
+        description: "Choose register-rush, deploy-v1, rollback-v1 or a single v1 ID such as deploy-1458. Overrides other inputs."
         required: false
         default: ""
       bots:
@@ -48,7 +48,7 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Check v1 packages and rollbacks without credentials
+      - name: Check native packages without credentials
         if: inputs.native_action != ''
         env:
           NATIVE_ACTION: ${{ inputs.native_action }}
@@ -58,7 +58,11 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends racket
           fi
-          python3 -B -m tools.native_deploy "$NATIVE_ACTION"
+          if [ "$NATIVE_ACTION" = register-rush ]; then
+            python3 -B -m tools.native_register --check
+          else
+            python3 -B -m tools.native_deploy "$NATIVE_ACTION"
+          fi
 
       - name: Upload v1 + v2 + vc BotZips, Activate Competition #38, and Request Matches
         env:
@@ -313,6 +317,10 @@ jobs:
           if action:
               if event_name != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main":
                   raise RuntimeError("Expected a native v1 dispatch on main")
+
+              if action == "register-rush":
+                  subprocess.run([sys.executable, "-B", "-m", "tools.native_register"], check=True)
+                  sys.exit(0)
 
               def upload_once(bot_id, path):
                   # An interrupted PATCH can still succeed. The roster readback
