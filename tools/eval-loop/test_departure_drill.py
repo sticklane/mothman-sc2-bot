@@ -10,10 +10,11 @@ import departure_drill as drill
 class MatchedDrill(unittest.TestCase):
     def test_layouts_and_wave_clock(self):
         cases = json.loads(drill.CASES.read_text())
-        self.assertEqual(len(cases), 14)
+        self.assertEqual(len(cases), 16)
         for side in ("nw", "se"):
             self.assertTrue(cases["crossfire-" + side]["waves"][-1]["home"])
             self.assertEqual(cases["factory-" + side]["race"], "Terran")
+            self.assertEqual(cases["pursuit-" + side]["opponent"], "Zerg")
         for name, case in cases.items():
             waves = case["waves"]
             self.assertTrue(waves)
@@ -52,3 +53,52 @@ class MatchedDrill(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "spawn"):
                 drill.pair("siege", root, root / "wrong", "screen-nw", [1, 2, 3])
             compare.assert_called_once()
+
+    @patch("departure_drill.resolve_map", return_value="map")
+    @patch("departure_drill.run_match")
+    @patch("departure_drill.compare_builds", return_value={})
+    def test_build_pair_fixes_policy_and_uses_the_true_opponent(self, compare, run, _):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            run.return_value = {"siege": {"anchor": [142.5, 33.5]}}
+            drill.pair(
+                "after",
+                root,
+                root / "pair",
+                "pursuit-se",
+                [1, 2, 3],
+                baseline_binary="before",
+            )
+            a, b = run.call_args_list
+            self.assertEqual((a.args[0], b.args[0]), ("before", "after"))
+            self.assertEqual(a.args[1:], b.args[1:])
+            self.assertEqual((a.args[2], a.args[5]), ("Protoss", "Zerg"))
+            self.assertTrue(
+                a.kwargs["wait_for_support"] and b.kwargs["wait_for_support"]
+            )
+            compare.assert_called_once()
+            run.reset_mock()
+            drill.pair(
+                "after",
+                root,
+                root / "early",
+                "pursuit-se",
+                [1, 2, 3],
+                baseline_binary="before",
+                loop_limit=11000,
+                last_wave_offset=-224,
+            )
+            for call in run.call_args_list:
+                self.assertEqual(call.args[-1], 11000)
+                self.assertEqual(call.kwargs["waves"][-1]["tick"], 5528)
+            for shift in (-600, 1, 3200):
+                with self.assertRaisesRegex(ValueError, "wave timing"):
+                    drill.pair(
+                        "after",
+                        root,
+                        root / "bad",
+                        "pursuit-se",
+                        [1, 2, 3],
+                        baseline_binary="before",
+                        last_wave_offset=shift,
+                    )

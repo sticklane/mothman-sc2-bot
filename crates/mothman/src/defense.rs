@@ -851,6 +851,13 @@ fn targetable(enemy: &Unit) -> bool {
     !matches!(enemy.kind, 733 | 801 | 824 | 830 | 2588)
 }
 
+/// Estimate survival against the current visible ground volley.
+pub fn survives_volley(world: &World, data: &UnitData, unit: &Unit) -> bool {
+    !unit.flying
+        && visible_volley(world, data, unit)
+            .is_some_and(|damage| damage < f64::from(unit.health + unit.shield))
+}
+
 // Conservatively ignore friendly armor. Enemy upgrades are unknown.
 fn visible_volley(world: &World, data: &UnitData, unit: &Unit) -> Option<f64> {
     let victim = data.units.get(&unit.kind)?;
@@ -920,8 +927,7 @@ fn crossing_to_cover(world: &World, data: &UnitData, unit: &Unit) -> bool {
         return false;
     };
     let gap = distance_sq(xy(unit), xy(battery));
-    let survives =
-        visible_volley(world, data, unit).is_some_and(|d| d < f64::from(unit.health + unit.shield));
+    let survives = survives_volley(world, data, unit);
     keep_crossing(
         battery.energy > 0.,
         gap > BEAM.powi(2) && gap <= (2. * BEAM).powi(2),

@@ -18,6 +18,8 @@ mod cohesion;
 mod guard;
 #[path = "operations/objective.rs"]
 pub(super) mod objective;
+#[path = "operations/retreat.rs"]
+mod retreat;
 
 use cohesion::Cohesion;
 
@@ -64,6 +66,7 @@ pub struct Operations {
     structures: BTreeMap<u64, Structure>,
     objective: Option<Point>,
     visited: Vec<Point>,
+    retreat: retreat::Retreat,
     cohesion: Option<Cohesion>,
 }
 
@@ -142,6 +145,8 @@ impl Operations {
             }
             for tag in tags {
                 self.outbound.remove(tag);
+                self.retreat
+                    .record(*tag, army && !queue && *ability == ATTACK);
                 if self.escort_battery {
                     self.crossing.remove(tag);
                     if army
@@ -311,6 +316,7 @@ impl Operations {
         army: &[u64],
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
+        let lost = self.retreat.observe_deaths(world);
         self.proposed = None;
         self.escort_goals.clear();
         self.assembled.clear();
@@ -501,6 +507,15 @@ impl Operations {
         if let Some(cohesion) = &mut self.cohesion {
             cohesion.plan(&force, data, map, &visible, goal, external);
         } else {
+            if self.wave.is_none() && !self.wave_aborted {
+                self.retreat.observe_defenders(&visible, data);
+                for site in lost {
+                    if let Some(order) = self.retreat.plan(world, data, map, &force, &visible, site)
+                    {
+                        external.push(order);
+                    }
+                }
+            }
             let tags = force
                 .into_iter()
                 .filter(|unit| {

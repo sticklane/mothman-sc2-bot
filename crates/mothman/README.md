@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-seven current Rust functions whose syntax is shared with Rattle
+extracts forty-eight current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -236,6 +236,9 @@ The caller checks job ownership, cargo, progress and actual prices.
 The Pulsar Beam contract requires funding, a reachable target, an
 inactive beam and an Oracle free of incompatible orders. The caller
 reads these conditions from the current observation.
+The withdrawal contract checks that the force expects a loss, has no
+immediate shot or nearby cover and has a survivor able to escape under
+the speed and damage estimates.
 A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
@@ -1017,6 +1020,50 @@ Both subtract our losses from enemy losses and list unpriced units.
 A positive delta favors the trial. Compare worker deaths, expansion
 time and absolute results too. Repeated runs of one start and defense
 count as one distinct situation.
+
+### Check the next fight after a defender dies
+
+In an ordinary assault the operations controller remembers visible armed
+defenders for one observation. A confirmed death lets the nearby ground
+group reconsider the attack. It can move back toward the nearest owned
+base if it faces a losing exchange, has no immediate shot or nearby
+surviving support, and at least one member is expected to survive a
+volley. Each withdrawing unit must match or exceed the visible pursuers'
+base speeds. Terrain, creep, upgrades and temporary speed effects can
+change the actual outcome. The controller checks the destination against
+visible weapon ranges. It does not predict safety along the entire path.
+
+Only a previously accepted army attack can be interrupted. A subsequent
+accepted queue, move or order from another controller relinquishes that
+permission. SC2 can show an additional order during target acquisition
+even after an unqueued attack. The scheduler still prioritizes immediate
+combat and hazard avoidance. Regrouping ends when normal control resumes.
+
+Compare two frozen siege binaries from the same map and start. Put each
+in its own directory under the arena, then use a fresh output folder.
+
+```bash
+python3 -B tools/eval-loop/departure_drill.py "$RUN/after/siege" pursuit-nw \
+    "$RUN/pursuit" --baseline-binary "$RUN/before/siege" --arena-dir "$ARENA" \
+    --caps 540 260 900 --loop-limit 10800
+python3 -B tools/eval-loop/breakoff_review.py \
+    "$RUN/pursuit/baseline.json" "$RUN/pursuit/trial.json" --window 448
+```
+
+With `--baseline-binary`, both arms wait for support. The PvZ pursuit
+cases put Zerglings outside Queens and reinforce with Roaches. Reverse
+the spawn and shift the last wave by 224 loops in either direction with
+`--last-wave-offset`. Repeat the two Stalker waves in `reinforced`, the
+late Immortals and the simultaneous home raids in `crossfire`.
+
+The comparison checks settings, observation and command history up to
+the changed order, plus replay hashes, starting bases and deaths through
+that loop. It reports which affected tags are still observed 224 loops
+later by default. If either game ends early, the shorter game bounds the
+survival check and trade comparison. Each result keeps its own end time.
+Check both outcomes and the next exchange before treating a temporary
+improvement as evidence for the change. A missing tag could be loaded
+into a transport. Only the replay death list counts as a casualty.
 
 ### Rehearse an independent v1 change
 

@@ -625,7 +625,7 @@ pub fn play(
                 if boost_pair && result.accepted() {
                     chrono.accepted(world.tick, action);
                 }
-                if (recall || twelve_pool || escort_battery) && result.accepted() {
+                if result.accepted() {
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
                 if !result.accepted() {
