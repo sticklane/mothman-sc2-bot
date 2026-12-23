@@ -48,3 +48,32 @@ def push_targets(specs, before):
     cohorts = select(Path.cwd(), prior_packages(before), changed)
     targets = [s for s in specs if s[3] in changed and s[2] in cohorts]
     return sorted(targets, key=lambda s: s[2] == "v1")
+
+
+def comparison_targets(specs, selector, ref, root):
+    """Use a pinned Racket build for a manual side-by-side trial only."""
+    from tools.arena_policy import versions
+    from tools.native_deploy import ROSTER, require_racket_source
+
+    folder = root / "comparison"
+    if ref != "refs/heads/main" or selector != "comparison-" + versions(folder):
+        raise ValueError("Select the staged comparison build on main")
+    expected = {
+        (ROSTER[base + suffix], base + suffix, cohort, base)
+        for base in ("Mothman-Z", "Mothman-T", "Mothman-P", "Mothman-X")
+        for suffix, cohort in (("2", "v2"), ("C", "vc"))
+    }
+    selected = []
+    for bot_id, name, group, _, base in specs:
+        if group not in ("v2", "vc"):
+            continue
+        key = bot_id, name, group, base
+        if key not in expected:
+            raise ValueError("Unexpected comparison target")
+        expected.remove(key)
+        archive = folder / "ladder" / (base + ".zip")
+        require_racket_source(archive)
+        selected.append((bot_id, name, group, str(archive), base))
+    if expected:
+        raise ValueError("Expected all eight Racket comparison entries")
+    return selected
