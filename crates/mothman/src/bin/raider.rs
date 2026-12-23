@@ -1,4 +1,4 @@
-//! Scripted local guest for Reaper raids and simultaneous Liberator drills.
+//! Scripted local guest for Reaper raids, Liberator drills and entrenched fronts.
 #[path = "matchplay/ladder.rs"]
 mod ladder;
 
@@ -16,6 +16,7 @@ use std::{
 };
 
 const REAPER: u32 = 49;
+const BURROWED_LURKER: u32 = 503;
 const ATTACK: u32 = 23;
 const STUDY_START: u32 = 4;
 
@@ -27,6 +28,7 @@ struct Raid {
     waves: Vec<Wave>,
     focus: bool,
     zone: Option<Zone>,
+    front: Option<Vec<Wave>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,14 +81,65 @@ struct Wave {
     ally: bool,
 }
 
+impl Wave {
+    fn valid(&self, limit: u32) -> bool {
+        (1..=64).contains(&self.count)
+            && (STUDY_START..limit).contains(&self.tick)
+            && self.tick.is_multiple_of(4)
+            && self.dx.is_finite()
+            && self.dy.is_finite()
+    }
+
+    fn front_kind(&self) -> bool {
+        if self.ally {
+            matches!(self.kind, 107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33)
+        } else {
+            is_front_defender(self.kind)
+        }
+    }
+
+    fn spawn(&self, home: [f32; 2], guest: u32) -> Spawn {
+        Spawn {
+            kind: self.kind,
+            owner: if self.ally { 3 - guest } else { guest },
+            x: home[0] + self.dx,
+            y: home[1] + self.dy,
+            count: self.count,
+        }
+    }
+}
+
+fn is_front_defender(kind: u32) -> bool {
+    matches!(kind, BURROWED_LURKER | 107 | 105)
+}
+
 impl Raid {
-    fn validate(&self, limit: u32) -> Result<(), &'static str> {
+    fn validate(&self, limit: u32, race: &str) -> Result<(), &'static str> {
         if self.home == self.natural
             || !self
                 .home
                 .into_iter()
                 .chain(self.natural)
                 .all(f32::is_finite)
+        {
+            return Err("invalid raid anchors");
+        }
+        if let Some(front) = &self.front {
+            if race != "Zerg"
+                || self.focus
+                || self.zone.is_some()
+                || !self.waves.is_empty()
+                || !(1..=64).contains(&front.len())
+                || front
+                    .iter()
+                    .any(|wave| !wave.front_kind() || !wave.valid(limit))
+                || front.iter().map(|wave| wave.count).sum::<u32>() > 256
+            {
+                return Err("invalid entrenched front specification");
+            }
+            return Ok(());
+        }
+        if race != "Terran"
             || (self.waves.is_empty() && self.zone.is_none())
             || self.zone.as_ref().is_some_and(|z| {
                 z.sentries.is_some_and(|n| n > 3)
@@ -102,15 +155,10 @@ impl Raid {
                         .any(|x| !x.is_finite())
             })
             || self.waves.len() > 64
-            || self.waves.iter().any(|wave| {
-                wave.ally
-                    || wave.kind != REAPER
-                    || !(1..=64).contains(&wave.count)
-                    || !(STUDY_START..limit).contains(&wave.tick)
-                    || !wave.tick.is_multiple_of(4)
-                    || !wave.dx.is_finite()
-                    || !wave.dy.is_finite()
-            })
+            || self
+                .waves
+                .iter()
+                .any(|wave| wave.ally || wave.kind != REAPER || !wave.valid(limit))
             || self.waves.iter().map(|wave| wave.count).sum::<u32>() > 256
         {
             return Err("invalid Reaper raid specification");
@@ -119,12 +167,23 @@ impl Raid {
     }
 
     fn validate_map(&self, map: &MapInfo, world: &World) -> Result<(), &'static str> {
-        let mut halls = world.allies.values().filter(|unit| unit.kind == 18);
-        let home = halls
-            .next()
-            .ok_or("guest lacks an initial Command Center")?;
+        let (hall, missing, extra) = if self.front.is_some() {
+            (
+                86,
+                "guest lacks an initial Hatchery",
+                "guest must start with one Hatchery",
+            )
+        } else {
+            (
+                18,
+                "guest lacks an initial Command Center",
+                "guest must start with one Command Center",
+            )
+        };
+        let mut halls = world.allies.values().filter(|unit| unit.kind == hall);
+        let home = halls.next().ok_or(missing)?;
         if halls.next().is_some() {
-            return Err("guest must start with one Command Center");
+            return Err(extra);
         }
         let mut starts = map
             .start_locations
@@ -151,13 +210,17 @@ impl Raid {
                 .as_ref()
                 .is_some_and(|z| !inside(z.aircraft) || !inside(z.target) || !inside(z.tanks))
             || self
-                .waves
+                .spawn_waves()
                 .iter()
                 .any(|wave| !inside([self.home[0] + wave.dx, self.home[1] + wave.dy]))
         {
             return Err("raid destination or spawn outside map");
         }
         Ok(())
+    }
+
+    fn spawn_waves(&self) -> &[Wave] {
+        self.front.as_deref().unwrap_or(&self.waves)
     }
 
     fn target(&self, actor: &Unit, world: &World, range: f32) -> Option<Target> {
@@ -197,12 +260,16 @@ struct Stats {
     issued: usize,
     observed: usize,
     observed_deaths: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    front_spawned: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    burrowed_frames: Option<u32>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let opts = ladder::parse(&args)?;
-    if opts.race != "Terran"
+    if !matches!(opts.race.as_str(), "Terran" | "Zerg")
         || opts.host.is_some()
         || !opts.gas
         || opts.support_tech
@@ -226,25 +293,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         || opts.study_start != Some(STUDY_START)
         || !args.iter().any(|arg| arg == "--loop-limit")
     {
-        return Err(
-            "expected a local Terran raid guest with gas, expansion and study from loop 4".into(),
-        );
+        return Err("expected a local raid guest with gas, expansion and study from loop 4".into());
     }
     let raid: Raid = serde_json::from_reader(File::open("/raid.json")?)?;
-    raid.validate(opts.limit)?;
+    raid.validate(opts.limit, &opts.race)?;
+    let front = raid.front.is_some();
     let mut game = LocalGame::join_ladder(opts.port, opts.start_port, &opts.race)?;
     let player = game.player_id();
     if !matches!(player, 1 | 2) {
         return Err("invalid guest player ID".into());
     }
     let (map, data) = game.load()?;
-    let reaper = data.units.get(&REAPER).ok_or("missing Reaper game data")?;
-    if reaper.structure || !reaper.ground_range.is_finite() || reaper.ground_range <= 0. {
-        return Err("invalid Reaper ground weapon".into());
-    }
+    let reaper_range = if front {
+        None
+    } else {
+        let reaper = data.units.get(&REAPER).ok_or("missing Reaper game data")?;
+        if reaper.structure || !reaper.ground_range.is_finite() || reaper.ground_range <= 0. {
+            return Err("invalid Reaper ground weapon".into());
+        }
+        Some(reaper.ground_range)
+    };
     let mut expected = 0u32;
     let mut stats = Stats {
         focus: raid.focus,
+        front_spawned: front.then_some(0),
+        burrowed_frames: front.then_some(0),
         ..Stats::default()
     };
     let mut seen = BTreeSet::new();
@@ -278,33 +351,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if world.tick == 0 {
             raid.validate_map(&map, &world)?;
-            // Keep the otherwise passive guest alive through the last wave.
-            // Siege mode prevents these defenders from joining the raid.
-            let cc = world.allies.values().find(|u| u.kind == 18).unwrap();
-            stats.sentries = raid
-                .zone
-                .as_ref()
-                .and_then(|zone| zone.sentries)
-                .unwrap_or(3);
-            if stats.sentries > 0 {
-                game.spawn(&[Spawn {
-                    kind: 32,
-                    owner: player,
-                    x: cc.x,
-                    y: cc.y,
-                    count: stats.sentries,
-                }])?;
+        }
+        if !front {
+            if world.tick == 0 {
+                // Keep the otherwise passive guest alive through the last wave.
+                // Siege mode prevents these defenders from joining the raid.
+                let cc = world.allies.values().find(|u| u.kind == 18).unwrap();
+                stats.sentries = raid
+                    .zone
+                    .as_ref()
+                    .and_then(|zone| zone.sentries)
+                    .unwrap_or(3);
+                if stats.sentries > 0 {
+                    game.spawn(&[Spawn {
+                        kind: 32,
+                        owner: player,
+                        x: cc.x,
+                        y: cc.y,
+                        count: stats.sentries,
+                    }])?;
+                }
+            } else if world.tick == 4
+                && world.allies.values().filter(|u| u.kind == 32).count() != stats.sentries as usize
+            {
+                return Err("missing guest base defenders".into());
             }
-        } else if world.tick == 4
-            && world.allies.values().filter(|u| u.kind == 32).count() != stats.sentries as usize
-        {
-            return Err("missing guest base defenders".into());
         }
         let mut actors: Vec<_> = world
             .allies
             .values()
-            .filter(|unit| unit.kind == REAPER)
+            .filter(|unit| {
+                if front {
+                    is_front_defender(unit.kind)
+                } else {
+                    unit.kind == REAPER
+                }
+            })
             .collect();
+        if let Some(frames) = stats.burrowed_frames.as_mut()
+            && actors.iter().any(|unit| unit.kind == BURROWED_LURKER)
+        {
+            *frames += 1;
+        }
         actors.sort_unstable_by_key(|unit| unit.tag);
         seen.extend(actors.iter().map(|unit| unit.tag));
         dead.extend(
@@ -316,9 +404,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         if seen.len() != stats.spawned as usize {
             return Err(format!(
-                "observed {} of {} spawned guest Reapers at loop {}",
+                "observed {} of {} spawned guest {} at loop {}",
                 seen.len(),
                 stats.spawned,
+                if front { "defenders" } else { "Reapers" },
                 world.tick
             )
             .into());
@@ -327,21 +416,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             break ("Limit".to_owned(), world.tick);
         }
         let spawns: Vec<_> = raid
-            .waves
+            .spawn_waves()
             .iter()
             .filter(|wave| wave.tick == world.tick)
-            .map(|wave| Spawn {
-                kind: wave.kind,
-                owner: player,
-                x: raid.home[0] + wave.dx,
-                y: raid.home[1] + wave.dy,
-                count: wave.count,
-            })
+            .map(|wave| wave.spawn(raid.home, player))
             .collect();
         if !spawns.is_empty() {
             game.spawn(&spawns)?;
-            stats.spawned += spawns.iter().map(|spawn| spawn.count).sum::<u32>();
+            stats.spawned += spawns
+                .iter()
+                .filter(|spawn| spawn.owner == player)
+                .map(|spawn| spawn.count)
+                .sum::<u32>();
+            if let Some(total) = stats.front_spawned.as_mut() {
+                *total += spawns.iter().map(|spawn| spawn.count).sum::<u32>();
+            }
         }
+        let Some(reaper_range) = reaper_range else {
+            game.advance(4)?;
+            expected += 4;
+            continue;
+        };
         let mut actions = Vec::new();
         let mut commands = Vec::new();
         if let Some(zone) = &raid.zone {
@@ -383,7 +478,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if actor.health <= 0. {
                 continue;
             }
-            let Some(target) = raid.target(actor, &world, reaper.ground_range) else {
+            let Some(target) = raid.target(actor, &world, reaper_range) else {
                 continue;
             };
             if ordered.get(&actor.tag) == Some(&target)
@@ -417,7 +512,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     stats.observed = seen.len();
     stats.observed_deaths = dead.len();
-    if stats.spawned != raid.waves.iter().map(|wave| wave.count).sum::<u32>()
+    let planned = raid.spawn_waves();
+    if stats.spawned
+        != planned
+            .iter()
+            .filter(|wave| !wave.ally)
+            .map(|wave| wave.count)
+            .sum::<u32>()
+        || stats
+            .front_spawned
+            .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
@@ -450,6 +554,7 @@ mod tests {
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
             zone: None,
+            front: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![Wave {
@@ -462,18 +567,73 @@ mod tests {
             }],
             focus: false,
         };
-        assert!(raid.validate(12).is_ok());
-        assert!(raid.validate(8).is_err());
+        assert!(raid.validate(12, "Terran").is_ok());
+        assert!(raid.validate(8, "Terran").is_err());
         raid.waves[0].ally = true;
-        assert!(raid.validate(12).is_err());
+        assert!(raid.validate(12, "Terran").is_err());
         raid.waves[0].ally = false;
         raid.waves[0].kind = 48;
-        assert!(raid.validate(12).is_err());
+        assert!(raid.validate(12, "Terran").is_err());
     }
+    #[test]
+    fn validates_entrenched_front_and_resolves_spawn_owners() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home": [20., 50.],
+            "natural": [35., 45.],
+            "waves": [],
+            "focus": false,
+            "front": [
+                { "tick": 4, "dx": 3., "dy": -5., "count": 2, "kind": 503, "ally": false },
+                { "tick": 8, "dx": 6., "dy": -2., "count": 1, "kind": 129, "ally": true },
+                { "tick": 12, "dx": 6., "dy": -2., "count": 4, "kind": 105, "ally": true },
+            ],
+        }))
+        .unwrap();
+
+        assert!(raid.validate(16, "Zerg").is_ok());
+        assert!(raid.validate(16, "Terran").is_err());
+        assert!(raid.validate(12, "Zerg").is_err());
+        for guest in [1, 2] {
+            let defender = raid.spawn_waves()[0].spawn(raid.home, guest);
+            let detector = raid.spawn_waves()[1].spawn(raid.home, guest);
+            assert_eq!((defender.owner, defender.x, defender.y), (guest, 23., 45.));
+            assert_eq!(
+                (detector.owner, detector.x, detector.y),
+                (3 - guest, 26., 48.)
+            );
+        }
+
+        raid.focus = true;
+        assert!(raid.validate(16, "Zerg").is_err());
+        raid.focus = false;
+        raid.front.as_mut().unwrap()[2].ally = false;
+        assert!(raid.validate(16, "Zerg").is_ok());
+        raid.front.as_mut().unwrap()[1].ally = false;
+        assert!(raid.validate(16, "Zerg").is_err());
+    }
+
+    #[test]
+    fn front_stats_include_zero_counts_without_changing_legacy_json() {
+        let legacy = serde_json::to_value(Stats::default()).unwrap();
+        assert!(legacy.get("front_spawned").is_none());
+        assert!(legacy.get("burrowed_frames").is_none());
+        let front = serde_json::to_value(Stats {
+            front_spawned: Some(0),
+            burrowed_frames: Some(0),
+            ..Stats::default()
+        })
+        .unwrap();
+        assert_eq!(front["front_spawned"], 0);
+        assert_eq!(front["burrowed_frames"], 0);
+        assert_eq!(front["issued"], 0);
+        assert_eq!(front["focus"], false);
+    }
+
     #[test]
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
             zone: None,
+            front: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![],

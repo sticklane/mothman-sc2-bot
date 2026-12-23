@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations/flank.rs",
+        "needs_detour",
+        "melee && crosses && overlap && not near_home",
+    ),
+    (
         "bin/matchplay/natural.rs",
         "may_extend",
         "not (not defended || threatened || opening || ltb workers needed)",

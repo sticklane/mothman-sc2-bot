@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty-two current Rust functions whose syntax is shared with Rattle
+extracts fifty-three current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 The expansion contract requires a defense force, enough workers, no
 active opening and no threat signal for a third or later base.
@@ -1139,6 +1139,37 @@ several spikes from one shot. Burrowed Lurker frames count unit
 observations separately. Neither count establishes continuous detection.
 Compare losses within each army type. The two compositions have different
 costs and the Overseer adds value of its own.
+
+### Hold the defense in place while testing an approach
+
+For an opponent that issues no orders, freeze both local binaries in
+`$RUN` under `$ARENA`. The guest sets up the units and SC2 controls their
+automatic attacks. The host runs ordinary `matchplay`.
+
+```bash
+PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/lurker_drill.py \
+    "$RUN/matchplay" "$ARENA" "$RUN/front" lings --raider "$RUN/raider" --limit 1120
+```
+
+Use a new output folder each time. Try lings, zealots, roaches, marines
+or stalkers. Vary one factor per comparison. Use `--lurkers 0` for a clear
+route, 1 for a single Lurker or 3 for the full defense. Use `--slow` to
+space out arrivals, `--wide` to change the approach, `--overseer` to add
+detection or `--raid` to spawn four hostile Zerglings at home at loop 144.
+The default cutoff is 704 loops. A limit result leaves the outcome open.
+Compare unique arrivals within 15 map units of the enemy main, deaths and
+objective damage together. A force that stays home can have few deaths.
+
+The operations controller infers a firing position from a complete line
+of nine observed hostile spikes. It remembers each position for 24 loops
+after the last sighting. Overlapping fire away from home can redirect
+idle melee reinforcements and those following the controller's own march.
+During an assault, a melee-only army also skips covered visible units
+when choosing a new strategic target. It can still fight them locally.
+Home recalls and direct structure objectives remain available.
+The pathing grid helps choose a waypoint. SC2 still decides the route
+between orders. The Rattle check covers the decision to consider a detour.
+Path clearance, command acceptance and arrival need separate tests.
 
 ### Check the approach to a Liberator zone
 

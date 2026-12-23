@@ -249,6 +249,32 @@ def validate(
     return {"host": host, "guest": guest}
 
 
+def validate_front_evidence(evidence, front):
+    defenders = [wave for wave in front if not wave["ally"]]
+    planned = sum(wave["count"] for wave in defenders)
+    total = sum(wave["count"] for wave in front)
+    if (
+        not isinstance(evidence, dict)
+        or any(
+            type(evidence.get(key)) is not int or evidence[key] != value
+            for key, value in (
+                ("spawned", planned),
+                ("observed", planned),
+                ("front_spawned", total),
+                ("issued", 0),
+            )
+        )
+        or evidence.get("focus") is not False
+        or type(evidence.get("burrowed_frames")) is not int
+        or evidence["burrowed_frames"] < 0
+        or (
+            any(wave["kind"] == 503 for wave in defenders)
+            and evidence["burrowed_frames"] == 0
+        )
+    ):
+        raise ValueError("missing guest raid evidence")
+
+
 def run_duel(
     binary,
     map_path,
@@ -336,8 +362,9 @@ def run_duel(
             raid is not None
             and (
                 guest_binary is None
-                or host_race not in ("Protoss", "Terran")
-                or guest_race != "Terran"
+                or guest_race not in ("Terran", "Zerg")
+                or host_race == "Random"
+                or (host_race == "Zerg" and guest_race != "Zerg")
                 or study_from != 4
                 or not gas
                 or not expand
@@ -435,6 +462,8 @@ def run_duel(
     else:
         guest_mount = []
         guest_command = "/matchplay"
+    front_drill = raid is not None and guest_race == "Zerg"
+    zone_drill = raid is not None and guest_race == "Terran" and host_race == "Terran"
     if raid is not None:
         raid = Path(raid).resolve()
         if (
@@ -447,13 +476,36 @@ def run_duel(
                 "expected a distinct raider executable and a local raid file"
             )
         raid_digest = sha256(raid)
+        spec = json.loads(raid.read_text())
+        if not isinstance(spec, dict):
+            raise ValueError("expected a raid specification object")
+        zone = spec.get("zone")
+        front = spec.get("front")
+        if front_drill:
+            if (
+                "zone" in spec
+                or spec.get("focus") is not False
+                or spec.get("waves") != []
+                or not isinstance(front, list)
+                or not front
+                or any(
+                    not isinstance(wave, dict)
+                    or type(wave.get("ally")) is not bool
+                    or type(wave.get("count")) is not int
+                    or wave["count"] <= 0
+                    or type(wave.get("kind")) is not int
+                    for wave in front
+                )
+            ):
+                raise ValueError("invalid front drill specification")
+        elif (
+            front
+            or zone_drill != isinstance(zone, dict)
+            or (zone_drill and guard_expansion)
+        ):
+            raise ValueError("expected a Terran host for the Liberator drill")
         guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
-    zone_drill = raid is not None and host_race == "Terran"
-    if raid is not None:
-        zone = json.loads(raid.read_text()).get("zone")
-        if zone_drill != isinstance(zone, dict) or (zone_drill and guard_expansion):
-            raise ValueError("expected a Terran host for the Liberator drill")
     host_option = ""
     if zone_drill:
         host_option = "--support-tech"
@@ -596,29 +648,31 @@ def run_duel(
                 raise ValueError("raid file changed during the duel")
             report["start_attempts"] = attempt
             evidence = report["guest"].get("raid", {})
-            spec = json.loads(raid.read_text())
-            planned = sum(w["count"] for w in spec["waves"])
-            if (
-                not isinstance(evidence, dict)
-                or evidence.get("spawned") != planned
-                or evidence.get("observed") != planned
-                or evidence.get("focus") is not spec.get("focus", False)
-                or evidence.get("sentries")
-                != (zone.get("sentries", 3) if zone_drill else 3)
-                or type(evidence.get("issued")) is not int
-                or (planned > 0 and evidence["issued"] <= 0)
-                or (not planned and not zone_drill)
-                or (
-                    zone_drill
-                    and (
-                        evidence.get("zone_orders")
-                        != [zone["tick"] + 4, zone["release"]]
-                        or not isinstance(report["host"].get("support_tech"), dict)
-                        or report["host"].get("wait_for_support") is not True
+            if front_drill:
+                validate_front_evidence(evidence, front)
+            else:
+                planned = sum(wave["count"] for wave in spec["waves"])
+                if (
+                    not isinstance(evidence, dict)
+                    or evidence.get("spawned") != planned
+                    or evidence.get("observed") != planned
+                    or evidence.get("focus") is not spec.get("focus", False)
+                    or evidence.get("sentries")
+                    != (zone.get("sentries", 3) if zone_drill else 3)
+                    or type(evidence.get("issued")) is not int
+                    or (planned > 0 and evidence["issued"] <= 0)
+                    or (not planned and not zone_drill)
+                    or (
+                        zone_drill
+                        and (
+                            evidence.get("zone_orders")
+                            != [zone["tick"] + 4, zone["release"]]
+                            or not isinstance(report["host"].get("support_tech"), dict)
+                            or report["host"].get("wait_for_support") is not True
+                        )
                     )
-                )
-            ):
-                raise ValueError("missing guest raid evidence")
+                ):
+                    raise ValueError("missing guest raid evidence")
             for side in ("host", "guest"):
                 report[side]["raid_sha256"] = raid_digest
         if report["host"].get("seed") != seed:
@@ -660,6 +714,7 @@ def main():
     )
     parser.add_argument("--map", default=MAP)
     parser.add_argument("--guest-binary", type=Path)
+    parser.add_argument("--raid", type=Path)
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--study-from", type=int)
     parser.add_argument("--host-cohesion", action="store_true")

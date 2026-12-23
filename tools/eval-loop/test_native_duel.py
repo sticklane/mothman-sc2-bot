@@ -462,6 +462,73 @@ class NativeDuelTest(unittest.TestCase):
                 self.assertFalse(replay.exists())
                 self.assertEqual(execute.call_count, 3)
 
+    def test_front_raid_checks_persistent_guest_and_host_spawns(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            options.update(host_race="Zerg", guest_race="Zerg", guard_expansion=False)
+            host, guest = self.raid_reports()
+            host.update(requested="Zerg", race="Zerg", guard_expansion=False)
+            guest.update(requested="Zerg", race="Zerg")
+            evidence = {
+                "spawned": 2,
+                "observed": 2,
+                "focus": False,
+                "issued": 0,
+                "burrowed_frames": 2,
+                "front_spawned": 8,
+            }
+            guest["raid"] = evidence
+            raid = options["raid"]
+            spec = json.loads(raid.read_text())
+            defender = spec["waves"][0] | {"kind": 503}
+            attacker = defender | {"ally": True, "count": 6, "kind": 105}
+            spec.update(waves=[], front=[defender, attacker])
+            raid.write_text(json.dumps(spec))
+
+            def launch(command, **kwargs):
+                self.assertIn(f"{raid}:/raid.json:ro", command)
+                shell_args = command[command.index(RUN_DUEL) + 2 :]
+                self.assertEqual(shell_args[3:8], ["Zerg", "Zerg", "/guest", "", ""])
+                mount = next(arg for arg in command if arg.endswith(":/captures:rw"))
+                (Path(mount.split(":")[0]) / "match.SC2Replay").write_bytes(b"MPQtest")
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=lines(host, guest)
+                )
+
+            with patch("native_duel.subprocess.run", side_effect=launch) as execute:
+                output = run_duel(binary, map_path, **options)
+                self.assertEqual(output["guest"]["raid"], evidence)
+                self.assertEqual(options["replay"].read_bytes(), b"MPQtest")
+                options["replay"].unlink()
+                for bad in (
+                    {"issued": 1},
+                    {"observed": 8},
+                    {"spawned": 8},
+                    {"burrowed_frames": 0},
+                    {"front_spawned": 2},
+                ):
+                    guest["raid"] = evidence | bad
+                    with (
+                        self.subTest(bad=bad),
+                        self.assertRaisesRegex(ValueError, "raid evidence"),
+                    ):
+                        run_duel(binary, map_path, **options)
+                self.assertFalse(options["replay"].exists())
+                execute.reset_mock()
+                for bad in (
+                    {"focus": True},
+                    {"waves": [defender]},
+                    {"zone": {}},
+                    {"front": []},
+                ):
+                    raid.write_text(json.dumps(spec | bad))
+                    with (
+                        self.subTest(bad=bad),
+                        self.assertRaisesRegex(ValueError, "front drill"),
+                    ):
+                        run_duel(binary, map_path, **options)
+                execute.assert_not_called()
+
     def test_zone_guest_requires_terran_support_and_both_orders(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

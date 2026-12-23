@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from lurker_drill import summarize, waves
+from lurker_drill import HOME, front, summarize, waves
 
 
 class LurkerDrill(unittest.TestCase):
@@ -11,6 +11,26 @@ class LurkerDrill(unittest.TestCase):
             self.assertEqual(sum(w["count"] for w in plain if w["ally"]), count)
             self.assertEqual(plain, [w for w in assisted if w["kind"] != 129])
             self.assertEqual(sum(w["count"] for w in assisted if w["kind"] == 129), 1)
+
+    def test_front_controls_keep_the_same_approach(self):
+        default = front("lings", False)["front"]
+        self.assertEqual([w["kind"] for w in default], [503, 107, 105, 105, 105])
+        self.assertEqual(front("lings", False, lurkers=0)["front"], default[1:])
+        self.assertEqual(front("lings", False, lurkers=1)["front"][0]["count"], 1)
+        variant = front("lings", True, slow=True, wide=True, raid=True)["front"]
+        self.assertEqual(variant[:2], default[:2])
+        self.assertEqual([w["kind"] for w in variant[2:4]], [129, 105])
+        self.assertFalse(variant[3]["ally"])
+        self.assertEqual(variant[3]["count"], 4)
+        self.assertEqual([w["tick"] for w in variant[4:]], [40, 240, 440])
+
+        def location(w):
+            return HOME[0] + w["dx"], HOME[1] + w["dy"]
+
+        self.assertEqual(location(default[0]), (119, 71))
+        self.assertEqual(location(default[-1]), (104, 80))
+        self.assertEqual(location(variant[3]), (37, 142))
+        self.assertEqual(location(variant[-1]), (100, 75))
 
     def test_multiple_spikes_share_one_frame_and_kill_credit_is_separate(self):
         match = {

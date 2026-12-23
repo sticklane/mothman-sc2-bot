@@ -16,6 +16,8 @@ use std::{
 mod cohesion;
 #[path = "operations/contact.rs"]
 mod contact;
+#[path = "operations/flank.rs"]
+mod flank;
 #[path = "operations/guard.rs"]
 mod guard;
 #[path = "operations/objective.rs"]
@@ -73,6 +75,7 @@ pub struct Operations {
     visited: Vec<Point>,
     retreat: retreat::Retreat,
     zones: zones::Zones,
+    spines: flank::Spines,
     cohesion: Option<Cohesion>,
 }
 
@@ -322,6 +325,7 @@ impl Operations {
         army: &[u64],
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
+        self.spines.observe(world);
         let lost = self.retreat.observe_deaths(world);
         self.proposed = None;
         self.escort_goals.clear();
@@ -465,6 +469,11 @@ impl Operations {
         let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
         let ground_force = force.iter().any(|u| !u.flying);
         let origin = self.home.unwrap_or_else(|| xy(force[0]));
+        let melee_only = !recall
+            && ground_force
+            && force
+                .iter()
+                .all(|u| !u.flying && data.units[&u.kind].ground_range <= MELEE_RANGE);
         let target = self
             .structures
             .iter()
@@ -488,6 +497,7 @@ impl Operations {
             .or_else(|| {
                 visible
                     .iter()
+                    .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
                     .filter(|u| {
                         if u.flying {
                             can_attack_air
@@ -519,6 +529,7 @@ impl Operations {
             cohesion.plan(&force, data, map, &visible, goal, external);
         } else {
             if self.wave.is_none() && !self.wave_aborted {
+                external.extend(self.flank(map, data, goal, &visible, &mut force));
                 self.retreat.observe_defenders(&visible, data);
                 for site in lost {
                     if let Some(order) = self.retreat.plan(world, data, map, &force, &visible, site)
