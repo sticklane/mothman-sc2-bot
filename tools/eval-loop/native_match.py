@@ -88,7 +88,10 @@ def run_match(
     reserve=False,
     steady=False,
     twelve_pool=False,
+    batch_waves=False,
 ):
+    if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
+        raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
         twelve_pool
         and (
@@ -204,6 +207,7 @@ def run_match(
         *(["--models"] if models is not None else []),
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
+        *(["--batch-waves"] if batch_waves else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -264,6 +268,7 @@ def run_match(
             ("neural", models is not None),
             ("cohesion", cohesion),
             ("twelve_pool", twelve_pool),
+            ("batch_waves", batch_waves),
         ):
             if value or key in report:
                 expected[key] = value
@@ -361,6 +366,7 @@ def main():
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
     parser.add_argument("--twelve-pool", action="store_true")
+    parser.add_argument("--batch-waves", action="store_true")
     args = parser.parse_args()
     try:
         report = run_match(
@@ -380,6 +386,7 @@ def main():
             models=args.models,
             cohesion=args.cohesion,
             twelve_pool=args.twelve_pool,
+            batch_waves=args.batch_waves,
             detachment=args.detachment,
             study_from=args.study_from,
         )

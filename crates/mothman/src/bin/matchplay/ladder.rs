@@ -17,6 +17,7 @@ pub struct Options {
     pub expand: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
+    pub batch_waves: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -69,7 +70,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" => {}
+            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -99,6 +100,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     };
 
     let twelve_pool = seen.contains("--twelve-pool");
+    let batch_waves = seen.contains("--batch-waves");
+    if batch_waves && !twelve_pool {
+        return Err("--batch-waves requires --twelve-pool".into());
+    }
     if twelve_pool
         && (race.as_deref() != Some("Zerg")
             || !seen.contains("--expand")
@@ -109,6 +114,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(Options {
         twelve_pool,
+        batch_waves,
         port,
         start_port,
         race: race.ok_or("missing --race")?,
@@ -170,6 +176,21 @@ mod tests {
         assert!(opts(&args).unwrap().twelve_pool);
         args.push("--cohesion");
         assert!(opts(&args).is_err());
+    }
+
+    #[test]
+    fn batch_waves_are_opt_in_for_twelve_pool() {
+        let mut args = BASE.to_vec();
+        args[5] = "Zerg";
+        args.extend(["--gas", "--expand", "--batch-waves"]);
+        assert_eq!(
+            opts(&args).unwrap_err(),
+            "--batch-waves requires --twelve-pool"
+        );
+        args.push("--twelve-pool");
+        assert!(opts(&args).unwrap().batch_waves);
+        args.remove(BASE.len() + 2);
+        assert!(!opts(&args).unwrap().batch_waves);
     }
 
     #[test]

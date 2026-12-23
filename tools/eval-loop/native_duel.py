@@ -29,12 +29,18 @@ trap 'exit 143' TERM
 engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
 guest_bin=$6 host_option=$7 archive_loop_limit=$8
 shift 8
+host_waves=
+case "$host_option" in
+    --twelve-pool-batch-waves) host_option=--twelve-pool; host_waves=--batch-waves ;;
+    ""|--cohesion|--twelve-pool) ;;
+    *) exit 2 ;;
+esac
 mkdir "$scratch/host" "$scratch/guest"
 "$engine" -listen 127.0.0.1 -port 5001 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/host" >"$scratch/host-engine.log" 2>&1 &
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_waves:+"$host_waves"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -84,6 +90,7 @@ def validate(
     guest_archive_caps=None,
     guest_archive_policy=None,
     host_twelve_pool=False,
+    host_batch_waves=False,
 ):
     records = stdout.splitlines()
     if len(records) != 2:
@@ -101,6 +108,9 @@ def validate(
         }
         if host_twelve_pool:
             expected["twelve_pool"] = mode == "host"
+        batching = mode == "host" and host_batch_waves
+        if batching or (isinstance(report, dict) and "batch_waves" in report):
+            expected["batch_waves"] = batching
         if mode == "host" and host_cohesion:
             expected["cohesion"] = True
         if mode == "join" and guest_archive_policy is not None:
@@ -161,10 +171,13 @@ def run_duel(
     guest_archive_caps=None,
     guest_archive_policy=None,
     host_twelve_pool=False,
+    host_batch_waves=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if (
         type(host_twelve_pool) is not bool
+        or type(host_batch_waves) is not bool
+        or (host_batch_waves and not host_twelve_pool)
         or (
             host_twelve_pool
             and (
@@ -253,6 +266,13 @@ def run_duel(
         guest_mount = []
         guest_command = "/matchplay"
     name = f"mothman-duel-{uuid.uuid4().hex}"
+    host_option = ""
+    if host_batch_waves:
+        host_option = "--twelve-pool-batch-waves"
+    elif host_twelve_pool:
+        host_option = "--twelve-pool"
+    elif host_cohesion:
+        host_option = "--cohesion"
     command = [
         "podman",
         "run",
@@ -281,9 +301,7 @@ def run_duel(
         host_race,
         guest_race,
         guest_command,
-        "--cohesion"
-        if host_cohesion
-        else ("--twelve-pool" if host_twelve_pool else ""),
+        host_option,
         str(loop_limit) if archive_entry is not None else "",
         "--caps",
         *map(str, caps),
@@ -321,6 +339,7 @@ def run_duel(
             guest_archive_caps,
             guest_archive_policy,
             host_twelve_pool,
+            host_batch_waves,
         )
         if (
             sha256(guest) != guest_digest
@@ -372,6 +391,7 @@ def main():
     parser.add_argument("--study-from", type=int)
     parser.add_argument("--host-cohesion", action="store_true")
     parser.add_argument("--host-twelve-pool", action="store_true")
+    parser.add_argument("--host-batch-waves", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

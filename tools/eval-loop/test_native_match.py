@@ -89,6 +89,21 @@ class NativeMatch(unittest.TestCase):
         ):
             run_match(*self.arguments(), gas=True)
 
+    def test_batch_waves_requires_explicit_build_and_matching_report(self):
+        args = list(self.arguments())
+        args[2], args[5] = "Zerg", "Protoss"
+        flags = {"gas": True, "expand": True, "twelve_pool": True, "batch_waves": True}
+        with self.assertRaisesRegex(ValueError, "batching"):
+            run_match(*args, batch_waves=True)
+        reply = self.response(requested="Zerg", opponent="Protoss", **flags)
+        with patch("native_match.subprocess.run", return_value=reply) as launch:
+            run_match(*args, **flags)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--twelve-pool", "--batch-waves"]
+            )
+            with self.assertRaises(ValueError):
+                run_match(*args, **(flags | {"batch_waves": False}))
+
     def test_frozen_expansion_models_and_cohesion(self):
         choices = {"expand": True, "neural": True, "cohesion": True}
         with (

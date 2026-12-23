@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations.rs",
+        "admit_reinforcement",
+        "not (not member && not enough_fresh)",
+    ),
+    (
         "bin/matchplay/pool.rs",
         "release_cap",
         "not (ltb tick deadline) || (started && expanded && not (ltb tick pivot))",

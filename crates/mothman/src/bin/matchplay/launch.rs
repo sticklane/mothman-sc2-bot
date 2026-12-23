@@ -19,6 +19,7 @@ pub(super) struct Launch {
     pub neural: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
+    pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub counterattack: bool,
     pub detachment: bool,
@@ -95,6 +96,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             neural: false,
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
+            batch_waves: opts.batch_waves,
             study_start: opts.study_start,
             counterattack: false,
             detachment: false,
@@ -120,7 +122,11 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let batch_waves = flag("--batch-waves");
     let twelve_pool = flag("--twelve-pool");
+    if batch_waves && !twelve_pool {
+        return Err("--batch-waves requires --twelve-pool".into());
+    }
     let cohesion = flag("--cohesion");
     let neural = flag("--models");
     let expand = flag("--expand");
@@ -145,7 +151,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool] [--study-from TICK] [--counterattack | --detachment]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment]"
                 .into(),
         );
     };
@@ -179,6 +185,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         neural,
         cohesion,
         twelve_pool,
+        batch_waves,
         study_start,
         counterattack,
         detachment,
@@ -213,5 +220,20 @@ mod tests {
         let mut report = json!({});
         cfg.mode.annotate(&mut report);
         assert_eq!(report, json!({"seed":789,"opponent":"Zerg","difficulty":2}));
+    }
+
+    #[test]
+    fn computer_batch_waves_require_twelve_pool() {
+        let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600 --gas --expand";
+        assert!(!options(&format!("{base} --twelve-pool")).batch_waves);
+        assert!(options(&format!("{base} --twelve-pool --batch-waves")).batch_waves);
+        let args = format!("{base} --batch-waves");
+        assert_eq!(
+            parse(args.split_whitespace().map(String::from).collect())
+                .err()
+                .unwrap()
+                .to_string(),
+            "--batch-waves requires --twelve-pool"
+        );
     }
 }

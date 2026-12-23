@@ -7,7 +7,10 @@ use mothman::{
     scheduler::Candidate,
     world::{MapInfo, Unit, UnitData, World},
 };
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 #[path = "operations/cohesion.rs"]
 mod cohesion;
@@ -31,7 +34,7 @@ struct Structure {
 pub struct Operations {
     pub(super) recall: bool,
     pub(super) reserve: bool,
-    guards: std::collections::BTreeSet<u64>,
+    guards: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
     home: Option<Point>,
@@ -39,6 +42,9 @@ pub struct Operations {
     wave: Option<(u32, u32, u32)>,
     wave_aborted: bool,
     wave_routes: Vec<Candidate>,
+    batch_waves: bool,
+    wave_members: BTreeSet<u64>,
+    assembled: Vec<u64>,
     structures: BTreeMap<u64, Structure>,
     objective: Option<Point>,
     visited: Vec<Point>,
@@ -61,6 +67,10 @@ pub fn continue_wave(
     earliest_tick: u32,
 ) -> bool {
     supply_halves > 0 && (active || (supply_halves >= required_halves && tick >= earliest_tick))
+}
+
+pub fn admit_reinforcement(member: bool, enough_fresh: bool) -> bool {
+    member || enough_fresh
 }
 
 /// An interrupted route must be our own and the unit must be free to fight.
@@ -104,6 +114,12 @@ impl Operations {
             queue,
         } = action
         {
+            // The scheduler may split one cohort across several commands.
+            // A receipt for a new member releases its peers to follow. Only
+            // the actual recipients acquire a route that we may recall.
+            if self.batch_waves && wave_route && tags.iter().any(|t| self.assembled.contains(t)) {
+                self.wave_members.extend(self.assembled.drain(..));
+            }
             for tag in tags {
                 self.outbound.remove(tag);
                 if army
@@ -229,6 +245,13 @@ impl Operations {
         }
     }
 
+    pub fn batch_waves(&mut self, enabled: bool) {
+        self.batch_waves = enabled;
+        if !enabled {
+            self.wave_members.clear();
+        }
+    }
+
     /// Set the required unit kind, minimum supply in halves, and first game loop.
     pub fn set_wave(&mut self, wave: Option<(u32, u32, u32)>) {
         self.wave_aborted = false;
@@ -236,6 +259,7 @@ impl Operations {
             self.wave = wave;
             self.departed = false;
             self.wave_routes.clear();
+            self.wave_members.clear();
         }
     }
 
@@ -244,6 +268,7 @@ impl Operations {
         self.wave_aborted = true;
         self.departed = false;
         self.wave_routes.clear();
+        self.wave_members.clear();
     }
 
     pub fn plan(
@@ -255,6 +280,7 @@ impl Operations {
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
         self.proposed = None;
+        self.assembled.clear();
         self.wave_routes.clear();
         self.home = self.home.or_else(|| home(world));
         self.observe_structures(world, data);
@@ -274,6 +300,15 @@ impl Operations {
             .collect();
         force.sort_unstable_by_key(|u| u.tag);
         force.dedup_by_key(|u| u.tag);
+        if self.batch_waves
+            && let Some((kind, _, _)) = self.wave
+        {
+            self.wave_members.retain(|tag| {
+                force
+                    .binary_search_by_key(tag, |unit| unit.tag)
+                    .is_ok_and(|index| force[index].kind == kind)
+            });
+        }
         let wave_lost = self
             .wave
             .is_some_and(|(kind, _, _)| !force.iter().any(|u| u.kind == kind));
@@ -325,16 +360,26 @@ impl Operations {
             force.retain(|u| u.kind == kind);
             let supply = force
                 .iter()
+                .filter(|u| !self.wave_members.contains(&u.tag))
                 .map(|u| data.units[&u.kind].food_required)
                 .sum::<f32>();
             let supply_halves = (supply * 2.0).round() as u32;
-            if !continue_wave(
-                self.departed,
+            let enough = continue_wave(
+                !self.batch_waves && self.departed,
                 supply_halves,
                 required_halves,
                 world.tick,
                 earliest_tick,
-            ) {
+            );
+            if self.batch_waves {
+                force.retain(|u| {
+                    let member = self.wave_members.contains(&u.tag);
+                    if enough && !member {
+                        self.assembled.push(u.tag);
+                    }
+                    admit_reinforcement(member, enough)
+                });
+            } else if !enough {
                 return groups;
             }
         }
@@ -777,6 +822,68 @@ mod tests {
         world.allies.insert(13, unit(13, 105, 2.0, 2.0));
         ops.plan(&world, &data, &map, &[12, 13], &mut orders);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn batched_wave_keeps_split_receipts_together_and_holds_replacements() {
+        let (mut world, data, map, mut army) = ling_wave();
+        let mut ops = Operations::default();
+        let wave = Some((105, 10, 2128));
+        let mut orders = Vec::new();
+        ops.batch_waves(true);
+        ops.set_wave(wave);
+        world.tick = 2128;
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        let candidate = &orders[0];
+        assert_eq!(candidate.tags, (2..=11).collect::<Vec<_>>());
+        let partial = |queue| Action::UnitCommand {
+            ability: candidate.ability,
+            target: candidate.target,
+            tags: (2..=10).collect(),
+            queue,
+        };
+        ops.record(&partial(true), true);
+        assert!(ops.wave_members.is_empty());
+        ops.record(&partial(false), true);
+        assert!(!ops.outbound.contains_key(&11));
+
+        orders.clear();
+        for tag in 13..=21 {
+            world.allies.insert(tag, unit(tag, 105, 12.0, 12.0));
+            army.push(tag);
+        }
+        ops.set_wave(wave);
+        let groups = ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(groups[0].tags, army);
+        assert_eq!(orders[0].tags, (2..=11).collect::<Vec<_>>());
+
+        orders.clear();
+        world.enemies.insert(30, unit(30, 48, 4.0, 1.0));
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders[0].tags.contains(&13));
+        ops.record(&action_for(&orders[0]), true);
+        assert!(!ops.wave_members.contains(&13));
+
+        orders.clear();
+        world.enemies.clear();
+        world.allies.insert(22, unit(22, 105, 12.0, 12.0));
+        army.push(22);
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, (2..=11).chain(13..=22).collect::<Vec<_>>());
+        let mut veteran = orders[0].clone();
+        veteran.tags = vec![2];
+        ops.record(&action_for(&veteran), true);
+        assert!(!ops.wave_members.contains(&13));
+
+        orders.clear();
+        world.dead_units.extend(2..=11);
+        world.dead_units.push(22);
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+        assert!(ops.wave_members.is_empty());
+        ops.set_wave(None);
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, (12..=21).collect::<Vec<_>>());
     }
 
     #[test]

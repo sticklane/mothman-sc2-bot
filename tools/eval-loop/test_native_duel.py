@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -82,6 +83,107 @@ class NativeDuelTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         run_duel(binary, map_path, **(options | bad))
                 self.assertEqual(execute.call_count, 2)
+
+    def test_host_batch_waves_requires_twelve_pool_and_matching_host_report(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            host, guest = reports()
+            host.update(
+                requested="Zerg",
+                race="Zerg",
+                expand=True,
+                cohesion=False,
+                twelve_pool=True,
+                batch_waves=True,
+            )
+            guest.update(expand=True, cohesion=False, twelve_pool=False)
+            options = {
+                "host_race": "Zerg",
+                "host_twelve_pool": True,
+                "host_batch_waves": True,
+                "gas": True,
+                "expand": True,
+            }
+            with patch("native_duel.subprocess.run") as execute:
+                with self.assertRaises(ValueError):
+                    run_duel(
+                        binary, map_path, **(options | {"host_twelve_pool": False})
+                    )
+                execute.assert_not_called()
+                execute.return_value.stdout = lines(host, guest)
+                run_duel(binary, map_path, **options)
+                command = execute.call_args.args[0]
+                shell_args = command[command.index(RUN_DUEL) + 2 :]
+                self.assertEqual(
+                    shell_args[6:9], ["--twelve-pool-batch-waves", "", "--caps"]
+                )
+                with self.assertRaisesRegex(ValueError, "host report"):
+                    run_duel(
+                        binary, map_path, **(options | {"host_batch_waves": False})
+                    )
+                execute.return_value.stdout = lines(host, guest | {"batch_waves": True})
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **options)
+                for bad_host in (
+                    {key: value for key, value in host.items() if key != "batch_waves"},
+                    {**host, "batch_waves": False},
+                    {**host, "batch_waves": 1},
+                ):
+                    execute.return_value.stdout = lines(bad_host, guest)
+                    with self.assertRaisesRegex(ValueError, "host report"):
+                        run_duel(binary, map_path, **options)
+
+    def test_shell_passes_batch_waves_only_to_host(self):
+        with TemporaryDirectory() as root:
+            binary, _ = self.files(root)
+            binary.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = --host ]; then\n'
+                "    echo 'mothman: duel created' >&2\n"
+                "fi\n"
+                "printf '%s ' \"$@\"\n"
+                "echo\n"
+            )
+            engine = binary.with_name("engine")
+            engine.write_text("#!/bin/sh\nexec sleep 30\n")
+            engine.chmod(0o700)
+            command = [
+                "/bin/sh",
+                "-c",
+                RUN_DUEL.replace("/matchplay", "./matchplay"),
+                "native-duel",
+                str(engine),
+                "test.SC2Map",
+                "789",
+                "Zerg",
+                "Protoss",
+                str(binary),
+                "--twelve-pool-batch-waves",
+                "",
+                "--gas",
+                "--expand",
+            ]
+            run_options = {
+                "cwd": root,
+                "env": {**os.environ, "TMPDIR": root},
+                "timeout": 5,
+                "capture_output": True,
+                "text": True,
+            }
+            result = subprocess.run(command, check=True, **run_options)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertEqual(
+                host[-4:], ["--twelve-pool", "--batch-waves", "--gas", "--expand"]
+            )
+            self.assertEqual(guest[-2:], ["--gas", "--expand"])
+            self.assertNotIn("--twelve-pool", guest)
+            self.assertNotIn("--batch-waves", guest)
+            command[-4:-2] = ["", "1024"]
+            result = subprocess.run(command, check=True, **run_options)
+            guest = result.stdout.splitlines()[1].split()
+            self.assertEqual(
+                guest[-4:], ["--OpponentId", "local-smoke", "--loop-limit", "1024"]
+            )
 
     def test_validate_rejects_wrong_slot_settings_or_missing_record(self):
         host, guest = reports()

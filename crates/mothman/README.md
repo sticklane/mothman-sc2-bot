@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-one current Rust functions whose syntax is shared with Rattle
+extracts twenty-two current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -196,9 +196,8 @@ support from other attackers. Rust tests cover how the caller counts them.
 The contact contract requires a live tag and a sighting within the inclusive
 age limit. The integration test compares the resulting army value with the
 live Racket predictor through reentry, a death and expiry.
-Three contracts cover the 12 Pool opening. They check when to continue
-a wave, when observed threats require defense and when to lift the worker
-cap. A drill must still check which enemies SC2 actually made visible.
+Four contracts cover the 12 Pool opening. They check when to continue
+a wave, admit reinforcements, switch to defense and lift the worker cap. A drill must still check which enemies SC2 actually made visible.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -432,6 +431,38 @@ and rerun with `--case rush --late-offset DX DY` in a new directory.
 These tests cover the decision to leave the opening. The native fallback
 uses ordinary Zerg production and has only a subset of the Racket threat
 detectors and follow-up builds. Ladder profiles still use Racket.
+
+### Test reinforcement timing
+
+By default, replacements can follow any surviving Zergling. In the
+experiment, once SC2 accepts an outbound order for a member of a new
+group, its peers can follow even if the scheduler split their orders.
+Fresh units must reach the opening supply threshold together. This rule
+only applies while the wave policy is active. Local combat and home
+defense still see the whole army.
+
+Use the frozen executable above. Run both drills against a computer so
+the lobby seed is reproducible.
+
+```bash
+for arm in base batch; do
+    extra=()
+    if [ "$arm" = batch ]; then extra+=(--batch-waves); fi
+    python3 -B tools/eval-loop/native_match.py "$RUN/matchplay" \
+        --race Zerg --opponent Protoss --difficulty 7 --seed 1155284125 \
+        --map AcropolisAIE.SC2Map --loop-limit 6000 --caps 540 260 900 \
+        --gas --expand --twelve-pool "${extra[@]}" --study-from 2120 \
+        --replay "$RUN/$arm.SC2Replay" > "$RUN/$arm.json"
+done
+python3 -B tools/eval-loop/batch_review.py "$RUN/base.json" "$RUN/batch.json"
+```
+
+The comparison checks the recorded seed, starts and observation history
+through the first changed order. It rejects a delay to a member of the
+original wave. Review losses on both sides. Known resource values are
+estimates and the end of a drill gives no winner. In a native duel use
+`--host-batch-waves` with `--host-twelve-pool` for a separate transfer
+check. Multiplayer lobby seeds may differ even with the same request.
 
 ### Check an experimental native package
 

@@ -147,6 +147,7 @@ pub fn play(
         limit,
         use_gas,
         twelve_pool,
+        batch_waves,
         expand,
         neural,
         cohesion,
@@ -178,6 +179,7 @@ pub fn play(
         None
     };
     let mut operations = operations::Operations::with_cohesion(cohesion);
+    operations.batch_waves(batch_waves);
     operations.recall = recall;
     operations.reserve = reserve;
     let mut planner = natural::Planner::new(neural)?;
@@ -450,7 +452,8 @@ pub fn play(
     }
     game.close()?;
     let mut report = json!({
-        "twelve_pool":twelve_pool, "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
+        "twelve_pool":twelve_pool, "batch_waves":batch_waves,
+        "worker_cap_release":pool.as_ref().and_then(|s|s.release), "opening_exit":pool.and_then(|s|s.exit),
         "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
         "gas":use_gas,"counterattack":counterattack,"detachment":detachment,
