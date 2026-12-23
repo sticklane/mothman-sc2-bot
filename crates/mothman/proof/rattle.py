@@ -1,0 +1,106 @@
+"""Build contracts over four straight-line Rust functions in a separate Rattle module."""
+
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parents[1] / "src"
+
+# Specifications are independent of the implementations extracted at build time.
+CONTRACTS = (
+    ("arbitration.rs", "can_append", "primary_allows && chain_allows && not blocked"),
+    ("engagement.rs", "released", "prior || (selected && admitted && accepted)"),
+    ("engagement.rs", "reload_step", "reloading && exposed && not busy && not hazard"),
+    (
+        "defense/splash.rs",
+        "safer_shot",
+        "armed && reachable && ltb alternative current",
+    ),
+)
+
+
+def extract(source, name, formula):
+    matches = re.findall(
+        rf"^(pub fn {name}\([^(){{}}]+\) -> bool) (\{{[^{{}}]*\}})$",
+        source,
+        re.MULTILINE,
+    )
+    if len(matches) != 1:
+        raise ValueError(f"expected one simple public function for {name}")
+    signature, body = matches[0]
+    return f"#[total]\n{signature}\n    ensures {{ result ≡ ({formula}) }}\n{body}\n"
+
+
+def prepare(work, checkout):
+    # Keep Bazel's workspace path stable to reuse the standard library proofs.
+    # Refuse to clobber any unrelated module.
+    marker = work / ".mothman-rattle"
+    if work.exists() and not marker.is_file():
+        raise ValueError(
+            f"choose a fresh external directory for the proof build, got {work}"
+        )
+    program = "\n".join(
+        extract((SOURCE / file).read_text(), name, formula)
+        for file, name, formula in CONTRACTS
+    )
+    work.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    (work / ".bazelversion").write_text("9.3.1\n")
+    (work / "proofs").mkdir(exist_ok=True)
+    (work / "src").mkdir(exist_ok=True)
+    (work / "MODULE.bazel").write_text(
+        'bazel_dep(name = "rattle")\n'
+        f'local_path_override(module_name = "rattle", path = {json.dumps(str(checkout))})\n'
+    )
+    (work / "BUILD.bazel").write_text(
+        'load("@rattle//bazel:rules.bzl", "rattle_library")\n'
+        'rattle_library(name = "orders", deps = ["@rattle//library/std"])\n'
+    )
+    (work / "proofs/Lib.antt").write_text(
+        "from RattleGenerated.Prelude use ThisTarget\n"
+        "mod proofs ⦃this_target : ThisTarget⦄ where\n\n"
+        "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n"
+    )
+    (work / "src/lib.rt").write_text(program)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "checkout", type=Path, help="Rattle directory containing build/rattle"
+    )
+    parser.add_argument(
+        "work", type=Path, help="dedicated proof directory outside the repository"
+    )
+    parser.add_argument("--bazel", default="bazel")
+    parser.add_argument("--cache", type=Path, help="external Bazel output root")
+    parser.add_argument("--jobs", type=int, default=6)
+    args = parser.parse_args()
+    checkout, work = args.checkout.resolve(), args.work.resolve()
+    if not (checkout / "build/rattle").is_file():
+        parser.error("build Rattle in the specified checkout first")
+    if work.is_relative_to(SOURCE.parents[2]) or args.jobs < 1:
+        parser.error("use an external work directory and a positive job count")
+    cache = args.cache.resolve() if args.cache else work.parent / f"{work.name}-cache"
+    if cache.is_relative_to(SOURCE.parents[2]) or cache.is_relative_to(work):
+        parser.error("use a separate external cache")
+    prepare(work, checkout)
+    subprocess.run(
+        [
+            args.bazel,
+            "--batch",
+            "--ignore_all_rc_files",
+            f"--output_user_root={cache}",
+            "build",
+            f"--jobs={args.jobs}",
+            ":orders",
+        ],
+        cwd=work,
+        check=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

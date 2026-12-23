@@ -132,7 +132,30 @@ prior usage respects its cap and the batch fits the remaining allowance. The bud
 subset receipt. They establish natural-number conservation under these
 assumptions. Rust receipt validation, the surrounding scheduler, tactical
 facts, foreign code and the final binary do not have machine-checked proofs.
-Rattle compilation is a separate milestone.
+
+### Rattle contracts for individual decisions
+
+With the same checkout, build the Rattle compiler following its bootstrap
+instructions. Leave the sibling AnTT and x86 model directories in place.
+Use Bazel 9.3.1 and a dedicated external work directory. The first run
+downloads build dependencies and checks the standard library.
+
+```bash
+python3 -B -m unittest discover -s crates/mothman/proof -p test_rattle.py
+python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-orders"
+```
+
+Pass `--bazel` with an absolute executable path if needed. The script
+extracts four current Rust functions whose syntax is shared with Rattle
+and adds totality and result contracts to an external Rattle library.
+They cover permission to append a queued command, accepted withdrawal,
+movement while reloading and the safer splash target comparison. The
+extractor fails on missing or ambiguous functions and nested blocks.
+
+The contracts apply to the extracted Rattle functions. They assume the
+caller correctly derived the inputs, including target reach and estimated
+splash. They do not prove the Rust compiler, the ladder executable, the
+scheduler as a whole or any improvement in combat outcomes.
 
 ## Native opening and simultaneous fights
 
