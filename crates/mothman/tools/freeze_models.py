@@ -15,14 +15,18 @@ TOOLS = Path(__file__).resolve().parent
 MODELS = {
     "neural": (b"MOTHGC01", 2604, "lib/neural/goal-cortex-weights.rkt"),
     "owm": (b"MOTHOW01", 3932, "lib/neural/owm-state-weights.rkt"),
+    "potential": (b"MOTHPH01", 750, "lib/neural/goal-cortex-weights.rkt"),
 }
-SOURCES = {
-    path
-    for name, (_, _, weights) in MODELS.items()
-    for path in (weights, f"crates/mothman/tools/export-{name}.rkt")
-}
-BINARIES = {f"{name}.bin" for name in MODELS}
-FIXTURES = {f"{name}.json" for name in MODELS}
+MODEL_SCHEMAS = {1: ("neural", "owm"), 2: tuple(MODELS)}
+CURRENT_SCHEMA = 2
+
+
+def source_files(names):
+    return {
+        path
+        for name in names
+        for path in (MODELS[name][2], f"crates/mothman/tools/export-{name}.rkt")
+    }
 
 
 def digest(data):
@@ -74,26 +78,34 @@ def valid_revision(value):
 
 
 def verify(folder):
-    """Return the two verified model digests using only the staged files."""
+    """Return the verified model digests using only the staged files."""
     folder = Path(folder)
     manifest = finite_json((folder / "manifest.json").read_bytes())
     if (
         not isinstance(manifest, dict)
         or type(manifest.get("schema")) is not int
-        or manifest["schema"] != 1
+        or manifest["schema"] not in MODEL_SCHEMAS
         or not valid_revision(manifest.get("revision"))
     ):
         raise ValueError("invalid model manifest schema or source revision")
+    names = MODEL_SCHEMAS[manifest["schema"]]
+    binaries = {f"{name}.bin" for name in names}
+    fixtures = {f"{name}.json" for name in names}
     payloads, sources = manifest.get("sha256"), manifest.get("sources")
     if (
         not isinstance(payloads, dict)
-        or set(payloads) not in (BINARIES, BINARIES | FIXTURES)
+        or set(payloads) not in (binaries, binaries | fixtures)
         or not all(valid_sha(value) for value in payloads.values())
         or not isinstance(sources, dict)
-        or sources.keys() != SOURCES
+        or sources.keys() != source_files(names)
         or not all(valid_sha(value) for value in sources.values())
     ):
         raise ValueError("invalid model manifest files or source digests")
+    for name in MODELS:
+        for suffix in ("bin", "json"):
+            path = f"{name}.{suffix}"
+            if path not in payloads and os.path.lexists(folder / path):
+                raise ValueError(f"unexpected unverified model file {path}")
     for path, expected in payloads.items():
         data = (folder / path).read_bytes()
         if digest(data) != expected:
@@ -103,7 +115,7 @@ def verify(folder):
             validate_weights(name, data)
         else:
             validate_fixtures(name, data)
-    return {name: payloads[f"{name}.bin"] for name in MODELS}
+    return {name: payloads[f"{name}.bin"] for name in names}
 
 
 def export(name, part):
@@ -125,12 +137,17 @@ def freeze(folder, source_revision, *, fixtures=True):
     if not valid_revision(source_revision):
         raise ValueError("expected an explicit hexadecimal source revision")
 
+    names = MODEL_SCHEMAS[CURRENT_SCHEMA]
+
     def source_hashes():
-        return {name: digest((root / name).read_bytes()) for name in sorted(SOURCES)}
+        return {
+            name: digest((root / name).read_bytes())
+            for name in sorted(source_files(names))
+        }
 
     sources = source_hashes()
     files = {}
-    for name in MODELS:
+    for name in names:
         weights = export(name, "weights")
         validate_weights(name, weights)
         files[f"{name}.bin"] = weights
@@ -141,7 +158,7 @@ def freeze(folder, source_revision, *, fixtures=True):
     if source_hashes() != sources:
         raise ValueError("model sources changed during export")
     manifest = {
-        "schema": 1,
+        "schema": CURRENT_SCHEMA,
         "revision": source_revision,
         "sha256": {name: digest(data) for name, data in files.items()},
         "sources": sources,

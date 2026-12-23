@@ -3,7 +3,7 @@ use super::income::Income;
 use crate::{
     economy::{Resources, WorkerRace},
     features::*,
-    neural::{GoalActivations, GoalCortex, goal_flow, goal_flow_with_drain},
+    neural::{GoalActivations, GoalCortex, Potential, goal_flow, goal_flow_with_drain},
     owm::{OwmContactHistory, OwmObservation, OwmPrediction, OwmScouting, OwmStateNet},
     world::{CategoryScore, UnitData, World},
 };
@@ -11,6 +11,7 @@ use std::{error::Error, fs::File, io::Read};
 
 pub struct Models {
     goal: GoalCortex,
+    potential: Option<Potential>,
     opponent: OwmStateNet,
 }
 
@@ -40,9 +41,26 @@ pub struct Inference {
     pub believed_army: f64,
     pub features: [f64; 28],
     pub goals: GoalActivations,
+    /// Worker, mineral, gas, technology and army parity marginal values.
+    /// A legacy two-file bundle only supports the activation projection.
+    pub shadow_prices: Option<[f64; 5]>,
     pub flow: [f64; 6],
     pub lost: Option<f64>,
     pub killed: Option<f64>,
+}
+
+impl Inference {
+    pub fn expansion_seconds(&self, race: WorkerRace) -> f64 {
+        let army_price = self
+            .shadow_prices
+            .map_or_else(|| 0.35 * (self.goals.army - 0.50), |prices| prices[4]);
+        super::horizon::expansion_seconds(
+            race == WorkerRace::Zerg,
+            self.goals.expand,
+            &self.flow,
+            army_price,
+        )
+    }
 }
 
 fn read_model(path: &str, size: u64) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -72,6 +90,7 @@ pub struct Census {
     pub friendly_supply: f64,
     pub home_enemy_value: f64,
     pub home_enemy_supply: f64,
+    pub home_combatant: bool,
 }
 
 impl Census {
@@ -114,6 +133,9 @@ impl Census {
                 && k.ground_range > 0.
                 && halls.iter().any(|&(x, y)| (u.x - x).hypot(u.y - y) <= 34.)
             {
+                // A scouting worker still blocks an immediate purchase while
+                // visible, but does not establish a combat wave on its own.
+                c.home_combatant |= !matches!(u.kind, 45 | 84 | 104 | 116 | 268);
                 c.home_enemy_value += f64::from(k.mineral_cost + k.vespene_cost);
                 c.home_enemy_supply += f64::from(k.food_required);
             }
@@ -122,8 +144,17 @@ impl Census {
     }
 }
 impl Models {
+    pub fn has_potential(&self) -> bool {
+        self.potential.is_some()
+    }
+
     pub fn load() -> Result<Self, Box<dyn Error>> {
         Ok(Self {
+            potential: if std::path::Path::new("/potential.bin").try_exists()? {
+                Some(Potential::from_bytes(&read_model("/potential.bin", 6008)?)?)
+            } else {
+                None
+            },
             goal: GoalCortex::from_bytes(&read_model("/neural.bin", 20840)?)?,
             opponent: OwmStateNet::from_bytes(&read_model("/owm.bin", 31464)?)?,
         })
@@ -249,6 +280,10 @@ impl Models {
             None => goal_flow(&goals, &features),
         };
         Inference {
+            shadow_prices: self
+                .potential
+                .as_ref()
+                .map(|model| model.shadow_prices(&features)),
             obs,
             prediction,
             believed_army,

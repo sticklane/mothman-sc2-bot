@@ -117,6 +117,10 @@ impl Predictor {
             observed_race: None,
         })
     }
+    pub fn has_potential(&self) -> bool {
+        self.models.has_potential()
+    }
+
     // No mutable planner, ledger or command handle crosses this boundary.
     pub fn snapshot(
         &mut self,
@@ -201,35 +205,40 @@ impl Predictor {
         let i = self.models.evaluate(&context, &c);
         let prefer_army = eligible && i.flow[2] > i.flow[0];
         let row = self.trace.then(|| {
-        let e = i.obs.direct_evidence();
-        let p = i.prediction;
-        let mut prediction = vec![
-            p.workers,
-            p.bases,
-            p.gases,
-            p.army_weighted_p50,
-            p.army_weighted_p80,
-            p.army_unweighted_p50,
-            p.upgrades,
-        ];
-        prediction.extend(p.clade_shares);
-        json!({
-            "commitment_workers":commitment_workers,"prefer_army":prefer_army,
-            "income":income,"opening":opening,
-            "observed_race": format!("{:?}", i.obs.enemy_race),
-            "minerals":bank.minerals, "gas":bank.gas,
-            "open_slots":open,"believed_army":i.believed_army,
-            "retained_unweighted": context.contacts.retained_unweighted(),
-            "tick":world.tick, "workers":c.workers,"bases":c.bases,
-            "home_value":c.home_enemy_value,"home_supply":c.home_enemy_supply,
-            "visible_weighted":i.obs.visible_weighted_army,"retained_weighted":i.obs.retained_weighted_army,
-            "lost":i.lost,"killed":i.killed,
-            "owm_features":i.obs.features(),
-            "evidence":{"visible":e.visible_army_weighted,"unweighted":e.visible_army_unweighted,
-                "bases":e.confirmed_bases,"gases":e.confirmed_gases,"production":e.seen_production,
-                "scouted":e.scouted_enemy_main,"upgrades":e.seen_upgrades},
-            "prediction":prediction,"goal_features":i.features,"activations":i.goals.as_array(),"flow":i.flow
-        })
+            let e = i.obs.direct_evidence();
+            let p = i.prediction;
+            let mut prediction = vec![
+                p.workers,
+                p.bases,
+                p.gases,
+                p.army_weighted_p50,
+                p.army_weighted_p80,
+                p.army_unweighted_p50,
+                p.upgrades,
+            ];
+            prediction.extend(p.clade_shares);
+            let mut row = json!({
+                "commitment_workers":commitment_workers,"prefer_army":prefer_army,
+                "income":income,"opening":opening,
+                "observed_race": format!("{:?}", i.obs.enemy_race),
+                "minerals":bank.minerals, "gas":bank.gas,
+                "open_slots":open,"believed_army":i.believed_army,
+                "retained_unweighted": context.contacts.retained_unweighted(),
+                "tick":world.tick, "workers":c.workers,"bases":c.bases,
+                "home_value":c.home_enemy_value,"home_supply":c.home_enemy_supply,
+                "visible_weighted":i.obs.visible_weighted_army,"retained_weighted":i.obs.retained_weighted_army,
+                "lost":i.lost,"killed":i.killed,
+                "owm_features":i.obs.features(),
+                "evidence":{"visible":e.visible_army_weighted,"unweighted":e.visible_army_unweighted,
+                    "bases":e.confirmed_bases,"gases":e.confirmed_gases,"production":e.seen_production,
+                    "scouted":e.scouted_enemy_main,"upgrades":e.seen_upgrades},
+                "prediction":prediction,"goal_features":i.features,"activations":i.goals.as_array(),"flow":i.flow
+            });
+            if let Some(prices) = i.shadow_prices {
+                row["shadow_prices"] = json!(prices);
+                row["reserve_seconds"] = json!(i.expansion_seconds(frame.race));
+            }
+            row
         });
         Decision {
             row,

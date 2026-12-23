@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import uuid
@@ -77,6 +78,26 @@ def verify_models(folder):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.verify(folder)
+
+
+def verify_shadow_prices(rows, *, has_potential, trace):
+    for row in rows:
+        if not isinstance(row, dict):
+            raise TypeError(f"invalid {trace} row")
+        if has_potential:
+            prices = row.get("shadow_prices")
+            if (
+                not isinstance(prices, list)
+                or len(prices) != 5
+                or not all(
+                    type(price) is int
+                    or (type(price) is float and math.isfinite(price))
+                    for price in prices
+                )
+            ):
+                raise ValueError(f"invalid {trace} shadow prices")
+        elif "shadow_prices" in row:
+            raise ValueError(f"unexpected {trace} shadow prices")
 
 
 def run_opening(
@@ -201,7 +222,8 @@ def run_opening(
         if ":" in str(shadow_models):
             raise ValueError("mount source paths cannot contain colons")
         model_digests = verify_models(shadow_models)
-        for model in ("neural.bin", "owm.bin"):
+        for name in sorted(model_digests):
+            model = f"{name}.bin"
             model_mounts.extend(["-v", f"{shadow_models / model}:/{model}:ro"])
     digest = sha256(binary)
     map_digest = sha256(map_path) if raid is not None or second_army else None
@@ -344,6 +366,12 @@ def run_opening(
         if not isinstance(report.get("shadow"), list) or not report["shadow"]:
             raise ValueError("native opening must report a nonempty shadow list")
         report["model_sha256"] = model_digests
+    if isinstance(report.get("shadow"), list):
+        verify_shadow_prices(
+            report["shadow"],
+            has_potential=model_digests is not None and "potential" in model_digests,
+            trace="opening",
+        )
     return {**report, "binary_sha256": digest}
 
 

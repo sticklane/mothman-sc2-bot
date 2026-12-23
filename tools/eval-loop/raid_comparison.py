@@ -929,7 +929,7 @@ def compare(control, treatment):
         (deficit or (contact and models is not None))
         and (
             not isinstance(models, dict)
-            or set(models) != {"neural", "owm"}
+            or set(models) not in ({"neural", "owm"}, {"neural", "owm", "potential"})
             or any(
                 not isinstance(value, str)
                 or len(value) != 64

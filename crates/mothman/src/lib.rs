@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod arbitration;
+pub mod books;
 pub mod camera;
 pub mod defense;
 pub mod economy;

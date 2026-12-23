@@ -10,6 +10,7 @@ const GATHER: u32 = 3666;
 pub struct MineralSupport {
     assignments: BTreeMap<u64, Assignment>,
     contact_assist: bool,
+    preserve_movement: bool,
     // Only an accepted attack may transfer this flag into an assignment.
     contact_proposals: BTreeMap<u64, u64>,
     escaping: BTreeMap<u64, u64>,
@@ -42,14 +43,21 @@ pub fn can_assist(mining: bool, loaded: bool, ready: bool, escaping: bool, safe:
     mining && ready && safe && !(loaded || escaping)
 }
 
-// Keep mining through a glancing hit only while shields alone can
-// absorb a volley from every visible weapon already in range. Enemy
-// cooldowns and orders may be hidden. Do not assume a reload window.
-fn shield_covers_volley(world: &World, data: &UnitData, worker: &Unit) -> bool {
-    if worker.shield <= 0. || !worker.shield.is_finite() || worker.health != worker.health_max {
+/// During a hazard even a survivable volley cannot justify staying put.
+pub fn keep_mining(hazard: bool, moving: bool, shielded: bool, survives: bool) -> bool {
+    !hazard && survives && (moving || shielded)
+}
+
+fn hold_route(world: &World, data: &UnitData, worker: &Unit, hazard: bool, moving: bool) -> bool {
+    // Cooldowns may be hidden. Count every in-range weapon and never
+    // assume a reload window. An explicit direct target gives no buffer.
+    let Some(damage) = visible_volley(world, data, worker) else {
         return false;
-    }
-    survives_volley(world, data, worker, worker.shield)
+    };
+    let budget = worker.health + worker.shield;
+    let shielded = worker.health == worker.health_max && damage < f64::from(worker.shield);
+    let survives = budget.is_finite() && damage > 0. && damage < f64::from(budget);
+    keep_mining(hazard, moving, shielded, survives)
 }
 
 fn survives_volley(world: &World, data: &UnitData, worker: &Unit, budget: f32) -> bool {
@@ -93,6 +101,13 @@ fn harvest(tag: u64, patch: u64, intent: Intent) -> Proposal {
 }
 
 impl MineralSupport {
+    /// Let a miner already in motion continue through a survivable hit.
+    /// Explicit focus, ambiguous volleys and hazards still permit escape.
+    pub fn with_movement_buffer(mut self) -> Self {
+        self.preserve_movement = true;
+        self
+    }
+
     pub fn with_contact_assist(contact_assist: bool) -> Self {
         Self {
             contact_assist,
@@ -206,7 +221,13 @@ impl MineralSupport {
         for &worker in &miners {
             if claimed.contains(&worker.tag)
                 || !pressure.affects(&[worker.tag])
-                || (!overlapping(worker, &hazards) && shield_covers_volley(world, data, worker))
+                || hold_route(
+                    world,
+                    data,
+                    worker,
+                    overlapping(worker, &hazards),
+                    self.preserve_movement && pressure.moving_when_hit(worker.tag),
+                )
             {
                 continue;
             }
@@ -220,6 +241,11 @@ impl MineralSupport {
         }
         for &enemy in &enemies {
             let local = |u: &Unit| distance_sq(xy(u), xy(enemy)) <= DEFENSE_PERIMETER.powi(2);
+            let reaches = |w: &Unit| {
+                data.units
+                    .get(&w.kind)
+                    .is_some_and(|k| intercept(w, k, enemy, &hazards))
+            };
             let threats: Vec<_> = enemies.iter().copied().filter(|u| local(u)).collect();
             let mut responders: Vec<_> = guards
                 .iter()
@@ -231,11 +257,7 @@ impl MineralSupport {
                     .iter()
                     .filter(|(_, a)| a.target == enemy.tag && !a.brief)
                     .filter_map(|(tag, _)| world.allies.get(tag))
-                    .filter(|w| {
-                        data.units
-                            .get(&w.kind)
-                            .is_some_and(|k| intercept(w, k, enemy, &hazards))
-                    }),
+                    .filter(|w| reaches(w)),
             );
             let sufficient = |ours: &[&Unit]| {
                 estimate(ours, &threats, data).is_some_and(|e| e.first_kill <= e.first_loss)
@@ -253,9 +275,7 @@ impl MineralSupport {
                             w.buffs.iter().any(|b| matches!(b, 271 | 272)),
                             w.cooldown <= 0.,
                             self.escaping.contains_key(&w.tag),
-                            data.units
-                                .get(&w.kind)
-                                .is_some_and(|k| intercept(w, k, enemy, &hazards)),
+                            reaches(w),
                         )
                 })
                 .collect();

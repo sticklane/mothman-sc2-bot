@@ -1,6 +1,7 @@
 //! A model can nominate the next base. Eligibility and spending remain
 //! with the opening controller and the ordinary producer ledger.
 use mothman::local::goals::{Census, Inference};
+#[cfg(test)]
 use mothman::local::horizon::expansion_seconds;
 use mothman::{economy::Resources, world::World};
 use serde::Serialize;
@@ -41,6 +42,12 @@ pub fn allow_natural(
     available && approved && safe && staffed && bank >= cost
 }
 
+// A gap in visibility does not restore an undefended mineral line.
+// Current threats also veto building independently of this memory.
+pub fn awaiting_defense(previous: bool, combatant: bool, defended: bool) -> bool {
+    !defended && (previous || combatant)
+}
+
 pub fn release_claim(
     matching_error: bool,
     builder_dead: bool,
@@ -54,6 +61,7 @@ pub fn release_claim(
 pub struct Planner {
     builder: Option<u64>,
     retry_after: u32,
+    exposed: bool,
     pub last: Option<Advice>,
 }
 
@@ -68,9 +76,12 @@ pub struct Advice {
     pub visible_weighted: f64,
     pub retained_weighted: f64,
     pub flow: [f64; 6],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_prices: Option<[f64; 5]>,
     pub reserve_seconds: f64,
     pub mineral_rate: f64,
     pub action: Action,
+    pub awaiting_defense: bool,
 }
 
 impl Planner {
@@ -116,7 +127,10 @@ impl Planner {
         }
         let cost = site.price().minerals;
         let staffed = c.bases == 1 && c.workers >= frame.workers_wanted + hidden;
-        let safe = c.home_enemy_supply == 0. && c.home_enemy_value == 0.;
+        if recommendation.is_some() {
+            self.exposed = awaiting_defense(self.exposed, c.home_combatant, c.friendly_supply > 0.);
+        }
+        let safe = c.home_enemy_supply == 0. && c.home_enemy_value == 0. && !self.exposed;
         let available = site.open_slots().next().is_some();
         let ready = frame.sites > 0;
         let mut action = if allow_natural(staffed, safe, available, ready, bank.minerals, cost) {
@@ -125,15 +139,7 @@ impl Planner {
             Action::Wait
         };
         if let Some((inference, rate)) = recommendation {
-            // Racket's activation-only shadow price fallback. The frozen
-            // Goal Cortex does not include the separate potential model.
-            let army_price = 0.35 * (inference.goals.army - 0.50);
-            let seconds = expansion_seconds(
-                frame.race == mothman::economy::WorkerRace::Zerg,
-                inference.goals.expand,
-                &inference.flow,
-                army_price,
-            );
+            let seconds = inference.expansion_seconds(frame.race);
             if !seconds.is_finite() || !rate.is_finite() || *rate < 0. {
                 return Err("invalid expansion forecast");
             }
@@ -156,9 +162,11 @@ impl Planner {
                 visible_weighted: inference.obs.visible_weighted_army,
                 retained_weighted: inference.obs.retained_weighted_army,
                 flow: inference.flow,
+                shadow_prices: inference.shadow_prices,
                 reserve_seconds: seconds,
                 mineral_rate: *rate,
                 action,
+                awaiting_defense: self.exposed,
             });
         }
         Ok(action)
@@ -187,6 +195,22 @@ mod tests {
         assert!(within_window(48, 1., 12.));
         for rate in [0., -1., f64::NAN, f64::INFINITY] {
             assert!(!within_window(1, rate, 12.));
+        }
+    }
+
+    #[test]
+    fn a_lull_cannot_open_an_undefended_expansion() {
+        let mut prior = false;
+        for (combatant, guarded, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            prior = awaiting_defense(prior, combatant, guarded);
+            assert_eq!(prior, expected);
         }
     }
 

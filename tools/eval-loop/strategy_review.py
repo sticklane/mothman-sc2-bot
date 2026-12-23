@@ -7,7 +7,7 @@ from pathlib import Path
 
 from clips import WORKERS, hallucinated
 from native_match_review import RACES, RESULTS
-from native_opening import sha256
+from native_opening import sha256, verify_shadow_prices
 from play_review import HALLS, clean, parse
 
 
@@ -97,6 +97,12 @@ def trace_rows(match):
         raise ValueError(
             "expected a complete native shadow or neural expansion study trace"
         )
+    digests = match.get("model_sha256", {})
+    if not isinstance(digests, dict) or match.get("potential_model", False) is not (
+        "potential" in digests
+    ):
+        raise ValueError("potential model flag disagrees with model digests")
+    verify_shadow_prices(rows, has_potential="potential" in digests, trace="strategy")
     for i, row in enumerate(rows):
         if (
             not isinstance(row, dict)
@@ -291,6 +297,17 @@ def verify_advice(checkpoints, rows):
                 )
             },
         }
+        if "shadow_prices" in row:
+            seconds = row.get("reserve_seconds")
+            if (
+                type(seconds) not in (float, int)
+                or not math.isfinite(seconds)
+                or seconds <= 0
+            ):
+                raise ValueError("invalid expansion reserve window")
+            expected.update(shadow_prices=row["shadow_prices"], reserve_seconds=seconds)
+        elif "shadow_prices" in advice:
+            raise ValueError("unexpected planner shadow prices")
         if any(advice.get(k) != v for k, v in expected.items()):
             raise ValueError(f"planner and strategy disagree at loop {tick}")
         previous = tick

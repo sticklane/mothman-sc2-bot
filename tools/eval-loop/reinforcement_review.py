@@ -69,11 +69,26 @@ def check_pair(shadow, reinforce):
             if match["stats"][name] != {}:
                 raise ValueError(f"{enabled} has {name}")
         models = match["model_sha256"]
-        if set(models) != {"neural", "owm"} or any(
-            not re.fullmatch("[0-9a-f]{64}", value)
-            for value in (*models.values(), match["binary_sha256"], match["map_sha256"])
+        if (
+            not isinstance(models, dict)
+            or set(models) not in ({"neural", "owm"}, {"neural", "owm", "potential"})
+            or any(
+                not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
+                for value in (
+                    *models.values(),
+                    match["binary_sha256"],
+                    match["map_sha256"],
+                )
+            )
         ):
             raise ValueError("invalid binary, map or model hash")
+        if (
+            "potential" in models
+            and match.get("potential_model") is not True
+            or "potential" not in models
+            and "potential_model" in match
+        ):
+            raise ValueError("potential model marker differs from verified hashes")
     for key in SETTINGS:
         if shadow.get(key) != reinforce.get(key):
             raise ValueError(f"paired settings differ at {key}")

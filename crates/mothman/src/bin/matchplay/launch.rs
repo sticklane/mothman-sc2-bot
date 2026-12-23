@@ -45,6 +45,7 @@ pub(super) struct Launch {
     pub pair_budget: bool,
     pub pylon_only: bool,
     pub finish_site: bool,
+    pub mineral_support: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub directive: Option<Directive>,
@@ -134,6 +135,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             pair_budget: opts.pair_budget,
             pylon_only: opts.pylon_only,
             finish_site: false,
+            mineral_support: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
             directive: if opts.split_fire {
@@ -165,6 +167,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let mineral_support = flag("--mineral-support");
     let split_fire = flag("--split-fire");
     let pair_budget = flag("--pair-budget");
     let pair_supply = flag("--pair-supply");
@@ -226,7 +229,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
@@ -307,6 +310,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         twelve_pool,
         auto_opening: false,
         finish_site,
+        mineral_support,
         guard_expansion,
         early_pair,
         boost_pair,
@@ -346,6 +350,30 @@ mod tests {
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
+    }
+
+    #[test]
+    fn mineral_support_is_exclusive_to_computer_trials() {
+        let local = "5001 Map.SC2Map Zerg 789 540 260 900 Terran 1 6200";
+        assert!(!options(local).mineral_support);
+        let trial = options(&format!("{local} --gas --mineral-support --study-from 4"));
+        assert!(trial.mineral_support && trial.use_gas);
+        assert_eq!(trial.study_start, Some(4));
+
+        let ladder = "--GamePort 5002 --StartPort 5100 --race Zerg --caps 540 260 900";
+        assert!(!options(ladder).mineral_support);
+        for flags in [
+            "--mineral-support",
+            "--host Map.SC2Map --seed 789 --mineral-support",
+        ] {
+            let args = format!("{ladder} {flags}");
+            let args = args.split_whitespace().map(String::from).collect();
+            let error = parse(args).err().expect("ladder rejects local option");
+            assert_eq!(
+                error.to_string(),
+                "unknown ladder argument --mineral-support"
+            );
+        }
     }
 
     #[test]

@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-one current Rust functions whose syntax is shared with Rattle
+extracts forty-four current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -191,6 +191,11 @@ builder, policy approval and the bank. The second permits releasing a
 claim after failure or builder death only in the absence of a pending
 or completed expansion. The caller matches SC2 errors to unit and ability.
 The ordinary ledger still checks minerals and settles the purchase.
+One contract retains a detected intrusion across gaps in vision until
+friendly army supply appears. Another requires a survivable volley and
+no overlapping hazard before a moving miner can ignore recent damage.
+A stationary miner must also have the shield buffer. The proxy cleanup
+contract only releases unplaced builds assigned to a proxy site.
 A separate contract limits saving to an eligible, defended expansion
 inside the reserve window while short of minerals and outside an opening.
 The early Pool contract keeps a warning until peaceful evidence clears it.
@@ -809,6 +814,29 @@ reveals an incompatible race, the selection keeps its original book and
 signals a fallback. Only the ZvP 12 Pool has an experimental executor.
 This library does not change archive eligibility or execute any orders.
 
+The `books` catalog contains the 18 cheese openings and 15 macro and
+reactive books from the production registry. `books::transitions::evaluate`
+takes an observation, scouting signals and a book lookup. It returns the
+active book, ordered steps, gas pull, posture and handoff decision.
+Project accepted orders that have yet to appear in the observation with
+`BookWorld::with_commits`. Remove observed, rejected or cancelled orders
+from that input before the next evaluation. After a fallback, cleanup
+preserves placed foundations, expansions and ordinary construction.
+
+Regenerate the catalog after editing a production book. The external
+test checks its bytes, then compares the Rust decisions and step
+readiness with the production Racket evaluator across all 33 books.
+
+```bash
+racket crates/mothman/tools/export-books.rkt > "$RUN/books.json"
+cmp "$RUN/books.json" crates/mothman/src/books.json
+cargo test --manifest-path crates/mothman/Cargo.toml --locked --test books -- --include-ignored
+```
+
+This is offline coverage. A live controller still needs to reconcile
+SC2 orders, allocate builders and producers, place structures and choose
+when to abandon an attack based on losses.
+
 Compare routing with the workflow, packaged races and Racket registry.
 The runtime test also checks seed derivation and race changes around the
 45-second lock. A cold production Racket load can take several minutes.
@@ -960,11 +988,17 @@ a change in the model can release the hold on the next observation.
 Supply, core technology, workers and the first defenders keep priority.
 There is no accumulated income credit. Only the real bank can pay.
 
-The Rust experiment uses the activation-only army price projection in
-`goal-cortex.rkt`. The production governor uses a separate potential model
-whose weights are absent from the frozen bundle. The window formula can
-agree given the same price even when the two governors choose different
-actions. Check low-bank openings before drawing conclusions about saving.
+A live model remembers an armed home intrusion until friendly army supply
+is positive. This prevents a momentary break in contact from authorizing
+a new base before the first defenders exist. Supply can be away from home,
+so the check alone cannot establish that the mineral line is defended.
+
+Schema 2 bundles add `potential.bin` with 750 parameters. The Rust model
+computes the five shadow prices from the same normalized goal inputs used
+by Racket. The expansion forecast consumes the army price. Schema 1 keeps
+the original activation projection for old captures. Comparisons require
+matching bundle hashes. Agreement on price does not imply agreement on
+production or army orders.
 
 To audit the actual advice, repeat the run with a study. The strategy
 history starts at loop zero even when unit capture begins later.
@@ -978,6 +1012,37 @@ python3 -B tools/eval-loop/native_match.py "${args[@]}" --models "$RUN/models" -
 racket crates/mothman/tools/check-strategy.rkt "$RUN/study.json"
 python3 -B tools/eval-loop/strategy_review.py "$RUN/study.json"
 ```
+
+### Test mineral defense during an expansion
+
+Use an isolated run directory under the arena with a frozen siege binary
+and model bundle. This example creates one Zealot per wave near the main.
+The second run lets miners help in contact and escape to another mineral
+patch. A worker already moving when hit may continue if observed health
+and shields cover the next visible volley. Hazards and explicit focus
+can still trigger an escape. The scheduler protects reserved builders
+and tracks accepted worker orders. This is a local opt-in experiment.
+
+```bash
+python3 -B -c 'import json; print(json.dumps([dict(tick=1924+184*i, ally=False, kind=73, count=1, dx=6, dy=1) for i in range(5)]))' > "$RUN/waves.json"
+args=("$RUN/siege" --map UltraloveAIE_v2.SC2Map --race Random --opponent Protoss
+      --seed 790 --difficulty 1 --caps 540 260 900 --loop-limit 6608
+      --expand --gas --study-from 4 --models "$RUN/models" --siege-waves "$RUN/waves.json")
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --replay "$RUN/base.SC2Replay" > "$RUN/base.json"
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --mineral-support --replay "$RUN/help.SC2Replay" > "$RUN/help.json"
+racket crates/mothman/tools/check-strategy.rkt "$RUN/base.json"
+racket crates/mothman/tools/check-strategy.rkt "$RUN/help.json"
+python3 -B tools/eval-loop/expansion_pressure.py "$RUN/base.json" "$RUN/help.json"
+```
+
+The comparison verifies the shared settings and replay evidence, then
+identifies the first changed command. It also accepts a shadow-model
+control paired with a live model. Use `matched_losses` for losses through
+the earlier ending. Compare both results and ending ticks separately.
+Fewer dead workers can coincide with an earlier defeat. Economy samples
+come from the last checkpoint of each run. Local assignments exclude
+workers in transit. Check rejected orders and delayed errors before
+interpreting a difference.
 
 ### Observe live strategy without changing orders
 
@@ -1467,7 +1532,7 @@ python3 -B tools/eval-loop/raid_comparison.py "$RUN/trace/raid.json" "$RUN/respo
 
 The trace uses a separate ledger before the first purchase every four
 loops after the opening checkpoint. The checker verifies that gameplay
-reports match the controls and reloads both models from the checkout.
+reports match the controls and reloads the matching model set from the checkout.
 For each frame it sends Racket the normalized features, effective workers
 including observed orders, threat floors, open slots, quota and bank.
 Racket recomputes the worker and army activations, their flow weights,

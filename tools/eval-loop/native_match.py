@@ -19,6 +19,7 @@ from native_opening import (
     resolve_map,
     sha256,
     verify_models,
+    verify_shadow_prices,
 )
 
 RACES = ("Terran", "Zerg", "Protoss", "Random")
@@ -107,7 +108,10 @@ def run_match(
     pair_supply=False,
     pair_budget=False,
     split_fire=False,
+    mineral_support=False,
 ):
+    if type(mineral_support) is not bool:
+        raise TypeError("mineral_support must be a boolean")
     model_modes = {
         "--models": models,
         "--shadow-models": shadow_models,
@@ -271,7 +275,8 @@ def run_match(
         if ":" in str(model_dir):
             raise ValueError("invalid model path")
         digests = verify_models(model_dir)
-        for name in ("neural.bin", "owm.bin"):
+        for model in sorted(digests):
+            name = f"{model}.bin"
             mounts.extend(["-v", f"{model_dir / name}:/{name}:ro"])
     binary_digest, map_digest = sha256(binary), sha256(map_path)
     name = f"mothman-match-{uuid.uuid4().hex}"
@@ -323,6 +328,7 @@ def run_match(
         *(["--pair-budget"] if pair_budget else []),
         *(["--split-fire"] if split_fire else []),
         *(["--pylon-only"] if pylon_only else []),
+        *(["--mineral-support"] if mineral_support else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -410,10 +416,24 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
+        if mineral_support:
+            expected["mineral_support"] = True
+        elif "mineral_support" in report:
+            raise ValueError("unexpected mineral_support report")
         if shadow_models is not None or reinforce_models is not None:
             expected["neural"] = False
         if reinforce_models is not None and "shadow_models" in report:
             raise ValueError("reinforcement report includes a shadow model flag")
+        has_potential = digests is not None and "potential" in digests
+        if (
+            has_potential
+            and report.get("potential_model") is not True
+            or not has_potential
+            and "potential_model" in report
+        ):
+            raise ValueError(
+                "native match potential model differs from verified bundle"
+            )
         if model_dir is not None:
             if verify_models(model_dir) != digests:
                 raise ValueError("model changed during match")
@@ -466,6 +486,7 @@ def run_match(
                 or not end <= 4 * len(rows) <= end + (0 if result == "Limit" else 4)
             ):
                 raise ValueError("incomplete strategy trace")
+            verify_shadow_prices(rows, has_potential=has_potential, trace="strategy")
         elif "strategy" in report:
             raise ValueError("unexpected strategy trace")
         if sha256(binary) != binary_digest or sha256(map_path) != map_digest:
@@ -567,6 +588,7 @@ def main():
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument("--split-fire", action="store_true")
+    parser.add_argument("--mineral-support", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -594,8 +616,18 @@ def main():
     )
     parser.add_argument("--twelve-pool", action="store_true")
     parser.add_argument("--batch-waves", action="store_true")
+    parser.add_argument(
+        "--siege-waves",
+        type=Path,
+        help="File containing the JSON array of relative waves for the local siege binary",
+    )
     args = parser.parse_args()
     try:
+        waves = None
+        if args.siege_waves is not None:
+            waves = json.loads(args.siege_waves.read_text())
+            if not isinstance(waves, list) or not waves:
+                raise ValueError("expected a nonempty siege wave array")
         report = run_match(
             args.binary,
             resolve_map(args.arena_dir, args.map),
@@ -632,6 +664,8 @@ def main():
             pair_supply=args.pair_supply,
             pair_budget=args.pair_budget,
             split_fire=args.split_fire,
+            waves=waves,
+            mineral_support=args.mineral_support,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

@@ -596,6 +596,38 @@ class SecondArmyLauncher(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shadow list"):
                 run_opening(*args, second_army=True, shadow_models=folder)
 
+    def test_potential_models_require_opening_shadow_prices(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Zerg", 456, [60, 30, 40], 90)
+        folder = Path("/tmp/staged models")
+        digests = {"neural": "a" * 64, "owm": "b" * 64, "potential": "c" * 64}
+        with (
+            patch("native_opening.verify_models", return_value=digests) as verify,
+            patch(
+                "native_opening.subprocess.run",
+                return_value=SimpleNamespace(
+                    stdout='{"shadow":[{"tick":4,"shadow_prices":[1,0,0,0,0]}]}'
+                ),
+            ) as run,
+        ):
+            result = run_opening(*args, second_army=True, shadow_models=folder)
+            self.assertIn(
+                f"{folder}/potential.bin:/potential.bin:ro", run.call_args.args[0]
+            )
+            self.assertEqual(result["model_sha256"], digests)
+            with self.assertRaisesRegex(ValueError, "unexpected opening shadow prices"):
+                run_opening(*args, second_army=True)
+            verify.return_value = {
+                name: value for name, value in digests.items() if name != "potential"
+            }
+            with self.assertRaisesRegex(ValueError, "unexpected opening shadow prices"):
+                run_opening(*args, second_army=True, shadow_models=folder)
+            verify.return_value = digests
+            run.return_value.stdout = '{"shadow":[{"tick":4}]}'
+            with self.assertRaisesRegex(ValueError, "invalid opening shadow prices"):
+                run_opening(*args, second_army=True, shadow_models=folder)
+
     def test_assist_skirmish_is_only_forwarded_for_raids(self):
         import sys
 

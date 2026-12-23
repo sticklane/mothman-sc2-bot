@@ -509,6 +509,14 @@ class RaidComparison(unittest.TestCase):
         result = compare(control, treatment)
         self.assertEqual(result["respond_to_deficit"]["deficit_army_orders"], 0)
 
+    def test_deficit_models_require_matching_potential_weights(self):
+        control, treatment = deficit_pair()
+        control["model_sha256"]["potential"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "unmatched shadow models"):
+            compare(control, treatment)
+        treatment["model_sha256"]["potential"] = "d" * 64
+        compare(control, treatment)
+
     def test_deficit_comparison_rejects_unmatched_or_unverified_evidence(self):
         corruptions = (
             (lambda r: r.update(policy="assist"), "same-policy"),

@@ -133,9 +133,7 @@ def compare(rows, answers):
 
 
 def run(files, controls):
-    digests = {
-        name: models.digest(models.export(name, "weights")) for name in models.MODELS
-    }
+    digests = None
     results = {}
     total = Counter()
     seen = set()
@@ -147,6 +145,18 @@ def run(files, controls):
             if controls
             else None
         )
+        if digests is None:
+            # Legacy runs remain auditable. Keep one model set per comparison.
+            keys = report.get("model_sha256")
+            if not isinstance(keys, dict) or set(keys) not in (
+                {"neural", "owm"},
+                set(models.MODELS),
+            ):
+                raise ValueError("unknown opening model set")
+            digests = {
+                name: models.digest(models.export(name, "weights"))
+                for name in sorted(keys)
+            }
         rows = snapshots(report, digests, control)
         signature = models.digest(json.dumps(report, sort_keys=True).encode())
         if signature in seen:

@@ -26,11 +26,12 @@ class FreezeModels(unittest.TestCase):
             expected = freeze(original, REVISION)
             manifest = json.loads((original / "manifest.json").read_text())
             self.assertEqual(manifest["revision"], REVISION)
-            self.assertEqual(len(manifest["sources"]), 4)
+            self.assertEqual(manifest["schema"], 2)
+            self.assertEqual(len(manifest["sources"]), 5)
             moved = Path(temp) / "moved"
             shutil.move(original, moved)
             self.assertEqual(verify(moved), expected)
-            self.assertEqual(set(expected), {"neural", "owm"})
+            self.assertEqual(set(expected), {"neural", "owm", "potential"})
             (moved / "neural.json").write_bytes(b"[]")
             with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
                 verify(moved)
@@ -72,4 +73,52 @@ class FreezeModels(unittest.TestCase):
             del manifest["revision"]
             path.write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "source revision"):
+                verify(folder)
+
+    def test_legacy_bundle_has_only_its_two_verified_models(self):
+        for fixtures in (False, True):
+            with (
+                self.subTest(fixtures=fixtures),
+                TemporaryDirectory() as temp,
+                patch("freeze_models.export", side_effect=output),
+            ):
+                folder = Path(temp) / "models"
+                freeze(folder, REVISION, fixtures=fixtures)
+                path = folder / "manifest.json"
+                manifest = json.loads(path.read_text())
+                manifest["schema"] = 1
+                del manifest["sources"]["crates/mothman/tools/export-potential.rkt"]
+                del manifest["sha256"]["potential.bin"]
+                if fixtures:
+                    del manifest["sha256"]["potential.json"]
+                    (folder / "potential.json").unlink()
+                path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "unverified model file"):
+                    verify(folder)
+                (folder / "potential.bin").unlink()
+                self.assertEqual(set(verify(folder)), {"neural", "owm"})
+
+    def test_new_bundle_rejects_missing_or_malformed_potential(self):
+        with (
+            TemporaryDirectory() as temp,
+            patch("freeze_models.export", side_effect=output),
+        ):
+            folder = Path(temp) / "models"
+            freeze(folder, REVISION, fixtures=False)
+            potential = folder / "potential.bin"
+            potential.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(folder)
+            potential.write_bytes(output("potential", "weights")[:-8])
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch for potential"):
+                verify(folder)
+            path = folder / "manifest.json"
+            manifest = json.loads(path.read_text())
+            manifest["sha256"]["potential.bin"] = digest(potential.read_bytes())
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "invalid potential weights"):
+                verify(folder)
+            del manifest["sha256"]["potential.bin"]
+            path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "invalid model manifest files"):
                 verify(folder)

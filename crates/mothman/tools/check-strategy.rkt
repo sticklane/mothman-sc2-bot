@@ -213,8 +213,14 @@
 (when (and neural? (not with-income?))
   (fail "neural expansion study requires economic evidence"))
 
-(define-values (_ max-prediction max-activation max-flow)
-  (for/fold ([previous -4] [max-prediction 0.0] [max-activation 0.0] [max-flow 0.0])
+(define potential? (hash-ref run 'potential_model #f))
+(define digests (hash-ref run 'model_sha256 (hasheq)))
+(unless (and (boolean? potential?) (hash? digests)
+             (eq? potential? (hash-has-key? digests 'potential)))
+  (fail "potential availability disagrees with frozen model set"))
+
+(define-values (_ max-prediction max-activation max-flow max-price)
+  (for/fold ([previous -4] [max-prediction 0.0] [max-activation 0.0] [max-flow 0.0] [max-price 0.0])
             ([row (in-list rows)])
     (define tick (field row 'tick))
     (unless (and (exact-nonnegative-integer? tick) (= tick (+ previous 4)))
@@ -238,6 +244,14 @@
                     (max remembered (list-ref predictions 5)) tick 'believed_army))
     (define activations
       (for/list ([v (in-flvector (evaluate-goal-cortex-flvec goal-x))]) v))
+    (unless (eq? potential? (hash-has-key? row 'shadow_prices))
+      (fail "tick ~a: unexpected or missing shadow prices" tick))
+    (define price-error
+      (if potential?
+          (compare row tick 'shadow_prices
+                   (for/list ([v (in-flvector (evaluate-pro-shadow-prices-flvec goal-x))]) v)
+                   (lambda (_) 1.0))
+          0.0))
     (define flow
       (for/list ([v (in-flvector (goal-flow-simplex (apply goal-activations activations)
                                                      #:features goal-x
@@ -254,10 +268,12 @@
     (values tick
             (max max-prediction (compare row tick 'prediction predictions (lambda (v) (max 1.0 (abs v)))))
             (max max-activation (compare row tick 'activations activations (lambda (_) 1.0)))
-            (max max-flow (compare row tick 'flow flow (lambda (_) 1.0))))))
+            (max max-flow (compare row tick 'flow flow (lambda (_) 1.0)))
+            (max max-price price-error))))
 
 (write-json (hasheq 'rows (length rows)
                     'max_prediction_error max-prediction
                     'max_activation_error max-activation
-                    'max_flow_error max-flow))
+                    'max_flow_error max-flow
+                    'max_shadow_price_error (if potential? max-price 'null)))
 (newline)

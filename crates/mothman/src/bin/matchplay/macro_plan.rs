@@ -393,7 +393,8 @@ impl Frame {
                         && bank.supply_halves >= army.price().supply_halves,
                 )
             });
-        let expand = !(self.pair_due && can_train_pair)
+        let expand = build_natural != super::natural::Action::Save
+            && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
             && self.sites > 0
             && self.sites < 3

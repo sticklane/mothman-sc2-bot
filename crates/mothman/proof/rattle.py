@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "books/transitions.rs",
+        "release_proxy",
+        "not (placed || not proxy || not build)",
+    ),
+    (
+        "defense/mineral_support.rs",
+        "keep_mining",
+        "not (hazard || not survives || (not moving && not shielded))",
+    ),
+    (
         "defense.rs",
         "activate_beam",
         "not (active || not funded || not reachable || committed)",
@@ -135,6 +145,11 @@ CONTRACTS = (
         "bin/matchplay/operations.rs",
         "can_recall",
         "capable && not engaged && (outbound || idle)",
+    ),
+    (
+        "bin/matchplay/natural.rs",
+        "awaiting_defense",
+        "(combatant && not defended) || (previous && not defended)",
     ),
     (
         "bin/matchplay/natural.rs",

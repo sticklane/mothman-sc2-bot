@@ -7,7 +7,9 @@ use std::array;
 use std::fmt;
 
 mod flow;
+mod potential;
 pub use flow::{goal_flow, goal_flow_with_drain};
+pub use potential::Potential;
 
 pub const GOAL_FEATURES: usize = 28;
 pub const GOAL_HEADS: usize = 10;

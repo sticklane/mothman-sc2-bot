@@ -259,7 +259,29 @@ fn shield_buffer_requires_room_for_all_visible_hits_and_no_direct_target() {
             .iter()
             .any(|p| p.intent == Intent::Escape && p.tags == [2])
     };
+    let buffered_escape = |w: &World, moved: bool| {
+        let mut before = w.clone();
+        before.tick = 0;
+        let worker = before.allies.get_mut(&2).unwrap();
+        worker.shield = 20.;
+        if moved {
+            worker.x -= 0.15;
+        }
+        let pressure = Pressure::between(&before, w);
+        MineralSupport::default()
+            .with_movement_buffer()
+            .plan(w, &data, &[], &pressure)
+            .iter()
+            .any(|p| p.intent == Intent::Escape && p.tags == [2])
+    };
     assert!(!escapes(&world, &data));
+    world.allies.get_mut(&2).unwrap().shield = 8.;
+    assert!(buffered_escape(&world, false));
+    assert!(!buffered_escape(&world, true));
+    world.allies.get_mut(&2).unwrap().shield = 0.;
+    world.allies.get_mut(&2).unwrap().health = 8.;
+    assert!(buffered_escape(&world, true));
+    world.allies.get_mut(&2).unwrap().health = 20.;
     world.allies.get_mut(&2).unwrap().shield = 8.;
     assert!(escapes(&world, &data));
     world.allies.get_mut(&2).unwrap().shield = 12.;
@@ -279,6 +301,7 @@ fn shield_buffer_requires_room_for_all_visible_hits_and_no_direct_target() {
         .orders
         .push(order(ATTACK, 2));
     assert!(escapes(&world, &data));
+    assert!(buffered_escape(&world, true));
     world.enemies.get_mut(&RAIDER).unwrap().orders.clear();
     world.allies.get_mut(&2).unwrap().health = 19.;
     assert!(escapes(&world, &data));

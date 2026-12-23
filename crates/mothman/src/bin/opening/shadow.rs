@@ -76,6 +76,7 @@ impl Shadow {
         let Inference {
             obs,
             prediction,
+            shadow_prices,
             features,
             goals,
             flow,
@@ -108,6 +109,9 @@ impl Shadow {
             "observed_workers":c.workers,"workers_with_orders":ctx.frame.workers.workers_including_orders(),
             "target":plan.target,"minerals":bank.minerals,"gas":bank.gas,"supply_halves":bank.supply_halves,
             "unrestricted":unrestricted});
+        if let Some(prices) = shadow_prices {
+            row["shadow_prices"] = json!(prices);
+        }
         if ctx.race != WorkerRace::Zerg {
             return Ok(Probe { row, guard: false });
         }

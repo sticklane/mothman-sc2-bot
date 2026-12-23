@@ -26,20 +26,25 @@ mod study;
 mod threats;
 
 use mothman::{
-    actions::Action,
+    actions::{Action, Target},
     camera::CameraTour,
+    defense::MineralSupport,
     economy::WorkerRace,
+    engagement::Pressure,
     local::{
         mining::Mining,
         production::{self, Admission},
     },
     runtime::{FrameInput, Runtime},
+    scheduler::Candidate,
     transport::game::{LocalGame, MatchObservation},
     world::{MapInfo, UnitData, World},
 };
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::BTreeMap, env, error::Error, fs::File, io::Write};
+
+const SUPPORT: u32 = 7;
 
 #[derive(Default, Serialize)]
 struct Stats {
@@ -167,6 +172,7 @@ pub fn play(
         batch_waves,
         expand,
         neural,
+        mineral_support,
         shadow_models,
         reinforce_models,
         cohesion,
@@ -200,11 +206,16 @@ pub fn play(
         .then(|| strategy::Predictor::load(&map.start_locations, trace_strategy, reinforce_models))
         .transpose()?;
     let mut strategy_rows = Vec::new();
+    let mut expansion_log = Vec::new();
+    let mut last_expansion_state = None;
     let mut planner = natural::Planner::default();
     let mut starting_base = None;
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
+    let mut support =
+        mineral_support.then(|| MineralSupport::with_contact_assist(true).with_movement_buffer());
+    let mut previous: Option<Box<World>> = None;
     let mut stats = Stats::default();
     let mut first_pair = Vec::new();
     let mut advanced_orders = 0_u32;
@@ -409,6 +420,16 @@ pub fn play(
         } else {
             natural::Action::Wait
         };
+        if trace_strategy && neural {
+            // Sparse transitions use the decision tick, not the later checkpoint.
+            let exposed = planner.last.as_ref().is_some_and(|a| a.awaiting_defense);
+            let state = (build_natural, exposed);
+            if last_expansion_state != Some(state) {
+                expansion_log.push(json!({"tick":world.tick,"action":build_natural,
+                    "awaiting_defense":exposed}));
+                last_expansion_state = Some(state);
+            }
+        }
         let plan = frame.reserve(
             &mut game,
             &world,
@@ -418,6 +439,33 @@ pub fn play(
             build_natural,
         )?;
         let (slots, mut external) = production::proposals(plan.as_ref())?;
+        let active = study_start.is_none_or(|start| world.tick >= start);
+        if active && let Some(support) = &mut support {
+            let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {
+                Pressure::between(before, &world)
+            });
+            let mut guards = army.clone();
+            guards.extend_from_slice(queens);
+            for proposal in support.plan(&world, &data, &guards, &pressure) {
+                // The exchange estimate assumes the whole group can respond.
+                // Never split off a builder that the ledger has already reserved.
+                if slots
+                    .iter()
+                    .any(|slot| proposal.tags.contains(&slot.producer.0))
+                {
+                    continue;
+                }
+                external.push(Candidate {
+                    source: SUPPORT,
+                    intent: proposal.intent,
+                    ability: proposal.order.ability,
+                    tags: proposal.tags,
+                    target: Target::Unit(proposal.order.target),
+                    value: 1,
+                    events: std::num::NonZeroU32::MIN,
+                });
+            }
+        }
         if expand {
             mining.propose_expansion(&world, race, &slots, &mut external);
         }
@@ -438,7 +486,6 @@ pub fn play(
                 tags: queens.to_vec(),
             });
         }
-        let active = study_start.is_none_or(|start| world.tick >= start);
         let mut directives = Vec::new();
         if escort_battery && operations.crossing_group(&world, &mut groups) {
             directives.push((operations::ESCORT, Directive::ReachBattery));
@@ -493,6 +540,20 @@ pub fn play(
                     && let Action::UnitCommand { tags, .. } = action
                 {
                     stats.cheese_launch.get_or_insert_with(||json!({"tick":world.tick,"live_lings":frame.combat.completed_units(),"ordered_lings":tags.len()}));
+                }
+                if let Some(support) = &mut support
+                    && result.accepted()
+                    && origin.is_some_and(|o| o.source == SUPPORT)
+                    && let Action::UnitCommand {
+                        ability,
+                        tags,
+                        target: Target::Unit(target),
+                        ..
+                    } = action
+                {
+                    for &tag in tags {
+                        support.accepted(&world, *ability, tag, *target);
+                    }
                 }
                 if boost_pair && result.accepted() {
                     chrono.accepted(world.tick, action);
@@ -586,6 +647,9 @@ pub fn play(
             stats.record(world.tick, receipt);
         }
         setup(&mut game, &world, &data, &map)?;
+        if mineral_support {
+            previous = Some(world);
+        }
         game.advance(4)?;
         expected += 4;
     };
@@ -609,12 +673,24 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     mode.annotate(&mut report);
+    if mineral_support {
+        report["mineral_support"] = json!(true);
+    }
+    if observer
+        .as_ref()
+        .is_some_and(strategy::Predictor::has_potential)
+    {
+        report["potential_model"] = json!(true);
+    }
     if shadow_models || reinforce_models {
         report[if shadow_models {
             "shadow_models"
         } else {
             "reinforce_models"
         }] = json!(true);
+    }
+    if trace_strategy && neural {
+        report["expansion_plan"] = serde_json::Value::Array(expansion_log);
     }
     if trace_strategy {
         report["strategy"] = serde_json::Value::Array(strategy_rows);

@@ -139,6 +139,26 @@ class StrategyReviewTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 trace_rows(dict(match, **invalid))
 
+    def test_prices_require_the_corresponding_bundle_and_complete_trace(self):
+        match = {
+            "shadow_models": True,
+            "end_tick": 4,
+            "loop_limit": 4,
+            "result": "Limit",
+            "strategy": [decision(0)],
+        }
+        match["strategy"][0].update(shadow_prices=[0.0] * 5)
+        with self.assertRaises(ValueError):
+            trace_rows(match)
+        match.update(
+            potential_model=True,
+            model_sha256={"potential": "a" * 64, "owm": "b" * 64, "neural": "c" * 64},
+        )
+        self.assertEqual(trace_rows(match), match["strategy"])
+        del match["strategy"][0]["shadow_prices"]
+        with self.assertRaises(ValueError):
+            trace_rows(match)
+
     def test_planner_uses_reported_inputs_even_when_a_claim_persists(self):
         row = dict(
             decision(0),
@@ -163,6 +183,12 @@ class StrategyReviewTests(unittest.TestCase):
         }
         checkpoints = [{"tick": tick, "advice": advice} for tick in [4, 8]]
         self.assertEqual(verify_advice(checkpoints, [row, decision(4)]), 2)
+        row.update(shadow_prices=[0.2] * 5, reserve_seconds=12.0)
+        advice.update(shadow_prices=[0.2] * 5, reserve_seconds=12.0)
+        self.assertEqual(verify_advice(checkpoints, [row, decision(4)]), 2)
+        for changed in ({"shadow_prices": [0.3] * 5}, {"reserve_seconds": 15.0}):
+            with self.assertRaises(ValueError):
+                verify_advice([{"tick": 4, "advice": dict(advice, **changed)}], [row])
         for change in (
             {"flow": [0, 1, 0, 0, 0, 0]},
             {"observed_race": "Terran"},

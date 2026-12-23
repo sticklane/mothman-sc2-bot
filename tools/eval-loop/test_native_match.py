@@ -104,11 +104,34 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_match(*args, **(flags | {"batch_waves": False}))
 
+    def test_mineral_support_is_opt_in_and_reported_as_true(self):
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response()
+            report = run_match(*self.arguments())
+            self.assertNotIn("mineral_support", report)
+            self.assertNotIn("--mineral-support", launch.call_args.args[0])
+
+            with self.assertRaisesRegex(ValueError, "requested settings"):
+                run_match(*self.arguments(), mineral_support=True)
+            launch.return_value = self.response(mineral_support=True)
+            report = run_match(*self.arguments(), mineral_support=True)
+            self.assertIs(report["mineral_support"], True)
+            self.assertEqual(launch.call_args.args[0][-1], "--mineral-support")
+            with self.assertRaisesRegex(ValueError, "unexpected mineral_support"):
+                run_match(*self.arguments())
+
+            launch.return_value = self.response(mineral_support=False)
+            with self.assertRaisesRegex(ValueError, "requested settings"):
+                run_match(*self.arguments(), mineral_support=True)
+            with self.assertRaisesRegex(TypeError, "boolean"):
+                run_match(*self.arguments(), mineral_support=1)
+
     def test_frozen_expansion_models_and_cohesion(self):
         choices = {"expand": True, "neural": True, "cohesion": True}
         with (
             patch(
-                "native_match.verify_models", return_value={"neural.bin": "one"}
+                "native_match.verify_models",
+                return_value={"neural": "one", "owm": "two"},
             ) as verify,
             patch(
                 "native_match.subprocess.run", return_value=self.response(**choices)
@@ -145,7 +168,8 @@ class NativeMatch(unittest.TestCase):
     def test_shadow_models_use_frozen_weights_without_expansion(self):
         with (
             patch(
-                "native_match.verify_models", return_value={"neural.bin": "one"}
+                "native_match.verify_models",
+                return_value={"neural": "one", "owm": "two"},
             ) as verify,
             patch("native_match.subprocess.run") as launch,
         ):
@@ -165,6 +189,66 @@ class NativeMatch(unittest.TestCase):
             launch.return_value = self.response()
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*self.arguments(), shadow_models=self.arena)
+
+    def test_potential_model_requires_marker_and_finite_shadow_prices(self):
+        legacy = {"neural": "one", "owm": "two"}
+        all_models = {**legacy, "potential": "three"}
+        rows = [
+            {"tick": tick, "shadow_prices": [0, 1.25, 0, -2.5, 0]}
+            for tick in range(0, 256, 4)
+        ]
+        report = {
+            "shadow_models": True,
+            "neural": False,
+            "potential_model": True,
+            "strategy": rows,
+        }
+        with (
+            patch("native_match.verify_models", return_value=all_models) as verify,
+            patch("native_match.subprocess.run") as launch,
+        ):
+            launch.return_value = self.response(**report)
+            accepted = run_match(*self.arguments(), shadow_models=self.arena)
+            self.assertEqual(accepted["model_sha256"], all_models)
+            self.assertIn(
+                f"{self.arena}/potential.bin:/potential.bin:ro",
+                launch.call_args.args[0],
+            )
+            launch.return_value = self.response(
+                shadow_models=True, neural=False, strategy=rows
+            )
+            with self.assertRaisesRegex(ValueError, "potential model"):
+                run_match(*self.arguments(), shadow_models=self.arena)
+            for prices in (None, [0] * 4, [False] * 5, [float("inf")] * 5):
+                with self.subTest(prices=prices):
+                    invalid = [dict(rows[0], shadow_prices=prices), *rows[1:]]
+                    launch.return_value = self.response(
+                        **(report | {"strategy": invalid})
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "invalid strategy shadow prices"
+                    ):
+                        run_match(*self.arguments(), shadow_models=self.arena)
+            verify.return_value = legacy
+            launch.return_value = self.response(**report)
+            with self.assertRaisesRegex(ValueError, "potential model"):
+                run_match(*self.arguments(), shadow_models=self.arena)
+            launch.return_value = self.response(
+                shadow_models=True, neural=False, strategy=rows
+            )
+            with self.assertRaisesRegex(
+                ValueError, "unexpected strategy shadow prices"
+            ):
+                run_match(*self.arguments(), shadow_models=self.arena)
+            report_without_prices = [{"tick": row["tick"]} for row in rows]
+            launch.return_value = self.response(
+                shadow_models=True, neural=False, strategy=report_without_prices
+            )
+            run_match(*self.arguments(), shadow_models=self.arena)
+            self.assertNotIn(
+                f"{self.arena}/potential.bin:/potential.bin:ro",
+                launch.call_args.args[0],
+            )
 
     def test_shadow_models_allow_twelve_pool_and_exclude_active_models(self):
         args = list(self.arguments())
@@ -264,7 +348,8 @@ class NativeMatch(unittest.TestCase):
         }
         with (
             patch(
-                "native_match.verify_models", return_value={"owm.bin": "one"}
+                "native_match.verify_models",
+                return_value={"neural": "one", "owm": "two"},
             ) as verify,
             patch(
                 "native_match.subprocess.run", return_value=self.response(**settings)
@@ -804,6 +889,20 @@ class NativeMatch(unittest.TestCase):
         ):
             main()
         self.assertEqual(run.call_args.kwargs["reinforce_models"], self.arena)
+        wave_file = self.arena / "waves.json"
+        waves = [{"tick": 96, "kind": 73, "dx": 6, "dy": 1, "count": 1}]
+        wave_file.write_text(json.dumps(waves))
+        with (
+            patch.object(
+                sys,
+                "argv",
+                argv + ["--study-from", "4", "--siege-waves", str(wave_file)],
+            ),
+            patch("native_match.run_match", return_value=self.expected) as run,
+            patch("builtins.print"),
+        ):
+            main()
+        self.assertEqual(run.call_args.kwargs["waves"], waves)
 
     def test_replay_capture_is_mounted_privately_and_published(self):
         output = self.arena / "result.SC2Replay"

@@ -10,7 +10,10 @@ use std::collections::HashSet;
 /// Direct evidence of incoming damage since the preceding observation.
 /// A missing ally may be in a transport. Only explicit deaths count.
 #[derive(Default)]
-pub struct Pressure(HashSet<u64>);
+pub struct Pressure {
+    hits: HashSet<u64>,
+    moving: HashSet<u64>,
+}
 
 impl Pressure {
     pub fn between(before: &World, now: &World) -> Self {
@@ -23,20 +26,28 @@ impl Pressure {
             .copied()
             .filter(|tag| before.allies.contains_key(tag))
             .collect();
+        let mut moving = HashSet::new();
         for (tag, a) in &before.allies {
-            if now
+            if let Some(b) = now
                 .allies
                 .get(tag)
-                .is_some_and(|b| a.kind == b.kind && a.health + a.shield > b.health + b.shield)
+                .filter(|b| a.kind == b.kind && a.health + a.shield > b.health + b.shield)
             {
                 hits.insert(*tag);
+                if (a.x, a.y) != (b.x, b.y) {
+                    moving.insert(*tag);
+                }
             }
         }
-        Self(hits)
+        Self { hits, moving }
+    }
+
+    pub fn moving_when_hit(&self, tag: u64) -> bool {
+        self.moving.contains(&tag)
     }
 
     pub fn affects(&self, tags: &[u64]) -> bool {
-        tags.iter().any(|t| self.0.contains(t))
+        tags.iter().any(|t| self.hits.contains(t))
     }
 }
 

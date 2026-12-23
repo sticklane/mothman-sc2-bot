@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from reinforcement_review import review
+from reinforcement_review import check_pair, review
 
 
 class ReinforcementReview(unittest.TestCase):
@@ -87,6 +87,19 @@ class ReinforcementReview(unittest.TestCase):
         self.assertEqual(report["reinforce"]["orders"][0]["order"], "Zergling")
         self.assertEqual(report["shadow"]["inflicted"]["counts"], {"Probe": 1})
         self.assertEqual(report["shadow"]["net_known_replacement_value"], 25)
+
+    def test_potential_requires_matching_verified_hash_and_marker(self):
+        for row in (self.shadow, self.reinforce):
+            row["model_sha256"]["potential"] = "c" * 64
+            row["potential_model"] = True
+        check_pair(self.shadow, self.reinforce)
+        del self.reinforce["potential_model"]
+        with self.assertRaisesRegex(ValueError, "potential model marker"):
+            check_pair(self.shadow, self.reinforce)
+        self.reinforce["potential_model"] = True
+        self.reinforce["model_sha256"]["potential"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "model_sha256"):
+            check_pair(self.shadow, self.reinforce)
 
     def test_identical_orders_have_no_treatment_effect(self):
         self.reinforce["study"] = deepcopy(self.shadow["study"])
