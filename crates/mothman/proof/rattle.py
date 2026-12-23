@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense.rs",
+        "keep_crossing",
+        "not (not active || not outside || not survives)",
+    ),
+    (
+        "bin/matchplay/operations/guard.rs",
+        "release_escort",
+        "not (not partner && not covered)",
+    ),
+    (
         "bin/matchplay/battery.rs",
         "redirect_pylon",
         "not (spent || pending || covered)",

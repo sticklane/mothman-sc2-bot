@@ -30,7 +30,14 @@ def report():
                 {
                     "tick": 4,
                     "units": [natural, pylon, unit(PROBE_TAG, 84, 20)],
-                    "commands": [{"ability": 895, "code": 1, "point": [23, 10]}],
+                    "commands": [
+                        {
+                            "ability": 895,
+                            "code": 1,
+                            "point": [23, 10],
+                            "tags": [PROBE_TAG],
+                        }
+                    ],
                 },
                 {
                     "tick": 8,
@@ -173,3 +180,51 @@ class BatteryReviewTests(unittest.TestCase):
         self.assertEqual(
             summary["snapshots"]["8"]["completed_powered_battery_energy"], []
         )
+
+        approach = summary["stalker_approaches"][0]
+        self.assertEqual(
+            approach["first_within_six_of_powered_completed_battery"]["tick"], 12
+        )
+        self.assertEqual(
+            approach["first_frame_without_stalker_after_last_observation"], 16
+        )
+
+    def test_stalker_routes_and_vital_drops_do_not_bridge_missing_samples(self):
+        source = report()
+        frames = source["study"]["frames"]
+        command = {
+            "ability": 23,
+            "code": 1,
+            "source": 2,
+            "tags": [4],
+            "point": [23, 10],
+            "target": None,
+            "queue": False,
+        }
+        frames[1]["units"].append(unit(4, 74, 10, 70))
+        frames[1]["commands"].append(command)
+        frames[2]["commands"].append(command)
+        frames[3]["units"] = [u for u in frames[3]["units"] if u[0] != 4]
+        frames[4]["units"].append(unit(4, 74, 22, 20))
+        row = summarize(source)["stalker_approaches"][0]
+        self.assertEqual(
+            row["first_accepted_orders"],
+            [
+                {
+                    "tick": 4,
+                    "ability": 23,
+                    "source": 2,
+                    "point": [23, 10],
+                    "target": None,
+                    "queue": False,
+                }
+            ],
+        )
+        self.assertEqual(row["first_vital_drop_before_or_at_entry"]["tick"], 8)
+        self.assertEqual(
+            row["internal_observation_gaps"], [{"from_tick": 12, "through_tick": 12}]
+        )
+        self.assertEqual(row["closest_observed_battery"]["center_distance"], 1)
+        self.assertIsNone(row["first_within_six_of_powered_completed_battery"])
+        self.assertEqual(row["last_observation"]["health_plus_shields"], 20)
+        self.assertIsNone(row["first_frame_without_stalker_after_last_observation"])

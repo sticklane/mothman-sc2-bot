@@ -306,6 +306,30 @@ class RaidDefenseDrillTest(unittest.TestCase):
                 self.assertIs(self.read("control.json")["pylon_only"], True)
                 self.assertIs(self.read("candidate.json")["natural_battery"], True)
 
+    def test_escort_battery_changes_only_escort_between_armed_battery_arms(self):
+        for bad in ({}, {"natural_battery": True, "pylon_control": True}):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "--escort-battery requires"),
+            ):
+                self.run_pair(escort_battery=True, **bad)
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            with self.subTest(name=name):
+                self.out = self.arena / name
+                self.run_pair(natural_battery=True, escort_battery=True, **options)
+                control, candidate = engine.call_args_list
+                for arm in (control, candidate):
+                    self.assertIs(arm.kwargs["guard_expansion"], True)
+                    self.assertIs(arm.kwargs["natural_battery"], True)
+                self.assertNotIn("escort_battery", control.kwargs)
+                self.assertIs(candidate.kwargs["escort_battery"], True)
+                self.assertEqual(self.read("spec.json")["experiment"], "escort_battery")
+                self.assertNotIn("escort_battery", self.read("control.json"))
+                self.assertIs(self.read("candidate.json")["escort_battery"], True)
+
     def test_rejects_changed_guest_binary_before_review(self):
         def wrong_guest(*args, **kwargs):
             report = self.duel_report(*args, **kwargs)

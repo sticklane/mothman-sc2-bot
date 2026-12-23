@@ -31,11 +31,13 @@ engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
 guest_bin=$6 host_option=$7 archive_loop_limit=$8
 shift 8
 host_extra=
+host_modifier=
 case "$host_option" in
     --guard-early-pair) host_option=--guard-expansion; host_extra=--early-pair ;;
     --guard-boost-pair) host_option=--guard-expansion; host_extra=--boost-pair ;;
     --guard-step) host_option=--guard-expansion; host_extra=--guard-step ;;
     --natural-battery) host_option=--guard-expansion; host_extra=--natural-battery ;;
+    --escort-battery) host_option=--guard-expansion; host_extra=--natural-battery; host_modifier=--escort-battery ;;
     --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     ""|--cohesion|--twelve-pool|--guard-expansion) ;;
@@ -46,7 +48,7 @@ mkdir "$scratch/host" "$scratch/guest"
 host_engine=$!
 "$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
 guest_engine=$!
-/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_option:+"$host_option"} ${host_extra:+"$host_extra"} ${host_modifier:+"$host_modifier"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
 host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
@@ -118,6 +120,7 @@ def validate(
     guard_step=False,
     natural_battery=False,
     pylon_only=False,
+    escort_battery=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -149,6 +152,7 @@ def validate(
             ("guard_step", guard_step),
             ("natural_battery", natural_battery),
             ("pylon_only", pylon_only),
+            ("escort_battery", escort_battery),
         ):
             enabled = mode == "host" and enabled
             if enabled or (isinstance(report, dict) and key in report):
@@ -228,8 +232,11 @@ def run_duel(
     guard_step=False,
     natural_battery=False,
     pylon_only=False,
+    escort_battery=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    if type(escort_battery) is not bool or (escort_battery and not natural_battery):
+        raise ValueError("escort battery requires natural battery")
     for policy, enabled, alternate in (
         ("natural battery", natural_battery, pylon_only),
         ("pylon only", pylon_only, natural_battery),
@@ -401,7 +408,7 @@ def run_duel(
     elif guard_step:
         host_option = "--guard-step"
     elif natural_battery:
-        host_option = "--natural-battery"
+        host_option = "--escort-battery" if escort_battery else "--natural-battery"
     elif pylon_only:
         host_option = "--pylon-only"
     elif guard_expansion:
@@ -504,6 +511,7 @@ def run_duel(
             guard_step,
             natural_battery,
             pylon_only,
+            escort_battery,
         )
         if (
             sha256(guest) != guest_digest
@@ -582,6 +590,7 @@ def main():
     pair_experiment.add_argument("--guard-step", action="store_true")
     pair_experiment.add_argument("--natural-battery", action="store_true")
     pair_experiment.add_argument("--pylon-only", action="store_true")
+    parser.add_argument("--escort-battery", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

@@ -40,6 +40,7 @@ pub(super) struct Launch {
     pub boost_pair: bool,
     pub guard_step: bool,
     pub natural_battery: bool,
+    pub escort_battery: bool,
     pub pylon_only: bool,
     pub finish_site: bool,
     pub batch_waves: bool,
@@ -126,6 +127,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             boost_pair: opts.boost_pair,
             guard_step: opts.guard_step,
             natural_battery: opts.natural_battery,
+            escort_battery: opts.escort_battery,
             pylon_only: opts.pylon_only,
             finish_site: false,
             batch_waves: opts.batch_waves,
@@ -155,6 +157,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let escort_battery = flag("--escort-battery");
     let pylon_only = flag("--pylon-only");
     let natural_battery = flag("--natural-battery");
     let guard_step = flag("--guard-step");
@@ -212,12 +215,15 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
+    if escort_battery && !natural_battery {
+        return Err("Battery escort requires natural Battery support".into());
     }
     if (natural_battery || pylon_only)
         && ((natural_battery && pylon_only)
@@ -286,6 +292,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         boost_pair,
         guard_step,
         natural_battery,
+        escort_battery,
         pylon_only,
         batch_waves,
         study_start,

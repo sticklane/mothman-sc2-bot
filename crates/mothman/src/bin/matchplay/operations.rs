@@ -23,6 +23,7 @@ use cohesion::Cohesion;
 
 pub(super) const ARMY: u32 = 2;
 pub(super) const GUARDS: u32 = 5;
+pub(super) const ESCORT: u32 = 6;
 const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
 const HOME_RADIUS: f32 = 14.5;
@@ -41,6 +42,10 @@ pub struct Operations {
     pub(super) reserve: bool,
     pub(super) guard_expansion: bool,
     pub(super) guard_step: bool,
+    pub(super) escort_battery: bool,
+    reserve_formed: bool,
+    escort_goals: BTreeMap<u64, (Point, u32)>,
+    crossing: BTreeMap<u64, (Point, u32)>,
     guards: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
@@ -129,6 +134,18 @@ impl Operations {
             }
             for tag in tags {
                 self.outbound.remove(tag);
+                if self.escort_battery {
+                    self.crossing.remove(tag);
+                    if army
+                        && !queue
+                        && *ability == 16
+                        && let Target::Point { x, y } = target
+                        && let Some(&route) = self.escort_goals.get(tag)
+                        && route.0 == (*x, *y)
+                    {
+                        self.crossing.insert(*tag, route);
+                    }
+                }
                 if army
                     && !queue
                     && *ability == ATTACK
@@ -287,6 +304,7 @@ impl Operations {
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
         self.proposed = None;
+        self.escort_goals.clear();
         self.assembled.clear();
         self.wave_routes.clear();
         self.home = self.home.or_else(|| home(world));
@@ -708,6 +726,140 @@ mod tests {
         ops.plan(&w, &d, &map, &[2, 3, 4, 5], &mut external);
         assert!(ops.guards.is_empty());
         assert_eq!(route_for(&external, 3), Some((14., 14.)));
+    }
+
+    #[test]
+    fn route_reserves_replacements_only_after_the_first_defenders_are_assigned() {
+        let (mut w, mut d, map) = fixture();
+        let infantry = d.units.get_mut(&48).unwrap();
+        infantry.movement_speed = 3.;
+        infantry.food_required = 2.;
+        d.units.insert(
+            1910,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(9, unit(9, 18, 8., 7.));
+        let mut battery = unit(10, 1910, 10., 10.);
+        battery.powered = true;
+        w.allies.insert(10, battery);
+        w.enemies.insert(101, unit(101, 48, 14., 13.));
+        let mut ops = Operations {
+            guard_expansion: true,
+            escort_battery: true,
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&w, &d, &map, &[2, 3], &mut orders);
+        assert!(ops.reserve_formed);
+        assert!(orders.iter().all(|o| o.ability == ATTACK));
+        w.allies.insert(2, unit(2, 48, 10., 11.));
+        w.allies.insert(3, unit(3, 48, 11., 10.));
+        let plan = |ops: &mut Operations, w: &World| {
+            let mut out = Vec::new();
+            ops.plan(w, &d, &map, &[2, 3, 4], &mut out);
+            out
+        };
+        let batch = plan(&mut ops, &w);
+        let escort: Vec<_> = batch.iter().filter(|o| o.tags.contains(&4)).collect();
+        assert_eq!(escort.len(), 1);
+        assert_eq!(escort[0].ability, 16);
+        // A new arrival in a firefight has no idle frame in which to
+        // acquire the old guard's slot. Its position still gives cover.
+        let mut arrival = unit(6, 48, 10., 11.);
+        arrival.orders.push(Order {
+            ability: ATTACK,
+            target: 101,
+            point: None,
+        });
+        w.allies.insert(6, arrival);
+        let mut relief = Operations {
+            escort_battery: true,
+            guard_expansion: true,
+            reserve_formed: true,
+            departed: true,
+            ..Default::default()
+        };
+        let mut follow = Vec::new();
+        relief.plan(&w, &d, &map, &[4, 6], &mut follow);
+        assert!(follow.iter().any(|o| o.ability == 16 && o.tags == [4]));
+        w.allies.remove(&6);
+        let Target::Point { x, y } = escort[0].target else {
+            panic!()
+        };
+        assert!(map.pathable(x, y) && distance((x, y), (10., 10.)) <= 6.);
+        w.allies.get_mut(&4).unwrap().orders.push(Order {
+            ability: 16,
+            point: Some((x, y)),
+            ..Default::default()
+        });
+        assert!(plan(&mut ops, &w).iter().all(|o| !o.tags.contains(&4)));
+        w.allies.get_mut(&4).unwrap().orders.clear();
+        w.enemies.insert(100, unit(100, 48, 3., 5.));
+        assert!(plan(&mut ops, &w).iter().all(|o| !o.tags.contains(&4)));
+        w.enemies.remove(&100);
+        w.allies.get_mut(&10).unwrap().powered = false;
+        assert_eq!(route_for(&plan(&mut ops, &w), 4), Some((14., 13.)));
+        w.allies.get_mut(&10).unwrap().powered = true;
+        w.enemies.clear();
+        assert_eq!(route_for(&plan(&mut ops, &w), 4), Some((14., 14.)));
+    }
+
+    #[test]
+    fn only_a_confirmed_current_escort_order_changes_group() {
+        let (mut w, _, _) = fixture();
+        let point = (10., 10.);
+        let mut ops = Operations {
+            escort_battery: true,
+            escort_goals: [(2, (point, 40))].into(),
+            ..Default::default()
+        };
+        let order = Order {
+            ability: 3794,
+            point: Some(point),
+            ..Default::default()
+        };
+        w.tick = 44;
+        w.allies.get_mut(&2).unwrap().orders.push(order.clone());
+        let mut groups = vec![Group {
+            id: ARMY,
+            value: 2,
+            tags: vec![2, 3],
+        }];
+        let command = Action::UnitCommand {
+            tags: vec![2],
+            ability: 16,
+            target: Target::Point { x: 10., y: 10. },
+            queue: false,
+        };
+        assert!(!ops.crossing_group(&w, &mut groups));
+        ops.record(
+            &Action::UnitCommand {
+                tags: vec![3],
+                ability: 16,
+                target: Target::Point { x: 10., y: 10. },
+                queue: false,
+            },
+            true,
+        );
+        assert!(ops.crossing.is_empty());
+        ops.record(&command, false);
+        assert!(!ops.crossing_group(&w, &mut groups));
+        ops.record(&command, true);
+        assert!(ops.crossing_group(&w, &mut groups));
+        assert_eq!(groups[0].tags, [3]);
+        assert_eq!(groups[1].id, ESCORT);
+        assert_eq!(groups[1].tags, [2]);
+        groups.truncate(1);
+        groups[0].tags.push(2);
+        w.allies.get_mut(&2).unwrap().orders.push(order);
+        assert!(!ops.crossing_group(&w, &mut groups));
+        w.allies.get_mut(&2).unwrap().orders.pop();
+        ops.record(&command, true);
+        w.tick = 268;
+        assert!(!ops.crossing_group(&w, &mut groups));
     }
 
     #[test]

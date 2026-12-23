@@ -53,6 +53,7 @@ pub enum Directive {
     Intercept,
     PursueWorker,
     MaintainAttack,
+    ReachBattery,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -127,6 +128,8 @@ pub(crate) fn plan_frame(
             {
                 proposals.push(move_proposal(vec![tag], point));
             }
+        } else if directive == Directive::ReachBattery && crossing_to_cover(world, data, unit) {
+            continue;
         } else if directive == Directive::MaintainAttack {
             // The operation verified the active attack. Hazard movement
             // above still takes precedence, including during a reload.
@@ -777,6 +780,84 @@ fn targetable(enemy: &Unit) -> bool {
     !matches!(enemy.kind, 733 | 801 | 824 | 830 | 2588)
 }
 
+// Conservatively ignore friendly armor. Enemy upgrades are unknown.
+fn visible_volley(world: &World, data: &UnitData, unit: &Unit) -> Option<f64> {
+    let victim = data.units.get(&unit.kind)?;
+    let mut damage = 0.;
+    for attacker in world.enemies.values() {
+        if attacker.hallucination
+            || attacker.health <= 0.
+            || world.dead_units.contains(&attacker.tag)
+            || !crate::perception::enemy_visible(world, attacker)
+        {
+            continue;
+        }
+        if attacker
+            .orders
+            .first()
+            .is_some_and(|order| order.target == unit.tag)
+        {
+            return None;
+        }
+        let kind = data.units.get(&attacker.kind)?;
+        if !in_reach(attacker, kind, unit) {
+            continue;
+        }
+        let mut options = kind
+            .weapons
+            .iter()
+            .filter(|w| matches!(w.target_type, 1 | 3));
+        let weapon = options.next()?;
+        let (hit, _) = crate::engagement::damage_per_hit(weapon, victim)?;
+        if options.next().is_some() {
+            return None;
+        }
+        damage += f64::from(hit) * f64::from(weapon.attacks);
+    }
+    Some(damage)
+}
+
+pub fn keep_crossing(active: bool, outside: bool, survives: bool) -> bool {
+    active && outside && survives
+}
+
+fn crossing_to_cover(world: &World, data: &UnitData, unit: &Unit) -> bool {
+    let [order] = unit.orders.as_slice() else {
+        return false;
+    };
+    let Some((x, y)) = order.point else {
+        return false;
+    };
+    if !matches!(order.ability, MOVE | 3794) || unit.flying || order.target != 0 {
+        return false;
+    }
+    let endpoint = (f64::from(x), f64::from(y));
+    let Some(battery) = world
+        .allies
+        .values()
+        .filter(|b| {
+            b.kind == SHIELD_BATTERY
+                && b.progress >= 1.
+                && b.health > 0.
+                && b.powered
+                && !b.hallucination
+                && !world.dead_units.contains(&b.tag)
+                && distance_sq(endpoint, xy(b)) <= BEAM.powi(2)
+        })
+        .min_by(|a, b| by_distance(endpoint, a, b))
+    else {
+        return false;
+    };
+    let gap = distance_sq(xy(unit), xy(battery));
+    let survives =
+        visible_volley(world, data, unit).is_some_and(|d| d < f64::from(unit.health + unit.shield));
+    keep_crossing(
+        battery.energy > 0.,
+        gap > BEAM.powi(2) && gap <= (2. * BEAM).powi(2),
+        survives,
+    )
+}
+
 fn battery_step(
     world: &World,
     data: &UnitData,
@@ -1026,6 +1107,104 @@ fn step((x, y): Point, angle: f64, stride: f64) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_crossing_ends_at_range_or_when_the_next_volley_could_kill() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let mut guard = Unit {
+            tag: 1,
+            kind: 74,
+            x: 3.,
+            y: 4.,
+            health: 20.,
+            orders: vec![Order {
+                ability: 16,
+                point: Some((10., 4.)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        data.units.insert(
+            74,
+            UnitType {
+                movement_speed: 3.,
+                ground_range: 6.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.,
+                weapons: vec![crate::world::Weapon {
+                    target_type: 1,
+                    attacks: 2,
+                    damage: 10.,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            2,
+            Unit {
+                kind: 1910,
+                tag: 2,
+                x: 12.,
+                y: 4.,
+                health: 100.,
+                powered: true,
+                progress: 1.,
+                energy: 15.,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            3,
+            Unit {
+                kind: 48,
+                tag: 3,
+                x: 6.,
+                y: 4.,
+                health: 40.,
+                ..Default::default()
+            },
+        );
+        assert!(!crossing_to_cover(&world, &data, &guard));
+        guard.shield = 1.;
+        assert!(crossing_to_cover(&world, &data, &guard));
+        guard.x = 6.;
+        assert!(!crossing_to_cover(&world, &data, &guard));
+        guard.x = 3.;
+        world.allies.get_mut(&2).unwrap().energy = 0.;
+        assert!(!crossing_to_cover(&world, &data, &guard));
+        world.allies.get_mut(&2).unwrap().energy = 20.;
+        guard.orders[0].point = Some((3., 14.));
+        assert!(!crossing_to_cover(&world, &data, &guard));
+        guard.orders[0].point = Some((10., 4.));
+        world.allies.insert(1, guard);
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let map = MapInfo::decode(&raw).unwrap();
+        let plan = |w: &World, d| plan_frame(&FramePerception::new(w), &data, &map, &[1], d);
+        assert!(plan(&world, Directive::ReachBattery).is_empty());
+        assert_eq!(plan(&world, Directive::Hold)[0].order.ability, ATTACK);
+        world.enemies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 830,
+                x: 4.,
+                y: 4.,
+                health: 1.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan(&world, Directive::ReachBattery)[0].order.ability, MOVE);
+    }
 
     #[test]
     fn siege_dead_zone_uses_both_radii_and_only_excludes_the_tank() {

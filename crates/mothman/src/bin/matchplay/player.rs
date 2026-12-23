@@ -160,6 +160,7 @@ pub fn play(
         boost_pair,
         guard_step,
         natural_battery,
+        escort_battery,
         pylon_only,
         batch_waves,
         expand,
@@ -191,6 +192,7 @@ pub fn play(
     operations.reserve = reserve;
     operations.guard_expansion = guard_expansion;
     operations.guard_step = guard_step;
+    operations.escort_battery = escort_battery;
     let mut observer = (shadow_models || reinforce_models)
         .then(strategy::Predictor::load)
         .transpose()?;
@@ -410,6 +412,9 @@ pub fn play(
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
         let mut directives = Vec::new();
+        if escort_battery && operations.crossing_group(&world, &mut groups) {
+            directives.push((operations::ESCORT, Directive::ReachBattery));
+        }
         if guard_step && groups.iter().any(|g| g.id == operations::GUARDS) {
             directives.push((operations::GUARDS, Directive::Yield));
         }
@@ -464,7 +469,7 @@ pub fn play(
                 if boost_pair && result.accepted() {
                     chrono.accepted(world.tick, action);
                 }
-                if (recall || twelve_pool) && result.accepted() {
+                if (recall || twelve_pool || escort_battery) && result.accepted() {
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
                 if !result.accepted() {
@@ -479,9 +484,12 @@ pub fn play(
                     }
                 } else if origin.is_none() {
                     stats.camera_moves += 1
-                } else if origin
-                    .is_some_and(|o| matches!(o.source, operations::ARMY | operations::GUARDS))
-                {
+                } else if origin.is_some_and(|o| {
+                    matches!(
+                        o.source,
+                        operations::ARMY | operations::GUARDS | operations::ESCORT
+                    )
+                }) {
                     stats.combat_actions += 1
                 } else if origin.is_some_and(|o| o.source == 3) {
                     if matches!(action, Action::UnitCommand { ability: 251, .. }) {
@@ -585,6 +593,9 @@ pub fn play(
         }
         if pylon_only {
             report["pylon_only"] = json!(true);
+        }
+        if escort_battery {
+            report["escort_battery"] = json!(true);
         }
         if natural_battery {
             report["natural_battery"] = json!(true);

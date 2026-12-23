@@ -153,6 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         || opts.boost_pair
         || opts.guard_step
         || opts.natural_battery
+        || opts.escort_battery
         || opts.pylon_only
         || opts.auto_opening
         || opts.twelve_pool

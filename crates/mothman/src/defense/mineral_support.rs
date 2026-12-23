@@ -2,7 +2,7 @@
 //! patch. Keep track of accepted assignments so only our own attacks can
 //! be recalled when a target leaves reach.
 use super::*;
-use crate::engagement::{Pressure, damage_per_hit, estimate};
+use crate::engagement::{Pressure, estimate};
 use std::collections::BTreeMap;
 
 const GATHER: u32 = 3666;
@@ -52,49 +52,9 @@ fn shield_covers_volley(world: &World, data: &UnitData, worker: &Unit) -> bool {
     survives_volley(world, data, worker, worker.shield)
 }
 
-// Conservatively ignore friendly armor. Enemy upgrades are unknown.
 fn survives_volley(world: &World, data: &UnitData, worker: &Unit, budget: f32) -> bool {
-    let Some(victim) = data.units.get(&worker.kind) else {
-        return false;
-    };
-    let mut damage = 0.;
-    for attacker in world.enemies.values() {
-        if attacker.hallucination
-            || attacker.health <= 0.
-            || world.dead_units.contains(&attacker.tag)
-            || !crate::perception::enemy_visible(world, attacker)
-        {
-            continue;
-        }
-        if attacker
-            .orders
-            .first()
-            .is_some_and(|order| order.target == worker.tag)
-        {
-            return false;
-        }
-        let Some(kind) = data.units.get(&attacker.kind) else {
-            return false;
-        };
-        if !in_reach(attacker, kind, worker) {
-            continue;
-        }
-        let mut options = kind
-            .weapons
-            .iter()
-            .filter(|w| matches!(w.target_type, 1 | 3));
-        let Some(weapon) = options.next() else {
-            return false;
-        };
-        let Some((hit, _)) = damage_per_hit(weapon, victim) else {
-            return false;
-        };
-        if options.next().is_some() {
-            return false;
-        }
-        damage += f64::from(hit) * f64::from(weapon.attacks);
-    }
-    damage > 0. && damage < f64::from(budget)
+    visible_volley(world, data, worker)
+        .is_some_and(|damage| damage > 0. && damage < f64::from(budget))
 }
 
 fn intercept(worker: &Unit, kind: &UnitType, enemy: &Unit, hazards: &[Hazard]) -> bool {

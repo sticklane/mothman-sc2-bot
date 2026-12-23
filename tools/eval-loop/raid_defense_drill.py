@@ -13,7 +13,7 @@ from pull_drill import write_json
 from raid_defense_review import NEXUS, REAPER, review
 
 GUARD_EXPERIMENTS = ("early_pair", "boost_pair", "guard_step", "natural_battery")
-ARM_EXPERIMENTS = (*GUARD_EXPERIMENTS, "pylon_only")
+ARM_EXPERIMENTS = (*GUARD_EXPERIMENTS, "pylon_only", "escort_battery")
 
 
 def configured(value, metadata, key, default=None):
@@ -33,7 +33,7 @@ def validate_arm(
     replay,
     duel,
     guard_expansion,
-    guard_experiment,
+    arm_experiments,
 ):
     if (
         report["map_sha256"] != expected_map
@@ -50,7 +50,7 @@ def validate_arm(
     if report.get("guard_expansion", False) is not guard_expansion:
         raise ValueError(f"{name} did not use its assigned expansion guard policy")
     for key in ARM_EXPERIMENTS:
-        if report.get(key, False) is not (key == guard_experiment):
+        if report.get(key, False) is not (key in arm_experiments):
             raise ValueError(
                 f"{name} did not use its assigned {key.replace('_', ' ')} policy"
             )
@@ -90,6 +90,7 @@ def run(
     guard_step=False,
     natural_battery=False,
     pylon_control=False,
+    escort_battery=False,
 ):
     seed = configured(seed, metadata, "seed")
     caps = configured(caps, metadata, "caps", [540, 260, 900])
@@ -97,6 +98,12 @@ def run(
     limit = configured(limit, metadata, "limit", 6800)
     if type(pylon_control) is not bool or (pylon_control and not natural_battery):
         raise ValueError("--pylon-control requires --natural-battery")
+    if type(escort_battery) is not bool or (
+        escort_battery and (not natural_battery or pylon_control)
+    ):
+        raise ValueError(
+            "--escort-battery requires --natural-battery without --pylon-control"
+        )
     guard_modes = (early_pair, boost_pair, guard_step, natural_battery)
     if (
         any(type(enabled) is not bool for enabled in guard_modes)
@@ -113,7 +120,9 @@ def run(
         ),
         None,
     )
-    experiment = guard_experiment or "guard_expansion"
+    experiment = (
+        "escort_battery" if escort_battery else guard_experiment or "guard_expansion"
+    )
     if focus and raider is None:
         raise ValueError("--focus requires --raider")
     if type(seed) is not int or seed <= 0:
@@ -220,7 +229,7 @@ def run(
         guard_expansion = guard_experiment is not None or is_candidate
         arm_experiment = (
             guard_experiment
-            if is_candidate
+            if is_candidate or escort_battery
             else "pylon_only"
             if pylon_control
             else None
@@ -234,8 +243,10 @@ def run(
             "guard_expansion": guard_expansion,
             "replay": replay,
         }
-        if arm_experiment is not None:
-            common[arm_experiment] = True
+        arm_experiments = {arm_experiment: True} if arm_experiment is not None else {}
+        if is_candidate and escort_battery:
+            arm_experiments["escort_battery"] = True
+        common.update(arm_experiments)
         if raider is None:
             report = run_match(
                 binary,
@@ -286,7 +297,7 @@ def run(
             replay=replay,
             duel=raider is not None,
             guard_expansion=guard_expansion,
-            guard_experiment=arm_experiment,
+            arm_experiments=arm_experiments,
         )
         reports.append(report)
     comparison = review(*reports)
@@ -351,6 +362,11 @@ def main():
         action="store_true",
         help="compare natural battery against a Pylon-only control",
     )
+    parser.add_argument(
+        "--escort-battery",
+        action="store_true",
+        help="test escorting the natural battery builder",
+    )
     args = parser.parse_args()
     try:
         run(
@@ -374,6 +390,7 @@ def main():
             guard_step=args.guard_step,
             natural_battery=args.natural_battery,
             pylon_control=args.pylon_control,
+            escort_battery=args.escort_battery,
         )
     except (
         KeyError,

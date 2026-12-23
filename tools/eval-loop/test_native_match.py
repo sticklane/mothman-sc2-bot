@@ -482,6 +482,39 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*args, **settings)
 
+    def test_escort_battery_follows_natural_battery_and_requires_matching_report(self):
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "natural_battery": True,
+            "escort_battery": True,
+        }
+        for bad in (
+            {"natural_battery": False},
+            {"escort_battery": 1},
+            {"pylon_only": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run_match(*args, **(settings | bad))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-3:],
+                ["--guard-expansion", "--natural-battery", "--escort-battery"],
+            )
+            launch.return_value = self.response(
+                requested="Protoss",
+                race="Protoss",
+                **(settings | {"escort_battery": False}),
+            )
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*args, **settings)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

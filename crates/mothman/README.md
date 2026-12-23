@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty-four current Rust functions whose syntax is shared with Rattle
+extracts thirty-six current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -382,6 +382,16 @@ directory for each comparison.
 * Add `--pylon-control` to that experiment to give the control the same
   Pylon policy. Inspect actual coordinates and timing in both reports.
   Without that flag the control keeps its usual supply placement.
+* Use `--natural-battery --escort-battery` in a separate pair to keep the
+  Pylon and Battery plans in both arms. After the first reserve forms,
+  idle ranged replacements near home can move toward the threatened
+  Battery with a partner or a ranged defender already in recharge range.
+  The local controller can defer firing for the final approach when a
+  visible volley appears survivable. A hazard still takes priority.
+  The move must have been accepted and remain the sole observed order.
+  Protection ends on arrival, loss of power or energy, or after 224 loops.
+  The site check tests the endpoint. Terrain and enemies can still block
+  the route. This switch is incompatible with `--pylon-control`.
 
 ```sh
 python3 -B tools/eval-loop/raid_defense_drill.py "$RUN/reapers.json" \
@@ -396,6 +406,11 @@ tracker-confirmed readings and power samples before interpreting energy
 drops. The trace cannot identify individual recharge recipients. Compare
 the first 448 loops of guard coverage with the full replay loss timeline
 to catch a later collapse when replacements arrive outside recharge range.
+Use `stalker_approaches` to check each replacement's first three distinct
+accepted orders, closest observed distance, entry tick and first drop in
+combined health and shields before entry. A missing observation alone
+cannot establish that a unit died. Compare recorded lobby seeds before
+attributing a change in arrival time to the route.
 
 To stress the same approach ten seconds earlier at Faster speed, add
 `--shift-loops -224`. This shifts all spawns together in both arms. The

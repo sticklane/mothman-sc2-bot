@@ -122,6 +122,98 @@ def tracker_summary(match, parsed, center, probe_tags, contact):
     }
 
 
+def follow_stalkers(rows, frame, stalkers, batteries, powered):
+    """Record visible positions and accepted orders independently of order inference."""
+    tick = frame["tick"]
+    queues = dict(frame.get("queued", ()))
+    for u in stalkers:
+        tag = u[0]
+        state = {
+            "tick": tick,
+            "position": u[3:5],
+            "health_plus_shields": u[5],
+            "cooldown": u[6],
+            "observed_unit_target": u[7],
+            "observed_queue_abilities": queues.get(tag),
+        }
+        row = rows.setdefault(
+            tag,
+            {
+                "tag": tag,
+                "first_observation": state,
+                "last_observation": None,
+                "first_accepted_orders": [],
+                "first_observed_unit_target": None,
+                "internal_observation_gaps": [],
+                "closest_observed_battery": None,
+                "closest_powered_completed_battery": None,
+                "first_within_six_of_powered_completed_battery": None,
+                "first_vital_drop_before_or_at_entry": None,
+            },
+        )
+        previous = row["last_observation"]
+        if previous and previous["tick"] != tick - 4:
+            row["internal_observation_gaps"].append(
+                {"from_tick": previous["tick"] + 4, "through_tick": tick - 4}
+            )
+        for label, candidates in (
+            ("closest_observed_battery", batteries),
+            ("closest_powered_completed_battery", powered),
+        ):
+            nearest = min(
+                ((math.dist(u[3:5], b[3:5]), other) for other, b in candidates.items()),
+                default=None,
+            )
+            if nearest is None:
+                continue
+            distance, battery_tag = nearest
+            sample = {
+                "tick": tick,
+                "battery_tag": battery_tag,
+                "center_distance": distance,
+            }
+            if row[label] is None or distance < row[label]["center_distance"]:
+                row[label] = sample
+            if (
+                label == "closest_powered_completed_battery"
+                and distance <= 6
+                and row["first_within_six_of_powered_completed_battery"] is None
+            ):
+                row["first_within_six_of_powered_completed_battery"] = sample
+        entry = row["first_within_six_of_powered_completed_battery"]
+        if (
+            row["first_vital_drop_before_or_at_entry"] is None
+            and (entry is None or entry["tick"] == tick)
+            and previous is not None
+            and previous["tick"] == tick - 4
+            and previous["health_plus_shields"] > u[5]
+        ):
+            row["first_vital_drop_before_or_at_entry"] = {
+                **state,
+                "previous_health_plus_shields": previous["health_plus_shields"],
+            }
+        if u[7] is not None and row["first_observed_unit_target"] is None:
+            row["first_observed_unit_target"] = {"tick": tick, "target": u[7]}
+        row["last_observation"] = state
+
+    for command in frame["commands"]:
+        if command["code"] != 1 or command["ability"] is None:
+            continue
+        order = {
+            key: command.get(key)
+            for key in ("ability", "point", "target", "queue", "source")
+        }
+        for tag in command["tags"]:
+            row = rows.get(tag)
+            if row is None or row["last_observation"]["tick"] != tick:
+                continue
+            accepted = row["first_accepted_orders"]
+            if len(accepted) < 3 and all(
+                {k: old[k] for k in order} != order for old in accepted
+            ):
+                accepted.append({"tick": tick, **order})
+
+
 def summarize(match):
     if (match.get("race"), match.get("opponent"), match.get("guard_expansion")) != (
         "Protoss",
@@ -153,6 +245,8 @@ def summarize(match):
     support_gap = 0
     longest = None
     proximity = Counter()
+    approaches = {}
+    observed_ticks = []
     snapshots = {}
     cohort = set()
     previous_tick, previous = None, {}
@@ -161,6 +255,7 @@ def summarize(match):
         if "units" not in frame:
             continue
         tick = frame["tick"]
+        observed_ticks.append(tick)
         local = {
             u[0]: u
             for u in frame["units"]
@@ -183,7 +278,7 @@ def summarize(match):
                     (round(math.dist(u[3:5], p[3:5]), 3) for p in pylons), default=None
                 )
             structures[tag] = row
-        ready, completed_ready = {}, {}
+        ready, completed_ready, completed_powered = {}, {}, {}
         for tag, powered, energy in frame.get("batteries", ()):
             if tag not in allies or allies[tag][2] != BATTERY:
                 continue
@@ -195,6 +290,8 @@ def summarize(match):
                     operational["completed_samples"] += 1
                     operational["known_power_samples"] += isinstance(powered, bool)
                     operational["powered_samples"] += powered is True
+                    if powered is True:
+                        completed_powered[tag] = allies[tag]
                     if energy is not None:
                         operational_energies.append(energy)
                         operational["positive_energy_samples"] += energy > 0
@@ -223,6 +320,13 @@ def summarize(match):
                             first_drop = tick
                 battery["positive_energy_samples"] += energy > 0
                 battery["powered_with_energy_samples"] += powered is True and energy > 0
+        follow_stalkers(
+            approaches,
+            frame,
+            [u for u in frame["units"] if not u[1] and u[2] == STALKER and u[5] > 0],
+            {tag: u for tag, u in allies.items() if u[2] == BATTERY},
+            completed_powered,
+        )
         previous_energy = ready
         probes = {tag for tag, u in allies.items() if u[2] == PROBE}
         defenders = {tag for tag, u in allies.items() if u[2] in DEFENDERS}
@@ -308,10 +412,24 @@ def summarize(match):
                 else None,
             }
         previous_tick, previous = tick, allies
+    for row in approaches.values():
+        last_tick = row["last_observation"]["tick"]
+        row["first_frame_without_stalker_after_last_observation"] = next(
+            (tick for tick in observed_ticks if tick > last_tick),
+            None,
+        )
+        for key in (
+            "closest_observed_battery",
+            "closest_powered_completed_battery",
+            "first_within_six_of_powered_completed_battery",
+        ):
+            if row[key] is not None:
+                row[key]["center_distance"] = round(row[key]["center_distance"], 3)
     return {
         "status": "ok",
         "natural": {"tag": natural, "center": center, "radius": NATURAL_RADIUS},
         "first_contact_tick": contact,
+        "stalker_approaches": list(approaches.values()),
         "support_orders": support_orders(frames, center),
         "observed_support": list(structures.values()),
         "stalkers_within_six_after_contact": (
@@ -366,7 +484,7 @@ def summarize(match):
         ),
         "battery_buff_samples": None,
         "replay_tracker": tracker_summary(match, parsed, center, cohort, contact),
-        "evidence_limits": "A rise in health plus shields does not identify its source. Energy drops compare adjacent powered samples, including any regeneration. Raw Battery telemetry can include construction. Tracker-confirmed telemetry joins the ownership and full tracker identity and counts samples at or after completion. It excludes unmatched samples. The study does not expose Battery buffs.",
+        "evidence_limits": "A rise in health plus shields does not identify its source. Energy drops compare adjacent powered samples, including any regeneration. Raw Battery telemetry can include construction. Tracker-confirmed telemetry joins the ownership and full tracker identity and counts samples at or after completion. It excludes unmatched samples. Stalker distances use unit centers. An absent Stalker sample does not identify what happened to it. The study does not expose Battery buffs.",
     }
 
 

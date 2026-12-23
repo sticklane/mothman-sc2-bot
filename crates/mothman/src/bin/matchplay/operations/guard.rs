@@ -8,6 +8,85 @@ pub fn stage_guard(idle: bool, fighting: bool, capable: bool, arrived: bool) -> 
     idle && !fighting && capable && !arrived
 }
 
+pub fn release_escort(partner: bool, covered: bool) -> bool {
+    partner || covered
+}
+
+// Use a point on the protected side of the Battery, clear of buildings
+// and resource nodes. A move order avoids acquiring a target at the ramp.
+// Normal weapon and escape proposals still take precedence.
+fn cover(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    home: Point,
+    goal: Point,
+    enemies: &[&Unit],
+) -> Option<(Point, Point)> {
+    let battery = world
+        .allies
+        .values()
+        .filter(|u| {
+            u.kind == 1910
+                && u.powered
+                && u.progress >= 1.
+                && u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && distance(goal, xy(u)) <= 6.
+        })
+        .min_by_key(|u| u.tag)?;
+    let site = xy(battery);
+    let mut threats = Vec::new();
+    for enemy in enemies {
+        if distance(site, xy(enemy)) <= super::HOME_RADIUS
+            && data
+                .units
+                .get(&enemy.kind)
+                .is_some_and(|k| k.ground_range > 0.)
+        {
+            threats.push(xy(enemy));
+        }
+    }
+    if threats.is_empty() {
+        return None;
+    }
+    let obstacles: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| !u.flying && data.units.get(&u.kind).is_some_and(|k| k.structure))
+        .chain(
+            world
+                .neutral
+                .values()
+                .filter(|u| u.mineral_contents > 0 || u.vespene_contents > 0),
+        )
+        .collect();
+    let mut best = None;
+    for dx in -5..=5 {
+        for dy in -5..=5 {
+            let p = (site.0 + dx as f32, site.1 + dy as f32);
+            let d = distance(p, site);
+            if !(2.5..=5.).contains(&d)
+                || !map.pathable(p.0, p.1)
+                || map.elevation(p.0, p.1) != map.elevation(site.0, site.1)
+                || obstacles.iter().any(|u| distance(xy(u), p) < u.radius + 1.)
+            {
+                continue;
+            }
+            let clearance = threats
+                .iter()
+                .map(|&e| distance(e, p))
+                .fold(f32::INFINITY, f32::min);
+            let score = clearance - distance(home, p) - 0.25 * d;
+            if best.is_none_or(|(prev, _)| score > prev) {
+                best = Some((score, p));
+            }
+        }
+    }
+    best.map(|(_, p)| (p, site))
+}
+
 fn rally(world: &World, map: &MapInfo, home: Point) -> Option<Point> {
     let site = world
         .allies
@@ -48,6 +127,50 @@ fn rally(world: &World, map: &MapInfo, home: Point) -> Option<Point> {
 }
 
 impl Operations {
+    // Only accepted movement still visible in the current observation
+    // can defer a shot. Expire a stalled route and never inherit a queue.
+    pub(crate) fn crossing_group(&mut self, world: &World, groups: &mut Vec<super::Group>) -> bool {
+        self.crossing.retain(|tag, (point, start)| {
+            let Some(u) = world.allies.get(tag) else {
+                return false;
+            };
+            let [order] = u.orders.as_slice() else {
+                return false;
+            };
+            world.tick.saturating_sub(*start) <= 224
+                && !world.dead_units.contains(tag)
+                && u.health > 0.
+                && !u.lifted()
+                && matches!(order.ability, 16 | 3794)
+                && order.target == 0
+                && order.point.is_some_and(|p| distance(p, *point) < 0.01)
+        });
+        if self.crossing.is_empty() {
+            return false;
+        }
+        let Some(army) = groups.iter_mut().find(|g| g.id == super::ARMY) else {
+            return false;
+        };
+        let tags: Vec<_> = army
+            .tags
+            .iter()
+            .copied()
+            .filter(|tag| self.crossing.contains_key(tag))
+            .collect();
+        if tags.is_empty() {
+            return false;
+        }
+        army.tags.retain(|t| !self.crossing.contains_key(t));
+        let value = army.value;
+        groups.retain(|g| !g.tags.is_empty());
+        groups.push(super::Group {
+            id: super::ESCORT,
+            value,
+            tags,
+        });
+        true
+    }
+
     pub(super) fn stage_guards(
         &mut self,
         world: &World,
@@ -68,6 +191,57 @@ impl Operations {
             .filter(|a| self.guards.contains(&a.tag))
             .map(|a| data.units[&a.kind].food_required)
             .sum::<f32>();
+        // Reinforce a full reserve before a vacancy opens. Leave a lone
+        // replacement without cover on the ordinary assignment path.
+        if self.escort_battery
+            && self.reserve_formed
+            && let Some(home) = self.home
+        {
+            let available = |u: &&Unit| {
+                let k = &data.units[&u.kind];
+                !self.guards.contains(&u.tag)
+                    && !u.flying
+                    && !u.lifted()
+                    && k.ground_range >= ARRIVAL_RADIUS
+                    && k.movement_speed > 0.
+                    && k.food_required > 0.
+                    && u.orders.is_empty()
+                    && distance(home, xy(u)) <= super::HOME_RADIUS
+                    && !in_local_combat(u, data, enemies)
+            };
+            let mut tags: Vec<_> = force
+                .iter()
+                .filter(|u| available(u))
+                .map(|u| u.tag)
+                .collect();
+            if !tags.is_empty()
+                && let Some(((x, y), site)) = cover(world, data, map, home, goal, enemies)
+            {
+                // An escort that reached cover can support the next wave
+                // before its attack finishes and a guard slot opens.
+                let covered = force.iter().any(|u| {
+                    !u.flying
+                        && !u.lifted()
+                        && data.units[&u.kind].ground_range >= ARRIVAL_RADIUS
+                        && distance(xy(u), site) <= 6.
+                });
+                tags.retain(|tag| distance(xy(&world.allies[tag]), site) > 6.);
+                if !tags.is_empty() && release_escort(tags.len() > 1, covered) {
+                    force.retain(|u| tags.binary_search(&u.tag).is_err());
+                    self.escort_goals
+                        .extend(tags.iter().map(|&t| (t, ((x, y), world.tick))));
+                    external.push(Candidate {
+                        source: super::ARMY,
+                        intent: super::Intent::Routine,
+                        ability: 16,
+                        target: super::Target::Point { x, y },
+                        tags,
+                        value: 1,
+                        events: super::NonZeroU32::MIN,
+                    });
+                }
+            }
+        }
         let mut route = Vec::new();
         for unit in force.iter() {
             let kind = &data.units[&unit.kind];
@@ -95,6 +269,7 @@ impl Operations {
                 route.push(unit.tag);
             }
         }
+        self.reserve_formed |= supply >= DEPARTURE_SUPPLY;
         attack_route(external, goal, route);
         force.retain(|u| !self.guards.contains(&u.tag));
     }

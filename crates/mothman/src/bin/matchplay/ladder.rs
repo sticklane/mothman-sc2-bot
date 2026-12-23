@@ -23,6 +23,7 @@ pub struct Options {
     pub boost_pair: bool,
     pub guard_step: bool,
     pub natural_battery: bool,
+    pub escort_battery: bool,
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
@@ -80,7 +81,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
             | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
-            | "--pylon-only" | "--natural-battery" | "--auto-opening" | "--intercept" => {}
+            | "--escort-battery" | "--pylon-only" | "--natural-battery" | "--auto-opening"
+            | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -127,7 +129,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let boost_pair = seen.contains("--boost-pair");
     let guard_step = seen.contains("--guard-step");
     let natural_battery = seen.contains("--natural-battery");
+    let escort_battery = seen.contains("--escort-battery");
     let pylon_only = seen.contains("--pylon-only");
+    if escort_battery && !natural_battery {
+        return Err("Battery escort requires natural Battery support".into());
+    }
     if (natural_battery || pylon_only)
         && ((natural_battery && pylon_only)
             || !guard_expansion
@@ -187,6 +193,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         boost_pair,
         guard_step,
         natural_battery,
+        escort_battery,
         pylon_only,
         twelve_pool,
         batch_waves,
@@ -237,6 +244,30 @@ mod tests {
 
     fn opts(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn battery_escort_cannot_bypass_the_guarded_opening() {
+        let mut args = BASE.to_vec();
+        args[5] = "Protoss";
+        args.extend([
+            "--expand",
+            "--gas",
+            "--guard-expansion",
+            "--host",
+            "Map.SC2Map",
+            "--seed",
+            "817",
+            "--escort-battery",
+        ]);
+        assert!(opts(&args).is_err());
+        args.push("--pylon-only");
+        assert!(opts(&args).is_err());
+        args.pop();
+        args.push("--natural-battery");
+        assert!(opts(&args).unwrap().escort_battery);
+        args.push("--boost-pair");
+        assert!(opts(&args).is_err());
     }
 
     #[test]
