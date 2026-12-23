@@ -308,6 +308,7 @@ def run_duel(
     pair_supply=False,
     pair_budget=False,
     split_fire=False,
+    shadow=None,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
@@ -570,6 +571,25 @@ def run_duel(
         *(f"--{flag}" for flag, enabled in options.items() if enabled),
         *(["--study-from", str(study_from)] if study_from is not None else []),
     ]
+    if shadow is not None:
+        shadow = Path(shadow).resolve()
+        if (
+            not front_drill
+            or not shadow.is_file()
+            or ":" in str(shadow)
+            or not os.access(shadow, os.X_OK)
+        ):
+            raise ValueError("expected a frozen shadow executable for a front drill")
+        shadow_digest = sha256(shadow)
+        script = Path(__file__).resolve().with_name("duel_shadow.py")
+        script_digest = sha256(script)
+        command[command.index(f"{binary}:/matchplay:ro")] = f"{binary}:/control:ro"
+        command[command.index(IMAGE) : command.index(IMAGE)] = [
+            "-v",
+            f"{shadow}:/shadow:ro",
+            "-v",
+            f"{script}:/matchplay:ro",
+        ]
     with replay_capture(command, replay, arena) as capture:
         try:
             # Multiplayer can reverse the start locations even with a fixed
@@ -643,6 +663,15 @@ def run_duel(
             or (archive_entry is not None and sha256(archive_entry) != launcher_digest)
         ):
             raise ValueError("frozen binary or map changed during the duel")
+        if shadow is not None:
+            check = report["host"]["shadow"]
+            if (
+                check["identical_requests"] < 1
+                or sha256(shadow) != shadow_digest
+                or sha256(script) != script_digest
+            ):
+                raise ValueError("missing comparison or changed shadow binary")
+            check["binary_sha256"] = shadow_digest
         if raid is not None:
             if sha256(raid) != raid_digest:
                 raise ValueError("raid file changed during the duel")

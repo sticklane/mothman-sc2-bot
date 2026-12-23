@@ -8,6 +8,7 @@ from pathlib import Path
 
 from assault_study import frames, replay, score
 from construction_contact import construction
+from duel_review import lobby_seed
 from native_duel import run_duel, validate_front_evidence
 from native_match import resolve_map
 from native_opening import sha256
@@ -507,7 +508,9 @@ def review(path, limit=480, start=40, *, track_build=False):
         actual_sites = {(u[3], u[4]) for u in samples[index]["units"] if u[0] in squad}
         if actual_sites != expected_sites:
             raise ValueError("SC2 displaced a supply drill blocker")
-    metrics = {}
+    metrics = {"lobby_seed": lobby_seed(host["replay_path"])}
+    if "shadow" in host:
+        metrics["shadow"] = host["shadow"]
     if track_build or supply:
         metrics["construction"] = construction(
             samples, host["race"], stats["delayed_errors"], supply=supply
@@ -562,7 +565,9 @@ def review(path, limit=480, start=40, *, track_build=False):
     }
 
 
-def run(binary, raider, arena, out, key, limit, start, *, track_build=False):
+def run(
+    binary, raider, arena, out, key, limit, start, *, track_build=False, shadow=None
+):
     spec = scenario(key, start)
     out.mkdir(parents=True, exist_ok=True)
     raid = out / f"{key}.raid"
@@ -582,6 +587,7 @@ def run(binary, raider, arena, out, key, limit, start, *, track_build=False):
         study_from=4,
         raid=raid,
         guest_binary=raider,
+        shadow=shadow,
         replay=path.with_suffix(".SC2Replay"),
     )
     path.write_text(json.dumps(match))
@@ -595,6 +601,11 @@ if __name__ == "__main__":
     parser.add_argument("case")
     parser.add_argument("--loops", type=int, choices=(480, 1024, 1344), default=480)
     parser.add_argument("--start", type=int, default=40)
+    parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="feed each host observation to the other build until its first different request",
+    )
     parser.add_argument(
         "--track-build",
         action="store_true",
@@ -624,8 +635,12 @@ if __name__ == "__main__":
             args.loops,
             args.start,
             track_build=args.track_build,
+            shadow=alternate.resolve() if args.shadow else None,
         )
-        for arm, binary in (("control", args.control), ("candidate", args.candidate))
+        for arm, binary, alternate in (
+            ("control", args.control, args.candidate),
+            ("candidate", args.candidate, args.control),
+        )
     ]
     if rows[0]["settings"] != rows[1]["settings"]:
         raise ValueError("settings differ between arms")

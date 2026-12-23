@@ -1107,6 +1107,40 @@ controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
 
+### Compare two builds on the same observations
+
+The seed sent to SC2 can differ from the seed recorded in a multiplayer
+replay. Even when units spawn in identical positions, the first weapon
+cooldowns can differ before the squad receives a different command.
+
+Run both host builds inside one offline container with `--shadow`. Each
+build gets the same SC2 replies until their requests differ. Only the
+host talks to the engine through the local relay. At the first different
+request the relay stops the other process and records both requests and
+the last observation tick. A placement query or camera move can differ
+before any combat command. Read the requests before interpreting a change.
+The drill repeats with the roles reversed in a second lobby.
+
+```bash
+python3 -B tools/eval-loop/reload_drill.py "$ARENA" "$RUN/raider" \
+  "$CONTROL/matchplay" "$RUN/matchplay" "$RUN/compare" roadlings-nw \
+  --loops 1344 --start 40 --shadow
+python3 -B tools/eval-loop/raid_divergence.py \
+  "$RUN/compare/control/roadlings-nw.json" \
+  "$RUN/compare/candidate/roadlings-nw.json"
+```
+
+The comparison also accepts existing paired raid captures without a
+shadow. Keep the matching raid files and original replays. The report
+checks the builds used as shadows, scenario, opponent and replay evidence.
+It lists lobby seeds, actual losses, and the first difference in unit
+tags, sides, types, positions, health plus shields or cooldowns separately
+for home and front. It compares local unit commands including acceptance
+and queueing. These summaries omit hidden state and camera movement.
+Only the shadow requests share identical input. The two final scores
+still come from independent lobbies. Repeat with unchanged builds
+to measure variance before drawing conclusions about combat outcomes.
+
 ### Check whether the defenders get a swing
 
 An assigned worker blocked behind another melee unit can hit a raider
