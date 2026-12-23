@@ -55,6 +55,49 @@ pub(super) struct Launch {
     pub directive: Option<Directive>,
 }
 
+impl Launch {
+    /// Keep the serialized experiment settings alongside their parser.
+    /// Absent optional fields and explicit false values differ in saved studies.
+    pub fn annotate(&self, report: &mut Value) {
+        self.mode.annotate(report);
+        for (name, enabled) in [
+            ("mineral_support", self.mineral_support),
+            ("wait_for_support", self.wait_for_support),
+            ("shadow_models", self.shadow_models),
+            ("reinforce_models", self.reinforce_models),
+            ("break_chase", self.directive == Some(Directive::BreakChase)),
+            ("yield_ground", self.directive == Some(Directive::Yield)),
+            (
+                "pursue_worker",
+                self.directive == Some(Directive::PursueWorker),
+            ),
+            ("split_fire", self.directive == Some(Directive::SplitFire)),
+            ("intercept", self.directive == Some(Directive::Intercept)),
+        ] {
+            if enabled {
+                report[name] = json!(true);
+            }
+        }
+        if self.guard_expansion {
+            report["guard_expansion"] = json!(true);
+            report["early_pair"] = json!(self.early_pair);
+            report["boost_pair"] = json!(self.boost_pair);
+            for (name, enabled) in [
+                ("pylon_only", self.pylon_only),
+                ("pair_budget", self.pair_budget),
+                ("pair_supply", self.pair_supply),
+                ("escort_battery", self.escort_battery),
+                ("natural_battery", self.natural_battery),
+                ("guard_step", self.guard_step),
+            ] {
+                if enabled {
+                    report[name] = json!(true);
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum Mode {
     Computer {
         map: String,
@@ -551,6 +594,23 @@ mod tests {
                 assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
             }
         }
+    }
+
+    #[test]
+    fn report_preserves_the_distinction_between_disabled_and_absent_flags() {
+        let base = "5001 Map.SC2Map Protoss 789 540 260 900 Protoss 2 5600";
+        let mut report = json!({});
+        options(&format!("{base} --intercept")).annotate(&mut report);
+        assert_eq!(report["intercept"], true);
+        for field in ["pursue_worker", "guard_expansion", "early_pair"] {
+            assert!(report.get(field).is_none());
+        }
+        let mut report = json!({});
+        options(&format!("{base} --gas --expand --guard-expansion")).annotate(&mut report);
+        assert_eq!(report["guard_expansion"], true);
+        assert_eq!(report["early_pair"], false);
+        assert_eq!(report["boost_pair"], false);
+        assert!(report.get("pair_budget").is_none());
     }
 
     #[test]

@@ -108,7 +108,24 @@ def log(msg: str) -> None:
     print(f"[MATCH-PROXY {ts}] {msg}", flush=True)
 
 
-def build_bot_command(cfg: BotCfg, start_port: int = 8090) -> list[str]:
+def is_native_archive(cfg: BotCfg) -> bool:
+    if cfg.bot_type.lower() != "cpplinux" or not (cfg.bot_dir / "matchplay").is_file():
+        return False
+    try:
+        manifest = json.loads((cfg.bot_dir / "native_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("format_version") == 1
+        and manifest.get("name") == cfg.name
+        and isinstance(manifest.get("matchplay_sha256"), str)
+    )
+
+
+def build_bot_command(
+    cfg: BotCfg, start_port: int = 8090, *, max_game_time: int = 0
+) -> list[str]:
     bt = cfg.bot_type.lower()
     if bt == "python":
         cmd = ["python", "run.py"]
@@ -134,6 +151,11 @@ def build_bot_command(cfg: BotCfg, start_port: int = 8090) -> list[str]:
         "--StartPort", str(start_port),
         "--OpponentId", cfg.opponent_id,
     ])
+    # Matchplay observes every four loops. The proxy caps on the first
+    # observation at or above max_game_time.
+    loop_limit = (max_game_time + 3) // 4 * 4
+    if 0 < loop_limit <= 2**32 - 4 and is_native_archive(cfg):
+        cmd.extend(["--loop-limit", str(loop_limit)])
     return cmd
 
 
@@ -664,8 +686,8 @@ async def run_match(args: argparse.Namespace) -> int:
                                 if args.max_game_time > 0 and outcome.game_loops >= args.max_game_time:
                                     forced_tie_triggered = True
                                     log(f"MAX_GAME_TIME ({args.max_game_time}) reached at loop {outcome.game_loops}")
-                                    await save_replay_once(sc2_ws)
                                     outcome.result = "Tie"
+                                    await save_replay_once(sc2_ws)
                                     return bot_ws
 
                                 if args.wall_timeout_sec > 0 and (time.monotonic() - t0) >= args.wall_timeout_sec:
@@ -717,8 +739,8 @@ async def run_match(args: argparse.Namespace) -> int:
             # Spawn both bots
             bot_log_f1 = cfg1.log_path.open("wb")
             bot_log_f2 = cfg2.log_path.open("wb")
-            cmd1 = build_bot_command(cfg1)
-            cmd2 = build_bot_command(cfg2)
+            cmd1 = build_bot_command(cfg1, max_game_time=args.max_game_time)
+            cmd2 = build_bot_command(cfg2, max_game_time=args.max_game_time)
             log(f"Spawning P1: {' '.join(cmd1)} (cwd={cfg1.bot_dir})")
             bot_proc1 = subprocess.Popen(cmd1, cwd=str(cfg1.bot_dir), stdout=bot_log_f1, stderr=subprocess.STDOUT)
             log(f"Spawning P2: {' '.join(cmd2)} (cwd={cfg2.bot_dir})")

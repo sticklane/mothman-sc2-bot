@@ -168,10 +168,11 @@ pub fn play(
     }: Experiment,
     mut setup: impl FnMut(&mut LocalGame, &World, &UnitData, &MapInfo) -> Result<(), Box<dyn Error>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    let launch = launch::parse(args)?;
     let launch::Launch {
         port,
-        mode,
-        requested,
+        ref mode,
+        ref requested,
         caps,
         limit,
         use_gas,
@@ -200,7 +201,7 @@ pub fn play(
         cohesion,
         study_start,
         mut directive,
-    } = launch::parse(args)?;
+    } = launch;
     use mothman::defense::Directive;
     if steady && directive.replace(Directive::SteadyFire).is_some() {
         return Err("choose one combat directive".into());
@@ -209,7 +210,7 @@ pub fn play(
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
     let mut runtime = Runtime::new(caps)?;
-    let mut game = mode.connect(port, &requested)?;
+    let mut game = mode.connect(port, requested)?;
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
     let mut pool = None;
@@ -285,7 +286,7 @@ pub fn play(
         }
         if race.is_none() {
             let own = starting_race(&world)?;
-            if requested != "Random" && format!("{own:?}") != requested {
+            if requested != "Random" && format!("{own:?}") != *requested {
                 return Err("unexpected starting race".into());
             }
             if fixed_pool
@@ -778,18 +779,12 @@ pub fn play(
         "player_id":player_id,"player_results":results,"stats":stats,
         "checkpoints":checkpoints,"score":final_score,
     });
-    mode.annotate(&mut report);
+    launch.annotate(&mut report);
     if let Some(trace) = books {
         report["book_trace"] = trace.finish();
         if book_gas {
             report["book_gas"] = json!(true);
         }
-    }
-    if mineral_support {
-        report["mineral_support"] = json!(true);
-    }
-    if wait_for_support {
-        report["wait_for_support"] = json!(true);
     }
     if support_tech {
         report["support_tech"] = json!(tech_stats);
@@ -800,13 +795,6 @@ pub fn play(
     {
         report["potential_model"] = json!(true);
     }
-    if shadow_models || reinforce_models {
-        report[if shadow_models {
-            "shadow_models"
-        } else {
-            "reinforce_models"
-        }] = json!(true);
-    }
     if trace_strategy && neural {
         report["expansion_plan"] = serde_json::Value::Array(expansion_log);
     }
@@ -814,31 +802,12 @@ pub fn play(
         report["strategy"] = serde_json::Value::Array(strategy_rows);
     }
     if guard_expansion {
-        report["guard_expansion"] = json!(true);
         if pylon_only || natural_battery {
             report["support_supply_turn"] = json!(first_supply_at_expansion);
         }
-        if pylon_only {
-            report["pylon_only"] = json!(true);
-        }
-        if pair_budget {
-            report["pair_budget"] = json!(true);
-        }
-        if pair_supply {
-            report["pair_supply"] = json!(true);
-        }
-        if escort_battery {
-            report["escort_battery"] = json!(true);
-        }
         if natural_battery {
-            report["natural_battery"] = json!(true);
             report["battery_order"] = json!(battery_order);
         }
-        if guard_step {
-            report["guard_step"] = json!(true);
-        }
-        report["early_pair"] = json!(early_pair);
-        report["boost_pair"] = json!(boost_pair);
         if boost_pair {
             report["pair_casts"] = json!(chrono.casts);
         }
@@ -848,21 +817,6 @@ pub fn play(
         report["finish_site"] = json!(true);
         report["retained_frames"] = json!(retained_frames);
         report["first_retention"] = json!(first_retention);
-    }
-    if directive == Some(Directive::BreakChase) {
-        report["break_chase"] = json!(true);
-    }
-    if directive == Some(Directive::Yield) {
-        report["yield_ground"] = json!(true);
-    }
-    if directive == Some(Directive::PursueWorker) {
-        report["pursue_worker"] = json!(true);
-    }
-    if directive == Some(Directive::SplitFire) {
-        report["split_fire"] = json!(true);
-    }
-    if directive == Some(Directive::Intercept) {
-        report["intercept"] = json!(true);
     }
     if let Some(study) = study {
         report["study"] = json!(study);

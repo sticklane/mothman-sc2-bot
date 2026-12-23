@@ -1232,8 +1232,17 @@ def parse_mothman_telemetry(log_path: Path) -> dict[str, Any]:
         if s.startswith("{") and s.endswith("}"):
             try:
                 obj = json.loads(s)
-                if isinstance(obj, dict) and ("status" in obj or "engine" in obj or "bot_name" in obj):
-                    return obj
+                if isinstance(obj, dict):
+                    if "status" in obj or "engine" in obj or "bot_name" in obj:
+                        return obj
+                    if (
+                        obj.get("mode") == "join"
+                        and obj.get("result") in ("Victory", "Defeat", "Tie", "Undecided", "Limit")
+                        and type(obj.get("end_tick")) is int
+                        and isinstance(obj.get("player_results"), list)
+                        and isinstance(obj.get("stats"), dict)
+                    ):
+                        return obj
             except Exception:
                 continue
     return {}

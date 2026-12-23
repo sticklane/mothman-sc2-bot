@@ -152,7 +152,7 @@ impl Study {
         let zones = world
             .effects
             .iter()
-            .filter(|effect| units.is_some() && matches!(effect.id, 8 | 9))
+            .filter(|effect| units.is_some() && matches!(effect.id, 8 | 9 | 12))
             .flat_map(|effect| {
                 effect
                     .positions

@@ -42,6 +42,20 @@ def _load_runner():
     return mod
 
 
+def _load_proxy():
+    # These dependencies are normally available inside the SC2 container.
+    spec = importlib.util.spec_from_file_location("test_lobby_proxy", PROXY_PATH)
+    assert spec is not None and spec.loader is not None
+    proxy = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {
+        spec.name: proxy,
+        "aiohttp": mock.Mock(),
+        "s2clientprotocol": mock.Mock(),
+    }):
+        spec.loader.exec_module(proxy)
+    return proxy
+
+
 def _make_synthetic_roster(rla) -> dict:
     """26-bot roster matching the real 14 core + 12 unseen structure (offline-safe)."""
     core_names = [
@@ -306,12 +320,7 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
         import asyncio
         from types import SimpleNamespace as NS
 
-        # The proxy normally imports these inside the SC2 container.
-        spec = importlib.util.spec_from_file_location("test_lobby_proxy", PROXY_PATH)
-        proxy = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {spec.name: proxy, "aiohttp": mock.Mock(),
-                                         "s2clientprotocol": mock.Mock()}):
-            spec.loader.exec_module(proxy)
+        proxy = _load_proxy()
 
         def reply(unit, loop=0, owner=1):
             hall = NS(alliance=owner, unit_type=unit, pos=NS(x=23.5, y=75.5))
@@ -335,6 +344,39 @@ class TestDeterministicArenaSeeding(unittest.TestCase):
         proxy.sc2_rpc = mock.AsyncMock(return_value=reply(18))
         self.assertIsNone(asyncio.run(proxy.mismatched_start(expected[:3], "one", "two")))
         self.assertEqual(proxy.sc2_rpc.await_count, 1)
+
+    def test_only_native_archives_receive_the_controller_loop_cap(self) -> None:
+        proxy = _load_proxy()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = proxy.BotCfg(1, "Mothman-Z", "Z", "cpplinux", root, root / "log",
+                               8081, 5001, "Mothman-Z2")
+            manifest = root / "native_manifest.json"
+            plain = proxy.build_bot_command(cfg, max_game_time=33600)
+            self.assertNotIn("--loop-limit", plain)
+            (root / "matchplay").touch()
+            manifest.write_text(json.dumps({
+                "format_version": 1, "name": cfg.name, "matchplay_sha256": "a" * 64,
+            }), encoding="utf-8")
+            for cap, limit in [(33600, 33600), (33599, 33600), (1, 4)]:
+                with self.subTest(cap=cap):
+                    self.assertEqual(proxy.build_bot_command(cfg, max_game_time=cap),
+                                     plain + ["--loop-limit", str(limit)])
+            for cap in [0, -1, 2**32 - 1]:
+                with self.subTest(cap=cap):
+                    self.assertEqual(proxy.build_bot_command(cfg, max_game_time=cap), plain)
+            manifest.write_text("{}", encoding="utf-8")
+            self.assertEqual(proxy.build_bot_command(cfg, max_game_time=33600), plain)
+
+    def test_native_limit_report_is_kept_as_arena_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bot.log"
+            report = {"mode": "join", "result": "Limit", "end_tick": 33600,
+                      "loop_limit": 33600, "player_results": [], "stats": {}}
+            path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+            self.assertEqual(self.rla.parse_mothman_telemetry(path), report)
+            path.write_text('Error: "expected a binary SC2 response"\n', encoding="utf-8")
+            self.assertEqual(self.rla.parse_mothman_telemetry(path), {})
 
     def test_only_a_preplay_rejection_can_retry(self) -> None:
         task = argparse.Namespace(bot1=argparse.Namespace(name="Mothman-XC", race="R"),

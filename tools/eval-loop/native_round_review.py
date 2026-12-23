@@ -270,13 +270,30 @@ def compare_rounds(previous, current):
     return {"before": reports[0], "after": reports[1], "pairs": pairs}
 
 
+def require_four_exits(report):
+    if report["concurrency"] != len(SLOTS) or set(report["games"]) != SLOTS:
+        raise ValueError("expected a parallel four-slot round")
+    missing = sorted(
+        k for k, game in report["games"].items() if not game["rust_exit_verified"]
+    )
+    if missing:
+        raise ValueError("unverified Rust exit for " + ", ".join(missing))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    parser.add_argument("--baseline", type=Path)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--baseline", type=Path)
+    options.add_argument("--require-four-exits", action="store_true")
     args = parser.parse_args()
     run = args.run.resolve()
     result = (
         compare_rounds(args.baseline.resolve(), run) if args.baseline else review(run)
     )
     print(json.dumps(result, indent=2))
+    if args.require_four_exits:
+        try:
+            require_four_exits(result)
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")

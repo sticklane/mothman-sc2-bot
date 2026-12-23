@@ -904,23 +904,32 @@ cargo test --manifest-path crates/mothman/Cargo.toml --locked --test profiles --
 
 ### Play all four Rust v1 packages against recorded Racket v2 controls
 
-Set `ARENA` to the local arena root and `RUN` to a fresh directory under
-it containing a frozen static `matchplay`. Use an isolated directory for
-the comparison. The scripts check the v1 source and regenerated v2
-archive hashes against the recorded Racket release. They leave the
-tracked archives and live competition entries unchanged.
+Use a frozen static `matchplay` and the arena with the recorded release.
+The default check runs all four slots to loop 1024. Use `full` for a game
+ending at victory, defeat or loop 33600. Both modes enable support tech
+and the support wait. Each invocation creates its own directory under
+`eval-loop/runtime/checks` and runs the eight archives in four offline
+games. Tracked ZIPs and AI Arena entries stay unchanged.
 
 ```bash
-python3 -B crates/mothman/tools/stage_native_v1.py "$RUN/matchplay" "$RUN/slots"
-python3 -B crates/mothman/tools/stage_comparison.py "$RUN/slots" "$RUN/versus" \
-    --reference "$ARENA/eval-loop/runtime/release/reference.json" \
-    --map "$ARENA/maps/AcropolisAIE.SC2Map" --seed 6791
-python3 -B tools/run-local-sc2-arena.py --repo-dir "$RUN/versus" --arena-dir "$RUN/versus" \
-    --roster "$ARENA/bots/roster.json" --match-file "$RUN/versus/matches.json" \
-    --mothman-mode zip --maps all --container-runtime podman --network none \
-    --concurrency 4 --schedule-order sequential --max-game-time 33600 \
-    --timeout-sec 540 --run-id comparison
-PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/native_round_review.py "$RUN/versus/runs/comparison"
+bash tools/eval-loop/native-side-by-side.sh "$ARENA" "$RUN/matchplay"
+bash tools/eval-loop/native-side-by-side.sh "$ARENA" "$RUN/matchplay" full
+```
+
+The script calls `stage_native_v1.py` and `stage_comparison.py` to verify
+the Racket v1 sources and reconstruct v2 from the recorded release.
+It saves `review.json` and fails if any Rust terminal report is missing
+or disagrees with the replay. The proxy passes the loop limit to the
+native client. A capped game tests shutdown and has no winner.
+A clean run verifies packaging and participation. Review trades and
+decisive results separately before switching any live slot.
+
+For a diagnostic review of an older run, set `ROUND` to its printed
+directory and use the following command. Check `rust_exit_verified`
+for each slot.
+
+```bash
+PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/native_round_review.py "$ROUND/versus/runs/comparison"
 ```
 
 The review expects all four scheduled games and checks the staged map,
@@ -1108,6 +1117,29 @@ shift the enemy Tank by 896 loops in each direction with
 `--last-wave-offset`. Inspect both worker losses and the later fight.
 The shorter opening drill can end before the first friendly Tank engages.
 
+### Reproduce three waves approaching burrowed Lurkers
+
+Use a frozen local `siege` build. The Acropolis drill sends three groups
+toward three burrowed Lurkers and four Hydralisks. The optional Overseer
+starts near the defenders. The player receives ordinary SC2 observations.
+The controller runs the opening concurrently. The setup uses the approach
+from the Rust ZvZ loss and compresses the reinforcement schedule.
+Opponents can move and unburrow.
+
+```bash
+for army in lings roaches; do
+    PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/lurker_drill.py "$RUN/siege" "$ARENA" "$RUN/$army" "$army"
+    PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/lurker_drill.py "$RUN/siege" "$ARENA" "$RUN/${army}_eye" "$army" --overseer
+done
+```
+
+Read each `result.json` alongside `trial.json` and `game.SC2Replay`.
+A spine frame contains a hostile effect in player vision. It can have
+several spikes from one shot. Burrowed Lurker frames count unit
+observations separately. Neither count establishes continuous detection.
+Compare losses within each army type. The two compositions have different
+costs and the Overseer adds value of its own.
+
 ### Check the approach to a Liberator zone
 
 A ground unit without anti-air can pause a strategic attack when
@@ -1293,12 +1325,14 @@ are still required before deployment.
 
 ### Check gas collection and the first technology transition
 
-Use `--gas` to test a single gas structure after the first production
-site completes. It uses a standard geyser at an owned base and the
-same purchase ledger as workers and army production. The player can
+Use `--gas` for one productive gas structure after the first production
+site completes. Once the field empties, the structure still counts for
+technology. The shared economy planner can reserve another standard geyser
+at an owned base through the same ledger. A pending build or any productive
+field prevents a duplicate. The player can
 train Reapers at Barracks, Stalkers at powered Gateways after a powered
-Cybernetics Core, and Roaches from Larvae after a Roach Warren. Both
-kinds of combat unit join the existing operation. These recipes exercise
+Cybernetics Core, and Roaches from Larvae after a Roach Warren. These
+combat units join the existing operation. These recipes exercise
 the production path. They have no matchup selection or upgrades yet.
 
 ```bash

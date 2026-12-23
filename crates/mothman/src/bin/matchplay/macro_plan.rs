@@ -155,7 +155,7 @@ impl Frame {
             (None, None, None)
         };
         // SC2 can temporarily remove workers inside an extractor from the raw list.
-        let gas_workers = if gas.as_ref().is_some_and(GasProduction::completed) {
+        let gas_workers = if gas.as_ref().is_some_and(GasProduction::productive) {
             3u32.saturating_sub(hidden)
         } else {
             0

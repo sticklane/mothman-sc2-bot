@@ -147,13 +147,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for wave in waves.iter().filter(|w| w.tick == world.tick) {
                 // Only the local 12 Pool drill can place an opposing proxy.
                 let proxy = !wave.ally && matches!(wave.kind, 60 | 66) && pool_pressure;
+                // Paired approaches can place an Overseer over the defenders.
+                let detector = at_opponent && wave.ally && !wave.home && wave.kind == 129;
                 if !proxy
+                    && !detector
                     && !data
                         .units
                         .get(&wave.kind)
                         .is_some_and(|k| !k.structure && k.ground_range > 0.)
                 {
-                    return Err("expected a mobile ground attacker".into());
+                    return Err("expected a ground attacker or an allied forward detector".into());
                 }
                 let owner = if wave.ally {
                     game.player_id()

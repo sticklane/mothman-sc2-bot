@@ -11,6 +11,7 @@ from native_round_review import (
     before_worker_loss,
     compare_rounds,
     paired_game,
+    require_four_exits,
     review,
     sha256,
 )
@@ -118,6 +119,16 @@ class NativeRound(unittest.TestCase):
                 )
             )
             row["our_log_path"] = str(log)
+
+    def test_parallel_run_requires_all_four_reports(self):
+        self.add_terminal_logs()
+        checked = self.run_review()
+        require_four_exits(checked)
+        with self.assertRaisesRegex(ValueError, "parallel"):
+            require_four_exits(checked | {"concurrency": 1})
+        Path(self.results["matches"][2]["our_log_path"]).unlink()
+        with self.assertRaisesRegex(ValueError, "Mothman-Z"):
+            require_four_exits(self.run_review())
 
     def test_saved_replay_does_not_hide_a_failed_exit_at_the_cap(self):
         self.add_terminal_logs()

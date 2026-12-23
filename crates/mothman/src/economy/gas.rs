@@ -1,4 +1,4 @@
-//! First gas construction at an observed owned base.
+//! Gas construction and replacement at an observed owned base.
 
 use std::collections::HashSet;
 
@@ -25,6 +25,7 @@ pub struct GasProduction {
     price: Resources,
     pending: bool,
     completed: bool,
+    productive: bool,
     slots: Vec<ProductionSlot>,
     geysers: Vec<u64>,
 }
@@ -67,6 +68,7 @@ impl GasProduction {
             },
             pending: false,
             completed: false,
+            productive: false,
             slots: Vec::new(),
             geysers: Vec::new(),
         };
@@ -83,6 +85,7 @@ impl GasProduction {
         for &unit in &living_allies {
             if unit.kind == kind || unit.kind == rich {
                 plan.completed |= ready(unit);
+                plan.productive |= ready(unit) && unit.vespene_contents > 0;
                 plan.pending |= !ready(unit);
             } else if unit.kind == worker {
                 plan.pending |= unit.orders.iter().any(|order| {
@@ -90,7 +93,7 @@ impl GasProduction {
                 });
             }
         }
-        if plan.completed || plan.pending {
+        if plan.productive || plan.pending {
             return Some(plan);
         }
 
@@ -188,6 +191,12 @@ impl GasProduction {
 
     pub fn completed(&self) -> bool {
         self.completed
+    }
+
+    /// A depleted structure still satisfies tech and occupies its site.
+    /// Only one usable or pending field is needed for the current opening.
+    pub fn productive(&self) -> bool {
+        self.productive
     }
 
     pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
@@ -412,6 +421,52 @@ mod tests {
             world.allies.get_mut(&1).unwrap().progress = 0.9;
             let plan = GasProduction::observe(&world, &data, race).unwrap();
             assert_eq!(plan.open_slots().count(), 0);
+        }
+    }
+
+    #[test]
+    fn depletion_reopens_one_purchase_without_resetting_tech() {
+        let data = catalog();
+        for (race, hall, worker, gas) in [
+            (WorkerRace::Terran, 18, 45, 20),
+            (WorkerRace::Protoss, 59, 84, 61),
+            (WorkerRace::Zerg, 86, 104, 88),
+        ] {
+            let mut world = World {
+                allies: [
+                    (1, unit(1, hall, 10., 10.)),
+                    (2, unit(2, worker, 12., 10.)),
+                    (3, unit(3, gas, 13., 10.)),
+                ]
+                .into(),
+                neutral: [
+                    (10, geyser(10, 342, 13., 10.)),
+                    (11, geyser(11, 342, 16., 10.)),
+                ]
+                .into(),
+                ..World::default()
+            };
+            let observe = |w: &World| GasProduction::observe(w, &data, race).unwrap();
+            let plan = observe(&world);
+            assert!(plan.completed() && !plan.productive());
+            let mut ledger = ResourceLedger::new(plan.price(), plan.open_slots(), [], []);
+            let order = plan.reserve(&mut ledger).unwrap();
+            assert_eq!(order.geyser(), 11);
+            order.commit(true);
+            assert!(plan.reserve(&mut ledger).is_none());
+
+            let mut next = unit(4, gas, 16., 10.);
+            next.progress = 0.5;
+            next.vespene_contents = 2250;
+            world.allies.insert(4, next);
+            world.neutral.insert(12, geyser(12, 342, 10., 15.));
+            let pending = observe(&world);
+            assert!(pending.completed() && pending.observed_pending() && !pending.productive());
+            assert_eq!(pending.open_slots().count(), 0);
+            world.allies.get_mut(&4).unwrap().progress = 1.;
+            let active = observe(&world);
+            assert!(active.productive() && !active.observed_pending());
+            assert_eq!(active.open_slots().count(), 0);
         }
     }
 
