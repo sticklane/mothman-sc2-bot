@@ -23,7 +23,7 @@ STEP = 4
 HORIZON = 400
 MOVE_WINDOW = 28
 RELEASE = 144
-PROBE, LING = 84, 105
+PROBE, DRONE, LING = 84, 104, 105
 SCV, MARINE, ADEPT = 45, 48, 311
 SHADE = 801
 CAST_SHADE = 2544
@@ -47,6 +47,8 @@ DEFAULT = Defense("Protoss", PROBE, 59, 12, LING, 22)
 
 
 def defense(args):
+    if args.probes is not None:
+        return Defense("Zerg", DRONE, 86, 16, PROBE, args.probes)
     if args.adepts is not None:
         return Defense(
             "Terran",
@@ -60,6 +62,30 @@ def defense(args):
             args.guards_first,
         )
     return DEFAULT._replace(count=args.lings)
+
+
+def validate_mining(miners, hall, patch_tags):
+    """Require a local harvest or a mineral delivery at the instant of release."""
+    returning_count = 0
+    for miner in miners:
+        if math.hypot(miner.pos.x - hall.pos.x, miner.pos.y - hall.pos.y) > 12:
+            raise RuntimeError("worker away from mineral line at release")
+        if not miner.orders:
+            raise RuntimeError("idle worker at release")
+        order = miner.orders[0]
+        gathering = (
+            order.ability_id in (295, 298, 1183, 3666)
+            and order.target_unit_tag in patch_tags
+        )
+        returning = (
+            order.ability_id in (296, 299, 1184, 3667)
+            and order.target_unit_tag in (0, hall.tag)
+            and any(buff in (271, 272) for buff in miner.buff_ids)
+        )
+        if not (gathering or returning):
+            raise RuntimeError("worker is not mining locally at release")
+        returning_count += int(returning)
+    return dict(workers=len(miners), gathering=len(miners) - returning_count, returning=returning_count)
 
 
 def visible(obs, owner, kind):
@@ -103,10 +129,12 @@ def summary(obs, case=DEFAULT):
         "attacking": sum(
             bool(u.orders) and u.orders[0].ability_id == 23 for u in miners
         ),
-        "visible_adepts" if case.attacker == ADEPT else "visible_lings": len(pack),
+        {ADEPT: "visible_adepts", LING: "visible_lings", PROBE: "visible_probes"}[case.attacker]: len(pack),
         "minerals": obs.player_common.minerals,
     }
 
+    if case.worker == DRONE:
+        result["visible_probe_hp_shields"] = sum(u.health + u.shield for u in pack)
     if case.worker == SCV:
         guns = visible(obs, 1, MARINE)
         result.update(
@@ -118,6 +146,8 @@ def summary(obs, case=DEFAULT):
 
 
 def details(obs, case):
+    if case.worker == DRONE:
+        return {"drones": units(obs, 1, DRONE), "raiders": units(obs, 2, PROBE)}
     if case.worker == PROBE:
         return {"probes": units(obs, 1, PROBE)}
     return {
@@ -159,6 +189,16 @@ def raid_order(obs, case=DEFAULT, retreat=None):
             pack = [u for u in pack if u.health + u.shield > case.withdraw_hp]
     if not targets or not pack:
         return orders
+    if case.attacker == PROBE:
+        # Each attacker chooses a nearby Drone. Stable ties matter on restart.
+        groups = {}
+        for attacker in sorted(pack, key=lambda u: u.tag):
+            target = min(targets, key=lambda u: (
+                math.hypot(u.pos.x - attacker.pos.x, u.pos.y - attacker.pos.y),
+                u.health + u.shield, u.tag,
+            ))
+            groups.setdefault(target.tag, []).append(attacker.tag)
+        return [{"ability": 23, "units": tags, "target": tag} for tag, tags in groups.items()]
     x = sum(u.pos.x for u in pack) / len(pack)
     y = sum(u.pos.y for u in pack) / len(pack)
     target = min(
@@ -622,9 +662,8 @@ class Game:
             local_map=s.LocalMap(map_path=MAP), random_seed=args.seed
         )
         case = self.case
-        race, other = (
-            (c.Terran, c.Protoss) if case.worker == SCV else (c.Protoss, c.Zerg)
-        )
+        race = getattr(c, case.race)
+        other = c.Zerg if case.attacker == LING else c.Protoss
         create.player_setup.add(type=s.Participant, race=race)
         create.player_setup.add(type=s.Computer, race=other, difficulty=s.VeryEasy)
         result = (await self.call(create_game=create)).create_game
@@ -682,7 +721,9 @@ class Game:
         await self.call(
             debug=s.RequestDebug(debug=[d.DebugCommand(game_state=d.control_enemy)])
         )
-        if case.worker == SCV:
+        if case.worker == DRONE:
+            defenses = [spawn(DRONE, 4, -3, 0)]
+        elif case.worker == SCV:
             formations = {
                 "front": [(2, 4, 0)],
                 "split": [(1, 1, -3), (1, 1, 3)],
@@ -708,6 +749,15 @@ class Game:
             ),
             key=lambda u: u.tag,
         )
+        geysers = [
+            u for u in obs.raw_data.units
+            if u.alliance == 3 and u.vespene_contents > 0
+            and math.hypot(u.pos.x - x, u.pos.y - y) < 11
+        ]
+        if len(patches) != 8 or len(geysers) != 2:
+            raise RuntimeError("expected eight mineral patches and two geysers")
+        self.patch_tags = {u.tag for u in patches}
+        self.geysers = len(geysers)
         miners = sorted(visible(obs, 1, case.worker), key=lambda u: u.tag)
         if len(miners) != case.miners or len(patches) < case.miners // 2:
             raise RuntimeError("missing workers or minerals")
@@ -742,10 +792,12 @@ class Game:
                 await self.call(debug=self.wave)
             await self.observe(STEP)
         obs = self.response.observation.observation
-        expected = (
-            {SCV: 16, MARINE: 2, case.hall: 1}
-            if case.worker == SCV
-            else {
+        if case.worker == DRONE:
+            expected = {DRONE: case.miners, case.hall: 1}
+        elif case.worker == SCV:
+            expected = {SCV: 16, MARINE: 2, case.hall: 1}
+        else:
+            expected = {
                 PROBE: 12,
                 74: 2,
                 311: 1,
@@ -755,13 +807,17 @@ class Game:
                 72: 1,
                 1910: int(not self.no_battery),
             }
-        )
         if (
             obs.game_loop != RELEASE
             or len(visible(obs, 2, case.attacker)) != case.count
             or any(len(visible(obs, 1, k)) != v for k, v in expected.items())
         ):
             raise RuntimeError("incomplete starting roster or release clock")
+        (hall,) = visible(obs, 1, case.hall)
+        self.mining_line = dict(
+            loop=obs.game_loop, patches=len(self.patch_tags), geysers=self.geysers,
+            **validate_mining(visible(obs, 1, case.worker), hall, self.patch_tags),
+        )
         if case.shade:
             tags = sorted(u.tag for u in visible(obs, 2, ADEPT))
             await self.send(
@@ -812,6 +868,7 @@ async def run(args, root):
                         horizon=args.horizon,
                     ),
                     spawn=start,
+                    mining_line=game.mining_line,
                 )
 
 
@@ -849,7 +906,9 @@ def launch(args):
         "--seed",
         str(args.seed),
     ]
-    if args.adepts is not None:
+    if args.probes is not None:
+        cmd.extend(["--probes", str(args.probes)])
+    elif args.adepts is not None:
         cmd.extend(
             ["--adepts", str(args.adepts), "--withdraw-hp", str(args.withdraw_hp)]
         )
@@ -889,6 +948,7 @@ def main():
     group.add_argument(
         "--lings", type=int, default=22, help="Protoss vs Zerglings (default 22)"
     )
+    group.add_argument("--probes", type=int, help="16 mining Drones vs this many Probes")
     group.add_argument(
         "--adepts", type=int, help="Terran with two Marines vs this many Adepts"
     )
@@ -945,7 +1005,7 @@ def main():
         parser.error("--omit-moves requires --adepts")
     if not (0 < args.seed < 2**32 and 0 < defense(args).count <= 40):
         parser.error("expected a positive uint32 seed and 1 to 40 attackers")
-    if args.adepts is not None and args.no_battery:
+    if args.no_battery and (args.adepts is not None or args.probes is not None):
         parser.error("--no-battery applies only to Protoss defense")
     if args.withdraw_hp and (args.adepts is None or not 0 < args.withdraw_hp < 140):
         parser.error("--withdraw-hp requires --adepts and a threshold of 1 to 139")
@@ -979,7 +1039,9 @@ def main():
             replay="restart",
             from_release=args.from_release,
         )
-        if args.adepts is not None:
+        if args.probes is not None:
+            result.update(probes=args.probes)
+        elif args.adepts is not None:
             result.update(
                 adepts=args.adepts,
                 withdraw_hp=args.withdraw_hp,

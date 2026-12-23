@@ -791,6 +791,57 @@ difference. The two controllers keep making decisions throughout.
   Different launches can produce different openings even with the same
   seed. Compare arms within one save and report separate starts.
 
+## How many miners can actually fight?
+
+Start economic workers at a real town hall with eight mineral patches
+and two geysers. Use `use_main_base` for a defending line or
+`use_p2_main_base` for the opponent's line. Keep field workers for
+specific jobs such as scouting, repair and attacking. Rebuild the
+catalog with drill_catalog.py and check the configured worker counts.
+Then check the owning player's `mining_line` at release. These drills
+assign mineral gathering and leave the gas sites available.
+
+Generate six Probe rush defenses per race. Use Zerg, Terran or Protoss for
+the defending side. Each set covers both Acropolis spawns, two attacking
+worker counts and an opponent that moves between swings.
+
+```sh
+python3 -B tools/eval-loop/worker_rush.py "$out/rush" --race Zerg
+```
+
+Run the two frozen builds with the same arena seed and separate output and
+replay directories. Add these arguments to each sc2-tactics-arena.py run.
+
+```sh
+--scenarios "$out/rush/cases.json" --start-file "$out/rush/starts.json" \
+  --mode duel --opponent dummy --map AcropolisAIE.SC2Map --suite all \
+  --race all --duel-seed 3841138153 --step-size 4 --capture-inputs
+```
+
+In the worker_exits.py report below, use `matched_totals` for pairs with
+identical recorded setups and verified local mining at release. Check
+`approach_differences` separately. The two games can still diverge before
+the first hit. With captured weapon data, `worker_contact` counts each
+worker once if any visible opponent worker is within its weapon range
+plus both radii. Compare their combined health and shields with the
+whole line. Cooldown, orders and blocking can still prevent a hit.
+
+For a repeatable Zerg defense, restart SC2 on the same seed. Run each
+snapshot first in turn. Repeat with 14 attackers and check the recorded
+spawn before comparing sides.
+
+```sh
+python3 -B tools/eval-loop/branch_drill.py "$baseline" "$candidate" \
+  --probes 15 --seed 789 --from-release --horizon 760 > "$out/rush-15.json"
+```
+
+Every branch drill requires eight patches and two geysers at the main.
+At release each worker must be gathering from a local patch or returning
+minerals. Inspect `mining_line` for the split. The 16 Drones face Probes
+that retarget the nearest visible Drone each step. The restart check
+verifies observed states and command results. Visibility can disappear
+when the last defender dies. Use the duel runs to measure enemy losses.
+
 ## Did injured workers actually escape?
 
 Run the same mineral-defense catalog and seeds on both builds with

@@ -359,6 +359,52 @@ class WorkerExitTest(unittest.TestCase):
             },
         )
 
+    def test_worker_reach_includes_radii_and_counts_each_worker_once(self):
+        def unit(kind, team, x, hp, shield=0, visible=1, fake=False):
+            return SimpleNamespace(
+                unit_type=kind, alliance=team, pos=SimpleNamespace(x=x, y=0),
+                radius=0.375, health=hp, shield=shield, display_type=visible,
+                is_hallucination=fake,
+            )
+
+        units = [
+            unit(104, 1, 0, 30), unit(104, 1, 6, 40),
+            unit(84, 4, 1.0, 10, 15), unit(84, 4, -0.9, 10, 5),
+            unit(84, 4, 6.1, 20, visible=2), unit(84, 4, 6.2, 20, fake=True),
+        ]
+        self.assertIsNone(exits.worker_contact(units, {104: 0.25}))
+        contact = exits.worker_contact(units, {104: 0.25, 84: 0.2})
+        self.assertEqual(contact["ours"], dict(workers=2, hp=70, in_range=1, hp_in_range=30))
+        self.assertEqual(contact["visible_enemy"], dict(workers=2, hp=40, in_range=1, hp_in_range=15))
+
+    @patch("worker_exits.review")
+    def test_matched_totals_separate_opening_drift_from_later_orders(self, review):
+        run = dict(map="A", engine="SC2", opponent_mode="dummy")
+        row = dict(
+            p1_start_xy=[1, 2], p1_start_types={"drone": 1}, p2_start_types={"probe": 1},
+            allow_macro=False, pass_net_econ_min=0, duel_seed=42, start_loop=148,
+            mining_line=dict(standard=True, all_mining=True, loop=148, workers=1),
+            mining_setup=dict(seed=42, loop=148, errors=[], dispatch={"loop": 140},
+                              attackers=[1], defenders=[2], miners=[3]),
+        )
+        bad = dict(row, mining_setup=dict(row["mining_setup"], miners=[4]))
+        stale = dict(row, start_loop=152)
+        self.assertFalse(exits.verified_opening(stale))
+        sides = {("rush", 42): (run, None, row), ("control", 42): (run, None, row)}
+        other = dict(sides)
+        other[("control", 42)] = (run, None, bad)
+        review.side_effect = [
+            dict(exits.trace(iter([(148, {1: worker(40, x)})]), {}), minerals=25, passed=True)
+            for x in (0, 1, 0, 1)
+        ]
+        result = exits.compare(sides, other)
+        self.assertEqual(result["matched_openings"], 1)
+        self.assertEqual(result["totals"]["before"]["minerals"], 50)
+        self.assertEqual(result["matched_totals"]["after"]["minerals"], 25)
+        self.assertTrue(result["pairs"][1]["approach_differences"])
+        other = {key: (run, None, dict(row, p2_worker_micro="cooldown-weave-kite")) for key in sides}
+        self.assertEqual(len(exits.compare(sides, other)["skipped"]), 2)
+
     def test_worker_line_at_visible_enemy_changes(self):
         def unit(kind, alliance=4, visible=1, fake=False):
             return SimpleNamespace(

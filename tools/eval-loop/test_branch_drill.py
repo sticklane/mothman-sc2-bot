@@ -177,9 +177,54 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
             orders = drill.raid_order(Record(raw_data=Record(units=units)))
             self.assertEqual(orders, [{"ability": 23, "target": 8, "units": [19, 20]}])
 
+    def test_require_local_mining_or_mineral_return_for_every_worker(self):
+        hall, worker, other = unit(1), unit(2), unit(3)
+        def validate():
+            return drill.validate_mining([worker, other], hall, {10, 11})
+        other.orders = [Record(ability_id=3666, target_unit_tag=10)]
+        with self.assertRaisesRegex(RuntimeError, "idle"):
+            validate()
+        for gather, deliver in ((295, 296), (298, 299), (1183, 1184), (3666, 3667)):
+            worker.orders = [Record(ability_id=gather, target_unit_tag=11)]
+            worker.buff_ids = []
+            validate()
+            worker.orders[0].target_unit_tag = 12
+            with self.assertRaisesRegex(RuntimeError, "locally"):
+                validate()
+            worker.orders = [Record(ability_id=deliver, target_unit_tag=hall.tag)]
+            with self.assertRaisesRegex(RuntimeError, "locally"):
+                validate()
+            worker.buff_ids = [271]
+            self.assertEqual(validate(), dict(workers=2, gathering=1, returning=1))
+            worker.pos.x = 20
+            with self.assertRaisesRegex(RuntimeError, "away"):
+                validate()
+            worker.pos.x = 0
+            worker.orders[0].target_unit_tag = 15
+            with self.assertRaisesRegex(RuntimeError, "locally"):
+                validate()
+
+    def test_probes_attack_their_nearest_drone_with_stable_ties(self):
+        case = drill.defense(Record(probes=3))
+        self.assertEqual((case.race, case.miners, case.worker), ("Zerg", 16, 104))
+        obs = response(unit(1, 2, kind=104)).observation.observation
+        obs.raw_data.units.extend([
+            unit(2, 8, kind=104), unit(4, 5, 2), unit(3, 3, 2), unit(5, 7, 2)
+        ])
+        for _ in range(2):
+            self.assertEqual(drill.raid_order(obs, case), [
+                {"ability": 23, "units": [3, 4], "target": 1},
+                {"ability": 23, "units": [5], "target": 2},
+            ])
+            obs.raw_data.units.reverse()
+        result = drill.summary(obs, case)
+        self.assertEqual((result["visible_probes"], result["visible_probe_hp_shields"]), (3, 120))
+        self.assertNotIn("visible_lings", result)
+        self.assertEqual(set(drill.details(obs, case)["drones"]), {1, 2})
+
     def test_wounded_raider_leaves_without_steering_the_other_attackers(self):
         case = drill.defense(
-            Record(adepts=3, withdraw_hp=40, shade=False, guards_first=False)
+            Record(probes=None, adepts=3, withdraw_hp=40, shade=False, guards_first=False)
         )
         self.assertEqual((case.race, case.miners, case.worker), ("Terran", 16, 45))
         first, second = unit(1, 2, kind=45), unit(2, 8, kind=45)
@@ -207,7 +252,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
 
     def test_visible_raiders_and_guard_health_are_separate_from_worker_survival(self):
         case = drill.defense(
-            Record(adepts=2, withdraw_hp=70, shade=False, guards_first=False)
+            Record(probes=None, adepts=2, withdraw_hp=70, shade=False, guards_first=False)
         )
         obs = response(unit(1, kind=45)).observation.observation
         hidden = unit(5, 4, 2, 311)
@@ -231,7 +276,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
 
     def test_raiders_focus_guards_only_when_requested_and_visible(self):
         case = drill.defense(
-            Record(adepts=1, withdraw_hp=0, shade=False, guards_first=True)
+            Record(probes=None, adepts=1, withdraw_hp=0, shade=False, guards_first=True)
         )
         worker = unit(7, 1, kind=45)
         guard = unit(8, 3, kind=48)
@@ -284,7 +329,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_one_guard_move_is_removed_and_both_repeats_must_match(self):
         case = drill.defense(
-            Record(adepts=3, withdraw_hp=0, shade=False, guards_first=False)
+            Record(probes=None, adepts=3, withdraw_hp=0, shade=False, guards_first=False)
         )
         move = {"ability": 16, "units": [1]}
         attack = {"ability": 23, "units": [1]}
@@ -362,7 +407,7 @@ class BranchDrill(unittest.IsolatedAsyncioTestCase):
 
     async def test_shades_cross_the_line_and_cancel_on_the_original_timeline(self):
         case = drill.defense(
-            Record(adepts=2, withdraw_hp=0, shade=True, guards_first=False)
+            Record(probes=None, adepts=2, withdraw_hp=0, shade=True, guards_first=False)
         )
         obs = response(unit(7, kind=45), 0).observation.observation
         hidden = unit(25, 1, 2, 801)

@@ -357,6 +357,26 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=0)), 48)
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=50)), 40)
 
+    def test_worker_rush_variants_keep_the_mining_line_and_change_only_the_wave(self):
+        generator = runpy.run_path(str(TOOLS / "eval-loop/worker_rush.py"))
+        for race in ("Zerg", "Protoss", "Terran"):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                generator["prepare"](folder, race)
+                specs = arena.load_scenarios(str(folder / "cases.json"))
+                starts = json.loads((folder / "starts.json").read_text())
+            self.assertEqual(len(specs), 6)
+            self.assertEqual(set(starts), {s.id for s in specs})
+            self.assertFalse(arena.validate_scenarios(specs))
+            for s in specs:
+                self.assertEqual(s.our_race, race)
+                self.assertTrue(s.paired_mining and arena.is_p2_worker_rush_spec(s))
+                self.assertEqual(s.p1_units, specs[0].p1_units)
+                self.assertEqual(s.mining_setup_loop, 128)
+            for xy in generator["STARTS"].values():
+                waves = {(s.p2_units[0][1], s.p2_worker_micro) for s in specs if starts[s.id] == xy}
+                self.assertEqual(waves, {(14, "brawl"), (15, "brawl"), (15, "cooldown-weave-kite")})
+
     def test_reaper_defense_uses_a_working_line_after_opening_assignments(self):
         cases = list(runpy.run_path(str(TOOLS / "eval-loop/reaper_defense.py"))["scenarios"]())
         with tempfile.TemporaryDirectory() as tmp:

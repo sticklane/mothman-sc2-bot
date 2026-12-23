@@ -231,6 +231,46 @@ def return_context(units, position):
     return {"nearest_visible_enemy": nearest, "nearest_powered_battery": battery}
 
 
+def worker_ranges(folder, row):
+    """Use the captured game version's worker weapons for melee drills."""
+    for side in ("p1_start_types", "p2_start_types"):
+        if not row.get(side) or set(row[side]) - {"probe", "drone", "scv"}:
+            return {}
+    path = folder / "data.pb"
+    if not path.is_file():
+        return {}
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    data = sc.Response.FromString(path.read_bytes()).data
+    return {
+        u.unit_id: u.weapons[0].range
+        for u in data.units
+        if u.unit_id in WORKERS and len(u.weapons) == 1
+    }
+
+
+def worker_contact(units, ranges):
+    """Measure geometric reach at this instant. Cooldown and orders can still prevent a hit."""
+    teams = {1: [], 4: []}
+    for u in units:
+        if (u.alliance in teams and u.unit_type in WORKERS and u.display_type == 1
+                and not u.is_hallucination and u.health > 0):
+            if u.unit_type not in ranges:
+                return None
+            teams[u.alliance].append(u)
+
+    def count(team, other):
+        close = [
+            u for u in team
+            if any(dist((u.pos.x, u.pos.y), (e.pos.x, e.pos.y))
+                   <= ranges[u.unit_type] + u.radius + e.radius for e in other)
+        ]
+        return dict(workers=len(team), hp=sum(u.health + u.shield for u in team),
+                    in_range=len(close), hp_in_range=sum(u.health + u.shield for u in close))
+
+    return dict(ours=count(teams[1], teams[4]), visible_enemy=count(teams[4], teams[1]))
+
+
 def sample_line(samples, tick, units, workers):
     """Record the worker line when visible enemy counts change, including fog gaps."""
     visible = Counter(
@@ -317,6 +357,8 @@ def review(path, row):
     sent = json.loads((game["path"] / "sent.json").read_text())
 
     line = []
+    ranges = worker_ranges(game["path"], row)
+    melee = []
     trips = MiningTrips(row.get("two_base_setup"))
 
     def frames():
@@ -342,6 +384,10 @@ def review(path, row):
                 }
                 trips.sample(tick, workers, loaded)
                 sample_line(line, tick, units, workers)
+                if ranges:
+                    contact = worker_contact(units, ranges)
+                    if contact is not None:
+                        melee.append(dict(tick=tick, **contact))
                 yield tick, workers
 
     result = trace(frames(), sent)
@@ -369,6 +415,7 @@ def review(path, row):
         result,
         source=str(path),
         line_at_enemy_count_change=line,
+        worker_contact=melee,
         mining_by_origin=trips.report(),
         minerals=row["minerals_gathered"],
         passed=row["win_type"] == "econ_pass",
@@ -412,6 +459,21 @@ def approach_difference(left, right):
     return reasons
 
 
+def verified_opening(row):
+    """Check conditions at release, before either controller can change the approach."""
+    setup = row.get("mining_setup") or {}
+    line = row.get("mining_line") or {}
+    return bool(
+        line.get("standard") and line.get("all_mining")
+        and setup.get("errors") == []
+        and setup.get("seed") is not None and setup["seed"] == row.get("duel_seed")
+        and setup.get("loop") is not None
+        and setup["loop"] == line.get("loop") == row.get("start_loop")
+        and setup.get("dispatch") and setup.get("attackers") and setup.get("defenders")
+        and len(setup.get("miners", [])) == line.get("workers")
+    )
+
+
 def compare(before, after):
     pairs, skipped = [], []
     for key in sorted(before.keys() | after.keys()):
@@ -432,6 +494,8 @@ def compare(before, after):
         for field in ("p1_upgrades", "p2_upgrades"):
             if sorted(a[2].get(field) or []) != sorted(b[2].get(field) or []):
                 diff.append(field)
+        if a[2].get("p2_worker_micro", "brawl") != b[2].get("p2_worker_micro", "brawl"):
+            diff.append("p2_worker_micro")
         if diff or not a[2]["p1_start_xy"]:
             skipped.append([key, diff or ["unknown start"]])
             continue
@@ -456,10 +520,26 @@ def compare(before, after):
                 "spawn": a[2]["p1_start_xy"],
                 "before": left,
                 "after": right,
+                "matched_opening": verified_opening(a[2]) and verified_opening(b[2])
+                and mining[0] == mining[1],
                 "approach_differences": differences,
             }
         )
-    totals = {
+    matched = [p for p in pairs if p["matched_opening"]]
+    return {
+        "totals": totals(pairs),
+        "matched_openings": len(matched),
+        "matched_totals": totals(matched),
+        "skipped": skipped,
+        "pairs": pairs,
+        "pairs_with_approach_differences": sum(
+            bool(p["approach_differences"]) for p in pairs
+        ),
+    }
+
+
+def totals(pairs):
+    return {
         arm: {
             k: sum(p[arm][k] for p in pairs)
             for k in (
@@ -480,14 +560,6 @@ def compare(before, after):
             )
         }
         for arm in ("before", "after")
-    }
-    return {
-        "totals": totals,
-        "skipped": skipped,
-        "pairs": pairs,
-        "pairs_with_approach_differences": sum(
-            bool(p["approach_differences"]) for p in pairs
-        ),
     }
 
 
