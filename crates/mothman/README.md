@@ -215,6 +215,56 @@ This is a local baseline. It lacks gas, upgrades, expansion management,
 adaptive builds, full neural strategy control and ladder joining.
 A win against a computer opponent establishes no ladder rating.
 
+### Replay an assault with three target choices
+
+Start from a baseline match report and its original replay. The miner
+lists local deaths on the opponent's half of the map, including kills
+during wins. The first casualty anchors a ten-tile area. Each suggested
+window spans up to 448 loops with about 160 loops of lead time. Windows
+can overlap. They miss interactions without casualties. Use observed
+orders to narrow a window or move its start before the relevant decision.
+
+For the Persephone example above, inspect the Gateway attack around
+(37, 40). Run from the repository root with the replay tools installed.
+
+```bash
+python3 -B tools/eval-loop/assault_study.py "$RUN/game.json"
+python3 -B tools/eval-loop/assault_drill.py "$RUN/game.json" \
+    "$RUN/matchplay" "$RUN/gateway" 5376 5824 --jobs 3
+python3 -B tools/eval-loop/assault_study.py "$RUN/game.json" \
+    --runs "$RUN/gateway" --xy 37 40
+```
+
+Each run starts from loop zero. The same binary runs ordinary production,
+mining, camera and combat. At the specified loop one run keeps the default
+policy, one uses `--counterattack`, and one uses `--detachment`. The latter
+sends at most one new attacker per uncovered ranged defender per planning
+step. It credits a nearby ally already engaging or a ready attacker in
+range. Others retain normal target selection. A possible shot can still
+go to a different enemy. Keep both alternatives experimental.
+
+The comparison requires matching settings, a common end loop and the
+original local deaths in the control. Each alternative must match the
+control's observations, commands and SC2 responses through the observation
+before its first changed army order. The trace uses same-build diagnostic
+hashes of decoded observations. SC2 can reassign neutral object tags. We
+count those differences separately and compare the other neutral fields,
+including location and remaining resources. Orders retain exact tags.
+
+The first changed order lists actor and target samples as tag, enemy flag,
+unit type, x, y, life plus shields, weapon cooldown and current target tag.
+Command triples give ability, target and immediate result code. A missing
+triple means no new army command for that actor. A null change tick means
+the alternative did not change orders. Trade estimates subtract known
+friendly replacement costs from enemy costs. Check unpriced losses,
+worker deaths and structure kill times alongside trade. The report uses
+the interval after the start observation through the cutoff. A tied
+trade can hide a delayed production kill or a surviving worker. The
+timeline samples all changed actors across runs at 224-loop intervals
+and at the cutoff, with cumulative trade and worker kills minus worker
+losses. Follow local fights past the first exchange before choosing a
+policy.
+
 ## Native opening and simultaneous fights
 
 The host launcher starts SC2 and the frozen binary inside an isolated

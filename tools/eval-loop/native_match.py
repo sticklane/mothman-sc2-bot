@@ -39,6 +39,8 @@ def run_match(
     *,
     replay=None,
     counterattack=False,
+    detachment=False,
+    study_from=None,
 ):
     if race not in RACES or opponent not in RACES:
         raise ValueError("invalid match race")
@@ -57,6 +59,16 @@ def run_match(
     ):
         raise ValueError("invalid match seed, caps, difficulty, loop limit or timeout")
 
+    if (
+        type(counterattack) is not bool
+        or type(detachment) is not bool
+        or (counterattack and detachment)
+    ):
+        raise ValueError("choose at most one assault policy")
+    if study_from is not None and (
+        type(study_from) is not int or not 0 < study_from < loop_limit or study_from % 4
+    ):
+        raise ValueError("invalid study start")
     map_path = Path(map_path)
     arena = map_path.parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), map_path.resolve()
@@ -109,6 +121,8 @@ def run_match(
         opponent,
         str(difficulty),
         str(loop_limit),
+        *(["--study-from", str(study_from)] if study_from is not None else []),
+        *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
     ]
     with ExitStack() as stack:
@@ -154,6 +168,11 @@ def run_match(
             "loop_limit": loop_limit,
             "counterattack": counterattack,
         }
+        if detachment or "detachment" in report:
+            expected["detachment"] = detachment
+        study = report.get("study", {})
+        if not isinstance(study, dict) or study.get("start") != study_from:
+            raise ValueError("native match study start differs from request")
         if any(
             type(report.get(key)) is not type(value) or report[key] != value
             for key, value in expected.items()
@@ -213,6 +232,17 @@ def main():
         "--replay", type=Path, help="Publish an SC2 replay under the arena"
     )
     parser.add_argument(
+        "--study-from",
+        type=int,
+        help="Trace both arms and enable the chosen policy from this loop",
+    )
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument(
+        "--detachment",
+        action="store_true",
+        help="Limit the attackers diverted to a defender",
+    )
+    policy.add_argument(
         "--counterattack",
         action="store_true",
         help="Let assault groups close on ranged defenders near unarmed buildings",
@@ -231,6 +261,8 @@ def main():
             args.timeout,
             replay=args.replay,
             counterattack=args.counterattack,
+            detachment=args.detachment,
+            study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native match: {error}\n")

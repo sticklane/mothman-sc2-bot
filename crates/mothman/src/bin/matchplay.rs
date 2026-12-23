@@ -6,6 +6,8 @@ mod inject;
 mod macro_plan;
 #[path = "matchplay/operations.rs"]
 mod operations;
+#[path = "matchplay/study.rs"]
+mod study;
 
 use mothman::{
     actions::Action,
@@ -85,11 +87,24 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let counterattack = args.last().is_some_and(|s| s == "--counterattack");
-    if counterattack {
+    let detachment = args.last().is_some_and(|s| s == "--detachment");
+    if counterattack || detachment {
         args.pop();
     }
-    let directives =
-        counterattack.then_some((operations::ARMY, mothman::defense::Directive::Assault));
+    let directive = if counterattack {
+        Some(mothman::defense::Directive::Assault)
+    } else if detachment {
+        Some(mothman::defense::Directive::Detachment)
+    } else {
+        None
+    };
+    let study_start = if args.len() >= 2 && args[args.len() - 2] == "--study-from" {
+        let tick = args.pop().expect("study tick present").parse::<u32>()?;
+        args.pop();
+        Some(tick)
+    } else {
+        None
+    };
     let [
         port,
         map_path,
@@ -104,7 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--counterattack]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--study-from TICK] [--counterattack | --detachment]"
                 .into(),
         );
     };
@@ -113,6 +128,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if limit == 0 || !limit.is_multiple_of(4) || seed == 0 {
         return Err("invalid seed or loop limit".into());
     }
+    let mut study = study_start
+        .map(|start| study::Study::new(start, limit))
+        .transpose()?;
     let caps = Caps {
         apm: apm.parse()?,
         epm: epm.parse()?,
@@ -151,6 +169,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err("unexpected terminal clock".into());
                 }
                 if let Some(last) = end.final_world {
+                    if let Some(study) = &mut study {
+                        study.observe(&last);
+                    }
                     final_score = last.score;
                 }
                 break (format!("{result:?}"), tick, end.results);
@@ -158,6 +179,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         if expected != world.tick {
             return Err("unexpected SC2 clock".into());
+        }
+        if let Some(study) = &mut study {
+            study.observe(&world);
         }
         if race.is_none() {
             race = Some(starting_race(&world)?);
@@ -216,6 +240,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 tags: queens.to_vec(),
             });
         }
+        let directives = directive
+            .filter(|_| study_start.is_none_or(|start| world.tick >= start))
+            .map(|directive| (operations::ARMY, directive));
         let batch = runtime.step_with_directives(
             FrameInput {
                 world: &world,
@@ -231,6 +258,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut admitted = production::receipts(&batch, &slots)?;
         if !batch.actions().is_empty() {
             let ack = runtime.acknowledge(&game.send(batch.actions())?)?;
+            if let Some(study) = &mut study {
+                study.record(&batch, &ack);
+            }
             for ((action, origin), result) in batch
                 .actions()
                 .iter()
@@ -276,15 +306,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         File::create_new(path)?.write_all(&replay)?;
     }
     game.close()?;
-    let report = json!({
+    let mut report = json!({
         "requested":requested,"race":format!("{race:?}"),"seed":seed,
         "opponent":opponent,"difficulty":difficulty.parse::<u32>()?,
-        "counterattack":counterattack,
+        "counterattack":counterattack,"detachment":detachment,
         "caps":[caps.apm,caps.epm,caps.burst_apm],
         "loop_limit":limit,"end_tick":end_tick,"result":result,
         "player_id":player_id,"player_results":results,"stats":stats,
         "checkpoints":checkpoints,"score":final_score,
     });
+    if let Some(study) = study {
+        report["study"] = json!(study);
+    }
     println!("{report}");
     Ok(())
 }

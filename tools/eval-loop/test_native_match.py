@@ -75,6 +75,27 @@ class NativeMatch(unittest.TestCase):
         self.assertEqual(len(report["binary_sha256"]), 64)
         self.assertEqual(report["workers"], 17)
 
+    def test_delayed_study_settings(self):
+        with patch(
+            "native_match.subprocess.run",
+            return_value=self.response(detachment=True, study={"start": 128}),
+        ) as launch:
+            run_match(*self.arguments(), detachment=True, study_from=128)
+            self.assertEqual(
+                launch.call_args.args[0][-3:], ["--study-from", "128", "--detachment"]
+            )
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments(), study_from=124, detachment=True)
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments(), study_from=128)
+        with patch("native_match.subprocess.run") as launch:
+            for tick in (-4, 0, 5, 256, 260, 4.0, True):
+                with self.assertRaises(ValueError):
+                    run_match(*self.arguments(), study_from=tick)
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments(), detachment=True, counterattack=True)
+            launch.assert_not_called()
+
     def test_counterattack_is_explicit_and_reported(self):
         with patch("native_match.subprocess.run") as launch:
             launch.return_value = self.response()

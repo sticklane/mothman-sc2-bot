@@ -40,6 +40,7 @@ pub enum Directive {
     #[default]
     Hold,
     Assault,
+    Detachment,
     Yield,
     Reinforce,
     SplitFire,
@@ -147,6 +148,9 @@ pub(crate) fn plan_frame(
             });
         }
     }
+    if directive == Directive::Detachment {
+        proposals.extend(detach(world, data, map, &enemies, &hazards, &mut shooters));
+    }
     let split_fire = directive == Directive::SplitFire;
     let collateral = (!matches!(directive, Directive::FocusFire | Directive::SplitFire)
         && shooters.iter().any(|(unit, _)| unit.kind == 32))
@@ -244,6 +248,94 @@ pub(crate) fn plan_frame(
             frame, data, map, tags, &enemies, &hazards, &proposals,
         ));
     }
+    proposals
+}
+
+fn detach(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    enemies: &[&Unit],
+    hazards: &[Hazard],
+    shooters: &mut Vec<(&Unit, &UnitType)>,
+) -> Vec<Proposal> {
+    use std::collections::BTreeMap;
+
+    let mut candidates = BTreeMap::<u64, Vec<&Unit>>::new();
+    let mut committed = BTreeSet::new();
+    for &(unit, kind) in shooters.iter() {
+        if let Some(target) = counterattack(data, map, unit, kind, enemies, hazards) {
+            candidates.entry(target).or_default().push(unit);
+            if already_attacking(world, &[unit.tag], target) {
+                committed.insert(unit.tag);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut covered = BTreeSet::new();
+    for ally in world.allies.values() {
+        if ally.health <= 0.0 || ally.hallucination || world.dead_units.contains(&ally.tag) {
+            continue;
+        }
+        let Some(order) = ally.orders.first() else {
+            continue;
+        };
+        if !matches!(order.ability, ATTACK | 3674) || !candidates.contains_key(&order.target) {
+            continue;
+        }
+        let (Some(kind), Some(target)) =
+            (data.units.get(&ally.kind), world.enemies.get(&order.target))
+        else {
+            continue;
+        };
+        let reach = weapon_range(kind, target);
+        let gap = distance_sq(xy(ally), xy(target)).sqrt()
+            - f64::from(ally.radius + target.radius + reach);
+        if (!ally.flying && overlapping(ally, hazards)) || kind.structure || reach <= 0.0 {
+            continue;
+        }
+        let start = xy(ally);
+        let end = step(start, direction(start, xy(target)), gap);
+        if in_reach(ally, kind, target)
+            || (kind.movement_speed > 0.0
+                && gap > 0.0
+                && gap <= 2.0 * STRIDE
+                && (ally.flying
+                    || (walkable(map, start, end) && opens_hazards(start, end, ally, hazards))))
+        {
+            covered.insert(target.tag);
+        }
+    }
+
+    let mut proposals = Vec::new();
+    for (tag, available) in candidates {
+        let target = &world.enemies[&tag];
+        if covered.contains(&tag)
+            || shooters
+                .iter()
+                .any(|(unit, kind)| in_reach(unit, kind, target))
+        {
+            continue;
+        }
+        let responder = available
+            .into_iter()
+            .min_by(|a, b| by_distance(xy(target), a, b))
+            .expect("a detachment candidate has an attacker");
+        committed.insert(responder.tag);
+        proposals.push(Proposal {
+            tags: vec![responder.tag],
+            order: Order {
+                ability: ATTACK,
+                target: tag,
+                point: None,
+            },
+            intent: Intent::Routine,
+        });
+    }
+    shooters.retain(|(unit, _)| !committed.contains(&unit.tag));
     proposals
 }
 
@@ -943,5 +1035,121 @@ mod assault_tests {
         enemy.x = 5.05;
         data.units.get_mut(&3).unwrap().ground_range = 0.2;
         assert_eq!(choose(&attacker, &enemy, &data, &map), None);
+    }
+    #[test]
+    fn detachment_keeps_structure_attackers_and_uses_existing_cover() {
+        let attacker = |tag, x, target| Unit {
+            tag,
+            kind: 1,
+            x,
+            y: 4.,
+            health: 90.,
+            radius: 0.5,
+            orders: vec![Order {
+                ability: ATTACK,
+                target,
+                point: None,
+            }],
+            ..Unit::default()
+        };
+        let building = Unit {
+            tag: 10,
+            kind: 2,
+            x: 4.,
+            y: 5.,
+            radius: 1.,
+            health: 240.,
+            ..Unit::default()
+        };
+        let defender = Unit {
+            tag: 11,
+            kind: 3,
+            x: 8.8,
+            y: 4.,
+            radius: 0.375,
+            health: 45.,
+            ..Unit::default()
+        };
+        let mut world = World {
+            allies: [
+                (3, attacker(3, 4.1, 10)),
+                (2, attacker(2, 4.1, 10)),
+                (1, attacker(1, 4., 10)),
+            ]
+            .into(),
+            enemies: [(10, building), (11, defender)].into(),
+            ..World::default()
+        };
+        let data = UnitData {
+            units: [
+                (
+                    1,
+                    UnitType {
+                        ground_range: 0.1,
+                        movement_speed: 3.15,
+                        ..UnitType::default()
+                    },
+                ),
+                (
+                    2,
+                    UnitType {
+                        structure: true,
+                        ..UnitType::default()
+                    },
+                ),
+                (
+                    3,
+                    UnitType {
+                        ground_range: 5.,
+                        ..UnitType::default()
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let map = terrain(true);
+        let responders = |world: &World, directive| {
+            plan_frame(
+                &FramePerception::new(world),
+                &data,
+                &map,
+                &[3, 1, 2],
+                directive,
+            )
+            .into_iter()
+            .filter(|p| p.order.target == 11)
+            .flat_map(|p| p.tags)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(responders(&world, Directive::Assault), [1, 2, 3]);
+        assert_eq!(responders(&world, Directive::Detachment), [2]);
+
+        world.allies.get_mut(&2).unwrap().orders[0].target = 11;
+        assert!(responders(&world, Directive::Detachment).is_empty());
+        assert!(
+            !plan_frame(
+                &FramePerception::new(&world),
+                &data,
+                &map,
+                &[1, 2, 3],
+                Directive::Detachment
+            )
+            .iter()
+            .any(|p| p.tags.contains(&2))
+        );
+
+        // A confirmed-dead or faraway external attacker cannot cover the local threat.
+        world.allies.get_mut(&2).unwrap().orders[0].target = 10;
+        world.allies.insert(4, attacker(4, 4.5, 11));
+        assert!(responders(&world, Directive::Detachment).is_empty());
+        world.dead_units.push(4);
+        assert_eq!(responders(&world, Directive::Detachment), [2]);
+        world.dead_units.clear();
+        world.allies.get_mut(&4).unwrap().x = 1.;
+        assert_eq!(responders(&world, Directive::Detachment), [2]);
+
+        // Ordinary in-range focus already provides a response.
+        world.allies.get_mut(&1).unwrap().x = 8.1;
+        assert_eq!(responders(&world, Directive::Detachment), [1]);
     }
 }
