@@ -169,6 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "split-fire"
             | "focus-fire"
             | "steady-fire"
+            | "coordinated-fire"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
         || alternative.is_some_and(|mode| {
@@ -182,6 +183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "split-fire"
                         | "focus-fire"
                         | "steady-fire"
+                        | "coordinated-fire"
                 )
         })
         || ((matches!(policy, "assist" | "assist-skirmish") || approach) && raid_spec.is_none())
@@ -536,7 +538,7 @@ fn run(
                 "status":"verified","race":format!("{race:?}"),"requested":requested,
                 "fixture":scenario.formation,"policy":policy,"gap":gap,"forces":forces,
                 "end_tick":world.tick,"initial_score":initial_score,"score":world.score,
-                "owm_visible_army":contacts.current(),"owm_last_contact":contacts.last_contact_tick(),
+                "owm_visible_army":contacts.current(),"owm_retained_weighted":contacts.retained_weighted(),"owm_last_contact":contacts.last_contact_tick(),
                 "owm_contact_age_seconds":contacts.staleness_seconds(),
                 "enemy_workers":enemy_workers,"enemy_structures":enemy_structures,"owm_scouting":scouting,
                 "first_production":build.first,"spawning_pool":build.pool,"first_army":build.army,
@@ -696,10 +698,13 @@ fn run(
         let directives: Vec<_> = planned
             .iter()
             .filter(|g| {
-                matches!(policy, "split-fire" | "focus-fire" | "steady-fire")
-                    || pressure.affects(&g.tags)
+                matches!(
+                    policy,
+                    "split-fire" | "focus-fire" | "steady-fire" | "coordinated-fire"
+                ) || pressure.affects(&g.tags)
             })
             .filter_map(|group| match policy {
+                "coordinated-fire" => Some((group.id, Directive::CoordinatedFire)),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
@@ -756,8 +761,15 @@ fn run(
                     } => world.enemies.get(tag),
                     _ => None,
                 };
+                let actors: Vec<_> = match action {
+                    Action::UnitCommand { tags, .. } => tags
+                        .iter()
+                        .map(|tag| (*tag, world.allies.get(tag)))
+                        .collect(),
+                    _ => vec![],
+                };
                 return Err(format!(
-                    "{policy} rejected at loop {} {result:?} {action:?} supply {}/{} army {:?} workers {} visibility {:?} target {target:?} deaths {:?}",
+                    "{policy} rejected at loop {} {result:?} {action:?} supply {}/{} army {:?} workers {} visibility {:?} target {target:?} actors {actors:?} deaths {:?}",
                     world.tick, world.food_used, world.food_cap,
                     frame.army.as_ref().map(|a| a.completed_units()),
                     frame.workers.workers_including_orders(),

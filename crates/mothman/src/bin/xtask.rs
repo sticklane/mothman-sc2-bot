@@ -213,6 +213,51 @@ fn compare(plan: &str, baseline: &str, reference: &str, first_only: bool) -> Res
     Ok(())
 }
 
+/// Include the pre-fight observations so each match starts with its own
+/// scouting history. No later observation is used to reconstruct a gap.
+fn contacts(path: &str) -> Result<()> {
+    let plan: Plan = read(path)?;
+    let mut games = Vec::new();
+    for game in plan.games {
+        let data = UnitData::decode(&fs::read(game.data)?)?;
+        let mut history = mothman::owm::OwmContactHistory::default();
+        let mut first = None;
+        let mut remembered = 0;
+        let mut unseen_only = 0;
+        let mut peak = 0;
+        if game.ticks.is_empty() || game.ticks.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(format!("missing or unordered observations in {}", game.name).into());
+        }
+        for &tick in &game.ticks {
+            let input = fs::read(game.path.join(format!("{tick}.pb")))?;
+            let world = World::decode(&input, game.side)?;
+            if world.tick != tick {
+                return Err(format!("wrong observation for {tick}").into());
+            }
+            history.observe(&world, &data);
+            let unseen = history.unseen_count();
+            if unseen > 0 {
+                remembered += 1;
+                peak = peak.max(unseen);
+                let visible = history.current();
+                if visible.valued_contacts + visible.unvalued_contacts == 0 {
+                    unseen_only += 1;
+                }
+                first.get_or_insert_with(|| {
+                    json!({"tick":tick,"visible":visible,
+                    "unseen":unseen,"retained_weighted":history.retained_weighted()})
+                });
+            }
+        }
+        games.push(
+            json!({"game":game.name,"frames":game.ticks.len(),"first":first,
+            "with_unseen":remembered,"unseen_only":unseen_only,"peak_unseen":peak}),
+        );
+    }
+    println!("{}", json!({"games":games}));
+    Ok(())
+}
+
 fn benchmark(path: &str) -> Result<()> {
     let plan: Plan = read(path)?;
     let mut decode = Vec::new();
@@ -271,6 +316,7 @@ fn main() -> Result<()> {
             compare(plan, base, reference, true)
         }
         [cmd, plan, reference] if cmd == "proposals" => proposals::compare(plan, reference),
+        [cmd, plan] if cmd == "contacts" => contacts(plan),
         [cmd, plan] if cmd == "benchmark" => benchmark(plan),
         [cmd, rest @ ..] if cmd == "compare" => results::summarize(rest),
         [cmd, case, rest @ ..]
@@ -308,7 +354,7 @@ fn main() -> Result<()> {
         }
         _ => Err(concat!(
             "usage: cargo xtask replay [--first-divergence] PLAN BASELINE REFERENCE",
-            " | proposals PLAN REFERENCE | benchmark PLAN | drill (opening|reaper-defense) ARGS | compare TRIAL... | verify"
+            " | proposals PLAN REFERENCE | contacts PLAN | benchmark PLAN | drill (opening|reaper-defense) ARGS | compare TRIAL... | verify"
         )
         .into()),
     }

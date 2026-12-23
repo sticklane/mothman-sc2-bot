@@ -18,7 +18,9 @@ the Lean models as independent references while migrating each controller.
   commands under rolling event limits, filters unit membership through
   `arbitration` and leaves camera actions free. `actions` encodes SC2
   protobufs and validates replies. An emitted order spends event budget.
-  Only an accepted primary updates history. A delayed error can clear a
+  A Phoenix lift removes the affected actor from command selection until
+  the buff clears, even if its old orders remain visible. Only an accepted
+  primary updates history. A delayed error can clear a
   uniquely attributable primary when its order is no longer visible.
   Repeated attempts with the same tag and ability remain ambiguous.
 * `transport` manages a loopback SC2 WebSocket connection. `LocalGame`
@@ -49,8 +51,18 @@ the Lean models as independent references while migrating each controller.
   Visible army value covers paid contacts seen at the end of the drill.
   Contacts without a known price are counted separately. Military contact
   age remains unknown until the first sighting. Transports count toward
-  investment without refreshing this clock. Snapshot ingestion,
-  army memory, tech inference and live strategic directives remain incomplete.
+  investment without refreshing this clock.
+* `OwmContactHistory` tracks conventional combat investment by tag through
+  2,464 loops after the last direct sighting. A confirmed death removes the
+  tag. Reentry refreshes one record. The predictor receives that aggregate
+  separately from the currently visible force. This gives the model no
+  target position or permission to attack through fog. Cargo, Phoenix
+  verification, special morph prices and the transfer of expired costs
+  into sunk investment remain incomplete. So do snapshot ingestion, tech
+  inference and live strategic directives. Both visible and remembered
+  contacts use the active SC2 build's prices. Local 4.10 prices for
+  Cyclones, Immortals, Queens and Motherships differ from the Racket
+  tech graph. Compare costs within the same build.
 
 ## Test and replay
 
@@ -79,6 +91,13 @@ cargo xtask benchmark "$MOTHMAN_TIMELINE"
 cargo xtask replay --first-divergence "$MOTHMAN_TIMELINE" \
     "$CAPTURE/timelinesplit389.json" "$CAPTURE/timelineresume392.json"
 ```
+
+Use `cargo xtask contacts PATH` to check whether a capture exercises army
+memory. It scans every supplied observation, including pre-fight frames.
+`with_unseen` counts frames with a remembered combat tag outside current
+sight. `unseen_only` counts the subset with no current army contacts.
+The first such memory record in each game includes the tick, visible
+investment and retained total. Counts depend on capture frequency.
 
 The default Cargo tests are portable. The full suite above runs the optional
 Python, Racket and capture comparisons. The benchmark times protobuf decoding
@@ -146,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts sixteen current Rust functions whose syntax is shared with Rattle
+extracts eighteen current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -172,6 +191,11 @@ a compatible weapon and no local engagement. Rust tests check how the
 caller recognizes one accepted route and excludes queues and changed targets.
 The targeting contract checks when a unit may keep aiming through a reload.
 Its inputs include visibility, weapon reach and relative health with shields.
+The coordination contract checks that the current target has strictly more
+support from other attackers. Rust tests cover how the caller counts them.
+The contact contract requires a live tag and a sighting within the inclusive
+age limit. The integration test compares the resulting army value with the
+live Racket predictor through reentry, a death and expiry.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -358,6 +382,14 @@ Check the replay for deaths and follow the encounter until the base recovers
 or falls. To test the same policy in pro formations, use
 `study_formations.py --alternative steady-fire` with the inputs below.
 
+Use `--alternative coordinated-fire` to check whether keeping aim splits
+a squad's fire. During a reload the unit keeps its weaker target only when
+more of its squadmates already attack that target than the replacement.
+Count a squadmate once and only within weapon reach. Lifted units and
+ground units escaping an impact zone provide no support. Equal counts
+use the ordinary focus decision. Compare several seeds, inspect each
+front and check whether extra kills persist beyond the first cutoff.
+
 ### Check an experimental native package
 
 ```bash
@@ -371,7 +403,12 @@ python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
 python3 -B tools/eval-loop/duel_review.py --require-economy "$RUN/guest.json"
 ```
 
-The local launcher imports the race and fair-play budgets for P, T, X or Z.
+The local launcher imports the race and three fair-play budgets for P, T,
+X or Z. Add `--name Mothman-T2` to the build command to test the Terran
+v2 launcher and set `zip` to the resulting `Mothman-T2.zip`. The same
+suffix works for the other three races. A v2 alias changes the launcher
+identity and keeps the chosen native policy. The C entries need separate
+cheese playbooks and are excluded.
 Run the extracted named launcher with `--dry-run` to check the bundled
 digests and read its profile without starting SC2. The default smoke runs
 1,024 loops on loopback with gas and expansion disabled in the default
@@ -380,6 +417,17 @@ second base completion and the first gas unit to replay events within the
 four-loop observation interval. It also checks that the reported gas income
 follows completion of the gas building. A terminal result before the
 requested cap fails this startup test.
+
+To exercise the packaged guest through game end, run a separate check.
+The two players and the saved replay must agree on the outcome. Omit
+`--require-economy` for packages without gas and expansion enabled.
+
+```bash
+python3 -B tools/eval-loop/native_archive_smoke.py "$RUN/matchplay" "$zip" \
+    --archive-sha256 "$digest" --terminal --require-economy --timeout 600 \
+    --replay "$RUN/terminal.SC2Replay" > "$RUN/terminal.json"
+```
+
 The production profile policies, cheese variants and full release checks
 are still required before deployment.
 

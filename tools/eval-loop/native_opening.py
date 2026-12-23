@@ -24,6 +24,7 @@ STUDY_ALTERNATIVES = (
     "split-fire",
     "focus-fire",
     "steady-fire",
+    "coordinated-fire",
 )
 RUN_OPENING = """
 set -eu

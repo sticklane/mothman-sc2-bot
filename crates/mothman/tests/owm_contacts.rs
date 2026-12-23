@@ -1,4 +1,5 @@
-use mothman::owm::OwmContactHistory;
+use mothman::features::Race;
+use mothman::owm::{OwmContactHistory, OwmObservation};
 use mothman::world::{Unit, UnitData, UnitType, World};
 
 fn world(tick: u32, kinds: &[u32]) -> World {
@@ -21,6 +22,20 @@ fn world(tick: u32, kinds: &[u32]) -> World {
             })
             .collect(),
         ..World::default()
+    }
+}
+
+fn marine_data(vespene_cost: u32) -> UnitData {
+    UnitData {
+        units: [(
+            48,
+            UnitType {
+                mineral_cost: 50,
+                vespene_cost,
+                ..UnitType::default()
+            },
+        )]
+        .into(),
     }
 }
 
@@ -68,16 +83,7 @@ fn tracks_military_sightings_separately_from_valuation_and_empty_frames() {
 
 #[test]
 fn fog_cells_and_reported_deaths_do_not_refresh_the_clock() {
-    let data = UnitData {
-        units: [(
-            48,
-            UnitType {
-                mineral_cost: 50,
-                ..UnitType::default()
-            },
-        )]
-        .into(),
-    };
+    let data = marine_data(0);
     let mut history = OwmContactHistory::default();
     history.observe(&world(8, &[48]), &data);
 
@@ -91,9 +97,211 @@ fn fog_cells_and_reported_deaths_do_not_refresh_the_clock() {
     history.observe(&frame, &data);
     assert_eq!(history.last_contact_tick(), Some(8));
     assert_eq!(history.current().valued_contacts, 0);
+    assert_eq!(history.retained_weighted(), 50.0);
 
     let mut death = world(16, &[48]);
     death.dead_units.push(1);
     history.observe(&death, &data);
     assert_eq!(history.last_contact_tick(), Some(8));
+    assert_eq!(history.retained_weighted(), 0.0);
+
+    history.observe(&world(20, &[48]), &data);
+    assert_eq!(history.last_contact_tick(), Some(8));
+    assert_eq!(history.current().valued_contacts, 0);
+    assert_eq!(history.retained_weighted(), 0.0);
+
+    history.observe(&world(0, &[48]), &data);
+    assert_eq!(history.last_contact_tick(), Some(0));
+    assert_eq!(history.retained_weighted(), 50.0);
+}
+
+#[test]
+fn reentry_refreshes_a_single_contact_through_the_retention_boundary() {
+    let data = marine_data(0);
+    let mut history = OwmContactHistory::default();
+    history.observe(&world(8, &[48]), &data);
+    history.observe(&world(120, &[]), &data);
+    assert_eq!(history.retained_weighted(), 50.0);
+    assert_eq!(history.staleness_seconds(), Some(5.0));
+    assert_eq!(history.unseen_count(), 1);
+
+    history.observe(&world(232, &[48]), &data);
+    history.observe(&world(232, &[48]), &data);
+    assert_eq!(history.retained_weighted(), 50.0);
+    assert_eq!(history.last_contact_tick(), Some(232));
+    assert_eq!(history.unseen_count(), 0);
+    assert_eq!(history.staleness_seconds(), Some(0.0));
+
+    history.observe(&world(232 + 2464, &[]), &data);
+    assert_eq!(history.current().valued_contacts, 0);
+    assert_eq!(history.retained_weighted(), 50.0);
+    assert_eq!(history.staleness_seconds(), Some(110.0));
+
+    history.observe(&world(232 + 2465, &[]), &data);
+    assert_eq!(history.retained_weighted(), 0.0);
+    assert_eq!(history.last_contact_tick(), Some(232));
+}
+
+#[test]
+fn observation_distinguishes_visible_prices_from_rounded_retained_value() {
+    // Synthetic odd gas cost puts aggregate valuations on both sides of a tie.
+    let data = marine_data(3);
+    let mut history = OwmContactHistory::default();
+    history.observe(&world(8, &[48]), &data);
+    assert_eq!(history.retained_weighted(), 54.0);
+
+    history.observe(&world(12, &[48, 48]), &data);
+    assert_eq!(history.retained_weighted(), 109.0);
+    history.observe(&world(16, &[48, 48, 48]), &data);
+    assert_eq!(history.retained_weighted(), 164.0);
+    history.observe(&world(20, &[48]), &data);
+
+    let mut observation = OwmObservation {
+        game_loop: 20,
+        our_race: Race::Terran,
+        enemy_race: Race::Terran,
+        our_workers: 0.0,
+        our_bases: 0.0,
+        our_weighted_army: 0.0,
+        own_resources_lost: 0.0,
+        confirmed_enemy_resources_killed: 0.0,
+        confirmed_enemy_workers_killed: 0.0,
+        seen_zerg_foundations: 0.0,
+        confirmed_enemy_bases: 0.0,
+        recent_empty_pads: 0.0,
+        stale_unscouted_pads: 0.0,
+        confirmed_enemy_gases: 0.0,
+        confirmed_or_depleted_gas: 0.0,
+        decayed_seen_enemy_workers: 0.0,
+        seen_primary_production: 0.0,
+        seen_tech_production: 0.0,
+        seen_tech_tier: 0.0,
+        seen_enemy_upgrades: 0.0,
+        visible_weighted_army: 0.0,
+        visible_unweighted_army: 0.0,
+        retained_weighted_army: 0.0,
+        home_staleness_seconds: 0.0,
+        contact_staleness_seconds: 0.0,
+        natural_delay_seconds: 0.0,
+        third_delay_seconds: 0.0,
+        early_aggression: 0.0,
+        scouted_enemy_main: false,
+    };
+    history.apply_to(&mut observation);
+    assert_eq!(observation.visible_weighted_army, 54.5);
+    assert_eq!(observation.visible_unweighted_army, 53.0);
+    assert_eq!(observation.retained_weighted_army, 164.0);
+
+    history.observe(&world(0, &[]), &data);
+    assert_eq!(history.retained_weighted(), 0.0);
+}
+
+#[test]
+#[ignore = "requires installed Racket"]
+fn combat_memory_matches_live_racket_predictor_inputs() {
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        tick: u32,
+        units: Vec<(u64, u32)>,
+        dead: Vec<u64>,
+        retained: f64,
+    }
+    let output = std::process::Command::new("racket")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tools/check-owm-contact-history.rkt"
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frames: Vec<Frame> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(frames.len(), 7);
+    let mut data = marine_data(0);
+    data.units.insert(
+        51,
+        UnitType {
+            mineral_cost: 100,
+            vespene_cost: 25,
+            ..UnitType::default()
+        },
+    );
+    let mut history = OwmContactHistory::default();
+    for frame in frames {
+        let mut obs = world(frame.tick, &[]);
+        obs.dead_units = frame.dead;
+        for (tag, kind) in frame.units {
+            obs.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    health: 40.,
+                    ..Unit::default()
+                },
+            );
+        }
+        history.observe(&obs, &data);
+        assert_eq!(
+            history.retained_weighted(),
+            frame.retained,
+            "tick {}",
+            frame.tick
+        );
+    }
+}
+
+#[test]
+fn modes_keep_one_investment_and_transports_remain_visible() {
+    let mut data = UnitData::default();
+    for (kind, minerals, gas) in [
+        (33, 150, 125),
+        (32, 150, 125),
+        (105, 25, 0),
+        (119, 25, 0),
+        (54, 100, 100),
+    ] {
+        data.units.insert(
+            kind,
+            UnitType {
+                mineral_cost: minerals,
+                vespene_cost: gas,
+                ..UnitType::default()
+            },
+        );
+    }
+    let mut history = OwmContactHistory::default();
+    history.observe(&world(4, &[33, 105, 105, 54]), &data);
+    // A Medivac is visible investment. The capture does not supply its cargo.
+    assert_eq!(history.current().weighted, 637.5);
+    assert_eq!(history.retained_weighted(), 388.);
+    history.observe(&world(8, &[32, 119, 105]), &data);
+    assert_eq!(history.retained_weighted(), 388.);
+    assert_eq!(history.unseen_count(), 0);
+    history.observe(&world(12, &[]), &data);
+    assert_eq!(history.unseen_count(), 3);
+    assert_eq!(history.retained_weighted(), 388.);
+}
+
+#[test]
+fn retained_prices_come_from_the_observed_patch() {
+    for (minerals, gas, value) in [(125, 50, 200.), (150, 100, 300.)] {
+        let mut history = OwmContactHistory::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            692,
+            UnitType {
+                mineral_cost: minerals,
+                vespene_cost: gas,
+                ..UnitType::default()
+            },
+        );
+        history.observe(&world(4, &[692]), &data);
+        assert_eq!(history.current().weighted, value);
+        history.observe(&world(8, &[]), &data);
+        assert_eq!(history.retained_weighted(), value);
+    }
 }

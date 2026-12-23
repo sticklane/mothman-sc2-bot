@@ -18,12 +18,17 @@ impl OwmVisibleArmy {
     /// Use paid nonworker, nonstructure contacts, matching the scope of
     /// `vis-enemy-army-w` in `lib/opponent-world-model.rkt`.
     pub fn from_world(world: &World, data: &UnitData) -> Self {
-        Self::scan(world, data).0
+        let dead = world.dead_units.iter().copied().collect();
+        Self::scan(world, data, &dead, |_, _| {}).0
     }
 
-    pub(super) fn scan(world: &World, data: &UnitData) -> (Self, bool) {
+    pub(super) fn scan(
+        world: &World,
+        data: &UnitData,
+        dead: &HashSet<u64>,
+        mut retain: impl FnMut(u64, Option<(u32, u32)>),
+    ) -> (Self, bool) {
         let mut military = false;
-        let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         let mut evidence = Self::default();
         for (&tag, unit) in &world.enemies {
             if tag == 0
@@ -35,19 +40,25 @@ impl OwmVisibleArmy {
                 || !unit.y.is_finite()
                 || !unit.health.is_finite()
                 || unit.health <= 0.0
-                || excluded(unit.kind)
                 || !crate::perception::enemy_visible(world, unit)
-                || data
-                    .units
-                    .get(&unit.kind)
-                    .is_some_and(|kind| kind.structure)
             {
                 continue;
             }
+            let kind = data.units.get(&unit.kind);
+            if excluded(unit.kind) || kind.is_some_and(|kind| kind.structure) {
+                retain(tag, None);
+                continue;
+            }
+            retain(
+                tag,
+                kind.filter(|kind| kind.mineral_cost > 0 || kind.vespene_cost > 0)
+                    .filter(|_| supported_retained_kind(unit.kind))
+                    .map(|kind| (kind.mineral_cost, kind.vespene_cost)),
+            );
             // Transports count toward visible investment without resetting
             // the military contact clock in the live opponent model.
             military |= !matches!(unit.kind, 54 | 81 | 136)
-                && data.units.get(&unit.kind).is_some_and(|kind| {
+                && kind.is_some_and(|kind| {
                     kind.mineral_cost > 0 || kind.vespene_cost > 0 || matches!(unit.kind, 501 | 687)
                 });
             if let Some((weighted, unweighted)) = contact_value(data, unit.kind) {
@@ -64,15 +75,28 @@ impl OwmVisibleArmy {
     /// The visible force is part of the retained force. Preserve a higher
     /// independently tracked total without adding the same sightings again.
     pub fn apply_to(&self, observation: &mut OwmObservation) {
+        self.apply_visible_to(observation);
+        observation.retained_weighted_army = observation.retained_weighted_army.max(self.weighted);
+    }
+
+    pub(super) fn apply_visible_to(&self, observation: &mut OwmObservation) {
         observation.visible_weighted_army = self.weighted;
         observation.visible_unweighted_army = self.unweighted;
-        observation.retained_weighted_army = observation.retained_weighted_army.max(self.weighted);
     }
 
     pub fn apply_to_direct(&self, evidence: &mut OpponentEvidence) {
         evidence.visible_army_weighted = (self.valued_contacts > 0).then_some(self.weighted);
         evidence.visible_army_unweighted = (self.valued_contacts > 0).then_some(self.unweighted);
     }
+}
+
+fn supported_retained_kind(kind: u32) -> bool {
+    !matches!(
+        kind,
+        54 | 81 | 136 // Cargo-dependent transports
+        | 78          // Phoenix needs separate hallucination handling
+        | 8 | 9 | 115 | 113 | 114 | 141 | 501 | 502 | 503 | 687 | 688 | 690 // Paid morphs
+    )
 }
 
 fn excluded(kind: u32) -> bool {

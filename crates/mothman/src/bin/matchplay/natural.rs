@@ -61,6 +61,8 @@ pub struct Advice {
     pub tick: u32,
     pub estimated_bases: f64,
     pub estimated_army: f64,
+    pub visible_weighted: f64,
+    pub retained_weighted: f64,
     pub flow: [f64; 6],
     pub credit: f64,
 }
@@ -176,6 +178,8 @@ impl Planner {
                 tick: world.tick,
                 estimated_bases: inference.prediction.bases,
                 estimated_army: inference.prediction.army_unweighted_p50,
+                visible_weighted: inference.obs.visible_weighted_army,
+                retained_weighted: inference.obs.retained_weighted_army,
                 flow: inference.flow,
                 credit: self.credit,
             });

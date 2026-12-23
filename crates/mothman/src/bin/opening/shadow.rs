@@ -98,6 +98,7 @@ impl Shadow {
         let plan = ctx.build.worker_plan(ctx.frame);
         let unrestricted = ctx.preview(plan);
         let mut row = json!({"tick":w.tick,"open_producers":slots,"owm_features":owm_features,
+            "owm_visible_weighted":obs.visible_weighted_army,"owm_retained_weighted":obs.retained_weighted_army,
             "owm_bases":prediction.bases,"owm_army_p50":prediction.army_unweighted_p50,
             "goal_features":features,"activations":goals.as_array(),"flow":flow,
             "lost":lost,"killed":killed,"home_value":c.home_enemy_value,"home_supply":c.home_enemy_supply,
@@ -207,7 +208,7 @@ impl Shadow {
             "assumptions":["player-visible ground raiders at home approximate immediate threat",
             "OWM network estimate before analytic reconciliation","home arrival and survival floors without production or fog supply",
             "features-only flow and base quota without posture or composition overrides"],
-            "unavailable":["enemy race and pad geometry","retained army across fog","upgrades",
+            "unavailable":["enemy race and pad geometry","cargo, special morph and Phoenix retention","upgrades",
             "full income, facility and trade history","commit simulation and IQL decisions"]
         });
     }

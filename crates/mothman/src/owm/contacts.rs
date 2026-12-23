@@ -1,15 +1,33 @@
-//! Age of the last player-visible military contact.
+//! Visible military contacts and retained combat investment.
 
 use super::{OwmObservation, OwmVisibleArmy};
 use crate::world::{UnitData, World};
+use std::collections::{HashMap, HashSet};
 
 const LOOPS_PER_SECOND: f64 = 22.4;
+const MAX_RETAINED_AGE_LOOPS: u32 = 2464;
+
+/// Age is measured from the most recent direct sighting in this match.
+pub fn keep_contact(age: u32, limit: u32, dead: bool) -> bool {
+    !dead && age <= limit
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetainedCombat {
+    last_seen_tick: u32,
+    minerals: u32,
+    gas: u32,
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct OwmContactHistory {
     last_observed_tick: Option<u32>,
     last_contact_tick: Option<u32>,
     current: OwmVisibleArmy,
+    #[serde(skip)]
+    retained: HashMap<u64, RetainedCombat>,
+    #[serde(skip)]
+    dead: HashSet<u64>,
 }
 
 impl OwmContactHistory {
@@ -21,7 +39,28 @@ impl OwmContactHistory {
             *self = Self::default();
         }
         self.last_observed_tick = Some(world.tick);
-        let (army, military) = OwmVisibleArmy::scan(world, data);
+        self.dead.extend(world.dead_units.iter().copied());
+        self.retained.retain(|tag, unit| {
+            keep_contact(
+                world.tick - unit.last_seen_tick,
+                MAX_RETAINED_AGE_LOOPS,
+                self.dead.contains(tag),
+            )
+        });
+        let (army, military) = OwmVisibleArmy::scan(world, data, &self.dead, |tag, cost| {
+            if let Some((minerals, gas)) = cost {
+                self.retained.insert(
+                    tag,
+                    RetainedCombat {
+                        last_seen_tick: world.tick,
+                        minerals,
+                        gas,
+                    },
+                );
+            } else {
+                self.retained.remove(&tag);
+            }
+        });
         self.current = army;
         if military {
             self.last_contact_tick = Some(world.tick);
@@ -30,6 +69,23 @@ impl OwmContactHistory {
 
     pub fn current(&self) -> OwmVisibleArmy {
         self.current
+    }
+
+    /// Sum the visible and fogged combat investment once per retained tag.
+    pub fn retained_weighted(&self) -> f64 {
+        let (minerals, gas) = self.retained.values().fold((0_u64, 0_u64), |(m, g), unit| {
+            (m + u64::from(unit.minerals), g + u64::from(unit.gas))
+        });
+        minerals as f64 + (1.5 * gas as f64).round_ties_even()
+    }
+
+    /// Count remembered combat tags absent from this observation. Price
+    /// differences alone cannot identify missing enemies.
+    pub fn unseen_count(&self) -> usize {
+        self.retained
+            .values()
+            .filter(|u| Some(u.last_seen_tick) != self.last_observed_tick)
+            .count()
     }
 
     pub fn last_contact_tick(&self) -> Option<u32> {
@@ -45,7 +101,10 @@ impl OwmContactHistory {
     /// Racket uses match elapsed time before the first contact.
     pub fn apply_to(&self, observation: &mut OwmObservation) {
         if self.last_observed_tick == Some(observation.game_loop) {
-            self.current.apply_to(observation);
+            self.current.apply_visible_to(observation);
+            observation.retained_weighted_army = observation
+                .retained_weighted_army
+                .max(self.retained_weighted());
             let loops = observation.game_loop - self.last_contact_tick.unwrap_or(0);
             observation.contact_staleness_seconds = f64::from(loops) / LOOPS_PER_SECOND;
         }

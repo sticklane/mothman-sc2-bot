@@ -10,6 +10,12 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
+    ("owm/contacts.rs", "keep_contact", "not dead && not (ltb limit age)"),
+    (
+        "defense.rs",
+        "better_supported",
+        "ltb proposed current",
+    ),
     (
         "defense.rs",
         "hold_aim",

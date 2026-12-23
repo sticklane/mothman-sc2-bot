@@ -46,6 +46,7 @@ pub enum Directive {
     SplitFire,
     FocusFire,
     SteadyFire,
+    CoordinatedFire,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -69,6 +70,7 @@ pub(crate) fn plan_frame(
     let mut proposals = Vec::new();
     let mut shooters = Vec::new();
     let mut reloaders = Vec::new();
+    let mut support = std::collections::BTreeMap::<u64, u32>::new();
     let hazards = hazards(world);
     // Gather local contacts for every member, including separated wings.
     // Keep at least the existing 28-tile tactical scan or full weapon reach.
@@ -97,8 +99,19 @@ pub(crate) fn plan_frame(
         let Some(kind) = data.units.get(&unit.kind) else {
             continue;
         };
-        if unit.health <= 0.0 || unit.hallucination || kind.structure {
+        if unit.health <= 0.0 || unit.hallucination || kind.structure || unit.lifted() {
             continue;
+        }
+        // Count the observed group once, including members between shots.
+        // Unrelated squads and units walking into range cannot back this attack.
+        if directive == Directive::CoordinatedFire
+            && (unit.flying || !overlapping(unit, &hazards))
+            && let Some(order) = unit.orders.first()
+            && matches!(order.ability, ATTACK | 3674)
+            && let Some(target) = world.enemies.get(&order.target)
+            && in_reach(unit, kind, target)
+        {
+            *support.entry(order.target).or_default() += 1;
         }
         // A hazard interrupts a reload. Do not issue a shot while a ground
         // defender is in an observed impact zone, even if its route is sealed.
@@ -173,10 +186,23 @@ pub(crate) fn plan_frame(
         if let Some(exposure) = &collateral {
             exposure.redirect(frame, data, &enemies, enemy, &mut tags, &mut proposals);
         }
-        if directive == Directive::SteadyFire {
+        if matches!(
+            directive,
+            Directive::SteadyFire | Directive::CoordinatedFire
+        ) {
             tags.retain(|tag| {
                 let unit = &world.allies[tag];
-                !keep_aim(world, data, unit, enemy)
+                if !keep_aim(world, data, unit, enemy) {
+                    return true;
+                }
+                if directive == Directive::SteadyFire {
+                    return false;
+                }
+                // The current shooter is counted in its old target's support.
+                let prior = unit.orders[0].target;
+                let others = support.get(&prior).copied().unwrap_or(0).saturating_sub(1);
+                let peers = support.get(&enemy.tag).copied().unwrap_or(0);
+                !better_supported(others, peers)
             });
         }
         if split_fire {
@@ -601,6 +627,11 @@ fn pursue_worker_threat(
     })
 }
 
+/// Break ties in favor of the new shared target. Counts exclude the deciding unit.
+pub fn better_supported(current: u32, proposed: u32) -> bool {
+    current > proposed
+}
+
 /// Keep aim on a lower-health threat during the final part of a reload. A ready
 /// attacker and a unit whose target has left reach may immediately retarget.
 pub fn hold_aim(reloading: bool, active: bool, reachable: bool, armed: bool, weaker: bool) -> bool {
@@ -1009,8 +1040,7 @@ mod assault_tests {
         MapInfo::decode(&raw).unwrap()
     }
 
-    #[test]
-    fn steady_fire_only_keeps_a_live_threat_until_the_weapon_is_ready() {
+    fn reloading_pair() -> (World, UnitData) {
         let mut world = World::default();
         let mut data = UnitData::default();
         for k in [48, 74] {
@@ -1054,6 +1084,47 @@ mod assault_tests {
                 },
             );
         }
+        (world, data)
+    }
+
+    #[test]
+    fn coordinated_fire_counts_other_reachable_group_members_once() {
+        let (mut world, data) = reloading_pair();
+        let map = terrain(true);
+        let retarget = |w: &World, tags: &[u64]| {
+            let commands = plan_frame(
+                &FramePerception::new(w),
+                &data,
+                &map,
+                tags,
+                Directive::CoordinatedFire,
+            );
+            assert_eq!(commands[0].order.target, 4);
+            commands[0].tags.clone()
+        };
+        // Unit 2 has the same order but is still walking into range.
+        assert_eq!(retarget(&world, &[1, 2]), [1, 2]);
+        let mut peer = world.allies[&1].clone();
+        peer.tag = 5;
+        peer.cooldown = 9.;
+        world.allies.insert(5, peer.clone());
+        assert_eq!(retarget(&world, &[1, 2]), [1, 2]);
+        assert_eq!(retarget(&world, &[1, 2, 5]), [2]);
+        peer.tag = 6;
+        peer.orders[0].target = 4;
+        world.allies.insert(6, peer);
+        assert_eq!(retarget(&world, &[1, 2, 5, 5, 6]), [1, 2]);
+        world.allies.get_mut(&5).unwrap().buffs.push(5);
+        assert_eq!(retarget(&world, &[1, 2, 5]), [1, 2]);
+        let peer = world.allies.get_mut(&5).unwrap();
+        peer.buffs.clear();
+        peer.health = 0.;
+        assert_eq!(retarget(&world, &[1, 2, 5]), [1, 2]);
+    }
+
+    #[test]
+    fn steady_fire_only_keeps_a_live_threat_until_the_weapon_is_ready() {
+        let (mut world, mut data) = reloading_pair();
         let map = terrain(true);
         let plan = |w: &World, d: &UnitData, mode| {
             plan_frame(&FramePerception::new(w), d, &map, &[1, 2], mode)
