@@ -24,7 +24,15 @@ CASES = {
 }
 
 
-def scenario(case, raid=False, release=464):
+def scenario(case, raid=False, release=464, *, sentries=3, orbital=False):
+    if type(sentries) is not int or not 0 <= sentries <= 3 or type(orbital) is not bool:
+        raise ValueError(
+            "expected zero to three defenders and a boolean Orbital option"
+        )
+    if type(release) is not int or release < 104 or release % 4:
+        raise ValueError(
+            "release needs at least 64 loops from deployment and a four-loop boundary"
+        )
     tanks, aircraft, target = CASES[case]
     reverse = case == "reverse"
     offset = -4 if reverse else 4
@@ -55,6 +63,8 @@ def scenario(case, raid=False, release=464):
             "aircraft": aircraft,
             "target": target,
             "tanks": tanks,
+            "sentries": sentries,
+            "orbital": orbital,
         },
     }
 
@@ -110,6 +120,27 @@ def tank_metrics(samples, zone):
     }
 
 
+def sighting_metrics(samples):
+    """Raw contacts, tile vision and accepted point scans are separate events."""
+    first_contact = first_sight = None
+    scans = []
+    for frame in samples:
+        cells = dict(frame.get("enemy_cells", []))
+        guns = [u for u in frame.get("units", []) if u[1] and u[2] == 32]
+        if guns and first_contact is None:
+            first_contact = frame["tick"]
+        if first_sight is None and any(cells.get(u[0]) == 2 for u in guns):
+            first_sight = frame["tick"]
+        for c in frame["commands"]:
+            if c["ability"] == 399 and c["code"] == 1:
+                scans.append(frame["tick"])
+    return {
+        "first_artillery_contact": first_contact,
+        "first_artillery_in_vision": first_sight,
+        "accepted_scans": scans,
+    }
+
+
 def review(folder):
     duel = json.loads((folder / "trial.json").read_text())
     host = duel["host"]
@@ -133,7 +164,26 @@ def review(folder):
         raise ValueError("wrong replay start")
     trace = frames(host)
     losses = [r for r in game["kills"] if r[1] == side]
+    if duel["guest"]["raid"]["sentries"] != zone.get("sentries", 3):
+        raise ValueError("defender count differs from scenario")
+    starting_orbitals = sum(
+        not u[1] and u[2] == 132
+        for frame in trace
+        if frame["tick"] == zone["tick"] + 4
+        for u in frame["units"]
+    )
+    if starting_orbitals != int(zone.get("orbital", False)):
+        raise ValueError("unexpected starting Orbital Command count")
     result = tank_metrics(trace, zone)
+    result.update(sighting_metrics(trace))
+    result["enemy_tank_losses"] = sum(
+        r[1] == 3 - side and r[2] in ("SiegeTank", "SiegeTankSieged")
+        for r in game["kills"]
+    )
+    result["min_observed_enemy_cc_hp"] = min(
+        (u[5] for f in trace for u in f.get("units", []) if u[1] and u[2] == 18),
+        default=None,
+    )
     result.update(
         liberator_kills=sum(
             r[2] in ("SiegeTank", "SiegeTankSieged")
@@ -186,7 +236,11 @@ def compare(before, after):
 
 
 def run(args):
-    spec = scenario(args.case, args.raid, args.release)
+    spec = scenario(
+        args.case, args.raid, args.release, sentries=args.sentries, orbital=args.orbital
+    )
+    if args.limit <= args.release or args.limit % 4:
+        raise ValueError("limit must be a four-loop boundary after release")
     root = args.output.resolve()
     if not root.is_relative_to(args.arena.resolve()):
         raise ValueError("keep the drill under the local arena")
@@ -202,7 +256,7 @@ def run(args):
             host_race="Terran",
             guest_race="Terran",
             seed=6792,
-            loop_limit=704,
+            loop_limit=args.limit,
             gas=True,
             expand=True,
             study_from=4,
@@ -221,6 +275,13 @@ if __name__ == "__main__":
     parser.add_argument("case", choices=CASES)
     for arg in ("before", "after", "raider", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--sentries", type=int, choices=range(4), default=3)
+    parser.add_argument(
+        "--orbital",
+        action="store_true",
+        help="Give both hosts an Orbital Command to isolate vision decisions",
+    )
+    parser.add_argument("--limit", type=int, default=704)
     parser.add_argument("--raid", action="store_true")
     parser.add_argument("--release", type=int, default=464)
     parser.add_argument("--arena", type=Path, default=Path.home() / "sc2-local-arena")

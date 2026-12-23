@@ -1,6 +1,6 @@
 import unittest
 
-from liberator_drill import scenario, tank_metrics
+from liberator_drill import scenario, sighting_metrics, tank_metrics
 
 
 class ZoneDrill(unittest.TestCase):
@@ -32,3 +32,40 @@ class ZoneDrill(unittest.TestCase):
         samples[0]["units"] = tanks[:2]
         with self.assertRaisesRegex(ValueError, "starting Tanks"):
             tank_metrics(samples, zone)
+
+    def test_setup_varies_defenders_and_orbital_independently(self):
+        self.assertEqual(scenario("path")["zone"]["sentries"], 3)
+        zone = scenario("inner", sentries=0, orbital=True)["zone"]
+        self.assertEqual(zone["sentries"], 0)
+        self.assertTrue(zone["orbital"])
+        for bad in (
+            {"sentries": 4},
+            {"sentries": -1},
+            {"sentries": True},
+            {"orbital": 1},
+            {"release": 100},
+            {"release": 405},
+        ):
+            with self.assertRaises(ValueError):
+                scenario("close", **bad)
+
+    def test_raw_contact_can_precede_vision_even_with_an_accepted_scan(self):
+        def sample(tick, visibility, code):
+            return {
+                "tick": tick,
+                "units": [[1, False, 32], [2, True, 32]],
+                "enemy_cells": [[1, 2], [2, visibility]],
+                "commands": [{"ability": 399, "code": code}],
+            }
+
+        frames = [sample(40, 1, 2), sample(44, 0, 1), sample(48, 2, 2)]
+        self.assertEqual(
+            sighting_metrics(frames),
+            {
+                "first_artillery_contact": 40,
+                "first_artillery_in_vision": 48,
+                "accepted_scans": [44],
+            },
+        )
+        frames[2].pop("enemy_cells")
+        self.assertIsNone(sighting_metrics(frames)["first_artillery_in_vision"])

@@ -8,7 +8,7 @@ use mineral_escape::escape_patch;
 pub use mineral_support::MineralSupport;
 mod skirmish;
 mod splash;
-pub use splash::safer_shot;
+pub use splash::{quarters as splash_quarters, safer_shot};
 mod split_fire;
 use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units};

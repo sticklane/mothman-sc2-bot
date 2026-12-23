@@ -39,6 +39,8 @@ class NativeRound(unittest.TestCase):
                 "names": names,
                 "end": 200,
                 "map": "Test Map",
+                "born": [],
+                "buildings": [],
                 "kills": [],
                 "bases": {
                     "1": [race if i != 3 else "Z", 1, 1],
@@ -122,6 +124,37 @@ class NativeRound(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "participation"):
             self.run_review()
 
+    def test_extra_controller_tick_needs_the_corresponding_terminal_log(self):
+        row = self.results["matches"][0]
+        row.update(raw_result="Player2Win", outcome="Loss", game_steps=201)
+        next(iter(self.games.values()))["result"] = [2, 1]
+        log = self.folder / "logs" / "Mothman-P_Mothman-P.log"
+        log.parent.mkdir()
+        row["our_log_path"] = str(log)
+        with self.assertRaises(ValueError):
+            self.run_review()
+        report = {
+            "player_id": 1,
+            "end_tick": 200,
+            "race": "Protoss",
+            "result": "Defeat",
+        }
+        for wrong in (
+            {"result": "Victory"},
+            {"end_tick": 201},
+            {"player_id": 2},
+            {"race": "Terran"},
+        ):
+            log.write_text(json.dumps(report | wrong))
+            with self.assertRaises(ValueError):
+                self.run_review()
+        log.write_text(json.dumps(report))
+        game = self.run_review()["games"]["Mothman-P"]
+        self.assertEqual((game["loops"], game["controller_loops"]), (200, 201))
+        row["game_steps"] = 202
+        with self.assertRaises(ValueError):
+            self.run_review()
+
     def test_rejects_mixed_archives_and_incomplete_rounds(self):
         (self.folder.parents[1] / "Mothman-T2").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "archive"):
@@ -138,7 +171,19 @@ class NativeRound(unittest.TestCase):
             [5, 1, "Stalker", 18, 18, "Immortal", False],
             [6, 2, "Probe", 20, 20, "Zealot", False],
         ]
+        game["born"] = [[0, 1, "SCV"], [1, 1, "SCV"], [4, 2, "Drone"], [5, 2, "Drone"]]
+        game["buildings"] = [
+            [0, 1, "CommandCenter", 0, 0, 0],
+            [2, 1, "CommandCenter", 0, 0, 5],
+            [1, 2, "Hatchery", 0, 0, None],
+        ]
         early = before_worker_loss(game)
+        self.assertEqual(
+            early["production"]["rust"], {"new_workers": 1, "completed_town_halls": 1}
+        )
+        self.assertEqual(
+            early["production"]["racket"], {"new_workers": 1, "completed_town_halls": 0}
+        )
         self.assertEqual(early["first_worker_loss"], 5)
         self.assertEqual(early["rust_nearer_enemy_start"]["known_value"], 100)
         self.assertEqual(early["racket"]["worker_losses"], 0)

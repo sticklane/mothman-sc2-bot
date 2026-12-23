@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 const OUTER: f32 = 1.25;
 
 // Count exposure in quarter hits. The impact is at the target's center.
-fn quarters(target: &Unit, ally: &Unit) -> u32 {
+pub fn quarters(target: &Unit, ally: &Unit) -> u32 {
     if ally.flying || ally.health <= 0. || ally.hallucination {
         return 0;
     }

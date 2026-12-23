@@ -283,6 +283,7 @@ pub fn receipts(
 
 pub enum PurchasePlan<'a> {
     Research(Reservation<'a>, crate::world::Upgrade),
+    Orbital(Reservation<'a>, u32),
     Building(OpeningBuilding, BuildingReservation<'a>),
     Gas(GasReservation<'a>),
     Army(CombatReservation<'a>),
@@ -293,6 +294,7 @@ pub enum PurchasePlan<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
     Research(UpgradeId),
+    Orbital(ProducerTag),
     Workers(u32),
     Supply(ProducerTag),
     Building(OpeningBuilding),
@@ -303,12 +305,13 @@ pub enum Admission {
 impl PurchasePlan<'_> {
     pub fn commands(&self) -> Vec<(ProductionSlot, Action)> {
         match self {
-            Self::Research(r, upgrade) => {
+            Self::Research(r, crate::world::Upgrade { ability, .. })
+            | Self::Orbital(r, ability) => {
                 let slot = r.slots()[0];
                 vec![(
                     slot,
                     Action::UnitCommand {
-                        ability: upgrade.ability,
+                        ability: *ability,
                         tags: vec![slot.producer.0],
                         target: crate::actions::Target::None,
                         queue: false,
@@ -335,6 +338,12 @@ impl PurchasePlan<'_> {
                 let accepted = single(r.slots()[0])?;
                 r.commit(slots).map_err(|_| "invalid research receipt")?;
                 Ok(accepted.then_some(Admission::Research(UpgradeId(upgrade.id))))
+            }
+            Self::Orbital(r, _) => {
+                let slot = r.slots()[0];
+                let accepted = single(slot)?;
+                r.commit(slots).map_err(|_| "invalid Orbital receipt")?;
+                Ok(accepted.then_some(Admission::Orbital(slot.producer)))
             }
             Self::Workers(r) => {
                 r.commit(slots).map_err(|_| "invalid worker receipt")?;

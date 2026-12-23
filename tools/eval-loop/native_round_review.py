@@ -9,6 +9,7 @@ from pathlib import Path
 from assault_study import score
 from clips import WORKERS, check_commands
 from native_opening import sha256
+from play_review import BASE
 from replay_losses import parse_losses
 
 SLOTS = {f"Mothman-{suffix}" for suffix in "PTZX"}
@@ -29,10 +30,54 @@ def before_worker_loss(game):
     forward = [r for r in prior if math.dist(r[3:5], away) < math.dist(r[3:5], home)]
     return {
         "first_worker_loss": first,
+        # Cumulative production, including replacements and macro Hatcheries.
+        "production": {
+            label: {
+                "new_workers": sum(
+                    owner == side
+                    and kind in WORKERS
+                    and tick > 0
+                    and (first is None or tick < first)
+                    for tick, owner, kind, *_ in game["born"]
+                ),
+                "completed_town_halls": sum(
+                    owner == side
+                    and kind in BASE
+                    and done is not None
+                    and (first is None or done < first)
+                    for _, owner, kind, _, _, done, *_ in game["buildings"]
+                ),
+            }
+            for side, label in ((1, "rust"), (2, "racket"))
+        },
         "rust": score(prior, 1),
         "racket": score(prior, 2),
         "rust_nearer_enemy_start": score(forward, 1),
     }
+
+
+def confirmed_clock(row, path, game):
+    end = game["end"]
+    if row["game_steps"] == end:
+        return True
+    # A terminal controller tick can follow the final game observation.
+    # Only accept that exact offset with independent player evidence.
+    result = {"Win": "Victory", "Loss": "Defeat"}.get(row["outcome"])
+    if row["game_steps"] != end + 1 or not result or not row.get("our_log_path"):
+        return False
+    log = Path(row["our_log_path"]).resolve()
+    expected = path.parent.parent / "logs" / f"{path.stem}_{row['bot1']}.log"
+    if log != expected or not log.is_file():
+        return False
+    report = json.loads(log.read_text())
+    return (
+        isinstance(report, dict)
+        and report.get("end_tick") == end
+        and report.get("result") == result
+        and report.get("player_id") == 1
+        and report.get("race")
+        == {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(game["bases"]["1"][0])
+    )
 
 
 def review_match(row, folder, limit):
@@ -43,7 +88,7 @@ def review_match(row, folder, limit):
     slot = row["bot1"]
     if (
         game["names"] != [slot, row["bot2"]]
-        or game["end"] != row["game_steps"]
+        or not confirmed_clock(row, path, game)
         or game["map"].replace(" ", "") != row["map"].replace(" ", "")
         or check_commands(path)
     ):
@@ -69,6 +114,7 @@ def review_match(row, folder, limit):
         "starts": [game["bases"][i][1:] for i in ("1", "2")],
         "outcome": "capped" if row["outcome"] == "Tie" else row["outcome"],
         "loops": game["end"],
+        "controller_loops": row["game_steps"],
         "before_rust_worker_loss": before_worker_loss(game),
         "rust": score(game["kills"], 1),
         "racket": score(game["kills"], 2),

@@ -170,9 +170,11 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts fifty current Rust functions whose syntax is shared with Rattle
+extracts fifty-one current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
-They cover permission to append a queued command, accepted withdrawal,
+For a deployed Tank, the retargeting check forbids changing targets
+while reloading, interrupting a queue or replacing a non-attack order.
+The contracts also cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
 ready, empty-handed miner to join a fight on a safe route while free of
 an active mineral escape. They also check that repeat training still
@@ -922,13 +924,19 @@ PYTHONPATH="$ARENA/pylibs" python3 -B tools/eval-loop/native_round_review.py "$R
 The review expects all four scheduled games and checks the staged map,
 schedule and archive hashes. It checks the replay names, actual races,
 commands from both players, clock and outcome. A crash, missing game or
-replay mismatch stops the report. The manifest records the files on disk.
+replay mismatch stops the report. If the controller reports one loop
+past the replay, a decisive result also needs a matching final Rust log
+with the replay clock, player, race and outcome. Both clocks appear in
+the report. The manifest records the files on disk.
 It cannot attest which process ran on a remote server.
 
 For each Rust slot, read `before_rust_worker_loss` to separate the opening
 from the final economic collapse. It counts priced and unpriced deaths
 strictly before the first Rust worker loss, or through the end if no worker
-died. The forward subset uses straight-line distance to both starting
+died. The production counts include new workers after loop zero and
+all completed town halls through that interval, including the starting
+hall. Replacements and extra Hatcheries count even at the same base.
+The forward subset uses straight-line distance to both starting
 town halls. Check the replay before blaming an attack order. A defensive
 fight at a forward base can also end up in that subset.
 
@@ -1118,6 +1126,20 @@ other approaches. The `moving` case adds a ground encounter before
 the zone. Compare the original Tanks' health at release, all Tank
 deaths at loop 704, worker deaths, minerals and accepted attack orders
 after release. A resumed order alone cannot establish safe passage.
+
+For the next exchange, add `--limit 1060 --sentries 2 --orbital`.
+The guest places zero to three deployed Tanks at its base and optionally
+gives the host an Orbital Command. Compare first raw contact, first
+visible terrain under enemy artillery, accepted scans and losses on
+both sides. The minimum observed Command Center health only covers
+frames with vision. Use zero defenders to check for unnecessary scans.
+
+In ordinary play with `--support-tech`, Terran funds an Orbital after
+the first Tank is ordered and enemy Tanks are observed. It keeps enough
+minerals for another Tank.
+The controller can scan a fogged artillery contact in siege range.
+It only issues direct attacks with vision and preserves existing shots
+into groups. Use a paid opening to assess the economic cost separately.
 
 The report checks the active effect from player vision, replay hashes
 and each spawn. If `state_drift_through_change` has a loop number, the

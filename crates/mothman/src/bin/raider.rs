@@ -34,6 +34,9 @@ struct Raid {
 struct Zone {
     tick: u32,
     release: u32,
+    sentries: Option<u32>,
+    #[serde(default)]
+    orbital: bool,
     aircraft: [f32; 2],
     target: [f32; 2],
     tanks: [f32; 2],
@@ -86,7 +89,8 @@ impl Raid {
                 .all(f32::is_finite)
             || (self.waves.is_empty() && self.zone.is_none())
             || self.zone.as_ref().is_some_and(|z| {
-                z.tick < STUDY_START
+                z.sentries.is_some_and(|n| n > 3)
+                    || z.tick < STUDY_START
                     || !z.tick.is_multiple_of(4)
                     || !z.release.is_multiple_of(4)
                     || z.release >= limit
@@ -277,14 +281,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             // Keep the otherwise passive guest alive through the last wave.
             // Siege mode prevents these defenders from joining the raid.
             let cc = world.allies.values().find(|u| u.kind == 18).unwrap();
-            stats.sentries = 3;
-            game.spawn(&[Spawn {
-                kind: 32,
-                owner: player,
-                x: cc.x,
-                y: cc.y,
-                count: stats.sentries,
-            }])?;
+            stats.sentries = raid
+                .zone
+                .as_ref()
+                .and_then(|zone| zone.sentries)
+                .unwrap_or(3);
+            if stats.sentries > 0 {
+                game.spawn(&[Spawn {
+                    kind: 32,
+                    owner: player,
+                    x: cc.x,
+                    y: cc.y,
+                    count: stats.sentries,
+                }])?;
+            }
         } else if world.tick == 4
             && world.allies.values().filter(|u| u.kind == 32).count() != stats.sentries as usize
         {
@@ -336,6 +346,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut commands = Vec::new();
         if let Some(zone) = &raid.zone {
             if world.tick == zone.tick {
+                if zone.orbital {
+                    let [x, y] = raid.home;
+                    let dx = (map.width as f32 / 2. - x).signum() * 10.;
+                    game.spawn(&[Spawn {
+                        kind: 132,
+                        owner: 3 - player,
+                        x: x + dx,
+                        y,
+                        count: 1,
+                    }])?;
+                }
                 game.spawn(&[
                     Spawn {
                         kind: 689,

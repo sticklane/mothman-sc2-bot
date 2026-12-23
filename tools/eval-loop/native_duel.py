@@ -598,7 +598,8 @@ def run_duel(
                 or evidence.get("spawned") != planned
                 or evidence.get("observed") != planned
                 or evidence.get("focus") is not spec.get("focus", False)
-                or evidence.get("sentries") != 3
+                or evidence.get("sentries")
+                != (zone.get("sentries", 3) if zone_drill else 3)
                 or type(evidence.get("issued")) is not int
                 or (planned > 0 and evidence["issued"] <= 0)
                 or (not planned and not zone_drill)

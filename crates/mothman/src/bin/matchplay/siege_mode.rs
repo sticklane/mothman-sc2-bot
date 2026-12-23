@@ -9,12 +9,16 @@ use mothman::{
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 pub(super) const SOURCE: u32 = 8;
+pub(super) const FIRE: u32 = 9;
 const TANK: u32 = 33;
-const SIEGED_TANK: u32 = 32;
+pub(super) const SIEGED_TANK: u32 = 32;
 const SIEGE: u32 = 388;
 const UNSIEGE: u32 = 390;
 // ResponseData provides maximum weapon range, but has no minimum-range field.
 const MIN_RANGE: f32 = 2.0;
+// SC2 rejected explicit attacks between deployed Tanks 14.51 tiles apart
+// despite overlapping range plus collision radii. Leave edge shots to auto-fire.
+const AIM_MARGIN: f32 = 0.25;
 // Ride out brief breaks in vision before spending another transformation.
 const CONTACT_GRACE_LOOPS: u32 = 56;
 const CONFIRM_LOOPS: u32 = 56;
@@ -63,6 +67,8 @@ impl SiegeMode {
                 !enemy.flying
                     && !enemy.lifted()
                     && enemy.cloak != 1
+                    && !enemy.hallucination
+                    && enemy.health > 0.
                     && !world.dead_units.contains(&enemy.tag)
                     && enemy_visible(world, enemy)
             })
@@ -73,12 +79,7 @@ impl SiegeMode {
 
         for tank in tanks {
             let state = self.tanks.entry(tank.tag).or_default();
-            let in_range = range > MIN_RANGE
-                && targets.iter().any(|enemy| {
-                    let distance = (tank.x - enemy.x).hypot(tank.y - enemy.y);
-                    let edges = distance - tank.radius - enemy.radius;
-                    (MIN_RANGE..=range).contains(&edges)
-                });
+            let in_range = targets.iter().any(|enemy| can_hit(tank, enemy, range));
             if in_range {
                 state.contact = Some(world.tick);
             }
@@ -108,7 +109,34 @@ impl SiegeMode {
                 continue;
             }
             let exposed = world.in_defender_zone(tank);
-            if tank.kind == TANK && in_range && !exposed {
+            let closing = tank.kind == TANK
+                && tank
+                    .orders
+                    .first()
+                    .is_some_and(|o| matches!(o.ability, 23 | 3674) && o.point.is_some())
+                && targets.iter().any(|enemy| {
+                    enemy.kind == SIEGED_TANK
+                        && edges(tank, enemy) > range
+                        && edges(tank, enemy) <= range + mothman::defense::ESCAPE_STRIDE
+                })
+                && !targets
+                    .iter()
+                    .any(|enemy| enemy.kind == SIEGED_TANK && edges(tank, enemy) <= range);
+            if tank.kind == SIEGED_TANK
+                && !exposed
+                && let Some(tag) = counter_fire(tank, range, &targets, world)
+            {
+                external.push(Candidate {
+                    source: FIRE,
+                    intent: Intent::Routine,
+                    ability: 23,
+                    tags: vec![tank.tag],
+                    target: Target::Unit(tag),
+                    value: 2,
+                    events: NonZeroU32::MIN,
+                });
+            }
+            if tank.kind == TANK && in_range && !exposed && !closing {
                 excluded.push(tank.tag);
                 siege.push(tank.tag);
             } else if tank.kind == SIEGED_TANK
@@ -155,7 +183,53 @@ impl SiegeMode {
     }
 }
 
-fn ready(world: &World, tank: &Unit) -> bool {
+fn edges(tank: &Unit, enemy: &Unit) -> f32 {
+    (tank.x - enemy.x).hypot(tank.y - enemy.y) - tank.radius - enemy.radius
+}
+
+pub(super) fn can_hit(tank: &Unit, enemy: &Unit, range: f32) -> bool {
+    range > MIN_RANGE && (MIN_RANGE..=range).contains(&edges(tank, enemy))
+}
+
+pub fn may_retarget(loaded: bool, queued: bool, idle_or_attack: bool) -> bool {
+    loaded && !queued && idle_or_attack
+}
+
+// Preserve queued orders and an existing shot into a group. Do not force a shot through friendlies.
+fn counter_fire(tank: &Unit, range: f32, targets: &[&Unit], world: &World) -> Option<u64> {
+    use mothman::defense::splash_quarters;
+    let attack = tank
+        .orders
+        .first()
+        .is_none_or(|order| matches!(order.ability, 23 | 3674));
+    if !may_retarget(tank.cooldown <= 0., tank.orders.len() > 1, attack) {
+        return None;
+    }
+    if let Some(order) = tank.orders.first()
+        && let Some(current) = targets.iter().find(|u| u.tag == order.target)
+        && can_hit(tank, current, range)
+        && (current.kind == SIEGED_TANK
+            || targets
+                .iter()
+                .any(|other| other.tag != current.tag && splash_quarters(current, other) > 0))
+    {
+        return None;
+    }
+    targets
+        .iter()
+        .filter(|enemy| {
+            enemy.kind == SIEGED_TANK
+                && can_hit(tank, enemy, range - AIM_MARGIN)
+                && !world
+                    .allies
+                    .values()
+                    .any(|ally| splash_quarters(enemy, ally) > 0)
+        })
+        .min_by(|a, b| a.health.total_cmp(&b.health).then(a.tag.cmp(&b.tag)))
+        .map(|e| e.tag)
+}
+
+pub(super) fn ready(world: &World, tank: &Unit) -> bool {
     matches!(tank.kind, TANK | SIEGED_TANK)
         && tank.tag != 0
         && tank.health > 0.
@@ -209,6 +283,43 @@ mod tests {
             tags,
             queue: false,
         }
+    }
+
+    #[test]
+    fn artillery_can_replace_a_single_shot_but_keeps_clusters_and_queues() {
+        let (mut world, _) = fixture();
+        let mut tank = unit(1, SIEGED_TANK, 0.);
+        let enemy = unit(4, SIEGED_TANK, 13.75);
+        let edge = unit(8, SIEGED_TANK, 14.);
+        assert!(can_hit(&tank, &edge, 13.));
+        assert_eq!(counter_fire(&tank, 13., &[&edge], &world), None);
+        let foot = unit(5, 48, 7.);
+        let nearby = unit(6, 48, 8.);
+        let shot = Order {
+            ability: 23,
+            target: foot.tag,
+            ..Default::default()
+        };
+        tank.orders.push(shot.clone());
+        let targets = [&enemy, &foot];
+        assert_eq!(counter_fire(&tank, 13., &targets, &world), Some(4));
+        assert_eq!(
+            counter_fire(&tank, 13., &[&enemy, &foot, &nearby], &world),
+            None
+        );
+        tank.cooldown = 1.;
+        assert_eq!(counter_fire(&tank, 13., &targets, &world), None);
+        tank.cooldown = 0.;
+        tank.orders.push(shot);
+        assert_eq!(counter_fire(&tank, 13., &targets, &world), None);
+        tank.orders.pop();
+        tank.orders[0].ability = UNSIEGE;
+        assert_eq!(counter_fire(&tank, 13., &targets, &world), None);
+        tank.orders.clear();
+        world.allies.insert(7, unit(7, 48, 13.));
+        assert_eq!(counter_fire(&tank, 13., &targets, &world), None);
+        assert!(!can_hit(&tank, &unit(8, 32, 2.99), 13.));
+        assert!(!can_hit(&tank, &unit(8, 32, 14.01), 13.));
     }
 
     #[test]

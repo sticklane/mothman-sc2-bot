@@ -35,6 +35,8 @@ struct Frame {
     batteries: Vec<(u64, bool, f32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     zones: Vec<(u32, u32, f32, f32, f32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enemy_cells: Vec<(u64, u8)>,
 }
 
 #[derive(Serialize)]
@@ -158,7 +160,17 @@ impl Study {
                     .map(|&(x, y)| (effect.id, effect.alliance, x, y, effect.radius))
             })
             .collect();
+        let mut enemy_cells = Vec::new();
+        if units.is_some() {
+            enemy_cells.extend(world.enemies.values().filter_map(|enemy| {
+                world
+                    .visibility(enemy.x, enemy.y)
+                    .map(|cell| (enemy.tag, cell))
+            }));
+            enemy_cells.sort_unstable();
+        }
         self.frames.push(Frame {
+            enemy_cells,
             zones,
             production: None,
             batteries,

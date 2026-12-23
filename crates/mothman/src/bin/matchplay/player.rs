@@ -20,6 +20,8 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "scanner.rs"]
+mod scanner;
 #[path = "siege_mode.rs"]
 mod siege_mode;
 #[path = "strategy.rs"]
@@ -81,6 +83,10 @@ struct Stats {
     first_army_order: Option<u32>,
     last_army_order: Option<u32>,
     last_worker_order: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orbital_order: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scans: Vec<u32>,
     last_supply_order: Option<u32>,
     combat_actions: u32,
     camera_moves: u32,
@@ -92,6 +98,9 @@ struct Stats {
 impl Stats {
     fn record(&mut self, tick: u32, receipt: Admission) {
         match receipt {
+            Admission::Orbital(_) => {
+                self.orbital_order = Some(tick);
+            }
             Admission::Research(_) => {
                 self.speed_order.get_or_insert(tick);
             }
@@ -475,6 +484,9 @@ pub fn play(
                 last_expansion_state = Some(state);
             }
         }
+        frame.orbital_pending = stats
+            .orbital_order
+            .is_some_and(|t| world.tick.saturating_sub(t) <= 4);
         let plan = frame.reserve(
             &mut game,
             &world,
@@ -523,6 +535,13 @@ pub fn play(
             chrono.propose(&world, &mut external);
         }
         if support_tech && race == WorkerRace::Terran {
+            if stats
+                .scans
+                .last()
+                .is_none_or(|t| world.tick.saturating_sub(*t) > 4)
+            {
+                scanner::propose(&world, &data, &mut external);
+            }
             let excluded = siege.propose(&world, &data, &mut external);
             army.retain(|tag| excluded.binary_search(tag).is_err());
         }
@@ -647,11 +666,21 @@ pub fn play(
                             | operations::GUARDS
                             | operations::ESCORT
                             | siege_mode::SOURCE
+                            | siege_mode::FIRE
                     )
                 }) {
                     stats.combat_actions += 1
                 } else if origin.is_some_and(|o| o.source == 3) {
-                    if matches!(action, Action::UnitCommand { ability: 251, .. }) {
+                    if matches!(
+                        action,
+                        Action::UnitCommand {
+                            ability: scanner::SCAN,
+                            ..
+                        }
+                    ) {
+                        stats.scans.push(world.tick);
+                        stats.combat_actions += 1;
+                    } else if matches!(action, Action::UnitCommand { ability: 251, .. }) {
                         stats.inject_orders += 1;
                     } else if !matches!(
                         action,

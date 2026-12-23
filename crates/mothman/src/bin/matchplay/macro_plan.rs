@@ -11,6 +11,12 @@ use mothman::{
 };
 use std::error::Error;
 
+const COMMAND_CENTER: u32 = 18;
+const ORBITAL: u32 = 132;
+
+#[path = "orbital.rs"]
+mod orbital;
+
 // The opening goal changes priority only. The ledger checks every purchase.
 pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
     capacity && tech && funded
@@ -60,6 +66,7 @@ pub struct Frame {
     pub(super) pair_due: bool,
     pub(super) pair_supply: bool,
     pub(super) pair_budget: bool,
+    pub(super) orbital_pending: bool,
     pub(super) battery: Option<super::battery::Support>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
@@ -156,6 +163,7 @@ impl Frame {
             pair_due: false,
             pair_supply: false,
             pair_budget: false,
+            orbital_pending: false,
             battery: None,
             shelter: false,
             prefer_army: false,
@@ -295,7 +303,10 @@ impl Frame {
             )
             + self.workers.price().supply_halves;
         let has_home = world.allies.values().any(|u| {
-            matches!(u.kind, 18 | 59 | 86) && u.health > 0. && u.progress >= 1. && !u.flying
+            matches!(u.kind, COMMAND_CENTER | ORBITAL | 59 | 86)
+                && u.health > 0.
+                && u.progress >= 1.
+                && !u.flying
         });
         let mut first_due = world.food_cap <= 15 && first.due(world);
         let mut wave_due = false;
@@ -494,6 +505,22 @@ impl Frame {
                 }
             }
         }
+        if let Some((ability, price, candidates)) =
+            self.orbital_purchase(world, data, bank, build_natural)
+        {
+            let purchase = Purchase {
+                price,
+                count: 1,
+                candidates: &candidates,
+                claim: Claim::Producer,
+                upgrade: None,
+            };
+            if !ledger.preview(purchase).is_empty() {
+                return Ok(ledger
+                    .reserve(purchase)
+                    .map(|r| PurchasePlan::Orbital(r, ability)));
+            }
+        }
         let expand = build_natural != super::natural::Action::Save
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
@@ -639,6 +666,7 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
     #[test]
     fn imminent_supply_requires_a_live_unthreatened_unfinished_nexus() {
         let mut w = World::default();
