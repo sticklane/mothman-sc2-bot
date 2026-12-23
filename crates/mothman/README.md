@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-four current Rust functions whose syntax is shared with Rattle
+extracts twenty-five current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -196,8 +196,9 @@ support from other attackers. Rust tests cover how the caller counts them.
 The contact contract requires a live tag and a sighting within the inclusive
 age limit. The integration test compares the resulting army value with the
 live Racket predictor through reentry, a death and expiry.
-Four contracts cover the 12 Pool opening. They check when to continue
-a wave, admit reinforcements, switch to defense and lift the worker cap.
+Five contracts cover the 12 Pool opening. They check when to continue
+a wave, admit reinforcements, switch to defense, lift the worker cap
+and allow the model to defer a replacement Drone.
 Two more check the conditions for approaching a defender and ending
 a raid. A drill must still check which enemies SC2 actually made visible,
 what damage the group can deliver and which orders the scheduler admitted.
@@ -584,8 +585,9 @@ incomplete. Keep both policies experimental.
 Use the frozen weights and binary above. The observer sees the player's
 view before each purchase decision, even without an expansion site or
 after a second base completes. It also supports the Zerg 12 Pool.
-Choose one of `--shadow-models` and `--models`. Only the latter can
-affect expansion timing.
+Select at most one model mode. The expansion experiment uses `--models`.
+The observation mode uses `--shadow-models`. A separate 12 Pool
+experiment uses `--reinforce-models` to influence a Larva purchase.
 
 ```bash
 args=("$RUN/matchplay" --race Zerg --opponent Protoss --seed 1155284125
@@ -613,6 +615,62 @@ primary production, tech and upgrades in that order. Agreement tests the
 forward passes. Feature quality and actual prediction accuracy still
 need independent observations. Keep these captures short since the report
 stores all decision rows in memory. Ladder mode has no observer flag.
+
+### Compare estimates with the replay and test reinforcements
+
+For short local runs the observer uses workers assigned to mineral lines
+and gas, pending production capacity, estimated resource drain and the
+active opening. Full mining capacity depends on ready bases and gas sites.
+The worker cap controls cheese commitment separately. The nominal opening
+deadline comes from the playbook. The live Racket bot can shorten that
+deadline according to opening viability. The Rust experiment uses the
+nominal deadline and clears the feature on an opening exit.
+
+Visible workers and buildings can identify the opposing race. The
+observer matches remembered town halls to resource lines mapped at the
+start. Until scouted, the race is unknown even if a test launcher chose it.
+The raw network predictions remain in `prediction`. The army value passed
+to the spending model is the larger of unweighted predicted investment
+and recently observed investment. Retained contacts include visible units.
+A death or expiry removes a contact. Unobserved deaths can inflate this
+estimate. Both model inputs and outputs are recorded.
+
+Use new output paths. Keep the replay linked to the JSON and run both
+arms from one frozen binary with the same model files.
+
+```bash
+args=("$RUN/matchplay" --race Zerg --opponent Protoss --seed 1155284125
+      --caps 540 260 900 --difficulty 7 --map AcropolisAIE.SC2Map
+      --loop-limit 5200 --gas --expand --twelve-pool --study-from 4)
+for mode in shadow reinforce; do
+    python3 -B tools/eval-loop/native_match.py "${args[@]}" "--$mode-models" "$RUN/models" \
+        --replay "$RUN/$mode.SC2Replay" > "$RUN/$mode-match.json" || break
+    racket crates/mothman/tools/check-strategy.rkt "$RUN/$mode-match.json" || break
+done
+python3 -B tools/eval-loop/strategy_review.py "$RUN/shadow-match.json"
+python3 -B tools/eval-loop/reinforcement_review.py "$RUN/shadow-match.json" "$RUN/reinforce-match.json"
+```
+
+The oracle recomputes income from recorded assignments, checks eleven
+economic and race inputs, then checks the model outputs. The offline
+review checks the replay hash, players, result and cutoff. It scores
+worker and town hall predictions against tracker lifetimes. Army values
+use SC2 Active Forces as a proxy only on exact shared loops. Its unit
+scope can differ from the model. Compare signed and absolute error after
+contact, including the subset without visible valued combat units.
+The largest miss includes its replay loop. Adjacent observations from
+one game are correlated.
+
+The reinforcement arm tests maintaining full commitment after reaching
+the worker cap when one worker is missing, the first wave is paid for,
+the quota has room and no home threat is detected. If army share exceeds
+worker share, the ordinary production ledger can choose a Zergling pair
+before replacing a Drone. Supply, Queen and research priorities remain.
+The paired review checks observations through the first command change
+and requires the same Larva to receive the two different accepted orders.
+Compare the subsequent births, launch, losses and mining. Known replacement
+values exclude lost mining time, partial damage and unpriced units.
+This mode stays off for ordinary games and ladder launches.
 
 ### Check support during the first assault
 

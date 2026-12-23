@@ -81,6 +81,7 @@ impl Shadow {
             flow,
             lost,
             killed,
+            ..
         } = self.models.evaluate(
             &goals::Context {
                 world: w,
@@ -91,6 +92,8 @@ impl Shadow {
                 ideal_workers: None,
                 primary_slots: PrimarySlots::Normalized(0.),
                 bank,
+                governor: None,
+                enemy_race: mothman::features::Race::Unknown,
             },
             &c,
         );

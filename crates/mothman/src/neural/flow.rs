@@ -9,7 +9,33 @@ pub fn goal_flow(acts: &GoalActivations, features: &[f64; 28]) -> [f64; 6] {
     let (mineral_bank, gas_bank, total_drain) = (features[2], features[3], features[4]);
     let gas_drain = 1.65 * (total_drain * (1.0 - 0.55 * gas_bank));
     let mineral_drain = 1.45 * total_drain;
+    flow(acts, mineral_bank, gas_bank, gas_drain, mineral_drain)
+}
 
+/// Allocate macro resources using explicit gas and mineral drain ratios.
+/// Negative ratios are treated as zero, as in Racket's `goal-flow-simplex`.
+pub fn goal_flow_with_drain(
+    acts: &GoalActivations,
+    features: &[f64; 28],
+    gas_drain: f64,
+    mineral_drain: f64,
+) -> [f64; 6] {
+    flow(
+        acts,
+        features[2],
+        features[3],
+        gas_drain.max(0.0),
+        mineral_drain.max(0.0),
+    )
+}
+
+fn flow(
+    acts: &GoalActivations,
+    mineral_bank: f64,
+    gas_bank: f64,
+    gas_drain: f64,
+    mineral_drain: f64,
+) -> [f64; 6] {
     let gas_cap = 0.95 + 0.65 * gas_bank;
     let excess_gas_drain = (gas_drain - gas_cap).max(0.0);
     let gas_liquidity =
@@ -77,6 +103,66 @@ fn saturated_tanh(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_drains_replace_the_facility_prior() {
+        let acts = GoalActivations {
+            workers: 0.5,
+            expand: 0.5,
+            tech: 0.5,
+            upgrades: 0.5,
+            infra: 0.5,
+            army: 0.5,
+            push: 0.0,
+            hold: 0.0,
+            retreat: 0.0,
+            sweep: 0.0,
+        };
+        let mut features = [0.0; 28];
+        features[2] = 0.4;
+        features[3] = 0.2;
+        let idle = goal_flow_with_drain(&acts, &features, 0.0, 0.0);
+        assert_eq!(goal_flow(&acts, &features), idle);
+        features[4] = 1.0;
+        assert_eq!(goal_flow_with_drain(&acts, &features, -1.0, -0.5), idle);
+        assert_eq!(goal_flow_with_drain(&acts, &features, 0.0, 0.0), idle);
+        assert_ne!(goal_flow(&acts, &features), idle);
+
+        // Reference values from Racket's goal-flow-simplex with explicit drain ratios.
+        let cases = [
+            (
+                3.0,
+                0.0,
+                [
+                    0.22385390840805197,
+                    0.25496620300757034,
+                    0.33496924626347474,
+                    0.17879094484094438,
+                    0.0016232326972066458,
+                    0.005796464782752018,
+                ],
+            ),
+            (
+                0.0,
+                3.0,
+                [
+                    0.19795682532144898,
+                    0.19959407299077228,
+                    0.20380413842617512,
+                    0.023196908485247084,
+                    0.1862621991119967,
+                    0.18918585566435978,
+                ],
+            ),
+        ];
+        for (gas, mineral, expected) in cases {
+            let shares = goal_flow_with_drain(&acts, &features, gas, mineral);
+            for (actual, expected) in shares.into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 1e-15, "{actual} != {expected}");
+            }
+            assert!((shares.into_iter().sum::<f64>() - 1.0).abs() <= f64::EPSILON);
+        }
+    }
 
     #[test]
     fn matches_features_only_racket_flow() {

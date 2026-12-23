@@ -20,6 +20,51 @@ pub struct OwmScouting {
 }
 
 impl OwmScouting {
+    /// Only player-visible workers and structures establish the opponent's
+    /// race. A spell effect or a temporarily controlled soldier cannot do so.
+    pub fn observed_race(
+        world: &crate::world::World,
+        data: &crate::world::UnitData,
+    ) -> Option<crate::features::Race> {
+        use crate::features::Race;
+        let mut seen = None;
+        for (&tag, unit) in &world.enemies {
+            if tag == 0
+                || tag != unit.tag
+                || world.dead_units.contains(&tag)
+                || world.allies.contains_key(&tag)
+                || unit.hallucination
+                || unit.cloak == 1
+                || !unit.health.is_finite()
+                || unit.health <= 0.
+                || !unit.x.is_finite()
+                || !unit.y.is_finite()
+                || !crate::perception::enemy_visible(world, unit)
+            {
+                continue;
+            }
+            let Some(kind) = data.units.get(&unit.kind) else {
+                continue;
+            };
+            if !(kind.structure || matches!(unit.kind, 45 | 84 | 104 | 116)) {
+                continue;
+            }
+            if !(1..=3).contains(&kind.race) {
+                continue;
+            }
+            if seen.is_some_and(|r| r != kind.race) {
+                return None;
+            }
+            seen = Some(kind.race);
+        }
+        match seen {
+            Some(1) => Some(Race::Terran),
+            Some(2) => Some(Race::Zerg),
+            Some(3) => Some(Race::Protoss),
+            _ => None,
+        }
+    }
+
     /// Supply canonical economic pad centers in world coordinates, or an
     /// empty slice in captures without pad geometry. A remembered Town Hall
     /// can confirm occupation only at its nearest pad.

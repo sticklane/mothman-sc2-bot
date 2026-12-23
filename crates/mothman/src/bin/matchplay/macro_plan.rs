@@ -13,6 +13,7 @@ use std::error::Error;
 
 pub struct Frame {
     pub(super) shelter: bool,
+    pub(super) prefer_army: bool,
     pub(super) opening: Option<super::pool::Opening>,
     pub(super) natural: Option<ProductionBuilding>,
     pub(super) gas: Option<GasProduction>,
@@ -99,6 +100,7 @@ impl Frame {
         };
         Ok(Self {
             shelter: false,
+            prefer_army: false,
             opening: None,
             natural,
             gas,
@@ -360,7 +362,16 @@ impl Frame {
         }
         let workers_due = self.workers.workers_including_orders() < self.workers_wanted
             && self.workers.open_slots().next().is_some();
+        // Only the final choice between a replacement Drone and a pair
+        // of Lings changes. All earlier purchases keep their priority.
+        let can_reinforce = self.prefer_army
+            && self.opening.is_some_and(|o| o.started < o.book.total_lings)
+            && self.combat.prerequisites_ready()
+            && self.combat.open_slots().next().is_some()
+            && bank.supply_halves >= self.combat.price().supply_halves
+            && bank.minerals >= self.combat.price().minerals;
         if workers_due
+            && !can_reinforce
             && (self.combat.completed_units() > 0
                 || !self.combat.prerequisites_ready()
                 || self.combat.open_slots().next().is_none())

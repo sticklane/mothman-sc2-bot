@@ -102,6 +102,7 @@ fn fog_cells_and_reported_deaths_do_not_refresh_the_clock() {
     let mut death = world(16, &[48]);
     death.dead_units.push(1);
     history.observe(&death, &data);
+    assert_eq!(history.retained_unweighted(), 0.0);
     assert_eq!(history.last_contact_tick(), Some(8));
     assert_eq!(history.retained_weighted(), 0.0);
 
@@ -123,6 +124,7 @@ fn reentry_refreshes_a_single_contact_through_the_retention_boundary() {
     history.observe(&world(120, &[]), &data);
     assert_eq!(history.retained_weighted(), 50.0);
     assert_eq!(history.staleness_seconds(), Some(5.0));
+    assert_eq!(history.retained_unweighted(), 50.0);
     assert_eq!(history.unseen_count(), 1);
 
     history.observe(&world(232, &[48]), &data);
@@ -152,6 +154,7 @@ fn observation_distinguishes_visible_prices_from_rounded_retained_value() {
 
     history.observe(&world(12, &[48, 48]), &data);
     assert_eq!(history.retained_weighted(), 109.0);
+    assert_eq!(history.retained_unweighted(), 106.0);
     history.observe(&world(16, &[48, 48, 48]), &data);
     assert_eq!(history.retained_weighted(), 164.0);
     history.observe(&world(20, &[48]), &data);

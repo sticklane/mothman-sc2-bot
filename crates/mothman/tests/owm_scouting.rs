@@ -168,3 +168,44 @@ fn unscouted_input_does_not_assert_coverage_depletion_or_attrition() {
     army.apply_to(&mut observation);
     assert_eq!(observation.retained_weighted_army, 400.0);
 }
+
+#[test]
+fn race_identification_requires_unambiguous_live_economic_evidence() {
+    let mut data = data();
+    data.units.get_mut(&59).unwrap().race = 3;
+    for (kind, race) in [(45, 1), (104, 2), (84, 3), (48, 1)] {
+        data.units.insert(
+            kind,
+            UnitType {
+                race,
+                ..UnitType::default()
+            },
+        );
+    }
+    let seen = |tag, kind| Unit {
+        health: 10.,
+        ..unit(tag, kind, 7., 10.)
+    };
+    for (kind, expected) in [
+        (45, "Terran"),
+        (104, "Zerg"),
+        (84, "Protoss"),
+        (59, "Protoss"),
+    ] {
+        let w = world(40, [seen(1, kind)], vec![]);
+        assert_eq!(
+            format!("{:?}", OwmScouting::observed_race(&w, &data).unwrap()),
+            expected
+        );
+    }
+    let mut probe = seen(1, 84);
+    probe.hallucination = true;
+    for w in [
+        World::default(),
+        world(40, [probe, seen(2, 48)], vec![]),
+        world(40, [seen(1, 45)], vec![1]),
+        world(40, [seen(1, 45), seen(2, 59)], vec![]),
+    ] {
+        assert!(OwmScouting::observed_race(&w, &data).is_none());
+    }
+}

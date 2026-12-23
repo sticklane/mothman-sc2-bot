@@ -18,6 +18,7 @@ pub(super) struct Launch {
     pub expand: bool,
     pub neural: bool,
     pub shadow_models: bool,
+    pub reinforce_models: bool,
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub batch_waves: bool,
@@ -97,6 +98,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             expand: opts.expand,
             neural: false,
             shadow_models: false,
+            reinforce_models: false,
             cohesion: opts.cohesion,
             twelve_pool: opts.twelve_pool,
             batch_waves: opts.batch_waves,
@@ -141,11 +143,28 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         return Err("--batch-waves requires --twelve-pool".into());
     }
     let cohesion = flag("--cohesion");
-    let shadow_models = flag("--shadow-models");
-    let neural = flag("--models");
-    let expand = flag("--expand");
-    if neural && shadow_models {
-        return Err("choose either --models or --shadow-models".into());
+    let is_model_flag = |flag: &String| {
+        matches!(
+            flag.as_str(),
+            "--models" | "--shadow-models" | "--reinforce-models"
+        )
+    };
+    let mut model_flag = None;
+    if args.last().is_some_and(is_model_flag) {
+        model_flag = args.pop();
+        if args.last().is_some_and(is_model_flag) {
+            return Err("choose one of --models, --shadow-models or --reinforce-models".into());
+        }
+    }
+    let neural = model_flag.as_deref() == Some("--models");
+    let shadow_models = model_flag.as_deref() == Some("--shadow-models");
+    let reinforce_models = model_flag.as_deref() == Some("--reinforce-models");
+    if reinforce_models && !twelve_pool {
+        return Err("--reinforce-models requires --twelve-pool".into());
+    }
+    let expand = args.last().is_some_and(|s| s == "--expand");
+    if expand {
+        args.pop();
     }
     if neural && !expand {
         return Err("models require expansion policy".into());
@@ -168,7 +187,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
                 .into(),
         );
     };
@@ -201,6 +220,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         expand,
         neural,
         shadow_models,
+        reinforce_models,
         cohesion,
         twelve_pool,
         batch_waves,
@@ -223,9 +243,11 @@ mod tests {
         let args = "--GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race Protoss --caps 540 260 900 --loop-limit 1024";
         let guest = options(args);
         assert!(matches!(guest.mode, Mode::Join { start: 5100 }));
-        assert!(!guest.shadow_models);
-        let shadow_args = args.split_whitespace().chain(["--shadow-models"]);
-        assert!(parse(shadow_args.map(String::from).collect()).is_err());
+        assert!(!guest.shadow_models && !guest.reinforce_models);
+        for model_flag in ["--shadow-models", "--reinforce-models"] {
+            let model_args = args.split_whitespace().chain([model_flag]);
+            assert!(parse(model_args.map(String::from).collect()).is_err());
+        }
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
@@ -278,6 +300,33 @@ mod tests {
         for flags in ["--models --shadow-models", "--shadow-models --models"] {
             let args = format!("{base} {flags}");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
+        }
+    }
+
+    #[test]
+    fn computer_reinforce_models_requires_twelve_pool_and_is_exclusive() {
+        let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600 --gas --expand";
+        assert!(!options(&format!("{base} --twelve-pool")).reinforce_models);
+        let cfg = options(&format!("{base} --reinforce-models --twelve-pool"));
+        assert!(cfg.reinforce_models && cfg.twelve_pool);
+        assert!(!cfg.shadow_models && !cfg.neural);
+
+        let args = format!("{base} --reinforce-models");
+        let error = parse(args.split_whitespace().map(String::from).collect())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "--reinforce-models requires --twelve-pool"
+        );
+        for other in ["--models", "--shadow-models"] {
+            for flags in [
+                format!("{other} --reinforce-models"),
+                format!("--reinforce-models {other}"),
+            ] {
+                let args = format!("{base} {flags} --twelve-pool");
+                assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
+            }
         }
     }
 

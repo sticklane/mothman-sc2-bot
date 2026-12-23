@@ -79,6 +79,7 @@ def run_match(
     expand=False,
     models=None,
     shadow_models=None,
+    reinforce_models=None,
     cohesion=False,
     counterattack=False,
     detachment=False,
@@ -92,8 +93,19 @@ def run_match(
     twelve_pool=False,
     batch_waves=False,
 ):
-    if models is not None and shadow_models is not None:
-        raise ValueError("choose either --models or --shadow-models")
+    model_modes = {
+        "--models": models,
+        "--shadow-models": shadow_models,
+        "--reinforce-models": reinforce_models,
+    }
+    selected = [(flag, path) for flag, path in model_modes.items() if path is not None]
+    if len(selected) > 1:
+        raise ValueError(
+            "choose either --models, --shadow-models or --reinforce-models"
+        )
+    model_flag, model_dir = selected[0] if selected else (None, None)
+    if reinforce_models is not None and not twelve_pool:
+        raise ValueError("--reinforce-models requires --twelve-pool")
     policies = counterattack, detachment, intercept, steady
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
@@ -111,7 +123,7 @@ def run_match(
         )
     ):
         raise ValueError(
-            "12 Pool requires ZvP with gas and expansion and no cohesion or model overrides"
+            "12 Pool requires ZvP with gas and expansion and no cohesion or expansion timing override"
         )
     if steady and waves is None:
         raise ValueError("steady requires siege waves")
@@ -163,7 +175,6 @@ def run_match(
         raise ValueError(f"missing SC2 map {map_path}")
     mounts = []
     digests = None
-    model_dir = models if models is not None else shadow_models
     if model_dir is not None:
         model_dir = Path(model_dir).resolve()
         if ":" in str(model_dir):
@@ -206,8 +217,7 @@ def run_match(
         str(loop_limit),
         *(["--gas"] if gas else []),
         *(["--expand"] if expand else []),
-        *(["--models"] if models is not None else []),
-        *(["--shadow-models"] if shadow_models is not None else []),
+        *([model_flag] if model_flag is not None else []),
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
         *(["--batch-waves"] if batch_waves else []),
@@ -271,6 +281,7 @@ def run_match(
             ("expand", expand),
             ("neural", models is not None),
             ("shadow_models", shadow_models is not None),
+            ("reinforce_models", reinforce_models is not None),
             ("cohesion", cohesion),
             ("twelve_pool", twelve_pool),
             ("batch_waves", batch_waves),
@@ -278,8 +289,10 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
-        if shadow_models is not None:
+        if shadow_models is not None or reinforce_models is not None:
             expected["neural"] = False
+        if reinforce_models is not None and "shadow_models" in report:
+            raise ValueError("reinforcement report includes a shadow model flag")
         if model_dir is not None:
             if verify_models(model_dir) != digests:
                 raise ValueError("model changed during match")
@@ -308,7 +321,7 @@ def run_match(
             or (result == "Limit" and end != loop_limit)
         ):
             raise ValueError("invalid native match race, end tick or result")
-        if shadow_models is not None:
+        if shadow_models is not None or reinforce_models is not None:
             rows = report.get("strategy")
             # A terminal response can arrive on the same loop as the last
             # decision. At a fixed cutoff there is no decision on that loop.
@@ -381,6 +394,11 @@ def main():
         type=Path,
         help="Record predictions from frozen OWM and Goal Cortex weights",
     )
+    model_mode.add_argument(
+        "--reinforce-models",
+        type=Path,
+        help="Use frozen models for experimental 12 Pool reinforcement spending",
+    )
     parser.add_argument(
         "--cohesion",
         action="store_true",
@@ -422,6 +440,7 @@ def main():
             expand=args.expand,
             models=args.models,
             shadow_models=args.shadow_models,
+            reinforce_models=args.reinforce_models,
             cohesion=args.cohesion,
             twelve_pool=args.twelve_pool,
             batch_waves=args.batch_waves,

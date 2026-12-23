@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/strategy.rs",
+        "allow_replacement_delay",
+        "not (not enabled || not capped || not reinforcing || not one_short || threatened)",
+    ),
+    (
         "engagement.rs",
         "end_raid",
         "defended && not (finish || killed) && lost",

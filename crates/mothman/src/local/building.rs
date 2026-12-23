@@ -422,6 +422,19 @@ fn distance(point: (f32, f32), unit: &Unit) -> f32 {
     (point.0 - unit.x).hypot(point.1 - unit.y)
 }
 
+/// Cache once at game start, before a newly occupied line would be filtered
+/// from construction candidates. A resource line alone says nothing about
+/// occupation. The sighting history supplies that evidence.
+pub fn starting_resource_lines(world: &World, data: &UnitData) -> Vec<(f32, f32)> {
+    let Some(hall) = home_hall(world) else {
+        return Vec::new();
+    };
+    expansion_sites(hall, world, data)
+        .into_iter()
+        .filter_map(|sites| sites.first().copied())
+        .collect()
+}
+
 // Fogged neutral fields still identify resource locations. Choose the
 // separate lines with plausible footprints. SC2 checks buildability
 // before the ledger reserves an order.
@@ -679,6 +692,18 @@ mod tests {
             }
         }
         let sites = expansion_sites(&hall, &w, &data);
+        w.allies.insert(
+            90,
+            Unit {
+                tag: 90,
+                kind: 18,
+                progress: 1.,
+                health: 1500.,
+                ..hall.clone()
+            },
+        );
+        let pads = starting_resource_lines(&w, &data);
+        assert_eq!(pads, vec![sites[0][0]]);
         assert!(!sites.is_empty());
         assert!(
             sites

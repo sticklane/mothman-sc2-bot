@@ -218,6 +218,60 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected strategy"):
                 run_match(*self.arguments())
 
+    def test_reinforce_models_require_explicit_twelve_pool_and_complete_trace(self):
+        args = list(self.arguments())
+        args[2], args[5] = "Zerg", "Protoss"
+        options = {
+            "gas": True,
+            "expand": True,
+            "twelve_pool": True,
+            "reinforce_models": self.arena,
+        }
+        rows = [{"tick": tick} for tick in range(0, 256, 4)]
+        settings = {
+            "requested": "Zerg",
+            "opponent": "Protoss",
+            "gas": True,
+            "expand": True,
+            "twelve_pool": True,
+            "neural": False,
+            "reinforce_models": True,
+            "strategy": rows,
+        }
+        with (
+            patch(
+                "native_match.verify_models", return_value={"owm.bin": "one"}
+            ) as verify,
+            patch(
+                "native_match.subprocess.run", return_value=self.response(**settings)
+            ) as launch,
+        ):
+            report = run_match(*args, **options)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(report["model_sha256"], verify.return_value)
+            command = launch.call_args.args[0]
+            self.assertEqual(
+                command[-4:],
+                ["--gas", "--expand", "--reinforce-models", "--twelve-pool"],
+            )
+            for name in ("neural.bin", "owm.bin"):
+                self.assertIn(f"{self.arena / name}:/{name}:ro", command)
+            with self.assertRaisesRegex(ValueError, "requires --twelve-pool"):
+                run_match(*args, **(options | {"twelve_pool": False}))
+            for flag in ("models", "shadow_models"):
+                with self.assertRaisesRegex(ValueError, "choose either"):
+                    run_match(*args, **options, **{flag: self.arena})
+            self.assertEqual(launch.call_count, 1)
+            for invalid, reason in (
+                ({"reinforce_models": False}, "settings"),
+                ({"neural": True}, "settings"),
+                ({"shadow_models": False}, "shadow model flag"),
+                ({"strategy": rows[:-1]}, "strategy trace"),
+            ):
+                launch.return_value = self.response(**(settings | invalid))
+                with self.assertRaisesRegex(ValueError, reason):
+                    run_match(*args, **options)
+
     def test_delayed_study_settings(self):
         with patch(
             "native_match.subprocess.run",
@@ -364,6 +418,15 @@ class NativeMatch(unittest.TestCase):
             main()
         self.assertEqual(run.call_args.args[:8], self.arguments())
         self.assertEqual(run.call_args.kwargs["shadow_models"], self.arena)
+        with (
+            patch.object(
+                sys, "argv", argv[:-2] + ["--reinforce-models", str(self.arena)]
+            ),
+            patch("native_match.run_match", return_value=self.expected) as run,
+            patch("builtins.print"),
+        ):
+            main()
+        self.assertEqual(run.call_args.kwargs["reinforce_models"], self.arena)
 
     def test_replay_capture_is_mounted_privately_and_published(self):
         output = self.arena / "result.SC2Replay"

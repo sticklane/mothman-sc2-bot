@@ -153,6 +153,7 @@ pub fn play(
         expand,
         neural,
         shadow_models,
+        reinforce_models,
         cohesion,
         study_start,
         counterattack,
@@ -188,7 +189,9 @@ pub fn play(
     operations.batch_waves(batch_waves);
     operations.recall = recall;
     operations.reserve = reserve;
-    let mut observer = shadow_models.then(strategy::Predictor::load).transpose()?;
+    let mut observer = (shadow_models || reinforce_models)
+        .then(strategy::Predictor::load)
+        .transpose()?;
     let mut strategy_rows = Vec::new();
     let mut planner = natural::Planner::new(neural)?;
     let mut starting_base = None;
@@ -329,13 +332,16 @@ pub fn play(
         }
         let mut ledger = frame.ledger(&world);
         if let Some(observer) = &mut observer {
-            strategy_rows.push(observer.snapshot(
+            let decision = observer.snapshot(
                 &world,
                 &data,
                 &frame,
                 ledger.available(),
                 occupancy.hidden,
-            ));
+                reinforce_models,
+            );
+            frame.prefer_army = decision.prefer_army;
+            strategy_rows.push(decision.row);
         }
         let build_natural = expand
             && stats.expansion_complete.is_none()
@@ -480,8 +486,12 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     mode.annotate(&mut report);
-    if shadow_models {
-        report["shadow_models"] = json!(true);
+    if shadow_models || reinforce_models {
+        report[if shadow_models {
+            "shadow_models"
+        } else {
+            "reinforce_models"
+        }] = json!(true);
         report["strategy"] = serde_json::Value::Array(strategy_rows);
     }
     if intercept {

@@ -73,6 +73,8 @@ pub struct Unit {
     pub buffs: Vec<u32>,
     pub mineral_contents: i32,
     pub vespene_contents: i32,
+    pub assigned_harvesters: i32,
+    pub ideal_harvesters: i32,
     pub orders: Vec<Order>,
 }
 
@@ -337,6 +339,8 @@ impl Unit {
             buffs: unit.buffs,
             mineral_contents: unit.mineral_contents,
             vespene_contents: unit.vespene_contents,
+            assigned_harvesters: unit.assigned_harvesters,
+            ideal_harvesters: unit.ideal_harvesters,
             orders: unit
                 .orders
                 .into_iter()
@@ -359,6 +363,7 @@ impl Unit {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnitType {
+    pub race: i32,
     pub mineral_cost: u32,
     pub vespene_cost: u32,
     pub ground_range: f32,
@@ -429,6 +434,7 @@ impl UnitData {
             .into_iter()
             .map(|unit| {
                 let mut entry = UnitType {
+                    race: unit.race,
                     mineral_cost: unit.mineral_cost,
                     vespene_cost: unit.vespene_cost,
                     food_required: unit.food_required,

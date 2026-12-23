@@ -203,6 +203,10 @@ pub(super) struct Unit {
     pub orders: Vec<Order>,
     #[prost(uint32, repeated, packed = "false", tag = "27")]
     pub buffs: Vec<u32>,
+    #[prost(int32, tag = "28")]
+    pub assigned_harvesters: i32,
+    #[prost(int32, tag = "29")]
+    pub ideal_harvesters: i32,
     #[prost(float, tag = "30")]
     pub cooldown: f32,
     #[prost(bool, tag = "35")]
@@ -283,6 +287,8 @@ pub(super) struct UnitType {
     pub food_required: f32,
     #[prost(uint32, tag = "15")]
     pub ability: u32,
+    #[prost(int32, tag = "16")]
+    pub race: i32,
     #[prost(float, tag = "18")]
     pub food_provided: f32,
     #[prost(bool, tag = "19")]

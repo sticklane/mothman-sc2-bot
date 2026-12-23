@@ -1,8 +1,9 @@
 //! Shared player-vision inference for native openings and match play.
+use super::income::Income;
 use crate::{
     economy::{Resources, WorkerRace},
     features::*,
-    neural::{GoalActivations, GoalCortex, goal_flow},
+    neural::{GoalActivations, GoalCortex, goal_flow, goal_flow_with_drain},
     owm::{OwmContactHistory, OwmObservation, OwmPrediction, OwmScouting, OwmStateNet},
     world::{CategoryScore, UnitData, World},
 };
@@ -11,6 +12,13 @@ use std::{error::Error, fs::File, io::Read};
 pub struct Models {
     goal: GoalCortex,
     opponent: OwmStateNet,
+}
+
+/// Macro inputs after resolving any opening transition.
+#[derive(Clone, Copy, Debug)]
+pub struct Governor {
+    pub income: Income,
+    pub cheese_remaining: f64,
 }
 
 pub struct Context<'a> {
@@ -22,11 +30,14 @@ pub struct Context<'a> {
     pub ideal_workers: Option<f64>,
     pub primary_slots: PrimarySlots,
     pub bank: Resources,
+    pub governor: Option<Governor>,
+    pub enemy_race: Race,
 }
 
 pub struct Inference {
     pub obs: OwmObservation,
     pub prediction: OwmPrediction,
+    pub believed_army: f64,
     pub features: [f64; 28],
     pub goals: GoalActivations,
     pub flow: [f64; 6],
@@ -136,7 +147,7 @@ impl Models {
         let mut obs = OwmObservation {
             game_loop: w.tick,
             our_race: race,
-            enemy_race: Race::Unknown,
+            enemy_race: ctx.enemy_race,
             our_workers: c.workers.into(),
             our_bases: c.bases.into(),
             our_weighted_army: c.friendly_value,
@@ -167,6 +178,16 @@ impl Models {
         ctx.scouting.apply_to(&mut obs);
         ctx.contacts.apply_to(&mut obs);
         let prediction = self.opponent.predict_observation(&obs);
+        let income = ctx.governor.map(|g| g.income);
+        // Preserve the raw head for calibration. The observer can test a
+        // memory floor without adding visible units to an inclusive total.
+        let believed_army = if ctx.governor.is_some() {
+            prediction
+                .army_unweighted_p50
+                .max(ctx.contacts.retained_unweighted())
+        } else {
+            prediction.army_unweighted_p50
+        };
         let features = goal_features(
             w,
             GoalBank::Spendable(ctx.bank),
@@ -176,28 +197,34 @@ impl Models {
                     workers: c.workers.into(),
                     ready_bases: c.bases.into(),
                     ready_geysers: ctx.ready_geysers.into(),
-                    our_bases: c.bases.into(),
+                    our_bases: income.map_or(c.bases, |i| i.total_bases).into(),
                     ideal_workers: ctx.ideal_workers,
-                    minerals_per_second: None,
-                    gas_per_second: None,
-                    facility_drain: FacilityDrain::NeutralPrior,
-                    gas_drain_ratio: None,
+                    minerals_per_second: income.map(|i| i.minerals),
+                    gas_per_second: income.map(|i| i.gas),
+                    facility_drain: income.map_or(FacilityDrain::NeutralPrior, |i| {
+                        FacilityDrain::ResourcesPerSecond(i.facility_drain)
+                    }),
+                    gas_drain_ratio: income.map(|i| i.gas_ratio),
                     primary_slots: ctx.primary_slots,
                     patch_depletion_urgency: 0.,
-                    missing_addon_fraction: 0.,
-                    cheese_window_remaining: 0.,
+                    missing_addon_fraction: income.map_or(0., |i| i.missing_addon_fraction),
+                    cheese_window_remaining: ctx.governor.map_or(0., |g| g.cheese_remaining),
                     t2_ready: 0.,
                     t3_ready: 0.,
                 },
                 belief: GoalBelief {
-                    enemy_estimated_bases: prediction.bases,
+                    enemy_estimated_bases: if income.is_some() {
+                        prediction.bases.max(1.).max(obs.confirmed_enemy_bases)
+                    } else {
+                        prediction.bases
+                    },
                     upgrades: UpgradeEvidence::Unknown,
                     enemy_air_share: 0.,
                     enemy_capital_air_count: None,
                     requires_anti_air: false,
                     enemy_splash_share: None,
                     visible_enemy_value: obs.visible_unweighted_army,
-                    believed_enemy_value: Some(prediction.army_unweighted_p50),
+                    believed_enemy_value: Some(believed_army),
                     enemy_army_wiped: false,
                     home_enemy_value: c.home_enemy_value,
                     imminent_enemy_supply: c.home_enemy_supply,
@@ -217,10 +244,14 @@ impl Models {
             },
         );
         let goals = self.goal.evaluate_normalized(&features);
-        let flow = goal_flow(&goals, &features);
+        let flow = match income {
+            Some(i) => goal_flow_with_drain(&goals, &features, i.gas_ratio, i.mineral_ratio),
+            None => goal_flow(&goals, &features),
+        };
         Inference {
             obs,
             prediction,
+            believed_army,
             features,
             goals,
             flow,

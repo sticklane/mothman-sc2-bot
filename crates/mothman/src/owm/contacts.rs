@@ -79,6 +79,15 @@ impl OwmContactHistory {
         minerals as f64 + (1.5 * gas as f64).round_ties_even()
     }
 
+    /// Goal features use minerals plus gas. Preserve one entry per contact,
+    /// including visible units, until a death or memory expiry removes it.
+    pub fn retained_unweighted(&self) -> f64 {
+        self.retained
+            .values()
+            .map(|u| u64::from(u.minerals) + u64::from(u.gas))
+            .sum::<u64>() as f64
+    }
+
     /// Count remembered combat tags absent from this observation. Price
     /// differences alone cannot identify missing enemies.
     pub fn unseen_count(&self) -> usize {

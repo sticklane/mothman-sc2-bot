@@ -109,7 +109,8 @@ impl Planner {
             if !income.is_finite() || income < self.previous_income {
                 return Err("invalid cumulative mineral income");
             }
-            let inference = models.evaluate(world, data, frame, bank, hidden, &c);
+            let (net, context, _) = models.prepare(world, data, frame, bank, hidden, &c);
+            let inference = net.evaluate(&context, &c);
             let share = inference.flow[1];
             if !(0.0..=1.0).contains(&share) {
                 return Err("invalid expansion allocation");
