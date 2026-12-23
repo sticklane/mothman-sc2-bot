@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Serialize)]
 pub(super) struct FirstArmy {
     pub(super) kind: u32,
-    count: u32,
+    pub(super) count: u32,
     minerals: u32,
     pub(super) supply_halves: u32,
     pub(super) producer: Option<u64>,

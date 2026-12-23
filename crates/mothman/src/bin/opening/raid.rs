@@ -29,8 +29,10 @@ pub struct Raid {
     pub support_commands: u32,
     pub minimum_worker_clearance: Option<f32>,
     workers_at_start: BTreeSet<u64>,
+    workers_completed: BTreeSet<u64>,
     workers_visible_at_end: usize,
     worker_deaths: BTreeMap<u64, u32>,
+    guards_at_start: BTreeSet<u64>,
     guards_completed: BTreeSet<u64>,
     guards_visible_at_end: usize,
     guard_deaths: BTreeMap<u64, u32>,
@@ -77,18 +79,20 @@ impl Raid {
         let workers: Vec<_> = world
             .allies
             .values()
-            .filter(|u| completed(u, worker))
+            .filter(|u| completed(u, worker) && !world.dead_units.contains(&u.tag))
             .collect();
         let (x, y) =
             mineral_line(world, &workers).ok_or("no original workers near visible minerals")?;
         let guards: Vec<_> = world
             .allies
             .values()
-            .filter(|u| completed(u, combat))
+            .filter(|u| completed(u, combat) && !world.dead_units.contains(&u.tag))
             .collect();
         if guards.is_empty() {
             return Err("raid needs at least one completed combat unit");
         }
+        let workers_at_start: BTreeSet<_> = workers.iter().map(|u| u.tag).collect();
+        let guards_at_start: BTreeSet<_> = guards.iter().map(|u| u.tag).collect();
         let spawn = Spawn {
             kind: raider_kind,
             owner: ENEMY_PLAYER,
@@ -103,10 +107,12 @@ impl Raid {
                 commands: 0,
                 support_commands: 0,
                 minimum_worker_clearance: None,
-                workers_at_start: workers.iter().map(|u| u.tag).collect(),
+                workers_completed: workers_at_start.clone(),
+                workers_at_start,
                 workers_visible_at_end: workers.len(),
                 worker_deaths: BTreeMap::new(),
-                guards_completed: guards.iter().map(|u| u.tag).collect(),
+                guards_completed: guards_at_start.clone(),
+                guards_at_start,
                 guards_visible_at_end: guards.len(),
                 guard_deaths: BTreeMap::new(),
                 requested_raiders: number,
@@ -232,6 +238,18 @@ impl Raid {
         best.map(|(_, point)| point)
     }
 
+    pub fn worker_losses(&self) -> u32 {
+        self.worker_deaths.len() as u32
+    }
+
+    /// Includes reinforcements that later went missing or died.
+    pub fn new_workers(&self) -> Vec<u64> {
+        self.workers_completed
+            .difference(&self.workers_at_start)
+            .copied()
+            .collect()
+    }
+
     pub fn guards(&self, world: &World) -> Vec<u64> {
         let mut guards: Vec<_> = world
             .allies
@@ -253,6 +271,17 @@ impl Raid {
         }
         let first_after_spawn = self.last_tick == self.started_tick;
         self.last_tick = world.tick;
+        let workers: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                completed(u, self.worker_kind)
+                    && !world.dead_units.contains(&u.tag)
+                    && !self.worker_deaths.contains_key(&u.tag)
+            })
+            .collect();
+        self.workers_completed.extend(workers.iter().map(|u| u.tag));
+        self.workers_visible_at_end = workers.len();
         let guards = self.guards(world);
         self.guards_completed.extend(guards.iter().copied());
         self.guards_visible_at_end = guards.len();
@@ -289,12 +318,8 @@ impl Raid {
             self.minimum_worker_clearance = visible_raiders
                 .iter()
                 .flat_map(|raider| {
-                    world
-                        .allies
-                        .values()
-                        .filter(|u| {
-                            completed(u, self.worker_kind) && !world.dead_units.contains(&u.tag)
-                        })
+                    workers
+                        .iter()
                         .map(move |worker| distance(raider, worker) - raider.radius - worker.radius)
                 })
                 .filter(|clearance| clearance.is_finite())
@@ -337,16 +362,11 @@ impl Raid {
             world.tick,
             unit_samples(guards.iter().map(|tag| &world.allies[tag])),
             unit_samples(visible_raiders),
-            unit_samples(
-                world
-                    .allies
-                    .values()
-                    .filter(|u| completed(u, self.worker_kind)),
-            ),
+            unit_samples(workers),
         ));
 
         for &tag in &world.dead_units {
-            if self.workers_at_start.contains(&tag) {
+            if self.workers_completed.contains(&tag) {
                 self.worker_deaths.entry(tag).or_insert(world.tick);
             }
             if self.guards_completed.contains(&tag) {
@@ -356,14 +376,6 @@ impl Raid {
                 self.known_raider_kills.entry(tag).or_insert(world.tick);
             }
         }
-        self.workers_visible_at_end = self
-            .workers_at_start
-            .iter()
-            .filter(|tag| {
-                world.allies.get(tag).is_some_and(|u| u.health > 0.0)
-                    && !self.worker_deaths.contains_key(tag)
-            })
-            .count();
     }
 
     pub fn record(&mut self, tick: u32, batch: &Batch) {
@@ -646,6 +658,73 @@ mod tests {
         assert_eq!(raid.known_raider_kills, BTreeMap::from([(20, 92)]));
         assert_eq!(raid.contact_frames, 1);
     }
+    #[test]
+    fn counts_completed_reinforcements_and_only_confirms_explicit_deaths() {
+        let mut world = opening();
+        let (mut raid, _) = Raid::start(&world, 45, 48, 49, 1).unwrap();
+        world.tick = 84;
+        world.allies.insert(6, unit(6, 45, 10.0));
+        world.allies.insert(
+            7,
+            Unit {
+                progress: 0.9,
+                ..unit(7, 45, 10.0)
+            },
+        );
+        world.allies.get_mut(&5).unwrap().progress = 1.0;
+        raid.observe(&world);
+        assert_eq!(raid.workers_at_start, BTreeSet::from([1, 2, 3]));
+        assert_eq!(raid.workers_completed, BTreeSet::from([1, 2, 3, 6]));
+        assert_eq!(raid.workers_visible_at_end, 4);
+        assert_eq!(raid.guards_at_start, BTreeSet::from([4]));
+        assert_eq!(raid.guards_completed, BTreeSet::from([4, 5]));
+        assert_eq!(raid.guards_visible_at_end, 2);
+        let sample = raid.samples.last().unwrap();
+        assert_eq!(sample.1.iter().map(|u| u.0).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(
+            sample.3.iter().map(|u| u.0).collect::<Vec<_>>(),
+            [1, 2, 3, 6]
+        );
+
+        world.tick = 88;
+        world.allies.remove(&6);
+        world.allies.remove(&5);
+        world.allies.remove(&7);
+        raid.observe(&world);
+        assert_eq!(raid.workers_visible_at_end, 3);
+        assert_eq!(raid.guards_visible_at_end, 1);
+        assert!(raid.worker_deaths.is_empty());
+        assert!(raid.guard_deaths.is_empty());
+
+        world.tick = 92;
+        world.allies.insert(6, unit(6, 45, 10.0));
+        world.allies.insert(5, unit(5, 48, 10.0));
+        raid.observe(&world);
+        assert_eq!(raid.workers_visible_at_end, 4);
+        assert_eq!(raid.guards_visible_at_end, 2);
+
+        world.tick = 96;
+        world.dead_units = vec![1, 5, 6, 7];
+        raid.observe(&world);
+        assert_eq!(raid.worker_deaths, BTreeMap::from([(1, 96), (6, 96)]));
+        assert_eq!(raid.worker_losses(), 2);
+        assert_eq!(raid.new_workers(), [6]);
+        assert_eq!(raid.guard_deaths, BTreeMap::from([(5, 96)]));
+        assert_eq!(raid.workers_visible_at_end, 2);
+        assert_eq!(raid.guards_visible_at_end, 1);
+
+        world.tick = 100;
+        world.dead_units.clear();
+        raid.observe(&world);
+        let report = serde_json::to_value(&raid).unwrap();
+        assert_eq!(report["workers_at_start"], serde_json::json!([1, 2, 3]));
+        assert_eq!(report["workers_completed"], serde_json::json!([1, 2, 3, 6]));
+        assert_eq!(report["workers_visible_at_end"], 2);
+        assert_eq!(report["guards_at_start"], serde_json::json!([4]));
+        assert_eq!(report["guards_completed"], serde_json::json!([4, 5]));
+        assert_eq!(report["guards_visible_at_end"], 1);
+    }
+
     #[test]
     fn samples_visible_threats_and_routes_worker_commands_separately() {
         use mothman::{

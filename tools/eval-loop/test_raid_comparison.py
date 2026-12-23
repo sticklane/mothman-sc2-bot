@@ -316,3 +316,75 @@ class RaidComparison(unittest.TestCase):
         del after["raid"]["samples"]
         with self.assertRaisesRegex(ValueError, "initial raid samples"):
             compare(before, after)
+
+    def test_extended_raids_pair_actual_outcomes_even_if_production_fails(self):
+        def extended(policy):
+            result = report(policy)
+            result["end_tick"] = 3744
+            result["mining_disruption"].update(end_tick=3744)
+            result["mining_disruption"]["worker_loops"]["gathering"] = 1344
+            result["raid"].update(
+                workers_completed=[2],
+                guards_at_start=[7],
+                workers_visible_at_end=1,
+                guards_visible_at_end=1,
+            )
+            result["raid_production"] = {
+                "target_workers": 2,
+                "target_guards": 1,
+                "worker_orders": 0,
+                "worker_tags": [],
+                "army": {
+                    "kind": 73,
+                    "count": 1,
+                    "completed_tags": [],
+                    "accepted": None,
+                    "completed": None,
+                },
+            }
+            return result
+
+        before, after = extended("defend"), extended("assist")
+        after["raid_production"].update(
+            worker_tags=[3, 4],
+            worker_orders=2,
+            worker_receipts=[[2500, 1], [3104, 1]],
+            worker_deaths=1,
+        )
+        after["raid_production"]["army"].update(
+            completed_tags=[8], accepted=2500, completed=2900
+        )
+        after["raid"].update(
+            workers_completed=[2, 3, 4],
+            guards_completed=[7, 8],
+            support_commands=1,
+            support_orders=[[3000, 23, [3], 10, False]],
+            worker_deaths={"2": 3100},
+            guard_deaths={"8": 3200},
+            workers_visible_at_end=2,
+            guards_visible_at_end=1,
+        )
+        result = compare(before, after)
+        self.assertEqual(result["defend"]["production_completed"], 0)
+        self.assertEqual(result["assist"]["production_completed"], 1)
+        self.assertEqual(result["assist"]["new_guards_completed"], 1)
+        self.assertEqual(result["assist"]["guards_remaining"], 1)
+        self.assertEqual(result["assist_minus_defend"]["post_raid_worker_orders"], 2)
+        self.assertEqual(result["assist_minus_defend"]["workers_lost"], 1)
+
+        after["raid_production"]["worker_receipts"].pop()
+        with self.assertRaisesRegex(ValueError, "worker receipts"):
+            compare(before, after)
+        self.assertEqual(result["assist"]["initial_workers_lost"], 1)
+        self.assertEqual(result["assist"]["reinforcements_lost"], 1)
+        self.assertEqual(result["assist"]["loops_to_reinforcement"], 500)
+        self.assertEqual(result["defend"]["worker_shortfall"], 1)
+        after["raid_production"]["worker_receipts"].append([2504, 1])
+        with self.assertRaisesRegex(ValueError, "before confirmed losses"):
+            compare(before, after)
+        after["raid_production"]["worker_receipts"][-1][0] = 3104
+        after["raid_production"]["target_workers"] = 3
+        with self.assertRaisesRegex(ValueError, "production targets"):
+            compare(before, after)
+        with self.assertRaisesRegex(ValueError, "production targets"):
+            compare(report("defend"), after)

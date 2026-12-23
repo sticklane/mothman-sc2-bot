@@ -47,6 +47,8 @@ pub struct Checkpoint {
     pub army: FirstArmy,
     pub worker_accepted: Option<u32>,
     worker_tags: BTreeSet<u64>,
+    pub worker_losses: u32,
+    pub worker_receipts: Vec<(u32, u32)>,
 }
 
 fn workers(world: &World, worker: u32) -> impl Iterator<Item = u64> + '_ {
@@ -116,6 +118,12 @@ impl Frame {
             [],
         )
     }
+}
+
+/// Confirmed casualties and consumed builders have already been removed
+/// from expected. Do not order a replacement for a delayed observation.
+pub fn request_workers(expected: u32, observed: u32, target: u32) -> bool {
+    observed >= expected && observed < target
 }
 
 impl BuildOrder {
@@ -197,6 +205,8 @@ impl BuildOrder {
             supply: std::mem::replace(&mut self.supply, next).ok_or("missing first supply")?,
             worker_accepted: None,
             worker_tags: tags,
+            worker_losses: 0,
+            worker_receipts: Vec::new(),
         });
         self.target += 1;
         Ok(())
@@ -214,7 +224,11 @@ impl BuildOrder {
     }
 
     fn expected_workers(&self) -> u32 {
-        self.start + self.workers_accepted - self.consumed()
+        // A confirmed casualty reopens one production slot. A missing
+        // worker, including one in transit, still counts toward demand.
+        self.start + self.workers_accepted
+            - self.consumed()
+            - self.checkpoint.as_ref().map_or(0, |c| c.worker_losses)
     }
 
     pub fn finished(&self, workers: u32) -> bool {
@@ -233,10 +247,10 @@ impl BuildOrder {
     pub fn charged(&self) -> u32 {
         self.workers_accepted
             + 2 * u32::from(self.checkpoint.is_some())
-            + u32::from(self.supply.is_some())
+            + u32::from(self.supply.as_ref().is_some_and(|s| s.accepted.is_some()))
             + u32::from(self.first.is_some())
             + u32::from(self.pool.is_some())
-            + u32::from(self.army.is_some())
+            + u32::from(self.army.as_ref().is_some_and(|a| a.accepted.is_some()))
             + self.mining.accepted.len() as u32
     }
 
@@ -353,12 +367,14 @@ impl BuildOrder {
                 ledger,
                 WorkerPlan {
                     target: self.target,
-                    priority: if frame.workers.workers_including_orders() < ordered
-                        || ordered >= self.target
-                    {
-                        WorkerPriority::Paused
-                    } else {
+                    priority: if request_workers(
+                        ordered,
+                        frame.workers.workers_including_orders(),
+                        self.target,
+                    ) {
                         WorkerPriority::Normal
+                    } else {
+                        WorkerPriority::Paused
                     },
                     home_under_attack: false,
                     below_army_safety_floor: false,
@@ -381,10 +397,12 @@ impl BuildOrder {
         match admission {
             Admission::Workers(count) => {
                 if let Some(ref mut checkpoint) = self.checkpoint {
-                    if count != 1 || checkpoint.worker_accepted.is_some() {
-                        return Err("duplicate second worker order");
+                    let already = self.workers_accepted - checkpoint.orders;
+                    if count == 0 || already + count > 1 + checkpoint.worker_losses {
+                        return Err("worker orders exceed growth and confirmed losses");
                     }
-                    checkpoint.worker_accepted = Some(tick);
+                    checkpoint.worker_accepted.get_or_insert(tick);
+                    checkpoint.worker_receipts.push((tick, count));
                 }
                 self.workers_accepted += count;
                 self.issued.get_or_insert(tick);
@@ -419,5 +437,22 @@ impl BuildOrder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_confirmed_loss_releases_the_worker_reservation() {
+        // A worker disappears, then its death arrives. The replacement is
+        // accepted one observation before it becomes visible in production.
+        assert!(!request_workers(23, 22, 23));
+        assert!(request_workers(22, 22, 23));
+        assert!(!request_workers(23, 22, 23));
+        assert!(!request_workers(23, 23, 23));
+        assert!(!request_workers(22, 23, 23));
+        assert!(request_workers(19, 20, 23));
     }
 }

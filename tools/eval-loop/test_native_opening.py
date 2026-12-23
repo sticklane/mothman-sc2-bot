@@ -220,7 +220,6 @@ class SecondArmyLauncher(unittest.TestCase):
         args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
         with patch("native_opening.subprocess.run") as run:
             for options in (
-                {"raid": [49, 1]},
                 {"observe_until": 400},
                 {"fronts": 1},
                 {"site": 1},
@@ -237,3 +236,24 @@ class SecondArmyLauncher(unittest.TestCase):
                 ):
                     run_opening(*args, second_army=True, **options)
             run.assert_not_called()
+
+    def test_second_army_forwards_extended_raid_for_all_policies(self):
+        import sys
+
+        args = (Path(sys.executable), Path(__file__), "Terran", 456, [60, 30, 40], 90)
+        with patch(
+            "native_opening.subprocess.run", return_value=SimpleNamespace(stdout="{}")
+        ) as run:
+            for policy in ("assist", "defend", "passive"):
+                run_opening(
+                    *args, second_army=True, raid=[49, 1], policy=policy, approach=True
+                )
+                command = run.call_args.args[0]
+                self.assertIn("--second-army", command)
+                self.assertIn("--recover-workers", command)
+                self.assertEqual(
+                    command[command.index("--raid") + 1 :][:2], ["49", "1"]
+                )
+                self.assertIn("--approach", command)
+                if policy != "defend":
+                    self.assertEqual(command[-2:], ["--policy", policy])

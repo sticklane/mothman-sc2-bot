@@ -87,19 +87,18 @@ def run_opening(
 ):
     if second_army:
         if (
-            raid is not None
-            or observe_until
+            observe_until
             or fronts
             or site is not None
             or active is not None
             or formation is not None
             or study is not None
-            or policy != "defend"
+            or (raid is None and policy != "defend")
             or gap != 4
             or tuple(forces) != (2, 3)
         ):
             raise ValueError(
-                "second army requires a normal opening without a raid or observation horizon"
+                "second army excludes custom encounters and observation horizons"
             )
         first_army = True
         recover_workers = True
@@ -266,7 +265,7 @@ def main():
         type=int,
         nargs=2,
         metavar=("UNIT_TYPE", "COUNT"),
-        help="Run 448 loops of mineral-line defense after the first army, with --policy defend, passive or assist",
+        help="Run a mineral-line raid after the first army (448 loops, or 1344 with --second-army)",
     )
     parser.add_argument(
         "--approach", action="store_true", help="Start the raid at an approach point"

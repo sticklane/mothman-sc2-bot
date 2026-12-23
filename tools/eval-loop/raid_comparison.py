@@ -1,8 +1,9 @@
-"""Compare a real opening's player-visible mineral-line defense to passive SC2."""
+"""Compare matched mineral-line defenses with or without continued production."""
 
 import argparse
 import json
 import math
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -22,7 +23,10 @@ def support_count(report, tick, raiders):
     ):
         raise ValueError("unverified support command count or trace")
 
-    workers = set(raid["workers_at_start"])
+    worker_key = (
+        "workers_completed" if "raid_production" in report else "workers_at_start"
+    )
+    workers = set(raid[worker_key])
     guards = set(raid["guards_completed"])
     previous = tick
     for order in orders:
@@ -67,6 +71,162 @@ def initial_samples(report):
     return samples[:2]
 
 
+def tags(value):
+    if (
+        not isinstance(value, list)
+        or any(type(tag) is not int or tag <= 0 for tag in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError("malformed completed unit roster")
+    return set(value)
+
+
+def production_outcomes(report):
+    raid, production = report["raid"], report["raid_production"]
+    army = production["army"]
+    workers, guards = tags(raid["workers_completed"]), tags(raid["guards_completed"])
+    initial_workers = tags(raid["workers_at_start"])
+    initial_guards = tags(raid["guards_at_start"])
+    new_workers, new_guards = (
+        tags(production["worker_tags"]),
+        tags(army["completed_tags"]),
+    )
+    target_workers, target_guards = production_targets(report)
+    worker_orders = production["worker_orders"]
+    start, end = raid["started_tick"], report["end_tick"]
+    accepted, completed = army["accepted"], army["completed"]
+    if (
+        not initial_guards
+        or target_workers != len(initial_workers) + 1
+        or target_guards != army["count"]
+        or len(new_guards) > target_guards
+        or army["kind"] != report["first_army"]["kind"]
+        or (len(new_guards) == target_guards) != (completed is not None)
+        or initial_workers | new_workers != workers
+        or initial_guards | new_guards != guards
+        or initial_workers & new_workers
+        or initial_guards & new_guards
+        or workers & guards
+        or type(worker_orders) is not int
+        or worker_orders < len(new_workers)
+        or (
+            "worker_deaths" in production
+            and (
+                type(production["worker_deaths"]) is not int
+                or production["worker_deaths"] != len(raid["worker_deaths"])
+            )
+        )
+        or type(army["count"]) is not int
+        or army["count"] < 1
+        or type(army["kind"]) is not int
+        or army["kind"] < 1
+        or any(
+            type(t) is not int or not start <= t <= end
+            for t in (accepted, completed)
+            if t is not None
+        )
+        or (new_guards and accepted is None)
+        or (
+            completed is not None
+            and (
+                accepted is None
+                or accepted > completed
+                or len(new_guards) < target_guards
+            )
+        )
+    ):
+        raise ValueError("unverified raid production or completed unit rosters")
+    if worker_orders or "worker_receipts" in production:
+        receipts = production.get("worker_receipts")
+        if (
+            not isinstance(receipts, list)
+            or any(
+                not isinstance(row, list)
+                or len(row) != 2
+                or type(row[0]) is not int
+                or not start <= row[0] < end
+                or (row[0] - start) % 4
+                or type(row[1]) is not int
+                or row[1] <= 0
+                for row in receipts
+            )
+            or sum(row[1] for row in receipts) != worker_orders
+        ):
+            raise ValueError("unverified post-raid worker receipts")
+        if any(a[0] > b[0] for a, b in pairwise(receipts)):
+            raise ValueError("unordered post-raid worker receipts")
+        losses = list(raid["worker_deaths"].values())
+        if any(
+            type(t) is not int or not start < t <= end or (t - start) % 4
+            for t in losses
+        ):
+            raise ValueError("invalid worker casualty time")
+        # An order cannot retroactively replace a worker who was still
+        # alive when the command went out.
+        ordered = len(initial_workers)
+        for tick, count in receipts:
+            ordered += count
+            if ordered > target_workers + sum(death <= tick for death in losses):
+                raise ValueError(
+                    "worker receipts exceed demand before confirmed losses"
+                )
+    counts = {}
+    for name, roster in (("workers", workers), ("guards", guards)):
+        deaths = raid["worker_deaths" if name == "workers" else "guard_deaths"]
+        unconfirmed = len(roster - set(map(int, deaths)))
+        visible = raid.get(f"{name}_visible_at_end")
+        if visible is not None and (
+            type(visible) is not int or not 0 <= visible <= unconfirmed
+        ):
+            raise ValueError(f"unverified remaining {name}")
+        counts[f"{name}_remaining"] = visible
+    supply = production.get("supply")
+    supply_tick = supply["completed"] if supply is not None else None
+    if supply_tick is not None and (
+        type(supply_tick) is not int or not start <= supply_tick <= end
+    ):
+        raise ValueError("unverified raid supply completion")
+    remaining = counts["workers_remaining"]
+    return {
+        **counts,
+        "worker_shortfall": max(0, target_workers - remaining)
+        if remaining is not None
+        else None,
+        "initial_workers_lost": len(
+            initial_workers & set(map(int, raid["worker_deaths"]))
+        ),
+        "reinforcements_lost": len(new_guards & set(map(int, raid["guard_deaths"]))),
+        "loops_to_reinforcement": completed - start if completed is not None else None,
+        "production_completed": (
+            int(
+                remaining >= target_workers
+                and len(new_guards) >= target_guards
+                and (supply is None or supply_tick is not None)
+            )
+            if remaining is not None
+            else None
+        ),
+        "supply_production_completed": int(supply_tick is not None)
+        if supply is not None
+        else None,
+        "post_raid_worker_orders": worker_orders,
+        "new_workers_completed": len(new_workers),
+        "new_guards_completed": len(new_guards),
+        "army_order_accepted": int(accepted is not None),
+        "army_production_completed": int(completed is not None),
+    }
+
+
+def production_targets(report):
+    if "raid_production" not in report:
+        return None
+    production = report["raid_production"]
+    targets = production["target_workers"], production["target_guards"]
+    if any(type(n) is not int or n <= 0 for n in targets):
+        raise ValueError("invalid raid production targets")
+    return targets
+
+
 def outcomes(report):
     raid = report["raid"]
     mining = report["mining_disruption"]
@@ -83,28 +243,33 @@ def outcomes(report):
         raise ValueError("unverified raid approach or worker clearance")
     tick = raid["started_tick"]
     seen = set(raid["raiders_seen"])
+    extended = "raid_production" in report
+    horizon = 1344 if extended else 448
+    production = production_outcomes(report) if extended else {}
+    worker_key = "workers_completed" if extended else "workers_at_start"
     support = support_count(report, tick, seen)
     if (
         report["status"] != "verified"
         or report["completed"] != tick
         or report["raid_initial"]["tick"] != tick
         or report["raid_contact"]["tick"] != tick + 4
-        or report["end_tick"] != tick + 448
+        or report["end_tick"] != tick + horizon
         or mining["start_tick"] != tick
         or mining["end_tick"] != report["end_tick"]
         or not mining["initial_workers"]
-        or sum(mining["worker_loops"].values()) != mining["initial_workers"] * 448
+        or sum(mining["worker_loops"].values()) != mining["initial_workers"] * horizon
         or not raid["guards_completed"]
         or raid["commands"] != len(raid["orders"])
         or raid["first_contact"] != tick + 4
         or len(seen) != raid["requested_raiders"]
         or len(seen) != report["raid_spec"][1]
         or not set(map(int, raid["known_raider_kills"])) <= seen
-        or not set(map(int, raid["worker_deaths"])) <= set(raid["workers_at_start"])
+        or not set(map(int, raid["worker_deaths"])) <= set(raid[worker_key])
         or not set(map(int, raid["guard_deaths"])) <= set(raid["guards_completed"])
     ):
         raise ValueError("unverified raid, exposure or contact")
     return {
+        **production,
         "workers_lost": len(raid["worker_deaths"]),
         "guards_lost": len(raid["guard_deaths"]),
         "raiders_confirmed_dead": len(raid["known_raider_kills"]),
@@ -162,7 +327,11 @@ def compare(control, treatment):
     ):
         if control[key] != treatment[key]:
             raise ValueError(f"unmatched {key}")
-    for key in ("center", "workers_at_start", "guards_completed", "raiders_seen"):
+    targets = production_targets(control)
+    if targets != production_targets(treatment):
+        raise ValueError("unmatched raid production targets or horizon")
+    guard_key = "guards_at_start" if targets is not None else "guards_completed"
+    for key in ("center", "workers_at_start", guard_key, "raiders_seen"):
         if control["raid"][key] != treatment["raid"][key]:
             raise ValueError(f"unmatched {key}")
     if initial_samples(control) != initial_samples(treatment):
@@ -178,6 +347,7 @@ def compare(control, treatment):
         "attackers": treatment["raid_spec"],
         "approach": approach,
         **map_metadata,
+        **(dict(zip(("target_workers", "target_guards"), targets)) if targets else {}),
         baseline: before,
         policy: after,
         f"{policy}_minus_{baseline}": {

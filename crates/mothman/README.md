@@ -146,13 +146,15 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts six current Rust functions whose syntax is shared with Rattle
+extracts seven current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
 ready, empty-handed miner to join a fight on a safe route while free of
 an active mineral escape. They also check that repeat training still
-respects pending and claimed orders. The extractor fails on missing or ambiguous functions and nested blocks.
+respects pending and claimed orders and that worker demand waits until
+the observed population, including orders, accounts for previous receipts.
+The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
 caller correctly derived the inputs, including target reach and estimated
@@ -239,7 +241,7 @@ cargo xtask drill opening "$RUN/opening" --seed 789 --race Random \
 
 Check `second_cycle` for the starting headroom, worker receipt and tag,
 provider if needed, and combat receipt, observation and new tags. This
-mode enables idle worker recovery and runs without raids or extra fronts.
+mode enables idle worker recovery. On its own, it runs without combat.
 It deliberately fills the first cap to test recovery from a supply block.
 The stop condition is a production test and supplies no strategic targets
 for a ladder game.
@@ -269,7 +271,7 @@ continue for several observations without a new command.
 
 ## Defend a working mineral line
 
-Use `--raid UNIT_TYPE COUNT` to continue from the completed opening for
+Use `--raid UNIT_TYPE COUNT` by itself to continue from the completed opening for
 448 loops. Only the one to five attackers are spawned. The real workers
 keep mining, the first combat units defend, and no further units are
 purchased. This tests a sudden incursion at the line. Approach scouting,
@@ -297,6 +299,30 @@ workers' collision circles, pass `--raid 49 1 --approach` to both arms.
 Use `--map MagannathaAIE_v2.SC2Map` to select another installed map.
 An approach trial requires a positive observed gap at first contact.
 
+### Keep producing under attack
+
+Combine `--second-army` and `--raid` to run both controllers for 1,344 loops
+after the first opening checkpoint. The horizon is fixed even if a guard dies
+or a production goal is missed. Run both arms on the same frozen binary.
+
+```bash
+for policy in defend assist
+do
+    cargo xtask drill opening "$RUN/opening" --seed 647 --race Terran \
+        --map PersephoneAIE_v4.SC2Map --caps 540 260 900 --policy "$policy" \
+        --second-army --raid 49 1 --approach > "$RUN/production-$policy.json"
+done
+python3 -B tools/eval-loop/raid_comparison.py "$RUN/production-defend.json" "$RUN/production-assist.json"
+```
+
+Each side tries to gain one worker and train one fresh combat batch. Only a
+confirmed worker death opens a replacement slot. The supply, army, worker
+and support orders use the same scheduler. Compare the army receipt and
+completion loops against losses. A casualty can free enough supply to let
+the next batch start early. The production report separates trained guards
+from those still alive at the end. The worker exposure totals follow the
+original mining group. The income counters include reinforcements.
+
 The comparison checks the binary, map digest, settings, pre-raid state,
 first contact and initial unit samples. It subtracts the first policy's
 outcomes from the second's. Look at worker and guard deaths, raiders killed, time
@@ -306,7 +332,11 @@ leave income unknown. The bank change is reported separately. The worker
 activity estimate holds each observation for the next four loops.
 
 In `assist`, a miner taking damage can gather from another local patch
-if the route clears visible weapons. When guards project a losing first
+if the route clears visible weapons. A worker at full health can stay on
+minerals when its shields exceed a full volley from all visible weapons in
+range, no direct target order is visible and no ground hazard overlaps it.
+This uses base weapon damage and known bonuses. Enemy upgrades and hidden
+orders can change the actual danger. When guards project a losing first
 exchange, ready workers can attack from melee range or a short step away.
 The controller takes the nearest workers until the estimated first kill
 precedes or ties the first loss. It leaves queued orders intact and only

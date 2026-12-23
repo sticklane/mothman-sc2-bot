@@ -35,6 +35,9 @@ use serde_json::json;
 use std::{env, error::Error, num::NonZeroU32};
 
 const RAID_LOOPS: u32 = 448;
+// Sixty seconds includes the first reinforcement even when a new
+// provider must be finished before the next combat order can start.
+const PRODUCTION_RAID_LOOPS: u32 = 1344;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -137,7 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
         })
         || ((policy == "assist" || approach) && raid_spec.is_none())
-        || (goal == Goal::SecondArmy && (raid_spec.is_some() || horizon != 0))
+        || (goal == Goal::SecondArmy && horizon != 0)
         || (recover_workers && goal == Goal::Worker)
         || horizon > goal.limit()
         || !horizon.is_multiple_of(4)
@@ -303,7 +306,12 @@ fn run(
     let mut contacts = mothman::owm::OwmContactHistory::default();
     let mut raid_initial = None;
     let mut raid_contact = None;
-    let limit = goal.limit() + if raid_spec.is_some() { RAID_LOOPS } else { 0 };
+    let raid_loops = match (raid_spec, goal) {
+        (None, _) => 0,
+        (Some(_), Goal::SecondArmy) => PRODUCTION_RAID_LOOPS,
+        _ => RAID_LOOPS,
+    };
+    let limit = goal.limit() + raid_loops;
     let mut completed = None;
     let mut moves = 0;
     let mut charged = 0;
@@ -345,12 +353,18 @@ fn run(
         if build.finished(count(&world)) {
             if goal == Goal::SecondArmy && build.checkpoint.is_none() {
                 build.begin_next(&frame, &world, worker)?;
+                if raid_spec.is_some() {
+                    completed = Some(world.tick);
+                }
             } else {
                 completed.get_or_insert(world.tick);
             }
         }
         if let Some(attack) = &mut raid {
             attack.observe(&world);
+            if let Some(checkpoint) = &mut build.checkpoint {
+                checkpoint.worker_losses = attack.worker_losses();
+            }
             if raid_contact.is_none() {
                 if !attack.all_seen() {
                     return Err("incomplete initial raid contact".into());
@@ -389,7 +403,7 @@ fn run(
             raid = Some(attack);
         }
         let done = raid.as_ref().map_or(world.tick >= horizon, |a| {
-            world.tick - a.started_tick >= RAID_LOOPS
+            world.tick - a.started_tick >= raid_loops
         });
         if completed.is_some() && done && moves > 0 {
             if fronts.len() != n
@@ -416,7 +430,7 @@ fn run(
                 "owm_contact_age_seconds":contacts.staleness_seconds(),
                 "enemy_workers":enemy_workers,"enemy_structures":enemy_structures,"owm_scouting":scouting,
                 "first_production":build.first,"spawning_pool":build.pool,"first_army":build.army,
-                "consumed_workers":build.consumed(),"mining":build.supply.as_ref().map(|_| &build.mining),
+                "consumed_workers":build.consumed(),"mining":(build.supply.is_some() || build.checkpoint.is_some()).then_some(&build.mining),
                 "recover_workers":recover_workers,"first_supply":build.supply,"food_cap":world.food_cap,
                 "worker_orders":build.workers_accepted,"charged_effective":charged_effective,
                 "fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],
@@ -424,14 +438,32 @@ fn run(
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
             });
             if let Some(checkpoint) = &build.checkpoint {
-                let fresh = checkpoint.new_worker(&world, worker)?;
-                report["second_cycle"] = json!({
-                    "started":checkpoint.tick,"workers_before":checkpoint.workers,
-                    "orders_before":checkpoint.orders,"food_used_before":checkpoint.food_used,
-                    "food_cap_before":checkpoint.food_cap,"demand_halves":checkpoint.demand_halves,
-                    "worker_tag":fresh, "worker_accepted":checkpoint.worker_accepted,
-                    "supply":build.supply,"army":build.army
-                });
+                if let Some(attack) = raid.as_ref() {
+                    let army = build.army.as_ref().ok_or("missing reinforcement order")?;
+                    let tags = attack.new_workers();
+                    let orders = build.workers_accepted - checkpoint.orders;
+                    if tags.len() > orders as usize {
+                        return Err("worker completion without an accepted order".into());
+                    }
+                    report["raid_production"] = json!({
+                        "target_workers":checkpoint.workers+1,
+                        "target_guards":army.count,
+                        "worker_orders":orders,
+                        "worker_receipts":checkpoint.worker_receipts,
+                        "worker_tags":tags,
+                        "worker_deaths":checkpoint.worker_losses,
+                        "army":army,"supply":build.supply,
+                    });
+                } else {
+                    let fresh = checkpoint.new_worker(&world, worker)?;
+                    report["second_cycle"] = json!({
+                        "started":checkpoint.tick,"workers_before":checkpoint.workers,
+                        "orders_before":checkpoint.orders,"food_used_before":checkpoint.food_used,
+                        "food_cap_before":checkpoint.food_cap,"demand_halves":checkpoint.demand_halves,
+                        "worker_tag":fresh, "worker_accepted":checkpoint.worker_accepted,
+                        "supply":build.supply,"army":build.army
+                    });
+                }
                 report["first_supply"] = json!(checkpoint.supply);
                 report["first_army"] = json!(checkpoint.army);
             }

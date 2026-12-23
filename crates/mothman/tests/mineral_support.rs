@@ -211,3 +211,78 @@ fn forgets_owned_assignment_when_the_current_order_changes() {
         assert!(support.plan(&world, &data, &[], &pressure).is_empty());
     }
 }
+
+#[test]
+fn shield_buffer_requires_room_for_all_visible_hits_and_no_direct_target() {
+    let (mut world, mut data) = fixture();
+    world.allies.retain(|tag, _| *tag == 2);
+    world.allies.insert(
+        4,
+        Unit {
+            tag: 4,
+            kind: 59,
+            x: 16.,
+            y: 10.,
+            health: 1000.,
+            progress: 1.,
+            ..Unit::default()
+        },
+    );
+    let worker = world.allies.get_mut(&2).unwrap();
+    worker.kind = 84;
+    worker.cooldown = 5.; // Only mineral escapes can be proposed.
+    worker.health = 20.;
+    worker.health_max = 20.;
+    worker.shield = 12.;
+    worker.shield_max = 20.;
+    data.units.insert(84, data.units[&SCV].clone());
+    let gun = &mut data.units.get_mut(&REAPER).unwrap().weapons[0];
+    gun.attacks = 2;
+    gun.damage = 4.;
+    world.neutral.insert(
+        PATCH + 1,
+        Unit {
+            tag: PATCH + 1,
+            x: 17.,
+            y: 10.,
+            ..world.neutral[&PATCH].clone()
+        },
+    );
+    world.tick = 4;
+    let escapes = |w: &World, d: &UnitData| {
+        let mut before = w.clone();
+        before.tick = 0;
+        before.allies.get_mut(&2).unwrap().shield = 20.;
+        let pressure = Pressure::between(&before, w);
+        MineralSupport::default()
+            .plan(w, d, &[], &pressure)
+            .iter()
+            .any(|p| p.intent == Intent::Escape && p.tags == [2])
+    };
+    assert!(!escapes(&world, &data));
+    world.allies.get_mut(&2).unwrap().shield = 8.;
+    assert!(escapes(&world, &data));
+    world.allies.get_mut(&2).unwrap().shield = 12.;
+    world.enemies.insert(
+        50,
+        Unit {
+            tag: 50,
+            ..world.enemies[&RAIDER].clone()
+        },
+    );
+    assert!(escapes(&world, &data));
+    world.enemies.remove(&50);
+    world
+        .enemies
+        .get_mut(&RAIDER)
+        .unwrap()
+        .orders
+        .push(order(ATTACK, 2));
+    assert!(escapes(&world, &data));
+    world.enemies.get_mut(&RAIDER).unwrap().orders.clear();
+    world.allies.get_mut(&2).unwrap().health = 19.;
+    assert!(escapes(&world, &data));
+    world.allies.get_mut(&2).unwrap().health = 20.;
+    data.units.get_mut(&REAPER).unwrap().weapons.clear();
+    assert!(escapes(&world, &data));
+}

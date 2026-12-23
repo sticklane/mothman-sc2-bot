@@ -16,7 +16,7 @@ pub struct FirstSupply {
     due_at: u32,
     provider: u32,
     pub capacity: u32,
-    accepted: Option<u32>,
+    pub(super) accepted: Option<u32>,
     observed: Option<u32>,
     completed: Option<u32>,
     pub placements_checked: usize,
