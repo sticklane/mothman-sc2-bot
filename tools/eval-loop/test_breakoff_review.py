@@ -90,6 +90,37 @@ class BreakoffReview(unittest.TestCase):
             {"home_worker_losses": -1, "enemy_worker_kills": 1, "known_net_trade": 200},
         )
 
+    @patch("breakoff_review.replay")
+    def test_production_requires_isolated_accepted_change_and_shared_clock(self, load):
+        a, b = pair()
+        for match, ability in ((a, 561), (b, 560)):
+            match["support_tech"] = {
+                "facility_complete": 8,
+                "lab_complete": 12,
+                "first_unit": 20,
+            }
+            command = match["study"]["frames"][3]["commands"][0]
+            command.update(source=1, ability=ability)
+        b["study"]["frames"].pop()
+        b.update(result="Victory", end_tick=16)
+        b["support_tech"]["first_unit"] = 16
+        with self.assertRaisesRegex(ValueError, "outside source"):
+            compare(a, b)
+        load.side_effect = [replay(), dict(replay(), result=[1, 2])]
+        result = compare(a, b, production=True)
+        self.assertEqual(result["first_change"]["tick"], 12)
+        self.assertEqual(result["first_change"]["source"], 1)
+        self.assertEqual(result["first_change"]["actors"][0]["trial"]["ability"], 560)
+        self.assertIsNone(result["baseline"]["support_tech"]["first_unit"])
+        self.assertEqual(result["trial"]["support_tech"]["first_unit"], 16)
+        command["code"] = 208
+        with self.assertRaisesRegex(ValueError, "rejected"):
+            compare(a, b, production=True)
+        command["code"] = 1
+        b["study"]["frames"][3]["commands"].append(dict(command, source=2))
+        with self.assertRaisesRegex(ValueError, "outside source"):
+            compare(a, b, production=True)
+
     def test_rejects_changed_observation_at_changed_order(self):
         baseline, trial = pair()
         trial["study"]["frames"][3]["commands"] = []

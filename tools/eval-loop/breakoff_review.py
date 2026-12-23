@@ -6,7 +6,13 @@ import math
 from pathlib import Path
 
 from assault_study import frames, nearby, replay, score
-from cohesion_review import MATCH_KEYS, POLICY_KEYS, first_change
+from cohesion_review import (
+    ARMY_SOURCE,
+    MATCH_KEYS,
+    POLICY_KEYS,
+    PRODUCTION_SOURCE,
+    first_change,
+)
 from departure_review import trade
 
 SETTINGS = (
@@ -61,7 +67,7 @@ def trace_until_end(match):
     return frames({**match, "result": "Limit", "loop_limit": match["end_tick"]})
 
 
-def compare(baseline, trial, *, radius=18, window=224):
+def compare(baseline, trial, *, radius=18, window=224, production=False):
     if (
         not 0 < radius < math.inf
         or type(window) is not int
@@ -94,7 +100,8 @@ def compare(baseline, trial, *, radius=18, window=224):
 
     end = min(baseline["end_tick"], trial["end_tick"])
     samples = [trace_until_end(m)[: end // 4 + 1] for m in (baseline, trial)]
-    change = first_change(*samples, start)
+    source = PRODUCTION_SOURCE if production else ARMY_SOURCE
+    change = first_change(*samples, start, source=source)
     actors = {
         actor["tag"]: {
             "baseline": actor["solo"],
@@ -148,10 +155,25 @@ def compare(baseline, trial, *, radius=18, window=224):
             "enemy_worker_kills": total["enemy"]["worker_losses"],
             "known_net_trade": total["known_net"],
         }
+        if production:
+            # Only compare milestones reached during the shared interval.
+            milestones = {}
+            for key in ("facility_complete", "lab_complete", "first_unit"):
+                milestone = match["support_tech"][key]
+                if milestone is not None and (
+                    type(milestone) is not int
+                    or not 0 <= milestone <= match["end_tick"]
+                ):
+                    raise ValueError(f"invalid production milestone {key}")
+                milestones[key] = (
+                    milestone if milestone is not None and milestone <= end else None
+                )
+            result[name]["support_tech"] = milestones
     return {
         "end_tick": end,
         "first_change": {
             "tick": tick,
+            "source": source if tick is not None else None,
             "neutral_tag_differences": change["neutral_tag_differences"],
             "actors": [{"tag": tag, **data} for tag, data in actors.items()],
         },
@@ -172,6 +194,11 @@ def main():
     parser.add_argument("trial", type=Path)
     parser.add_argument("--radius", type=float, default=18)
     parser.add_argument("--window", type=int, default=224)
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="Require a production decision as the first changed order",
+    )
     args = parser.parse_args()
     try:
         result = compare(
@@ -179,6 +206,7 @@ def main():
             json.loads(args.trial.read_text()),
             radius=args.radius,
             window=args.window,
+            production=args.production,
         )
     except (KeyError, ValueError) as exc:
         parser.error(str(exc))

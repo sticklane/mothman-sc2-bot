@@ -31,11 +31,12 @@ POLICY_KEYS = (
     "mode",
     "opponent_binary_sha256",
 )
+PRODUCTION_SOURCE = 1
 ARMY_SOURCE = 2
 COOLDOWN_RISE = 0.5
 
 
-def actor_orders(frame):
+def actor_orders(frame, source=ARMY_SOURCE):
     # The rendered action keeps point coordinates that are absent from target.
     return {
         tag: {
@@ -44,12 +45,12 @@ def actor_orders(frame):
             "action": c["action"].split(", tags:", 1)[0],
         }
         for c in frame["commands"]
-        if c["source"] == ARMY_SOURCE
+        if c["source"] == source
         for tag in c["tags"]
     }
 
 
-def first_change(solo, group, start):
+def first_change(solo, group, start, *, source=ARMY_SOURCE):
     churn = 0
     for a, b in zip(solo, group, strict=True):
         tick = a["tick"]
@@ -62,14 +63,16 @@ def first_change(solo, group, start):
             c["code"] != 1
             for f in (a, b)
             for c in f["commands"]
-            if c["source"] == ARMY_SOURCE
+            if c["source"] == source
         ):
             raise ValueError(f"premature or rejected intervention at {tick}")
-        if [c for c in a["commands"] if c["source"] != ARMY_SOURCE] != [
-            c for c in b["commands"] if c["source"] != ARMY_SOURCE
+        if [c for c in a["commands"] if c["source"] != source] != [
+            c for c in b["commands"] if c["source"] != source
         ]:
-            raise ValueError(f"first change also changed non-army commands at {tick}")
-        old, new = actor_orders(a), actor_orders(b)
+            raise ValueError(
+                f"first change also changed commands outside source {source} at {tick}"
+            )
+        old, new = actor_orders(a, source), actor_orders(b, source)
         units = {u[0]: u for u in a["units"] if not u[1]}
         actors = [
             {
@@ -82,7 +85,9 @@ def first_change(solo, group, start):
             if old.get(tag) != new.get(tag)
         ]
         if not actors or any(a["unit"] is None for a in actors):
-            raise ValueError(f"first change had no observed army actor at {tick}")
+            raise ValueError(
+                f"first change had no observed actor for source {source} at {tick}"
+            )
         return {"tick": tick, "neutral_tag_differences": churn, "actors": actors}
     return {"tick": None, "neutral_tag_differences": churn, "actors": []}
 

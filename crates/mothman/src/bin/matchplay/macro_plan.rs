@@ -489,7 +489,9 @@ impl Frame {
                         .map(|r| PurchasePlan::Building(kind, r)));
                 }
                 Decision::Save => return Ok(None),
-                Decision::Continue { gas_floor } => floor = gas_floor,
+                Decision::Continue { gas_floor } => {
+                    floor = plan.gas_floor(gas_floor, self.threatened);
+                }
             }
         }
         let expand = build_natural != super::natural::Action::Save

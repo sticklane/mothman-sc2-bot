@@ -20,6 +20,12 @@ pub fn save_for_support(basic: bool, advanced: bool, threatened: bool) -> bool {
     basic && advanced && !threatened
 }
 
+// Once the Factory is underway, losing the opening Reapers must not
+// let their replacements consume the next Tank's gas. Base defense wins.
+pub fn reserve_tank_gas(factory: bool, committed: bool, threatened: bool) -> bool {
+    factory && committed && !threatened
+}
+
 pub(super) enum Decision<'a> {
     Build(OpeningBuilding, BuildingPlacement),
     Train(&'a CombatProduction),
@@ -43,6 +49,15 @@ impl Plan {
             building: ProductionBuilding::observe(world, data, kind)?,
             unit: CombatProduction::observe_support(world, data, race)?,
         })
+    }
+
+    pub fn gas_floor(&self, requested: u32, threatened: bool) -> u32 {
+        let committed = self.building.observed_pending() || self.building.goal_already_complete();
+        if reserve_tank_gas(self.kind == OpeningBuilding::Factory, committed, threatened) {
+            requested.max(self.unit.price().gas)
+        } else {
+            requested
+        }
     }
 
     pub fn products(&self) -> impl Iterator<Item = &CombatProduction> {

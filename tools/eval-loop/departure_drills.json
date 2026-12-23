@@ -72,5 +72,25 @@
   "pursuit-se": {"race": "Protoss", "seed": 6795, "anchor": [142.5, 33.5], "limit": 7600, "waves": [
     {"tick": 5040, "kind": 105, "count": 8, "ally": false, "dx": -16, "dy": 38},
     {"tick": 5240, "kind": 126, "count": 2, "ally": false, "dx": -4, "dy": 26},
-    {"tick": 5752, "kind": 110, "count": 2, "ally": false, "dx": -4, "dy": 27}], "opponent": "Zerg"}
+    {"tick": 5752, "kind": 110, "count": 2, "ally": false, "dx": -4, "dy": 27}], "opponent": "Zerg"},
+  "mobile-nw": {"race": "Terran", "seed": 6791, "anchor": [33.5, 138.5], "limit": 11000, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": 3, "dy": -26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": 3, "dy": -30}
+  ]},
+  "mobile-se": {"race": "Terran", "seed": 6795, "anchor": [142.5, 33.5], "limit": 11000, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": -3, "dy": 26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": -3, "dy": 30}
+  ]},
+  "raid-nw": {"race": "Terran", "seed": 6791, "anchor": [33.5, 138.5], "limit": 11000, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": 3, "dy": -26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": 3, "dy": -30},
+    {"tick": 5040, "kind": 49, "count": 2, "ally": false, "home": true, "dx": 5, "dy": -3},
+    {"tick": 6536, "kind": 32, "count": 1, "ally": false, "dx": 3, "dy": -36}
+  ]},
+  "raid-se": {"race": "Terran", "seed": 6795, "anchor": [142.5, 33.5], "limit": 11000, "waves": [
+    {"tick": 3968, "kind": 49, "count": 1, "ally": false, "dx": -3, "dy": 26},
+    {"tick": 4452, "kind": 53, "count": 1, "ally": false, "dx": -3, "dy": 30},
+    {"tick": 5040, "kind": 49, "count": 2, "ally": false, "home": true, "dx": -5, "dy": 3},
+    {"tick": 6536, "kind": 32, "count": 1, "ally": false, "dx": -3, "dy": 36}
+  ]}
 }

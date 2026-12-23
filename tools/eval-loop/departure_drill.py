@@ -23,8 +23,11 @@ def pair(
     baseline_binary=None,
     loop_limit=None,
     last_wave_offset=0,
+    production=False,
 ):
     scenario = json.loads(CASES.read_text())[case]
+    if production and baseline_binary is None:
+        raise ValueError("production comparison requires a baseline build")
     if (loop_limit is not None or last_wave_offset) and baseline_binary is None:
         raise ValueError("timing variants require a baseline build")
     if loop_limit is not None:
@@ -72,7 +75,11 @@ def pair(
                 "Unexpected spawn. The defense would face the wrong approach"
             )
         reports.append(report)
-    result = (compare_builds if baseline_binary is not None else compare)(*reports)
+    result = (
+        compare_builds(*reports, production=production)
+        if baseline_binary is not None
+        else compare(*reports)
+    )
     result["case"] = case
     path = output / "comparison.json"
     path.write_text(json.dumps(result, indent=2) + "\n")
@@ -107,6 +114,11 @@ if __name__ == "__main__":
         default=0,
         help="Shift the last injected wave by this many loops in both builds",
     )
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="Compare the first changed production decision between builds",
+    )
     args = parser.parse_args()
     print(
         pair(
@@ -119,5 +131,6 @@ if __name__ == "__main__":
             baseline_binary=args.baseline_binary,
             loop_limit=args.loop_limit,
             last_wave_offset=args.last_wave_offset,
+            production=args.production,
         )
     )

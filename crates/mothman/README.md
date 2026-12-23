@@ -170,7 +170,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts forty-eight current Rust functions whose syntax is shared with Rattle
+extracts forty-nine current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -1064,6 +1064,31 @@ survival check and trade comparison. Each result keeps its own end time.
 Check both outcomes and the next exchange before treating a temporary
 improvement as evidence for the change. A missing tag could be loaded
 into a transport. Only the replay death list counts as a casualty.
+
+### Compare production decisions during an attack
+
+When Terran support tech is enabled, a pending or completed Factory
+protects the gas cost of the next Tank from replacement Reapers. Marines
+can still train. A threat at home releases this reservation. The ledger
+still decides which orders can be paid for.
+
+```bash
+python3 -B tools/eval-loop/departure_drill.py "$RUN/after/siege" factory-se \
+    "$RUN/factory-se" --baseline-binary "$RUN/before/siege" --arena-dir "$ARENA" \
+    --caps 540 260 900 --production --loop-limit 11000
+```
+
+Use `--production` on either the paired runner or `breakoff_review.py`
+to isolate the first change to a production order. An army change on
+that same frame invalidates the comparison. The report separates the
+order time from observed facility, Tech Lab and first support unit times.
+A missing time means the milestone was absent through the shared endpoint.
+
+Repeat on both starts. The `mobile` cases omit the enemy Tank. The
+`raid` cases add two Reapers at home during the attack. On `factory`,
+shift the enemy Tank by 896 loops in each direction with
+`--last-wave-offset`. Inspect both worker losses and the later fight.
+The shorter opening drill can end before the first friendly Tank engages.
 
 ### Rehearse an independent v1 change
 

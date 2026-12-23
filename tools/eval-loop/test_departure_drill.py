@@ -10,9 +10,13 @@ import departure_drill as drill
 class MatchedDrill(unittest.TestCase):
     def test_layouts_and_wave_clock(self):
         cases = json.loads(drill.CASES.read_text())
-        self.assertEqual(len(cases), 16)
+        self.assertEqual(len(cases), 20)
         for side in ("nw", "se"):
             self.assertTrue(cases["crossfire-" + side]["waves"][-1]["home"])
+            self.assertTrue(cases["raid-" + side]["waves"][-2]["home"])
+            self.assertEqual(
+                cases["mobile-" + side]["waves"], cases["factory-" + side]["waves"][:-1]
+            )
             self.assertEqual(cases["factory-" + side]["race"], "Terran")
             self.assertEqual(cases["pursuit-" + side]["opponent"], "Zerg")
         for name, case in cases.items():
@@ -87,7 +91,9 @@ class MatchedDrill(unittest.TestCase):
                 baseline_binary="before",
                 loop_limit=11000,
                 last_wave_offset=-224,
+                production=True,
             )
+            self.assertTrue(compare.call_args.kwargs["production"])
             for call in run.call_args_list:
                 self.assertEqual(call.args[-1], 11000)
                 self.assertEqual(call.kwargs["waves"][-1]["tick"], 5528)
