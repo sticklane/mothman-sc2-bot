@@ -57,26 +57,31 @@ def before_worker_loss(game):
     }
 
 
-def confirmed_exit(row, path, game):
+def confirmed_exit(row, path, game, *, side=1):
     """A saved replay at the proxy time limit does not confirm a clean client exit."""
     results = {"Win": ("Victory",), "Loss": ("Defeat",), "Tie": ("Tie", "Limit")}
-    if not row.get("our_log_path"):
+    log_key = "our_log_path" if side == 1 else "opp_log_path"
+    if side not in (1, 2) or not row.get(log_key):
         return False
-    log = Path(row["our_log_path"]).resolve()
-    expected = path.parent.parent / "logs" / f"{path.stem}_{row['bot1']}.log"
+    log = Path(row[log_key]).resolve()
+    name = row[f"bot{side}"]
+    expected = path.parent.parent / "logs" / f"{path.stem}_{name}.log"
     if log != expected or not log.is_file():
         return False
     try:
         report = json.loads(log.read_text())
     except (ValueError, OSError):
         return False
+    outcome = row["outcome"]
+    if side == 2:
+        outcome = {"Win": "Loss", "Loss": "Win", "Tie": "Tie"}.get(outcome)
     return (
         isinstance(report, dict)
         and report.get("end_tick") == game["end"]
-        and report.get("result") in results.get(row["outcome"], ())
-        and report.get("player_id") == 1
+        and report.get("result") in results.get(outcome, ())
+        and report.get("player_id") == side
         and report.get("race")
-        == {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(game["bases"]["1"][0])
+        == {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(game["bases"][str(side)][0])
     )
 
 

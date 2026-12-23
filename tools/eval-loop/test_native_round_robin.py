@@ -156,6 +156,39 @@ class NativeRoundRobinTests(unittest.TestCase):
         )
         self.assertIn("before loop cap", report["games"][2]["reason"])
 
+    def test_clock_offset_needs_an_exact_terminal_report_from_the_correct_side(self):
+        row = self.row(0)
+        row["game_steps"] = 5002
+        run = self.run_summary("clock", [])
+        path = self.create_replay(run, row)
+        game = self.replay_data(row, end=5000, result=[1, 2])
+        log = run / "logs" / f"{path.stem}_{row['bot2']}.log"
+        log.parent.mkdir()
+        row["opp_log_path"] = str(log)
+        terminal = {
+            "race": rr.RACES[game["bases"]["2"][0]],
+            "end_tick": 5000,
+            "player_id": 2,
+            "result": "Defeat",
+        }
+        with (
+            patch("play_review.parse", return_value=game),
+            patch("clips.check_commands", return_value=[]),
+        ):
+
+            def check():
+                return rr.review_match(run, self.schedule[0], row, 33600)
+
+            for change in ({"result": "Victory"}, {"player_id": 1}, {"end_tick": 5002}):
+                rr.write_json(log, terminal | change)
+                with self.assertRaisesRegex(ValueError, "clock"):
+                    check()
+            rr.write_json(log, terminal)
+            self.assertEqual(check()["clock_witness"], row["bot2"])
+            row["game_steps"] = 5004
+            with self.assertRaisesRegex(ValueError, "clock"):
+                check()
+
     def test_review_rejects_incorrect_archive_and_out_of_schedule_results(self):
         row = self.row(0, raw="Player1Crash")
         archives = self.archives | {row["bot1"]: "different archive"}

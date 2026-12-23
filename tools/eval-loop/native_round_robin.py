@@ -276,6 +276,7 @@ def verify_inputs(root):
 
 def review_match(folder, task, row, limit):
     from clips import check_commands
+    from native_round_review import confirmed_exit
     from play_review import parse
 
     names = [task["bot"], task["opponent"]]
@@ -306,11 +307,22 @@ def review_match(folder, task, row, limit):
             raise ValueError(f"{name}: replay race differs")
     end = game["end"]
     controller_loops = row["game_steps"]
+    offset = controller_loops - end
+    # The proxy takes the latest observation from either client. A larger
+    # offset within a four-loop step needs a matching terminal client report.
+    witness = None
+    if 1 < offset < 4 and result != "Tie":
+        for side, name in enumerate(names, 1):
+            if SLOTS[name][1] in ("", "R") and confirmed_exit(
+                row, path, game, side=side
+            ):
+                witness = name
+                break
     if (
         names != game["names"]
         or game["map"].replace(" ", "") != task["map"]
         or decision != (row["outcome"], game["result"])
-        or controller_loops - end not in (0, 1)
+        or (offset not in (0, 1) and witness is None)
     ):
         raise ValueError(
             "controller and replay disagree on players, map, outcome, or clock"
@@ -330,6 +342,7 @@ def review_match(folder, task, row, limit):
         "starts": [game["bases"][side][1:] for side in ("1", "2")],
         "loops": end,
         "controller_loops": controller_loops,
+        "clock_witness": witness,
         "replay": str(path),
         "replay_sha256": replay_hash,
     }
