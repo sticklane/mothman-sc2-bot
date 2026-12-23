@@ -6,10 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from native_match import run_match
-from native_opening import resolve_map, sha256
+from native_opening import resolve_map, sha256, verify_models
 
 
-def run(source, binary, arena, out, start, end, jobs):
+def run(source, binary, arena, out, start, end, jobs, models=None):
     if source.get("counterattack") or source.get("detachment"):
         raise ValueError("expected a baseline source")
     if not 0 < start < end <= source["end_tick"] or start % 4 or end % 4:
@@ -23,6 +23,10 @@ def run(source, binary, arena, out, start, end, jobs):
     caps = [int(value) for value in source["caps"]]
     if caps != source["caps"]:
         raise ValueError("non-integral event caps")
+    if source.get("neural", False) != (models is not None) or (
+        models is not None and verify_models(models) != source.get("model_sha256")
+    ):
+        raise ValueError("supply the source model bundle")
     out.mkdir()
 
     def play(policy):
@@ -38,6 +42,9 @@ def run(source, binary, arena, out, start, end, jobs):
             replay=out / f"{policy}.SC2Replay",
             study_from=start,
             gas=source.get("gas", False),
+            expand=source.get("expand", False),
+            cohesion=source.get("cohesion", False),
+            models=models,
             counterattack=policy == "counterattack",
             detachment=policy == "detachment",
         )
@@ -52,6 +59,7 @@ def run(source, binary, arena, out, start, end, jobs):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    parser.add_argument("--models", type=Path)
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("start", type=int)
@@ -70,5 +78,6 @@ if __name__ == "__main__":
             args.start,
             args.end,
             args.jobs,
+            args.models,
         )
     )

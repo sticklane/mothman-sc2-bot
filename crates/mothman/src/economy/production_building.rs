@@ -23,6 +23,8 @@ pub enum OpeningBuilding {
     SpawningPool,
     CyberneticsCore,
     RoachWarren,
+    CommandCenter,
+    Nexus,
 }
 
 impl OpeningBuilding {
@@ -32,6 +34,18 @@ impl OpeningBuilding {
             WorkerRace::Protoss => Self::Gateway,
             WorkerRace::Zerg => Self::Hatchery,
         }
+    }
+
+    pub fn expansion(race: WorkerRace) -> Self {
+        match race {
+            WorkerRace::Terran => Self::CommandCenter,
+            WorkerRace::Protoss => Self::Nexus,
+            WorkerRace::Zerg => Self::Hatchery,
+        }
+    }
+
+    pub fn is_expansion(self) -> bool {
+        matches!(self, Self::CommandCenter | Self::Nexus | Self::Hatchery)
     }
 
     pub fn trigger_supply(self) -> u32 {
@@ -51,13 +65,15 @@ impl OpeningBuilding {
             Self::RoachWarren => 97,
             Self::Hatchery => 86,
             Self::SpawningPool => 89,
+            Self::CommandCenter => 18,
+            Self::Nexus => 59,
         }
     }
 
     fn builder_kind(self) -> u32 {
         match self {
-            Self::Barracks => 45,
-            Self::Gateway | Self::CyberneticsCore => 84,
+            Self::Barracks | Self::CommandCenter => 45,
+            Self::Gateway | Self::CyberneticsCore | Self::Nexus => 84,
             Self::Hatchery | Self::SpawningPool | Self::RoachWarren => 104,
         }
     }
@@ -74,6 +90,7 @@ impl OpeningBuilding {
             Self::Barracks => matches!(kind, 21 | 46), // Barracks and BarracksFlying
             Self::Gateway => matches!(kind, 62 | 133),
             Self::Hatchery => matches!(kind, 86 | 100 | 101),
+            Self::CommandCenter => matches!(kind, 18 | 130 | 132),
             _ => kind == self.kind(),
         }
     }
@@ -82,7 +99,7 @@ impl OpeningBuilding {
         match self {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
             Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
-            Self::Hatchery => true,
+            Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoachWarren => unit.kind == 89,
             Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
@@ -123,11 +140,7 @@ pub struct ProductionBuilding {
 
 impl ProductionBuilding {
     pub fn observe(world: &World, data: &UnitData, building: OpeningBuilding) -> Option<Self> {
-        let goal = if building == OpeningBuilding::Hatchery {
-            2
-        } else {
-            1
-        };
+        let goal = if building.is_expansion() { 2 } else { 1 };
         Self::observe_goal(world, data, building, goal)
     }
 
@@ -161,7 +174,7 @@ impl ProductionBuilding {
             return None;
         }
 
-        let mut prerequisites_ready = building == OpeningBuilding::Hatchery;
+        let mut prerequisites_ready = building.is_expansion();
         let mut observed_pending = false;
         let mut complete = 0;
         let mut producers = Vec::new();
@@ -172,7 +185,10 @@ impl ProductionBuilding {
             let ready = unit.progress >= COMPLETE_PROGRESS && !unit.flying;
             prerequisites_ready |= ready && building.prerequisite(unit);
             if building.matches_structure(unit.kind) {
-                if unit.progress.is_finite() && unit.progress >= COMPLETE_PROGRESS {
+                if unit.progress.is_finite()
+                    && unit.progress >= COMPLETE_PROGRESS
+                    && (!building.is_expansion() || !unit.flying)
+                {
                     complete += 1;
                 } else if unit.progress < COMPLETE_PROGRESS {
                     observed_pending = true;
@@ -212,6 +228,9 @@ impl ProductionBuilding {
     }
     pub fn kind(&self) -> u32 {
         self.building.kind()
+    }
+    pub fn is_expansion(&self) -> bool {
+        self.building.is_expansion()
     }
     pub fn trigger_supply(&self) -> u32 {
         self.building.trigger_supply()

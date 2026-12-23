@@ -88,10 +88,20 @@ struct Step {
 }
 #[derive(Message)]
 struct Query {
+    #[prost(message, repeated, tag = "1")]
+    pathing: Vec<Pathing>,
     #[prost(message, repeated, tag = "3")]
     placements: Vec<Placement>,
     #[prost(bool, required, tag = "4")]
     ignore_resource_requirements: bool,
+}
+#[derive(Message)]
+struct Pathing {
+    // UnitTag is the selected RequestQueryPathing start arm.
+    #[prost(uint64, required, tag = "2")]
+    unit_tag: u64,
+    #[prost(message, required, tag = "3")]
+    end_pos: Point2D,
 }
 #[derive(Message)]
 struct Placement {
@@ -193,8 +203,15 @@ struct WirePlayerResult {
 
 #[derive(Message)]
 struct QueryResponse {
+    #[prost(message, repeated, tag = "1")]
+    pathing: Vec<PathingResult>,
     #[prost(message, repeated, tag = "3")]
     placements: Vec<PlacementResult>,
+}
+#[derive(Message)]
+struct PathingResult {
+    #[prost(float, optional, tag = "1")]
+    distance: Option<f32>,
 }
 #[derive(Message)]
 struct PlacementResult {
@@ -387,6 +404,7 @@ fn placement_call(ability: u32, builder: u64, points: &[(f32, f32)]) -> Result<C
         return Err("invalid SC2 placement builder or position".into());
     }
     Ok(Call::Query(Query {
+        pathing: Vec::new(),
         placements: points
             .iter()
             .map(|&(x, y)| Placement {
@@ -397,6 +415,53 @@ fn placement_call(ability: u32, builder: u64, points: &[(f32, f32)]) -> Result<C
             .collect(),
         ignore_resource_requirements: true,
     }))
+}
+
+fn pathing_call(builder: u64, points: &[(f32, f32)]) -> Result<Call> {
+    if builder == 0
+        || points
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0)
+    {
+        return Err("invalid SC2 pathing builder or destination".into());
+    }
+    Ok(Call::Query(Query {
+        pathing: points
+            .iter()
+            .map(|&(x, y)| Pathing {
+                unit_tag: builder,
+                end_pos: Point2D { x, y },
+            })
+            .collect(),
+        placements: Vec::new(),
+        ignore_resource_requirements: true,
+    }))
+}
+
+fn pathing_results(response: Response, count: usize) -> Result<Vec<f32>> {
+    let query = response.query.ok_or("no SC2 query response")?;
+    if query.pathing.len() != count {
+        return Err(format!(
+            "SC2 returned {} pathing results, expected {count}",
+            query.pathing.len()
+        )
+        .into());
+    }
+    query
+        .pathing
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            // A present proto2 reply can omit the optional zero distance.
+            // That destination is unusable. A missing reply still fails above.
+            let distance = path.distance.unwrap_or_default();
+            if distance.is_finite() && distance >= 0. {
+                Ok(distance)
+            } else {
+                Err(format!("invalid SC2 pathing distance {distance} at index {index}").into())
+            }
+        })
+        .collect()
 }
 
 fn placement_results(response: Response, count: usize) -> Result<Vec<bool>> {
@@ -641,6 +706,17 @@ impl LocalGame {
         }
         let (_, response) = self.call(placement_call(ability, builder, points)?)?;
         placement_results(response, points.len())
+    }
+
+    /// Query route distances from a unit to candidate points in input order.
+    /// SC2 returns zero for a destination with no route.
+    pub fn path_distances(&mut self, builder: u64, points: &[(f32, f32)]) -> Result<Vec<f32>> {
+        let query = pathing_call(builder, points)?;
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, response) = self.call(query)?;
+        pathing_results(response, points.len())
     }
 
     /// The runtime validates the action response and consumes it exactly once.
@@ -889,6 +965,7 @@ mod tests {
         let reply = |result| Response {
             query: Some(QueryResponse {
                 placements: vec![PlacementResult { result }],
+                ..QueryResponse::default()
             }),
             ..Response::default()
         };
@@ -896,6 +973,56 @@ mod tests {
         assert!(placement_results(reply(Some(1)), 0).is_err());
         for code in [None, Some(0), Some(215)] {
             assert!(placement_results(reply(code), 1).is_err());
+        }
+    }
+    #[test]
+    fn pathing_batch_matches_python_sc2_descriptor() {
+        let request = Request {
+            id: 7,
+            call: Some(pathing_call(0x1_2345_6789, &[(0.0, 6.5), (9.5, 0.0)]).unwrap()),
+        };
+        // Python s2clientprotocol Request(query.pathing=[...]).SerializeToString().
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                114, 42, 10, 18, 16, 137, 207, 149, 154, 18, 26, 10, 13, 0, 0, 0, 0, 21, 0, 0, 208,
+                64, 10, 18, 16, 137, 207, 149, 154, 18, 26, 10, 13, 0, 0, 24, 65, 21, 0, 0, 0, 0,
+                32, 1, 136, 6, 7,
+            ]
+        );
+        let response = Response::decode(
+            [
+                114, 14, 10, 5, 13, 0, 0, 0, 0, 10, 5, 13, 0, 0, 68, 65, 136, 6, 7,
+            ]
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(pathing_results(response, 2).unwrap(), [0.0, 12.25]);
+    }
+
+    #[test]
+    fn rejects_invalid_pathing_requests_and_responses() {
+        for (builder, point) in [
+            (0, (0.0, 1.0)),
+            (1, (f32::NAN, 0.0)),
+            (1, (0.0, f32::INFINITY)),
+            (1, (0.0, -1.0)),
+        ] {
+            assert!(pathing_call(builder, &[point]).is_err());
+        }
+        assert!(pathing_results(Response::default(), 1).is_err());
+        let reply = |distance| Response {
+            query: Some(QueryResponse {
+                pathing: vec![PathingResult { distance }],
+                ..QueryResponse::default()
+            }),
+            ..Response::default()
+        };
+        assert!(pathing_results(reply(Some(0.0)), 0).is_err());
+        assert!(pathing_results(reply(Some(0.0)), 2).is_err());
+        assert_eq!(pathing_results(reply(None), 1).unwrap(), [0.0]);
+        for distance in [Some(-0.1), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert!(pathing_results(reply(distance), 1).is_err());
         }
     }
 }

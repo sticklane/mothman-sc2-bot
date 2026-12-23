@@ -89,6 +89,44 @@ class NativeMatch(unittest.TestCase):
         ):
             run_match(*self.arguments(), gas=True)
 
+    def test_frozen_expansion_models_and_cohesion(self):
+        choices = {"expand": True, "neural": True, "cohesion": True}
+        with (
+            patch(
+                "native_match.verify_models", return_value={"neural.bin": "one"}
+            ) as verify,
+            patch(
+                "native_match.subprocess.run", return_value=self.response(**choices)
+            ) as launch,
+        ):
+            report = run_match(
+                *self.arguments(), expand=True, models=self.arena, cohesion=True
+            )
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(report["model_sha256"], verify.return_value)
+            cmd = launch.call_args.args[0]
+            for name in ("neural.bin", "owm.bin"):
+                self.assertIn(f"{self.arena / name}:/{name}:ro", cmd)
+            self.assertEqual(cmd[-3:], ["--expand", "--models", "--cohesion"])
+        with (
+            patch(
+                "native_match.verify_models", side_effect=[{"a": "old"}, {"a": "new"}]
+            ),
+            patch("native_match.subprocess.run", return_value=self.response(**choices)),
+            self.assertRaisesRegex(ValueError, "model changed"),
+        ):
+            run_match(*self.arguments(), expand=True, models=self.arena, cohesion=True)
+
+    def test_reject_implicit_or_missing_match_choices(self):
+        with self.assertRaisesRegex(ValueError, "require --expand"):
+            run_match(*self.arguments(), models=self.arena)
+        for key in ("expand", "cohesion"):
+            with (
+                patch("native_match.subprocess.run", return_value=self.response()),
+                self.assertRaises(ValueError),
+            ):
+                run_match(*self.arguments(), **{key: True})
+
     def test_delayed_study_settings(self):
         with patch(
             "native_match.subprocess.run",

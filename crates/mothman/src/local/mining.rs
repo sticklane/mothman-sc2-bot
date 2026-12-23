@@ -9,10 +9,13 @@ use crate::{
 use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU32};
 
+mod expansion;
+pub use expansion::BaseOccupancy;
 mod gas;
 pub use gas::GasOccupancy;
 
 const MINING: u32 = u32::MAX;
+const EXPANSION_MINING: u32 = u32::MAX - 1;
 #[derive(Default, Serialize)]
 pub struct Mining {
     pub builder: Option<u64>,
@@ -24,6 +27,8 @@ pub struct Mining {
     pub holds_builder: bool,
     #[serde(skip)]
     gas: Option<gas::GasMining>,
+    #[serde(skip)]
+    expansion: expansion::Expansion,
 }
 
 impl Mining {
@@ -109,9 +114,46 @@ impl Mining {
         self.minerals(world, race, &excluded, orders);
     }
 
+    pub fn propose_expansion(
+        &mut self,
+        world: &World,
+        race: WorkerRace,
+        reserved: &[ProductionSlot],
+        orders: &mut Vec<Candidate>,
+    ) {
+        if world.tick == 0 {
+            return;
+        }
+        let mut excluded = self.excluded(reserved, orders);
+        excluded.extend(self.gas.as_ref().and_then(|gas| gas.builder.map(|b| b.0)));
+        excluded.extend(
+            self.accepted
+                .iter()
+                .rev()
+                .take_while(|(tick, _, _)| world.tick.saturating_sub(*tick) < 8)
+                .map(|&(_, worker, _)| worker),
+        );
+        if let Some((worker, patch)) = self.expansion.propose(world, race, &excluded) {
+            orders.push(Candidate {
+                source: EXPANSION_MINING,
+                intent: Intent::Routine,
+                ability: gas::GATHER,
+                tags: vec![worker],
+                target: Target::Unit(patch),
+                value: 1,
+                events: NonZeroU32::MIN,
+            });
+        }
+    }
+
+    pub fn base_occupancy(&self, world: &World, race: WorkerRace) -> Vec<BaseOccupancy> {
+        self.expansion.occupancy(world, race)
+    }
+
     fn excluded(&self, reserved: &[ProductionSlot], orders: &[Candidate]) -> HashSet<u64> {
         let mut excluded: HashSet<_> = reserved.iter().map(|s| s.producer.0).collect();
         excluded.extend(orders.iter().flat_map(|order| order.tags.iter().copied()));
+        excluded.extend(self.expansion.pending_workers());
         if self.holds_builder {
             excluded.extend(self.builder);
         }
@@ -159,7 +201,7 @@ impl Mining {
 
     fn record_where(&mut self, tick: u32, batch: &Batch, accepted: impl Fn(usize) -> bool) {
         for (index, (action, origin)) in batch.actions().iter().zip(batch.origins()).enumerate() {
-            if origin.is_some_and(|o| o.source == MINING)
+            if origin.is_some_and(|o| matches!(o.source, MINING | EXPANSION_MINING))
                 && accepted(index)
                 && let Action::UnitCommand {
                     tags,
@@ -169,6 +211,9 @@ impl Mining {
             {
                 for &tag in tags {
                     self.accepted.push((tick, tag, *patch));
+                    if origin.is_some_and(|o| o.source == EXPANSION_MINING) {
+                        self.expansion.record(tick, tag, *patch);
+                    }
                     if let Some(gas) = &mut self.gas {
                         gas.record(tick, tag, *patch);
                     }

@@ -18,6 +18,7 @@ from native_opening import (
     SC2_HOME,
     resolve_map,
     sha256,
+    verify_models,
 )
 
 RACES = ("Terran", "Zerg", "Protoss", "Random")
@@ -39,10 +40,17 @@ def run_match(
     *,
     replay=None,
     gas=False,
+    expand=False,
+    models=None,
+    cohesion=False,
     counterattack=False,
     detachment=False,
     study_from=None,
 ):
+    if type(expand) is not bool or type(cohesion) is not bool:
+        raise ValueError("invalid expansion or cohesion setting")
+    if models is not None and not expand:
+        raise ValueError("models require --expand")
     if type(gas) is not bool:
         raise ValueError("invalid gas setting")
     if race not in RACES or opponent not in RACES:
@@ -92,6 +100,15 @@ def run_match(
         raise ValueError(f"expected an executable frozen binary at {binary}")
     if not map_path.is_file():
         raise ValueError(f"missing SC2 map {map_path}")
+    mounts = []
+    digests = None
+    if models is not None:
+        models = Path(models).resolve()
+        if ":" in str(models):
+            raise ValueError("invalid model path")
+        digests = verify_models(models)
+        for name in ("neural.bin", "owm.bin"):
+            mounts.extend(["-v", f"{models / name}:/{name}:ro"])
     binary_digest, map_digest = sha256(binary), sha256(map_path)
     name = f"mothman-match-{uuid.uuid4().hex}"
     command = [
@@ -111,6 +128,7 @@ def run_match(
         f"{binary}:{BINARY}:ro",
         "-v",
         f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
+        *mounts,
         IMAGE,
         "-c",
         RUN_MATCH,
@@ -125,6 +143,9 @@ def run_match(
         str(difficulty),
         str(loop_limit),
         *(["--gas"] if gas else []),
+        *(["--expand"] if expand else []),
+        *(["--models"] if models is not None else []),
+        *(["--cohesion"] if cohesion else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -172,8 +193,18 @@ def run_match(
             "loop_limit": loop_limit,
             "counterattack": counterattack,
         }
-        if gas or "gas" in report:
-            expected["gas"] = gas
+        for key, value in (
+            ("gas", gas),
+            ("expand", expand),
+            ("neural", models is not None),
+            ("cohesion", cohesion),
+        ):
+            if value or key in report:
+                expected[key] = value
+        if models is not None:
+            if verify_models(models) != digests:
+                raise ValueError("model changed during match")
+            report["model_sha256"] = digests
         if detachment or "detachment" in report:
             expected["detachment"] = detachment
         study = report.get("study", {})
@@ -247,6 +278,19 @@ def main():
         action="store_true",
         help="Mine gas and train Reapers, Stalkers or Roaches",
     )
+    parser.add_argument(
+        "--expand", action="store_true", help="Allow a second mining base"
+    )
+    parser.add_argument(
+        "--models",
+        type=Path,
+        help="Use frozen OWM and Goal Cortex weights for expansion timing",
+    )
+    parser.add_argument(
+        "--cohesion",
+        action="store_true",
+        help="Keep faster units near their advancing group",
+    )
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument(
         "--detachment",
@@ -273,6 +317,9 @@ def main():
             replay=args.replay,
             counterattack=args.counterattack,
             gas=args.gas,
+            expand=args.expand,
+            models=args.models,
+            cohesion=args.cohesion,
             detachment=args.detachment,
             study_from=args.study_from,
         )

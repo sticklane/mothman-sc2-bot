@@ -146,7 +146,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twelve current Rust functions whose syntax is shared with Rattle
+extracts fourteen current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -162,6 +162,10 @@ The eleventh checks that an assault continues with surviving forces and
 requires a fresh group to assemble after a wipe. The twelfth checks
 the decision to save minerals for advanced production. It requires an
 idle eligible producer, enough gas and enough remaining half-supply.
+Two contracts cover expansion. The first checks staffing, safety, a free
+builder, policy approval and the bank. The second permits releasing a
+claim after failure or builder death only in the absence of a pending
+or completed expansion. The caller matches SC2 errors to unit and ability.
 The ordinary ledger still checks minerals and settles the purchase.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
@@ -214,7 +218,7 @@ approach must be short, walkable and clear of known hazards. Compare
 casualties and mining at the same clock as well as the final outcome.
 The default keeps the original target selection.
 
-This is a local baseline. It lacks upgrades, expansion management,
+This is a local baseline. It lacks upgrades, management beyond two bases,
 adaptive builds, full neural strategy control and ladder joining.
 A win against a computer opponent establishes no ladder rating.
 
@@ -247,6 +251,71 @@ harvesting automatically, so the planner accounts for that assignment
 before transferring mineral workers. Compare worker damage, production
 and later trade alongside first contact. A faster attack can leave fewer
 reinforcements.
+
+### Compare the second mineral line with and without neural advice
+
+Use the same seed, game limit, map and binary. Freeze weights once using
+the source revision of a clean checkout. Keep this model directory for
+both match play and opening experiments.
+
+```bash
+python3 -B crates/mothman/tools/freeze_models.py "$RUN/models" --source-revision "$REV"
+args=("$RUN/matchplay" --seed 4128 --race Terran --opponent Protoss --difficulty 1
+      --caps 540 260 900 --map IncorporealAIE_v4.SC2Map --loop-limit 6608 --gas --expand)
+python3 -B tools/eval-loop/native_match.py "${args[@]}" \
+    --replay "$RUN/fixed.SC2Replay" > "$RUN/fixed.json"
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --models "$RUN/models" \
+    --replay "$RUN/net.SC2Replay" > "$RUN/net.json"
+python3 -B tools/eval-loop/expansion_review.py "$RUN/fixed.json" "$RUN/net.json"
+```
+
+The fixed plan waits for production, the first base's worker target, a
+safe home and the actual purchase price. Worker count includes an estimate
+for workers inside a completed gas structure. SC2 checks footprints and
+path distances from an idle or empty-handed mineral worker. The controller
+compares the best legal center of each resource line. A missing or zero
+distance cannot authorize a trip. The game can still block a builder later.
+A matching delayed error or confirmed death can reopen the purchase after
+24 loops. The audit rejects any errors or retries even if the hall finishes.
+
+A surplus worker can switch to a completed expansion each step. Transfers
+check nearby visible threats along a straight corridor. Terrain can change
+the actual route. Compare local mineral assignments after excluding workers
+in transit, total workers, income and estimated trades at the same cutoff.
+An assignment alone does not establish a completed mining trip.
+
+With `--models`, the opponent predictor and Goal Cortex run under player
+vision. Each increase in collected minerals contributes its current
+expansion share to a running total. The policy waits until this total
+covers the price. This is a timing experiment. Only the ordinary ledger
+can spend resources. The Racket governor instead adjusts a rolling reserve
+horizon. Earlier advice can persist here, score income must be present and
+monotonic, and inputs for production drain, upgrades and scouting are
+incomplete. Keep both policies experimental.
+
+### Check support during the first assault
+
+Add `--cohesion` to one arm of an otherwise identical match. Faster units
+can follow a slower ally on a long approach, or use short attack waypoints
+near the objective. Local combat and accepted nonstrategic orders keep
+priority. A surviving unit may still lose its support during the fight.
+Check the first joint volley and later casualties separately.
+
+```bash
+args=("$RUN/matchplay" --seed 789 --race Terran --opponent Zerg --difficulty 1
+      --caps 540 260 900 --map AcropolisAIE.SC2Map --loop-limit 5600 --gas --study-from 3700)
+python3 -B tools/eval-loop/native_match.py "${args[@]}" \
+    --replay "$RUN/solo.SC2Replay" > "$RUN/solo.json"
+python3 -B tools/eval-loop/native_match.py "${args[@]}" --cohesion \
+    --replay "$RUN/group.SC2Replay" > "$RUN/group.json"
+python3 -B tools/eval-loop/cohesion_review.py "$RUN/solo.json" "$RUN/group.json" \
+    --fast 49 --support 48
+```
+
+Repeat the unit flags for other compositions. The comparison checks
+matching observations through the first changed army command. A rising
+cooldown suggests a shot. The current order target may differ from the
+unit hit. Review distances, action cost and both sides' losses together.
 
 ### Replay an assault with three target choices
 

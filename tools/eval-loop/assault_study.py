@@ -209,7 +209,10 @@ def compare(source, runs, xy, radius):
                 )
             )
             or any(arm[k] != base[k] for k in ("binary_sha256", "loop_limit"))
-            or arm.get("gas", False) != source.get("gas", False)
+            or any(
+                arm.get(k, False) != source.get(k, False)
+                for k in ("gas", "expand", "cohesion", "neural", "model_sha256")
+            )
             or arm["study"]["start"] != start
             or arm["counterattack"] != (name == "counterattack")
             or arm["detachment"] != (name == "detachment")

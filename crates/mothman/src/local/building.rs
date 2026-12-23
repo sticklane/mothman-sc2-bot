@@ -5,7 +5,7 @@ use crate::{
     world::{Unit, UnitData, World},
 };
 use serde::Serialize;
-use std::error::Error;
+use std::{collections::HashSet, error::Error};
 
 #[derive(Debug, Serialize, Default)]
 pub struct FirstBuilding {
@@ -70,45 +70,12 @@ impl FirstBuilding {
         trigger_supply: u32,
         ledger: &'a mut ResourceLedger,
     ) -> Result<Option<BuildingReservation<'a>>, Box<dyn Error>> {
+        let Some(place) = self.find_placement(game, world, data, building, false)? else {
+            return Ok(None);
+        };
         let cost = building.price();
-        if self.accepted.is_some()
-            || building.observed_pending()
-            || !building.prerequisites_ready()
-            || world.minerals < cost.minerals
-            || world.vespene < cost.gas
-        {
-            return Ok(None);
-        }
-        let hall = world
-            .allies
-            .values()
-            .filter(|u| matches!(u.kind, 18 | 59 | 86) && u.progress >= 1. && !u.flying)
-            .min_by_key(|u| u.tag)
-            .ok_or("no starting hall")?;
-        let points = if building.kind() == 86 {
-            expansion_sites(hall, world, data)
-        } else {
-            home_sites(hall, world)
-        };
-        let &(x, y) = points
-            .first()
-            .ok_or("no starting production site candidates")?;
-        let distance = |p: &ProducerTag| {
-            let u = &world.allies[&p.0];
-            (u.x - x).hypot(u.y - y)
-        };
-        let Some(builder) = building
-            .producer_tags()
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.0.cmp(&b.0)))
-        else {
-            return Ok(None);
-        };
-        let answers = game.placements(building.ability(), builder.0, &points)?;
-        self.placements_checked += points.len();
-        let Some(((x, y), _)) = points.into_iter().zip(answers).find(|(_, ok)| *ok) else {
-            return Ok(None);
-        };
-        let reservation = building.reserve(ledger, BuildingPlacement { builder, x, y });
+        let BuildingPlacement { builder, x, y } = place;
+        let reservation = building.reserve(ledger, place);
         if reservation.is_some() {
             self.builder = Some(builder.0);
             self.placement = Some((x, y));
@@ -118,6 +85,122 @@ impl FirstBuilding {
         }
         Ok(reservation)
     }
+
+    /// Ask SC2 for a legal site before borrowing the ledger. A failed
+    /// placement leaves the budget available for other purchases.
+    pub fn find_placement(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+        compare_routes: bool,
+    ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+        let cost = building.price();
+        if self.accepted.is_some()
+            || building.observed_pending()
+            || !building.prerequisites_ready()
+            || world.minerals < cost.minerals
+            || world.vespene < cost.gas
+        {
+            return Ok(None);
+        }
+        let Some(hall) = world
+            .allies
+            .values()
+            .filter(|u| town_hall(u, world) && u.progress.is_finite() && u.progress >= 1.)
+            .min_by_key(|u| u.tag)
+        else {
+            return Ok(None);
+        };
+        let expansion = building.is_expansion();
+        let route_expansion = expansion && compare_routes;
+        let site_groups = if expansion {
+            let mut groups = expansion_sites(hall, world, data);
+            if !compare_routes {
+                // Scripted opening drills test the first mineral line.
+                groups.truncate(1);
+            }
+            groups
+        } else {
+            vec![home_sites(hall, world)]
+        };
+        let points: Vec<_> = site_groups.iter().flatten().copied().collect();
+        let Some(&first) = points.first() else {
+            return Ok(None);
+        };
+        let distance_from_first = |p: &ProducerTag| distance(first, &world.allies[&p.0]);
+        let Some(builder) = building
+            .producer_tags()
+            .filter(|p| !route_expansion || can_leave_line(world, &world.allies[&p.0]))
+            .min_by(|a, b| {
+                distance_from_first(a)
+                    .total_cmp(&distance_from_first(b))
+                    .then(a.0.cmp(&b.0))
+            })
+        else {
+            return Ok(None);
+        };
+        let answers = game.placements(building.ability(), builder.0, &points)?;
+        self.placements_checked += points.len();
+        let site = if route_expansion {
+            let legal = top_legal_per_group(&site_groups, &answers);
+            let paths = game.path_distances(builder.0, &legal)?;
+            shortest_reachable(&legal, &paths)
+        } else {
+            points
+                .into_iter()
+                .zip(answers)
+                .find_map(|(point, ok)| ok.then_some(point))
+        };
+        let Some((x, y)) = site else {
+            return Ok(None);
+        };
+        Ok(Some(BuildingPlacement { builder, x, y }))
+    }
+}
+
+// Long trips should not take a gas worker, discard cargo, or replace a queue.
+fn can_leave_line(world: &World, worker: &Unit) -> bool {
+    if worker.buffs.iter().any(|b| matches!(b, 271..=275)) {
+        return false;
+    }
+    match worker.orders.as_slice() {
+        [] => true,
+        [order] => world
+            .neutral
+            .get(&order.target)
+            .is_some_and(|u| u.mineral_contents > 0),
+        _ => false,
+    }
+}
+
+/// Placement queries preserve point order. Keep the first legal center
+/// from each resource line so path length cannot favor an off-center pad.
+fn top_legal_per_group(groups: &[Vec<(f32, f32)>], placements: &[bool]) -> Vec<(f32, f32)> {
+    let mut remaining = placements;
+    groups
+        .iter()
+        .filter_map(|group| {
+            let (answers, rest) = remaining.split_at(group.len());
+            remaining = rest;
+            group
+                .iter()
+                .copied()
+                .zip(answers)
+                .find_map(|(site, &legal)| legal.then_some(site))
+        })
+        .collect()
+}
+
+fn shortest_reachable(points: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)> {
+    points
+        .iter()
+        .copied()
+        .zip(paths.iter().copied())
+        .filter(|&(_, path)| path.is_finite() && path > 0.)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(site, _)| site)
 }
 
 fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
@@ -140,64 +223,152 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     sites.into_iter().map(|(p, _)| p).collect()
 }
 
-// Fogged neutral fields still identify resource locations. Choose a nearby
-// line apart from the main, then minimize distances to its resources among
-// half-tile candidate centers. The engine validates each actual footprint.
-fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
+fn town_hall(unit: &Unit, world: &World) -> bool {
+    matches!(unit.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+        && unit.tag != 0
+        && unit.health.is_finite()
+        && unit.health > 0.
+        && !unit.hallucination
+        && !unit.flying
+        && unit.x.is_finite()
+        && unit.y.is_finite()
+        && !world.dead_units.contains(&unit.tag)
+}
+
+fn distance(point: (f32, f32), unit: &Unit) -> f32 {
+    (point.0 - unit.x).hypot(point.1 - unit.y)
+}
+
+// Fogged neutral fields still identify resource locations. Choose the
+// separate lines with plausible footprints. SC2 checks buildability
+// before the ledger reserves an order.
+fn expansion_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
+    const SEPARATE_BASE_DISTANCE: f32 = 12.0;
+    const CLUSTER_RADIUS: f32 = 15.0;
+    let occupied: Vec<_> = world
+        .allies
+        .values()
+        .chain(world.enemies.values())
+        .filter(|u| town_hall(u, world))
+        .chain(std::iter::once(hall))
+        .collect();
+    let separate = |point| {
+        occupied
+            .iter()
+            .all(|base| distance(point, base) > SEPARATE_BASE_DISTANCE)
+    };
+
     let mut fields: Vec<_> = world
         .neutral
-        .values()
-        .filter_map(|u| {
+        .iter()
+        .filter_map(|(&tag, u)| {
             let kind = data.units.get(&u.kind)?;
-            let distance = (hall.x - u.x).hypot(hall.y - u.y);
-            ((kind.has_minerals || kind.has_vespene) && distance > 12.).then_some((
-                u,
-                kind.has_minerals,
-                distance,
-            ))
+            (tag != 0
+                && tag == u.tag
+                && (kind.has_minerals || kind.has_vespene)
+                && u.x.is_finite()
+                && u.y.is_finite()
+                && !world.dead_units.contains(&tag))
+            .then_some((u, kind.has_minerals, distance((u.x, u.y), hall)))
         })
         .collect();
-    fields.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.tag.cmp(&b.0.tag)));
-    let Some(&(seed, _, _)) = fields.iter().find(|f| f.1) else {
-        return vec![];
-    };
-    fields.retain(|(u, _, _)| (seed.x - u.x).hypot(seed.y - u.y) <= 15.);
-    let mut sites = vec![];
-    for dx in -10..=10 {
-        for dy in -10..=10 {
-            let x = seed.x.floor() + 0.5 + dx as f32;
-            let y = seed.y.floor() + 0.5 + dy as f32;
-            let mut total = 0.;
-            let mut minerals = 0;
-            let mut gas = 0;
-            for &(u, mineral, _) in &fields {
-                let d = (x - u.x).hypot(y - u.y);
-                if d < 5. {
-                    total = f32::INFINITY;
-                    break;
+    fields.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then(a.0.tag.cmp(&b.0.tag)));
+    let available: Vec<_> = fields
+        .iter()
+        .copied()
+        .filter(|(u, _, _)| separate((u.x, u.y)))
+        .collect();
+    let mut groups = Vec::new();
+    let mut covered = HashSet::new();
+    for &(seed, _, _) in available.iter().filter(|(_, mineral, _)| *mineral) {
+        if covered.contains(&seed.tag) {
+            continue;
+        }
+        let line: Vec<_> = available
+            .iter()
+            .copied()
+            .filter(|(u, _, _)| distance((seed.x, seed.y), u) <= CLUSTER_RADIUS)
+            .collect();
+        if line.len() < 7 || line.iter().all(|(_, mineral, _)| *mineral) {
+            continue;
+        }
+
+        let mut sites = Vec::new();
+        for dx in -10..=10 {
+            for dy in -10..=10 {
+                let point = (
+                    seed.x.floor() + 0.5 + dx as f32,
+                    seed.y.floor() + 0.5 + dy as f32,
+                );
+                if !separate(point) || fields.iter().any(|(u, _, _)| distance(point, u) < 5.) {
+                    continue;
                 }
-                if d <= 10. {
-                    if mineral {
-                        minerals += 1;
-                    } else {
-                        gas += 1;
+                let mut total = 0.;
+                let mut minerals = 0;
+                let mut gas = 0;
+                for &(u, mineral, _) in &line {
+                    let d = distance(point, u);
+                    if d <= 10. {
+                        if mineral {
+                            minerals += 1;
+                        } else {
+                            gas += 1;
+                        }
                     }
+                    total += d;
                 }
-                total += d;
-            }
-            if minerals >= 6 && gas >= 1 && total.is_finite() {
-                sites.push(((x, y), total));
+                if minerals >= 6 && gas >= 1 {
+                    sites.push((point, total));
+                }
             }
         }
+        if !sites.is_empty() {
+            sites.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let center = sites[0].0;
+            covered.extend(line.iter().filter_map(|(resource, mineral, _)| {
+                (*mineral && distance(center, resource) <= 10.).then_some(resource.tag)
+            }));
+            covered.insert(seed.tag);
+            groups.push(sites.into_iter().map(|(point, _)| point).collect());
+        }
     }
-    sites.sort_by(|a, b| a.1.total_cmp(&b.1));
-    sites.into_iter().map(|(point, _)| point).collect()
+    groups
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn only_free_or_empty_handed_mineral_workers_can_leave() {
+        use crate::world::Order;
+        let mut world = World::default();
+        world.neutral.insert(
+            41,
+            Unit {
+                mineral_contents: 900,
+                ..Default::default()
+            },
+        );
+        let mut worker = Unit::default();
+        assert!(can_leave_line(&world, &worker));
+        let gather = Order {
+            ability: 295,
+            target: 41,
+            point: None,
+        };
+        worker.orders.push(gather.clone());
+        assert!(can_leave_line(&world, &worker));
+        worker.orders[0].target = 42;
+        assert!(!can_leave_line(&world, &worker));
+        worker.orders[0].target = 41;
+        worker.orders.push(gather);
+        assert!(!can_leave_line(&world, &worker));
+        worker.orders.clear();
+        worker.buffs.push(271);
+        assert!(!can_leave_line(&world, &worker));
+    }
 
     #[test]
     fn natural_uses_a_distinct_resource_line_even_with_fogged_contents() {
@@ -259,8 +430,58 @@ mod tests {
         assert!(
             sites
                 .iter()
+                .flatten()
                 .all(|&(x, y)| x.fract() == 0.5 && y.fract() == 0.5 && x > hall.x + 16.)
         );
+        w.allies.insert(
+            60,
+            Unit {
+                tag: 60,
+                kind: 132,
+                x: hall.x + 28.,
+                y: hall.y,
+                health: 1500.,
+                progress: 0.5,
+                ..Unit::default()
+            },
+        );
+        assert!(expansion_sites(&hall, &w, &data).is_empty());
+        w.dead_units.push(60);
+        assert_eq!(expansion_sites(&hall, &w, &data), sites);
+
+        let second_line: Vec<_> = w
+            .neutral
+            .values()
+            .filter(|u| u.tag > 10)
+            .map(|u| Unit {
+                tag: u.tag + 10,
+                x: u.x + 28.,
+                ..u.clone()
+            })
+            .collect();
+        w.neutral
+            .extend(second_line.into_iter().map(|u| (u.tag, u)));
+        let groups = expansion_sites(&hall, &w, &data);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], sites[0]);
+        assert!(groups[1][0].0 > groups[0][0].0 + 20.);
+    }
+
+    #[test]
+    fn shortest_path_compares_only_the_best_legal_center_per_line() {
+        let a = (10.5, 20.5);
+        let b = (11.5, 20.5);
+        let c = (12.5, 20.5);
+        let d = (30.5, 20.5);
+        let e = (40.5, 20.5);
+        let groups = vec![vec![a, b, c], vec![d], vec![e]];
+        let legal = top_legal_per_group(&groups, &[false, true, true, false, true]);
+        assert_eq!(legal, [b, e]);
+        assert_eq!(shortest_reachable(&legal, &[34., 27.]), Some(e));
+        assert_eq!(shortest_reachable(&legal, &[27., 27.]), Some(b));
+        assert_eq!(shortest_reachable(&legal, &[0., 27.]), Some(e));
+        assert_eq!(shortest_reachable(&legal, &[f32::NAN, f32::INFINITY]), None);
+        assert_eq!(shortest_reachable(&legal, &[-1., 0.]), None);
     }
 
     #[test]

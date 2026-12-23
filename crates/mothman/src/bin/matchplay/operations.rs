@@ -9,6 +9,11 @@ use mothman::{
 };
 use std::{collections::BTreeMap, num::NonZeroU32};
 
+#[path = "operations/cohesion.rs"]
+mod cohesion;
+
+use cohesion::Cohesion;
+
 pub(super) const ARMY: u32 = 2;
 const ATTACK: u32 = 23;
 const DEPARTURE_SUPPLY: f32 = 4.0;
@@ -28,6 +33,7 @@ pub struct Operations {
     structures: BTreeMap<u64, Structure>,
     objective: Option<Point>,
     visited: Vec<Point>,
+    cohesion: Option<Cohesion>,
 }
 
 /// Surviving units can continue their operation below the launch
@@ -37,6 +43,13 @@ pub fn continue_assault(active: bool, alive: bool, assembled: bool) -> bool {
 }
 
 impl Operations {
+    pub fn with_cohesion(enabled: bool) -> Self {
+        Self {
+            cohesion: enabled.then(Cohesion::default),
+            ..Self::default()
+        }
+    }
+
     pub fn plan(
         &mut self,
         world: &World,
@@ -70,6 +83,9 @@ impl Operations {
         self.departed =
             continue_assault(self.departed, !force.is_empty(), supply >= DEPARTURE_SUPPLY);
         if force.is_empty() {
+            if let Some(cohesion) = &mut self.cohesion {
+                *cohesion = Cohesion::default();
+            }
             return Vec::new();
         }
         let groups = vec![Group {
@@ -134,21 +150,18 @@ impl Operations {
             return groups;
         };
 
-        let tags = force
-            .into_iter()
-            .filter(|unit| ready_for_route(unit, (x, y)) && !in_local_combat(unit, data, &visible))
-            .map(|unit| unit.tag)
-            .collect::<Vec<_>>();
-        if !tags.is_empty() {
-            external.push(Candidate {
-                source: ARMY,
-                intent: Intent::Routine,
-                ability: ATTACK,
-                target: Target::Point { x, y },
-                tags,
-                value: 1,
-                events: NonZeroU32::MIN,
-            });
+        let goal = (x, y);
+        if let Some(cohesion) = &mut self.cohesion {
+            cohesion.plan(&force, data, map, &visible, goal, external);
+        } else {
+            let tags = force
+                .into_iter()
+                .filter(|unit| {
+                    ready_for_route(unit, goal) && !in_local_combat(unit, data, &visible)
+                })
+                .map(|unit| unit.tag)
+                .collect();
+            attack_route(external, goal, tags);
         }
         groups
     }
@@ -218,6 +231,20 @@ impl Operations {
                 })
         };
         choose(&mut starts).or_else(|| choose(&mut sweep))
+    }
+}
+
+fn attack_route(external: &mut Vec<Candidate>, (x, y): Point, tags: Vec<u64>) {
+    if !tags.is_empty() {
+        external.push(Candidate {
+            source: ARMY,
+            intent: Intent::Routine,
+            ability: ATTACK,
+            target: Target::Point { x, y },
+            tags,
+            value: 1,
+            events: NonZeroU32::MIN,
+        });
     }
 }
 
@@ -375,5 +402,133 @@ mod tests {
         orders.clear();
         ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
         assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
+    }
+
+    fn mixed_force() -> (World, UnitData, MapInfo) {
+        let (mut world, mut data, map) = fixture();
+        let slow = data.units.get_mut(&48).unwrap();
+        slow.movement_speed = 3.0;
+        let mut fast = slow.clone();
+        fast.movement_speed = 5.0;
+        data.units.insert(49, fast);
+        let scout = world.allies.get_mut(&2).unwrap();
+        scout.kind = 49;
+        scout.y = 5.0;
+        (world, data, map)
+    }
+
+    fn route_for(candidates: &[Candidate], actor: u64) -> Option<Point> {
+        candidates.iter().find_map(|c| {
+            if let Target::Point { x, y } = c.target
+                && c.tags.contains(&actor)
+            {
+                return Some((x, y));
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn long_approach_follows_once_and_leaves_queued_orders_alone() {
+        let (mut world, data, map) = mixed_force();
+        let mut cohesion = cohesion::Cohesion::default();
+        let mut orders = Vec::new();
+        for first in [true, false, false] {
+            let force: Vec<_> = (2..=5).map(|i| &world.allies[&i]).collect();
+            cohesion.plan(&force, &data, &map, &[], (60., 60.), &mut orders);
+            let ours: Vec<_> = orders.iter().filter(|c| c.tags.contains(&2)).collect();
+            assert_eq!(ours.len(), usize::from(first));
+            if first {
+                assert_eq!(ours[0].ability, 16);
+                assert_eq!(ours[0].target, Target::Unit(5));
+            }
+            world.allies.get_mut(&2).unwrap().orders.push(Order {
+                ability: 16,
+                target: 5,
+                point: None,
+            });
+            orders.clear();
+        }
+    }
+
+    #[test]
+    fn stages_fast_unit_until_core_closes_and_recognizes_replacement_route() {
+        let (mut world, data, map) = mixed_force();
+        let mut ops = Operations::with_cohesion(true);
+        let mut candidates = Vec::new();
+        let army = [2, 3, 4, 5];
+        let groups = ops.plan(&world, &data, &map, &army, &mut candidates);
+        let stage = route_for(&candidates, 2).unwrap();
+        assert_eq!(groups[0].tags, army);
+        assert_eq!(route_for(&candidates, 5), Some((14.0, 14.0)));
+        assert!((distance(stage, (2.0, 5.0)) - 6.0).abs() < 0.01);
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some(stage),
+        });
+
+        world.allies.get_mut(&5).unwrap().x += 1.0;
+        candidates.clear();
+        ops.plan(&world, &data, &map, &army, &mut candidates);
+        assert_eq!(route_for(&candidates, 2), None);
+
+        let core = world.allies.get_mut(&5).unwrap();
+        (core.x, core.y) = stage;
+        for _ in 0..2 {
+            candidates.clear();
+            ops.plan(&world, &data, &map, &army, &mut candidates);
+            assert!(distance(route_for(&candidates, 2).unwrap(), stage) > 3.0);
+        }
+        let replacement = route_for(&candidates, 2).unwrap();
+        world.allies.get_mut(&2).unwrap().orders[0].point = Some(replacement);
+        candidates.clear();
+        ops.plan(&world, &data, &map, &army, &mut candidates);
+        assert_eq!(route_for(&candidates, 2), None);
+    }
+
+    #[test]
+    fn leaves_local_fights_and_nonstrategic_orders_to_their_owners() {
+        let (mut world, data, map) = mixed_force();
+        let mut ops = Operations::with_cohesion(true);
+        let mut candidates = Vec::new();
+        let army = [2, 3, 4, 5];
+        world.enemies.insert(10, unit(10, 48, 3.0, 5.0));
+        ops.plan(&world, &data, &map, &army, &mut candidates);
+        assert_eq!(route_for(&candidates, 2), None);
+
+        world.enemies.clear();
+        candidates.clear();
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((13.0, 12.0)),
+        });
+        ops.plan(&world, &data, &map, &army, &mut candidates);
+        assert_eq!(route_for(&candidates, 2), None);
+    }
+
+    #[test]
+    fn ignores_distant_trailing_reinforcements() {
+        let (mut world, data, mut map) = mixed_force();
+        map.start_locations.clear();
+        // A remembered structure keeps this objective fixed as units move.
+        let mut ops = Operations::with_cohesion(true);
+        ops.structures.insert(
+            10,
+            Structure {
+                position: (14.0, 14.0),
+                flying: false,
+            },
+        );
+        let scout = world.allies.get_mut(&2).unwrap();
+        (scout.x, scout.y) = (13.0, 14.0);
+        for tag in 3..=5 {
+            let peer = world.allies.get_mut(&tag).unwrap();
+            (peer.x, peer.y) = (0.5, 0.5);
+        }
+        let mut candidates = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut candidates);
+        assert_eq!(route_for(&candidates, 2), Some((14.0, 14.0)));
     }
 }

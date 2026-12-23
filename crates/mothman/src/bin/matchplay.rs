@@ -4,6 +4,8 @@
 mod inject;
 #[path = "matchplay/macro_plan.rs"]
 mod macro_plan;
+#[path = "matchplay/natural.rs"]
+mod natural;
 #[path = "matchplay/operations.rs"]
 mod operations;
 #[path = "matchplay/study.rs"]
@@ -34,6 +36,9 @@ struct Stats {
     workers_ordered: u32,
     providers_ordered: u32,
     buildings_ordered: u32,
+    expansion_order: Option<u32>,
+    expansion_orders: u32,
+    expansion_complete: Option<u32>,
     gas_orders: u32,
     last_gas_order: Option<u32>,
     first_gas_income: Option<u32>,
@@ -78,7 +83,13 @@ impl Stats {
                 self.providers_ordered += 1;
                 self.last_supply_order = Some(tick);
             }
-            Admission::Building(_) => self.buildings_ordered += 1,
+            Admission::Building(b) => {
+                self.buildings_ordered += 1;
+                if b.is_expansion() {
+                    self.expansion_orders += 1;
+                    self.expansion_order = Some(tick);
+                }
+            }
         }
     }
 }
@@ -117,6 +128,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let mut flag = |name: &str| {
+        if args.last().is_some_and(|s| s == name) {
+            args.pop();
+            true
+        } else {
+            false
+        }
+    };
+    let cohesion = flag("--cohesion");
+    let neural = flag("--models");
+    let expand = flag("--expand");
+    if neural && !expand {
+        return Err("models require expansion policy".into());
+    }
     let use_gas = args.last().is_some_and(|s| s == "--gas");
     if use_gas {
         args.pop();
@@ -135,7 +160,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--study-from TICK] [--counterattack | --detachment]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion] [--study-from TICK] [--counterattack | --detachment]"
                 .into(),
         );
     };
@@ -162,7 +187,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         difficulty.parse()?,
     )?;
     let (map, data) = game.load()?;
-    let mut operations = operations::Operations::default();
+    let mut operations = operations::Operations::with_cohesion(cohesion);
+    let mut planner = natural::Planner::new(neural)?;
+    let mut starting_base = None;
+    let mut expansion_base = None;
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
     let mut stats = Stats::default();
@@ -220,7 +248,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             mining.observe_gas(&world, race);
         }
         let occupancy = mining.gas_occupancy(&world);
-        let frame = macro_plan::Frame::observe(&world, &data, race, use_gas, occupancy.hidden)?;
+        let frame =
+            macro_plan::Frame::observe(&world, &data, race, use_gas, expand, occupancy.hidden)?;
         let mut army = frame.combat.completed_tags().to_vec();
         if let Some(advanced) = &frame.advanced {
             let tags = advanced.completed_tags();
@@ -247,8 +276,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             stats.first_army.get_or_insert(world.tick);
         }
         stats.peak_army = stats.peak_army.max(army.len());
+        if expand {
+            let mut halls = world.allies.values().filter(|u| {
+                matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            });
+            if world.tick == 0 {
+                starting_base = halls.next().map(|u| u.tag);
+            }
+            if let Some(hall) = halls.find(|u| Some(u.tag) != starting_base) {
+                expansion_base.get_or_insert(hall.tag);
+                stats.expansion_complete.get_or_insert(world.tick);
+            }
+        }
         if world.tick % 448 == 0 || world.tick == limit {
             checkpoints.push(json!({
+                "bases":expand.then(||mining.base_occupancy(&world,race)),
+                "advice":planner.last,
                 "tick":world.tick, "used":world.food_used, "cap":world.food_cap,
                 "minerals":world.minerals,"gas":world.vespene,"gas_workers":occupancy.assigned,
                 "hidden_workers":occupancy.hidden,"advanced":frame.advanced.as_ref().map_or(0,|a|a.completed_units()), "army":army.len(), "enemy":world.enemies.len(),
@@ -261,8 +309,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             break ("Limit".to_owned(), world.tick, vec![]);
         }
         let mut ledger = frame.ledger(&world);
-        let plan = frame.reserve(&mut game, &world, &data, &mut ledger, stats.last_gas_order)?;
+        let build_natural = expand
+            && stats.expansion_complete.is_none()
+            && planner.observe(&world, &data, &frame, ledger.available(), occupancy.hidden)?;
+        let plan = frame.reserve(
+            &mut game,
+            &world,
+            &data,
+            &mut ledger,
+            stats.last_gas_order,
+            build_natural,
+        )?;
         let (slots, mut external) = production::proposals(plan.as_ref())?;
+        if expand {
+            mining.propose_expansion(&world, race, &slots, &mut external);
+        }
         if use_gas {
             mining.propose_with_gas(&world, race, &slots, &mut external);
         } else {
@@ -298,7 +359,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(study) = &mut study {
                 study.record(&batch, &ack);
             }
-            if use_gas {
+            if use_gas || expand {
                 mining.record_accepted(world.tick, &batch, &ack);
             }
             for ((action, origin), result) in batch
@@ -339,6 +400,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 mining.expect_gas_builder(builder.0, &world.neutral[geyser]);
             }
+            if let Admission::Building(b) = &receipt
+                && b.is_expansion()
+            {
+                planner.accepted(admitted[0].producer.0);
+            }
             stats.record(world.tick, receipt);
         }
         game.advance(4)?;
@@ -354,6 +420,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut report = json!({
         "requested":requested,"race":format!("{race:?}"),"seed":seed,
         "opponent":opponent,"difficulty":difficulty.parse::<u32>()?,
+        "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
         "gas":use_gas,"counterattack":counterattack,"detachment":detachment,
         "caps":[caps.apm,caps.epm,caps.burst_apm],
         "loop_limit":limit,"end_tick":end_tick,"result":result,

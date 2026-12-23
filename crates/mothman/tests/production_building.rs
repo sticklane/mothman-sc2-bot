@@ -274,6 +274,8 @@ fn captured_game_data_prices_incremental_zerg_costs_and_ground_builds() {
         (OpeningBuilding::Gateway, 883, 150),
         (OpeningBuilding::Hatchery, 1152, 300),
         (OpeningBuilding::SpawningPool, 1155, 200),
+        (OpeningBuilding::CommandCenter, 318, 400),
+        (OpeningBuilding::Nexus, 880, 400),
     ] {
         let plan = ProductionBuilding::observe(&World::default(), &data, building).unwrap();
         assert_eq!(plan.ability(), ability);
@@ -325,4 +327,79 @@ fn repeat_structure_goal_counts_existing_buildings_and_preserves_pending_claims(
     );
     let next = ProductionBuilding::observe_goal(&observation, &data, kind, 3).unwrap();
     assert!(next.reserve(&mut ledger(&next, 300), site(1)).is_some());
+}
+
+#[test]
+fn expansion_goal_counts_grounded_town_halls_and_their_upgrades() {
+    let mut data = catalog();
+    data.units
+        .extend([(18, 318), (59, 880)].map(|(kind, ability)| {
+            (
+                kind,
+                UnitType {
+                    structure: true,
+                    ability,
+                    mineral_cost: 400,
+                    ..UnitType::default()
+                },
+            )
+        }));
+    for (race, main_kind, natural_kind, worker, price) in [
+        (WorkerRace::Terran, 132, 130, 45, 400),
+        (WorkerRace::Protoss, 59, 59, 84, 400),
+        (WorkerRace::Zerg, 100, 101, 104, 300),
+    ] {
+        let expansion = OpeningBuilding::expansion(race);
+        assert!(expansion.is_expansion());
+        let mut world = world([
+            unit(1, main_kind, 1., 10., 10.),
+            unit(2, worker, 1., 12., 10.),
+            Unit {
+                hallucination: true,
+                ..unit(3, natural_kind, 1., 25.5, 30.5)
+            },
+            unit(4, natural_kind, 1., 25.5, 30.5),
+            Unit {
+                flying: true,
+                ..unit(5, natural_kind, 1., 40., 40.)
+            },
+        ]);
+        world.dead_units.push(4);
+        let plan = ProductionBuilding::observe_goal(&world, &data, expansion, 2).unwrap();
+        assert!(plan.is_expansion());
+        assert_eq!(plan.price(), resources(price, 0));
+        assert_eq!(plan.progress(&world, site(2)), BuildingProgress::Pending);
+        let mut bank = ledger(&plan, price);
+        let build = plan.reserve(&mut bank, site(2)).unwrap();
+        assert_eq!(build.slot().producer, ProducerTag(2));
+        build.commit(true);
+        assert_eq!(bank.available(), resources(0, 4));
+
+        world
+            .allies
+            .insert(6, unit(6, natural_kind, 0.25, 25.5, 30.5));
+        let pending = ProductionBuilding::observe_goal(&world, &data, expansion, 2).unwrap();
+        assert!(pending.observed_pending());
+        assert_eq!(
+            pending.progress(&world, site(2)),
+            BuildingProgress::Started { tag: 6 }
+        );
+        assert!(
+            pending
+                .reserve(&mut ledger(&pending, price), site(2))
+                .is_none()
+        );
+
+        world.allies.get_mut(&6).unwrap().progress = 1.;
+        let complete = ProductionBuilding::observe_goal(&world, &data, expansion, 2).unwrap();
+        assert_eq!(
+            complete.progress(&world, site(2)),
+            BuildingProgress::Complete { tag: 6 }
+        );
+        assert!(
+            complete
+                .reserve(&mut ledger(&complete, price), site(2))
+                .is_none()
+        );
+    }
 }

@@ -113,6 +113,10 @@ class AssaultStudy(unittest.TestCase):
             ("result", "Victory"),
             ("seed", 7),
             ("detachment", True),
+            ("expand", True),
+            ("cohesion", True),
+            ("neural", True),
+            ("model_sha256", {"neural.bin": "changed"}),
         ]:
             with (
                 patch.dict(self.runs["counterattack"], {key: value}),

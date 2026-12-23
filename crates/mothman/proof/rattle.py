@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/natural.rs",
+        "release_claim",
+        "(builder_dead || matching_error) && not pending && not complete",
+    ),
+    (
+        "bin/matchplay/natural.rs",
+        "allow_natural",
+        "staffed && safe && available && approved && not (ltb bank cost)",
+    ),
+    (
         "economy/combat_production.rs",
         "prefer_advanced",
         "idle && not (ltb gas needed) && not (ltb free supply)",

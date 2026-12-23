@@ -12,18 +12,19 @@ use mothman::{
 use std::error::Error;
 
 pub struct Frame {
-    gas: Option<GasProduction>,
+    pub(super) natural: Option<ProductionBuilding>,
+    pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
     pub advanced: Option<CombatProduction>,
-    race: WorkerRace,
-    workers: WorkerProduction,
+    pub(super) race: WorkerRace,
+    pub(super) workers: WorkerProduction,
     supply: SupplyProduction,
     tech: OpeningBuilding,
     building: ProductionBuilding,
     pub combat: CombatProduction,
     pub queen: Option<CombatProduction>,
-    sites: u32,
-    workers_wanted: u32,
+    pub(super) sites: u32,
+    pub(super) workers_wanted: u32,
 }
 
 impl Frame {
@@ -32,6 +33,7 @@ impl Frame {
         data: &UnitData,
         race: WorkerRace,
         use_gas: bool,
+        expand: bool,
         hidden: u32,
     ) -> Result<Self, &'static str> {
         let workers =
@@ -85,7 +87,16 @@ impl Frame {
         } else {
             0
         };
+        let natural = if expand {
+            Some(
+                ProductionBuilding::observe_goal(world, data, OpeningBuilding::expansion(race), 2)
+                    .ok_or("missing town hall data")?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
+            natural,
             gas,
             research,
             advanced,
@@ -108,6 +119,7 @@ impl Frame {
                 .open_slots()
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
+                .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
@@ -137,6 +149,7 @@ impl Frame {
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
         gas_receipt: Option<u32>,
+        build_natural: bool,
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
             return Ok(None);
@@ -175,6 +188,15 @@ impl Frame {
         let need_first = self.sites == 0
             && (world.food_used >= trigger
                 || self.workers.workers_including_orders() >= self.workers_wanted);
+        if build_natural
+            && let Some(site) = &self.natural
+            && let Some(place) =
+                FirstBuilding::default().find_placement(game, world, data, site, true)?
+        {
+            return Ok(site.reserve(ledger, place).map(|order| {
+                PurchasePlan::Building(OpeningBuilding::expansion(self.race), order)
+            }));
+        }
         if let Some(gas) = &self.gas
             && has_home
             && self.sites > 0
