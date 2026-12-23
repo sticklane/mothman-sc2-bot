@@ -71,14 +71,27 @@ impl Front {
                             && s.kind == kind
                             && (unit.x - s.x).hypot(unit.y - s.y) < 5.0
                     }) {
-                        health += unit.health_max + unit.shield_max;
+                        // A deliberately damaged structure starts at its
+                        // observed vitals. Setup damage is not an attack.
+                        health +=
+                            if owner == 2 && data.units.get(&kind).is_some_and(|k| k.structure) {
+                                unit.health + unit.shield
+                            } else {
+                                unit.health_max + unit.shield_max
+                            };
                         tags.push(unit.tag);
                     }
                 }
                 if tags.len() - before != expected as usize {
                     return Err(format!(
-                        "incomplete encounter at {center:?}, player {owner} expected {expected} of kind {kind}, saw {}",
-                        tags.len() - before
+                        "incomplete encounter at {center:?}, player {owner} expected {expected} of kind {kind}, saw {} at requested site. Visible positions {:?}",
+                        tags.len() - before,
+                        units
+                            .values()
+                            .filter(|u| u.kind == kind)
+                            .take(8)
+                            .map(|u| (u.x, u.y))
+                            .collect::<Vec<_>>()
                     ));
                 }
             }
@@ -127,12 +140,60 @@ impl Front {
         })
     }
 
+    pub fn structure_tag(
+        &self,
+        world: &World,
+        data: &mothman::world::UnitData,
+        [life, shield]: [u32; 2],
+    ) -> Result<u64, &'static str> {
+        let mut buildings = self
+            .attackers
+            .iter()
+            .filter_map(|t| world.enemies.get(t))
+            .filter(|u| data.units.get(&u.kind).is_some_and(|k| k.structure));
+        let Some(u) = buildings.next() else {
+            return Err("expected a visible enemy building");
+        };
+        if buildings.next().is_some()
+            || life == 0
+            || life as f32 > u.health_max
+            || shield as f32 > u.shield_max
+        {
+            return Err("structure vitals require one enemy building and valid life and shields");
+        }
+        Ok(u.tag)
+    }
+
     pub fn group(&self, index: usize) -> Group {
         Group {
             id: index as u32 + 2,
             value: 1,
             tags: self.guards.clone(),
         }
+    }
+
+    pub fn should_leave_raid(
+        &self,
+        world: &World,
+        data: &mothman::world::UnitData,
+        sustained: bool,
+    ) -> bool {
+        if self.guards_lost.is_empty() || !self.confirmed_kills.is_empty() {
+            return false;
+        }
+        let finish = mothman::defense::defended_structure(
+            world,
+            data,
+            &self.guards,
+            &self.attackers,
+            sustained,
+        );
+        mothman::engagement::end_raid(
+            !self.guards_lost.is_empty(),
+            !self.confirmed_kills.is_empty(),
+            finish.is_some(),
+            finish.unwrap_or(false),
+        )
     }
 
     pub fn fired(&self) -> bool {

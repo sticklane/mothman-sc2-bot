@@ -23,6 +23,7 @@ pub(super) struct Launch {
     pub study_start: Option<u32>,
     pub counterattack: bool,
     pub detachment: bool,
+    pub intercept: bool,
 }
 
 pub(super) enum Mode {
@@ -100,12 +101,22 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             study_start: opts.study_start,
             counterattack: false,
             detachment: false,
+            intercept: opts.intercept,
         });
     }
     let counterattack = args.last().is_some_and(|s| s == "--counterattack");
     let detachment = args.last().is_some_and(|s| s == "--detachment");
-    if counterattack || detachment {
+    let intercept = args.last().is_some_and(|s| s == "--intercept");
+    if counterattack || detachment || intercept {
         args.pop();
+        if args.last().is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "--counterattack" | "--detachment" | "--intercept"
+            )
+        }) {
+            return Err("choose one combat directive".into());
+        }
     }
     let study_start = if args.len() >= 2 && args[args.len() - 2] == "--study-from" {
         let tick = args.pop().expect("study tick present").parse::<u32>()?;
@@ -151,7 +162,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion | --twelve-pool [--batch-waves]] [--study-from TICK] [--counterattack | --detachment | --intercept]"
                 .into(),
         );
     };
@@ -189,6 +200,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         study_start,
         counterattack,
         detachment,
+        intercept,
     })
 }
 
@@ -235,5 +247,16 @@ mod tests {
                 .to_string(),
             "--batch-waves requires --twelve-pool"
         );
+    }
+
+    #[test]
+    fn computer_intercept_is_opt_in_and_exclusive() {
+        let base = "5001 Map.SC2Map Zerg 789 540 260 900 Protoss 2 5600";
+        assert!(!options(base).intercept);
+        assert!(options(&format!("{base} --study-from 3320 --intercept")).intercept);
+        for other in ["--counterattack", "--detachment", "--intercept"] {
+            let args = format!("{base} {other} --intercept");
+            assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
+        }
     }
 }

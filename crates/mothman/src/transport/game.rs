@@ -3,6 +3,7 @@ use super::{Client, Result};
 use crate::actions::{Action, ActionResult, encode_request};
 use crate::world::{DecodeError, MapInfo, UnitData, World};
 use prost::Message;
+use std::collections::HashSet;
 use std::str::FromStr;
 
 #[derive(Message)]
@@ -134,8 +135,29 @@ struct Debug {
 }
 #[derive(Message)]
 struct DebugCommand {
-    #[prost(message, required, tag = "3")]
-    create: DebugCreateUnit,
+    #[prost(oneof = "DebugAction", tags = "3,8")]
+    action: Option<DebugAction>,
+}
+#[derive(prost::Oneof)]
+enum DebugAction {
+    #[prost(message, tag = "3")]
+    Create(DebugCreateUnit),
+    #[prost(message, tag = "8")]
+    UnitValue(DebugSetUnitValue),
+}
+#[derive(Message)]
+struct DebugSetUnitValue {
+    #[prost(enumeration = "UnitValue", required, tag = "1")]
+    kind: i32,
+    #[prost(float, required, tag = "2")]
+    value: f32,
+    #[prost(uint64, required, tag = "3")]
+    tag: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+enum UnitValue {
+    Life = 2,
+    Shields = 3,
 }
 #[derive(Message)]
 struct DebugCreateUnit {
@@ -391,7 +413,7 @@ fn spawn_call(units: &[Spawn]) -> Result<Call> {
                 .filter(|&id| id > 0)
                 .ok_or("invalid SC2 spawn owner")?;
             Ok(DebugCommand {
-                create: DebugCreateUnit {
+                action: Some(DebugAction::Create(DebugCreateUnit {
                     kind: unit.kind,
                     owner,
                     position: Point2D {
@@ -399,10 +421,36 @@ fn spawn_call(units: &[Spawn]) -> Result<Call> {
                         y: unit.y,
                     },
                     count: unit.count,
-                },
+                })),
             })
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Call::Debug(Debug { commands }))
+}
+
+fn vitals_call(values: &[(u64, f32, f32)]) -> Result<Call> {
+    if values.is_empty() {
+        return Err("SC2 unit vital batch is empty".into());
+    }
+    let mut tags = HashSet::with_capacity(values.len());
+    let mut commands = Vec::new();
+    for &(tag, life, shield) in values {
+        if tag == 0 || !life.is_finite() || life <= 0.0 || !shield.is_finite() || shield < 0.0 {
+            return Err("invalid SC2 unit tag, life or shield".into());
+        }
+        if !tags.insert(tag) {
+            return Err("duplicate SC2 unit tag in vital batch".into());
+        }
+        for (kind, value) in [(UnitValue::Life, life), (UnitValue::Shields, shield)] {
+            commands.push(DebugCommand {
+                action: Some(DebugAction::UnitValue(DebugSetUnitValue {
+                    kind: kind as i32,
+                    value,
+                    tag,
+                })),
+            });
+        }
+    }
     Ok(Call::Debug(Debug { commands }))
 }
 
@@ -802,6 +850,15 @@ impl LocalGame {
         Ok(())
     }
 
+    /// Set life and shields by unit tag in a local debug game.
+    pub fn set_vitals(&mut self, values: &[(u64, f32, f32)]) -> Result<()> {
+        self.call(vitals_call(values)?)?
+            .1
+            .debug
+            .ok_or("no SC2 debug response")?;
+        Ok(())
+    }
+
     /// Check candidate building locations in one query, in the same order as
     /// `points`. Resource affordability remains with the caller.
     pub fn placements(
@@ -1026,6 +1083,43 @@ mod tests {
             },
         ] {
             assert!(spawn_call(&[REAPERS, invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn vital_batch_matches_python_sc2_descriptor() {
+        let request = Request {
+            id: 7,
+            call: Some(vitals_call(&[(0x1_2345_6789, 1169.5, 0.0), (8, 19.25, 37.5)]).unwrap()),
+        };
+        // Python s2clientprotocol Request(debug=...).SerializeToString().
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                162, 1, 60, 10, 15, 66, 13, 8, 2, 21, 0, 48, 146, 68, 24, 137, 207, 149, 154, 18,
+                10, 15, 66, 13, 8, 3, 21, 0, 0, 0, 0, 24, 137, 207, 149, 154, 18, 10, 11, 66, 9, 8,
+                2, 21, 0, 0, 154, 65, 24, 8, 10, 11, 66, 9, 8, 3, 21, 0, 0, 22, 66, 24, 8, 136, 6,
+                7
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_vital_batches() {
+        let valid = (1, 10.0, 0.0);
+        assert!(vitals_call(&[]).is_err());
+        for invalid in [
+            (0, 10.0, 0.0),
+            (1, 20.0, 0.0),
+            (2, 0.0, 0.0),
+            (2, -1.0, 0.0),
+            (2, f32::NAN, 0.0),
+            (2, f32::INFINITY, 0.0),
+            (2, 10.0, -1.0),
+            (2, 10.0, f32::NAN),
+            (2, 10.0, f32::INFINITY),
+        ] {
+            assert!(vitals_call(&[valid, invalid]).is_err(), "{invalid:?}");
         }
     }
 

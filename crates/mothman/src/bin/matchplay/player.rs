@@ -154,9 +154,10 @@ pub fn play(
         study_start,
         counterattack,
         detachment,
+        intercept,
     } = launch::parse(args)?;
     let directive = if steady {
-        if counterattack || detachment {
+        if counterattack || detachment || intercept {
             return Err("choose one combat directive".into());
         }
         Some(mothman::defense::Directive::SteadyFire)
@@ -164,6 +165,8 @@ pub fn play(
         Some(mothman::defense::Directive::Assault)
     } else if detachment {
         Some(mothman::defense::Directive::Detachment)
+    } else if intercept {
+        Some(mothman::defense::Directive::Intercept)
     } else {
         None
     };
@@ -463,6 +466,9 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     mode.annotate(&mut report);
+    if intercept {
+        report["intercept"] = json!(true);
+    }
     if let Some(study) = study {
         report["study"] = json!(study);
     }

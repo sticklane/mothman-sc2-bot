@@ -170,6 +170,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "focus-fire"
             | "steady-fire"
             | "coordinated-fire"
+            | "intercept"
+            | "assess-raid"
+            | "break-off"
+            | "stop-on-loss"
     ) || !(3..=7).contains(&gap)
         || !forces.iter().all(|n| (1..=5).contains(n))
         || alternative.is_some_and(|mode| {
@@ -184,6 +188,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "focus-fire"
                         | "steady-fire"
                         | "coordinated-fire"
+                        | "intercept"
+                        | "assess-raid"
+                        | "break-off"
+                        | "stop-on-loss"
                 )
         })
         || ((matches!(policy, "assist" | "assist-skirmish") || approach) && raid_spec.is_none())
@@ -375,7 +383,7 @@ fn run(
             .filter(|u| u.kind == worker && u.progress >= 1.0 && u.health > 0.0)
             .count() as u32
     };
-    let sites = scenario.layout(&map, &world, race, n + skip)?;
+    let sites = scenario.layout(&map, &world, &data, race, n + skip)?;
     let sites = &sites[skip..];
     let spawns: Vec<_> = sites
         .iter()
@@ -686,10 +694,18 @@ fn run(
                 continue;
             }
             if (policy == "withdraw"
+                || (matches!(policy, "assess-raid" | "break-off" | "stop-on-loss")
+                    && front.should_leave_raid(&world, &data, policy == "assess-raid"))
                 || (policy == "assess" && front.exchange.is_some_and(|e| e.prefer_exit(true)))
                 || (policy == "volley-exit" && front.fired()))
-                && let Some(order) = withdraw::exit_order(group, &world, &data, &map)
+                && let Some(mut order) = withdraw::exit_order(group, &world, &data, &map)
             {
+                // Match the eligible retreat, including route availability, but
+                // release to SC2 auto-acquisition without moving away.
+                if policy == "stop-on-loss" {
+                    order.ability = 3665;
+                    order.target = mothman::actions::Target::None;
+                }
                 group.tags.retain(|tag| !order.tags.contains(tag));
                 exit_tags.extend(order.tags.iter().copied());
                 external.push(order);
@@ -700,10 +716,11 @@ fn run(
             .filter(|g| {
                 matches!(
                     policy,
-                    "split-fire" | "focus-fire" | "steady-fire" | "coordinated-fire"
+                    "split-fire" | "focus-fire" | "steady-fire" | "coordinated-fire" | "intercept"
                 ) || pressure.affects(&g.tags)
             })
             .filter_map(|group| match policy {
+                "intercept" => Some((group.id, Directive::Intercept)),
                 "coordinated-fire" => Some((group.id, Directive::CoordinatedFire)),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
@@ -732,7 +749,7 @@ fn run(
                 if let Action::UnitCommand {
                     tags,
                     queue: false,
-                    ability: 16,
+                    ability: 16 | 3665,
                     ..
                 } = action
                 {
@@ -813,12 +830,40 @@ fn run(
             front.record(world.tick, group, &batch, &traces);
         }
         // Debug spawns consume supply, so start worker production first.
+        let mut adjusted = vec![];
         if n > 0 && !deployed && build.issued.is_some() {
             game.spawn(&spawns)?;
             deployed = true;
+            if let Some(vitals) = scenario.formation.as_ref().and_then(|f| f.structure_vitals) {
+                // Give SC2 time to expose the spawn and then its edits. Keep the
+                // same four-loop interval before the first tactical decision.
+                game.advance(2)?;
+                let spawned = game.observe()?;
+                if spawned.tick != world.tick + 2 || !spawned.action_errors.is_empty() {
+                    return Err("unexpected clock or failed action during drill setup".into());
+                }
+                for site in sites {
+                    let front = Front::identify(&spawned, &data, site)?;
+                    let tag = front.structure_tag(&spawned, &data, vitals)?;
+                    adjusted.push((tag, vitals[0] as f32, vitals[1] as f32));
+                }
+                game.set_vitals(&adjusted)?;
+            }
         }
-        game.advance(4)?;
+        game.advance(if adjusted.is_empty() { 4 } else { 2 })?;
         let next = game.observe()?;
+        for (tag, hp, shield) in adjusted {
+            let observed = next.enemies.get(&tag).map(|u| (u.health, u.shield));
+            // A Protoss shield can already have regenerated a fraction of
+            // one point between the debug write and observation. Record
+            // the actual value and reject a change of a whole hit point.
+            if !observed.is_some_and(|(life, sh)| life == hp && sh >= shield && sh - shield < 1.) {
+                return Err(format!(
+                    "expected structure {tag} vitals ({hp},{shield}), observed {observed:?}"
+                )
+                .into());
+            }
+        }
         if next.tick != world.tick + 4 {
             return Err("SC2 clock changed unexpectedly".into());
         }

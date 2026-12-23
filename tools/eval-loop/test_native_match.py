@@ -172,6 +172,35 @@ class NativeMatch(unittest.TestCase):
             run_match(*self.arguments(), counterattack=True)
             self.assertEqual(launch.call_args.args[0][-1], "--counterattack")
 
+    def test_intercept_is_explicit_and_reported(self):
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response()
+            run_match(*self.arguments())
+            self.assertNotIn("--intercept", launch.call_args.args[0])
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments(), intercept=True)
+            launch.return_value = self.response(intercept=True)
+            run_match(*self.arguments(), intercept=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--intercept")
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*self.arguments())
+
+    def test_intercept_rejects_conflicting_policies(self):
+        with patch("native_match.subprocess.run") as launch:
+            for other in ("counterattack", "detachment", "steady"):
+                with (
+                    self.subTest(other=other),
+                    self.assertRaisesRegex(
+                        ValueError, "choose at most one assault policy"
+                    ),
+                ):
+                    run_match(*self.arguments(), intercept=True, **{other: True})
+            with self.assertRaisesRegex(
+                ValueError, "choose at most one assault policy"
+            ):
+                run_match(*self.arguments(), intercept=1)
+            launch.assert_not_called()
+
     def test_rejects_invalid_match_setup_and_bad_reports(self):
         with patch("native_match.subprocess.run") as launch:
             for index, bad in (

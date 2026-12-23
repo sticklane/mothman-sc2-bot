@@ -3,7 +3,7 @@
 use mothman::{
     economy::WorkerRace,
     transport::game::Spawn,
-    world::{MapInfo, World},
+    world::{MapInfo, UnitData, World},
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,8 @@ pub struct Formation {
     matchup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contact: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_vitals: Option<[u32; 2]>,
     units: Vec<(u32, u32, Offset, Offset)>,
 }
 
@@ -110,6 +112,7 @@ impl Scenario {
         &self,
         map: &MapInfo,
         world: &World,
+        data: &UnitData,
         race: WorkerRace,
         n: usize,
     ) -> Result<Vec<Site>, &'static str> {
@@ -134,7 +137,21 @@ impl Scenario {
                     continue;
                 }
                 let spawns = if let Some(spec) = &self.formation {
-                    let units = spec.translated(x, y);
+                    let mut units = spec.translated(x, y);
+                    // SC2 displaces a building if nearby mobile units already occupy its footprint.
+                    let structure =
+                        |s: &Spawn| data.units.get(&s.kind).is_some_and(|k| k.structure);
+                    units.sort_by_key(|s| !structure(s));
+                    if units.iter().filter(|s| structure(s)).any(|s| {
+                        !(-2..=2).all(|dx| {
+                            (-2..=2).all(|dy| map.buildable(s.x + dx as f32, s.y + dy as f32))
+                        }) || world
+                            .neutral
+                            .values()
+                            .any(|u| (u.x - s.x).hypot(u.y - s.y) < 10.)
+                    }) {
+                        continue;
+                    }
                     // Two pathable spawn sites can lie on opposite sides of
                     // a cliff. Avoid introducing high ground into a fixture
                     // that only records relative positions.
@@ -213,6 +230,7 @@ mod tests {
             patch: "test".into(),
             matchup: None,
             contact: None,
+            structure_vitals: None,
             units: vec![
                 (1, 48, Offset::Tile(0), Offset::Tile(0)),
                 (1, 49, Offset::Tile(-8), Offset::Tile(0)),

@@ -1,6 +1,11 @@
 import unittest
 
-from engagement_comparison import compare, first_order_change, summarize
+from engagement_comparison import (
+    check_raid_exit,
+    compare,
+    first_order_change,
+    summarize,
+)
 
 
 def score(dealt=0):
@@ -306,3 +311,23 @@ class EngagementComparison(unittest.TestCase):
             first_order_change(before, after),
             {"tick": 4, "defend": [], "policy": after["orders"]},
         )
+
+
+class RaidExitTests(unittest.TestCase):
+    def test_exit_requires_the_actual_command_same_prefix_and_local_loss(self):
+        base = trial()
+        arm = trial("break-off")
+        move = {"tick": 8, "site": 1, "policy": [[8, 16, [1], [7, 7], False]]}
+        front = arm["fronts"][0]
+        front["death_ticks"] = {"2": 8}
+        check_raid_exit(base, arm, move)
+        for deaths in ({}, {"2": 12}, {"2": 4, "3": 8}):
+            front["death_ticks"] = deaths
+            with self.assertRaisesRegex(ValueError, "unanswered"):
+                check_raid_exit(base, arm, move)
+        arm["policy"] = "stop-on-loss"
+        with self.assertRaisesRegex(ValueError, "command"):
+            check_raid_exit(base, arm, move)
+        front["samples"][0][1][0][1] += 1
+        with self.assertRaisesRegex(ValueError, "observations"):
+            check_raid_exit(base, arm, move)

@@ -67,6 +67,12 @@ pub fn reload_step(reloading: bool, exposed: bool, busy: bool, hazard: bool) -> 
     reloading && exposed && !busy && !hazard
 }
 
+/// The operation must already be a raid where leaving is an option.
+/// Casualties are confirmed deaths since that local encounter began.
+pub fn end_raid(lost: bool, killed: bool, defended: bool, finish: bool) -> bool {
+    lost && !killed && defended && !finish
+}
+
 /// Per unit, for the lifetime of a single withdraw-and-release operation.
 /// The proposed and admitted selections may differ within a squad.
 pub fn released(prior: bool, selected: bool, admitted: bool, accepted: bool) -> bool {
@@ -99,7 +105,11 @@ fn rates(weapon: &Weapon, target: &UnitType) -> Option<(f32, f32)> {
     (shield.is_finite() && life.is_finite() && shield > 0. && life > 0.).then_some((shield, life))
 }
 
-fn exposure(shooters: &[&Unit], targets: &[&Unit], data: &UnitData) -> Option<(f32, f32)> {
+pub(crate) fn exposure(
+    shooters: &[&Unit],
+    targets: &[&Unit],
+    data: &UnitData,
+) -> Option<(f32, f32)> {
     let mut total = 0.;
     let mut earliest = f32::INFINITY;
     for target in targets {
@@ -129,6 +139,22 @@ fn exposure(shooters: &[&Unit], targets: &[&Unit], data: &UnitData) -> Option<(f
         total += time;
     }
     (total.is_finite() && earliest > 0.).then_some((earliest, total))
+}
+
+/// Optimistic race between the remaining force and the defended objective.
+/// Reevaluate as units die. This assumes sustained fire and ignores blocking.
+pub(crate) fn can_finish_raid(
+    actors: &[&Unit],
+    defenders: &[&Unit],
+    objective: &Unit,
+    data: &UnitData,
+) -> Option<bool> {
+    if actors.is_empty() || defenders.is_empty() {
+        return None;
+    }
+    let (_, endurance) = exposure(defenders, actors, data)?;
+    let (finish, _) = exposure(actors, &[objective], data)?;
+    Some(finish <= endurance)
 }
 
 /// Unsupported contacts remain undecided. In particular, a missing or
@@ -242,6 +268,39 @@ mod tests {
             units: [(1, fighter), (2, armored)].into(),
         }
     }
+    #[test]
+    fn sustained_damage_can_finish_with_a_large_group_but_not_its_remnants() {
+        let data = profiles();
+        let a = actor(1, 1);
+        let b = actor(2, 1);
+        let guard = actor(3, 2);
+        let mut structure = actor(4, 2);
+        structure.health = 180.;
+        assert_eq!(
+            can_finish_raid(&[&a, &b], &[&guard], &structure, &data),
+            Some(true)
+        );
+        assert_eq!(
+            can_finish_raid(&[&a], &[&guard], &structure, &data),
+            Some(false)
+        );
+        structure.shield = 200.;
+        assert_eq!(
+            can_finish_raid(&[&a, &b], &[&guard], &structure, &data),
+            Some(false)
+        );
+        assert_eq!(can_finish_raid(&[&a], &[], &structure, &data), None);
+    }
+
+    #[test]
+    fn a_raid_exit_requires_an_unanswered_loss_and_no_ready_finish() {
+        assert!(end_raid(true, false, true, false));
+        assert!(!end_raid(false, false, true, false));
+        assert!(!end_raid(true, true, true, false));
+        assert!(!end_raid(true, false, false, false));
+        assert!(!end_raid(true, false, true, true));
+    }
+
     #[test]
     fn armor_applies_per_hit_only_after_shields_and_bonuses_match_attributes() {
         let a = actor(1, 1);

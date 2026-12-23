@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "engagement.rs",
+        "end_raid",
+        "defended && not (finish || killed) && lost",
+    ),
+    (
+        "defense/intercept.rs",
+        "can_intercept",
+        "not (finish || not threatened || not safe_step)",
+    ),
+    (
         "bin/matchplay/operations.rs",
         "admit_reinforcement",
         "not (not member && not enough_fresh)",

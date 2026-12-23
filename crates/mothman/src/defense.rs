@@ -1,5 +1,7 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
+mod intercept;
+pub use intercept::defended_structure;
 mod mineral_escape;
 mod mineral_support;
 use mineral_escape::escape_patch;
@@ -47,6 +49,7 @@ pub enum Directive {
     FocusFire,
     SteadyFire,
     CoordinatedFire,
+    Intercept,
 }
 
 pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<Proposal> {
@@ -169,6 +172,7 @@ pub(crate) fn plan_frame(
     let collateral = (!matches!(directive, Directive::FocusFire | Directive::SplitFire)
         && shooters.iter().any(|(unit, _)| unit.kind == 32))
     .then(|| splash::Exposure::new(frame, &enemies));
+    let group_tags = tags;
     let mut assigned_targets = BTreeSet::new();
     while let Some((enemy, mut ready)) = focus(
         data,
@@ -183,6 +187,22 @@ pub(crate) fn plan_frame(
             assigned_targets.insert(enemy.tag);
         }
         let mut tags: Vec<_> = ready.iter().map(|unit| unit.tag).collect();
+        if directive == Directive::Intercept
+            && data
+                .units
+                .get(&enemy.kind)
+                .is_some_and(|k| k.structure && k.ground_range == 0. && k.air_range == 0.)
+        {
+            intercept::Contact {
+                world,
+                data,
+                map,
+                enemies: &enemies,
+                hazards: &hazards,
+                group: group_tags,
+            }
+            .redirect(enemy, &mut tags, &mut proposals);
+        }
         if let Some(exposure) = &collateral {
             exposure.redirect(frame, data, &enemies, enemy, &mut tags, &mut proposals);
         }
@@ -1156,6 +1176,103 @@ mod assault_tests {
         assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
         world.enemies.remove(&3);
         assert_eq!(plan(&world, &data, Directive::SteadyFire)[0].tags, [1, 2]);
+    }
+
+    #[test]
+    fn protect_an_injured_member_without_interfering_with_a_finish_or_queued_work() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            1,
+            UnitType {
+                ground_range: 0.5,
+                movement_speed: 3.,
+                weapons: vec![crate::world::Weapon {
+                    target_type: 1,
+                    range: 0.5,
+                    damage: 5.,
+                    attacks: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            2,
+            UnitType {
+                structure: true,
+                armor: 1.,
+                ..Default::default()
+            },
+        );
+        let unit = |tag, kind, x, y| Unit {
+            tag,
+            kind,
+            x,
+            y,
+            radius: 0.5,
+            health: 35.,
+            health_max: 35.,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit(1, 1, 4., 4.));
+        world.allies.insert(2, unit(2, 1, 5., 4.));
+        world.enemies.insert(3, unit(3, 2, 4., 5.5));
+        world.enemies.insert(4, unit(4, 1, 6., 4.));
+        let target = |w: &World, directive, path, tags: &[u64]| {
+            plan_frame(
+                &FramePerception::new(w),
+                &data,
+                &terrain(path),
+                tags,
+                directive,
+            )
+            .into_iter()
+            .find(|p| p.tags.contains(&1))
+            .map(|p| (p.order.target, p.intent))
+        };
+        let on = |w: &World| target(w, Directive::Intercept, true, &[1, 2]);
+        let finish = Some((3, Intent::ReadyShot));
+        assert_eq!(on(&world), finish);
+        let defended = |world: &World, contacts: &[u64]| {
+            defended_structure(world, &data, &[1, 2], contacts, false)
+        };
+        assert_eq!(defended(&world, &[3]), None);
+        assert_eq!(defended(&world, &[4]), None);
+        assert_eq!(defended(&world, &[3, 4]), Some(false));
+        world.allies.get_mut(&2).unwrap().health = 19.;
+        assert_eq!(target(&world, Directive::Hold, true, &[1, 2]), finish);
+        assert_eq!(target(&world, Directive::Intercept, true, &[1]), finish);
+        assert_eq!(target(&world, Directive::Intercept, false, &[1, 2]), finish);
+        assert_eq!(on(&world), finish);
+        world.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 3,
+            point: None,
+        });
+        assert_eq!(on(&world), Some((4, Intent::Routine)));
+        let order = Order {
+            ability: ATTACK,
+            target: 4,
+            point: None,
+        };
+        world.allies.get_mut(&1).unwrap().orders.push(order.clone());
+        assert_eq!(on(&world), None);
+        world.allies.get_mut(&1).unwrap().orders = vec![order];
+        assert_eq!(on(&world), None);
+        world.enemies.get_mut(&3).unwrap().health = 2.;
+        world.enemies.get_mut(&3).unwrap().shield = 1.125;
+        assert_eq!(defended(&world, &[3, 4]), Some(true));
+        world.allies.get_mut(&1).unwrap().cooldown = 12.;
+        assert_eq!(defended(&world, &[3, 4]), Some(false));
+        world.allies.get_mut(&1).unwrap().cooldown = 0.;
+        assert_eq!(on(&world), finish);
+        world.enemies.get_mut(&3).unwrap().health = 35.;
+        world.allies.get_mut(&1).unwrap().orders = vec![Order {
+            ability: MOVE,
+            ..Default::default()
+        }];
+        assert_eq!(on(&world), target(&world, Directive::Hold, true, &[1, 2]));
     }
 
     #[test]

@@ -24,6 +24,10 @@ STUDY_ALTERNATIVES = (
     "split-fire",
     "focus-fire",
     "steady-fire",
+    "stop-on-loss",
+    "assess-raid",
+    "break-off",
+    "intercept",
     "coordinated-fire",
 )
 RUN_OPENING = """

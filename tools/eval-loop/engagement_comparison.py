@@ -473,6 +473,32 @@ def first_order_change(before, after):
     return None
 
 
+def check_raid_exit(baseline, candidate, change):
+    """Verify the first intervention across all simultaneous fronts."""
+    end = change["tick"] if change else candidate["end_tick"]
+    for left, right in zip(baseline["fronts"], candidate["fronts"], strict=True):
+        if [s for s in left["samples"] if s[0] <= end] != [
+            s for s in right["samples"] if s[0] <= end
+        ]:
+            raise ValueError("front observations differ before the raid intervention")
+    if not change:
+        return
+    site = candidate["fronts"][change["site"] - 1]
+    ability = {"assess-raid": 16, "break-off": 16, "stop-on-loss": 3665}[
+        candidate["policy"]
+    ]
+    if not any(
+        tick == end and command == ability and not queued
+        for tick, command, _, _, queued in change["policy"]
+    ):
+        raise ValueError("first changed command did not release the raid")
+    deaths = {int(tag) for tag, tick in site["death_ticks"].items() if tick <= end}
+    if not deaths.intersection(site["guards"]) or deaths.intersection(
+        site["attackers"]
+    ):
+        raise ValueError("raid release requires an unanswered local loss")
+
+
 def compare(reports, *, include_raw=False):
     groups = defaultdict(dict)
     for report in reports:
@@ -538,6 +564,11 @@ def compare(reports, *, include_raw=False):
                 key=lambda change: change["tick"],
                 default=None,
             )
+            if (
+                policy in ("assess-raid", "break-off", "stop-on-loss")
+                and "defend" in runs
+            ):
+                check_raid_exit(runs["defend"], report, summary["first_divergence"])
             if include_raw:
                 summary["raw"] = report
             summaries[policy] = summary

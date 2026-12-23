@@ -6,13 +6,6 @@ use crate::{
 };
 
 pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&Unit>) {
-    let Some(victim) = data.units.get(&target.kind) else {
-        return;
-    };
-    if !target.health.is_finite() || target.health <= 0.0 || !target.shield.is_finite() {
-        return;
-    }
-
     // Prefer actors whose current orders already point at this target.
     shooters.sort_by_key(|unit| {
         let attacking = unit
@@ -22,12 +15,20 @@ pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&U
         (!attacking, unit.tag)
     });
 
+    if let Some(count) = lethal_prefix(data, target, shooters) {
+        shooters.truncate(count);
+    }
+}
+
+pub(super) fn lethal_prefix(data: &UnitData, target: &Unit, shooters: &[&Unit]) -> Option<usize> {
+    let victim = data.units.get(&target.kind)?;
+    if !target.health.is_finite() || target.health <= 0.0 || !target.shield.is_finite() {
+        return None;
+    }
     let mut shield = target.shield.max(0.0);
     let mut health = target.health;
     for (index, unit) in shooters.iter().enumerate() {
-        let Some(kind) = data.units.get(&unit.kind) else {
-            return;
-        };
+        let kind = data.units.get(&unit.kind)?;
         let mut weapons = kind.weapons.iter().filter(|weapon| {
             let valid_target = match weapon.target_type {
                 1 => !target.flying,
@@ -38,15 +39,11 @@ pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&U
             let reach = f64::from(weapon.range + unit.radius + target.radius);
             valid_target && reach >= 0.0 && distance_sq(xy(unit), xy(target)) <= reach.powi(2)
         });
-        let Some(weapon) = weapons.next() else {
-            return;
-        };
+        let weapon = weapons.next()?;
         if weapons.next().is_some() {
-            return;
+            return None;
         }
-        let Some((shield_damage, health_damage)) = damage_per_hit(weapon, victim) else {
-            return;
-        };
+        let (shield_damage, health_damage) = damage_per_hit(weapon, victim)?;
         for _ in 0..weapon.attacks {
             if shield >= shield_damage {
                 shield -= shield_damage;
@@ -58,11 +55,11 @@ pub(super) fn limit_volley(data: &UnitData, target: &Unit, shooters: &mut Vec<&U
                 health -= health_damage;
             }
             if health <= 0.0 {
-                shooters.truncate(index + 1);
-                return;
+                return Some(index + 1);
             }
         }
     }
+    None
 }
 
 #[cfg(test)]

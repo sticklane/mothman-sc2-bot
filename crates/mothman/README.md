@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts twenty-two current Rust functions whose syntax is shared with Rattle
+extracts twenty-four current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -197,7 +197,10 @@ The contact contract requires a live tag and a sighting within the inclusive
 age limit. The integration test compares the resulting army value with the
 live Racket predictor through reentry, a death and expiry.
 Four contracts cover the 12 Pool opening. They check when to continue
-a wave, admit reinforcements, switch to defense and lift the worker cap. A drill must still check which enemies SC2 actually made visible.
+a wave, admit reinforcements, switch to defense and lift the worker cap.
+Two more check the conditions for approaching a defender and ending
+a raid. A drill must still check which enemies SC2 actually made visible,
+what damage the group can deliver and which orders the scheduler admitted.
 The extractor fails on missing or ambiguous functions and nested blocks.
 
 The contracts apply to the extracted Rattle functions. They assume the
@@ -1102,8 +1105,9 @@ units. They cannot recover prior damage, orders, fog, tech or terrain
 from a tracker sample. Each batch reuses an SC2 connection and restarts
 the game with a fresh runtime for each policy. An incomplete visible
 roster fails the pair. Review the failed cases in `summary.json` before
-using any aggregate. Choices are `assess` (default), `skirmish`,
-`reinforce`, `split-fire`, `focus-fire` and `passive`.
+using any aggregate. Alternatives include `assess` (default), `skirmish`,
+`reinforce`, `split-fire`, `focus-fire`, `steady-fire`, `coordinated-fire`,
+`passive` and the raid experiments below.
 
 Use `net_trade_including_friendly_fire` for new studies. It subtracts
 ordinary losses and friendly fire from enemy resources destroyed. SC2
@@ -1116,6 +1120,64 @@ Positive values favor the alternative. Rerunning the same command reuses
 saved results.
 Use `--retry-errors` after correcting a transient problem. Pass a single
 fixture with `--formation FILE` to the opening drill to isolate a case.
+
+### Test an attack on a defended building
+
+From the repository root, use a frozen opening binary as above. The first
+command finds Zergling and Zealot positions recorded on the same loop near
+a standing Nexus in training replays. It includes construction and follows
+nearby casualties for 515 loops. A building removal with no enemy credit
+can be a cancellation. Sparse samples cannot establish intent or prove
+that no fight occurred.
+
+```bash
+PLAY="$ARENA/eval-loop/runtime/play"
+python3 -B tools/eval-loop/fortified_contacts.py "$PLAY" "$RUN/contacts" \
+    --fixtures "$RUN/pro"
+python3 -B tools/eval-loop/study_formations.py "$RUN/opening" "$RUN/pro" \
+    "$RUN/assessed" --matchup ZvP --alternative assess-raid --seed 817 \
+    --fronts 3 --caps 540 260 900 --observe-until 560 --jobs 3 --chunk-size 3
+```
+
+The exporter takes the first usable completed encounter per game and
+each usable construction encounter. It keeps nearby supported ground
+units and records omissions. Check the recorded initial coordinates for
+displacements. Each front repeats the same formation on separate terrain.
+A tracker-derived fixture starts with a full, completed Nexus.
+
+For the player observation that prompted the test, set `CAPTURE` to
+`$ARENA/eval-loop/runtime/checks/pool-0314/v5/transfer.json`. This is
+a local duel report with observations at loops 3320 and 3420. Generate
+the two starting positions and seven variants, then compare the policies.
+
+```bash
+python3 -B tools/eval-loop/fortified_formations.py "$CAPTURE" "$RUN/local" --finish
+for policy in intercept stop-on-loss break-off assess-raid; do
+    python3 -B tools/eval-loop/study_formations.py "$RUN/opening" "$RUN/local" \
+        "$RUN/$policy" --matchup ZvP --alternative "$policy" --seed 789 \
+        --fronts 3 --caps 540 260 900 --observe-until 560 --jobs 3 --chunk-size 3
+done
+```
+
+* `intercept` lets a unit leave a building attack to help a wounded ally
+  against a nearby defender. A lethal volley keeps priority. This experiment
+  is also available as `native_match.py --intercept`.
+* `break-off` orders a retreat when the group has lost a unit without
+  a confirmed kill, a defender can hit the group and a ready volley
+  cannot finish the structure. `stop-on-loss` tests the same trigger and
+  route eligibility with a Stop command instead.
+* `assess-raid` also checks sustained damage to the building and the
+  time to kill a defender relative to the next friendly loss. The latter
+  estimate counts only shooters in reach of each victim. Both estimates
+  omit cooldown phase, upgrades, spells, healing and future movement.
+
+The three exit experiments release only acknowledged actors to normal SC2
+behavior. The comparison checks recorded front observations through the
+first changed order and verifies a local unanswered loss at the exit.
+The opening harness can lower life and shields for the one enemy structure
+in each lane. The finish fixtures request two life and one shield and check
+the next observation before issuing commands. SC2 can regenerate a fraction
+of a shield point. The initial sample records the actual value.
 
 ### Check the minimum range of a deployed tank
 

@@ -479,6 +479,7 @@ pub struct MapInfo {
     pub height: u32,
     pub start_locations: Vec<(f32, f32)>,
     pathing: Grid,
+    placement: Option<Grid>,
     terrain: Option<Vec<u8>>,
 }
 
@@ -496,7 +497,8 @@ impl MapInfo {
             .map(wire::Point::xy)
             .collect();
         // Start pads are buildable, but the town hall footprint can block pathing.
-        if let Some(mut placement) = raw.placement.and_then(|image| Grid::from_wire(image).ok()) {
+        let mut placement = raw.placement.and_then(|image| Grid::from_wire(image).ok());
+        if let Some(placement) = &mut placement {
             placement.calibrate(&start_locations);
             pathing.flip_y = placement.flip_y;
             pathing.lsb_first = placement.lsb_first;
@@ -508,6 +510,7 @@ impl MapInfo {
             .map(|g| g.pixels);
         Ok(Self {
             terrain,
+            placement,
             width: pathing.width as u32,
             height: pathing.height as u32,
             start_locations,
@@ -529,6 +532,16 @@ impl MapInfo {
             .as_ref()?
             .get(row as usize * self.width as usize + x as usize)
             .copied()
+    }
+
+    /// Static terrain only. Orders still require ordinary SC2 placement queries.
+    pub fn buildable(&self, x: f32, y: f32) -> bool {
+        x.is_finite()
+            && y.is_finite()
+            && self
+                .placement
+                .as_ref()
+                .is_some_and(|g| g.read(x.floor() as i32, y.floor() as i32))
     }
 
     pub fn pathable(&self, x: f32, y: f32) -> bool {

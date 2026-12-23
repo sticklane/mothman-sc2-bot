@@ -18,6 +18,7 @@ pub struct Options {
     pub cohesion: bool,
     pub twelve_pool: bool,
     pub batch_waves: bool,
+    pub intercept: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -70,7 +71,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves" => {}
+            "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
+            | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -125,6 +127,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         gas: seen.contains("--gas"),
         expand: seen.contains("--expand"),
         cohesion: seen.contains("--cohesion"),
+        intercept: seen.contains("--intercept"),
     })
 }
 
@@ -246,6 +249,21 @@ mod tests {
         }
         let duplicate = [BASE, &["--study-from", "4", "--study-from", "8"]].concat();
         assert!(opts(&duplicate).is_err());
+    }
+
+    #[test]
+    fn intercept_is_optional_for_host_and_guest() {
+        assert!(!opts(BASE).unwrap().intercept);
+        assert!(opts(&[BASE, &["--intercept"]].concat()).unwrap().intercept);
+        let host = [
+            BASE,
+            &["--host", "Local Map.SC2Map", "--seed", "42", "--intercept"],
+        ]
+        .concat();
+        assert!(opts(&host).unwrap().intercept);
+        for other in ["--counterattack", "--detachment", "--steady", "--intercept"] {
+            assert!(opts(&[BASE, &["--intercept", other]].concat()).is_err());
+        }
     }
 
     #[test]

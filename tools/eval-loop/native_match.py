@@ -81,6 +81,7 @@ def run_match(
     cohesion=False,
     counterattack=False,
     detachment=False,
+    intercept=False,
     study_from=None,
     waves=None,
     shelter=False,
@@ -90,6 +91,9 @@ def run_match(
     twelve_pool=False,
     batch_waves=False,
 ):
+    policies = counterattack, detachment, intercept, steady
+    if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
+        raise ValueError("choose at most one assault policy")
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
         raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
@@ -106,7 +110,7 @@ def run_match(
         raise ValueError(
             "12 Pool requires ZvP with gas and expansion and no cohesion or model overrides"
         )
-    if type(steady) is not bool or (steady and waves is None):
+    if steady and waves is None:
         raise ValueError("steady requires siege waves")
     if type(reserve) is not bool or (reserve and waves is None):
         raise ValueError("reserve requires siege waves")
@@ -141,12 +145,6 @@ def run_match(
     ):
         raise ValueError("invalid match seed, caps, difficulty, loop limit or timeout")
 
-    if (
-        type(counterattack) is not bool
-        or type(detachment) is not bool
-        or (counterattack and detachment)
-    ):
-        raise ValueError("choose at most one assault policy")
     if study_from is not None and (
         type(study_from) is not int or not 0 < study_from < loop_limit or study_from % 4
     ):
@@ -211,6 +209,7 @@ def run_match(
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
+        *(["--intercept"] if intercept else []),
         *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
@@ -269,6 +268,7 @@ def run_match(
             ("cohesion", cohesion),
             ("twelve_pool", twelve_pool),
             ("batch_waves", batch_waves),
+            ("intercept", intercept),
         ):
             if value or key in report:
                 expected[key] = value
@@ -365,6 +365,11 @@ def main():
         action="store_true",
         help="Let assault groups close on ranged defenders near unarmed buildings",
     )
+    policy.add_argument(
+        "--intercept",
+        action="store_true",
+        help="Let assault groups intercept nearby defenders while attacking unarmed buildings",
+    )
     parser.add_argument("--twelve-pool", action="store_true")
     parser.add_argument("--batch-waves", action="store_true")
     args = parser.parse_args()
@@ -388,6 +393,7 @@ def main():
             twelve_pool=args.twelve_pool,
             batch_waves=args.batch_waves,
             detachment=args.detachment,
+            intercept=args.intercept,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

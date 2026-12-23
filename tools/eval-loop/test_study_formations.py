@@ -25,7 +25,12 @@ def formation(tick):
 
 
 def result(fixture, race="Terran", alternative="assess"):
-    defend, candidate = trial(), trial("passive")
+    defend, candidate = (
+        trial(),
+        trial()
+        if alternative in ("assess-raid", "break-off", "stop-on-loss")
+        else trial("passive"),
+    )
     for report, policy in ((defend, "defend"), (candidate, alternative)):
         report.pop("binary_sha256")
         report.update(
@@ -256,6 +261,10 @@ class StudyFormations(unittest.TestCase):
             "split-fire",
             "focus-fire",
             "steady-fire",
+            "stop-on-loss",
+            "assess-raid",
+            "break-off",
+            "intercept",
             "coordinated-fire",
         ):
             alternative = self.study(fake, alternative=mode)
