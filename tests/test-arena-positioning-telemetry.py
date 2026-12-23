@@ -900,6 +900,20 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         line = a.mining_line_start(obs, (50, 50), 2)
         self.assertTrue(line["standard"] and line["all_mining"])
         self.assertEqual((line["workers"], line["carrying"]), (2, 1))
+        stream = a.format_stream_jsonl_record(dict(start_loop=88, mining_line=line))
+        self.assertEqual(stream["start_loop"], stream["mining_line"]["loop"])
+        # Preserve differing loop numbers so consumers can reject stale observations.
+        stale = a.format_stream_jsonl_record(dict(start_loop=92, mining_line=line))
+        self.assertEqual((stale["start_loop"], stale["mining_line"]["loop"]), (92, 88))
+
+        carrier = raw[-2]
+        carrier.orders[0].ability_id = 299
+        for target, expected in ((0, True), (55, False), (11, True)):
+            carrier.orders[0].target_unit_tag = target
+            self.assertEqual(a.mining_line_start(obs, (50, 50), 2)["all_mining"], expected)
+        carrier.buff_ids = []
+        self.assertFalse(a.mining_line_start(obs, (50, 50), 2)["all_mining"])
+        carrier.buff_ids = [271]
         raw[8].pos.x = 25
         raw[-3].orders[0].target_unit_tag = 55
         line = a.mining_line_start(obs, (50, 50), 2)

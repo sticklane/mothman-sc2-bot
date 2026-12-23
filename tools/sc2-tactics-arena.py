@@ -2334,9 +2334,12 @@ def mining_line_counts(raw, loop, hall_pos, expected, cohort=None):
     workers = [u for u in raw if u.unit_type in WORKER_IDS and u.alliance == 1 and local(u)
                and (cohort is None or u.tag in cohort)]
     active = [w for w in workers if w.orders and w.orders[0].ability_id in ACTIVE_MINING_ORDERS]
-    # Cargo returns can omit the target tag. Verify the cargo buff as well as the order.
-    mining = [w for w in active if w.orders[0].target_unit_tag in patches or
-              CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)]
+    # SC2 may omit the return target. A known remote target takes precedence
+    # over cargo, especially while workers pass between two mineral lines.
+    mining = [w for w in active
+              if w.orders[0].target_unit_tag in patches
+              or (CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids)
+                  and (not w.orders[0].target_unit_tag or w.orders[0].target_unit_tag in halls))]
     return dict(loop=int(loop), hall=list(hall_pos), halls=len(halls), patches=len(patches),
                 geysers=len(gas), expected=expected, workers=len(workers), harvesting=len(active),
                 mining=len(mining), carrying=sum(bool(CARRYING_MINERAL_BUFF_IDS.intersection(w.buff_ids))
@@ -5081,6 +5084,7 @@ def format_stream_jsonl_record(
     if "raid_orders" in rec:
         payload["raid_orders"] = rec["raid_orders"]
     if "mining_line" in rec:
+        payload["start_loop"] = rec.get("start_loop")
         payload["mining_line"] = rec["mining_line"]
         if "enemy_minerals_gathered" in rec:
             payload["enemy_minerals_gathered"] = rec["enemy_minerals_gathered"]
