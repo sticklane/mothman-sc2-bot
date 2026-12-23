@@ -33,7 +33,8 @@
          "sc2-combat-eval.rkt"
          "tactics/order-ledger.rkt"
          "tactics/observer-flight.rkt"
-         (only-in "tactics/opening-scout.rkt" scout-return?)
+         (only-in "tactics/opening-scout.rkt" scout-return? start-scout-orbit! advance-scout-orbit!
+                  scout-coverage scout-surveyed? scout-orbit-blocked?)
          (only-in "tactics/squad-micro.rkt"
                   current-squad-clicks settle-squad-clicks! caster-escort-point
                   current-tactical-neutral-units
@@ -3358,8 +3359,8 @@
     (define orbit-confirmed-main?
       (let ([ss-l1 (rt-scout-state rt)])
         (and (hash? ss-l1)
-             (eq? (hash-ref ss-l1 'v2-scout-phase #f) 'orbit-enemy-main)
-             (>= (hash-ref ss-l1 'v2-scout-orbit-steps 0) 3) ; pro-data: >=3 high-ground 8.5t orbit quadrants swept
+             (memq (hash-ref ss-l1 'v2-scout-phase #f) '(orbit-enemy-main returning-home))
+             (scout-surveyed? (scout-coverage ss-l1))
              (let ([ex-l1 (exact->inexact (safe-coord (hash-ref obs 'enemy-x 160.0) 160.0))] ; physics: 160.0 default enemy X
                    [ey-l1 (exact->inexact (safe-coord (hash-ref obs 'enemy-y 160.0) 160.0))]) ; physics: 160.0 default enemy Y
                (for/or ([eb (in-list (let ([ebs (hash-ref obs 'enemy-buildings '())]) (if (list? ebs) ebs '())))]
@@ -12430,39 +12431,16 @@
          (hash-set! scout-st 'v2-scout-nat-visited? #t)
          (set! ph0 'orbit-enemy-main)
          (hash-set! scout-st 'v2-scout-phase 'orbit-enemy-main)
-         (hash-set! scout-st 'v2-scout-orbit-idx 0) ; physics: quadrant 0 entry
-         (hash-set! scout-st 'v2-scout-orbit-steps 0) ; physics: 0 completed orbit steps
-         (hash-set! scout-st 'v2-scout-anchor-x swx)
-         (hash-set! scout-st 'v2-scout-anchor-y swy)
-         (hash-set! scout-st 'v2-scout-anchor-frame frame))
-       ;; 2. Advance 4-point `8.5t` orbit cursor on `dist <= 4.0t` or `< 1.75t` displacement over `64f`
+         (start-scout-orbit! scout-st swx swy frame))
        (when (eq? ph0 'orbit-enemy-main)
-         (define oidx0 (hash-ref scout-st 'v2-scout-orbit-idx 0)) ; physics: 0 default quadrant
-         (define osteps0 (hash-ref scout-st 'v2-scout-orbit-steps 0)) ; physics: 0 default steps
-         (define cur-wp (compute-enemy-main-orbit-waypoint oidx0))
-         (define d-wp (fast-dist2d swx swy (car cur-wp) (cdr cur-wp)))
-         (define ax0 (exact->inexact (hash-ref scout-st 'v2-scout-anchor-x swx)))
-         (define ay0 (exact->inexact (hash-ref scout-st 'v2-scout-anchor-y swy)))
-         (define af0 (hash-ref scout-st 'v2-scout-anchor-frame frame))
-         (define disp (fast-dist2d swx swy ax0 ay0))
-         (when (>= disp 1.75) ; physics: >=1.75t forward progress refreshes watchdog anchor
-           (hash-set! scout-st 'v2-scout-anchor-x swx)
-           (hash-set! scout-st 'v2-scout-anchor-y swy)
-           (hash-set! scout-st 'v2-scout-anchor-frame frame))
-         (when (or (<= d-wp 4.0) ; physics: <=4.0t perimeter waypoint arrival
-                   (and (>= (- frame af0) 64) (< disp 1.75))) ; physics: <1.75t over 64f (~2.9s) stuck bypass
-           (define next-idx (modulo (add1 oidx0) 4)) ; physics: 4-point perimeter ring
-           (hash-set! scout-st 'v2-scout-orbit-idx next-idx)
-           (hash-set! scout-st 'v2-scout-orbit-steps (add1 osteps0))
-           (hash-set! scout-st 'v2-scout-anchor-x swx)
-           (hash-set! scout-st 'v2-scout-anchor-y swy)
-           (hash-set! scout-st 'v2-scout-anchor-frame frame)))
-       ;; 3. Automatic transition -> `'returning-home`
+         (define idx (hash-ref scout-st 'v2-scout-orbit-idx 0))
+         (advance-scout-orbit! scout-st frame swx swy (compute-enemy-main-orbit-waypoint idx)))
+       (define saw-main? (or (and b-owm (owm-scouted-enemy-main? b-owm))
+                             (hash? near-enemy-main-th)))
        (when (and (not (eq? ph0 'returning-home))
-                  (scout-return? step-fp cur-sw-rec frame m-posture
-                                 (hash-ref scout-st 'v2-scout-orbit-steps 0)
-                                 (or (and b-owm (owm-scouted-enemy-main? b-owm))
-                                     (hash? near-enemy-main-th))))
+                  (or (scout-orbit-blocked? scout-st saw-main?)
+                      (scout-return? step-fp cur-sw-rec frame m-posture
+                                     (scout-coverage scout-st) saw-main?)))
          (set! ph0 'returning-home)
          (hash-set! scout-st 'v2-scout-phase 'returning-home))
        (cond
@@ -12543,11 +12521,7 @@
          (hash-set! scout-st 'v2-scout-last-attempt-frame frame)
          (hash-set! scout-st 'v2-scout-phase init-ph)
          (hash-set! scout-st 'v2-scout-nat-visited? init-nat-done?)
-         (hash-set! scout-st 'v2-scout-orbit-idx 0) ; physics: quadrant 0 initial cursor
-         (hash-set! scout-st 'v2-scout-orbit-steps 0) ; physics: 0 initial orbit steps
-         (hash-set! scout-st 'v2-scout-anchor-x swx)
-         (hash-set! scout-st 'v2-scout-anchor-y swy)
-         (hash-set! scout-st 'v2-scout-anchor-frame frame)
+         (start-scout-orbit! scout-st swx swy frame)
          (set! macro-intents
                (cons (fp2:make-intent-cmd
                       #:source 'macro-scout

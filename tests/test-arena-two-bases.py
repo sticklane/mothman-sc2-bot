@@ -1,7 +1,10 @@
 """Verify the optional isolated two-base drill without launching SC2."""
 
 import importlib.util
+import json
+import runpy
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -353,6 +356,39 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.mining_warmup_loops(self.spec), 8)
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=0)), 48)
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=50)), 40)
+
+    def test_reaper_defense_uses_a_working_line_after_opening_assignments(self):
+        cases = list(runpy.run_path(str(TOOLS / "eval-loop/reaper_defense.py"))["scenarios"]())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.json"
+            path.write_text(json.dumps({"schema_version": 3, "scenarios": cases}))
+            specs = arena.load_scenarios(str(path))
+        self.assertEqual(len({s.id for s in specs}), 16)
+        self.assertEqual(arena.validate_scenarios(specs), [])
+        for s in specs:
+            self.assertEqual(s.p1_units[0][0:2], ("probe", 18))
+            self.assertIn(s.p2_units[0][1], (6, 8))
+            self.assertTrue(s.paired_mining)
+            state = {"phase_start_loop": 4, "p2_clear_ok": True}
+            self.assertFalse(arena.duel_setup_ready(s, state, 348, []))
+            self.assertTrue(arena.duel_setup_ready(s, state, 352, []))
+        for change in (dict(paired_mining=False), dict(mining_setup_loop=True),
+                       dict(mining_setup_loop=-1)):
+            self.assertTrue(arena.validate_scenarios([replace(specs[0], **change)]))
+
+    def test_paired_worker_losses_need_a_verified_start_and_survival_floor(self):
+        line = dict(standard=True, all_mining=True, workers=18, loop=372)
+        setup = dict(errors=[], loop=372)
+        result = arena.paired_line_result
+        self.assertEqual(result(line, setup, 9), "at_least_half_survived")
+        for lost in (10, 11, 18):
+            self.assertEqual(result(line, setup, lost), "majority_lost")
+        for bad in (None, dict(line, standard=False), dict(line, all_mining=False)):
+            self.assertEqual(result(bad, setup, 0), "invalid_setup")
+        for bad in (None, dict(setup, loop=368), dict(setup, errors=["wrong attackers"])):
+            self.assertEqual(result(line, bad, 0), "invalid_setup")
+        row = arena.format_stream_jsonl_record(dict(worker_defense="majority_lost"))
+        self.assertEqual(row["worker_defense"], "majority_lost")
 
     def test_paired_mining_records_dispatch_and_observed_orders_separately(self):
         scen = arena.SkirmishSpec(

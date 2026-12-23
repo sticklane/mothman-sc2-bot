@@ -4,7 +4,59 @@
          (only-in "../perception/worker-route.rkt" worker-closing?)
          "../sc2-game-constants.rkt")
 
-(provide scout-return?)
+(provide scout-return? start-scout-orbit! advance-scout-orbit!
+         scout-coverage scout-surveyed? scout-orbit-blocked?)
+
+;; Keep the cursor independent of what the worker actually saw. A stalled
+;; approach advances the search but supplies no high-ground evidence.
+(define (anchor! st x y frame)
+  (hash-set! st 'v2-scout-anchor-x x)
+  (hash-set! st 'v2-scout-anchor-y y)
+  (hash-set! st 'v2-scout-anchor-frame frame))
+
+(define (start-scout-orbit! st x y frame)
+  (hash-set! st 'v2-scout-orbit-idx 0)
+  (hash-set! st 'v2-scout-orbit-steps 0)
+  (hash-set! st 'v2-scout-reached null)
+  (anchor! st x y frame))
+
+(define (scout-coverage st)
+  (length (hash-ref st 'v2-scout-reached null)))
+
+(define (scout-surveyed? count)
+  (>= count 3)) ; pro-data: three distinct approaches reach back-of-main tech
+
+(define (scout-orbit-blocked? st saw-main?)
+  (define attempts (hash-ref st 'v2-scout-orbit-steps 0))
+  (define reached (scout-coverage st))
+  ;; Preserve the exit after two failed approaches inside a known main.
+  ;; Outside a closed wall, try every quadrant before giving up.
+  (if saw-main?
+      (and (>= attempts 3) (>= (- attempts reached) 2)) ; physics: two failed legs of a four-point ring
+      (and (>= attempts 4) (zero? reached)))) ; physics: one full ring without entry
+
+(define (advance-scout-orbit! st frame x y waypoint)
+  (define (near? a b radius)
+    (define dx (- x a))
+    (define dy (- y b))
+    (<= (+ (* dx dx) (* dy dy)) (* radius radius)))
+  (define radius 4.0) ; physics: perimeter waypoint arrival radius
+  (define arrived? (near? (car waypoint) (cdr waypoint) radius))
+  (define dx (- x (hash-ref st 'v2-scout-anchor-x x)))
+  (define dy (- y (hash-ref st 'v2-scout-anchor-y y)))
+  (define moved? (>= (+ (* dx dx) (* dy dy)) (* 1.75 1.75))) ; physics: worker displacement in tiles
+  (define stalled? (and (not moved?)
+                        (>= (- frame (hash-ref st 'v2-scout-anchor-frame frame)) 64))) ; physics: existing stuck watchdog
+  (when (or arrived? moved? stalled?) (anchor! st x y frame))
+  (when (or arrived? stalled?)
+    (when arrived?
+      ;; Terrain can redirect adjacent quadrants to the same waypoint.
+      (define reached (hash-ref st 'v2-scout-reached null))
+      (unless (for/or ([visit (in-list reached)])
+                (or (equal? waypoint (car visit)) (near? (cadr visit) (caddr visit) radius)))
+        (hash-set! st 'v2-scout-reached (cons (list waypoint x y) reached))))
+    (hash-update! st 'v2-scout-orbit-idx (lambda (i) (modulo (add1 i) 4)) 0) ; physics: four quadrants
+    (hash-update! st 'v2-scout-orbit-steps add1 0)))
 
 ;; The wire stores total health. Synthetic frames may supply separate
 ;; shields or just the percentage.
@@ -45,9 +97,9 @@
               (if (and (not miner?) (worker-closing? fp e x y)) (add1 closing) closing))))
   (or contact? (>= closing 2))) ; physics: two converging workers can pinch the scout
 
-(define (scout-return? fp w frame posture steps saw-main?)
+(define (scout-return? fp w frame posture coverage saw-main?)
   (define health (condition w))
-  (or (and (>= steps 3) saw-main?) ; pro-data: three orbit legs reach back-of-main tech
+  (or (and (scout-surveyed? coverage) saw-main?)
       (< health 0.55) ; pro-data: ordinary scout health cutoff
       (> frame (SC2-SECONDS->FRAMES 95.0)) ; pro-data: opening scout deadline
       (memq posture '(defend-worker-rush defend-rush))

@@ -2072,6 +2072,7 @@ class SkirmishSpec:
     focus_check: dict[str, Any] | None = None
     p1_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
     p2_natural_units: list[tuple[str, int, float, float]] = field(default_factory=list)
+    mining_setup_loop: int = 0  # Earliest setup for paired single-line raids.
     paired_mining: bool = False  # Compare the first combat observation across isolated runs.
     scout_depot: bool = False  # Give the bot vision at a third mineral line.
     p1_shields: dict[str, float] = field(default_factory=dict)  # starting shield points by unit type
@@ -2306,6 +2307,14 @@ def hall_defense_status(row, defenders, attackers):
         if any(unit_attack_caps(u, attackers)[0] for u in attackers) and not side_can_damage_other(guards, attackers):
             return "undefended_under_fire"
     return "standing"
+
+
+def paired_line_result(line, setup, lost):
+    """A profitable trade cannot win a paired raid after losing most miners."""
+    if (not line or not line["standard"] or not line["all_mining"]
+            or not setup or setup["errors"] or setup["loop"] != line["loop"]):
+        return "invalid_setup"
+    return "majority_lost" if 2 * lost > line["workers"] else "at_least_half_survived"
 
 
 def mining_line_start(obs, hall_pos, expected):
@@ -3778,7 +3787,7 @@ def duel_setup_ready(scen, state, loop, remaining):
     cleared = state.setdefault("cleared_at", loop)
     earliest = state["phase_start_loop"] + 4
     if scen:
-        earliest = max(earliest, scen.two_base_setup_loop)
+        earliest = max(earliest, scen.two_base_setup_loop, scen.mining_setup_loop)
         # Two working lines cannot exist during the first 15 seconds.
         # Wait out the opening assignment lock before spawning either line.
         if scen.p1_natural_units:
@@ -4397,6 +4406,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_natural_units=_parse_unit_entries(sc.get("p1_natural_units", []), sid, "p1_natural_units"),
             p2_natural_units=_parse_unit_entries(sc.get("p2_natural_units", []), sid, "p2_natural_units"),
             start_like=sc.get("start_like", ""),
+            mining_setup_loop=sc.get("mining_setup_loop", 0),
             paired_mining=sc.get("paired_mining", False),
             scout_depot=sc.get("scout_depot", False),
             p2_worker_exit=sc.get("p2_worker_exit"),
@@ -4496,6 +4506,9 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: turret_cover requires mineral-line or distant cover, one turret and a Banshee group")
         if s.focus_check is not None and not valid_focus_check(s):
             errs.append(f"{s.id}: focus_check needs a ranged shooter, guards, one target and valid reach counts")
+        if (type(s.mining_setup_loop) is not int or s.mining_setup_loop < 0
+                or (s.mining_setup_loop and not s.paired_mining)):
+            errs.append(f"{s.id}: mining_setup_loop requires paired mining and a nonnegative loop")
         if not isinstance(s.paired_mining, bool) or (s.paired_mining and (
                 not s.use_main_base or s.use_p2_main_base or s.scoring_mode != "mineral-defense"
                 or s.allow_macro or s.p1_natural_units or s.p2_natural_units or s.fights
@@ -5056,6 +5069,8 @@ def format_stream_jsonl_record(
     if "other_worker_losses" in rec:
         for key in ("start_loop", "workers_lost", "other_worker_losses", "minerals_gathered"):
             payload[key] = rec.get(key)
+    if "worker_defense" in rec:
+        payload["worker_defense"] = rec["worker_defense"]
     if "mining_setup" in rec:
         for key in ("mining_setup", "workers_lost", "minerals_gathered", "mining_uptime_pct"):
             payload[key] = rec.get(key)
@@ -8840,6 +8855,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 econ_extra["defended_hall"] = dict(hall, status=hall_status)
                             if scen.paired_mining:
                                 econ_extra["mining_setup"] = dstate.get("mining_setup")
+                                outcome = paired_line_result(dstate.get("mining_line"), econ_extra["mining_setup"], w_lost)
+                                econ_extra["worker_defense"] = outcome
+                                if outcome == "invalid_setup":
+                                    winner, win_type = "Draw", "invalid_setup"
+                                elif outcome == "majority_lost":
+                                    winner, win_type = p2_tag, "econ_fail"
                             if scen.scout_depot and dstate.get("dual"):
                                 econ_extra["other_worker_losses"] = dstate["dual"].other_worker_losses(
                                     dstate["econ_seen_worker_tags"], dstate["econ_cur_worker_tags"])
