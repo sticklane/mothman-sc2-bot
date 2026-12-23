@@ -992,6 +992,23 @@ python3 -B tools/eval-loop/native_standings.py --summary "$SUMMARY" \
 
 ### Measure movement between shots
 
+When a ground shooter has taken damage and is reloading, the default
+defense policy checks the nearest armed mobile opponent in reach.
+The shooter must outrange it, keep pace and risk being hit before
+the reload finishes. A different attack target, an unrelated order
+or queued work prevents the step. If nearby weapons can finish the
+target before the shooter falls, the shooter holds its position.
+This estimate assumes sustained fire using the observed weapon types
+and excludes distant reinforcements. Unknown damage leaves the range,
+movement and safety checks in control.
+
+The movement stays within weapon range of the observed target position.
+It must clear terrain, structures and known hazards without ending
+deeper in another enemy's range. It costs a regular order. Rattle checks
+the range, speed, commitment and reload decision in `can_kite`. Rust
+tests cover nearby support, target continuity, pathing and crossfire.
+Use the drills below to measure how those decisions play out in SC2.
+
 Recreate the six Marines and three Zealots from the first contact in
 game 10 of the Acropolis round robin. The drill uses their positions
 at loop 4304. SC2 supplies fresh units and health. The opponent is a

@@ -11,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "defense/spacing.rs",
+        "can_kite",
+        "not (not longer_reach || not keeps_pace || busy || not reloading)",
+    ),
+    (
         "bin/matchplay/macro_plan.rs",
         "prioritize_speed",
         "(book && gas) || (gas && minerals && not saving && melee && ranged)",

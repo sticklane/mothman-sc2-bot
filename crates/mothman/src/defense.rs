@@ -7,6 +7,7 @@ mod mineral_support;
 use mineral_escape::escape_patch;
 pub use mineral_support::MineralSupport;
 mod skirmish;
+mod spacing;
 mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
 mod split_fire;
@@ -205,6 +206,10 @@ pub(crate) fn plan_frame(
             })
         {
             reloaders.push(unit);
+        } else if directive == Directive::Hold
+            && let Some(step) = spacing::kite(frame, data, map, unit, &enemies, &hazards)
+        {
+            proposals.push(step);
         }
     }
 
@@ -1371,6 +1376,111 @@ mod assault_tests {
             );
         }
         (world, data)
+    }
+
+    #[test]
+    fn reloading_ground_weapons_make_room_without_losing_the_next_shot() {
+        for kind in [48, 74, 110] {
+            let (mut world, mut data) = reloading_pair();
+            let gun = UnitType {
+                ground_range: 5.,
+                movement_speed: 2.,
+                ..Default::default()
+            };
+            data.units.insert(kind, gun);
+            data.units.insert(
+                73,
+                UnitType {
+                    ground_range: 0.1,
+                    movement_speed: 2.,
+                    ..Default::default()
+                },
+            );
+            world.enemies.remove(&4);
+            let foe = world.enemies.get_mut(&3).unwrap();
+            foe.kind = 73;
+            foe.x = 5.5;
+            let unit = world.allies.get_mut(&1).unwrap();
+            unit.kind = kind;
+            unit.cooldown = 12.;
+            unit.health_max = unit.health;
+            assert!(super::plan(&world, &data, &terrain(true), &[1]).is_empty());
+            world.allies.get_mut(&1).unwrap().health -= 8.;
+            let moves = super::plan(&world, &data, &terrain(true), &[1]);
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].order.ability, MOVE);
+            assert_eq!(moves[0].intent, Intent::Routine);
+            assert_eq!(moves[0].order.point, Some((2.5, 4.)));
+            assert!(super::plan(&world, &data, &terrain(false), &[1]).is_empty());
+
+            let unit = world.allies.get_mut(&1).unwrap();
+            unit.cooldown = 0.;
+            unit.x = 2.5;
+            unit.orders = vec![moves[0].order.clone()];
+            let fire = super::plan(&world, &data, &terrain(true), &[1]);
+            assert_eq!(fire[0].order.target, 3);
+            assert_eq!(fire[0].intent, Intent::ReadyShot);
+        }
+    }
+
+    #[test]
+    fn nearby_support_can_finish_the_target_before_the_wounded_shooter_falls() {
+        let (mut w, mut d) = reloading_pair();
+        w.enemies.remove(&4);
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.health = 30.;
+        actor.health_max = 45.;
+        actor.cooldown = 12.;
+        for kind in d.units.values_mut() {
+            kind.movement_speed = 2.;
+            kind.weapons.push(crate::world::Weapon {
+                target_type: 1,
+                speed: 1.,
+                damage: 10.,
+                attacks: 1,
+                ..Default::default()
+            });
+        }
+        d.units.get_mut(&74).unwrap().ground_range = 2.;
+        let moves = |world: &World| super::plan(world, &d, &terrain(true), &[1]);
+        // The distant ally cannot help. The shooter loses a direct exchange.
+        assert_eq!(moves(&w)[0].order.ability, MOVE);
+        w.allies.get_mut(&2).unwrap().x = 3.;
+        assert!(moves(&w).is_empty());
+        w.allies.get_mut(&2).unwrap().hallucination = true;
+        assert_eq!(moves(&w)[0].order.ability, MOVE);
+    }
+
+    #[test]
+    fn spacing_respects_orders_speed_and_crossfire() {
+        let (mut w, mut d) = reloading_pair();
+        d.units.get_mut(&48).unwrap().movement_speed = 2.;
+        d.units.get_mut(&74).unwrap().ground_range = 1.;
+        d.units.get_mut(&74).unwrap().movement_speed = 2.;
+        w.enemies.remove(&4);
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.cooldown = 12.;
+        actor.shield_max = 10.;
+        let orders = |w: &World, d: &UnitData| super::plan(w, d, &terrain(true), &[1]);
+        assert_eq!(orders(&w, &d)[0].order.ability, MOVE);
+        w.enemies.get_mut(&3).unwrap().x = 7.;
+        assert!(orders(&w, &d).is_empty());
+        w.enemies.get_mut(&3).unwrap().x = 6.;
+        w.allies.get_mut(&1).unwrap().orders[0].target = 4;
+        assert!(orders(&w, &d).is_empty());
+        w.allies.get_mut(&1).unwrap().orders[0].target = 3;
+        d.units.get_mut(&74).unwrap().movement_speed = 3.;
+        assert!(orders(&w, &d).is_empty());
+        d.units.get_mut(&74).unwrap().movement_speed = 2.;
+        let first = w.allies[&1].orders[0].clone();
+        w.allies.get_mut(&1).unwrap().orders.push(first);
+        assert!(orders(&w, &d).is_empty());
+        w.allies.get_mut(&1).unwrap().orders.clear();
+        let mut flank = w.enemies[&3].clone();
+        flank.tag = 4;
+        flank.x = 2.;
+        w.enemies.insert(4, flank);
+        assert!(orders(&w, &d).is_empty());
     }
 
     #[test]
