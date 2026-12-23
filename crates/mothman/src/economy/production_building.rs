@@ -22,6 +22,7 @@ pub enum OpeningBuilding {
     Hatchery,
     SpawningPool,
     CyberneticsCore,
+    ShieldBattery,
     RoachWarren,
     CommandCenter,
     Nexus,
@@ -62,6 +63,7 @@ impl OpeningBuilding {
             Self::Barracks => 21,
             Self::Gateway => 62,
             Self::CyberneticsCore => 72,
+            Self::ShieldBattery => 1910,
             Self::RoachWarren => 97,
             Self::Hatchery => 86,
             Self::SpawningPool => 89,
@@ -73,7 +75,7 @@ impl OpeningBuilding {
     fn builder_kind(self) -> u32 {
         match self {
             Self::Barracks | Self::CommandCenter => 45,
-            Self::Gateway | Self::CyberneticsCore | Self::Nexus => 84,
+            Self::Gateway | Self::CyberneticsCore | Self::ShieldBattery | Self::Nexus => 84,
             Self::Hatchery | Self::SpawningPool | Self::RoachWarren => 104,
         }
     }
@@ -102,6 +104,7 @@ impl OpeningBuilding {
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoachWarren => unit.kind == 89,
+            Self::ShieldBattery => unit.kind == 72 && unit.powered,
             Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
         }
     }

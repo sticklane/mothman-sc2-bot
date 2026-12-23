@@ -12,7 +12,8 @@ from native_opening import resolve_map, sha256
 from pull_drill import write_json
 from raid_defense_review import NEXUS, REAPER, review
 
-GUARD_EXPERIMENTS = ("early_pair", "boost_pair", "guard_step")
+GUARD_EXPERIMENTS = ("early_pair", "boost_pair", "guard_step", "natural_battery")
+ARM_EXPERIMENTS = (*GUARD_EXPERIMENTS, "pylon_only")
 
 
 def configured(value, metadata, key, default=None):
@@ -48,7 +49,7 @@ def validate_arm(
         raise ValueError(f"{name} seed differs from the requested seed")
     if report.get("guard_expansion", False) is not guard_expansion:
         raise ValueError(f"{name} did not use its assigned expansion guard policy")
-    for key in GUARD_EXPERIMENTS:
+    for key in ARM_EXPERIMENTS:
         if report.get(key, False) is not (key == guard_experiment):
             raise ValueError(
                 f"{name} did not use its assigned {key.replace('_', ' ')} policy"
@@ -87,17 +88,23 @@ def run(
     early_pair=False,
     boost_pair=False,
     guard_step=False,
+    natural_battery=False,
+    pylon_control=False,
 ):
     seed = configured(seed, metadata, "seed")
     caps = configured(caps, metadata, "caps", [540, 260, 900])
     difficulty = configured(difficulty, metadata, "difficulty", 7)
     limit = configured(limit, metadata, "limit", 6800)
-    guard_modes = (early_pair, boost_pair, guard_step)
+    if type(pylon_control) is not bool or (pylon_control and not natural_battery):
+        raise ValueError("--pylon-control requires --natural-battery")
+    guard_modes = (early_pair, boost_pair, guard_step, natural_battery)
     if (
         any(type(enabled) is not bool for enabled in guard_modes)
         or sum(guard_modes) > 1
     ):
-        raise ValueError("choose either --early-pair, --boost-pair or --guard-step")
+        raise ValueError(
+            "choose either --early-pair, --boost-pair, --guard-step or --natural-battery"
+        )
     guard_experiment = next(
         (
             key
@@ -202,6 +209,7 @@ def run(
             "shift_loops": shift_loops,
             "first_wave_tick": first_tick,
             "experiment": experiment,
+            "pylon_control": pylon_control,
             "raider_sha256": raider_hash,
             "raid_sha256": raid_hash if raider is not None else None,
         },
@@ -210,7 +218,13 @@ def run(
     for name in ("control", "candidate"):
         is_candidate = name == "candidate"
         guard_expansion = guard_experiment is not None or is_candidate
-        arm_experiment = guard_experiment if is_candidate else None
+        arm_experiment = (
+            guard_experiment
+            if is_candidate
+            else "pylon_only"
+            if pylon_control
+            else None
+        )
         replay = output / f"{name}.SC2Replay"
         common = {
             "timeout": timeout,
@@ -331,6 +345,12 @@ def main():
         action="store_true",
         help="keep expansion guarding in both arms and test guard movement",
     )
+    pair_experiment.add_argument("--natural-battery", action="store_true")
+    parser.add_argument(
+        "--pylon-control",
+        action="store_true",
+        help="compare natural battery against a Pylon-only control",
+    )
     args = parser.parse_args()
     try:
         run(
@@ -352,6 +372,8 @@ def main():
             early_pair=args.early_pair,
             boost_pair=args.boost_pair,
             guard_step=args.guard_step,
+            natural_battery=args.natural_battery,
+            pylon_control=args.pylon_control,
         )
     except (
         KeyError,

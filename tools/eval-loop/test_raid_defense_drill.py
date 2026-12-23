@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from native_opening import sha256
-from raid_defense_drill import run
+from raid_defense_drill import ARM_EXPERIMENTS, run
 
 
 class RaidDefenseDrillTest(unittest.TestCase):
@@ -43,9 +43,7 @@ class RaidDefenseDrillTest(unittest.TestCase):
             patch("raid_defense_drill.review", return_value={"paired": True})
         )
 
-    def report(
-        self, seed, replay, guard, early_pair=False, boost_pair=False, guard_step=False
-    ):
+    def report(self, seed, replay, guard, **experiments):
         replay.write_bytes(b"native replay fixture")
         return {
             "binary_sha256": sha256(self.binary),
@@ -54,9 +52,7 @@ class RaidDefenseDrillTest(unittest.TestCase):
             "replay_path": str(replay),
             "replay_sha256": sha256(replay),
             "guard_expansion": guard,
-            **({"early_pair": True} if early_pair else {}),
-            **({"boost_pair": True} if boost_pair else {}),
-            **({"guard_step": True} if guard_step else {}),
+            **experiments,
             "study": {
                 "frames": [
                     {
@@ -76,9 +72,7 @@ class RaidDefenseDrillTest(unittest.TestCase):
                 args[3],
                 kwargs["replay"],
                 kwargs["guard_expansion"],
-                kwargs.get("early_pair", False),
-                kwargs.get("boost_pair", False),
-                kwargs.get("guard_step", False),
+                **{key: kwargs[key] for key in ARM_EXPERIMENTS if key in kwargs},
             ),
             "siege": {"home": self.meta["target_home"]},
         }
@@ -88,9 +82,7 @@ class RaidDefenseDrillTest(unittest.TestCase):
             kwargs["seed"],
             kwargs["replay"],
             kwargs["guard_expansion"],
-            kwargs.get("early_pair", False),
-            kwargs.get("boost_pair", False),
-            kwargs.get("guard_step", False),
+            **{key: kwargs[key] for key in ARM_EXPERIMENTS if key in kwargs},
         )
         host["raid_sha256"] = sha256(kwargs["raid"])
         guest = {
@@ -261,6 +253,9 @@ class RaidDefenseDrillTest(unittest.TestCase):
             {"early_pair": True, "boost_pair": True},
             {"guard_step": True, "boost_pair": True},
             {"guard_step": True, "early_pair": True},
+            {"natural_battery": True, "guard_step": True},
+            {"natural_battery": True, "early_pair": True},
+            {"natural_battery": True, "boost_pair": True},
         ):
             with (
                 self.subTest(options=options),
@@ -270,21 +265,46 @@ class RaidDefenseDrillTest(unittest.TestCase):
         self.cpu.assert_not_called()
         self.duel.assert_not_called()
 
-    def test_guard_step_keeps_guards_in_both_arms_and_changes_only_candidate(self):
+    def test_guard_step_and_natural_battery_keep_guards_and_change_only_candidate(self):
+        for name, engine, options in (
+            ("cpu", self.cpu, {}),
+            ("duel", self.duel, {"raider": self.raider}),
+        ):
+            for experiment in ("guard_step", "natural_battery"):
+                with self.subTest(name=name, experiment=experiment):
+                    self.out = self.arena / f"{name}-{experiment}"
+                    engine.reset_mock()
+                    self.run_pair(**options, **{experiment: True})
+                    control, candidate = engine.call_args_list
+                    self.assertIs(control.kwargs["guard_expansion"], True)
+                    self.assertIs(candidate.kwargs["guard_expansion"], True)
+                    self.assertNotIn(experiment, control.kwargs)
+                    self.assertIs(candidate.kwargs[experiment], True)
+                    self.assertEqual(self.read("spec.json")["experiment"], experiment)
+                    self.assertIs(self.read("candidate.json")[experiment], True)
+
+    def test_pylon_control_is_only_the_control_of_a_battery_pair(self):
+        with self.assertRaisesRegex(
+            ValueError, "--pylon-control requires --natural-battery"
+        ):
+            self.run_pair(pylon_control=True)
         for name, engine, options in (
             ("cpu", self.cpu, {}),
             ("duel", self.duel, {"raider": self.raider}),
         ):
             with self.subTest(name=name):
                 self.out = self.arena / name
-                self.run_pair(guard_step=True, **options)
+                self.run_pair(natural_battery=True, pylon_control=True, **options)
                 control, candidate = engine.call_args_list
                 self.assertIs(control.kwargs["guard_expansion"], True)
                 self.assertIs(candidate.kwargs["guard_expansion"], True)
-                self.assertNotIn("guard_step", control.kwargs)
-                self.assertIs(candidate.kwargs["guard_step"], True)
-                self.assertEqual(self.read("spec.json")["experiment"], "guard_step")
-                self.assertIs(self.read("candidate.json")["guard_step"], True)
+                self.assertIs(control.kwargs["pylon_only"], True)
+                self.assertNotIn("natural_battery", control.kwargs)
+                self.assertIs(candidate.kwargs["natural_battery"], True)
+                self.assertNotIn("pylon_only", candidate.kwargs)
+                self.assertIs(self.read("spec.json")["pylon_control"], True)
+                self.assertIs(self.read("control.json")["pylon_only"], True)
+                self.assertIs(self.read("candidate.json")["natural_battery"], True)
 
     def test_rejects_changed_guest_binary_before_review(self):
         def wrong_guest(*args, **kwargs):

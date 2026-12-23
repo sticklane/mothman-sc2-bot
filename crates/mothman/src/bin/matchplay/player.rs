@@ -1,5 +1,7 @@
 //! Native player-vision match against a computer or a second participant.
 //! Only the separate siege executable supplies a scenario setup callback.
+#[path = "battery.rs"]
+mod battery;
 #[path = "chrono.rs"]
 mod chrono;
 #[path = "inject.rs"]
@@ -157,6 +159,8 @@ pub fn play(
         early_pair,
         boost_pair,
         guard_step,
+        natural_battery,
+        pylon_only,
         batch_waves,
         expand,
         neural,
@@ -198,6 +202,8 @@ pub fn play(
     let mut mining = Mining::default();
     let mut stats = Stats::default();
     let mut first_pair = Vec::new();
+    let mut battery_order = None;
+    let mut first_supply_at_expansion = None;
     let mut chrono = chrono::Chrono::default();
     let mut construction = operations::objective::Progress::default();
     let mut first_retention = None;
@@ -344,6 +350,18 @@ pub fn play(
         }
         if world.tick == limit {
             break ("Limit".to_owned(), world.tick, vec![]);
+        }
+        if (natural_battery || (pylon_only && first_supply_at_expansion.is_none()))
+            && battery_order.is_none()
+        {
+            frame.battery = battery::Support::observe(
+                &world,
+                &data,
+                &map.start_locations,
+                starting_base,
+                pylon_only,
+                first_supply_at_expansion.is_some(),
+            )?;
         }
         let mut ledger = frame.ledger(&world);
         if let Some(observer) = &mut observer {
@@ -515,6 +533,17 @@ pub fn play(
                     chrono.request(producer.0, plan.ability());
                 }
             }
+            if matches!(
+                &receipt,
+                Admission::Building(mothman::economy::OpeningBuilding::ShieldBattery)
+            ) {
+                battery_order = Some(world.tick);
+            }
+            // The treatment moves at most one scheduled supply order. Subsequent
+            // replacements must never be sent back to a contested site.
+            if frame.battery.is_some() && matches!(&receipt, Admission::Supply(_)) {
+                first_supply_at_expansion.get_or_insert(world.tick);
+            }
             stats.record(world.tick, receipt);
         }
         setup(&mut game, &world, &data, &map)?;
@@ -551,6 +580,16 @@ pub fn play(
     }
     if guard_expansion {
         report["guard_expansion"] = json!(true);
+        if pylon_only || natural_battery {
+            report["support_supply_turn"] = json!(first_supply_at_expansion);
+        }
+        if pylon_only {
+            report["pylon_only"] = json!(true);
+        }
+        if natural_battery {
+            report["natural_battery"] = json!(true);
+            report["battery_order"] = json!(battery_order);
+        }
         if guard_step {
             report["guard_step"] = json!(true);
         }

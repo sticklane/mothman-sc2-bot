@@ -405,6 +405,83 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*self.arguments(), **settings)
 
+    def test_natural_battery_is_protoss_only_and_excludes_other_directives(self):
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "natural_battery": True,
+        }
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        with self.assertRaisesRegex(ValueError, "natural battery"):
+            run_match(*self.arguments(), **settings)
+        for bad in (
+            {"gas": False},
+            {"guard_expansion": False},
+            {"natural_battery": 1},
+            {"early_pair": True},
+            {"boost_pair": True},
+            {"guard_step": True},
+            {"counterattack": True},
+            {"finish_site": True},
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "natural battery"),
+            ):
+                run_match(*args, **(settings | bad))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-2:],
+                ["--guard-expansion", "--natural-battery"],
+            )
+            launch.return_value = self.response(
+                requested="Protoss",
+                race="Protoss",
+                **(settings | {"natural_battery": False}),
+            )
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*args, **settings)
+
+    def test_pylon_only_uses_guarded_protoss_and_excludes_natural_battery(self):
+        settings = {
+            "expand": True,
+            "gas": True,
+            "guard_expansion": True,
+            "pylon_only": True,
+        }
+        args = (*self.arguments()[:2], "Protoss", *self.arguments()[3:])
+        with self.assertRaisesRegex(ValueError, "pylon only"):
+            run_match(*self.arguments(), **settings)
+        for bad in (
+            {"natural_battery": True},
+            {"guard_step": True},
+            {"guard_expansion": False},
+            {"gas": False},
+            {"pylon_only": 1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run_match(*args, **(settings | bad))
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(
+                requested="Protoss", race="Protoss", **settings
+            )
+            run_match(*args, **settings)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--guard-expansion", "--pylon-only"]
+            )
+            launch.return_value = self.response(
+                requested="Protoss",
+                race="Protoss",
+                **(settings | {"pylon_only": False}),
+            )
+            with self.assertRaisesRegex(ValueError, "settings"):
+                run_match(*args, **settings)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

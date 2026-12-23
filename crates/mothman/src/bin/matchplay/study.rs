@@ -31,6 +31,8 @@ struct Frame {
     town_halls: Vec<(u64, f32, f32, f32, f32, f32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     maintained: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    batteries: Vec<(u64, bool, f32)>,
 }
 
 #[derive(Serialize)]
@@ -116,7 +118,19 @@ impl Study {
             }
             town_halls.sort_unstable_by_key(|entry| entry.0);
         }
+        let mut batteries = Vec::new();
+        if units.is_some() {
+            batteries.extend(
+                world
+                    .allies
+                    .values()
+                    .filter(|u| u.kind == 1910)
+                    .map(|u| (u.tag, u.powered, u.energy)),
+            );
+            batteries.sort_unstable_by_key(|u| u.0);
+        }
         self.frames.push(Frame {
+            batteries,
             town_halls,
             maintained: Vec::new(),
             queued,
@@ -328,6 +342,33 @@ mod tests {
         assert_eq!(
             doc["frames"][1]["queued"],
             serde_json::json!([[17, [23, 16]]])
+        );
+    }
+
+    #[test]
+    fn battery_observations_start_at_the_study_window_and_preserve_power_state() {
+        let mut study = Study::new(8, 12).unwrap();
+        let mut w = World::default();
+        for (tag, kind, powered) in [(3, 1910, true), (2, 60, true), (1, 1910, false)] {
+            w.allies.insert(
+                tag,
+                mothman::world::Unit {
+                    tag,
+                    kind,
+                    powered,
+                    energy: 50.,
+                    ..Default::default()
+                },
+            );
+        }
+        study.observe(&w);
+        w.tick = 8;
+        study.observe(&w);
+        let v = serde_json::to_value(study).unwrap();
+        assert!(v["frames"][0].get("batteries").is_none());
+        assert_eq!(
+            v["frames"][1]["batteries"],
+            serde_json::json!([[1, false, 50.0], [3, true, 50.0]])
         );
     }
 

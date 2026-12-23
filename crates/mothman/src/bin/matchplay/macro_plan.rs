@@ -18,6 +18,7 @@ pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
 
 pub struct Frame {
     pub(super) pair_due: bool,
+    pub(super) battery: Option<super::battery::Support>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) opening: Option<super::pool::Opening>,
@@ -106,6 +107,7 @@ impl Frame {
         };
         Ok(Self {
             pair_due: false,
+            battery: None,
             shelter: false,
             prefer_army: false,
             opening: None,
@@ -158,6 +160,7 @@ impl Frame {
                 .chain(self.upgrade_slot(world))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
+                .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
@@ -230,7 +233,11 @@ impl Frame {
                 return Ok(None);
             }
             let mut state = first;
-            let target = if self.shelter {
+            let target = if let Some(support) = &self.battery
+                && let Some(site) = support.pylon(game, world, &self.supply)?
+            {
+                Some(site)
+            } else if self.shelter {
                 state.sheltered_target(game, world, data, self.race, &self.supply)?
             } else {
                 state.target(game, world, self.race, &self.supply)?
@@ -305,6 +312,16 @@ impl Frame {
                         .map(|r| PurchasePlan::Building(*tech, r)));
                 }
             }
+        }
+        if let Some(support) = &self.battery
+            && bank.minerals >= support.building.price().minerals
+            && bank.gas >= support.building.price().gas
+            && let Some(site) = support.target(game, world)?
+        {
+            return Ok(support
+                .building
+                .reserve(ledger, site)
+                .map(|r| PurchasePlan::Building(OpeningBuilding::ShieldBattery, r)));
         }
         // Existing buildings can train the pair. Save the cost of the next
         // defender before adding another production site, even if both

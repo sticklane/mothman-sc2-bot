@@ -35,6 +35,8 @@ case "$host_option" in
     --guard-early-pair) host_option=--guard-expansion; host_extra=--early-pair ;;
     --guard-boost-pair) host_option=--guard-expansion; host_extra=--boost-pair ;;
     --guard-step) host_option=--guard-expansion; host_extra=--guard-step ;;
+    --natural-battery) host_option=--guard-expansion; host_extra=--natural-battery ;;
+    --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     ""|--cohesion|--twelve-pool|--guard-expansion) ;;
     *) exit 2 ;;
@@ -114,6 +116,8 @@ def validate(
     early_pair=False,
     boost_pair=False,
     guard_step=False,
+    natural_battery=False,
+    pylon_only=False,
 ):
     validate_guest_policy(guest_archive_policy, guest_race)
     records = stdout.splitlines()
@@ -143,6 +147,8 @@ def validate(
             ("early_pair", early_pair),
             ("boost_pair", boost_pair),
             ("guard_step", guard_step),
+            ("natural_battery", natural_battery),
+            ("pylon_only", pylon_only),
         ):
             enabled = mode == "host" and enabled
             if enabled or (isinstance(report, dict) and key in report):
@@ -220,8 +226,25 @@ def run_duel(
     early_pair=False,
     boost_pair=False,
     guard_step=False,
+    natural_battery=False,
+    pylon_only=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    for policy, enabled, alternate in (
+        ("natural battery", natural_battery, pylon_only),
+        ("pylon only", pylon_only, natural_battery),
+    ):
+        if type(enabled) is not bool or (
+            enabled
+            and (
+                host_race != "Protoss"
+                or not (gas and expand and guard_expansion)
+                or any((alternate, early_pair, boost_pair, guard_step))
+            )
+        ):
+            raise ValueError(
+                f"{policy} requires a Protoss host, gas and expansion guards without another guard experiment"
+            )
     if type(guard_step) is not bool or (
         guard_step and (not guard_expansion or early_pair or boost_pair)
     ):
@@ -377,6 +400,10 @@ def run_duel(
         host_option = "--guard-early-pair"
     elif guard_step:
         host_option = "--guard-step"
+    elif natural_battery:
+        host_option = "--natural-battery"
+    elif pylon_only:
+        host_option = "--pylon-only"
     elif guard_expansion:
         host_option = "--guard-expansion"
     command = [
@@ -475,6 +502,8 @@ def run_duel(
             early_pair,
             boost_pair,
             guard_step,
+            natural_battery,
+            pylon_only,
         )
         if (
             sha256(guest) != guest_digest
@@ -551,6 +580,8 @@ def main():
     pair_experiment.add_argument("--early-pair", action="store_true")
     pair_experiment.add_argument("--boost-pair", action="store_true")
     pair_experiment.add_argument("--guard-step", action="store_true")
+    pair_experiment.add_argument("--natural-battery", action="store_true")
+    pair_experiment.add_argument("--pylon-only", action="store_true")
     parser.add_argument("--host-race", choices=RACES, default="Terran")
     parser.add_argument("--guest-race", choices=RACES, default="Protoss")
     parser.add_argument("--seed", type=int, default=789)

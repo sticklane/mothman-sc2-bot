@@ -22,6 +22,8 @@ pub struct Options {
     pub early_pair: bool,
     pub boost_pair: bool,
     pub guard_step: bool,
+    pub natural_battery: bool,
+    pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
 }
@@ -78,7 +80,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--gas" | "--expand" | "--cohesion" | "--twelve-pool" | "--batch-waves"
             | "--guard-expansion" | "--early-pair" | "--boost-pair" | "--guard-step"
-            | "--auto-opening" | "--intercept" => {}
+            | "--pylon-only" | "--natural-battery" | "--auto-opening" | "--intercept" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -124,6 +126,22 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let early_pair = seen.contains("--early-pair");
     let boost_pair = seen.contains("--boost-pair");
     let guard_step = seen.contains("--guard-step");
+    let natural_battery = seen.contains("--natural-battery");
+    let pylon_only = seen.contains("--pylon-only");
+    if (natural_battery || pylon_only)
+        && ((natural_battery && pylon_only)
+            || !guard_expansion
+            || !seen.contains("--gas")
+            || race.as_deref() != Some("Protoss")
+            || early_pair
+            || boost_pair
+            || guard_step
+            || seen.contains("--intercept"))
+    {
+        return Err(
+            "choose one support mode with a standard Protoss gas opening and guards".into(),
+        );
+    }
     if guard_step && (!guard_expansion || early_pair || boost_pair || seen.contains("--intercept"))
     {
         return Err("guard step requires expansion guards without other experiments".into());
@@ -168,6 +186,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         early_pair,
         boost_pair,
         guard_step,
+        natural_battery,
+        pylon_only,
         twelve_pool,
         batch_waves,
         port,
@@ -217,6 +237,33 @@ mod tests {
 
     fn opts(args: &[&str]) -> Result<Options, String> {
         parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn support_modes_are_exclusive_and_require_the_local_protoss_host() {
+        for mode in ["--natural-battery", "--pylon-only"] {
+            let mut args = BASE.to_vec();
+            args[5] = "Protoss";
+            args.extend(["--expand", "--gas", "--guard-expansion", mode]);
+            assert!(opts(&args).is_err());
+            args.extend(["--host", "Map.SC2Map", "--seed", "817"]);
+            let options = opts(&args).unwrap();
+            assert_eq!(options.natural_battery, mode == "--natural-battery");
+            assert_eq!(options.pylon_only, mode == "--pylon-only");
+            for incompatible in [
+                "--guard-step",
+                "--boost-pair",
+                "--early-pair",
+                "--pylon-only",
+                "--natural-battery",
+            ] {
+                args.push(incompatible);
+                assert!(opts(&args).is_err());
+                args.pop();
+            }
+            args[5] = "Zerg";
+            assert!(opts(&args).is_err());
+        }
     }
 
     #[test]

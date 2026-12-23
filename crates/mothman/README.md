@@ -165,7 +165,7 @@ python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-
 ```
 
 Pass `--bazel` with an absolute executable path if needed. The script
-extracts thirty-two current Rust functions whose syntax is shared with Rattle
+extracts thirty-four current Rust functions whose syntax is shared with Rattle
 and adds totality and result contracts to an external Rattle library.
 They cover permission to append a queued command, accepted withdrawal,
 movement while reloading, safer splash targeting and permission for a
@@ -372,6 +372,30 @@ directory for each comparison.
   ground during weapon recovery in a losing exchange. The remaining army
   keeps its objective. Check guard survival, exposure of the mineral line,
   Probe losses and later mining even when the defenders kill more attackers.
+* `--natural-battery` moves the next scheduled Pylon to the natural when
+  a second Nexus is visible and needs power. The planner tries that supply
+  turn once and falls back to ordinary placement if no site works. It
+  spends 100 minerals from the normal production budget for a Shield
+  Battery after power and Cybernetics Core completion. This can change
+  Gateway and Stalker timings. An accepted Battery order ends the attempt,
+  even if interrupted. No rebuild is scheduled.
+* Add `--pylon-control` to that experiment to give the control the same
+  Pylon policy. Inspect actual coordinates and timing in both reports.
+  Without that flag the control keeps its usual supply placement.
+
+```sh
+python3 -B tools/eval-loop/raid_defense_drill.py "$RUN/reapers.json" \
+    "$RUN/matchplay" "$RUN/support" --raider "$RUN/raider" \
+    --seed 818 --limit 6800 --natural-battery --pylon-control --shift-loops -224
+python3 -B tools/eval-loop/battery_review.py \
+    "$RUN/support/control.json" "$RUN/support/candidate.json"
+```
+
+Battery energy can already be positive during construction. Check the
+tracker-confirmed readings and power samples before interpreting energy
+drops. The trace cannot identify individual recharge recipients. Compare
+the first 448 loops of guard coverage with the full replay loss timeline
+to catch a later collapse when replacements arrive outside recharge range.
 
 To stress the same approach ten seconds earlier at Faster speed, add
 `--shift-loops -224`. This shifts all spawns together in both arms. The

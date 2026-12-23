@@ -483,6 +483,100 @@ class NativeDuelTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "join report"):
                     run_duel(binary, map_path, **settings)
 
+    def test_natural_battery_is_guarded_and_host_only(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(
+                requested="Protoss",
+                race="Protoss",
+                guard_expansion=True,
+                natural_battery=True,
+            )
+            guest.update(requested="Terran", race="Terran", guard_expansion=False)
+            settings = {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "guard_expansion": True,
+                "natural_battery": True,
+            }
+            for bad in (
+                {"host_race": "Random"},
+                {"gas": False},
+                {"expand": False},
+                {"guard_expansion": False},
+                {"early_pair": True},
+                {"boost_pair": True},
+                {"guard_step": True},
+                {"natural_battery": 1},
+            ):
+                with (
+                    self.subTest(bad=bad),
+                    self.assertRaisesRegex(ValueError, "natural battery"),
+                ):
+                    run_duel(binary, map_path, **(settings | bad))
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                result = run_duel(binary, map_path, **settings)
+                self.assertIs(result["host"]["natural_battery"], True)
+                self.assertNotIn("natural_battery", result["guest"])
+                self.assertIn("--natural-battery", launch.call_args.args[0])
+                self.assertIn(
+                    "--natural-battery) host_option=--guard-expansion; host_extra=--natural-battery",
+                    RUN_DUEL,
+                )
+                launch.return_value.stdout = lines(
+                    host, guest | {"natural_battery": True}
+                )
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **settings)
+
+    def test_pylon_only_is_guarded_and_host_only(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(
+                requested="Protoss",
+                race="Protoss",
+                guard_expansion=True,
+                pylon_only=True,
+            )
+            guest.update(requested="Terran", race="Terran", guard_expansion=False)
+            settings = {
+                "host_race": "Protoss",
+                "guest_race": "Terran",
+                "gas": True,
+                "expand": True,
+                "guard_expansion": True,
+                "pylon_only": True,
+            }
+            for bad in (
+                {"natural_battery": True},
+                {"host_race": "Terran"},
+                {"gas": False},
+                {"pylon_only": 1},
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    run_duel(binary, map_path, **(settings | bad))
+            with patch("native_duel.subprocess.run") as launch:
+                launch.return_value.stdout = lines(host, guest)
+                result = run_duel(binary, map_path, **settings)
+                self.assertIs(result["host"]["pylon_only"], True)
+                self.assertIn("--pylon-only", launch.call_args.args[0])
+                self.assertIn(
+                    "--pylon-only) host_option=--guard-expansion; host_extra=--pylon-only",
+                    RUN_DUEL,
+                )
+                launch.return_value.stdout = lines(host, guest | {"pylon_only": True})
+                with self.assertRaisesRegex(ValueError, "join report"):
+                    run_duel(binary, map_path, **settings)
+
     def test_retry_only_the_guest_start_mismatch(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

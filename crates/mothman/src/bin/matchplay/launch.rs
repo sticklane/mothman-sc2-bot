@@ -39,6 +39,8 @@ pub(super) struct Launch {
     pub early_pair: bool,
     pub boost_pair: bool,
     pub guard_step: bool,
+    pub natural_battery: bool,
+    pub pylon_only: bool,
     pub finish_site: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -123,6 +125,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             early_pair: opts.early_pair,
             boost_pair: opts.boost_pair,
             guard_step: opts.guard_step,
+            natural_battery: opts.natural_battery,
+            pylon_only: opts.pylon_only,
             finish_site: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -151,6 +155,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let pylon_only = flag("--pylon-only");
+    let natural_battery = flag("--natural-battery");
     let guard_step = flag("--guard-step");
     let boost_pair = flag("--boost-pair");
     let early_pair = flag("--early-pair");
@@ -206,12 +212,27 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery | --pylon-only]] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
     if twelve_pool && (requested != "Zerg" || !use_gas || !expand || cohesion || neural) {
         return Err("12 Pool requires Zerg, gas and expansion without cohesion or models".into());
+    }
+    if (natural_battery || pylon_only)
+        && ((natural_battery && pylon_only)
+            || !guard_expansion
+            || !use_gas
+            || requested != "Protoss"
+            || early_pair
+            || boost_pair
+            || guard_step
+            || directive.is_some()
+            || finish_site)
+    {
+        return Err(
+            "choose one support mode with a standard Protoss gas opening and guards".into(),
+        );
     }
     if guard_step
         && (!guard_expansion || early_pair || boost_pair || directive.is_some() || finish_site)
@@ -264,6 +285,8 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         early_pair,
         boost_pair,
         guard_step,
+        natural_battery,
+        pylon_only,
         batch_waves,
         study_start,
         directive,

@@ -101,6 +101,8 @@ def run_match(
     early_pair=False,
     boost_pair=False,
     guard_step=False,
+    natural_battery=False,
+    pylon_only=False,
 ):
     model_modes = {
         "--models": models,
@@ -160,6 +162,30 @@ def run_match(
         raise ValueError(
             "guard step requires expansion guards without another combat directive"
         )
+    for policy, enabled, alternate in (
+        ("natural battery", natural_battery, pylon_only),
+        ("pylon only", pylon_only, natural_battery),
+    ):
+        if type(enabled) is not bool or (
+            enabled
+            and (
+                race != "Protoss"
+                or not (gas and expand and guard_expansion)
+                or any(
+                    (
+                        alternate,
+                        early_pair,
+                        boost_pair,
+                        guard_step,
+                        finish_site,
+                        *policies,
+                    )
+                )
+            )
+        ):
+            raise ValueError(
+                f"{policy} requires Protoss, gas and expansion guards without another combat directive"
+            )
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
         raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
@@ -279,6 +305,8 @@ def run_match(
         *(["--early-pair"] if early_pair else []),
         *(["--boost-pair"] if boost_pair else []),
         *(["--guard-step"] if guard_step else []),
+        *(["--natural-battery"] if natural_battery else []),
+        *(["--pylon-only"] if pylon_only else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
@@ -357,6 +385,8 @@ def run_match(
             ("early_pair", early_pair),
             ("boost_pair", boost_pair),
             ("guard_step", guard_step),
+            ("natural_battery", natural_battery),
+            ("pylon_only", pylon_only),
         ):
             if value or key in report:
                 expected[key] = value
@@ -503,6 +533,8 @@ def main():
         help="Boost production of the first advanced defenders",
     )
     pair_experiment.add_argument("--guard-step", action="store_true")
+    pair_experiment.add_argument("--natural-battery", action="store_true")
+    pair_experiment.add_argument("--pylon-only", action="store_true")
     parser.add_argument(
         "--finish-site",
         action="store_true",
@@ -562,6 +594,8 @@ def main():
             early_pair=args.early_pair,
             boost_pair=args.boost_pair,
             guard_step=args.guard_step,
+            natural_battery=args.natural_battery,
+            pylon_only=args.pylon_only,
             study_from=args.study_from,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

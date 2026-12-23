@@ -11,6 +11,16 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/battery.rs",
+        "redirect_pylon",
+        "not (spent || pending || covered)",
+    ),
+    (
+        "bin/matchplay/battery.rs",
+        "build_battery",
+        "not (not tech || not power || ordered || built)",
+    ),
+    (
         "bin/matchplay/chrono.rs",
         "may_boost",
         "not (not training || not powered || buffed || pending)",
