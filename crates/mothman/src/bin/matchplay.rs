@@ -1,7 +1,11 @@
-//! Native player-vision match against a built-in SC2 opponent.
+//! Native player-vision match against a computer or a second participant.
 //! No scenario setup, unit creation or restart commands.
 #[path = "matchplay/inject.rs"]
 mod inject;
+#[path = "matchplay/ladder.rs"]
+mod ladder;
+#[path = "matchplay/launch.rs"]
+mod launch;
 #[path = "matchplay/macro_plan.rs"]
 mod macro_plan;
 #[path = "matchplay/natural.rs"]
@@ -20,8 +24,7 @@ use mothman::{
         production::{self, Admission},
     },
     runtime::{FrameInput, Runtime},
-    scheduler::Caps,
-    transport::game::{LocalGame, MatchObservation},
+    transport::game::MatchObservation,
     world::World,
 };
 use serde::Serialize;
@@ -108,12 +111,20 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args: Vec<_> = env::args().skip(1).collect();
-    let counterattack = args.last().is_some_and(|s| s == "--counterattack");
-    let detachment = args.last().is_some_and(|s| s == "--detachment");
-    if counterattack || detachment {
-        args.pop();
-    }
+    let launch::Launch {
+        port,
+        mode,
+        requested,
+        caps,
+        limit,
+        use_gas,
+        expand,
+        neural,
+        cohesion,
+        study_start,
+        counterattack,
+        detachment,
+    } = launch::parse(env::args().skip(1).collect())?;
     let directive = if counterattack {
         Some(mothman::defense::Directive::Assault)
     } else if detachment {
@@ -121,71 +132,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let study_start = if args.len() >= 2 && args[args.len() - 2] == "--study-from" {
-        let tick = args.pop().expect("study tick present").parse::<u32>()?;
-        args.pop();
-        Some(tick)
-    } else {
-        None
-    };
-    let mut flag = |name: &str| {
-        if args.last().is_some_and(|s| s == name) {
-            args.pop();
-            true
-        } else {
-            false
-        }
-    };
-    let cohesion = flag("--cohesion");
-    let neural = flag("--models");
-    let expand = flag("--expand");
-    if neural && !expand {
-        return Err("models require expansion policy".into());
-    }
-    let use_gas = args.last().is_some_and(|s| s == "--gas");
-    if use_gas {
-        args.pop();
-    }
-    let [
-        port,
-        map_path,
-        requested,
-        seed,
-        apm,
-        epm,
-        burst,
-        opponent,
-        difficulty,
-        limit,
-    ] = args.as_slice()
-    else {
-        return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion] [--study-from TICK] [--counterattack | --detachment]"
-                .into(),
-        );
-    };
-    let seed = seed.parse::<u32>()?;
-    let limit = limit.parse::<u32>()?;
-    if limit == 0 || !limit.is_multiple_of(4) || seed == 0 {
-        return Err("invalid seed or loop limit".into());
-    }
     let mut study = study_start
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
-    let caps = Caps {
-        apm: apm.parse()?,
-        epm: epm.parse()?,
-        burst_apm: burst.parse()?,
-    };
     let mut runtime = Runtime::new(caps)?;
-    let mut game = LocalGame::start_with_opponent(
-        port.parse()?,
-        map_path,
-        requested,
-        seed,
-        opponent.parse()?,
-        difficulty.parse()?,
-    )?;
+    let mut game = mode.connect(port, &requested)?;
     let (map, data) = game.load()?;
     let mut operations = operations::Operations::with_cohesion(cohesion);
     let mut planner = natural::Planner::new(neural)?;
@@ -231,7 +182,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             race = Some(starting_race(&world)?);
         }
         let race = race.ok_or("missing initial race")?;
-        if requested != "Random" && format!("{race:?}") != *requested {
+        if requested != "Random" && format!("{race:?}") != requested {
             return Err("unexpected starting race".into());
         }
         if !world.enemies.is_empty() {
@@ -418,8 +369,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     game.close()?;
     let mut report = json!({
-        "requested":requested,"race":format!("{race:?}"),"seed":seed,
-        "opponent":opponent,"difficulty":difficulty.parse::<u32>()?,
+        "requested":requested,"race":format!("{race:?}"),
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
         "gas":use_gas,"counterattack":counterattack,"detachment":detachment,
         "caps":[caps.apm,caps.epm,caps.burst_apm],
@@ -427,6 +377,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "player_id":player_id,"player_results":results,"stats":stats,
         "checkpoints":checkpoints,"score":final_score,
     });
+    mode.annotate(&mut report);
     if let Some(study) = study {
         report["study"] = json!(study);
     }

@@ -1,0 +1,220 @@
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from duel_review import review
+from native_duel import RUN_DUEL, run_duel, validate
+
+CAPS = (540, 260, 900)
+OPTIONS = {"gas": True, "expand": False, "cohesion": True}
+
+
+def reports():
+    common = {
+        "caps": list(CAPS),
+        "end_tick": 1024,
+        "loop_limit": 1024,
+        "result": "Limit",
+        "stats": {},
+        "checkpoints": [],
+        **OPTIONS,
+    }
+    return (
+        {
+            **common,
+            "mode": "host",
+            "seed": 789,
+            "requested": "Terran",
+            "race": "Terran",
+            "player_id": 1,
+        },
+        {
+            **common,
+            "mode": "join",
+            "requested": "Protoss",
+            "race": "Protoss",
+            "player_id": 2,
+        },
+    )
+
+
+def lines(*records):
+    return "".join(json.dumps(report) + "\n" for report in records)
+
+
+class NativeDuelTest(unittest.TestCase):
+    def test_validate_rejects_wrong_slot_settings_or_missing_record(self):
+        host, guest = reports()
+        self.assertEqual(
+            validate(lines(host, guest), "Terran", "Protoss", CAPS, 1024, OPTIONS)[
+                "guest"
+            ],
+            guest,
+        )
+        for output in (
+            lines(host),
+            lines(host, {**guest, "player_id": 1}),
+            lines(host, {**guest, "cohesion": False}),
+            lines(host, {**guest, "end_tick": 1020}),
+        ):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                validate(output, "Terran", "Protoss", CAPS, 1024, OPTIONS)
+
+    def test_invokes_one_offline_container_and_enables_options_for_both(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            with patch("native_duel.subprocess.run") as execute:
+                execute.return_value.stdout = lines(*reports())
+                result = run_duel(binary, map_path, **OPTIONS)
+            execute.assert_called_once()
+            command = execute.call_args.args[0]
+            self.assertEqual(command[:2], ["podman", "run"])
+            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertIn("--pull=never", command)
+            self.assertEqual(
+                [x for x in command if x.endswith(":/matchplay:ro")],
+                [f"{binary}:/matchplay:ro"],
+            )
+            self.assertIn("--gas", command)
+            self.assertIn("--cohesion", command)
+            self.assertNotIn("--expand", command)
+            self.assertIn("mothman: duel created", RUN_DUEL)
+            self.assertLess(
+                RUN_DUEL.index("mothman: duel created"),
+                RUN_DUEL.index("--LadderServer"),
+            )
+            self.assertEqual(result["map"], map_path.name)
+            self.assertEqual(len(result["binary_sha256"]), 64)
+
+    def test_host_only_change_with_separate_guest_and_replay(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            guest_bin = binary.with_name("alternate")
+            guest_bin.write_text("newer")
+            guest_bin.chmod(0o700)
+            replay = binary.with_name("duel.SC2Replay")
+            host, guest = reports()
+            guest["cohesion"] = False
+
+            def launch(cmd, **kwargs):
+                mounts = [s for s in cmd if s.endswith(":/captures:rw")]
+                self.assertEqual(len(mounts), 1)
+                self.assertIn(f"{guest_bin}:/guest:ro", cmd)
+                (Path(mounts[0].split(":")[0]) / "match.SC2Replay").write_bytes(
+                    b"MPQtest"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=lines(host, guest))
+
+            with patch("native_duel.subprocess.run", side_effect=launch):
+                result = run_duel(
+                    binary,
+                    map_path,
+                    gas=True,
+                    host_cohesion=True,
+                    guest_binary=guest_bin,
+                    replay=replay,
+                )
+            self.assertEqual(replay.read_bytes(), b"MPQtest")
+            self.assertEqual(
+                result["host"]["opponent_binary_sha256"],
+                result["guest"]["binary_sha256"],
+            )
+            self.assertNotEqual(
+                result["host"]["binary_sha256"], result["guest"]["binary_sha256"]
+            )
+            self.assertEqual(result["replay_sha256"], result["guest"]["replay_sha256"])
+            with self.assertRaises(FileExistsError):
+                run_duel(binary, map_path, replay=replay)
+
+    def test_replay_checks_both_sides_and_reports_the_actual_lobby_seed(self):
+        host, guest = reports()
+        for a, b in ((host, guest), (guest, host)):
+            a.update(
+                opponent=b["race"],
+                binary_sha256="build",
+                opponent_binary_sha256="build",
+                seed=789,
+                replay_sha256="r",
+                replay_path="duel.SC2Replay",
+                map_sha256="m",
+                stats=dict.fromkeys(
+                    (
+                        "first_contact",
+                        "army_orders",
+                        "charged_events",
+                        "rejected",
+                        "delayed_errors",
+                    )
+                ),
+            )
+        duel = {
+            "host": host,
+            "guest": guest,
+            **{
+                k: host[k]
+                for k in (
+                    "binary_sha256",
+                    "seed",
+                    "map_sha256",
+                    "replay_path",
+                    "replay_sha256",
+                )
+            },
+        }
+        game = {
+            "patch": "4.10",
+            "end": 1024,
+            "bases": {"1": ["T", 1, 2], "2": ["P", 3, 4]},
+            "kills": [],
+        }
+        with (
+            patch("duel_review.replay", return_value=game),
+            patch("duel_review.lobby_seed", return_value=123),
+            patch("duel_review.completed_review") as check,
+        ):
+            summary = review(duel)
+            self.assertEqual(
+                (summary["requested_seed"], summary["lobby_seed"]), (789, 123)
+            )
+            check.assert_not_called()
+            host["result"], guest["result"] = "Victory", "Defeat"
+            review(duel)
+            self.assertEqual(
+                [c.args[0]["player_id"] for c in check.call_args_list], [1, 2]
+            )
+            guest["replay_sha256"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                review(duel)
+
+    def test_timeout_cleans_up_the_same_container(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            with (
+                patch(
+                    "native_duel.subprocess.run",
+                    side_effect=[subprocess.TimeoutExpired("podman", 180), None],
+                ) as execute,
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                run_duel(binary, map_path)
+            command = execute.call_args_list[0].args[0]
+            name = command[command.index("--name") + 1]
+            self.assertEqual(
+                execute.call_args.args[0], ["podman", "rm", "--force", name]
+            )
+
+    @staticmethod
+    def files(root):
+        binary = Path(root) / "matchplay"
+        binary.write_text("test")
+        binary.chmod(0o700)
+        map_path = Path(root) / "test.SC2Map"
+        map_path.write_text("test")
+        return binary, map_path
+
+
+if __name__ == "__main__":
+    unittest.main()

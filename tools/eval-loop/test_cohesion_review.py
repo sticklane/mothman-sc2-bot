@@ -1,7 +1,13 @@
 import unittest
 from unittest.mock import patch
 
-from cohesion_review import MATCH_KEYS, combat_metrics, compare, first_change
+from cohesion_review import (
+    MATCH_KEYS,
+    combat_metrics,
+    compare,
+    compare_reports,
+    first_change,
+)
 
 FAST = [10, False, 49, 0, 0, 60, 0, None]
 SUPPORT = [11, False, 48, 3, 4, 45, 0, None]
@@ -58,6 +64,56 @@ class CohesionReviewTest(unittest.TestCase):
         self.assertEqual(metrics["fast_shot_count"], 1)
         self.assertEqual(metrics["median_support_distance_at_fast_shot"], 5)
         self.assertEqual(metrics["fast_shots"][0]["visible_order_target_distance"], 1)
+
+    def test_multiplayer_seed_is_checked_before_attributing_a_change(self):
+        duel = {"host": {"replay_path": "host.SC2Replay"}}
+        with (
+            patch("cohesion_review.lobby_seed", side_effect=[1, 2]),
+            self.assertRaisesRegex(ValueError, "lobby seeds"),
+        ):
+            compare_reports(duel, duel, {49}, {48})
+
+    def test_duel_checks_guest_prefix_through_changed_command(self):
+        def duel():
+            common = {
+                "loop_limit": 8,
+                "end_tick": 8,
+                "result": "Limit",
+                "replay_sha256": "r",
+            }
+            return {
+                "host": {
+                    **common,
+                    "mode": "host",
+                    "binary_sha256": "h",
+                    "opponent_binary_sha256": "g",
+                    "player_id": 1,
+                    "study": {"start": 4},
+                    "replay_path": "game",
+                },
+                "guest": {
+                    **common,
+                    "mode": "join",
+                    "binary_sha256": "g",
+                    "opponent_binary_sha256": "h",
+                    "player_id": 2,
+                    "study": {"start": 4, "frames": [frame(0), frame(4), frame(8)]},
+                },
+            }
+
+        a, b = duel(), duel()
+        result = {"first_change": {"tick": 4}, "end": 8}
+        with (
+            patch("cohesion_review.lobby_seed", return_value=42),
+            patch("cohesion_review.compare", return_value=result),
+        ):
+            b["guest"]["study"]["frames"][2]["digest"] = "later"
+            self.assertEqual(
+                compare_reports(a, b, {49}, {48})["guest_verified_through"], 4
+            )
+            b["guest"]["study"]["frames"][1]["digest"] = "earlier"
+            with self.assertRaisesRegex(ValueError, "guest diverged"):
+                compare_reports(a, b, {49}, {48})
 
     def test_matched_pair_uses_tracker_trade_and_charged_events(self):
         solo = dict.fromkeys(MATCH_KEYS, "same")

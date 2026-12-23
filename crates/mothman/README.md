@@ -219,8 +219,42 @@ casualties and mining at the same clock as well as the final outcome.
 The default keeps the original target selection.
 
 This is a local baseline. It lacks upgrades, management beyond two bases,
-adaptive builds, full neural strategy control and ladder joining.
+adaptive builds, full neural strategy control and AI Arena packaging.
 A win against a computer opponent establishes no ladder rating.
+
+### Play two Rust builds against one another
+
+Run both players and both SC2 processes in a single network-isolated
+container. The host creates the two-player game, then sends a readiness
+message before joining. The guest only joins. Both use the ladder port
+layout and the same player-vision loop as the computer matches.
+
+```bash
+python3 -B tools/eval-loop/native_duel.py "$RUN/matchplay" \
+    --host-race Terran --guest-race Protoss --map AcropolisAIE.SC2Map \
+    --seed 789 --gas --loop-limit 5600 --study-from 3700 \
+    --replay "$RUN/duel.SC2Replay" > "$RUN/duel.json"
+python3 -B tools/eval-loop/duel_review.py "$RUN/duel.json"
+```
+
+The executable plays both sides unless you supply another frozen native
+build with `--guest-binary PATH`. The guest must support the same flags.
+The launcher checks player IDs, races, clocks, requested options and both
+binary hashes. Only the host saves the replay. The audit reads its lobby
+seed, checks the participants and reports both sides' losses. A limit
+result is unfinished. For a finished match it checks both player reports
+against the recorded outcome.
+
+Use `--host-cohesion` to change only the host. The comparison command in
+the support drill below also accepts two duel reports. Multiplayer SC2
+may choose a new lobby seed and swap starts despite identical requests.
+The comparison rejects different lobby seeds and checks both players
+through the first changed order. Treat other duels as independent games.
+
+This guest is for local, stepped games. It requires an explicit race and
+caps, accepts loopback ladder addresses and ignores opponent metadata.
+An AI Arena entry still needs a profile, its policy and budgets, a tested
+archive launcher and all existing release checks.
 
 ### Check gas collection and the first technology transition
 

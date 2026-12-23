@@ -7,6 +7,7 @@ import statistics
 from pathlib import Path
 
 from assault_study import frames, replay, score
+from duel_review import lobby_seed
 
 MATCH_KEYS = (
     "requested",
@@ -20,7 +21,16 @@ MATCH_KEYS = (
     "caps",
     "loop_limit",
 )
-POLICY_KEYS = ("gas", "expand", "counterattack", "detachment", "neural", "model_sha256")
+POLICY_KEYS = (
+    "gas",
+    "expand",
+    "counterattack",
+    "detachment",
+    "neural",
+    "model_sha256",
+    "mode",
+    "opponent_binary_sha256",
+)
 ARMY_SOURCE = 2
 COOLDOWN_RISE = 0.5
 
@@ -192,6 +202,44 @@ def compare(solo, group, fast_kinds, support_kinds):
     }
 
 
+def compare_reports(solo, group, fast_kinds, support_kinds):
+    if "host" not in solo and "host" not in group:
+        return compare(solo, group, fast_kinds, support_kinds)
+    seeds = [lobby_seed(arm["host"]["replay_path"]) for arm in (solo, group)]
+    if seeds[0] != seeds[1]:
+        raise ValueError(f"different actual multiplayer lobby seeds {seeds}")
+    # The intervention is on the host only. Require the other controller
+    # to have observed and issued the same prefix in the same player slot.
+    left, right = solo["guest"], group["guest"]
+    if any(
+        left.get(k) != right.get(k) for k in (*MATCH_KEYS, *POLICY_KEYS, "cohesion")
+    ):
+        raise ValueError("guest settings differ between duels")
+    for duel in (solo, group):
+        host, guest = duel["host"], duel["guest"]
+        if (
+            host["mode"] != "host"
+            or guest["mode"] != "join"
+            or host["opponent_binary_sha256"] != guest["binary_sha256"]
+            or host["binary_sha256"] != guest["opponent_binary_sha256"]
+            or host["player_id"] == guest["player_id"]
+            or host["study"]["start"] != guest["study"]["start"]
+            or host["replay_sha256"] != guest["replay_sha256"]
+        ):
+            raise ValueError("guest does not match host")
+    result = compare(solo["host"], group["host"], fast_kinds, support_kinds)
+    stop = result["first_change"]["tick"] or result["end"]
+    for a, b in zip(frames(left), frames(right), strict=True):
+        if a["tick"] > stop:
+            break
+        if any(a.get(k) != b.get(k) for k in ("digest", "units", "commands")):
+            raise ValueError(f"guest diverged by {a['tick']}")
+    result["opponent_binary_sha256"] = left["binary_sha256"]
+    result["guest_verified_through"] = stop
+    result["lobby_seed"] = seeds[0]
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("solo", type=Path)
@@ -204,7 +252,7 @@ def main():
     )
     args = parser.parse_args()
     try:
-        output = compare(
+        output = compare_reports(
             json.loads(args.solo.read_text()),
             json.loads(args.group.read_text()),
             set(args.fast),

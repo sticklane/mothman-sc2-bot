@@ -1,0 +1,305 @@
+"""Run a two-player native SC2 smoke test inside one offline container."""
+
+import argparse
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+
+from native_match import RACES, RESULTS, publish_replay, replay_capture
+from native_opening import IMAGE, MAP, SC2, SC2_HOME, resolve_map, sha256
+
+RUN_DUEL = """
+set -eu
+scratch=$(mktemp -d)
+host_engine= guest_engine= host= guest=
+cleanup() {
+    for pid in "$host" "$guest" "$host_engine" "$guest_engine"; do
+        if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; fi
+    done
+    for pid in "$host" "$guest" "$host_engine" "$guest_engine"; do
+        if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || :; fi
+    done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+engine=$1 map=$2 seed=$3 host_race=$4 guest_race=$5
+guest_bin=$6 host_cohesion=$7
+shift 7
+mkdir "$scratch/host" "$scratch/guest"
+"$engine" -listen 127.0.0.1 -port 5001 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/host" >"$scratch/host-engine.log" 2>&1 &
+host_engine=$!
+"$engine" -listen 127.0.0.1 -port 5002 -dataDir "$PWD" -displayMode 0 -tempDir "$scratch/guest" >"$scratch/guest-engine.log" 2>&1 &
+guest_engine=$!
+/matchplay --host "$map" --seed "$seed" --GamePort 5001 --StartPort 5100 --race "$host_race" ${host_cohesion:+"$host_cohesion"} "$@" >"$scratch/host.json" 2>"$scratch/host.log" &
+host=$!
+logs() {
+    cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
+}
+while ! grep -Fxq 'mothman: duel created' "$scratch/host.log"; do
+    if ! kill -0 "$host" 2>/dev/null || ! kill -0 "$host_engine" 2>/dev/null || ! kill -0 "$guest_engine" 2>/dev/null; then
+        logs
+        exit 1
+    fi
+    sleep 0.1
+done
+unset MOTHMAN_REPLAY
+"$guest_bin" --GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
+guest=$!
+if ! wait "$guest" || ! wait "$host"; then
+    logs
+    exit 1
+fi
+guest= host=
+cat "$scratch/host.json" "$scratch/guest.json"
+"""
+
+
+def validate(
+    stdout,
+    host_race,
+    guest_race,
+    caps,
+    loop_limit,
+    options,
+    host_cohesion=False,
+    study_from=None,
+):
+    records = stdout.splitlines()
+    if len(records) != 2:
+        raise ValueError("expected one JSON line from each duel participant")
+    host, guest = (json.loads(record) for record in records)
+    for report, mode, race in ((host, "host", host_race), (guest, "join", guest_race)):
+        expected = {
+            "mode": mode,
+            "requested": race,
+            "caps": list(caps),
+            "loop_limit": loop_limit,
+            **options,
+        }
+        if mode == "host" and host_cohesion:
+            expected["cohesion"] = True
+        if not isinstance(report, dict) or any(
+            type(report.get(key)) is not type(value) or report[key] != value
+            for key, value in expected.items()
+        ):
+            raise ValueError(f"{mode} report does not match requested duel settings")
+        actual = report.get("race")
+        end = report.get("end_tick")
+        result = report.get("result")
+        if (
+            report.get("study", {}).get("start") != study_from
+            or actual not in RACES[:-1]
+            or (race != "Random" and actual != race)
+            or type(report.get("player_id")) is not int
+            or type(end) is not int
+            or not 0 < end <= loop_limit
+            or result not in RESULTS
+            or (result == "Limit" and end != loop_limit)
+            or not isinstance(report.get("stats"), dict)
+            or not isinstance(report.get("checkpoints"), list)
+        ):
+            raise ValueError(f"invalid {mode} duel result")
+    if host["end_tick"] != guest["end_tick"]:
+        raise ValueError("duel clocks disagree")
+    if {host["player_id"], guest["player_id"]} != {1, 2}:
+        raise ValueError("duel participants did not occupy distinct player slots")
+    if (host["result"], guest["result"]) not in {
+        ("Limit", "Limit"),
+        ("Victory", "Defeat"),
+        ("Defeat", "Victory"),
+        ("Tie", "Tie"),
+    }:
+        raise ValueError("duel results disagree")
+    return {"host": host, "guest": guest}
+
+
+def run_duel(
+    binary,
+    map_path,
+    *,
+    host_race="Terran",
+    guest_race="Protoss",
+    seed=789,
+    caps=(540, 260, 900),
+    loop_limit=1024,
+    timeout=180,
+    gas=False,
+    expand=False,
+    cohesion=False,
+    guest_binary=None,
+    replay=None,
+    study_from=None,
+    host_cohesion=False,
+):
+    options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    if (
+        type(host_cohesion) is not bool
+        or (host_cohesion and cohesion)
+        or any(type(value) is not bool for value in options.values())
+        or host_race not in RACES
+        or guest_race not in RACES
+        or type(seed) is not int
+        or not 0 < seed < 2**32
+        or len(caps) != 3
+        or any(type(cap) is not int or not 0 < cap < 2**32 for cap in caps)
+        or type(loop_limit) is not int
+        or not 0 < loop_limit < 2**32
+        or loop_limit % 4
+        or type(timeout) is not int
+        or not 0 < timeout
+    ):
+        raise ValueError(
+            "invalid duel options, races, seed, caps, loop limit or timing"
+        )
+    if study_from is not None and (
+        type(study_from) is not int or not 0 < study_from < loop_limit or study_from % 4
+    ):
+        raise ValueError("invalid study start")
+    arena = Path(map_path).parent.parent.resolve()
+    binary, map_path = Path(binary).resolve(), Path(map_path).resolve()
+    guest = binary if guest_binary is None else Path(guest_binary).resolve()
+    if ":" in str(guest) or not guest.is_file() or not os.access(guest, os.X_OK):
+        raise ValueError("expected a frozen guest executable")
+    guest_digest = sha256(guest)
+    if any(":" in str(path) for path in (binary, map_path)):
+        raise ValueError("mount source paths cannot contain colons")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"expected an executable frozen binary at {binary}")
+    if not map_path.is_file():
+        raise ValueError(f"missing SC2 map {map_path}")
+
+    binary_digest, map_digest = sha256(binary), sha256(map_path)
+    name = f"mothman-duel-{uuid.uuid4().hex}"
+    command = [
+        "podman",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--pull=never",
+        "--workdir",
+        SC2_HOME,
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{binary}:/matchplay:ro",
+        "-v",
+        f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
+        *(["-v", f"{guest}:/guest:ro"] if guest != binary else []),
+        IMAGE,
+        "-c",
+        RUN_DUEL,
+        "native-duel",
+        SC2,
+        map_path.name,
+        str(seed),
+        host_race,
+        guest_race,
+        "/guest" if guest != binary else "/matchplay",
+        "--cohesion" if host_cohesion else "",
+        "--caps",
+        *map(str, caps),
+        "--loop-limit",
+        str(loop_limit),
+        *(f"--{flag}" for flag, enabled in options.items() if enabled),
+        *(["--study-from", str(study_from)] if study_from is not None else []),
+    ]
+    with replay_capture(command, replay, arena) as capture:
+        try:
+            result = subprocess.run(
+                command, check=True, timeout=timeout, stdout=subprocess.PIPE, text=True
+            )
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                subprocess.run(
+                    ["podman", "rm", "--force", name],
+                    timeout=15,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise
+        report = validate(
+            result.stdout,
+            host_race,
+            guest_race,
+            caps,
+            loop_limit,
+            options,
+            host_cohesion,
+            study_from,
+        )
+        if (
+            sha256(guest) != guest_digest
+            or sha256(binary) != binary_digest
+            or sha256(map_path) != map_digest
+        ):
+            raise ValueError("frozen binary or map changed during the duel")
+        if report["host"].get("seed") != seed:
+            raise ValueError("unexpected host seed")
+        if capture:
+            report.update(publish_replay(*capture))
+        for name, peer, digest, other in (
+            ("host", "guest", binary_digest, guest_digest),
+            ("guest", "host", guest_digest, binary_digest),
+        ):
+            report[name].update(
+                map=map_path.name,
+                map_sha256=map_digest,
+                seed=seed,
+                binary_sha256=digest,
+                opponent=report[peer]["race"],
+                opponent_binary_sha256=other,
+                difficulty=None,
+            )
+            if capture:
+                report[name].update(
+                    replay_path=report["replay_path"],
+                    replay_sha256=report["replay_sha256"],
+                )
+    return {
+        **report,
+        "seed": seed,
+        "map": map_path.name,
+        "map_sha256": map_digest,
+        "binary_sha256": binary_digest,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--arena-dir", type=Path, default=Path.home() / "sc2-local-arena"
+    )
+    parser.add_argument("--map", default=MAP)
+    parser.add_argument("--guest-binary", type=Path)
+    parser.add_argument("--replay", type=Path)
+    parser.add_argument("--study-from", type=int)
+    parser.add_argument("--host-cohesion", action="store_true")
+    parser.add_argument("--host-race", choices=RACES, default="Terran")
+    parser.add_argument("--guest-race", choices=RACES, default="Protoss")
+    parser.add_argument("--seed", type=int, default=789)
+    parser.add_argument("--caps", nargs=3, type=int, default=(540, 260, 900))
+    parser.add_argument("--loop-limit", type=int, default=1024)
+    parser.add_argument("--timeout", type=int, default=180)
+    for flag in ("gas", "expand", "cohesion"):
+        parser.add_argument(f"--{flag}", action="store_true")
+    args = vars(parser.parse_args())
+    try:
+        args["map_path"] = resolve_map(args.pop("arena_dir"), args.pop("map"))
+        report = run_duel(**args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

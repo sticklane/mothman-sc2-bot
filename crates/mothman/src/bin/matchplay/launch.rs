@@ -1,0 +1,210 @@
+//! The guest has no map, seed or create-game path. All modes run the
+//! same observation, arbitration and acknowledgement loop.
+use super::ladder;
+use mothman::{
+    scheduler::Caps,
+    transport::game::{Difficulty, LocalGame, Sc2Race},
+};
+use serde_json::{Value, json};
+use std::error::Error;
+
+pub(super) struct Launch {
+    pub port: u16,
+    pub mode: Mode,
+    pub requested: String,
+    pub caps: Caps,
+    pub limit: u32,
+    pub use_gas: bool,
+    pub expand: bool,
+    pub neural: bool,
+    pub cohesion: bool,
+    pub study_start: Option<u32>,
+    pub counterattack: bool,
+    pub detachment: bool,
+}
+
+pub(super) enum Mode {
+    Computer {
+        map: String,
+        seed: u32,
+        opponent: Sc2Race,
+        difficulty: Difficulty,
+    },
+    Host {
+        start: u16,
+        map: String,
+        seed: u32,
+    },
+    Join {
+        start: u16,
+    },
+}
+
+impl Mode {
+    pub fn connect(&self, port: u16, race: &str) -> Result<LocalGame, Box<dyn Error>> {
+        match self {
+            Self::Computer {
+                map,
+                seed,
+                opponent,
+                difficulty,
+            } => LocalGame::start_with_opponent(port, map, race, *seed, *opponent, *difficulty),
+            Self::Host { start, map, seed } => LocalGame::host_duel(port, *start, map, *seed, race),
+            Self::Join { start } => LocalGame::join_ladder(port, *start, race),
+        }
+    }
+
+    pub fn annotate(&self, report: &mut Value) {
+        match self {
+            Self::Computer {
+                seed,
+                opponent,
+                difficulty,
+                ..
+            } => {
+                report["seed"] = json!(seed);
+                report["opponent"] = json!(format!("{opponent:?}"));
+                report["difficulty"] = json!(*difficulty as u32);
+            }
+            Self::Host { seed, .. } => {
+                report["mode"] = json!("host");
+                report["seed"] = json!(seed);
+            }
+            Self::Join { .. } => report["mode"] = json!("join"),
+        }
+    }
+}
+
+pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
+    if args.first().is_some_and(|a| a.starts_with("--")) {
+        let opts = ladder::parse(&args)?;
+        let start = opts.start_port;
+        let mode = match opts.host {
+            Some((map, seed)) => Mode::Host { start, map, seed },
+            None => Mode::Join { start },
+        };
+        return Ok(Launch {
+            mode,
+            port: opts.port,
+            requested: opts.race,
+            caps: opts.caps,
+            limit: opts.limit,
+            use_gas: opts.gas,
+            expand: opts.expand,
+            neural: false,
+            cohesion: opts.cohesion,
+            study_start: opts.study_start,
+            counterattack: false,
+            detachment: false,
+        });
+    }
+    let counterattack = args.last().is_some_and(|s| s == "--counterattack");
+    let detachment = args.last().is_some_and(|s| s == "--detachment");
+    if counterattack || detachment {
+        args.pop();
+    }
+    let study_start = if args.len() >= 2 && args[args.len() - 2] == "--study-from" {
+        let tick = args.pop().expect("study tick present").parse::<u32>()?;
+        args.pop();
+        Some(tick)
+    } else {
+        None
+    };
+    let mut flag = |name: &str| {
+        if args.last().is_some_and(|s| s == name) {
+            args.pop();
+            true
+        } else {
+            false
+        }
+    };
+    let cohesion = flag("--cohesion");
+    let neural = flag("--models");
+    let expand = flag("--expand");
+    if neural && !expand {
+        return Err("models require expansion policy".into());
+    }
+    let use_gas = args.last().is_some_and(|s| s == "--gas");
+    if use_gas {
+        args.pop();
+    }
+    let [
+        port,
+        map_path,
+        requested,
+        seed,
+        apm,
+        epm,
+        burst,
+        opponent,
+        difficulty,
+        limit,
+    ] = args.as_slice()
+    else {
+        return Err(
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand [--models]] [--cohesion] [--study-from TICK] [--counterattack | --detachment]"
+                .into(),
+        );
+    };
+    let seed = seed.parse::<u32>()?;
+    let limit = limit.parse::<u32>()?;
+    if limit == 0 || !limit.is_multiple_of(4) || seed == 0 {
+        return Err("invalid seed or loop limit".into());
+    }
+    let caps = Caps {
+        apm: apm.parse()?,
+        epm: epm.parse()?,
+        burst_apm: burst.parse()?,
+    };
+
+    Ok(Launch {
+        mode: Mode::Computer {
+            map: map_path.clone(),
+            seed,
+            opponent: opponent.parse()?,
+            difficulty: difficulty.parse()?,
+        },
+        port: port.parse()?,
+        requested: requested.clone(),
+        caps,
+        limit,
+        use_gas,
+        expand,
+        neural,
+        cohesion,
+        study_start,
+        counterattack,
+        detachment,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn options(args: &str) -> Launch {
+        parse(args.split_whitespace().map(String::from).collect()).unwrap()
+    }
+
+    #[test]
+    fn participant_cannot_create_or_invent_opponent_metadata() {
+        let guest = options(
+            "--GamePort 5002 --StartPort 5100 --LadderServer 127.0.0.1 --race Protoss --caps 540 260 900 --loop-limit 1024",
+        );
+        assert!(matches!(guest.mode, Mode::Join { start: 5100 }));
+        let mut report = json!({});
+        guest.mode.annotate(&mut report);
+        assert_eq!(report, json!({"mode":"join"}));
+    }
+
+    #[test]
+    fn computer_experiment_keeps_the_same_flags_and_metadata() {
+        let cfg = options(
+            "5001 Map.SC2Map Random 789 540 260 900 Zerg 2 5600 --gas --expand --models --cohesion --study-from 3700 --detachment",
+        );
+        assert!(cfg.use_gas && cfg.expand && cfg.neural && cfg.cohesion && cfg.detachment);
+        assert_eq!(cfg.study_start, Some(3700));
+        let mut report = json!({});
+        cfg.mode.annotate(&mut report);
+        assert_eq!(report, json!({"seed":789,"opponent":"Zerg","difficulty":2}));
+    }
+}

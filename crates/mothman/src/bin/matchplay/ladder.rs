@@ -1,0 +1,238 @@
+//! Loopback-only ladder-style arguments for the native match runner.
+
+use std::{collections::HashSet, slice::Iter, str::FromStr};
+
+use mothman::{scheduler::Caps, transport::game::Sc2Race};
+
+#[derive(Debug)]
+pub struct Options {
+    pub port: u16,
+    pub start_port: u16,
+    pub race: String,
+    pub caps: Caps,
+    pub limit: u32,
+    pub study_start: Option<u32>,
+    pub host: Option<(String, u32)>,
+    pub gas: bool,
+    pub expand: bool,
+    pub cohesion: bool,
+}
+
+pub fn parse(args: &[String]) -> Result<Options, String> {
+    let mut args = args.iter();
+    let mut seen = HashSet::new();
+    let (mut port, mut start_port, mut race, mut caps, mut map, mut seed) =
+        (None, None, None, None, None, None);
+    let mut limit = u32::MAX - 3;
+    let mut study_start = None;
+
+    while let Some(flag) = args.next() {
+        let flag = flag.as_str();
+        if !seen.insert(flag) {
+            return Err(format!("duplicate argument {flag}"));
+        }
+        match flag {
+            "--GamePort" => port = Some(number::<u16>(&mut args, flag)?),
+            "--StartPort" => start_port = Some(number::<u16>(&mut args, flag)?),
+            "--race" => {
+                let name = value(&mut args, flag)?;
+                name.parse::<Sc2Race>().map_err(str::to_owned)?;
+                race = Some(name.to_owned());
+            }
+            "--caps" => {
+                let apm = number::<f64>(&mut args, flag)?;
+                let epm = number::<f64>(&mut args, flag)?;
+                let burst_apm = number::<f64>(&mut args, flag)?;
+                if [apm, epm, burst_apm]
+                    .iter()
+                    .any(|c| !c.is_finite() || *c < 0.0)
+                {
+                    return Err("caps must be finite and nonnegative".into());
+                }
+                caps = Some(Caps {
+                    apm,
+                    epm,
+                    burst_apm,
+                });
+            }
+            "--loop-limit" => limit = number::<u32>(&mut args, flag)?,
+            "--study-from" => study_start = Some(number::<u32>(&mut args, flag)?),
+            "--host" => map = Some(value(&mut args, flag)?.to_owned()),
+            "--seed" => seed = Some(number::<u32>(&mut args, flag)?),
+            "--LadderServer" => {
+                if !matches!(value(&mut args, flag)?, "127.0.0.1" | "localhost") {
+                    return Err("LadderServer must be loopback (127.0.0.1 or localhost)".into());
+                }
+            }
+            // Ladder managers may pass metadata that does not affect play.
+            "--OpponentId" | "--BotName" => {
+                value(&mut args, flag)?;
+            }
+            "--gas" | "--expand" | "--cohesion" => {}
+            _ => return Err(format!("unknown ladder argument {flag}")),
+        }
+    }
+
+    let port = port.ok_or("missing --GamePort")?;
+    let start_port = start_port.ok_or("missing --StartPort")?;
+    let last_peer_port = start_port
+        .checked_add(5)
+        .ok_or("invalid --StartPort range")?;
+    if port == 0 || start_port == 0 {
+        return Err("GamePort and StartPort must be nonzero".into());
+    }
+    if (start_port..=last_peer_port).contains(&port) {
+        return Err("GamePort overlaps the StartPort range".into());
+    }
+    if limit == 0 || !limit.is_multiple_of(4) {
+        return Err("loop limit must be a positive multiple of four".into());
+    }
+    if study_start.is_some_and(|tick| tick == 0 || tick >= limit || !tick.is_multiple_of(4)) {
+        return Err("study start must be a positive multiple of four below the loop limit".into());
+    }
+    let host = match (map, seed) {
+        (Some(map), Some(seed)) if seed != 0 => Some((map, seed)),
+        (Some(_), _) => return Err("--host requires nonzero --seed".into()),
+        (None, Some(_)) => return Err("--seed requires --host".into()),
+        (None, None) => None,
+    };
+
+    Ok(Options {
+        port,
+        start_port,
+        race: race.ok_or("missing --race")?,
+        caps: caps.ok_or("missing --caps")?,
+        limit,
+        study_start,
+        host,
+        gas: seen.contains("--gas"),
+        expand: seen.contains("--expand"),
+        cohesion: seen.contains("--cohesion"),
+    })
+}
+
+fn value<'a>(args: &mut Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
+    args.next()
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn number<T: FromStr>(args: &mut Iter<'_, String>, flag: &str) -> Result<T, String> {
+    let value = value(args, flag)?;
+    value
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}: {value}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &[&str] = &[
+        "--GamePort",
+        "5001",
+        "--StartPort",
+        "5100",
+        "--race",
+        "Terran",
+        "--caps",
+        "540",
+        "260",
+        "900",
+    ];
+
+    fn opts(args: &[&str]) -> Result<Options, String> {
+        parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn reads_host_game_and_explicit_local_strategy_flags() {
+        let mut args = vec!["--host", "Local Map.SC2Map", "--seed", "42"];
+        args.extend_from_slice(BASE);
+        args.extend(["--loop-limit", "1024", "--gas", "--expand", "--cohesion"]);
+        let options = opts(&args).unwrap();
+        assert_eq!(options.host, Some(("Local Map.SC2Map".into(), 42)));
+        assert_eq!(
+            (options.port, options.start_port, options.limit),
+            (5001, 5100, 1024)
+        );
+        assert_eq!(options.race, "Terran");
+        assert!(options.gas && options.expand && options.cohesion);
+        assert_eq!(
+            (options.caps.apm, options.caps.epm, options.caps.burst_apm),
+            (540., 260., 900.)
+        );
+    }
+
+    #[test]
+    fn reads_ladder_guest_metadata_and_uses_aligned_default_limit() {
+        let mut args = BASE.to_vec();
+        args[1] = "5002";
+        args[5] = "Protoss";
+        args.extend([
+            "--LadderServer",
+            "127.0.0.1",
+            "--OpponentId",
+            "opaque-id",
+            "--BotName",
+            "Mothman",
+        ]);
+        let options = opts(&args).unwrap();
+        assert_eq!(options.host, None);
+        assert_eq!(options.race, "Protoss");
+        assert_eq!(
+            (options.port, options.start_port, options.limit),
+            (5002, 5100, u32::MAX - 3)
+        );
+        assert!(!options.gas && !options.expand && !options.cohesion);
+    }
+
+    #[test]
+    fn accepts_only_aligned_study_ticks_strictly_inside_the_match() {
+        assert_eq!(opts(BASE).unwrap().study_start, None);
+        let valid = [BASE, &["--study-from", "1020", "--loop-limit", "1024"]].concat();
+        assert_eq!(opts(&valid).unwrap().study_start, Some(1020));
+        for tick in ["0", "3", "1024", "1028", "-4"] {
+            let invalid = [BASE, &["--study-from", tick, "--loop-limit", "1024"]].concat();
+            assert!(opts(&invalid).is_err(), "{invalid:?}");
+        }
+        let duplicate = [BASE, &["--study-from", "4", "--study-from", "8"]].concat();
+        assert!(opts(&duplicate).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_ports_races_caps_and_limits() {
+        for (index, bad) in [
+            (1, "0"),
+            (1, "65536"),
+            (1, "5101"),
+            (3, "0"),
+            (3, "65531"),
+            (5, "ProtossOverride"),
+            (7, "-1"),
+            (8, "NaN"),
+            (9, "inf"),
+        ] {
+            let mut args = BASE.to_vec();
+            args[index] = bad;
+            assert!(opts(&args).is_err(), "{args:?}");
+        }
+        for suffix in [
+            &["--loop-limit", "0"][..],
+            &["--loop-limit", "1023"],
+            &["--LadderServer", "192.168.0.5"],
+            &["--OpponentId", "--gas"],
+            &["--host", "map.SC2Map"],
+            &["--seed", "42"],
+            &["--host", "map.SC2Map", "--seed", "0"],
+            &["--gas", "--gas"],
+            &["--race", "Zerg"],
+            &["--unsupported"],
+        ] {
+            assert!(opts(&[BASE, suffix].concat()).is_err(), "{suffix:?}");
+        }
+        assert!(opts(&BASE[..6]).is_err());
+        assert!(opts(&[&BASE[..4], &BASE[6..]].concat()).is_err());
+    }
+}

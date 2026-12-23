@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import uuid
-from contextlib import ExitStack
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,6 +25,42 @@ RACES = ("Terran", "Zerg", "Protoss", "Random")
 RESULTS = ("Victory", "Defeat", "Tie", "Undecided", "Limit")
 BINARY = "/matchplay"
 RUN_MATCH = RUN_OPENING.replace("/opening", BINARY)
+
+
+@contextmanager
+def replay_capture(command, replay, arena):
+    """Give only a private temporary directory to the engine."""
+    if replay is None:
+        yield None
+        return
+    replay = Path(replay)
+    parent = replay.parent.resolve()
+    if not parent.is_relative_to(arena) or ":" in str(parent):
+        raise ValueError(
+            "replay output parent must be under the arena and contain no colon"
+        )
+    replay = parent / replay.name
+    if os.path.lexists(replay):
+        raise FileExistsError(f"replay already exists: {replay}")
+    with TemporaryDirectory(prefix=".match-capture-", dir=parent) as captures:
+        command[command.index(IMAGE) : command.index(IMAGE)] = [
+            "-v",
+            f"{captures}:/captures:rw",
+            "--env",
+            "MOTHMAN_REPLAY=/captures/match.SC2Replay",
+        ]
+        yield Path(captures) / "match.SC2Replay", replay
+
+
+def publish_replay(capture, replay):
+    if capture.is_symlink() or not capture.is_file():
+        raise ValueError("native match did not produce a regular replay")
+    with capture.open("rb") as stream:
+        if stream.read(3) != b"MPQ":
+            raise ValueError("native match replay is missing the MPQ header")
+    replay_digest = sha256(capture)
+    os.link(capture, replay)
+    return {"replay_path": str(replay), "replay_sha256": replay_digest}
 
 
 def run_match(
@@ -83,17 +119,6 @@ def run_match(
     map_path = Path(map_path)
     arena = map_path.parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), map_path.resolve()
-    if replay is not None:
-        replay = Path(replay)
-        parent = replay.parent.resolve()
-        if not parent.is_relative_to(arena) or ":" in str(parent):
-            raise ValueError(
-                "replay output parent must be under the arena and contain no colon"
-            )
-        replay = parent / replay.name
-        if os.path.lexists(replay):
-            raise FileExistsError(f"replay already exists: {replay}")
-
     if any(":" in str(path) for path in (binary, map_path)):
         raise ValueError("mount source paths cannot contain colons")
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -150,17 +175,7 @@ def run_match(
         *(["--detachment"] if detachment else []),
         *(["--counterattack"] if counterattack else []),
     ]
-    with ExitStack() as stack:
-        if replay is not None:
-            captures = stack.enter_context(
-                TemporaryDirectory(prefix=".match-capture-", dir=replay.parent)
-            )
-            command[command.index(IMAGE) : command.index(IMAGE)] = [
-                "-v",
-                f"{captures}:/captures:rw",
-                "--env",
-                "MOTHMAN_REPLAY=/captures/match.SC2Replay",
-            ]
+    with replay_capture(command, replay, arena) as capture:
         try:
             result = subprocess.run(
                 command,
@@ -231,16 +246,8 @@ def run_match(
             raise ValueError("invalid native match race, end tick or result")
         if sha256(binary) != binary_digest or sha256(map_path) != map_digest:
             raise ValueError("frozen binary or SC2 map changed while the match ran")
-        if replay is not None:
-            capture = Path(captures) / "match.SC2Replay"
-            if capture.is_symlink() or not capture.is_file():
-                raise ValueError("native match did not produce a regular replay")
-            with capture.open("rb") as stream:
-                if stream.read(3) != b"MPQ":
-                    raise ValueError("native match replay is missing the MPQ header")
-            replay_digest = sha256(capture)
-            os.link(capture, replay)
-            report.update(replay_path=str(replay), replay_sha256=replay_digest)
+        if capture:
+            report.update(publish_replay(*capture))
         return {
             **report,
             "binary_sha256": binary_digest,

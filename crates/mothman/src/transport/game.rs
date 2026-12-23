@@ -66,6 +66,19 @@ struct Join {
     race: u32,
     #[prost(message, required, tag = "3")]
     options: Options,
+    #[prost(message, optional, tag = "4")]
+    server_ports: Option<PortSet>,
+    #[prost(message, repeated, tag = "5")]
+    client_ports: Vec<PortSet>,
+    #[prost(int32, optional, tag = "6")]
+    shared_port: Option<i32>,
+}
+#[derive(Message)]
+struct PortSet {
+    #[prost(int32, required, tag = "1")]
+    game_port: i32,
+    #[prost(int32, required, tag = "2")]
+    base_port: i32,
 }
 #[derive(Message)]
 struct Options {
@@ -515,6 +528,59 @@ fn create_game(
     }
 }
 
+fn local_duel(map: &str, seed: u32, race: Sc2Race) -> Create {
+    Create {
+        map: LocalMap {
+            path: map.to_owned(),
+        },
+        players: [race, Sc2Race::Random]
+            .into_iter()
+            .map(|race| Player {
+                kind: 1,
+                race: race as u32,
+                difficulty: None,
+            })
+            .collect(),
+        seed,
+    }
+}
+
+fn local_join(race: Sc2Race) -> Join {
+    Join {
+        race: race as u32,
+        options: Options {
+            raw: true,
+            score: true,
+        },
+        server_ports: None,
+        client_ports: Vec::new(),
+        shared_port: None,
+    }
+}
+
+fn ladder_join(port: u16, start_port: u16, race: Sc2Race) -> Result<Join> {
+    let last = start_port
+        .checked_add(5)
+        .ok_or("SC2 ladder port block overflows")?;
+    if port == 0 || start_port == 0 || (start_port + 1..=last).contains(&port) {
+        return Err("invalid or overlapping SC2 ladder ports".into());
+    }
+    // Same StartPort layout as compute-ladder-port-config in the Racket bot.
+    let start = i32::from(start_port);
+    Ok(Join {
+        shared_port: Some(start + 1),
+        server_ports: Some(PortSet {
+            game_port: start + 2,
+            base_port: start + 3,
+        }),
+        client_ports: vec![PortSet {
+            game_port: start + 4,
+            base_port: start + 5,
+        }],
+        ..local_join(race)
+    })
+}
+
 fn match_observation(bytes: &[u8], response: Response, player_id: u32) -> Result<MatchObservation> {
     let status = response.status.map(GameStatus::try_from).transpose()?;
     let observation = response.observation;
@@ -578,30 +644,59 @@ impl LocalGame {
         difficulty: Difficulty,
     ) -> Result<Self> {
         let race: Sc2Race = race.parse()?;
-        let mut game = Self {
+        let mut game = Self::connect(port)?;
+        game.create(create_game(map, race, seed, opponent_race, difficulty))?;
+        game.join(local_join(race))?;
+        Ok(game)
+    }
+
+    /// Join a game created by the ladder host on the local SC2 API connection.
+    pub fn join_ladder(port: u16, start_port: u16, race: &str) -> Result<Self> {
+        let join = ladder_join(port, start_port, race.parse()?)?;
+        let mut game = Self::connect(port)?;
+        game.join(join)?;
+        Ok(game)
+    }
+
+    /// Create a two-participant fixture and join as its host.
+    pub fn host_duel(port: u16, start_port: u16, map: &str, seed: u32, race: &str) -> Result<Self> {
+        let race = race.parse()?;
+        let join = ladder_join(port, start_port, race)?;
+        if map.trim().is_empty() || map.contains('\0') {
+            return Err("invalid SC2 duel map path".into());
+        }
+        let mut game = Self::connect(port)?;
+        game.create(local_duel(map, seed, race))?;
+        eprintln!("mothman: duel created");
+        game.join(join)?;
+        Ok(game)
+    }
+
+    fn connect(port: u16) -> Result<Self> {
+        Ok(Self {
             client: Client::connect(port)?,
             id: 0,
             owner: 0,
-        };
-        let create = create_game(map, race, seed, opponent_race, difficulty);
-        let (_, response) = game.call(Call::Create(create))?;
+        })
+    }
+
+    fn create(&mut self, request: Create) -> Result<()> {
+        let (_, response) = self.call(Call::Create(request))?;
         let created = response.create.ok_or("no SC2 create response")?;
         if let Some(code) = created.error {
             return Err(format!("SC2 create error {code} {}", created.details).into());
         }
-        let (_, response) = game.call(Call::Join(Join {
-            race: race as u32,
-            options: Options {
-                raw: true,
-                score: true,
-            },
-        }))?;
+        Ok(())
+    }
+
+    fn join(&mut self, request: Join) -> Result<()> {
+        let (_, response) = self.call(Call::Join(request))?;
         let joined = response.join.ok_or("no SC2 join response")?;
         if joined.error.is_some() || joined.player == 0 {
             return Err(format!("SC2 join error {:?} {}", joined.error, joined.details).into());
         }
-        game.owner = joined.player;
-        Ok(game)
+        self.owner = joined.player;
+        Ok(())
     }
 
     fn call(&mut self, call: Call) -> Result<(Vec<u8>, Response)> {
@@ -857,13 +952,7 @@ mod tests {
     fn join_options_request_raw_observation_and_scores() {
         let request = Request {
             id: 7,
-            call: Some(Call::Join(Join {
-                race: 3,
-                options: Options {
-                    raw: true,
-                    score: true,
-                },
-            })),
+            call: Some(Call::Join(local_join(Sc2Race::Protoss))),
         };
         // Python s2clientprotocol Request(join_game=...).SerializeToString().
         assert_eq!(
@@ -1024,5 +1113,45 @@ mod tests {
         for distance in [Some(-0.1), Some(f32::NAN), Some(f32::INFINITY)] {
             assert!(pathing_results(reply(distance), 1).is_err());
         }
+    }
+    #[test]
+    fn ladder_join_matches_python_and_project_port_convention() {
+        let request = Request {
+            id: 7,
+            call: Some(Call::Join(
+                ladder_join(25000, 25010, Sc2Race::Zerg).unwrap(),
+            )),
+        };
+        // Python s2clientprotocol RequestJoinGame and PortSet encoding.
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                18, 32, 8, 2, 26, 4, 8, 1, 16, 1, 34, 8, 8, 180, 195, 1, 16, 181, 195, 1, 42, 8, 8,
+                182, 195, 1, 16, 183, 195, 1, 48, 179, 195, 1, 136, 6, 7,
+            ]
+        );
+        for (port, start) in [(0, 25010), (25000, 0), (25000, 65531)] {
+            assert!(ladder_join(port, start, Sc2Race::Terran).is_err());
+        }
+        for port in 25011..=25015 {
+            assert!(ladder_join(port, 25010, Sc2Race::Terran).is_err());
+        }
+        assert!(ladder_join(25001, 25010, Sc2Race::Terran).is_ok());
+        assert!(ladder_join(25001, 65530, Sc2Race::Terran).is_ok());
+    }
+
+    #[test]
+    fn duel_create_matches_python_two_participant_request() {
+        let request = Request {
+            id: 8,
+            call: Some(Call::Create(local_duel("Arena.SC2Map", 123, Sc2Race::Zerg))),
+        };
+        assert_eq!(
+            request.encode_to_vec(),
+            [
+                10, 30, 10, 14, 10, 12, 65, 114, 101, 110, 97, 46, 83, 67, 50, 77, 97, 112, 26, 4,
+                8, 1, 16, 2, 26, 4, 8, 1, 16, 4, 40, 123, 136, 6, 8,
+            ]
+        );
     }
 }
