@@ -1,4 +1,4 @@
-"""Verify a frozen local BotZip guest in a capped offline SC2 duel."""
+"""Verify a frozen local BotZip guest in an offline SC2 duel."""
 
 import argparse
 import hashlib
@@ -17,10 +17,12 @@ from native_match import RACES
 from native_opening import MAP, resolve_map
 
 LOOP_LIMIT = 1024
+TERMINAL_LOOP_LIMIT = 26880
 CONFIGS = ("config.json", "bot_config.json")
 MANIFEST = "native_manifest.json"
 BINARY = "matchplay"
 NAMES = {f"Mothman-{race[0] if race != 'Random' else 'X'}": race for race in RACES}
+NAMES.update({f"{name}2": race for name, race in NAMES.items()})
 CAP_KEYS = ("apm", "epm", "burst_apm")
 DEFAULT_POLICY = {"gas": False, "expand": False}
 
@@ -103,13 +105,25 @@ def smoke(
     archive_sha256,
     *,
     replay=None,
-    loop_limit=LOOP_LIMIT,
+    loop_limit=None,
     timeout=180,
+    terminal=False,
+    require_economy=False,
 ):
+    if terminal and replay is None:
+        raise ValueError("terminal archive smoke requires a replay output path")
+    if require_economy and not terminal:
+        raise ValueError("guest economy verification requires terminal archive smoke")
+    if loop_limit is None:
+        loop_limit = TERMINAL_LOOP_LIMIT if terminal else LOOP_LIMIT
+
     with tempfile.TemporaryDirectory(
         dir=archive.resolve().parent, prefix=".native-smoke-"
     ) as root:
         entry, manifest = extract_archive(archive, archive_sha256, Path(root))
+        policy = manifest.get("policy", DEFAULT_POLICY)
+        if require_economy and not all(policy.values()):
+            raise ValueError("guest economy verification requires gas and expansion")
         report = run_duel(
             binary,
             map_path,
@@ -118,10 +132,12 @@ def smoke(
             timeout=timeout,
             guest_archive_entry=entry,
             guest_archive_caps=tuple(manifest["caps"][key] for key in CAP_KEYS),
-            guest_archive_policy=manifest.get("policy", DEFAULT_POLICY),
+            guest_archive_policy=policy,
             replay=replay,
         )
-        if any(
+        if terminal and report["host"]["result"] == "Limit":
+            raise ValueError("archive smoke reached the loop limit before a result")
+        if not terminal and any(
             report[player]["result"] != "Limit"
             or report[player]["end_tick"] != loop_limit
             for player in ("host", "guest")
@@ -129,6 +145,17 @@ def smoke(
             raise ValueError("both archive smoke players must reach the loop limit")
         if report["guest"]["binary_sha256"] != manifest["matchplay_sha256"]:
             raise ValueError("guest report used a different frozen matchplay binary")
+        if terminal:
+            from duel_review import review
+
+            try:
+                report["replay_review"] = review(
+                    report, require_economy=require_economy
+                )
+            except (KeyError, TypeError) as exc:
+                raise ValueError(
+                    f"invalid terminal replay or duel report ({exc})"
+                ) from exc
         return {
             **report,
             "archive": str(archive.resolve()),
@@ -147,7 +174,21 @@ def main():
     )
     parser.add_argument("--map", default=MAP)
     parser.add_argument("--replay", type=Path)
-    parser.add_argument("--loop-limit", type=int, default=LOOP_LIMIT)
+    parser.add_argument(
+        "--terminal",
+        action="store_true",
+        help="require a completed game and verify both results against --replay",
+    )
+    parser.add_argument(
+        "--require-economy",
+        action="store_true",
+        help="in terminal mode, verify the guest's gas opening and second base",
+    )
+    parser.add_argument(
+        "--loop-limit",
+        type=int,
+        help=f"game loop limit (default {LOOP_LIMIT}, or {TERMINAL_LOOP_LIMIT} with --terminal)",
+    )
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
     try:
@@ -159,6 +200,8 @@ def main():
             replay=args.replay,
             loop_limit=args.loop_limit,
             timeout=args.timeout,
+            terminal=args.terminal,
+            require_economy=args.require_economy,
         )
     except (ValueError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

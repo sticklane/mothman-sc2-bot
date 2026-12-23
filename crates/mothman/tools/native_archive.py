@@ -20,6 +20,7 @@ RACES = {
     "Mothman-X": "Random",
     "Mothman-Z": "Zerg",
 }
+V2_NAMES = {f"{name}2": name for name in RACES}
 FAIRPLAY_SOURCE = (
     Path(__file__).resolve().parents[3] / "lib/fairplay/fairplay-types.rkt"
 )
@@ -52,36 +53,49 @@ def unique_object(pairs):
     return result
 
 
-def load_profile(source):
+def load_profile(source, *, name=None):
     with source.open("rb") as stream, zipfile.ZipFile(stream) as archive:
         configs = []
-        for name in CONFIG_NAMES:
-            members = [info for info in archive.infolist() if info.filename == name]
+        for member in CONFIG_NAMES:
+            members = [info for info in archive.infolist() if info.filename == member]
             if len(members) != 1 or members[0].file_size > 4096:
-                raise ValueError(f"expected one small {name} in {source}")
+                raise ValueError(f"expected one small {member} in {source}")
             config = json.loads(
                 archive.read(members[0]), object_pairs_hook=unique_object
             )
             if not isinstance(config, dict):
-                raise TypeError(f"{name} must contain a JSON object")
+                raise TypeError(f"{member} must contain a JSON object")
             configs.append(config)
         if configs[0] != configs[1]:
             raise ValueError("source config.json and bot_config.json disagree")
 
         config = configs[0]
-        name = config.get("BotName")
+        source_name = config.get("BotName")
         race = config.get("BotRace")
-        if not isinstance(name, str) or name not in RACES:
-            raise ValueError("native archives support Mothman-P, -T, -X and -Z only")
+        if not isinstance(source_name, str) or (
+            source_name not in RACES and source_name not in V2_NAMES
+        ):
+            raise ValueError("expected a supported Mothman source profile name")
+        base = V2_NAMES.get(source_name, source_name)
+        if source_name in V2_NAMES and name != source_name:
+            raise ValueError(
+                "native v2 profile sources require their matching explicit name"
+            )
+        if name is not None and name not in (source_name, f"{base}2"):
+            raise ValueError(
+                "archive name must match the source profile or its v2 alias"
+            )
         if (
-            race != RACES[name]
+            race != RACES[base]
             or "BotPath" not in config
             or set(config) - PROFILE_FIELDS
             or any(not isinstance(value, str) or not value for value in config.values())
         ):
-            raise ValueError(f"unsupported or ambiguous source config for {name}")
-        if archive.namelist().count(name) != 1:
-            raise ValueError(f"expected one manager entry point named {name}")
+            raise ValueError(
+                f"unsupported or ambiguous source config for {source_name}"
+            )
+        if archive.namelist().count(source_name) != 1:
+            raise ValueError(f"expected one manager entry point named {source_name}")
         stream.seek(0)
         source_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return config, source_digest
@@ -224,14 +238,16 @@ def build_archive(
     output_dir,
     fairplay_source=FAIRPLAY_SOURCE,
     *,
+    name=None,
     gas=False,
     expand=False,
 ):
     policy = {"gas": gas, "expand": expand}
     if any(type(enabled) is not bool for enabled in policy.values()):
         raise ValueError("native archive policy flags must be booleans")
-    profile, profile_digest = load_profile(profile_source)
-    name, race = profile["BotName"], profile["BotRace"]
+    profile, profile_digest = load_profile(profile_source, name=name)
+    name = profile["BotName"] if name is None else name
+    race = profile["BotRace"]
     fairplay_digest = digest(fairplay_source.read_bytes())
     fairplay_name, caps = load_caps(fairplay_source, race)
     if digest(fairplay_source.read_bytes()) != fairplay_digest:
@@ -279,6 +295,11 @@ def main():
         "--profile-source", type=Path, required=True, help="existing ladder ZIP"
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--name",
+        choices=(*RACES, *V2_NAMES),
+        help="archive entry point name, including an explicit same-race v2 alias",
+    )
     parser.add_argument("--fairplay-source", type=Path, default=FAIRPLAY_SOURCE)
     parser.add_argument("--gas", action="store_true", help="bake in native gas mining")
     parser.add_argument(
@@ -292,6 +313,7 @@ def main():
                 args.profile_source,
                 args.output_dir,
                 args.fairplay_source,
+                name=args.name,
                 gas=args.gas,
                 expand=args.expand,
             )

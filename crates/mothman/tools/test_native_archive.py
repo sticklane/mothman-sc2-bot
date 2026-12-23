@@ -211,7 +211,7 @@ class NativeArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected one small config.json"):
             native_archive.load_profile(self.source)
 
-    def test_rejects_strategy_variants_and_mismatched_race(self):
+    def test_rejects_unsupported_or_implicit_alias_profiles_and_mismatched_race(self):
         original = self.config.copy()
         for overrides in (
             {"BotName": "Mothman-XC"},
@@ -224,6 +224,61 @@ class NativeArchiveTests(unittest.TestCase):
                 self.write_profile()
                 with self.assertRaises(ValueError):
                     native_archive.load_profile(self.source)
+
+    def test_v2_alias_names_preserve_source_race_and_launcher_identity(self):
+        with (
+            patch.object(
+                native_archive, "load_binary", return_value=self.binary.read_bytes()
+            ),
+            patch.object(
+                native_archive,
+                "load_caps",
+                return_value=("pro-balanced-2026", ("540", "260", "900")),
+            ),
+        ):
+            for base, race in native_archive.RACES.items():
+                alias = f"{base}2"
+                with self.subTest(alias=alias):
+                    self.config.update(BotName=base, BotRace=race)
+                    self.write_profile()
+                    result = native_archive.build_archive(
+                        self.binary, self.source, self.output, name=alias
+                    )
+                    self.assertEqual(result.name, f"{alias}.zip")
+                    extracted = self.root / alias
+                    with zipfile.ZipFile(result) as archive:
+                        self.assertNotIn(base, archive.namelist())
+                        config = {"BotName": alias, "BotPath": alias, "BotRace": race}
+                        for member in native_archive.CONFIG_NAMES:
+                            self.assertEqual(json.loads(archive.read(member)), config)
+                        manifest = json.loads(archive.read("native_manifest.json"))
+                        self.assertEqual(
+                            manifest["profile_archive_config"], self.config
+                        )
+                        self.assertEqual(manifest["name"], alias)
+                        self.assertEqual(manifest["race"], race)
+                        archive.extractall(extracted)
+                    entry = extracted / alias
+                    entry.chmod(0o755)
+                    run = subprocess.run(
+                        [entry, "--dry-run"], check=True, capture_output=True, timeout=5
+                    )
+                    preview = json.loads(run.stdout)
+                    self.assertEqual(preview["bot_name"], alias)
+                    self.assertEqual(preview["resolved_race"], race)
+                    self.assertEqual(preview["started_as_random"], race == "Random")
+                    self.assertFalse(preview["cheese_mode"])
+
+    def test_alias_must_match_exact_source_identity(self):
+        self.write_profile()
+        for name in ("Mothman-P2", "mothman-X2", "Mothman-XC"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "match"):
+                native_archive.load_profile(self.source, name=name)
+
+        self.config["BotName"] = "Mothman-X2"
+        self.write_profile()
+        config, _ = native_archive.load_profile(self.source, name="Mothman-X2")
+        self.assertEqual(config, self.config)
 
     def test_rejects_caps_that_cannot_be_selected_for_random(self):
         source = self.root / "fairplay-types.rkt"

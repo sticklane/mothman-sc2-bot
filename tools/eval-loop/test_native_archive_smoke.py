@@ -33,9 +33,10 @@ class NativeArchiveSmokeTests(unittest.TestCase):
         }
 
     def write_archive(self, *, unexpected=None, binary=None):
-        config = {"BotName": "Mothman-X", "BotRace": "Random", "BotPath": "Mothman-X"}
+        name, race = self.manifest["name"], self.manifest["race"]
+        config = {"BotName": name, "BotRace": race, "BotPath": name}
         members = {
-            "Mothman-X": b'#!/bin/sh\nexec ./matchplay "$@"\n',
+            name: b'#!/bin/sh\nexec ./matchplay "$@"\n',
             "matchplay": self.binary if binary is None else binary,
             "config.json": json.dumps(config).encode(),
             "bot_config.json": json.dumps(config).encode(),
@@ -44,12 +45,27 @@ class NativeArchiveSmokeTests(unittest.TestCase):
         if unexpected:
             members[unexpected] = b"extra"
         with zipfile.ZipFile(self.archive, "w") as archive:
-            for name, data in members.items():
-                mode = 0o755 if name in ("Mothman-X", "matchplay") else 0o644
-                info = zipfile.ZipInfo(name)
+            for member, data in members.items():
+                mode = 0o755 if member in (name, "matchplay") else 0o644
+                info = zipfile.ZipInfo(member)
                 info.external_attr = (stat.S_IFREG | mode) << 16
                 archive.writestr(info, data)
         return hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+    def test_extracts_named_v2_alias_and_requires_exact_race_and_case(self):
+        self.manifest.update(name="Mothman-X2", race="Terran")
+        with self.assertRaisesRegex(ValueError, "disagrees with its entry point"):
+            extract_archive(self.archive, self.write_archive(), self.root)
+        for name in ("mothman-X2", "Mothman-XC"):
+            with self.subTest(name=name):
+                self.manifest.update(name=name, race="Random")
+                with self.assertRaisesRegex(ValueError, "supported archive entry"):
+                    extract_archive(self.archive, self.write_archive(), self.root)
+
+        self.manifest["name"] = "Mothman-X2"
+        entry, manifest = extract_archive(self.archive, self.write_archive(), self.root)
+        self.assertEqual(entry.name, "Mothman-X2")
+        self.assertEqual(manifest, self.manifest)
 
     def test_rejects_outer_hash_member_injection_and_guest_payload_changes(self):
         expected = self.write_archive()
@@ -179,6 +195,132 @@ class NativeArchiveSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid archive policy"):
                     extract_archive(self.archive, digest, self.root)
                 self.assertFalse((self.root / "matchplay").exists())
+
+    def test_requires_replay_and_explicit_terminal_economy_review(self):
+        digest = self.write_archive()
+        args = (self.host, self.map_path, self.archive, digest)
+        with patch("native_archive_smoke.run_duel") as run:
+            with self.assertRaisesRegex(ValueError, "requires a replay"):
+                smoke(*args, terminal=True)
+            with self.assertRaisesRegex(ValueError, "requires terminal"):
+                smoke(*args, require_economy=True)
+            with self.assertRaisesRegex(ValueError, "requires gas and expansion"):
+                smoke(
+                    *args,
+                    terminal=True,
+                    require_economy=True,
+                    replay=self.root / "terminal.SC2Replay",
+                )
+            run.assert_not_called()
+
+    def test_terminal_checks_managed_duel_against_replay(self):
+        self.manifest["policy"] = {"gas": True, "expand": True}
+        digest = self.write_archive()
+        game = {
+            "bases": {"1": ["T"], "2": ["Z"]},
+            "names": ["Host", "Guest"],
+            "result": [2, 1],
+            "end": 8020,
+            "patch": "test",
+            "map": "Fixture",
+            "kills": [],
+            "buildings": [
+                (2400, 2, "Extractor", 0, 0, 2461, None),
+                (4500, 2, "Hatchery", 0, 0, 5001, None),
+            ],
+            "born": [(3001, 2, "Roach")],
+        }
+
+        def launch(command, **_kwargs):
+            entrypoint = command.index("/bot-archive/Mothman-X")
+            self.assertEqual(command[entrypoint + 2], "26880")
+            capture = next(item for item in command if item.endswith(":/captures:rw"))
+            (Path(capture.split(":")[0]) / "match.SC2Replay").write_bytes(
+                b"MPQ fixture"
+            )
+            host_result, guest_result = outcomes
+            common = {
+                "loop_limit": 26880,
+                "end_tick": 26880 if host_result == "Limit" else game["end"],
+                "cohesion": False,
+                "stats": dict.fromkeys(
+                    (
+                        "first_contact",
+                        "army_orders",
+                        "charged_events",
+                        "rejected",
+                        "delayed_errors",
+                    ),
+                    0,
+                ),
+                "checkpoints": [],
+                "player_results": [
+                    {"player_id": 1, "outcome": host_result},
+                    {"player_id": 2, "outcome": guest_result},
+                ],
+            }
+            host = {
+                **common,
+                "result": host_result,
+                "gas": False,
+                "expand": False,
+                "caps": [540, 260, 900],
+                "player_id": 1,
+                "requested": "Terran",
+                "race": "Terran",
+                "mode": "host",
+                "seed": 789,
+            }
+            guest = {
+                **common,
+                **self.manifest["policy"],
+                "stats": {
+                    **common["stats"],
+                    "first_gas_income": 2500,
+                    "first_advanced": 3004,
+                    "expansion_complete": 5004,
+                },
+                "result": guest_result,
+                "caps": list(self.manifest["caps"].values()),
+                "player_id": 2,
+                "requested": "Random",
+                "race": "Zerg",
+                "mode": "join",
+            }
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"{json.dumps(host)}\n{json.dumps(guest)}\n"
+            )
+
+        def run(name):
+            return smoke(
+                self.host,
+                self.map_path,
+                self.archive,
+                digest,
+                terminal=True,
+                require_economy=True,
+                replay=self.root / f"{name}.SC2Replay",
+            )
+
+        with (
+            patch("native_duel.subprocess.run", side_effect=launch),
+            patch("native_match_review.parse_losses", return_value=game),
+            patch("assault_study.parse_losses", return_value=game),
+            patch("duel_review.lobby_seed", return_value=123),
+        ):
+            outcomes = ("Defeat", "Victory")
+            result = run("terminal")
+            game["result"] = [1, 2]
+            with self.assertRaisesRegex(ValueError, "replay and native match disagree"):
+                run("mismatch")
+            outcomes = ("Limit", "Limit")
+            with self.assertRaisesRegex(ValueError, "loop limit before a result"):
+                run("limited")
+
+        self.assertEqual(result["replay_review"]["host"]["result"], "Defeat")
+        self.assertEqual(result["replay_review"]["guest"]["result"], "Victory")
+        self.assertEqual(result["replay_review"]["through"], 8020)
+        self.assertEqual(result["replay_review"]["guest"]["economy"]["born"], 3001)
 
     def test_rejects_archive_entry_with_ambiguous_binary_override(self):
         digest = self.write_archive()
