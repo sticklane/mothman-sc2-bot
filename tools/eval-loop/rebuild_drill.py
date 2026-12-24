@@ -62,6 +62,13 @@ def recovery(game, side, start):
         for _, _, name, x, y, _, t, *_ in buildings
         if t is not None and t >= start
     ]
+    # The building tracker also records cancellations and destruction without
+    # kill credit. Require an exact enemy kill at the observed site for both losses.
+    credited = {
+        (t, k, x, y)
+        for t, owner, k, x, y, _, structure in game["kills"]
+        if owner == side and structure
+    }
     attempts = []
     for tick, _, name, x, y, done, gone, *_ in buildings:
         if tick < start:
@@ -71,11 +78,19 @@ def recovery(game, side, start):
             for t, k, a, b in lost
             if t < tick and k == name and dist((x, y), (a, b)) <= 6
         ]
+        repeated_kill = (gone, name, x, y) in credited and any(
+            t < tick
+            and k == name
+            and dist((x, y), (a, b)) <= 6
+            and (t, k, a, b) in credited
+            for t, k, a, b in lost
+        )
         attempts.append(
             {
                 "tick": tick,
                 "name": name,
                 "site": [x, y],
+                "repeat_enemy_kill": repeated_kill and done is None,
                 "previous_loss": max(prior, default=None),
                 "completed": done,
                 "lost": gone,
@@ -90,6 +105,7 @@ def recovery(game, side, start):
     return {
         "attempts": attempts,
         "failures": len(failed),
+        "repeated_enemy_kills": sum(a["repeat_enemy_kill"] for a in failed),
         "repeated_failures": sum(a["previous_loss"] is not None for a in failed),
         "losses": victims,
         "standing": Counter(

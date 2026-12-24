@@ -343,6 +343,8 @@ python3 -B tools/eval-loop/rebuild_drill.py "$candidate" "$raider" "$trial/long"
 
 Compare the no-raid control and small patrol with two or four Carriers and eight Stalkers. Check the first changed query or order. A rejected attack on an Interceptor invalidates a run. To isolate placement, compare against the same targeting policy. Each repeated failure is an unfinished building lost after an earlier loss of the same type within six map units during the drill. A foundation still under construction at the end has no recorded outcome. Check standing production, worker losses, power and remaining bases before interpreting fewer failures as recovery.
 
+Run `python3 -B tools/eval-loop/rebuild_survey.py "$snapshot/all_bots_summary.json"` to check completed participations against the current replay archive. The survey counts each match once and reports both perspectives when two of our bots played. Review `missing_or_ambiguous` before reporting coverage. The confirmed subset requires an enemy kill at the exact loop, building type and tracker cell for both losses. This excludes cancellations and can miss a relocated building. Use the replay to check whether rebuilding was justified.
+
 ## Does production recover after a cannon rush?
 
 In AI Arena game 5231325, the bot saw a Cannon foundation at loop 1824. After losing its first Gateway it tried the same tile twice under fire. Run the Protoss rush opening with a current raider build that supports enemy Photon Cannons.
