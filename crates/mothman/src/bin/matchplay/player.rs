@@ -616,9 +616,10 @@ pub fn play(
             (&world, previous.as_deref()),
             &data,
             &map,
+            |tag, sites| game.path_distances(tag, sites),
             &mut groups,
             &mut external,
-        ) {
+        )? {
             directives.push((operations::divert::RAIDERS, Directive::MaintainAttack));
         }
         if escort_battery && operations.crossing_group(&world, &mut groups) {

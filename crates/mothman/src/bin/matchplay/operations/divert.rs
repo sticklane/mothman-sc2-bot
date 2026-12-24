@@ -11,6 +11,7 @@ pub const RAIDERS: u32 = 10;
 struct Route {
     wall: Point,
     post: Point,
+    alternate: Option<Point>,
     started: u32,
 }
 
@@ -97,15 +98,34 @@ fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: P
         .collect()
 }
 
-impl Diversion {
-    fn post(&self, site: Point) -> Option<Point> {
-        self.lines
-            .iter()
-            .copied()
-            .filter(|p| distance(site, *p) > HOME_RADIUS && distance(site, *p) < 3. * HOME_RADIUS)
-            .min_by(|a, b| distance(site, *a).total_cmp(&distance(site, *b)))
-    }
+// A walkable cell can be sealed behind mineral fields or a wall.
+// Rank patrol sites by the actual route from this pack. Keep both
+// legs on the same reachable ground as the departing unit.
+fn patrol(wall: Point, tick: u32, sites: &[Point], paths: &[f32]) -> Option<Route> {
+    let reachable = sites
+        .iter()
+        .copied()
+        .zip(paths.iter().copied())
+        .filter(|(p, path)| {
+            distance(wall, *p) > HOME_RADIUS
+                && distance(wall, *p) < 3. * HOME_RADIUS
+                && *path > 0.
+                && path.is_finite()
+        });
+    let (post, _) = reachable.clone().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let alternate = reachable
+        .map(|(p, _)| p)
+        .filter(|p| distance(*p, post) > ASSEMBLY_RADIUS)
+        .min_by(|a, b| distance(post, *a).total_cmp(&distance(post, *b)));
+    Some(Route {
+        wall,
+        post,
+        alternate,
+        started: tick,
+    })
+}
 
+impl Diversion {
     // Only redirect idle raiders that would otherwise return to the same
     // wall. Keep local combat and the rest of the army on their own plans.
     pub(super) fn redirect(
@@ -126,7 +146,10 @@ impl Diversion {
             .retain(|_, r| !supported && distance(r.wall, goal) < HOME_RADIUS);
         let mut routes: Vec<(Point, Vec<u64>)> = Vec::new();
         force.retain(|u| {
-            let Some(&Route { wall, post, .. }) = self.patrolling.get(&u.tag) else {
+            let Some(&Route {
+                alternate, post, ..
+            }) = self.patrolling.get(&u.tag)
+            else {
                 return true;
             };
             if !u.orders.is_empty() {
@@ -135,16 +158,7 @@ impl Diversion {
             let next = if distance(xy(u), post) > ASSEMBLY_RADIUS {
                 Some(post)
             } else {
-                self.lines
-                    .iter()
-                    .copied()
-                    .filter(|p| {
-                        distance(*p, wall) > HOME_RADIUS
-                            && distance(*p, post) > ASSEMBLY_RADIUS
-                            && distance(*p, wall) < 3. * HOME_RADIUS
-                            && world.visibility(p.0, p.1) != Some(2)
-                    })
-                    .min_by(|a, b| distance(*a, post).total_cmp(&distance(*b, post)))
+                alternate.filter(|p| world.visibility(p.0, p.1) != Some(2))
             };
             if let Some(point) = next {
                 if let Some((_, tags)) = routes.iter_mut().find(|(p, _)| *p == point) {
@@ -165,9 +179,10 @@ impl Diversion {
         (world, prior): (&World, Option<&World>),
         data: &UnitData,
         map: &MapInfo,
+        mut path_lengths: impl FnMut(u64, &[Point]) -> Result<Vec<f32>, Box<dyn std::error::Error>>,
         groups: &mut Vec<Group>,
         external: &mut Vec<Candidate>,
-    ) -> bool {
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let Some(before) = prior else {
             self.lines = starting_resource_lines(world, data)
                 .into_iter()
@@ -179,12 +194,12 @@ impl Diversion {
                             .all(|s| distance(*s, *p) > ASSEMBLY_RADIUS)
                 })
                 .collect();
-            return false;
+            return Ok(false);
         };
         let Some(army) = groups.iter_mut().find(|g| g.id == ARMY) else {
             self.withdrawing.clear();
             self.patrolling.clear();
-            return false;
+            return Ok(false);
         };
         // Only observed departures acquire a patrol. An unfunded proposal
         // cannot keep the unit out of the next attack.
@@ -215,14 +230,11 @@ impl Diversion {
             if tags.is_empty() {
                 continue;
             }
-            let Some(post) = self.post(wall) else {
+            let paths = path_lengths(tags[0], &self.lines)?;
+            let Some(route) = patrol(wall, world.tick, &self.lines, &paths) else {
                 continue;
             };
-            let route = Route {
-                wall,
-                post,
-                started: world.tick,
-            };
+            let post = route.post;
             self.withdrawing.extend(tags.iter().map(|&t| (t, route)));
             external.push(Candidate {
                 source: RAIDERS,
@@ -238,7 +250,7 @@ impl Diversion {
             });
         }
         if self.withdrawing.is_empty() {
-            return false;
+            return Ok(false);
         }
         army.tags.retain(|t| !self.withdrawing.contains_key(t));
         let value = army.value;
@@ -248,7 +260,7 @@ impl Diversion {
             value,
             tags: self.withdrawing.keys().copied().collect(),
         });
-        true
+        Ok(true)
     }
 }
 
@@ -348,6 +360,7 @@ mod tests {
         let route = Route {
             wall: WALL,
             post: POST,
+            alternate: Some((24., 4.)),
             started: 200,
         };
         u.orders.push(Order {
@@ -362,6 +375,19 @@ mod tests {
         u.orders[0].point = Some(POST);
         u.orders.push(Order::default());
         assert!(!leaving(&u, route, 212));
+    }
+
+    #[test]
+    fn patrol_skips_sealed_sites_on_both_legs_and_ranks_by_path() {
+        let sites = [POST, (24., 4.), (30., 4.), (20., 4.)];
+        let route = patrol(WALL, 200, &sites, &[0., 29., 47., 0.]).unwrap();
+        assert_eq!(route.post, sites[1]);
+        assert_eq!(route.alternate, None);
+        let detour = patrol(WALL, 200, &sites, &[0., 0., 47., 50.]).unwrap();
+        assert_eq!(detour.post, sites[2]);
+        assert_eq!(detour.alternate, Some(sites[3]));
+        assert!(patrol(WALL, 200, &sites, &[0.; 4]).is_none());
+        assert!(patrol(WALL, 200, &[(49., 4.), (100., 4.)], &[1., 51.]).is_none());
     }
 
     #[test]
@@ -382,6 +408,7 @@ mod tests {
                 Route {
                     wall: WALL,
                     post: POST,
+                    alternate: Some((24., 4.)),
                     started: 0,
                 },
             );
