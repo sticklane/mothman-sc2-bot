@@ -233,11 +233,17 @@ impl MineralSupport {
     pub fn accepted(&mut self, world: &World, ability: u32, tag: u64, target: u64) {
         let previous = self.assignments.remove(&tag);
         self.escaping.remove(&tag);
-        // A short swing ends with an uninterrupted trip back to the patch.
+        // A short swing or withdrawal from a foundation needs a full return trip.
         // Reacquiring that same worker as soon as Gather becomes visible
         // can keep toggling orders without either mining or firing.
         if ability == GATHER
-            && previous.as_ref().is_none_or(|a| a.brief)
+            && previous.as_ref().is_none_or(|a| {
+                a.brief
+                    || world
+                        .enemies
+                        .get(&a.target)
+                        .is_some_and(|e| e.progress < 1.)
+            })
             && let Some(worker) = world.allies.get(&tag)
         {
             self.escaping.insert(tag, (target, xy(worker)));
@@ -432,8 +438,9 @@ impl MineralSupport {
                 return false;
             }
             claimed.insert(tag);
-            if !u.orders.is_empty() && sites.iter().any(|site|site.tag==target)
-                && !pressure.affects(&[tag]) && !overlapping(u,&hazards){
+            if !u.orders.is_empty() && !pressure.affects(&[tag]) && !overlapping(u, &hazards)
+                && sites.iter().any(|site| site.target.tag == target && site.can_leave(u, data))
+            {
                 return true;
             }
             // The assignment owns this attack. Use its reload window to
@@ -497,15 +504,19 @@ impl MineralSupport {
         }
         if enemies.is_empty() {
             for site in sites {
-                if self.assignments.values().any(|a| a.target == site.tag) {
-                    continue;
-                }
+                let active = miners.iter().copied().filter(|w| {
+                    self.assignments
+                        .get(&w.tag)
+                        .is_some_and(|a| a.target == site.target.tag)
+                });
                 let free = miners.iter().copied().filter(|w| {
                     !claimed.contains(&w.tag)
                         && !self.escaping.contains_key(&w.tag)
                         && !pressure.affects(&[w.tag])
                 });
-                if let Some(team) = construction::dispatch(world, data, site, free, &hazards) {
+                if let Some(team) =
+                    construction::dispatch(world, data, &site, active, free, &hazards)
+                {
                     claimed.extend(&team.tags);
                     out.push(team);
                 }

@@ -13,7 +13,39 @@ fn protects(world: &World, data: &UnitData, gun: &Unit, site: &Unit) -> bool {
         && in_reach(gun, kind, site)
 }
 
-pub(super) fn threats<'a>(world: &'a World, data: &UnitData) -> Vec<&'a Unit> {
+pub(super) struct Site<'a> {
+    pub(super) target: &'a Unit,
+    guards: Vec<&'a Unit>,
+}
+
+impl Site<'_> {
+    // Assume focused fire across one full weapon radius on the trip back.
+    // Reserve one firing period because the first shot may arrive immediately.
+    pub(super) fn can_leave(&self, worker: &Unit, data: &UnitData) -> bool {
+        if self.guards.is_empty() {
+            return true;
+        }
+        let Some(kind) = data.units.get(&worker.kind) else {
+            return false;
+        };
+        if !kind.movement_speed.is_finite() || kind.movement_speed <= 0. {
+            return false;
+        }
+        let Some((life, _)) = crate::engagement::exposure(&self.guards, &[worker], data) else {
+            return false;
+        };
+        self.guards.iter().all(|g| {
+            let k = &data.units[&g.kind];
+            let edge = k.ground_range + g.radius + worker.radius;
+            let retreat = edge / kind.movement_speed;
+            k.weapons
+                .iter()
+                .any(|w| matches!(w.target_type, 1 | 3) && life > retreat + w.speed)
+        })
+    }
+}
+
+pub(super) fn threats<'a>(world: &'a World, data: &UnitData) -> Vec<Site<'a>> {
     let mut sites: Vec<_> = world
         .enemies
         .values()
@@ -30,26 +62,43 @@ pub(super) fn threats<'a>(world: &'a World, data: &UnitData) -> Vec<&'a Unit> {
                     .units
                     .get(&s.kind)
                     .is_some_and(|k| k.structure && k.ground_range > 0. && k.build_loops > 0.)
-                && !world
-                    .enemies
-                    .values()
-                    .any(|gun| protects(world, data, gun, s))
+        })
+        .filter_map(|target| {
+            let guards: Vec<_> = world
+                .enemies
+                .values()
+                .filter(|g| protects(world, data, g, target))
+                .collect();
+            (!guards.iter().any(|g| data.units[&g.kind].structure))
+                .then_some(Site { target, guards })
         })
         .collect();
-    sites.sort_by(|a, b| b.progress.total_cmp(&a.progress).then(a.tag.cmp(&b.tag)));
+    sites.sort_by(|a, b| {
+        b.target
+            .progress
+            .total_cmp(&a.target.progress)
+            .then(a.target.tag.cmp(&b.target.tag))
+    });
     sites
 }
 
 pub(super) fn dispatch<'a>(
     world: &World,
     data: &UnitData,
-    site: &Unit,
+    exposed: &Site,
+    active: impl Iterator<Item = &'a Unit>,
     workers: impl Iterator<Item = &'a Unit>,
     hazards: &[Hazard],
 ) -> Option<Proposal> {
+    let site = exposed.target;
+    let mut assigned = active.peekable();
+    if exposed.guards.is_empty() && assigned.peek().is_some() {
+        return None;
+    }
     let mut available: Vec<_> = workers
         .filter(|u| {
             harvesting(world, u).is_some()
+                && exposed.can_leave(u, data)
                 && !u.buffs.iter().any(|b| matches!(b, 271..=275))
                 && !overlapping(u, hazards)
                 && opens_hazards(xy(u), xy(site), u, hazards)
@@ -71,7 +120,11 @@ pub(super) fn dispatch<'a>(
     let mut team = vec![];
     let mut angle = 0.;
     let mut damage = 0.;
-    for u in available {
+    // Count workers already attacking first. Only issue orders for newcomers.
+    for (u, new) in assigned
+        .map(|w| (w, false))
+        .chain(available.into_iter().map(|w| (w, true)))
+    {
         let kind = data.units.get(&u.kind)?;
         let edge = (distance_sq(xy(u), xy(site)).sqrt() as f32
             - site.radius
@@ -101,21 +154,27 @@ pub(super) fn dispatch<'a>(
             break;
         }
         damage += hits * hit * weapon.attacks as f32;
-        team.push(u.tag);
-        // Include health not yet gained during construction.
-        if damage >= full {
-            return Some(Proposal {
-                tags: team,
-                order: Order {
-                    ability: ATTACK,
-                    target: site.tag,
-                    point: None,
-                },
-                intent: Intent::Routine,
-            });
+        if new {
+            team.push(u.tag);
+        }
+        // Count health still to grow. Under fire fill the near side so a
+        // wounded miner can withdraw without ending the attack.
+        if damage >= full && exposed.guards.is_empty() {
+            break;
         }
     }
-    None
+    if team.is_empty() || damage < full {
+        return None;
+    }
+    Some(Proposal {
+        tags: team,
+        order: Order {
+            ability: ATTACK,
+            target: site.tag,
+            point: None,
+        },
+        intent: Intent::Routine,
+    })
 }
 
 #[cfg(test)]
@@ -195,6 +254,63 @@ mod tests {
     }
 
     #[test]
+    fn one_guard_allows_a_rotation_but_crossfire_blocks_it() {
+        let (mut w, mut d) = position(84, 59);
+        let guard = |tag| Unit {
+            tag,
+            kind: 74,
+            x: 4.,
+            health: 80.,
+            progress: 1.,
+            radius: 0.625,
+            ..Default::default()
+        };
+        d.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.,
+                weapons: vec![Weapon {
+                    target_type: 3,
+                    damage: 13.,
+                    attacks: 1,
+                    speed: 1.87,
+                    range: 6.,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(4, guard(4));
+        let mut line = MineralSupport::line_defense();
+        let orders = line.plan(&w, &d, &[], &Default::default());
+        assert_eq!(orders.len(), 1);
+        let team = &orders[0];
+        for &tag in &team.tags {
+            line.accepted(&w, ATTACK, tag, 3);
+            w.allies.get_mut(&tag).unwrap().orders = vec![team.order.clone()];
+        }
+        let tag = team.tags[0];
+        w.allies.get_mut(&tag).unwrap().health = 20.;
+        let back = line.plan(&w, &d, &[], &Default::default());
+        let gather = back.iter().find(|p| p.tags.contains(&tag)).unwrap();
+        assert_eq!(gather.order.ability, GATHER);
+        line.accepted(&w, GATHER, tag, 2);
+        let u = w.allies.get_mut(&tag).unwrap();
+        u.orders = vec![gather.order.clone()];
+        u.health = 40.;
+        let replenish = line.plan(&w, &d, &[], &Default::default());
+        assert_eq!(replenish.len(), 1);
+        assert_eq!(replenish[0].tags.len(), 1);
+        assert!(!team.tags.contains(&replenish[0].tags[0]));
+        w.enemies.insert(5, guard(5));
+        assert!(
+            line.plan(&w, &d, &[], &Default::default())
+                .iter()
+                .all(|p| p.order.ability == GATHER)
+        );
+    }
+
+    #[test]
     fn miners_commit_once_and_resume_their_own_patch() {
         for (worker, hall) in [(45, 18), (84, 59), (104, 86)] {
             let (mut w, d) = position(worker, hall);
@@ -233,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_late_distant_and_guarded_foundations() {
+    fn skip_late_distant_and_unpriced_threats() {
         let (mut w, mut d) = position(84, 59);
         let skip = |w: &World, d: &UnitData| {
             assert!(
@@ -266,6 +382,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(threats(&w, &d).is_empty());
+        skip(&w, &d);
     }
 }

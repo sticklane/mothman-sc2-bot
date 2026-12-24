@@ -5,7 +5,16 @@ from collections import Counter
 import cannon_contact
 from front_drill import checked_front, run_cases
 
-CASES = ["site", "single", "pair", "flank", "guard", "double"]
+# Vary position and firepower independently of the Cannon orders.
+ESCORTS = {
+    "guard": [(74, 44, 57)],
+    "near": [(74, 43, 53)],
+    "back": [(74, 45, 59)],
+    "twice": [(74, 44, 57), (74, 39, 57)],
+    "marine": [(48, 44, 57)],
+    "pack": [(48, 44, 57), (48, 40, 57), (48, 41, 56)],
+}
+CASES = ["site", "single", "pair", "flank", "double", *ESCORTS]
 
 
 def scenario(key):
@@ -38,8 +47,8 @@ def scenario(key):
     if key == "site":
         place(84, 32.6, 57.1, 2220)
         raid["warp"].append([2224, 34, 57])
-    if key == "guard":
-        place(74, 44, 57, 1804)
+    for kind, x, y in ESCORTS.get(key, ()):
+        place(kind, x, y, 1804)
     return raid
 
 

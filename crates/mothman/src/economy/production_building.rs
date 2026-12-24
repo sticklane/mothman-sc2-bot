@@ -234,7 +234,7 @@ impl ProductionBuilding {
                     .orders
                     .iter()
                     .any(|order| order.ability == kind.ability);
-                if available_builder(world, unit) {
+                if available_builder(world, unit) && !retreating(world, data, unit) {
                     producers.push(ProductionSlot {
                         producer: ProducerTag(tag),
                         index: 0,
@@ -426,6 +426,20 @@ fn alive(world: &World, tag: u64, unit: &Unit) -> bool {
         && !world.dead_units.contains(&tag)
 }
 
+// A gather order can be a mineral walk out of fire. Do not replace it
+// with a build order while a damaged worker is still in weapon range.
+fn retreating(world: &World, data: &UnitData, worker: &Unit) -> bool {
+    worker.health + worker.shield < worker.health_max + worker.shield_max
+        && !worker.orders.is_empty()
+        && world.enemies.values().any(|u| {
+            u.progress >= 1.
+                && crate::perception::ground_reach(world, data, u).is_some_and(|reach| {
+                    f64::from((worker.x - u.x).hypot(worker.y - u.y))
+                        <= reach + f64::from(worker.radius)
+                })
+        })
+}
+
 fn available_builder(world: &World, worker: &Unit) -> bool {
     worker.orders.iter().all(|order| match order.ability {
         // Generic and race-specific mining orders, including return trips.
@@ -448,6 +462,47 @@ fn available_builder(world: &World, worker: &Unit) -> bool {
 mod tests {
     use super::*;
     use crate::world::{Order, UnitType};
+
+    #[test]
+    fn wounded_gatherer_stays_unavailable_until_out_of_fire() {
+        let mut w = World::default();
+        let mut d = UnitData::default();
+        let mut u = Unit {
+            health: 20.,
+            health_max: 20.,
+            shield_max: 20.,
+            orders: vec![Order {
+                ability: 3666,
+                target: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        d.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 74,
+                x: 4.,
+                progress: 1.,
+                health: 80.,
+                ..Default::default()
+            },
+        );
+        assert!(retreating(&w, &d, &u));
+        u.shield = 20.;
+        assert!(!retreating(&w, &d, &u));
+        u.shield = 0.;
+        u.x = 11.;
+        assert!(!retreating(&w, &d, &u));
+    }
 
     #[test]
     fn repeat_expansion_counts_grounded_morphs_without_treating_them_as_foundations() {

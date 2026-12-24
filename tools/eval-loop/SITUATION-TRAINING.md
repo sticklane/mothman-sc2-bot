@@ -281,6 +281,8 @@ python3 -B tools/eval-loop/warp_contact.py "$candidate" "$raider" "$trial/new" -
 
 Use a fresh directory per run. Add `--review` to check recordings with the same binaries. Compare the first changed order, the worker tags sent to each site, completion and death loops, own losses, assigned miners and minerals collected at loop 5600. The optional 3200 cap checks the first response only. Compare single, sequential, simultaneous and offset placements with the Stalker guard. Only a recorded destruction before completion counts as denial. Incomplete surviving sites stay separate. A missing start or rejected placement invalidates the run. Report it separately. The guest has no adaptive follow-up.
 
+To isolate the escort, use `--cases pair guard near back twice marine pack`. All seven share the same two build orders. The Stalker starts behind the first site, closer to the mineral line, farther back, or with a second Stalker. The single Marine and three Marines test response to different weapon periods and combined fire. These are controlled variations. Compare worker deaths and Gateway and Nexus survival even if the attackers destroyed both foundations. Check for a worker receiving another attack or a build order during its return to a patch. Follow the first army order to see whether the defender attacks the shooter or an unarmed Pylon.
+
 ## Does production recover after a cannon rush?
 
 In AI Arena game 5231325, the bot saw a Cannon foundation at loop 1824. After losing its first Gateway it tried the same tile twice under fire. Run the Protoss rush opening with a current raider build that supports enemy Photon Cannons.

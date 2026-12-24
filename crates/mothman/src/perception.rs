@@ -72,6 +72,38 @@ pub fn ground_range(unit: &Unit, kind: &UnitType) -> f32 {
     }
 }
 
+/// A live grounded town hall, including a foundation under construction.
+pub fn town_hall(unit: &Unit, world: &World) -> bool {
+    matches!(unit.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+        && unit.tag != 0
+        && unit.health.is_finite()
+        && unit.health > 0.
+        && !unit.hallucination
+        && !unit.flying
+        && unit.x.is_finite()
+        && unit.y.is_finite()
+        && !world.dead_units.contains(&unit.tag)
+}
+
+/// Distance from the center of a visible attacker to the edge of its ground weapon.
+pub(crate) fn ground_reach(world: &World, data: &UnitData, attacker: &Unit) -> Option<f64> {
+    if attacker.tag == 0
+        || !attacker.health.is_finite()
+        || attacker.health <= 0.
+        || attacker.hallucination
+        || !attacker.x.is_finite()
+        || !attacker.y.is_finite()
+        || attacker.lifted()
+        || !enemy_visible(world, attacker)
+        || world.dead_units.contains(&attacker.tag)
+    {
+        return None;
+    }
+    let range = ground_range(attacker, data.units.get(&attacker.kind)?);
+    (range.is_finite() && range > 0.0)
+        .then(|| f64::from(range) + f64::from(attacker.radius.max(0.0)))
+}
+
 /// A straight segment may leave a threat circle but must never enter one.
 pub(crate) fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
     let distance_sq = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);

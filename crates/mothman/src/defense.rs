@@ -237,12 +237,14 @@ pub(crate) fn plan_orders(
         }
     }
 
-    if directive == Directive::Assault {
+    if matches!(directive, Directive::Assault | Directive::Hold) {
         // Do not keep hitting an unarmed structure while a nearby defender
         // has a free volley. Leave ready shots to the usual focus assignment.
+        let home = (directive == Directive::Hold).then_some(frame);
         let mut close = std::collections::BTreeMap::<u64, Vec<u64>>::new();
         shooters.retain(|&(unit, kind)| {
-            let Some(target) = counterattack(data, map, unit, kind, &enemies, &hazards) else {
+            let Some(target) = counterattack(data, map, unit, kind, &enemies, &hazards, home)
+            else {
                 return true;
             };
             if !already_attacking(world, &[unit.tag], target) {
@@ -438,7 +440,7 @@ fn detach(
     let mut candidates = BTreeMap::<u64, Vec<&Unit>>::new();
     let mut committed = BTreeSet::new();
     for &(unit, kind) in shooters.iter() {
-        if let Some(target) = counterattack(data, map, unit, kind, enemies, hazards) {
+        if let Some(target) = counterattack(data, map, unit, kind, enemies, hazards, None) {
             candidates.entry(target).or_default().push(unit);
             if already_attacking(world, &[unit.tag], target) {
                 committed.insert(unit.tag);
@@ -520,6 +522,7 @@ fn counterattack(
     kind: &UnitType,
     enemies: &[&Unit],
     hazards: &[Hazard],
+    home: Option<&FramePerception<'_>>,
 ) -> Option<u64> {
     if unit.flying
         || kind.movement_speed <= 0.
@@ -545,6 +548,15 @@ fn counterattack(
     if !building {
         return None;
     }
+    let radius = crate::perception::LOCAL_WORKER_RADIUS;
+    let defense = if let Some(frame) = home {
+        let hall = frame.nearest_with(Units::Allies, unit.x, unit.y, radius as f32, |u| {
+            crate::perception::town_hall(u, frame.world)
+        })?;
+        Some((hall, frame))
+    } else {
+        None
+    };
     let start = xy(unit);
     enemies
         .iter()
@@ -554,7 +566,31 @@ fn counterattack(
                 return false;
             };
             let reach = weapon_range(kind, enemy);
-            if !targetable(enemy) || foe.structure || reach <= 0. || !in_reach(enemy, foe, unit) {
+            if !targetable(enemy) || foe.structure || reach <= 0. {
+                return false;
+            }
+            // At home both units must be in the same base area. A raider
+            // threatening a miner matters even if it cannot hit this defender.
+            if let Some((hall, frame)) = defense {
+                if crate::perception::worker(enemy)
+                    || foe.ground_range <= 0.
+                    || distance_sq(xy(hall), xy(enemy)) > radius.powi(2)
+                    || !in_reach(enemy, foe, unit)
+                        && frame
+                            .nearest_with(
+                                Units::Workers,
+                                enemy.x,
+                                enemy.y,
+                                foe.ground_range + enemy.radius + frame.max_worker_radius,
+                                |w| in_reach(enemy, foe, w),
+                            )
+                            .is_none()
+                {
+                    return false;
+                }
+                return opens_hazards(start, xy(enemy), unit, hazards);
+            }
+            if !in_reach(enemy, foe, unit) {
                 return false;
             }
             // Tiny differences in melee reach can flip the choice every
@@ -1352,6 +1388,50 @@ mod tests {
 mod assault_tests {
     use super::*;
 
+    #[test]
+    fn home_defenders_break_off_unarmed_structures_to_protect_miners() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            y: 5.,
+            health: 40.,
+            progress: 1.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let mut w = World::default();
+        let mut d = UnitData::default();
+        for (id, range) in [(73, 0.1), (48, 5.), (60, 0.)] {
+            d.units.insert(
+                id,
+                UnitType {
+                    ground_range: range,
+                    structure: id == 60,
+                    movement_speed: 2.25,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(1, unit(1, 59, 10.));
+        w.allies.insert(2, unit(2, 84, 12.));
+        w.allies.insert(3, unit(3, 73, 4.));
+        w.enemies.insert(4, unit(4, 60, 4.5));
+        w.enemies.insert(5, unit(5, 48, 14.));
+        let target = |w: &World| {
+            plan(w, &d, &terrain(true), &[3])
+                .first()
+                .map(|p| p.order.target)
+        };
+        assert_eq!(target(&w), Some(5));
+        w.allies.remove(&2);
+        assert_eq!(target(&w), Some(4));
+        w.enemies.get_mut(&5).unwrap().x = 8.;
+        assert_eq!(target(&w), Some(5));
+        w.allies.remove(&1);
+        assert_eq!(target(&w), Some(4));
+    }
+
     fn terrain(passable: bool) -> MapInfo {
         let mut raw = vec![
             0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
@@ -2100,7 +2180,7 @@ mod assault_tests {
         };
         let map = terrain(true);
         let choose = |u: &Unit, e: &Unit, d: &UnitData, m: &MapInfo| {
-            counterattack(d, m, u, &kind, &[&building, e], &[])
+            counterattack(d, m, u, &kind, &[&building, e], &[], None)
         };
         assert_eq!(choose(&attacker, &enemy, &data, &map), Some(3));
         assert_eq!(choose(&attacker, &enemy, &data, &terrain(false)), None);

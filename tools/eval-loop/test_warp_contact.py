@@ -10,7 +10,15 @@ class ConstructionTests(unittest.TestCase):
             kinds = [w["kind"] for w in spec["front"]]
             self.assertNotIn(66, kinds)
             self.assertEqual(kinds.count(84), len(spec["warp"]))
-            self.assertEqual(74 in kinds, key == "guard")
+            self.assertEqual(
+                kinds.count(74),
+                2 if key == "twice" else int(key in ("near", "guard", "back")),
+            )
+            self.assertEqual(
+                kinds.count(48), 3 if key == "pack" else int(key == "marine")
+            )
+            if 74 in kinds or 48 in kinds:
+                self.assertEqual(spec["warp"], scenario("pair")["warp"])
         a, b = scenario("double")["warp"]
         self.assertEqual(a[0], b[0])
         self.assertNotEqual(a[1:], b[1:])

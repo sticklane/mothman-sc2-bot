@@ -812,18 +812,7 @@ pub fn home_hall(world: &World) -> Option<&Unit> {
         .min_by_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag))
 }
 
-/// A live grounded town hall, including a foundation under construction.
-pub fn town_hall(unit: &Unit, world: &World) -> bool {
-    matches!(unit.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-        && unit.tag != 0
-        && unit.health.is_finite()
-        && unit.health > 0.
-        && !unit.hallucination
-        && !unit.flying
-        && unit.x.is_finite()
-        && unit.y.is_finite()
-        && !world.dead_units.contains(&unit.tag)
-}
+pub use crate::perception::town_hall;
 
 fn distance(point: (f32, f32), unit: &Unit) -> f32 {
     (point.0 - unit.x).hypot(point.1 - unit.y)
