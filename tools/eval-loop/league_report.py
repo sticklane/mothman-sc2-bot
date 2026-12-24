@@ -79,6 +79,7 @@ def extract(directory, index):
             "start_loop",
             "end_loop",
             "runby_window",
+            "concurrent",
             "enemy_workers_killed",
             "enemy_minerals_gathered",
             "minerals_gathered",
@@ -276,11 +277,27 @@ def write_csv(path, rows, cols):
     temp.replace(path)
 
 
+FRONT_FIELDS = [
+    "result",
+    "reason",
+    "orders",
+    "local_orders",
+    "first_order",
+    "first_damage",
+    "end_loop",
+    "ours_alive",
+    "enemy_alive",
+    "ours_on_site",
+    "enemy_on_site",
+]
+
+
 def report(roots, out, index, version):
     stats = defaultdict(Counter)
     pairs = []
     economy = []
     raids = []
+    fronts = []
     actions = []
     later = []
     seen = Counter()
@@ -316,7 +333,20 @@ def report(roots, out, index, version):
                     tally["matched"] += any(p["games"] >= 3 for p in w["peers"])
                 if status(row) in ("incomplete", "unscored"):
                     tally["failed"] += 1
-                if status(row) == "no accepted orders":
+                for site, fight in enumerate(
+                    (row.get("concurrent") or {}).get("fights", [])
+                ):
+                    fronts.append(
+                        {
+                            "id": item["id"],
+                            "bot": name,
+                            "site": site,
+                            "status": status(row),
+                            **{key: fight.get(key) for key in FRONT_FIELDS},
+                            "directory": str(directory),
+                        }
+                    )
+                if status(row) in ("no accepted orders", "no army orders"):
                     tally["passive"] += 1
                 if window := row.get("runby_window"):
                     raids.append(
@@ -402,6 +432,11 @@ def report(roots, out, index, version):
                     }
                 )
     write_csv(
+        out / "fronts.csv",
+        fronts,
+        "id bot site status " + " ".join(FRONT_FIELDS) + " directory",
+    )
+    write_csv(
         out / "runbys.csv",
         raids,
         "bot id map status end_reason elapsed complete owner_loop limit workers_killed workers_cleared_at "
@@ -438,9 +473,11 @@ def report(roots, out, index, version):
         "",
         "Each row compares a bot with Mothman against the same scripted opponent. Better and worse count changes in the drill verdict. The same seed and spawn can still give different unit positions.",
         "",
+        "Passive includes games without accepted orders and fixed combat drills where no starting army received an order. See fronts.csv for local commands, survivors and whether the site was conceded.",
+        "",
         "Pro windows count complete local decisions with at least three aligned games on one patch. orders.csv compares the same opening front and pro examples. The ungraded later-review.csv matches the same front, tick and pro examples, but positions can be missing and the battles can diverge. Closer and farther count differing opening actions that agree with or diverge from a pro majority, excluding ties. They do not establish optimal play. For attack_order, pro_shared_attack_only counts the games in pro_seen where every counted attack also selected units outside this group. Blanks indicate other actions or unavailable selection data.",
         "",
-        "| Bot | Finished / scheduled | Failed | No accepted orders | Paired | Better | Same | Worse | Pro windows / complete | Closer / farther |",
+        "| Bot | Finished / scheduled | Failed | Passive | Paired | Better | Same | Worse | Pro windows / complete | Closer / farther |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, c in sorted(stats.items()):

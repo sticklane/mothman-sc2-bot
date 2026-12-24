@@ -297,11 +297,21 @@ class LeagueTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             specs = self.arena.load_scenarios(str(path))
         cases = {case.id: case for case in specs}
-        self.assertEqual(len(cases), 32)
+        self.assertEqual(len(cases), 38)
+        runs = {r["id"]: r for r in fixtures(data, [])}
         for key, counts in (("edge", [3, 2]), ("mass", [5, 4]), ("nest", [7, 6])):
             line = cases[f"sc2-real-zvz-waves-{key}line"]
             rear = cases[f"sc2-real-zvz-waves-{key}rear"]
             transfer = cases[f"sc2-real-pvz-waves-pro{key}rear"]
+            home = cases[f"sc2-real-zvz-waves-{key}home"]
+            bare = cases[f"sc2-real-zvz-waves-{key}bare"]
+            self.assertEqual(runs[home.id]["seed"], runs[bare.id]["seed"])
+            self.assertNotEqual(runs[home.id]["case"], runs[bare.id]["case"])
+            self.assertTrue(home.home_workers)
+            self.assertFalse(bare.home_workers)
+            self.assertFalse(home.allow_macro)
+            self.assertEqual(home.fights, bare.fights)
+            self.assertEqual(home.fights[0][1:], (line.p1_units, line.p2_units))
             self.assertEqual(transfer.p2_units, rear.p2_units)
             self.assertEqual(transfer.our_race, "Protoss")
             self.assertEqual(list(transfer.p1_units[1]), ["zealot", 7, -19.0, 2.5])
@@ -397,6 +407,22 @@ class LeagueTest(unittest.TestCase):
             self.assertNotEqual(comparable(game(**changes), game()), "paired")
         self.assertEqual(verdict(game()), "win")
         self.assertEqual(verdict(game(end_reason="early_match_end")), "")
+
+    def test_mining_commands_do_not_prove_army_control(self):
+        fight = {"orders": 0, "starting_tags": [[31], [17]]}
+
+        def sample(*fronts, valid=True):
+            return game(concurrent={"valid": valid, "fights": fronts})
+
+        passive = sample(fight)
+        self.assertEqual(verdict(passive), "win")
+        self.assertEqual(comparable(game(), passive), "no army orders")
+        self.assertEqual(comparable(game(), sample(fight, valid=False)), "incomplete")
+        active = sample(fight, fight | {"orders": 1})
+        self.assertEqual(comparable(active, active), "paired")
+        self.assertEqual(
+            comparable(game(), sample(fight | {"starting_tags": [[], [17]]})), "paired"
+        )
 
     def test_later_orders_are_separate(self):
         opts = {"phase": "later", "tick": 480, "complete": False, "observed": True}

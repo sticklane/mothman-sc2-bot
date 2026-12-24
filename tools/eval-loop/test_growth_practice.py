@@ -1,6 +1,35 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from growth_practice import opening_orders, worker_orders
+from growth_practice import capture, check_profile, opening_orders, worker_orders
+
+
+class StandardProfileTest(unittest.TestCase):
+    def test_departure_and_tech_are_independent(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch("growth_practice.run_match", return_value={}) as run,
+        ):
+            root = Path(directory)
+            (root / "AcropolisAIE_v4.SC2Map").touch()
+            for race in "ZPT":
+                case = {"mu": race + "vT", "map": "AcropolisAIE", "id": 1}
+                capture(root / "matchplay", root, root, case)
+                flags = run.call_args.kwargs
+                self.assertTrue(flags["wait_for_support"])
+                self.assertEqual(flags["support_tech"], race != "Z")
+                report = {"race": run.call_args.args[2], "wait_for_support": True}
+                if flags["support_tech"]:
+                    report["support_tech"] = {}
+                check_profile(report)
+                with self.assertRaisesRegex(ValueError, "standard profile"):
+                    check_profile(report | {"wait_for_support": False})
+            with self.assertRaisesRegex(ValueError, "standard profile"):
+                check_profile(
+                    {"race": "Zerg", "wait_for_support": True, "support_tech": {}}
+                )
 
 
 class WorkerOrdersTest(unittest.TestCase):

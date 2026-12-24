@@ -50,7 +50,7 @@ def capture(binary, root, maps, case):
         gas=True,
         expand=True,
         support_tech=support,
-        wait_for_support=support,
+        wait_for_support=True,
         study_from=4,
         replay=root / (mu + ".SC2Replay"),
     )
@@ -181,9 +181,21 @@ def summarize(h):
         "peak_gas_rate": measure(Path(h["replay_path"]), side)["peak_rate"],
         "end": h["end_tick"],
         "result": h["result"],
+        "wait_for_support": h.get("wait_for_support", False),
+        "support_tech": h.get("support_tech") is not None,
         "binary": h["binary_sha256"],
         "replay": h["replay_sha256"],
     }
+
+
+def check_profile(report):
+    # Zerg waits for a ranged partner without using the support tech path.
+    if not report.get("wait_for_support") or (
+        report.get("support_tech") is not None
+    ) != (report["race"] != "Zerg"):
+        raise ValueError(
+            "opening settings differ from standard profile, use a fresh output directory"
+        )
 
 
 def check_pair(a, b):
@@ -254,6 +266,8 @@ def main():
             if a.binary and not (a.resume and (root / name).is_file())
             else json.loads((root / name).read_bytes())
         )
+        if a.binary:
+            check_profile(h)
         if a.binary and sha256(a.binary) != h["binary_sha256"]:
             raise ValueError("inconsistent binary")
         if (h["seed"], h["race"], h["opponent"], h["loop_limit"]) != (

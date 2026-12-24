@@ -11,7 +11,7 @@ from expansion_review import HALL, tracker_index
 from native_match import resolve_map, run_match
 
 
-def run(binary_dir, output, arena, race, seed, raid, *, opponent=None, wait=False):
+def run(binary_dir, output, arena, race, seed, raid, *, opponent=None, wait=True):
     support = race != "Zerg"
     waves = None
     if raid:
@@ -181,7 +181,12 @@ if __name__ == "__main__":
             )
             parser.add_argument("--race", choices=tuple(HALL), required=True)
             parser.add_argument("--opponent", choices=tuple(HALL))
-            parser.add_argument("--wait-for-support", action="store_true")
+            parser.add_argument(
+                "--wait-for-support",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="use --no-wait-for-support to reproduce legacy Zerg drills",
+            )
             parser.add_argument("--seed", type=int, required=True)
             parser.add_argument("--raid", action="store_true")
     args = cli.parse_args()

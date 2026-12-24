@@ -16,6 +16,7 @@ CASES = {
     "late": (6200, 2, 143, 84),
     "both": (5980, 1, 140, 83),
     "natural": (5980, 1, 60, 139),
+    "reblocked": (6008, 1, 143, 86),
 }
 
 
@@ -37,19 +38,27 @@ def scenario(key):
     waves = [lings(*CASES[key])]
     if key in ("both", "natural"):
         waves.append(lings(5972, 4, 143.5, 53.5))
+    if key == "reblocked":
+        waves.append(lings(6388, 1, 143, 86))
     return waves
 
 
 def measure(game, frames, errors):
     attempts = []
+    other_orders = []
     escorts = []
     for frame in frames:
         for c in frame["commands"]:
-            if c["code"] != 1 or not c.get("point") or dist(c["point"], SITE) > 1:
+            if c["code"] != 1 or not c.get("point"):
                 continue
+            at_site = dist(c["point"], SITE) <= 1
             if c["ability"] == 318:
-                attempts.append([frame["tick"], c["tags"][0]])
-            if c["source"] == 2 and c["ability"] == 23:
+                order = [frame["tick"], c["tags"][0]]
+                if at_site:
+                    attempts.append(order)
+                else:
+                    other_orders.append([*order, *c["point"]])
+            if at_site and c["source"] == 2 and c["ability"] == 23:
                 escorts.append([frame["tick"], c["tags"]])
     if not attempts:
         raise ValueError("third base never attempted at the expected site")
@@ -65,7 +74,16 @@ def measure(game, frames, errors):
         "starts": [
             t
             for t, side, k, x, y, *_ in game["buildings"]
-            if side == 1 and k == "CommandCenter" and dist((x, y), SITE) < 1
+            if side == 1 and k == "CommandCenter" and dist((x, y), SITE) <= 1
+        ],
+        "other_orders_after_attempt": [r for r in other_orders if r[0] > attempts[0][0]],
+        "other_starts_after_attempt": [
+            [t, x, y]
+            for t, side, k, x, y, *_ in game["buildings"]
+            if side == 1
+            and k == "CommandCenter"
+            and t > attempts[0][0]
+            and dist((x, y), SITE) > 1
         ],
         "hp_at_end": round(halls[0][5]) if halls else None,
         "site_losses": [

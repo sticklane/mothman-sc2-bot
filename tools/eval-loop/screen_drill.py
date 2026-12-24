@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -101,7 +102,80 @@ class Drill:
     cases: tuple[str, ...]
     waves: Callable[[str], list[dict]]
     support: bool
+    wait_for_support: bool = True
 
+
+def _wave(drill, tick, ally, kind, count, x, y):
+    return {
+        "tick": tick,
+        "ally": ally,
+        "kind": kind,
+        "count": count,
+        "dx": x - drill.home[0] - 0.5,
+        "dy": y - drill.home[1] - 0.5,
+    }
+
+
+def ambush(key):
+    """Vary support arrival and the second line of defenders in ZvZ seed 5229046."""
+    if key not in AMBUSH.cases:
+        raise ValueError("unknown ambush case")
+    waves = []
+    waves.append(_wave(AMBUSH, 240, True, 110, 4, 113, 131))
+    waves.append(_wave(AMBUSH, 272, False, 110, 1, 122, 137))
+    if key != "lone":
+        waves.append(_wave(AMBUSH, 288, False, 110, 2, 124, 136))
+        waves.append(_wave(AMBUSH, 292, False, 107, 2, 126, 136))
+        waves.append(
+            _wave(AMBUSH, 300, False, 105, 10 if key == "pursuit" else 2, 125, 135)
+        )
+    if key != "alone":
+        x, y = {"near": (108, 129), "middle": (90, 110)}.get(key, (65, 70))
+        waves.append(_wave(AMBUSH, 272, True, 105, 27, x, y))
+    return waves
+
+
+def ramp(key):
+    """Recreate the scattered approach to the north base in AI Arena 5230727."""
+    if key not in RAMP.cases:
+        raise ValueError("unknown ramp case")
+    waves = []
+    waves.append(_wave(RAMP, 240, True, 110, 1, 116, 154))
+    waves.append(_wave(RAMP, 240, True, 105, 6, 121, 148))
+    for x, y, count in ((100, 149, 1), (84, 129, 1), (84, 109, 1), (84, 88, 3)):
+        waves.append(_wave(RAMP, 240, True, 110, count, x, y))
+    waves.append(_wave(RAMP, 240, False, 110, 3 if key == "thin" else 12, 122, 155))
+    if key != "thin":
+        waves.append(_wave(RAMP, 760, False, 110, 3, 123, 155))
+    return waves
+
+
+RAMP = Drill(
+    "TorchesAIE_v4.SC2Map",
+    5230727,
+    "Zerg",
+    "Zerg",
+    (124, 48),
+    240,
+    1488,
+    ("ramp", "thin"),
+    ramp,
+    support=False,
+)
+
+
+AMBUSH = Drill(
+    "UltraloveAIE_v2.SC2Map",
+    5229046,
+    "Zerg",
+    "Zerg",
+    (42, 46),
+    240,
+    1264,
+    ("late", "near", "middle", "pursuit", "alone", "lone"),
+    ambush,
+    support=False,
+)
 
 COVER = Drill(
     LEVEL, 5227978, "Terran", "Protoss", (141, 137), START, END, CASES, scenario, True
@@ -116,7 +190,8 @@ ASSAULT = Drill(
     960,
     ("pair", "thin", "mass", "screen", "near", "far", "one"),
     approach,
-    False,
+    support=False,
+    wait_for_support=False,
 )
 BUILDER = Drill(
     "AcropolisAIE.SC2Map",
@@ -138,6 +213,7 @@ NAMES = {
     74: "Stalker",
     73: "Zealot",
     105: "Zergling",
+    107: "Hydralisk",
     110: "Roach",
 }
 
@@ -165,6 +241,32 @@ def check_positions(game, drill, key):
             remaining.pop(index)
 
 
+def support_contact(observations, losses):
+    """Compare the first Roach loss with the first nearby Zergling observation."""
+    # Use proximity to the mobile defense as a proxy for arrival. A nearby
+    # Zergling can still be on the other side of an obstacle or out of reach.
+    arrival = None
+    for frame in observations:
+        units = frame.get("units", ())
+        defenders = [u[3:5] for u in units if u[1] and u[2] in (105, 107, 110)]
+        if any(
+            math.dist(u[3:5], pos) <= 8
+            for u in units
+            if not u[1] and u[2] == 105
+            for pos in defenders
+        ):
+            arrival = frame["tick"]
+            break
+    deaths = [t for t, side, kind, *_ in losses if side == 1 and kind == "Roach"]
+    return {
+        "first_roach_loss": min(deaths, default=None),
+        "first_ling_near_defenders": arrival,
+        "roach_losses_before_support": sum(t < arrival for t in deaths)
+        if arrival is not None
+        else None,
+    }
+
+
 def review(h, key, binary, level, drill=COVER):
     construction = drill.waves is builder_drill.scenario
     errors = h["stats"]["delayed_errors"]
@@ -181,7 +283,7 @@ def review(h, key, binary, level, drill=COVER):
         or h["race"] != drill.race
         or h["opponent"] != drill.opponent
         or bool(h.get("support_tech")) != drill.support
-        or bool(h.get("wait_for_support")) != drill.support
+        or bool(h.get("wait_for_support")) != drill.wait_for_support
         or h["stats"]["rejected"]
         or (errors and not (construction and set(errors) == {builder_drill.BLOCKED}))
     ):
@@ -190,6 +292,8 @@ def review(h, key, binary, level, drill=COVER):
     check_positions(game, drill, key)
     scores = {name: score(game["kills"], i) for i, name in [(1, "us"), (2, "them")]}
     scores["march_restarts"] = list(march_restarts(h["study"]["frames"]))
+    if drill.waves is ambush:
+        scores["contact"] = support_contact(h["study"]["frames"], game["kills"])
     if construction:
         scores["construction"] = builder_drill.measure(game, frames(h), errors)
     return scores
@@ -203,15 +307,19 @@ def main():
     p.add_argument("after", type=Path)
     p.add_argument("--review", action="store_true")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--builder", action="store_true", help="Protect the third base on Acropolis"
-    )
-    mode.add_argument(
-        "--assault", action="store_true", help="Approach hostile tanks on Ley Lines"
-    )
+    p.set_defaults(suite=COVER)
+    for option, drill, help_text in (
+        ("--builder", BUILDER, "Protect the third base on Acropolis"),
+        ("--assault", ASSAULT, "Approach hostile tanks on Ley Lines"),
+        ("--ramp", RAMP, "Approach the north base on Torches"),
+        ("--ambush", AMBUSH, "Reinforce a fight on Ultralove"),
+    ):
+        mode.add_argument(
+            option, dest="suite", action="store_const", const=drill, help=help_text
+        )
     p.add_argument("--cases", nargs="+")
     args = p.parse_args()
-    suite = BUILDER if args.builder else ASSAULT if args.assault else COVER
+    suite = args.suite
     args.cases = args.cases or suite.cases
     if set(args.cases) - set(suite.cases):
         p.error("choose cases from " + ", ".join(suite.cases))
@@ -223,7 +331,9 @@ def main():
         root.mkdir(parents=True, exist_ok=False)
 
     def run(key):
-        drill = replace(suite, seed=builder_drill.seed(key)) if args.builder else suite
+        drill = (
+            replace(suite, seed=builder_drill.seed(key)) if suite is BUILDER else suite
+        )
         rows = {}
         arms = []
         for name, binary in [("before", args.before), ("after", args.after)]:
@@ -243,7 +353,7 @@ def main():
                     gas=True,
                     expand=True,
                     support_tech=drill.support,
-                    wait_for_support=drill.support,
+                    wait_for_support=drill.wait_for_support,
                     study_from=4,
                     waves=drill.waves(key),
                     replay=path.with_suffix(".SC2Replay"),

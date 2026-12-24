@@ -48,10 +48,23 @@ def displaced_start(row, plan):
     return False
 
 
+def combat_sites(row):
+    """Only compare active control when a starting fighter received an order."""
+    data = row.get("concurrent") or {}
+    return [
+        f
+        for f in data.get("fights", ())
+        if f.get("starting_tags")
+        and f["starting_tags"][0]
+        and (f.get("source") or {}).get("objective") != "protect_workers"
+    ]
+
+
 def status(row):
     if (
         row["end_reason"] in ("early_match_end", "error")
         or row["win_type"] == "invalid_setup"
+        or (row.get("concurrent") or {}).get("valid") is False
         or (
             row.get("runby_window") is not None
             and not row["runby_window"].get("complete")
@@ -67,6 +80,9 @@ def status(row):
         return "extra production"
     if not sum((row["p1_ability_accepted"] or {}).values()):
         return "no accepted orders"
+    sites = combat_sites(row)
+    if sites and all(f.get("orders") == 0 for f in sites) and not row["allow_macro"]:
+        return "no army orders"
     return "played"
 
 

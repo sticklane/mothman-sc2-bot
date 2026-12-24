@@ -4460,6 +4460,12 @@ python3 -B tools/eval-loop/growth_practice.py "$OUT/windows.json" "$OUT/test" --
 python3 -B tools/eval-loop/growth_report.py "$LAB/report.html" "$OUT" --pair "Worker production" "$OUT/test"
 ```
 
+The standard Zerg profile waits for ranged support even though its separate
+support technology option is off. Earlier growth practice captures omitted
+that wait. Start a new Zerg baseline before comparing gameplay changes.
+Rescoring an existing run without a binary still reports its recorded options.
+Use growth_drill.py with --no-wait-for-support to reproduce the earlier Zerg setting.
+
 Set BASELINE and CANDIDATE to frozen matchplay executables before running the
 drills. Both arms use the same map, race pair, source game ID as seed, built-in
 difficulty and eight-minute cutoff. The opponent selects its own build. These
@@ -4661,3 +4667,59 @@ The unit can move elsewhere or receive new commands during follow-up.
 Break down results by replay, matchup, actor type and group size. One order
 can have many recipients and one battle can affect multiple orders. Check
 what the group gained in exchange before treating casualties as a mistake.
+
+### Is the controller actually directing the fight?
+
+Generate the opponent catalog with `python3 -B tools/eval-loop/opponent_drills.py "$OUT/cases.json"`.
+The six ZvZ cases ending in home or bare use the same combat roster as
+the corresponding line case. Compare home and bare in the same seed group.
+The home version adds eight mining Drones at the main. Extra production
+stays off. Verify the site, positions and mining_line in each capture.
+Compare local results at resolution, since the home economy can continue
+after the fight ends.
+
+This control matters for 12PoolBot. Its downloaded micro routine needs
+both workers and enemy units to run its combat simulation. Without workers
+idle fighters can get scouting attack moves. In another controller, a
+worker command was enough to make a completely passive army look active.
+The league keeps the outcome for these runs and excludes passive controllers
+from active comparisons. Check fronts.csv for accepted orders to the starting
+group, local orders, first damage, survivors and reason. Conceding a site
+can leave the whole army alive. An army with no orders can still win through
+automatic targeting. Use those runs as controls and keep the recorded result.
+
+### Can support arrive before the first casualty?
+
+Use separate fresh output directories for each suite. Use the siege binary
+built alongside each matchplay candidate. Append `--review` to check archived
+captures against both binaries and the map without running SC2 again.
+
+```sh
+export PYTHONPATH="$A/pylibs:tools:tools/eval-loop"
+python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ambush" "$BASE_SIEGE" "$TEST_SIEGE" --ambush
+python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ramp" "$BASE_SIEGE" "$TEST_SIEGE" --ramp
+```
+
+Ultralove recreates the order of sightings in the second ZvZ practice
+opening. Vary the distance of 27 Zerglings from four Roaches, add pursuers,
+remove support or leave one defender. Arrival means the first observation
+within eight tiles of a mobile defender. It does not prove weapon contact
+or an open path. Missing arrival leaves the loss count before support
+unknown. Inspect casualties and damage to the opposing economy together.
+
+Torches approximates the approach in AI Arena game 5230727. The scattered
+attackers are the same in both cases. The thin defense has three Roaches.
+The full defense has twelve with three arriving later. Verify the south
+spawn and compare both outcomes before changing how units regroup. These
+drills omit the rest of the ladder economy and earlier orders.
+
+### Does a blocked expansion recover on the next attempt?
+
+Run the builder suite with `--builder --cases blocked reblocked`. On
+Acropolis the first Zergling appears at loop 6008. The second case adds
+a Zergling on the same site at 6388, just before the control foundation
+starts. Both use the same seed. Verify placement errors, builder tags,
+escort orders and tracker starts. A second arrival does not guarantee
+a second rejection. Keep unrelated new Command Center orders separate
+from starts. This comparison requires an initial attempt at the original
+site and cannot evaluate a plan that chose a different site from the outset.

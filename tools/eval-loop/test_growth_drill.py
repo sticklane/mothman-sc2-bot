@@ -23,7 +23,6 @@ class GrowthReview(unittest.TestCase):
                 8,
                 True,
                 opponent="Terran",
-                wait=True,
             )
             self.assertEqual(play.call_args.args[2], "Zerg")
             self.assertEqual(play.call_args.args[5], "Terran")

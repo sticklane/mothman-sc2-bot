@@ -141,7 +141,37 @@ def catalog(source=SOURCE):
             description="Can melee join the first ranged fight?",
         )
         cases.append(transfer)
-    return {"schema_version": 3, "parents": parents, "scenarios": cases}
+    # Some controllers use the worker line as a retreat destination. Keep
+    # the arena site selector identical in the workerless comparison.
+    seed_groups = {}
+    for original in list(cases):
+        if not original["id"].startswith("sc2-real-zvz-waves-") or not original[
+            "id"
+        ].endswith("line"):
+            continue
+        for home in (True, False):
+            row = deepcopy(original)
+            key = original["id"].removesuffix("line") + ("home" if home else "bare")
+            row.update(
+                id=key,
+                home_workers=home,
+                fights=[
+                    {
+                        "source": {"drill_id": original["id"]},
+                        "p1_units": row.pop("p1_units"),
+                        "p2_units": row.pop("p2_units"),
+                    }
+                ],
+            )
+            cases.append(row)
+            parents[key] = original["id"]
+            seed_groups[key] = original["id"]
+    return {
+        "schema_version": 3,
+        "parents": parents,
+        "seed_groups": seed_groups,
+        "scenarios": cases,
+    }
 
 
 if __name__ == "__main__":

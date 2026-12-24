@@ -48,11 +48,13 @@ def fixtures(catalog, roster):
         if Path(field).name != field or not field.endswith(".SC2Map"):
             raise ValueError(field)
         code = hashlib.sha256(key.encode()).hexdigest()
+        # Share only the spawn seed. Keep separate run directories and IDs.
+        group = catalog.get("seed_groups", {}).get(key, key)
         bots = [b["name"] for b in roster if b["race"] in ("R", row["our_race"][0])]
         yield {
             "id": key,
             "case": code[:16],
-            "seed": int(code[:7], 16),
+            "seed": int(hashlib.sha256(group.encode()).hexdigest()[:7], 16),
             "map": field,
             "bots": [BASE, *bots],
             "race": row["our_race"],
