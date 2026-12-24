@@ -1160,6 +1160,49 @@ SC2 chooses the actual path. A cliff or a moving attacker can still make
 that route unsafe. The worker keeps mining if no such refuge is available
 unless another defense applies.
 
+### Keep mining through an Oracle raid
+
+In the local Persephone game with replay hash starting edfcaed1, our
+Stalker was at (93,97) at loop 4800. Thssprtssbt's Oracle killed the
+first Probe at loop 4927. It was at (34,149) by loop 5040. The game
+had a forward Robotics Facility and a Shield Battery at home. The
+drill keeps the Stalker position, map, side and mineral line. It uses
+the starting economy, omits those buildings and accelerates the attack.
+
+Use the frozen matchplay and raider binaries described above. Each
+invocation needs a new output directory. Use the same guest for both.
+
+```bash
+for build in control candidate; do
+  python3 -B tools/eval-loop/beam_defense.py "$ARENA" "$RUN/$build" \
+    "$RUN/raider" "$RUN/beam-$build" forward --rush
+done
+```
+
+Try `home` and `ramp` to move the Stalker. The `four` case starts a
+group near the Nexus based on four Stalkers observed at loop 6000
+in SKillous's Alcyone game aedd9746. They are free to leave before
+the attack, so check their orders too. Use `marines` for a distant
+Marine group or `probes`, `scvs` and `drones` to remove support. Add
+`--flank` to approach from the side. Omit `--rush` for the standard
+build goal. Add `--shadow "$RUN/control"` on the candidate to locate
+the first different request on identical observations.
+
+The guest confirms Pulsar Beam from its buff before issuing one
+attack-move. It uses SC2's targeting and starting energy. The live
+opponent can choose targets and bring more energy. SC2 can report
+zero weapon range for an active beam. The controller uses the visible
+buff and the beam range from the game constants. Miners can move away
+while carrying cargo. Idle workers skip routes through the beam until
+the route clears. The pathing check covers the destination and tests
+straight segments against visible threats. SC2 chooses the actual path.
+
+Review workers lost, total minerals collected, workers assigned by
+loop and charged events together. Move counts cover workers with an
+observed order target before the attack. A worker assigned to a patch
+can still be on the way back to it. Compare several starts because
+the multiplayer seed varies.
+
 ### Approach a screened Siege Tank
 
 These Acropolis drills use the Tank, screening Marine and two approaching

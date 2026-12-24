@@ -254,6 +254,24 @@ def validate(
 def validate_front_evidence(evidence, front, *, advance=False):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
+    oracles = sum(wave["count"] for wave in defenders if wave["kind"] == 495)
+    beams = evidence.get("beam_confirmed", {}) if isinstance(evidence, dict) else {}
+    if (
+        not isinstance(beams, dict)
+        or len(beams) != oracles
+        or (oracles and not advance)
+        or any(
+            not isinstance(tag, str)
+            or not tag.isascii()
+            or not tag.isdecimal()
+            or tag.startswith("0")
+            or type(tick) is not int
+            or tick <= 0
+            or tick % 4
+            for tag, tick in beams.items()
+        )
+    ):
+        raise ValueError("missing Oracle beam confirmation")
     total = sum(wave["count"] for wave in front)
     if (
         not isinstance(evidence, dict)
@@ -366,9 +384,10 @@ def run_duel(
             raid is not None
             and (
                 guest_binary is None
-                or guest_race not in ("Terran", "Zerg")
+                or guest_race not in ("Terran", "Zerg", "Protoss")
+                or host_twelve_pool
                 or host_race == "Random"
-                or (host_race == "Zerg" and guest_race != "Zerg")
+                or (host_race == "Zerg" and guest_race == "Terran")
                 or study_from != 4
                 or not gas
                 or not expand
@@ -382,7 +401,7 @@ def run_duel(
             host_rush_goal
             and (
                 raid is None
-                or guest_race != "Zerg"
+                or guest_race not in ("Zerg", "Protoss")
                 or host_twelve_pool
                 or guard_expansion
             )
@@ -476,7 +495,7 @@ def run_duel(
     else:
         guest_mount = []
         guest_command = "/matchplay"
-    front_drill = raid is not None and guest_race == "Zerg"
+    front_drill = raid is not None and guest_race in ("Zerg", "Protoss")
     zone_drill = raid is not None and guest_race == "Terran" and host_race == "Terran"
     if raid is not None:
         raid = Path(raid).resolve()
@@ -496,6 +515,7 @@ def run_duel(
         zone = spec.get("zone")
         front = spec.get("front")
         if front_drill:
+            air_raid = guest_race == "Protoss"
             if (
                 type(spec.get("advance", False)) is not bool
                 or "zone" in spec
@@ -511,6 +531,8 @@ def run_duel(
                     or type(wave.get("kind")) is not int
                     for wave in front
                 )
+                or air_raid != any(w["kind"] == 495 and not w["ally"] for w in front)
+                or (air_raid and not spec.get("advance"))
             ):
                 raise ValueError("invalid front drill specification")
         elif (

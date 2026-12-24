@@ -225,6 +225,17 @@ impl MineralSupport {
         guards: &[u64],
         pressure: &Pressure,
     ) -> Vec<Proposal> {
+        self.plan_with_map(world, data, guards, pressure, None)
+    }
+
+    pub fn plan_with_map(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        guards: &[u64],
+        pressure: &Pressure,
+        map: Option<&MapInfo>,
+    ) -> Vec<Proposal> {
         self.contact_proposals.clear();
         let melee = |u: &Unit| {
             !u.flying
@@ -237,19 +248,31 @@ impl MineralSupport {
         let mut out = Vec::new();
         let mut claimed = BTreeSet::new();
         if self.line_only
-            && world
-                .enemies
-                .values()
-                .any(|e| data.units.get(&e.kind).is_some_and(|k| k.ground_range > 2.))
+            && world.enemies.values().any(|e| {
+                data.units
+                    .get(&e.kind)
+                    .is_some_and(|k| ground_range(e, k) > 2.)
+            })
         {
+            let beam_map = map.filter(|_| crate::perception::visible_beams(world).next().is_some());
             for w in world
                 .allies
                 .values()
                 .filter(|u| crate::perception::worker(u))
             {
-                if !self.assignments.contains_key(&w.tag)
-                    && let Some(patch) =
-                        mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]))
+                if self.assignments.contains_key(&w.tag)
+                    || world.dead_units.contains(&w.tag)
+                    || w.lifted()
+                {
+                    continue;
+                }
+                if let Some(point) =
+                    beam_map.and_then(|m| mineral_escape::evade_beam(world, data, m, w))
+                {
+                    out.push(move_proposal(vec![w.tag], point));
+                    claimed.insert(w.tag);
+                } else if let Some(patch) =
+                    mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]))
                 {
                     out.push(harvest(w.tag, patch, Intent::Escape));
                     claimed.insert(w.tag);

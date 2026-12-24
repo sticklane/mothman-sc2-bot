@@ -1,9 +1,10 @@
-//! Scripted local guest for Reaper raids, Liberator drills and entrenched fronts.
+//! Scripted local guest for Reaper and Oracle raids, Liberator drills and entrenched fronts.
 #[path = "matchplay/ladder.rs"]
 mod ladder;
 
 use mothman::{
     actions::{Action, ActionAck, Target},
+    perception::{ORACLE, beam_active},
     transport::game::{LocalGame, MatchObservation, Spawn},
     world::{MapInfo, Unit, World},
 };
@@ -15,6 +16,7 @@ use std::{
     fs::File,
 };
 
+const PULSAR_BEAM: u32 = 2375;
 const REAPER: u32 = 49;
 const BURROWED_LURKER: u32 = 503;
 const ATTACK: u32 = 23;
@@ -119,7 +121,7 @@ impl Wave {
 fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
-        BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110
+        ORACLE | BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110
     )
 }
 
@@ -135,7 +137,13 @@ impl Raid {
             return Err("invalid raid anchors");
         }
         if let Some(front) = &self.front {
-            if race != "Zerg"
+            let air_raid = front.iter().any(|w| !w.ally && w.kind == ORACLE);
+            let required_race = if air_raid { "Protoss" } else { "Zerg" };
+            if race != required_race
+                || (air_raid && !self.advance)
+                || front
+                    .iter()
+                    .any(|w| !w.ally && w.kind == ORACLE && w.tick.saturating_add(8) >= limit)
                 || self.focus
                 || (self.advance
                     && (!front.iter().any(|w| !w.ally)
@@ -185,7 +193,17 @@ impl Raid {
     }
 
     fn validate_map(&self, map: &MapInfo, world: &World) -> Result<(), &'static str> {
-        let (hall, missing, extra) = if self.front.is_some() {
+        let (hall, missing, extra) = if self
+            .spawn_waves()
+            .iter()
+            .any(|w| !w.ally && w.kind == ORACLE)
+        {
+            (
+                59,
+                "guest lacks an initial Nexus",
+                "guest must start with one Nexus",
+            )
+        } else if self.front.is_some() {
             (
                 86,
                 "guest lacks an initial Hatchery",
@@ -273,6 +291,8 @@ struct Stats {
     sentries: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     zone_orders: Vec<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    beam_confirmed: BTreeMap<u64, u32>,
     focus: bool,
     spawned: u32,
     issued: usize,
@@ -287,7 +307,7 @@ struct Stats {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let opts = ladder::parse(&args)?;
-    if !matches!(opts.race.as_str(), "Terran" | "Zerg")
+    if !matches!(opts.race.as_str(), "Terran" | "Zerg" | "Protoss")
         || opts.host.is_some()
         || !opts.gas
         || opts.support_tech
@@ -341,6 +361,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut seen = BTreeSet::new();
     let mut dead = BTreeSet::new();
     let mut ordered = BTreeMap::new();
+    let mut toggled = BTreeSet::new();
     let (result, end_tick) = loop {
         let world = match game.observe_match()? {
             MatchObservation::Playing(world) => world,
@@ -496,6 +517,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             if actor.health <= 0. {
                 continue;
             }
+            // SC2 accepts a toggle before the weapon is active. Only issue the
+            // attack-move once the guest has observed the actual buff.
+            if actor.kind == ORACLE && !ordered.contains_key(&actor.tag) {
+                if toggled.insert(actor.tag) {
+                    actions.push(Action::UnitCommand {
+                        ability: PULSAR_BEAM,
+                        target: Target::None,
+                        tags: vec![actor.tag],
+                        queue: false,
+                    });
+                    continue;
+                }
+                if !beam_active(actor) {
+                    continue;
+                }
+                stats.beam_confirmed.insert(actor.tag, world.tick);
+            }
             let Some(target) = raid.target(actor, &world, reaper_range.unwrap_or_default()) else {
                 continue;
             };
@@ -595,6 +633,20 @@ mod tests {
         raid.waves[0].kind = 48;
         assert!(raid.validate(12, "Terran").is_err());
     }
+    #[test]
+    fn beam_needs_time_to_activate_before_the_attack() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[5.,6.],"natural":[8.,10.],"focus":false,"advance":true,"waves":[],
+            "front":[{"tick":4,"dx":2.,"dy":3.,"count":1,"kind":ORACLE,"ally":false}]
+        }))
+        .unwrap();
+        assert!(raid.validate(16, "Protoss").is_ok());
+        assert!(raid.validate(12, "Protoss").is_err());
+        assert!(raid.validate(16, "Zerg").is_err());
+        raid.advance = false;
+        assert!(raid.validate(16, "Protoss").is_err());
+    }
+
     #[test]
     fn validates_entrenched_front_and_resolves_spawn_owners() {
         let mut raid: Raid = serde_json::from_value(json!({

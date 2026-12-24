@@ -1,6 +1,7 @@
 //! Find a mineral-walk endpoint without claiming or changing the order.
 
-use super::{distance_sq, xy};
+use super::{MapInfo, Point, distance_sq, xy};
+use crate::perception::{clears, ground_range, visible_beams};
 use crate::world::{Unit, UnitData, World};
 
 use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, enemy_visible};
@@ -135,10 +136,56 @@ fn reach(world: &World, data: &UnitData, worker: &Unit, attacker: &Unit) -> Opti
     {
         return None;
     }
-    let range = data.units.get(&attacker.kind)?.ground_range;
+    let range = ground_range(attacker, data.units.get(&attacker.kind)?);
     (range.is_finite() && range > 0.0).then(|| {
         f64::from(range) + f64::from(attacker.radius.max(0.0)) + f64::from(worker.radius.max(0.0))
     })
+}
+
+/// Steer away from a sustained beam. Gather orders can leave a loaded
+/// worker returning cargo underneath the attacker. A Move interrupts it.
+pub(super) fn evade_beam(world: &World, data: &UnitData, map: &MapInfo, w: &Unit) -> Option<Point> {
+    let start = xy(w);
+    let (enemy, range) = visible_beams(world)
+        .filter_map(|u| reach(world, data, w, u).map(|r| (u, r)))
+        .filter(|(u, r)| distance_sq(start, xy(u)) <= r * r)
+        .min_by(|(a, _), (b, _)| super::by_distance(start, a, b))?;
+    let base = if w.orders.is_empty() {
+        world
+            .allies
+            .values()
+            .filter(|b| {
+                matches!(b.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+                    && alive(b)
+                    && !b.flying
+                    && b.progress >= 0.999
+                    && !world.dead_units.contains(&b.tag)
+                    && distance_sq(start, xy(b)) <= LOCAL_WORKER_RADIUS.powi(2)
+            })
+            .min_by(|a, b| super::by_distance(start, a, b))?
+    } else {
+        mining_base(world, w, None)?
+    };
+    let center = xy(enemy);
+    let heading = (start.1 - center.1).atan2(start.0 - center.0);
+    // Leave one second of worker movement beyond weapon reach. Stay in
+    // range of the mining controller so it can restore the worker's job.
+    let radius = range + f64::from(data.units.get(&w.kind)?.movement_speed);
+    [0., 1., -1., 2., -2., 3., -3., 4., -4.]
+        .into_iter()
+        .find_map(|step| {
+            let angle = heading + step * super::FRAC_PI_8;
+            let point = (
+                center.0 + radius * angle.cos(),
+                center.1 + radius * angle.sin(),
+            );
+            (distance_sq(xy(base), point) <= LOCAL_WORKER_RADIUS.powi(2)
+                && map.pathable(point.0 as f32, point.1 as f32)
+                && world.enemies.values().all(|u| {
+                    reach(world, data, w, u).is_none_or(|r| clears(start, point, xy(u), r))
+                }))
+            .then_some(point)
+        })
 }
 
 /// Miners exposed to concentrated ranged fire can mineral-walk to the
@@ -148,7 +195,7 @@ pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -
     // A distant fight must not trigger a base search for every worker.
     if !world.enemies.values().any(|u| {
         data.units.get(&u.kind).is_some_and(|k| {
-            k.ground_range > 2.
+            ground_range(u, k) > 2.
                 && super::in_reach(u, k, worker)
                 && alive(u)
                 && enemy_visible(world, u)
@@ -198,25 +245,6 @@ pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -
                 .then(a.tag.cmp(&b.tag))
         })
         .map(|p| p.tag)
-}
-
-fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
-    let range_squared = reach * reach;
-    if distance_sq(end, enemy) <= range_squared {
-        return false;
-    }
-    let dx = end.0 - start.0;
-    let dy = end.1 - start.1;
-    let toward_enemy = (enemy.0 - start.0) * dx + (enemy.1 - start.1) * dy;
-    if distance_sq(start, enemy) <= range_squared {
-        return toward_enemy <= 0.0;
-    }
-    let length_squared = dx * dx + dy * dy;
-    if length_squared == 0.0 {
-        return true;
-    }
-    let t = (toward_enemy / length_squared).clamp(0.0, 1.0);
-    distance_sq((start.0 + t * dx, start.1 + t * dy), enemy) > range_squared
 }
 
 fn alive(unit: &Unit) -> bool {

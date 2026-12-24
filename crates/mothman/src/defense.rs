@@ -18,8 +18,7 @@ use crate::world::{MapInfo, Order, Unit, UnitData, UnitType, World};
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_8;
 
-const ORACLE: u32 = 495;
-const ORACLE_WEAPON: u32 = 99;
+use crate::perception::{ORACLE, PULSAR_RANGE, beam_active, ground_range};
 const BEAM_ON: u32 = 2375;
 const BEAM_OFF: u32 = 2376;
 const MOVE: u32 = 16;
@@ -66,15 +65,9 @@ pub fn activate_beam(active: bool, funded: bool, reachable: bool, committed: boo
     !active && funded && reachable && !committed
 }
 
-// The Oracle's static weapon profile is present even when SC2 will
-// reject attack orders. Wait for the actual buff before assigning damage.
-fn oracle_needs_toggle(
-    unit: &Unit,
-    kind: &UnitType,
-    enemies: &[&Unit],
-    proposals: &mut Vec<Proposal>,
-) -> bool {
-    let active = unit.buffs.contains(&ORACLE_WEAPON);
+// Check potential range before activating. Only an observed beam can fire.
+fn oracle_needs_toggle(unit: &Unit, enemies: &[&Unit], proposals: &mut Vec<Proposal>) -> bool {
+    let active = beam_active(unit);
     let committed = !matches!(
         unit.orders.as_slice(),
         [] | [Order {
@@ -83,18 +76,19 @@ fn oracle_needs_toggle(
         }]
     );
     let ground = |e: &&Unit| !e.flying && e.health > 0. && targetable(e);
+    let reach = |e: &Unit| f64::from(PULSAR_RANGE + unit.radius + e.radius);
     let reachable = enemies
         .iter()
         .filter(|e| ground(e))
-        .any(|e| in_reach(unit, kind, e));
+        .any(|e| distance_sq(xy(unit), xy(e)) <= reach(e).powi(2));
     let ability = if activate_beam(active, unit.energy >= 25., reachable, committed) {
         BEAM_ON
     } else if active
         && !committed
-        && !enemies.iter().filter(|e| ground(e)).any(|e| {
-            let reach = f64::from(kind.ground_range + unit.radius + e.radius);
-            distance_sq(xy(unit), xy(e)) <= (reach + STRIDE).powi(2)
-        })
+        && !enemies
+            .iter()
+            .filter(|e| ground(e))
+            .any(|e| distance_sq(xy(unit), xy(e)) <= (reach(e) + STRIDE).powi(2))
     {
         BEAM_OFF
     } else {
@@ -176,7 +170,7 @@ pub(crate) fn plan_orders(
         if unit.health <= 0.0 || unit.hallucination || kind.structure || unit.lifted() {
             continue;
         }
-        if unit.kind == ORACLE && oracle_needs_toggle(unit, kind, &enemies, &mut proposals) {
+        if unit.kind == ORACLE && oracle_needs_toggle(unit, &enemies, &mut proposals) {
             continue;
         }
         // Count the observed group once, including members between shots.
@@ -846,7 +840,7 @@ fn focus<'a>(
             let armed = data
                 .units
                 .get(&enemy.kind)
-                .is_some_and(|kind| kind.ground_range > 0.0 || kind.air_range > 0.0);
+                .is_some_and(|kind| ground_range(enemy, kind) > 0.0 || kind.air_range > 0.0);
             let defer = !armed
                 && split_fire::volley(data, enemy, &ready)
                     .is_some_and(|v| defer_shot(armed, v.minimum_only, v.lethal.is_some()));
@@ -867,7 +861,11 @@ fn focus<'a>(
 }
 
 pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
-    let weapon = weapon_range(kind, enemy);
+    let weapon = if unit.kind == ORACLE && !enemy.flying {
+        ground_range(unit, kind)
+    } else {
+        weapon_range(kind, enemy)
+    };
     let reach = f64::from(weapon + unit.radius + enemy.radius);
     let distance = distance_sq(xy(unit), xy(enemy));
     // A deployed tank needs two clear tiles between the collision circles.
@@ -1604,15 +1602,97 @@ mod assault_tests {
     }
 
     #[test]
-    fn oracle_waits_for_beam_confirmation_and_preserves_casts() {
-        let (mut w, mut data) = reloading_pair();
+    fn escape_interrupts_cargo_but_preserves_builders_and_restores_mining() {
+        use crate::economy::{WorkerRace, idle_mining_orders};
+        use crate::engagement::Pressure;
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            y: 8.,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(ORACLE, UnitType::default());
         data.units.insert(
-            ORACLE,
+            84,
             UnitType {
-                ground_range: 4.,
+                movement_speed: 3.,
                 ..Default::default()
             },
         );
+        world.allies.insert(1, unit(1, 59, 8.));
+        world.neutral.insert(
+            2,
+            Unit {
+                mineral_contents: 1000,
+                ..unit(2, 341, 4.)
+            },
+        );
+        let mut miner = unit(3, 84, 6.);
+        miner.buffs.push(271);
+        miner.orders.push(Order {
+            ability: 299,
+            target: 1,
+            ..Default::default()
+        });
+        world.allies.insert(3, miner);
+        let mut oracle = unit(4, ORACLE, 4.);
+        oracle.flying = true;
+        world.enemies.insert(4, oracle);
+        let plan = |w: &World, passable| {
+            MineralSupport::line_defense().plan_with_map(
+                w,
+                &data,
+                &[],
+                &Pressure::default(),
+                Some(&terrain(passable)),
+            )
+        };
+        assert!(plan(&world, true).is_empty());
+        world
+            .enemies
+            .get_mut(&4)
+            .unwrap()
+            .buffs
+            .push(crate::perception::ORACLE_WEAPON);
+        let commands = plan(&world, true);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].order.ability, MOVE);
+        assert_eq!(commands[0].tags, [3]);
+        assert!(commands[0].order.point.unwrap().0 > 8.);
+        assert!(plan(&world, false).is_empty());
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Order::default());
+        assert!(plan(&world, true).is_empty());
+        world.allies.get_mut(&3).unwrap().orders = vec![Order {
+            ability: 881,
+            ..Default::default()
+        }];
+        assert!(plan(&world, true).is_empty());
+        let miner = world.allies.get_mut(&3).unwrap();
+        miner.orders.clear();
+        miner.buffs.clear();
+        miner.x = 11.;
+        let mining = |w: &World| idle_mining_orders(w, WorkerRace::Protoss, &Default::default());
+        assert!(mining(&world).is_empty());
+        assert!(plan(&world, true).is_empty());
+        world.enemies.get_mut(&4).unwrap().buffs.clear();
+        assert_eq!(mining(&world).len(), 1);
+    }
+
+    #[test]
+    fn oracle_waits_for_beam_confirmation_and_preserves_casts() {
+        let (mut w, mut data) = reloading_pair();
+        // SC2 reports no weapons for this unit even while it is firing.
+        data.units.insert(ORACLE, UnitType::default());
         let actor = w.allies.get_mut(&1).unwrap();
         actor.kind = ORACLE;
         actor.flying = true;
@@ -1635,7 +1715,7 @@ mod assault_tests {
         assert!(orders(&w).is_empty());
         let actor = w.allies.get_mut(&1).unwrap();
         actor.orders.clear();
-        actor.buffs.push(ORACLE_WEAPON);
+        actor.buffs.push(crate::perception::ORACLE_WEAPON);
         assert_eq!(orders(&w)[0].order.ability, ATTACK);
         for e in w.enemies.values_mut() {
             e.flying = true;

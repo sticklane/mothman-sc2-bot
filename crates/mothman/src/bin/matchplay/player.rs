@@ -540,7 +540,7 @@ pub fn play(
             });
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
-            for proposal in support.plan(&world, &data, &guards, &pressure) {
+            for proposal in support.plan_with_map(&world, &data, &guards, &pressure, Some(&map)) {
                 // The exchange estimate assumes the whole group can respond.
                 // Never split off a builder that the ledger has already reserved.
                 if slots
@@ -554,7 +554,12 @@ pub fn play(
                     intent: proposal.intent,
                     ability: proposal.order.ability,
                     tags: proposal.tags,
-                    target: Target::Unit(proposal.order.target),
+                    target: proposal
+                        .order
+                        .point
+                        .map_or(Target::Unit(proposal.order.target), |(x, y)| {
+                            Target::Point { x, y }
+                        }),
                     value: 1,
                     events: std::num::NonZeroU32::MIN,
                 });

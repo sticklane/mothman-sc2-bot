@@ -104,6 +104,7 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
     }
 
     workers.sort_unstable_by_key(|w| w.tag);
+    let beams: Vec<_> = crate::perception::visible_beams(world).collect();
     let mut actions = Vec::new();
     for worker in workers {
         if !worker.orders.is_empty() || excluded.contains(&worker.tag) {
@@ -112,10 +113,20 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         let Some((index, _)) = nearest_line(&lines, worker, LOCAL_WORKER_RADIUS) else {
             continue;
         };
+        // The worker may just have escaped a raid. Check both mining legs
+        // until the attacker loses its beam or leaves vision.
+        let safe = |patch: &Unit| {
+            beams.iter().all(|u| {
+                let r = f64::from(crate::perception::PULSAR_RANGE + u.radius + worker.radius);
+                let xy = |u: &Unit| (f64::from(u.x), f64::from(u.y));
+                crate::perception::clears(xy(worker), xy(patch), xy(u), r)
+                    && crate::perception::clears(xy(patch), xy(lines[index].base), xy(u), r)
+            })
+        };
         let selected_patch = lines[index]
             .patches
             .iter()
-            .filter(|p| loads[&p.unit.tag] < MAX_MINERS_PER_PATCH)
+            .filter(|p| loads[&p.unit.tag] < MAX_MINERS_PER_PATCH && safe(p.unit))
             .min_by(|a, b| {
                 loads[&a.unit.tag]
                     .cmp(&loads[&b.unit.tag])

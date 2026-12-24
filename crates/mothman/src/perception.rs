@@ -3,6 +3,57 @@
 use crate::world::{Unit, World};
 use std::collections::HashMap;
 
+pub const ORACLE: u32 = 495;
+pub const ORACLE_WEAPON: u32 = 99;
+// SC2 exposes Pulsar Beam as a buff, even on builds with no weapon
+// entry for the Oracle. The cast range matches lib/sc2-game-constants.rkt.
+pub const PULSAR_RANGE: f32 = 4.;
+
+pub fn beam_active(unit: &Unit) -> bool {
+    unit.kind == ORACLE && unit.buffs.contains(&ORACLE_WEAPON)
+}
+
+pub(crate) fn visible_beams(world: &World) -> impl Iterator<Item = &Unit> {
+    world.enemies.values().filter(|e| {
+        beam_active(e)
+            && e.health > 0.
+            && !e.hallucination
+            && !world.dead_units.contains(&e.tag)
+            && enemy_visible(world, e)
+    })
+}
+
+pub(crate) fn ground_range(unit: &Unit, kind: &crate::world::UnitType) -> f32 {
+    if unit.kind != ORACLE {
+        kind.ground_range
+    } else if beam_active(unit) {
+        PULSAR_RANGE
+    } else {
+        0.
+    }
+}
+
+/// A straight segment may leave a threat circle but must never enter one.
+pub(crate) fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
+    let distance_sq = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
+    let range_squared = reach * reach;
+    if distance_sq(end, enemy) <= range_squared {
+        return false;
+    }
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let toward_enemy = (enemy.0 - start.0) * dx + (enemy.1 - start.1) * dy;
+    if distance_sq(start, enemy) <= range_squared {
+        return toward_enemy <= 0.0;
+    }
+    let length_squared = dx * dx + dy * dy;
+    if length_squared == 0.0 {
+        return true;
+    }
+    let t = (toward_enemy / length_squared).clamp(0.0, 1.0);
+    distance_sq((start.0 + t * dx, start.1 + t * dy), enemy) > range_squared
+}
+
 /// A raw contact can outlive vision of its tile. Keep the sighting for
 /// threat estimates, but do not spend a direct attack on a known fog cell.
 /// Old captures without MapState still have the raw display-type check.
