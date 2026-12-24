@@ -45,7 +45,7 @@ def scenario(key):
     return spec
 
 
-def response(frames, guards):
+def response(frames, guards, center=SOUTH):
     """Follow original guards even when reinforcements arrive later."""
     start = frames[0]
     if start["tick"] != START:
@@ -53,7 +53,7 @@ def response(frames, guards):
     tags = {
         u[0]: u[2]
         for u in start["units"]
-        if not u[1] and u[2] in (73, 74) and math.dist(u[3:5], SOUTH) <= RADIUS
+        if not u[1] and u[2] in (73, 74) and math.dist(u[3:5], center) <= RADIUS
     }
     if Counter(tags.values()) != guards:
         raise ValueError("unexpected starting guards")
@@ -64,7 +64,7 @@ def response(frames, guards):
     peak = 0
     for frame in frames:
         seen = sum(
-            u[1] and u[2] in (48, 51) and math.dist(u[3:5], SOUTH) <= RADIUS
+            u[1] and u[2] in (48, 51) and math.dist(u[3:5], center) <= RADIUS
             for u in frame["units"]
         )
         peak = max(peak, seen)
@@ -79,7 +79,7 @@ def response(frames, guards):
             ):
                 continue
             selected = tags.keys() & set(cmd["tags"])
-            if math.dist(cmd["point"], SOUTH) > RADIUS:
+            if math.dist(cmd["point"], center) > RADIUS:
                 if contact is None:
                     outgoing.update(selected)
             elif contact is not None and selected & outgoing:

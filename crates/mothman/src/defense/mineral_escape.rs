@@ -266,10 +266,14 @@ fn ready_base(world: &World, u: &Unit) -> bool {
         && !world.dead_units.contains(&u.tag)
 }
 
+pub(super) const MIN_EVACUATION_GROUP: usize = 4;
+
 pub(super) struct Deadline {
     time: f32,
     // Melee contact only warrants a preemptive exit on the far side.
     front: Option<Point>,
+    // Completed refuges with a short route out of a threatened line.
+    early_exits: Vec<u64>,
 }
 
 impl Deadline {
@@ -286,12 +290,87 @@ impl Deadline {
     }
 }
 
+// The hall can outlast the route past it. Check whether concentrated fire
+// can reach a working miner within a second and kill it in another.
+fn line_exposed(world: &World, data: &UnitData, base: &Unit, shooters: &[&Unit]) -> bool {
+    // Use the same group size as Recall. Sparse lines still have individual
+    // escapes and the existing deadline when the base is about to fall.
+    let mut miners = 0;
+    let mut danger = false;
+    for w in world.allies.values() {
+        if !crate::perception::worker(w)
+            || distance_sq(xy(w), xy(base)) > MINERAL_RADIUS.powi(2)
+            || mining_base(world, w, None).is_none_or(|b| b.tag != base.tag)
+        {
+            continue;
+        }
+        miners += 1;
+        if !danger {
+            let close: Vec<_> = shooters
+                .iter()
+                .copied()
+                .filter(|e| {
+                    reach(world, data, w, e).is_some_and(|r| {
+                        let advance = f64::from(data.units[&e.kind].movement_speed);
+                        distance_sq(xy(e), xy(w)) <= (r + advance).powi(2)
+                    })
+                })
+                .collect();
+            danger = close.len() > 1
+                && crate::engagement::exposure(&close, &[w], data)
+                    .is_some_and(|(time, _)| time <= 1.);
+        }
+        if danger && miners >= MIN_EVACUATION_GROUP {
+            return true;
+        }
+    }
+    false
+}
+
+// A cliff between bases can send a mineral walk back through the raid.
+// Allow a bend of one hall diameter, so a narrow ramp can still connect
+// the lines. Start pads can include a blocked town hall footprint.
+fn connected(map: &MapInfo, from: &Unit, to: &Unit) -> bool {
+    let (x, y) = xy(from);
+    let (dx, dy) = (xy(to).0 - x, xy(to).1 - y);
+    let length = dx.hypot(dy);
+    let width = f64::from(from.radius + to.radius);
+    if !length.is_finite() || length <= width || !width.is_finite() || width <= 0. {
+        return false;
+    }
+    let start = (x.floor() as i32, y.floor() as i32);
+    let mut seen = std::collections::HashSet::from([start]);
+    let mut stack = vec![start];
+    while let Some((i, j)) = stack.pop() {
+        for pos in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+            if !seen.insert(pos) {
+                continue;
+            }
+            let next = (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5);
+            let (a, b) = (next.0 - x, next.1 - y);
+            if (a * dy - b * dx).abs() > width * length
+                || !(0.0..=length * length).contains(&(a * dx + b * dy))
+                || (a.hypot(b) > f64::from(from.radius)
+                    && !map.pathable(next.0 as f32, next.1 as f32))
+            {
+                continue;
+            }
+            if distance_sq(next, xy(to)) <= (f64::from(to.radius) + 1.).powi(2) {
+                return true;
+            }
+            stack.push(pos);
+        }
+    }
+    false
+}
+
 // Plan for the loss of a mining base while the workers still have a way
-// out. Estimate exposure once per base, not once per miner.
+// out. Estimate hall endurance and check routes once per base.
 pub(super) fn deadlines(
     world: &World,
     data: &UnitData,
     pressure: &crate::engagement::Pressure,
+    map: Option<&MapInfo>,
 ) -> BTreeMap<u64, Deadline> {
     let mut deadlines = BTreeMap::new();
     for base in world.allies.values().filter(|u| ready_base(world, u)) {
@@ -306,7 +385,28 @@ pub(super) fn deadlines(
         if shooters.len() > 1 {
             shooters.sort_unstable_by_key(|u| u.tag);
             if let Some((time, _)) = crate::engagement::exposure(&shooters, &[base], data) {
-                deadlines.insert(base.tag, Deadline { time, front: None });
+                let mut early_exits = Vec::new();
+                if let Some(map) = map
+                    && line_exposed(world, data, base, &shooters)
+                {
+                    for b in world
+                        .allies
+                        .values()
+                        .filter(|b| b.tag != base.tag && ready_base(world, b))
+                    {
+                        if connected(map, base, b) {
+                            early_exits.push(b.tag);
+                        }
+                    }
+                }
+                deadlines.insert(
+                    base.tag,
+                    Deadline {
+                        time,
+                        front: None,
+                        early_exits,
+                    },
+                );
             }
             continue;
         }
@@ -338,6 +438,7 @@ pub(super) fn deadlines(
                 Deadline {
                     time,
                     front: Some(front),
+                    early_exits: Vec::new(),
                 },
             );
         }
@@ -395,18 +496,24 @@ pub(super) fn refuge(
                 && safe(xy(u))
         })
         .flat_map(|u| {
-            world.neutral.values().filter(move |p| {
-                minerals(world, p) && distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2)
-            })
+            let early = deadline.is_some_and(|t| t.early_exits.contains(&u.tag));
+            world
+                .neutral
+                .values()
+                .filter(move |p| {
+                    minerals(world, p) && distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2)
+                })
+                .map(move |p| (p, early))
         })
-        .filter(|p| safe(xy(p)))
-        .min_by(|a, b| {
+        .filter(|(p, _)| safe(xy(p)))
+        .min_by(|(a, _), (b, _)| {
             distance_sq(start, xy(a))
                 .total_cmp(&distance_sq(start, xy(b)))
                 .then(a.tag.cmp(&b.tag))
         })
-        .filter(|p| {
+        .filter(|(p, early)| {
             direct
+                || *early
                 || deadline.is_some_and(|t| {
                     data.units.get(&worker.kind).is_some_and(|k| {
                         k.movement_speed > 0.
@@ -415,7 +522,7 @@ pub(super) fn refuge(
                     })
                 })
         })
-        .map(|p| p.tag)
+        .map(|(p, _)| p.tag)
 }
 
 /// A cliff can route a mineral walk past another line. Only interrupt
@@ -561,7 +668,32 @@ mod tests {
     }
 
     fn deadlines(world: &World, data: &UnitData) -> BTreeMap<u64, Deadline> {
-        super::deadlines(world, data, &Default::default())
+        super::deadlines(world, data, &Default::default(), None)
+    }
+
+    #[test]
+    fn a_nearby_ramp_can_connect_two_lines_but_a_long_detour_cannot() {
+        let terrain = |gap: usize| {
+            // Packed 16 by 16 grid with a wall at x=8 and one opening.
+            let mut raw = vec![
+                0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+            ];
+            for y in 0..16 {
+                raw.extend([255, if y == gap { 255 } else { 127 }]);
+            }
+            MapInfo::decode(&raw).unwrap()
+        };
+        let hall = |x| Unit {
+            x,
+            y: 8.5,
+            radius: 1.5,
+            ..Default::default()
+        };
+        let a = hall(2.5);
+        let b = hall(13.5);
+        assert!(connected(&terrain(10), &a, &b));
+        assert!(!connected(&terrain(1), &a, &b));
+        assert!(!connected(&terrain(1), &b, &a));
     }
 
     #[test]
@@ -628,6 +760,39 @@ mod tests {
                 refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
                 None
             );
+            // A sturdy base does not protect a miner against a lethal group.
+            // Builders and a lone attacker must not empty the line.
+            for tag in 10..10 + MIN_EVACUATION_GROUP as u64 {
+                world.allies.insert(
+                    tag,
+                    Unit {
+                        tag,
+                        ..miner.clone()
+                    },
+                );
+            }
+            let exposed = |world: &World, data: &UnitData| {
+                line_exposed(
+                    world,
+                    data,
+                    &world.allies[&1],
+                    &[&world.enemies[&6], &world.enemies[&7]],
+                )
+            };
+            data.units.get_mut(&48).unwrap().movement_speed = 3.;
+            assert!(!exposed(&world, &data));
+            data.units.get_mut(&48).unwrap().weapons[0].damage = 20.;
+            assert!(exposed(&world, &data));
+            assert!(!line_exposed(
+                &world,
+                &data,
+                &world.allies[&1],
+                &[&world.enemies[&6]]
+            ));
+            world.allies.get_mut(&10).unwrap().orders[0].ability = 881;
+            assert!(!exposed(&world, &data));
+            world.allies.retain(|&tag, _| tag < 10);
+            data.units.get_mut(&48).unwrap().weapons[0].damage = 5.;
             for (ability, target) in [(3666, 99), (881, 0), (3666, 4)] {
                 miner.orders[0].ability = ability;
                 miner.orders[0].target = target;
@@ -782,16 +947,16 @@ mod tests {
         w.allies.get_mut(&1).unwrap().health -= 8.;
         let hit = crate::engagement::Pressure::between(&before, &w);
         assert!(deadlines(&w, &data).is_empty());
-        let times = super::deadlines(&w, &data, &hit);
+        let times = super::deadlines(&w, &data, &hit, None);
         let hall = &w.allies[&1];
         assert!(times[&1].exit(hall, (40., 0.)));
         assert!(!times[&1].exit(hall, (10., 30.)));
         assert!(!times[&1].exit(hall, (-20., 0.)));
         w.allies.insert(4, unit(4, 73, 11.));
-        assert!(super::deadlines(&w, &data, &hit).is_empty());
+        assert!(super::deadlines(&w, &data, &hit, None).is_empty());
         w.allies.remove(&4);
         w.enemies.remove(&3);
-        assert!(super::deadlines(&w, &data, &hit).is_empty());
+        assert!(super::deadlines(&w, &data, &hit, None).is_empty());
     }
 
     #[test]

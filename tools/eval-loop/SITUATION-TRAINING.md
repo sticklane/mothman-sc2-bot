@@ -72,6 +72,19 @@ python3 -B tools/eval-loop/expansion_guard_drill.py "$CANDIDATE" "$RAIDER" "$OUT
 
 Use `--cases two8 four8` to change guard strength against the same eight attackers. Compare the first sighting with the peak visible force. Check how many original guards were sent away before contact and then ordered back. A return order alone tells you nothing about whether they arrived in time. Check guard losses, the Nexus, surviving original miners with a return at another base and map-wide income together. Run both arms through 2016 loops (90 game seconds) or extend both with `--limit 2688`. A damaged Nexus can still fall after the guards arrive.
 
+### Is there enough time to get everyone back to the main?
+
+On Incorporeal the t6 expansion came under fire while the third Nexus was unfinished. The drill omits that construction site and starts 16 working Probes at the expansion. Only the main can take them at first contact. The scripted attack uses the approximate approach at loop 7540, fresh units and no later reinforcements.
+
+```bash
+python3 -B tools/eval-loop/mineral_route_drill.py "$LIVE" "$RAIDER" "$OUT/route-base" --arena-dir "$ARENA" --jobs 3
+python3 -B tools/eval-loop/mineral_route_drill.py "$CANDIDATE" "$RAIDER" "$OUT/route-change" --arena-dir "$ARENA" --jobs 3 --shadow "$LIVE"
+```
+
+Compare `guard` with `left` and `right` to shift the same force four tiles across the exit. Use `open` to remove the two Zealots. The smaller raids are `light` with guards and `small` without. Repeat the same builds when collisions change the outcome.
+
+Compare the first defensive gather with contact and check `lost_without_defensive_gather` and `lost_after_defensive_gather`. These split missing original miners by whether SC2 accepted a defensive gather before they disappeared. A gather can be a local dodge. Check the destination, `alive_with_other_return`, map-wide losses and income before calling it a successful evacuation. Extend both arms to 2688 loops for delayed losses.
+
 ### Can the raiders catch a retreating shooter?
 
 Use the offline matchplay and raider binaries with Ultralove installed in the arena. Keep each run in a fresh directory outside the checkout.

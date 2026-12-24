@@ -76,6 +76,8 @@ class EvacuationTests(unittest.TestCase):
         self.assertEqual(result["first_attack_order"], 300)
         self.assertEqual(result["first_defensive_gather"], 300)
         self.assertEqual(result["original_survivors"], 15)
+        self.assertEqual(result["lost_after_defensive_gather"], 1)
+        self.assertEqual(result["lost_without_defensive_gather"], 0)
         self.assertEqual(result["reassigned_after_escape"], 2)
         self.assertEqual(result["alive_with_other_return"], 1)
         self.assertEqual(result["reentered"], 1)

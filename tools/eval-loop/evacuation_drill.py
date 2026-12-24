@@ -215,6 +215,8 @@ def line(samples, center):
         "first_attack_order": first_attack,
         "first_defensive_gather": first_gather,
         "ordered_out": len(exits),
+        "lost_after_defensive_gather": len(exits - alive),
+        "lost_without_defensive_gather": len(miners - exits - alive),
         "reassigned_after_escape": len(reassigned),
         "departed": len(departed),
         "reentered": len(reentered),

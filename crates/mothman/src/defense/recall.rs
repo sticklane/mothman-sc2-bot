@@ -9,7 +9,6 @@ use crate::{
 
 use crate::world::recall::{NEXUS_RECALL, RADIUS, WINDUP};
 const ENERGY: f32 = 50.;
-const MIN_GROUP: usize = 4;
 
 fn local(a: &Unit, b: &Unit) -> bool {
     distance_sq(xy(a), xy(b)) <= MINERAL_RADIUS.powi(2)
@@ -97,7 +96,7 @@ pub fn recall_miners(
     // mining controller's count of assigned and inbound workers.
     let receiver = vacancies()
         .into_iter()
-        .filter(|&(_, room)| room >= MIN_GROUP as u32)
+        .filter(|&(_, room)| room >= mineral_escape::MIN_EVACUATION_GROUP as u32)
         .filter_map(|(tag, room)| {
             let b = bases.iter().copied().find(|b| b.tag == tag)?;
             (b.energy.is_finite()
@@ -130,7 +129,7 @@ struct TargetGroup {
 
 impl TargetGroup {
     fn consider(&mut self, miners: &[&Unit], raid: &[&Unit], data: &UnitData) {
-        if miners.len() < MIN_GROUP {
+        if miners.len() < mineral_escape::MIN_EVACUATION_GROUP {
             return;
         }
         // Once the cast starts, passengers cannot kite. Prefer groups
@@ -160,7 +159,7 @@ impl TargetGroup {
                         score += time;
                     }
                 }
-                if size >= MIN_GROUP
+                if size >= mineral_escape::MIN_EVACUATION_GROUP
                     && (score > self.lead || (score == self.lead && size > self.count))
                 {
                     self.count = size;

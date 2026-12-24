@@ -271,7 +271,7 @@ impl MineralSupport {
                     .is_some_and(|k| ground_range(e, k) > 0.)
             })
         {
-            let deadlines = mineral_escape::deadlines(world, data, pressure);
+            let deadlines = mineral_escape::deadlines(world, data, pressure, map);
             let beam_map = map.filter(|_| crate::perception::visible_beams(world).next().is_some());
             for w in world
                 .allies
