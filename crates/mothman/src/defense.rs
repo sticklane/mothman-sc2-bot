@@ -928,8 +928,9 @@ fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
 }
 
 fn targetable(enemy: &Unit) -> bool {
-    // Ephemeral shades, charges, and novas cannot take a weapon target.
-    !matches!(enemy.kind, 733 | 801 | 824 | 830 | 2588)
+    // Explicit attack orders against Interceptors are rejected. Leave them
+    // to automatic fire and keep them in incoming damage estimates.
+    !matches!(enemy.kind, 85 | 733 | 801 | 824 | 830 | 2588)
 }
 
 /// Estimate survival against the current visible ground volley.
@@ -1387,6 +1388,20 @@ mod tests {
 #[cfg(test)]
 mod assault_tests {
     use super::*;
+
+    #[test]
+    fn do_not_issue_direct_weapon_orders_against_interceptors() {
+        let interceptor = Unit {
+            kind: 85,
+            flying: true,
+            ..Default::default()
+        };
+        assert!(!targetable(&interceptor));
+        assert!(targetable(&Unit {
+            kind: 79,
+            ..interceptor
+        }));
+    }
 
     #[test]
     fn home_defenders_break_off_unarmed_structures_to_protect_miners() {

@@ -332,6 +332,17 @@ Use a fresh directory per run. Add `--review` to check recordings with the same 
 
 To isolate the escort, use `--cases pair guard near back twice marine pack`. All seven share the same two build orders. The Stalker starts behind the first site, closer to the mineral line, farther back, or with a second Stalker. The single Marine and three Marines test response to different weapon periods and combined fire. These are controlled variations. Compare worker deaths and Gateway and Nexus survival even if the attackers destroyed both foundations. Check for a worker receiving another attack or a build order during its return to a patch. Follow the first army order to see whether the defender attacks the shooter or an unarmed Pylon.
 
+## Can production survive a mobile attack?
+
+In AI Arena game 5228970 the Random rush rolled Protoss. Interceptors destroyed the Cybernetics Core at loop 11389 and eleven replacements before completion. Use a current raider executable with Carrier support. The drill starts the attack earlier on Persephone after a completed Core. It uses a passive Zerg guest with scripted units. The guest has no opponent economy or build policy comparable to that replay.
+
+```bash
+python3 -B tools/eval-loop/rebuild_drill.py "$candidate" "$raider" "$trial/rebuild" --arena-dir "$arena" --shadow "$live" --jobs 3
+python3 -B tools/eval-loop/rebuild_drill.py "$candidate" "$raider" "$trial/long" --arena-dir "$arena" --shadow "$live" --limit 13440 --cases pair fleet ground --jobs 3
+```
+
+Compare the no-raid control and small patrol with two or four Carriers and eight Stalkers. Check the first changed query or order. A rejected attack on an Interceptor invalidates a run. To isolate placement, compare against the same targeting policy. Each repeated failure is an unfinished building lost after an earlier loss of the same type within six map units during the drill. A foundation still under construction at the end has no recorded outcome. Check standing production, worker losses, power and remaining bases before interpreting fewer failures as recovery.
+
 ## Does production recover after a cannon rush?
 
 In AI Arena game 5231325, the bot saw a Cannon foundation at loop 1824. After losing its first Gateway it tried the same tile twice under fire. Run the Protoss rush opening with a current raider build that supports enemy Photon Cannons.

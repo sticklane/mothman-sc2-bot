@@ -151,7 +151,7 @@ impl FirstBuilding {
         let expansion = building.is_expansion();
         if expansion
             && compare_routes
-            && (building.completed_count() >= 2 || exposed_home(world, data))
+            && (building.completed_count() >= 2 || home_under_fire(world, data, false))
         {
             return self.find_repeat_expansion(game, world, data, building, hall);
         }
@@ -555,22 +555,31 @@ fn rank_sheltered_sites(
 /// Use the full home search radius here. SiteRequest checks individual footprints
 /// and builder routes only when we can afford the purchase.
 pub fn exposed_home(world: &World, data: &UnitData) -> bool {
+    home_under_fire(world, data, true)
+}
+
+// Mobile attackers affect the worker route and the new footprint. Only
+// emplacements can force a change to the opening expansion destination.
+fn home_under_fire(world: &World, data: &UnitData, mobile: bool) -> bool {
+    let home = std::cell::OnceCell::new();
     world.enemies.values().any(|gun| {
         let Some(k) = data.units.get(&gun.kind) else {
             return false;
         };
-        k.structure
-            && k.ground_range > 0.
-            && !gun.flying
+        let reach = crate::perception::ground_range(gun, k);
+        let active = if k.structure {
+            !gun.flying
+        } else {
+            mobile && gun.progress >= 1. && !crate::perception::worker(gun)
+        };
+        active
+            && reach > 0.
             && !gun.hallucination
             && !world.dead_units.contains(&gun.tag)
             && crate::perception::enemy_visible(world, gun)
-            && home_hall(world).is_some_and(|hall| {
+            && home.get_or_init(|| home_hall(world)).is_some_and(|hall| {
                 (hall.x - gun.x).hypot(hall.y - gun.y)
-                    <= HOME_RADIUS as f32
-                        + Footprint::Production.radius()
-                        + gun.radius
-                        + k.ground_range
+                    <= HOME_RADIUS as f32 + Footprint::Production.radius() + gun.radius + reach
             })
     })
 }
@@ -1233,6 +1242,43 @@ mod tests {
         data.units.get_mut(&66).unwrap().structure = true;
         world.dead_units.push(2);
         assert!(!exposed_home(&world, &data));
+    }
+
+    #[test]
+    fn mobile_fire_protects_construction_without_changing_the_opening_expansion() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let unit = Unit {
+            tag: 1,
+            kind: 18,
+            health: 100.,
+            progress: 1.,
+            ..Default::default()
+        };
+        world.allies.insert(1, unit.clone());
+        for kind in [85, 74, 45] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: 5.,
+                    ..Default::default()
+                },
+            );
+            world.enemies.insert(
+                2,
+                Unit {
+                    tag: 2,
+                    kind,
+                    x: 10.,
+                    flying: kind == 85,
+                    ..unit.clone()
+                },
+            );
+            assert_eq!(exposed_home(&world, &data), kind != 45);
+            assert!(!home_under_fire(&world, &data, false));
+            world.enemies.get_mut(&2).unwrap().x = 40.;
+            assert!(!exposed_home(&world, &data));
+        }
     }
 
     #[test]

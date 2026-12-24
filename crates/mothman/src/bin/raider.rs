@@ -153,6 +153,7 @@ fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
         ORACLE
+            | 79 // Carrier
             | 60 // Pylon
             | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
