@@ -37,6 +37,9 @@ struct Raid {
     // Commit to the visible town hall at the nominated expansion.
     #[serde(default)]
     attack_base: bool,
+    // During a front drill, retreat toward the second anchor between shots.
+    #[serde(default)]
+    kite: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,12 +143,25 @@ impl Wave {
 fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
-        ORACLE | BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110
+        ORACLE | BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110 | 53
     )
 }
 
 impl Raid {
     fn validate(&self, limit: u32, race: &str) -> Result<(), &'static str> {
+        if self.kite
+            && (self.advance
+                || self.attack_base
+                || self.focus
+                || self.front.as_ref().is_none_or(|front| {
+                    !front.iter().any(|w| !w.ally)
+                        || front
+                            .iter()
+                            .any(|w| !w.ally && !matches!(w.kind, 48 | REAPER | 53 | 74 | 110))
+                }))
+        {
+            return Err("kiting requires a ranged ground front");
+        }
         if self.attack_base
             && (!self.advance || self.focus || self.front.is_none() || race != "Zerg")
         {
@@ -367,6 +383,8 @@ struct Stats {
     worker_targets: Vec<(u32, u64, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     base_targets: Vec<(u32, u64, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kite_orders: Vec<(u32, u64, u32)>,
     spawned: u32,
     issued: usize,
     observed: usize,
@@ -544,7 +562,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 *total += spawns.iter().map(|spawn| spawn.count).sum::<u32>();
             }
         }
-        if front && !raid.advance {
+        if front && !raid.advance && !raid.kite {
             game.advance(4)?;
             expected += 4;
             continue;
@@ -588,6 +606,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         for actor in actors {
             if actor.health <= 0. || (raid.attack_base && ordered.contains_key(&actor.tag)) {
+                continue;
+            }
+            if raid.kite {
+                // Let auto-acquisition choose the first shot. After moving
+                // during reload, stop to fire again if still pursued.
+                let moving = ordered
+                    .get(&actor.tag)
+                    .is_some_and(|t| matches!(t, Target::Point { .. }));
+                let retreat = actor.cooldown > 4.;
+                if moving != retreat {
+                    let [x, y] = raid.natural;
+                    let (ability, target) = if retreat {
+                        (16, Target::Point { x, y })
+                    } else {
+                        (4, Target::None)
+                    };
+                    actions.push(Action::UnitCommand {
+                        ability,
+                        target,
+                        tags: vec![actor.tag],
+                        queue: false,
+                    });
+                    commands.push((actor.tag, target));
+                    stats.kite_orders.push((world.tick, actor.tag, ability));
+                }
                 continue;
             }
             // SC2 accepts a toggle before the weapon is active. Only issue the
@@ -672,6 +715,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
         || (raid.attack_base && stats.base_targets.len() != stats.observed)
+        || (raid.kite && (stats.kite_orders.is_empty() || stats.kite_orders.len() != stats.issued))
         || (raid.advance && stats.issued != stats.observed + stats.worker_targets.len())
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
@@ -704,6 +748,7 @@ mod tests {
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
             attack_base: false,
+            kite: false,
             zone: None,
             front: None,
             advance: false,
@@ -792,6 +837,15 @@ mod tests {
         assert!(raid.validate(16, "Zerg").is_ok());
         assert!(raid.validate(16, "Terran").is_err());
         assert!(raid.validate(12, "Zerg").is_err());
+        raid.kite = true;
+        assert!(raid.validate(16, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[0].kind = 53;
+        assert!(raid.validate(16, "Zerg").is_ok());
+        raid.advance = true;
+        assert!(raid.validate(16, "Zerg").is_err());
+        raid.advance = false;
+        raid.kite = false;
+        raid.front.as_mut().unwrap()[0].kind = 503;
         for guest in [1, 2] {
             let defender = raid.spawn_waves()[0].spawn(raid.home, guest);
             let detector = raid.spawn_waves()[1].spawn(raid.home, guest);
@@ -901,6 +955,7 @@ mod tests {
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
             attack_base: false,
+            kite: false,
             zone: None,
             front: None,
             advance: false,

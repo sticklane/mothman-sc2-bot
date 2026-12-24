@@ -8,6 +8,21 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Can the raiders catch a retreating shooter?
+
+Use the offline matchplay and raider binaries with Ultralove installed in the arena. Keep each run in a fresh directory outside the checkout.
+
+```bash
+python3 -B tools/eval-loop/pursuit_drill.py "$LIVE" "$RAIDER" "$OUT/baseline" --arena-dir "$ARENA" --limit 960 --jobs 3
+python3 -B tools/eval-loop/pursuit_drill.py "$CANDIDATE" "$RAIDER" "$OUT/trial" --arena-dir "$ARENA" --limit 960 --jobs 3 --shadow "$LIVE"
+```
+
+Add `--review` to either command to check the saved inputs, observations and replays again. Use `--cases contact near far straight support` to focus on moving Hellions. The full set includes a stationary Hellion and three other ranged defenders. The guest moves during weapon reload and stops to let SC2 acquire its next target.
+
+The first case copies the six Zerglings and Hellion positions at loop 4280 of a Rust Zerg versus Racket Terran opening. Units start fresh, without prior orders, injuries or the retreating SCV. Both debug players use Zerg bases. The two distant reinforcements count toward total losses but are excluded from the six original pursuers. Check the 480-loop outcome again at 960 loops to see if the group survives, reaches the main and kills workers. Worker kills include reinforcements. Confirm enemy deaths from replay losses. Last visible health can be stale after vision is lost.
+
+The shadow receives the candidate's observations and shows the first change in requests. Use separate baseline games to measure outcomes. SC2 can vary between starts, so repeat regressions and check that the same decision occurred in a regular opening.
+
 The local scheduler starts with three tactical batches per full-game batch and keeps practicing until it spends twice the previous match batch's duration or reaches one catalog pass worth of batches. An hour-long screen can otherwise dominate a day of short drills. The cap includes the targeted batch. It limits time spent repeating practice and lets regular matches rotate. This is a scheduling target. Actual time and game counts vary.
 
 The first available practice slot on a new build runs its targeted cases. Subsequent slots advance through the rotating catalog. The counters in `runtime/status.json` are `practice_batches`, `practice_seconds`, `practice_goal_seconds` and `shard_count`. Both arms together count as one batch. Completed work survives restarts and new code. Failures back off. If one group has no eligible work, the other can run. The oldest eligible confirmation still runs first when it has waited longer than every other job.

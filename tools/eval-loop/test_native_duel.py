@@ -47,6 +47,34 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_kiting_requires_alternating_orders_from_the_expected_defenders(self):
+        front = [{"kind": 53, "ally": False, "count": 1}]
+        evidence = {
+            "spawned": 1,
+            "observed": 1,
+            "focus": False,
+            "issued": 2,
+            "front_spawned": 1,
+            "burrowed_frames": 0,
+            "kite_orders": [[60, 11, 16], [96, 11, 4]],
+        }
+        validate_front_evidence(evidence, front, kite=True)
+        with self.assertRaises(ValueError):
+            validate_front_evidence(evidence, front)
+        for steps in (
+            [],
+            [[60, 11, 16]],
+            [[60, 11, 4], [96, 11, 16]],
+            [[60, 11, 16], [96, 12, 16]],
+            [[60, 11, 16], [60, 11, 4]],
+            [[60, 11, 16], [96, 11, 16]],
+            [[60, 11, 16], [97, 11, 4]],
+        ):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                validate_front_evidence(
+                    dict(evidence, kite_orders=steps), front, kite=True
+                )
+
     def test_base_attack_requires_one_confirmed_order_per_attacker(self):
         front = [{"kind": 105, "ally": False, "count": 2}]
         evidence = {

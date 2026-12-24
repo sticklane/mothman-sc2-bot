@@ -252,10 +252,32 @@ def validate(
 
 
 def validate_front_evidence(
-    evidence, front, *, advance=False, focus=False, attack_base=False
+    evidence, front, *, advance=False, focus=False, attack_base=False, kite=False
 ):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
+    steps = evidence.get("kite_orders", []) if isinstance(evidence, dict) else []
+    if (
+        not isinstance(steps, list)
+        or bool(steps) != kite
+        or (kite and (advance or focus or attack_base))
+    ):
+        raise ValueError("missing or unexpected kiting orders")
+    last = {}
+    for row in steps:
+        if (
+            not isinstance(row, list)
+            or len(row) != 3
+            or any(type(n) is not int or n <= 0 for n in row)
+        ):
+            raise ValueError("invalid kiting order")
+        tick, actor, ability = row
+        prior, action = last.get(actor, (0, 4))
+        if tick % 4 or tick <= prior or ability != (16 if action == 4 else 4):
+            raise ValueError("invalid kiting sequence")
+        last[actor] = tick, ability
+    if len(last) > planned:
+        raise ValueError("unexpected kiting actor")
     base = evidence.get("base_targets", []) if isinstance(evidence, dict) else []
     if (
         not isinstance(base, list)
@@ -314,7 +336,7 @@ def validate_front_evidence(
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", planned + len(targets) if advance else 0),
+                ("issued", planned + len(targets) if advance else len(steps)),
             )
         )
         or evidence.get("focus") is not focus
@@ -567,6 +589,7 @@ def run_duel(
             air_raid = guest_race == "Protoss"
             if (
                 type(spec.get("advance", False)) is not bool
+                or type(spec.get("kite", False)) is not bool
                 or "zone" in spec
                 or type(spec.get("focus")) is not bool
                 or (spec["focus"] and not air_raid)
@@ -773,6 +796,7 @@ def run_duel(
                     advance=spec.get("advance", False),
                     focus=spec["focus"],
                     attack_base=spec.get("attack_base", False),
+                    kite=spec.get("kite", False),
                 )
                 if host_support and (
                     not isinstance(report["host"].get("support_tech"), dict)
