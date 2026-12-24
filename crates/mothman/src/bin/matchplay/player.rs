@@ -446,6 +446,7 @@ pub fn play(
         } else {
             threats::Threats::default()
         };
+        frame.worker_raid = danger.workers;
         let research = mobility.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
             frame.opening = state.update(

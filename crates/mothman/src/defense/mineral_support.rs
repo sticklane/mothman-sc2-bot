@@ -6,6 +6,7 @@ use crate::engagement::{Pressure, estimate};
 use std::collections::BTreeMap;
 
 mod construction;
+mod worker_raid;
 const GATHER: u32 = 3666;
 #[derive(Default)]
 pub struct MineralSupport {
@@ -205,14 +206,21 @@ impl MineralSupport {
     }
 
     /// Exclude reserved producers before joining independent mineral walks.
-    /// A coordinated attack still needs every member of its original group.
+    /// A direct attack still needs every member of its original group.
     pub fn available_orders(
         proposals: impl IntoIterator<Item = Proposal>,
         reserved: impl Fn(u64) -> bool,
     ) -> Vec<Proposal> {
         let mut orders: Vec<Proposal> = Vec::new();
-        for proposal in proposals {
-            if proposal.tags.iter().copied().any(&reserved) {
+        for mut proposal in proposals {
+            // Point defense tolerates a smaller group. Never cancel construction
+            // or discard all the other responders because one slot was taken.
+            if proposal.order.ability == ATTACK && proposal.order.point.is_some() {
+                proposal.tags.retain(|tag| !reserved(*tag));
+                if proposal.tags.is_empty() {
+                    continue;
+                }
+            } else if proposal.tags.iter().copied().any(&reserved) {
                 continue;
             }
             if proposal.intent == Intent::Escape
@@ -340,11 +348,19 @@ impl MineralSupport {
         } else {
             Vec::new()
         };
+        let worker_group = self.line_only
+            && world
+                .enemies
+                .values()
+                .filter(|u| crate::perception::worker(u))
+                .nth(1)
+                .is_some();
         if self.line_only
             && self.assignments.is_empty()
             && self.escaping.is_empty()
             && sites.is_empty()
             && !world.enemies.values().any(melee)
+            && !worker_group
         {
             return out;
         }
@@ -373,6 +389,9 @@ impl MineralSupport {
             })
             .collect();
         miners.sort_by_key(|u| u.tag);
+        if worker_group {
+            out.extend(self.worker_defense(world, data, &miners, &mut claimed, &hazards));
+        }
         let near_line = |enemy: &Unit| {
             miners.iter().any(|w| {
                 let patch = self

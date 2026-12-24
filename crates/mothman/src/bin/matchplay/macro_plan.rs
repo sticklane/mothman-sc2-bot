@@ -116,6 +116,7 @@ pub struct Frame {
     research: Option<(OpeningBuilding, ProductionBuilding)>,
     pub support: Option<super::support_tech::Plan>,
     pub threatened: bool,
+    pub worker_raid: bool,
     pub advanced: Option<CombatProduction>,
     pub(super) race: WorkerRace,
     pub(super) workers: WorkerProduction,
@@ -215,6 +216,7 @@ impl Frame {
             gas_receipt: None,
             support: None,
             threatened: false,
+            worker_raid: false,
             book_gas_due: false,
             pair_due: false,
             pair_supply: false,
@@ -478,7 +480,9 @@ impl Frame {
         let need_first = self.sites == 0
             && (world.food_used >= trigger
                 || self.workers.workers_including_orders() >= self.workers_wanted);
-        if wave_due
+        // Keep the first defenders affordable while the mineral line fights.
+        // The ledger preserves already committed producers and resources.
+        if (wave_due || self.worker_raid)
             && self.combat.open_slots().next().is_some()
             && self.combat.prerequisites_ready()
             && bank.supply_halves >= self.combat.price().supply_halves
