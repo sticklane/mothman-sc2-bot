@@ -1239,6 +1239,24 @@ the loop, Oracle tag and victim tag. Check deaths separately. Use both
 this mode and the default attack-move. A Stalker can survive a pursuit
 while failing to protect the workers against direct attacks.
 
+Compare `four`, `split`, `split-ramp` and `home` from both approaches.
+Before weapon range, a miner can move if it is the closest worker and
+the visible beam carrier is flying directly toward it. The bot uses two
+observations at most four loops apart and looks ahead up to two normal
+game seconds. It only makes this early move if the nearby anti-air
+force can win the estimated exchange. Each defender must be close to
+both the worker and its base. Workers already in range keep their
+emergency exit.
+
+Check `worker_recovery` alongside casualties and minerals collected.
+It follows workers with a unit target at the start of the raid and an
+accepted Move afterward, keeping those present in the final sample.
+`stationary_untargeted_loops` measures the final uninterrupted time
+at the same coordinates with no unit target after the last Move. A
+point order also has no unit target. Review long stops, especially past
+the local mining radius of 14.5 tiles from home. In group moves the game
+can place workers beyond the requested destination.
+
 `visible_beam` reports the first and last positive beam observations
 and transitions to inactive. The energy range uses only consecutive
 active samples four loops apart for the same Oracle. In the Persephone

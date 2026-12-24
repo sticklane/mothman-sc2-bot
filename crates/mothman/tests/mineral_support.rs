@@ -83,6 +83,106 @@ fn fixture() -> (World, UnitData) {
 }
 
 #[test]
+fn only_the_exposed_miner_moves_early_on_a_covered_approach() {
+    use mothman::perception::{ORACLE, ORACLE_WEAPON};
+    use mothman::world::MapInfo;
+    let (mut world, mut data) = fixture();
+    let mut raw = vec![
+        0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+    ];
+    raw.extend([0xff; 32]);
+    let map = MapInfo::decode(&raw).unwrap();
+    world.tick = 8;
+    world.allies.insert(
+        5,
+        Unit {
+            tag: 5,
+            kind: 18,
+            x: 10.,
+            y: 6.,
+            health: 1000.,
+            progress: 1.,
+            ..Unit::default()
+        },
+    );
+    for tag in [6, 7] {
+        world.allies.insert(
+            tag,
+            Unit {
+                tag,
+                kind: MARINE,
+                x: 10.,
+                y: 9.,
+                health: 45.,
+                progress: 1.,
+                ..Unit::default()
+            },
+        );
+    }
+    let gun = data.units.get_mut(&MARINE).unwrap();
+    gun.air_range = 5.;
+    gun.weapons[0].target_type = 3;
+    data.units.insert(
+        ORACLE,
+        UnitType {
+            movement_speed: 4.,
+            ..UnitType::default()
+        },
+    );
+    let enemy = world.enemies.get_mut(&RAIDER).unwrap();
+    enemy.kind = ORACLE;
+    enemy.flying = true;
+    enemy.buffs.push(ORACLE_WEAPON);
+    enemy.x = 4.;
+    enemy.health = 160.;
+    let plan = |w: &World, tick, x, y| {
+        let mut before = World {
+            tick,
+            ..World::default()
+        };
+        before.enemies.insert(
+            RAIDER,
+            Unit {
+                x,
+                y,
+                ..w.enemies[&RAIDER].clone()
+            },
+        );
+        MineralSupport::line_defense().plan_with_map(
+            w,
+            &data,
+            &[],
+            &Pressure::between(&before, w),
+            Some(&map),
+        )
+    };
+    let early = plan(&world, 4, 3., 10.);
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].tags, [1]);
+    assert_eq!(early[0].intent, Intent::Escape);
+    assert!(early[0].order.point.unwrap().0 > 10.8);
+    for (tick, x, y) in [(4, 4., 10.), (4, 5., 10.), (4, 3., 11.), (0, 3., 10.)] {
+        assert!(plan(&world, tick, x, y).is_empty());
+    }
+    world
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(order(GATHER, PATCH));
+    assert!(plan(&world, 4, 3., 10.).is_empty());
+    world.allies.get_mut(&1).unwrap().orders.pop();
+    // Inside the hall's radius but on the far side of the worker.
+    let guard = world.allies.get_mut(&7).unwrap();
+    (guard.x, guard.y) = (0.1, 0.1);
+    assert!(plan(&world, 4, 3., 10.).is_empty());
+    world.allies.get_mut(&7).unwrap().x = 45.;
+    assert!(plan(&world, 4, 3., 10.).is_empty());
+    world.enemies.get_mut(&RAIDER).unwrap().x = 7.;
+    assert!(!plan(&world, 4, 7., 10.).is_empty());
+}
+
+#[test]
 fn recruits_the_minimum_sufficient_group_including_short_approach() {
     let (mut world, data) = fixture();
     let mut support = MineralSupport::default();

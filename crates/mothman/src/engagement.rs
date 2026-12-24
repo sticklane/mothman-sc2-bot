@@ -7,10 +7,11 @@ use crate::world::{Unit, UnitData, UnitType, Weapon, World};
 use serde::Serialize;
 use std::collections::HashSet;
 
-/// Direct evidence of incoming damage since the preceding observation.
+/// Damage and observed approach directions since the preceding observation.
 /// A missing ally may be in a transport. Only explicit deaths count.
 #[derive(Default)]
 pub struct Pressure {
+    beam_headings: Vec<(u64, f32, f32)>,
     hits: HashSet<u64>,
     moving: HashSet<u64>,
 }
@@ -39,7 +40,40 @@ impl Pressure {
                 }
             }
         }
-        Self { hits, moving }
+        let mut beam_headings = Vec::new();
+        // Larger gaps can hide a turn or a change of target.
+        if now.tick - before.tick <= 4 {
+            for u in crate::perception::visible_beams(now) {
+                let Some(old) = before
+                    .enemies
+                    .get(&u.tag)
+                    .filter(|a| a.kind == u.kind && crate::perception::enemy_visible(before, a))
+                else {
+                    continue;
+                };
+                let (dx, dy) = (u.x - old.x, u.y - old.y);
+                let length = dx.hypot(dy);
+                if length > 0. {
+                    beam_headings.push((u.tag, dx / length, dy / length));
+                }
+            }
+        }
+        Self {
+            hits,
+            moving,
+            beam_headings,
+        }
+    }
+
+    /// The observed heading passes through the combined collision radii.
+    /// It suggests a pursuit without assuming access to enemy orders.
+    pub(crate) fn beam_approaching(&self, enemy: &Unit, target: &Unit) -> bool {
+        let (x, y) = (target.x - enemy.x, target.y - enemy.y);
+        self.beam_headings.iter().any(|&(tag, dx, dy)| {
+            tag == enemy.tag
+                && dx * x + dy * y > 0.
+                && (dx * y - dy * x).abs() <= target.radius + enemy.radius
+        })
     }
 
     pub fn moving_when_hit(&self, tag: u64) -> bool {

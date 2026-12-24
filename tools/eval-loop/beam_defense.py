@@ -221,6 +221,51 @@ def support_outcome(samples, tags, home, away):
     }
 
 
+def worker_recovery(samples, miners, home):
+    """Follow starting miners after an accepted Move. A point order has no unit tag."""
+    records = {}
+    for frame in samples:
+        tick = frame["tick"]
+        for cmd in frame["commands"]:
+            if cmd["code"] != 1 or cmd["ability"] != 16:
+                continue
+            for tag in miners.intersection(cmd["tags"]):
+                records.setdefault(tag, {"first_move": tick})["last_move"] = tick
+        for unit in frame["units"]:
+            tag = unit[0]
+            if unit[1] or tag not in records:
+                continue
+            row = records[tag]
+            point = unit[3:5]
+            if unit[7]:
+                row["stationary_since"] = None
+            elif (
+                row.get("point") != point
+                or row.get("last_seen") != tick - 4
+                or row.get("stationary_since") is None
+                or tick == row["last_move"]
+            ):
+                row["stationary_since"] = tick
+            row.update(last_seen=tick, point=point)
+
+    result = []
+    for tag, row in sorted(records.items()):
+        if row.get("last_seen") != samples[-1]["tick"]:
+            continue
+        start = row.pop("stationary_since")
+        result.append(
+            {
+                **row,
+                "tag": tag,
+                "distance_home": dist(home, row["point"]),
+                "stationary_untargeted_loops": row["last_seen"] - start
+                if start is not None
+                else 0,
+            }
+        )
+    return result
+
+
 def review(path, case, flank, rush, focus=False):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
@@ -311,6 +356,9 @@ def review(path, case, flank, rush, focus=False):
         "first_change": diff and diff["tick"],
         "first_move": min(moves, default=None),
         "move_commands": len(moves),
+        "worker_recovery": worker_recovery(
+            samples[CONTACT // 4 :], miners, spec["home"]
+        ),
         "losses": dict(losses["losses"]),
         "workers_lost": losses["worker_losses"],
         "minerals_collected": host["score"]["collected_minerals"],

@@ -7,11 +7,37 @@ from beam_defense import (
     scenario,
     support_groups,
     support_outcome,
+    worker_recovery,
 )
 from native_duel import validate_front_evidence
 
 
 class BeamDefense(unittest.TestCase):
+    def test_recovery_counts_only_final_continuous_stop_after_accepted_move(self):
+        move = {"tags": [1, 2, 3, 4], "ability": 16, "code": 1}
+
+        def frame(tick, *commands):
+            units = [
+                [1, False, 84, 9, 12, 40, 0, None],
+                [2, False, 84, 9, 12, 40, 0, 123],
+                [4, False, 84, 9, tick, 40, 0, None],
+            ]
+            return {"tick": tick, "commands": commands, "units": units}
+
+        samples = [
+            frame(168, move),
+            frame(172),
+            frame(180),
+            frame(184, move | {"code": 2}),
+            frame(188),
+        ]
+        rows = worker_recovery(samples, {1, 2, 3, 4}, (0, 0))
+        self.assertEqual([r["tag"] for r in rows], [1, 2, 4])
+        self.assertEqual([r["stationary_untargeted_loops"] for r in rows], [8, 0, 0])
+        self.assertEqual(rows[0]["distance_home"], 15)
+        self.assertEqual(rows[0]["last_move"], 168)
+        self.assertEqual(worker_recovery(samples, {5}, (0, 0)), [])
+
     def test_geometry_and_support_vary_independently(self):
         for case in CASES:
             with self.subTest(case=case):

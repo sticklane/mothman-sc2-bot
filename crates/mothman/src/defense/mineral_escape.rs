@@ -142,13 +142,63 @@ fn reach(world: &World, data: &UnitData, worker: &Unit, attacker: &Unit) -> Opti
     })
 }
 
+// An early move can buy time for nearby anti-air. Do not count a
+// reinforcement on its way from another base or assume a fair duel.
+fn has_cover(world: &World, data: &UnitData, base: &Unit, worker: &Unit) -> bool {
+    let local = |u: &Unit| distance_sq(xy(base), xy(u)) <= LOCAL_WORKER_RADIUS.powi(2);
+    let guards: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            local(u)
+                && distance_sq(xy(worker), xy(u)) <= LOCAL_WORKER_RADIUS.powi(2)
+                && alive(u)
+                && u.progress >= 1.
+                && !u.lifted()
+                && !world.dead_units.contains(&u.tag)
+                && data
+                    .units
+                    .get(&u.kind)
+                    .is_some_and(|k| k.air_range > 0. && !k.structure)
+        })
+        .collect();
+    let raid: Vec<_> = visible_beams(world).filter(|u| local(u)).collect();
+    crate::engagement::can_intercept(&guards, &guards, &raid, data)
+}
+
 /// Steer away from a sustained beam. Gather orders can leave a loaded
 /// worker returning cargo underneath the attacker. A Move interrupts it.
-pub(super) fn evade_beam(world: &World, data: &UnitData, map: &MapInfo, w: &Unit) -> Option<Point> {
+pub(super) fn evade_beam(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    w: &Unit,
+    pressure: &crate::engagement::Pressure,
+) -> Option<Point> {
     let start = xy(w);
     let (enemy, range) = visible_beams(world)
         .filter_map(|u| reach(world, data, w, u).map(|r| (u, r)))
-        .filter(|(u, r)| distance_sq(start, xy(u)) <= r * r)
+        .filter(|(u, r)| {
+            let gap = distance_sq(start, xy(u)).sqrt() - r;
+            if gap <= 0. {
+                return true;
+            }
+            // Look ahead at most two normal game seconds. Only the front
+            // worker can react early, even when several lie on this line.
+            gap <= 2. * f64::from(data.units[&u.kind].movement_speed)
+                && pressure.beam_approaching(u, w)
+                && world
+                    .allies
+                    .values()
+                    .filter(|a| {
+                        crate::perception::worker(a)
+                            && alive(a)
+                            && !a.lifted()
+                            && !world.dead_units.contains(&a.tag)
+                    })
+                    .min_by(|a, b| super::by_distance(xy(u), a, b))
+                    .is_some_and(|a| a.tag == w.tag)
+        })
         .min_by(|(a, _), (b, _)| super::by_distance(start, a, b))?;
     let base = if w.orders.is_empty() {
         world
@@ -168,9 +218,24 @@ pub(super) fn evade_beam(world: &World, data: &UnitData, map: &MapInfo, w: &Unit
     };
     let center = xy(enemy);
     let heading = (start.1 - center.1).atan2(start.0 - center.0);
-    // Leave one second of worker movement beyond weapon reach. Stay in
-    // range of the mining controller so it can restore the worker's job.
-    let radius = range + f64::from(data.units.get(&w.kind)?.movement_speed);
+    // Before contact, open a full weapon radius but leave space for
+    // formation offsets inside the mining controller's recovery area.
+    // In reach, keep the emergency exit and its wider choice of routes.
+    let separation = distance_sq(start, center).sqrt();
+    let early = separation > range;
+    let (radius, limit) = if early {
+        if distance_sq(center, xy(base)) > LOCAL_WORKER_RADIUS.powi(2)
+            || !has_cover(world, data, base, w)
+        {
+            return None;
+        }
+        (separation + range, MINERAL_RADIUS)
+    } else {
+        (
+            range + f64::from(data.units.get(&w.kind)?.movement_speed),
+            LOCAL_WORKER_RADIUS,
+        )
+    };
     [0., 1., -1., 2., -2., 3., -3., 4., -4.]
         .into_iter()
         .find_map(|step| {
@@ -179,8 +244,9 @@ pub(super) fn evade_beam(world: &World, data: &UnitData, map: &MapInfo, w: &Unit
                 center.0 + radius * angle.cos(),
                 center.1 + radius * angle.sin(),
             );
-            (distance_sq(xy(base), point) <= LOCAL_WORKER_RADIUS.powi(2)
+            (distance_sq(xy(base), point) <= limit.powi(2)
                 && map.pathable(point.0 as f32, point.1 as f32)
+                && (!early || super::clear_footprint(world, data, point))
                 && world.enemies.values().all(|u| {
                     reach(world, data, w, u).is_none_or(|r| clears(start, point, xy(u), r))
                 }))

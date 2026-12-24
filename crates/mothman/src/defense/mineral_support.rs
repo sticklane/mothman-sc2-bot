@@ -267,7 +267,7 @@ impl MineralSupport {
                     continue;
                 }
                 if let Some(point) =
-                    beam_map.and_then(|m| mineral_escape::evade_beam(world, data, m, w))
+                    beam_map.and_then(|m| mineral_escape::evade_beam(world, data, m, w, pressure))
                 {
                     out.push(move_proposal(vec![w.tag], point));
                     claimed.insert(w.tag);
