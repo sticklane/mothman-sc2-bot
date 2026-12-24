@@ -446,6 +446,41 @@ pub(super) fn deadlines(
     deadlines
 }
 
+// Exits are sorted by patch distance. A mineral walk can bend around a
+// cliff into weapon range even when both straight segments were clear.
+// Count exposed cells along each approach. Keep the nearest patch on ties.
+fn safer_patch(
+    map: &MapInfo,
+    start: Point,
+    exits: &[(&Unit, &Unit)],
+    threats: &[(Point, f64)],
+) -> Option<u64> {
+    let mut best = None;
+    let mut fewest = usize::MAX;
+    for &(patch, base) in exits {
+        let Some(path) = map.approach_path(start, xy(base), f64::from(base.radius) + 1.) else {
+            continue;
+        };
+        // A cell extends half its diagonal beyond the sampled center.
+        let exposed = path
+            .iter()
+            .filter(|&&p| {
+                threats.iter().any(|&(enemy, reach)| {
+                    distance_sq(p, enemy) <= (reach + std::f64::consts::FRAC_1_SQRT_2).powi(2)
+                })
+            })
+            .count();
+        if exposed < fewest {
+            fewest = exposed;
+            best = Some(patch.tag);
+            if exposed == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// Miners exposed to concentrated fire can mineral-walk to the
 /// next base. Leave builders, gas workers and existing transfers alone.
 pub(super) fn refuge(
@@ -453,6 +488,7 @@ pub(super) fn refuge(
     data: &UnitData,
     worker: &Unit,
     hit: bool,
+    map: Option<&MapInfo>,
     deadlines: &BTreeMap<u64, Deadline>,
 ) -> Option<u64> {
     let start = xy(worker);
@@ -485,7 +521,7 @@ pub(super) fn refuge(
             .iter()
             .all(|&(enemy, r)| clears(start, point, enemy, r))
     };
-    world
+    let mut exits: Vec<_> = world
         .allies
         .values()
         .filter(|u| {
@@ -495,34 +531,41 @@ pub(super) fn refuge(
                 && (direct || deadline.is_some_and(|t| t.exit(hall, xy(u))))
                 && safe(xy(u))
         })
-        .flat_map(|u| {
-            let early = deadline.is_some_and(|t| t.early_exits.contains(&u.tag));
+        .filter_map(|base| {
             world
                 .neutral
                 .values()
-                .filter(move |p| {
-                    minerals(world, p) && distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2)
+                .filter(|p| {
+                    minerals(world, p)
+                        && distance_sq(xy(base), xy(p)) <= MINERAL_RADIUS.powi(2)
+                        && safe(xy(p))
                 })
-                .map(move |p| (p, early))
+                .min_by(|a, b| super::by_distance(start, a, b))
+                .map(|patch| (patch, base))
         })
-        .filter(|(p, _)| safe(xy(p)))
-        .min_by(|(a, _), (b, _)| {
-            distance_sq(start, xy(a))
-                .total_cmp(&distance_sq(start, xy(b)))
-                .then(a.tag.cmp(&b.tag))
-        })
-        .filter(|(p, early)| {
-            direct
-                || *early
-                || deadline.is_some_and(|t| {
-                    data.units.get(&worker.kind).is_some_and(|k| {
-                        k.movement_speed > 0.
-                            && f64::from(t.time * k.movement_speed)
-                                <= distance_sq(start, xy(p)).sqrt()
-                    })
-                })
-        })
-        .map(|(p, _)| p.tag)
+        .collect();
+    exits.sort_by(|(a, _), (b, _)| super::by_distance(start, a, b));
+    let &(nearest, base) = exits.first()?;
+    // Evaluate the original departure deadline before comparing routes.
+    // A distant alternative should never cause an earlier evacuation.
+    if !direct {
+        let t = deadline?;
+        if !t.early_exits.contains(&base.tag) {
+            let speed = data.units.get(&worker.kind)?.movement_speed;
+            if !(speed > 0. && f64::from(t.time * speed) <= distance_sq(start, xy(nearest)).sqrt())
+            {
+                return None;
+            }
+        }
+    }
+    if exits.len() > 1
+        && deadline.is_some_and(|t| t.front.is_none())
+        && let Some(map) = map
+        && let Some(tag) = safer_patch(map, start, &exits, &threats)
+    {
+        return Some(tag);
+    }
+    Some(nearest.tag)
 }
 
 /// A cliff can route a mineral walk past another line. Only interrupt
@@ -671,18 +714,51 @@ mod tests {
         super::deadlines(world, data, &Default::default(), None)
     }
 
+    fn terrain(gap: usize) -> MapInfo {
+        // Packed 16 by 16 grid with a wall at x=8 and one opening.
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        for y in 0..16 {
+            raw.extend([255, if y == gap { 255 } else { 127 }]);
+        }
+        MapInfo::decode(&raw).unwrap()
+    }
+
+    #[test]
+    fn only_change_mineral_patch_when_the_detour_reduces_exposure() {
+        let start = (5.5, 8.5);
+        let site = |tag, x, y| Unit {
+            tag,
+            x,
+            y,
+            ..Default::default()
+        };
+        let east = site(1, 11.5, 8.5);
+        let south = site(2, 5.5, 1.5);
+        let near = site(3, 10.5, 8.5);
+        let far = site(4, 5.5, 2.5);
+        let exits = [(&near, &east), (&far, &south)];
+        // The straight route to the east clears the shooter, but the
+        // actual crossing is at the gap in the wall under its gun.
+        let threat = [((8.5, 14.5), 2.)];
+        assert_eq!(
+            safer_patch(&terrain(13), start, &exits, &threat),
+            Some(far.tag)
+        );
+        assert_eq!(
+            safer_patch(&terrain(8), start, &exits, &threat),
+            Some(near.tag)
+        );
+        assert_eq!(
+            safer_patch(&terrain(13), start, &exits, &[]),
+            Some(near.tag)
+        );
+        assert_eq!(safer_patch(&terrain(17), start, &exits, &[]), Some(far.tag));
+    }
+
     #[test]
     fn a_nearby_ramp_can_connect_two_lines_but_a_long_detour_cannot() {
-        let terrain = |gap: usize| {
-            // Packed 16 by 16 grid with a wall at x=8 and one opening.
-            let mut raw = vec![
-                0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
-            ];
-            for y in 0..16 {
-                raw.extend([255, if y == gap { 255 } else { 127 }]);
-            }
-            MapInfo::decode(&raw).unwrap()
-        };
         let hall = |x| Unit {
             x,
             y: 8.5,
@@ -754,10 +830,17 @@ mod tests {
             world.enemies.insert(7, unit(7, 48, 6.));
             let times = deadlines(&world, &data);
             assert_eq!(times[&1].time, 4.);
-            assert_eq!(refuge(&world, &data, &miner, false, &times), Some(4));
+            assert_eq!(refuge(&world, &data, &miner, false, None, &times), Some(4));
             world.allies.get_mut(&1).unwrap().shield = 200.;
             assert_eq!(
-                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                refuge(
+                    &world,
+                    &data,
+                    &miner,
+                    false,
+                    None,
+                    &deadlines(&world, &data)
+                ),
                 None
             );
             // A sturdy base does not protect a miner against a lethal group.
@@ -796,17 +879,24 @@ mod tests {
             for (ability, target) in [(3666, 99), (881, 0), (3666, 4)] {
                 miner.orders[0].ability = ability;
                 miner.orders[0].target = target;
-                assert_eq!(refuge(&world, &data, &miner, false, &times), None);
+                assert_eq!(refuge(&world, &data, &miner, false, None, &times), None);
             }
             miner.orders[0].target = 3;
             miner.orders.push(Order::default());
-            assert_eq!(refuge(&world, &data, &miner, false, &times), None);
+            assert_eq!(refuge(&world, &data, &miner, false, None, &times), None);
             miner.orders.pop();
             world.enemies.insert(8, unit(8, 48, 43.));
             world.enemies.insert(9, unit(9, 48, 43.));
             world.allies.get_mut(&1).unwrap().shield = 0.;
             assert_eq!(
-                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                refuge(
+                    &world,
+                    &data,
+                    &miner,
+                    false,
+                    None,
+                    &deadlines(&world, &data)
+                ),
                 None
             );
         }
@@ -859,41 +949,55 @@ mod tests {
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 49, -2.));
             assert_eq!(
-                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                refuge(
+                    &world,
+                    &data,
+                    &miner,
+                    false,
+                    None,
+                    &deadlines(&world, &data)
+                ),
                 None
             );
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 Some(4)
             );
             for tag in 7..12 {
                 world.enemies.insert(tag, unit(tag, 49, -2.));
             }
             assert_eq!(
-                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                refuge(
+                    &world,
+                    &data,
+                    &miner,
+                    false,
+                    None,
+                    &deadlines(&world, &data)
+                ),
                 Some(4)
             );
             world.allies.get_mut(&2).unwrap().progress = 0.6;
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
             world.allies.get_mut(&2).unwrap().progress = 1.;
             world.enemies.insert(12, unit(12, 49, 14.));
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
             world.enemies.remove(&12);
             miner.orders[0].target = 4;
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
             miner.orders[0].target = 3;
             miner.orders.push(Order::default());
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 None
             );
             miner.orders = vec![Order {
@@ -903,7 +1007,7 @@ mod tests {
             }];
             miner.buffs.push(271);
             assert_eq!(
-                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 Some(4)
             );
         }

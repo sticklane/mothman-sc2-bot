@@ -74,6 +74,10 @@ Use `--cases two8 four8` to change guard strength against the same eight attacke
 
 Use the longer run to check whether a second Nexus falls at the same site. Under `rebuilds`, `first_missing` records the first observation without the original Nexus. Each accepted build order within 12 tiles includes the number of visible Marines and Marauders nearby. Zero can mean the bot lost vision. Count distinct new Nexus tags in `foundations` and check `replacements_lost` at the end. An accepted order may never produce a foundation. A missing foundation can also mean a cancellation. Check the replay for kills and look for alternate expansion sites before crediting a recovery.
 
+To check escape routes, follow the original miners after their first defensive gather. When two refuges qualify during a ranged attack, the bot estimates the approach from each miner's tile to the edge of each base. It prefers fewer tiles within reach of a visible ground weapon. A tie keeps the nearest eligible mineral patch. The estimate uses static terrain, so check the actual walk around buildings and any attackers that followed the workers.
+
+Repeat the same starts on both builds. Compare the number of miners who made a return trip elsewhere with worker losses and minerals collected across the map. A long detour can save a worker and still reduce income. Repeat the simultaneous attack in `evacuation_drill.py` with `--cases double --limit 1408 --shadow "$LIVE"` to see whether the builds choose different orders on the same observations.
+
 ### Is there enough time to get everyone back to the main?
 
 On Incorporeal the t6 expansion came under fire while the third Nexus was unfinished. The drill omits that construction site and starts 16 working Probes at the expansion. Only the main can take them at first contact. The scripted attack uses the approximate approach at loop 7540, fresh units and no later reinforcements.

@@ -1,5 +1,6 @@
 //! Per-frame state and static map and unit data from SC2 raw API responses.
 
+mod route;
 mod wire;
 
 pub(crate) mod recall {

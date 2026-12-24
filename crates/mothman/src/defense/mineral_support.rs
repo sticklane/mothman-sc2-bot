@@ -314,9 +314,14 @@ impl MineralSupport {
                 {
                     out.push(move_proposal(vec![w.tag], point));
                     claimed.insert(w.tag);
-                } else if let Some(patch) =
-                    mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]), &deadlines)
-                {
+                } else if let Some(patch) = mineral_escape::refuge(
+                    world,
+                    data,
+                    w,
+                    pressure.affects(&[w.tag]),
+                    map,
+                    &deadlines,
+                ) {
                     out.push(harvest(w.tag, patch, Intent::Escape));
                     claimed.insert(w.tag);
                 }
