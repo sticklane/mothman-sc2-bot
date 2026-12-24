@@ -44,7 +44,7 @@ In exchanges.csv and the per-game analysis, each side's deaths are split by the 
 
 ## Which orders let the bot keep mining?
 
-Generate a small catalog before running the league. It contains five reference setups and ten variants. Use the same snapshot and roster throughout.
+Generate a small catalog before running the league. It contains five reference setups and eighteen variants. Use the same snapshot and roster throughout.
 
 ```bash
 python3 -B opponent_drills.py "$OUT/lines.json"
@@ -61,3 +61,12 @@ A packaged Rust challenger needs `"continuous_clock": true` in its roster entry 
 * **Terran defense.** Move the Hellions nine tiles sideways. Check where the Marines fight and how many workers are lost before the Hellions can fire. Measure minerals over the full window.
 
 The initial Acropolis comparison used public AI Arena packages. The 12PoolBot micro controller estimates losses before choosing a runby, combat or retreat. The Protoss bot really stops its opening and clears pending construction on worker rush detection. SmoothBrain estimates when combatants can contribute to a fight. These source observations motivate tests. Verify the actual orders in the drill before attributing results to a particular branch.
+
+
+## How quickly does a raid pay off?
+
+The extended runbys use a second building so a town hall loss need not end the game. Both sides continue to the requested deadline, even if one group dies. The dummy supplies its own roster, town hall health plus shields and collected minerals. The measured economy starts on the first playable frame. Town hall and worker clearance times are the first observed game loop offsets. The replay tracker can record a death earlier within the preceding step.
+
+* Use secondp and secondt to compare a guarded mineral line over 960 loops.
+* Use screen, marines, flanking and detour to test stronger guards and alternate approaches over 672 loops. Chargez and charget check transfer to Charge Zealots over the same duration.
+* Check runbys.csv for attacker losses, remaining town hall health, kills and actual defender income. The current pass threshold still reflects worker kills. Preserve separate objectives when choosing a change. Compare income only for complete windows that pairs.csv marks paired. An actual SC2 victory can end both the game and collection early. Review its end reason and replay separately.

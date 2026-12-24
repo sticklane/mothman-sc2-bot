@@ -52,6 +52,10 @@ def status(row):
     if (
         row["end_reason"] in ("early_match_end", "error")
         or row["win_type"] == "invalid_setup"
+        or (
+            row.get("runby_window") is not None
+            and not row["runby_window"].get("complete")
+        )
         or (row.get("formation_check") or {}).get("displaced")
     ):
         return "incomplete"
@@ -78,6 +82,17 @@ def comparable(a, b):
         return "control " + status(a)
     if status(b) != "played":
         return status(b)
+    if a.get("runby_window") or b.get("runby_window"):
+        if not a.get("runby_window") or not b.get("runby_window"):
+            return "different runby windows"
+        for row in (a, b):
+            window = row["runby_window"]
+            if (
+                window.get("limit") != a["runby_window"].get("limit")
+                or window.get("owner_loop") != row["end_loop"]
+                or window.get("limit") != row["end_loop"] - row["start_loop"]
+            ):
+                return "different runby windows"
     for k in (
         "id",
         "duel_seed",

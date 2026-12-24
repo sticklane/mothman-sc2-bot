@@ -2090,6 +2090,7 @@ class SkirmishSpec:
     p1_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     p2_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     measure_recovery: bool = False
+    fixed_runby_window: bool = False
     p2_worker_micro: str = "brawl"       # brawl | cooldown-weave-kite
     p1_minerals: int = 0                 # optional target starting mineral bank for P1 (0 = default 50M)
     p1_vespene: int = 0                  # optional minimum starting vespene bank for P1 (0 = default 0G; >0 grants debug gas in isolated container)
@@ -4470,6 +4471,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_loaded_transports=p1_lt,
             p2_loaded_transports=p2_lt,
             measure_recovery=sc.get("measure_recovery", False),
+            fixed_runby_window=sc.get("fixed_runby_window", False),
             p2_worker_micro=p2_wm,
             p1_shields=sc.get("p1_shields", {}),
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
@@ -4537,6 +4539,10 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                 errs.append(f"{s.id}: p2_upgrade {u!r} ({ur}) mismatches enemy_race={s.enemy_race!r}")
         if s.p2_worker_exit is not None and not valid_worker_exit(s):
             errs.append(f"{s.id}: p2_worker_exit needs a mining runby, workers, ordered departure and resume loops and distinct targets")
+        if not isinstance(s.fixed_runby_window, bool) or (
+            s.fixed_runby_window and (s.scoring_mode != "worker-runby" or not s.use_p2_main_base)
+        ):
+            errs.append(f"{s.id}: fixed_runby_window requires a boolean and a main-base runby")
         if not isinstance(s.measure_recovery, bool) or (
             s.measure_recovery and (s.scoring_mode != "mineral-defense" or not is_p2_worker_rush_spec(s))
         ):
@@ -5010,9 +5016,26 @@ def runby_result(scen: SkirmishSpec, state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def runby_window(state: dict[str, Any], elapsed: int, limit: int) -> dict[str, Any]:
+    """A captured match end cannot substitute for the requested economy window."""
+    hall = state.get("runby_hall")
+    owner_loop = state.get("p2_own_units_loop")
+    start = state.get("fight_start_loop")
+    exact = (start is not None and owner_loop == start + elapsed and elapsed == limit
+             and hall is not None and state.get("runby_minerals_loop") == owner_loop
+             and state.get("runby_start_valid") is True)
+    return {"complete": exact, "owner_loop": owner_loop, "limit": limit,
+            "hall_remaining": hall, "hall_lost_at": state.get("runby_hall_lost"),
+            "workers_cleared_at": state.get("runby_workers_cleared")}
+
+
 def runby_stop(scen: SkirmishSpec, state: dict[str, Any], raiders: list[Any],
                elapsed: int, quiet: int) -> tuple[str | None, int]:
     """Allow travel and redeployment until the raid budget expires."""
+    if getattr(scen, "fixed_runby_window", False):
+        if state["p2_w_alive_cnt"] == 0 and state["p2_w_start_cnt"] > 0:
+            state.setdefault("runby_workers_cleared", elapsed)
+        return ("runby_complete" if elapsed >= scen.max_loops else None), 0
     if state["p2_w_alive_cnt"] == 0 and state["p2_w_start_cnt"] > 0:
         return "runby_workers_wiped", 1
     warp = (elapsed < 448 and any(u.unit_type in (81, 136) for u in raiders)
@@ -5161,7 +5184,8 @@ def format_stream_jsonl_record(
         payload["net_econ_score"] = rec["net_econ_score"]
     if "defended_hall" in rec:
         payload["defended_hall"] = rec["defended_hall"]
-    for key in ("runby_score", "enemy_workers_killed", "runby_first_lull", "runby_workers_after_lull"):
+    for key in ("runby_score", "enemy_workers_killed", "runby_first_lull", "runby_workers_after_lull",
+                "runby_window", "enemy_minerals_gathered"):
         if key in rec:
             payload[key] = rec[key]
     return payload
@@ -8080,6 +8104,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             if scen_hk.use_p2_main_base and not dstate["p1_start_cnt"]:
                                 expected = sum(n for name, n, *_ in scen_hk.p2_units if UNIT_IDS[name] in WORKER_IDS)
                                 dstate["p2_line"] = mining_line_start(obs, dstate["p2_orig_th_pos"], expected)
+                            if scen_hk.fixed_runby_window:
+                                hall = next((u for u in obs.raw_data.units
+                                             if u.alliance == 1 and u.tag == dstate["p2_orig_th_tag"]), None)
+                                dstate["runby_hall"] = float(hall.health + hall.shield) if hall else 0.0
                             dstate["p2_own_units_loop"] = int(obs.game_loop)
                             setup = dstate.get("carrier_setup")
                             if setup and not setup.playable.is_set():
@@ -8092,6 +8120,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 ):
                                     dstate["p2_econ_start_minerals"] = cur_p2_cm
                                 dstate["p2_econ_cur_minerals"] = cur_p2_cm
+                                dstate["runby_minerals_loop"] = int(obs.game_loop)
                             if scen_hk.use_p2_main_base and not dstate["p2_runby_mine_issued"]:
                                 p2_ws = [
                                     u for u in dstate["p2_own_units"]
@@ -8947,6 +8976,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "runby_score": runby_score,
                                 "pass_workers_killed_min": scen.pass_workers_killed_min,
                             }
+                            if scen.fixed_runby_window:
+                                window = runby_window(dstate, fight_loops, scen.max_loops)
+                                econ_extra["runby_window"] = window
+                                if not window["complete"]:
+                                    # A genuine early win is still a match result. Never
+                                    # include its shorter income window in paired scoring.
+                                    if end_reason == "sc2_game_victory":
+                                        winner, win_type = p1_tag, "runby_early_victory"
+                                    else:
+                                        winner, win_type = "Draw", "invalid_setup"
                             if "runby_first_lull" in dstate:
                                 first = dstate["runby_first_lull"]
                                 econ_extra["runby_first_lull"] = first
@@ -9166,7 +9205,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "p1_stasis_by_type": dict(Counter(dstate["p1_stasis"].values())),
                             "p2_stasis_by_type": dict(Counter(dstate["p2_stasis"].values())),
                             "first_action_loop_offset": dstate.get("first_action_loop_offset", -1),
-                            "loops_simulated": cur_loop - dstate["phase_start_loop"],
+                            "loops_simulated": (fight_loops if scen.scoring_mode == "worker-runby"
+                                                else cur_loop - dstate["phase_start_loop"]),
                             "step_p95_ms": compute_step_p95_ms(dstate.get("step_ms_samples") or []),
                             "wall_ms": round((time.monotonic() - dstate["round_t0"]) * 1000.0, 1),
                         }
@@ -10623,6 +10663,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_pf_alive_cnt"] = 0
                                         dstate["p2_det_start_cnt"] = 0
                                         dstate["p2_det_alive_cnt"] = 0
+                                        for key in ("runby_start_valid", "runby_workers_cleared", "runby_hall_lost",
+                                                    "runby_hall", "runby_minerals_loop"):
+                                            dstate.pop(key, None)
                                         dstate["p2_w_start_cnt"] = 0
                                         dstate.pop("runby_first_lull", None)
                                         dstate["p2_w_alive_cnt"] = 0
@@ -10715,13 +10758,17 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         )
                                         # Fog-immune P2 unit view from P2's own `sc2_ws2` observation (`alliance == 1`),
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
-                                        # The dummy samples on its own connection. Wait only in
-                                        # experimental games for the same simulation tick.
+                                        # The dummy samples on its own connection.
                                         paired = (dstate.get("dual") or scen.paired_mining or dstate.get("carrier_setup")
                                                   or (scen.use_p2_main_base and opp_mode == "dummy"))
                                         dual_start = bool(scen.fights or scen.p2_breach or (paired and not dstate["p1_start_cnt"]))
-                                        if args.opening_trial or dual_start:
-                                            deadline = time.monotonic() + (0.5 if dual_start else 0.05)
+                                        # The last P1 observation can otherwise be paired with
+                                        # a defender roster from the preceding step.
+                                        raid_sync = (opp_mode == "dummy" and scen.scoring_mode == "worker-runby"
+                                                     and (scen.fixed_runby_window or
+                                                          gl - dstate["fight_start_loop"] >= scen.max_loops))
+                                        if args.opening_trial or dual_start or raid_sync:
+                                            deadline = time.monotonic() + (0.5 if dual_start or raid_sync else 0.05)
                                             while dstate["p2_own_units_loop"] < gl and time.monotonic() < deadline:
                                                 await asyncio.sleep(0.001)
                                         p2_obs_fresh = (
@@ -10848,6 +10895,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["p2_det_alive_cnt"] = dstate["p2_det_start_cnt"]
                                             dstate["p2_w_start_cnt"] = count_matching_unit_ids(p2u, WORKER_IDS)
                                             dstate["p2_w_alive_cnt"] = dstate["p2_w_start_cnt"]
+                                            if scen.fixed_runby_window:
+                                                dstate["runby_start_valid"] = (
+                                                    p2_sample_loop == gl and dstate.get("runby_minerals_loop") == gl
+                                                    and (dstate.get("runby_hall") or 0) > 0
+                                                    and dstate["p2_w_start_cnt"] > 0
+                                                )
+                                                dstate["p2_econ_start_minerals"] = dstate["p2_econ_cur_minerals"]
                                             def _p1_energy_target(u_e: Any) -> float:
                                                 e_max = float(u_e.energy_max)
                                                 default_e = 140.0 if int(u_e.unit_type) == 499 else 120.0
@@ -11339,6 +11393,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "mineral_defense_complete"
                                             elif scen.scoring_mode == "worker-runby":
+                                                if (scen.fixed_runby_window and p2_sample_loop == gl
+                                                        and dstate.get("runby_hall") == 0.0):
+                                                    dstate.setdefault("runby_hall_lost", fight_elapsed)
                                                 end_reason, ko_side = runby_stop(
                                                     scen, dstate, p1u, fight_elapsed, no_dmg_elapsed
                                                 )

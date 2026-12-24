@@ -8,6 +8,8 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1] / "arena-scenarios.json"
 RAID = "sc2-runby-ro15-zvp-speedling-runby-probes"
 TRANSFER = "sc2-runby-ro16-zvt-speedling-runby-scvs"
+CHARGE_Z = "sc2-runby-ro21-pvz-chargelot-runby-drones"
+CHARGE_T = "sc2-runby-ro22-pvt-chargelot-runby-scvs"
 RUSH = "sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes"
 DEFENSE = "sc2-def-rd13-tvz-speedling-runby-defense"
 LING = "sc2-econ-e04-6ling-runby-mineral-defense"
@@ -39,6 +41,36 @@ def catalog(source=SOURCE):
         "Offset the Speedling approach by five tiles along the mineral line.",
     )
     wide["p1_units"][0][3] = 5.0
+    # A second building lets the raid continue after a town hall kill.
+    for parent, key, building, change in (
+        (RAID, "secondp", "pylon", "Raid the guarded Probe line"),
+        (TRANSFER, "secondt", "supply-depot", "Raid the guarded SCV line"),
+        (RAID, "screen", "pylon", "Face a second Zealot"),
+        (TRANSFER, "marines", "supply-depot", "Face a fourth Marine"),
+        (RAID, "flanking", "pylon", "Flank the Probe line"),
+        (TRANSFER, "detour", "supply-depot", "Flank the SCV line"),
+        (
+            CHARGE_Z,
+            "chargez",
+            "evolution-chamber",
+            "Send Charge Zealots against Queens and Zerglings",
+        ),
+        (CHARGE_T, "charget", "supply-depot", "Send Charge Zealots against Marines"),
+    ):
+        row = vary(
+            parent,
+            key,
+            change + ". Track worker kills, income and town hall survival together.",
+        )
+        row.update(
+            fixed_runby_window=True,
+            max_loops=960 if key in ("secondp", "secondt") else 672,
+        )
+        if key in ("screen", "marines"):
+            row["p2_units"][1][1] += 1
+        if key in ("flanking", "detour"):
+            row["p1_units"][0][3] = 5.0
+        row["p2_units"].append([building, 1, 1.5, 10.5])
     for key, count, minerals in (
         ("soloscout", 1, 100),
         ("smallraid", 4, 100),

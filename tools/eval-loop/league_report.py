@@ -43,6 +43,9 @@ def extract(directory, index):
             "scoring_mode",
             "start_loop",
             "end_loop",
+            "runby_window",
+            "enemy_workers_killed",
+            "enemy_minerals_gathered",
             "minerals_gathered",
             "recovery_minerals",
             "recovery_loops",
@@ -235,6 +238,7 @@ def report(roots, out, index, version):
     stats = defaultdict(Counter)
     pairs = []
     economy = []
+    raids = []
     actions = []
     later = []
     seen = Counter()
@@ -272,6 +276,22 @@ def report(roots, out, index, version):
                     tally["failed"] += 1
                 if status(row) == "no accepted orders":
                     tally["passive"] += 1
+                if window := row.get("runby_window"):
+                    raids.append(
+                        {
+                            "bot": name,
+                            "id": item["id"],
+                            "map": item["map"],
+                            "status": status(row),
+                            "end_reason": row["end_reason"],
+                            "elapsed": row["end_loop"] - row["start_loop"],
+                            **window,
+                            "workers_killed": row["enemy_workers_killed"],
+                            "minerals_gathered": row["enemy_minerals_gathered"],
+                            "attacker_losses": row["p1_lost_val"],
+                            "directory": str(directory),
+                        }
+                    )
                 if name == BASE:
                     control = row
                     continue
@@ -328,6 +348,12 @@ def report(roots, out, index, version):
                     }
                 )
     write_csv(
+        out / "runbys.csv",
+        raids,
+        "bot id map status end_reason elapsed complete owner_loop limit workers_killed workers_cleared_at "
+        "minerals_gathered hall_remaining hall_lost_at attacker_losses directory",
+    )
+    write_csv(
         out / "economy.csv",
         economy,
         "bot id control challenger loops threshold control_minerals minerals minerals_delta "
@@ -365,6 +391,19 @@ def report(roots, out, index, version):
     for name, c in sorted(stats.items()):
         lines.append(
             f"| {name} | {c['finished']} / {c['scheduled']} | {c['failed']} | {c['passive']} | {c['pairs']} | {c['better']} | {c['same']} | {c['worse']} | {c['matched']} / {c['complete']} | {c['closer']} / {c['farther']} |"
+        )
+    if raids:
+        lines.extend(
+            [
+                "",
+                "## Mineral line attacks",
+                "",
+                (
+                    "[Review worker kills, income and town hall survival](runbys.csv). "
+                    "Check pairs.csv for matched starts. An early game victory ends the measurement "
+                    "before the deadline and stays out of equal-duration comparisons."
+                ),
+            ]
         )
     if economy:
         tied = [r for r in economy if r["control"] == r["challenger"]]

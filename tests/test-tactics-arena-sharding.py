@@ -72,6 +72,27 @@ class TestRunbyWindow(unittest.TestCase):
         self.assertEqual(self.stop(320, 0), ("runby_raiders_spent", 0))
         self.assertFalse(self.arena.runby_result(self.scen, self.state)["passed"])
 
+    def test_fixed_window_survives_either_side_wiping_and_records_first_clear(self):
+        self.scen.fixed_runby_window = True
+        self.state.update(p1_combat_alive_cnt=0)
+        self.assertEqual(self.stop(300, 0), (None, 0))
+        self.state.update(p2_w_alive_cnt=0)
+        self.assertEqual(self.stop(400, 0), (None, 0))
+        self.assertEqual(self.stop(960, 0), ("runby_complete", 0))
+        self.assertEqual(self.state["runby_workers_cleared"], 400)
+
+    def test_window_needs_the_owner_roster_and_economy_on_the_deadline(self):
+        state = dict(fight_start_loop=176, runby_start_valid=True, p2_own_units_loop=1136,
+                     runby_minerals_loop=1136, runby_hall=0., runby_hall_lost=820)
+        report = self.arena.runby_window(state, 960, 960)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["hall_lost_at"], 820)
+        self.assertIsNone(report["workers_cleared_at"])
+        for change in (dict(p2_own_units_loop=1132), dict(runby_minerals_loop=1132),
+                       dict(runby_start_valid=False), dict(runby_hall=None)):
+            self.assertFalse(self.arena.runby_window(state | change, 960, 960)["complete"])
+        self.assertFalse(self.arena.runby_window(state, 960, 1120)["complete"])
+
     def test_terminal_states_and_reinforcement_grace(self):
         self.state.update(p1_combat_alive_cnt=0)
         for types, limit in [([81, 133], 448), ([142], 560), ([95], 560)]:

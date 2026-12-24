@@ -241,6 +241,23 @@ class LeagueTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.arena.challenger_mount(directory, "demo", "Zerg")
 
+    def test_pair_requires_same_complete_runby_duration(self):
+        window = {"complete": True, "limit": 960, "owner_loop": 1136}
+        base = game(runby_window=window, start_loop=176, end_loop=1136)
+        other = game(
+            runby_window={**window, "owner_loop": 1140}, start_loop=180, end_loop=1140
+        )
+        self.assertEqual(comparable(base, other), "paired")
+        for invalid in [
+            None,
+            {**window, "limit": 672},
+            window,
+            {**window, "complete": False},
+        ]:
+            self.assertNotEqual(
+                comparable(base, {**other, "runby_window": invalid}), "paired"
+            )
+
     def test_opponent_catalog(self):
         data = opponent_drills.catalog()
         with TemporaryDirectory() as name:
@@ -248,7 +265,18 @@ class LeagueTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             specs = self.arena.load_scenarios(str(path))
         cases = {case.id: case for case in specs}
-        self.assertEqual(len(cases), 15)
+        self.assertEqual(len(cases), 23)
+        fixed = [case for case in cases.values() if case.fixed_runby_window]
+        self.assertEqual(len(fixed), 8)
+        self.assertTrue(
+            all(
+                case.scoring_mode == "worker-runby" and case.use_p2_main_base
+                for case in fixed
+            )
+        )
+        self.assertEqual(cases["secondp"].max_loops, 960)
+        self.assertEqual(cases["marines"].p2_units[1][1], 4)
+        self.assertEqual(cases["detour"].p1_units[0][3], 5.0)
         self.assertEqual(len(list(fixtures(data, []))), len(cases))
         self.assertEqual(
             {k for k, v in cases.items() if v.measure_recovery},
