@@ -549,4 +549,37 @@ mod tests {
         );
         assert_eq!(fresh, [&idle]);
     }
+
+    #[test]
+    fn nearby_fights_get_separate_reinforcements_and_leave_distant_units_alone() {
+        let (map, data) = setup();
+        let left = fighter(11, 16.);
+        let right = fighter(10, 44.);
+        let leads = [fighter(1, 17.), fighter(2, 45.)];
+        let a = fighter(3, 27.);
+        let b = fighter(4, 32.);
+        let mut routes = Vec::new();
+        reinforce(
+            &[&leads[0], &leads[1], &a, &b],
+            &data,
+            &map,
+            &[&left, &right],
+            &mut routes,
+        );
+        assert_eq!(routes.len(), 2);
+        for (route, responder, enemy) in [(&routes[0], b.tag, &right), (&routes[1], a.tag, &left)] {
+            assert_eq!(route.tags, [responder]);
+            assert_eq!(
+                route.target,
+                Target::Point {
+                    x: enemy.x,
+                    y: enemy.y
+                }
+            );
+        }
+        routes.clear();
+        let far = fighter(5, 56.);
+        reinforce(&[&leads[0], &far], &data, &map, &[&left], &mut routes);
+        assert!(routes.is_empty());
+    }
 }

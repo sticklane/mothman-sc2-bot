@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import opponent_drills
 from drill_gallery import arena
 from drill_league import DuelSlots, fixtures, run, worker_limit
-from league_report import comparable, economy_pair, shared_orders, verdict
+from league_report import (
+    comparable,
+    economy_pair,
+    opening_orders,
+    shared_orders,
+    verdict,
+)
 
 
 def game(**changes):
@@ -258,6 +264,32 @@ class LeagueTest(unittest.TestCase):
                 comparable(base, {**other, "runby_window": invalid}), "paired"
             )
 
+    def test_opening_orders_respect_the_starting_roster_and_loss_boundary(self):
+        a, b = 2**32 + 4, 2**32 + 5
+        row = {
+            "start_loop": 20,
+            "end_loop": 60,
+            "p1_start_cnt": 2,
+            "fight_snapshots": {"start": {"p1": [{"tag": a}, {"tag": b}]}},
+            "p1_command_log": [
+                [16, 23, 1, [b]],
+                [20, 23, 1, [a, 7]],
+                [24, 23, 1, [a]],
+                [28, 23, 3, [b]],
+                [32, 23, 1, [b]],
+            ],
+        }
+        self.assertEqual(
+            opening_orders(row, {4: 32, 7: 21}),
+            {"starting_units": 2, "ordered_units": 1, "first_loss_loop": 12},
+        )
+        self.assertEqual(
+            opening_orders(row, {}),
+            {"starting_units": 2, "ordered_units": 2, "first_loss_loop": None},
+        )
+        self.assertEqual(opening_orders(row | {"p1_start_cnt": 3}, {}), {})
+        self.assertEqual(opening_orders(row | {"p1_command_log": None}, {}), {})
+
     def test_opponent_catalog(self):
         data = opponent_drills.catalog()
         with TemporaryDirectory() as name:
@@ -265,10 +297,14 @@ class LeagueTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             specs = self.arena.load_scenarios(str(path))
         cases = {case.id: case for case in specs}
-        self.assertEqual(len(cases), 29)
+        self.assertEqual(len(cases), 32)
         for key, counts in (("edge", [3, 2]), ("mass", [5, 4]), ("nest", [7, 6])):
             line = cases[f"sc2-real-zvz-waves-{key}line"]
             rear = cases[f"sc2-real-zvz-waves-{key}rear"]
+            transfer = cases[f"sc2-real-pvz-waves-pro{key}rear"]
+            self.assertEqual(transfer.p2_units, rear.p2_units)
+            self.assertEqual(transfer.our_race, "Protoss")
+            self.assertEqual(list(transfer.p1_units[1]), ["zealot", 7, -19.0, 2.5])
             self.assertEqual(line.p2_units, rear.p2_units)
             self.assertEqual([u[1] for u in rear.p2_units], counts)
             self.assertEqual(line.p1_units[0], rear.p1_units[0])

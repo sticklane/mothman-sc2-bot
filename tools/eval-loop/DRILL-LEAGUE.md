@@ -88,3 +88,14 @@ start of edgerear. Mothman-Z gave its first 26 Zerglings orders at +256,
 two loops after its fourth Roach died. In nestline Mothman cleared the
 defenders and 12PoolBot lost its army. Test dispatch of idle support
 separately from retargeting units already in combat.
+
+The three sc2-real-pvz-waves cases keep the same defenses and split start
+with four Stalkers and seven Zealots. Use them to test transfer across races.
+
+In pairs.csv, ordered_units counts distinct starters with an accepted
+command before the first loss of a starting unit. Compare against
+starting_units for each side of the pair. first_loss_loop is relative to
+the drill start. When the starting group takes no losses, first_loss_loop
+is blank and orders count through the end. Missing order logs or incomplete
+starting rosters leave all three fields blank. Check the duration, outcome
+and trade before treating more orders as an improvement.

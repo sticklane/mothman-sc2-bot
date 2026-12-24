@@ -133,6 +133,14 @@ def catalog(source=SOURCE):
                     "fast_core": False,
                 }
             )
+        transfer = deepcopy(cases[-1])
+        transfer.update(
+            id=f"sc2-real-pvz-waves-pro{key}rear",
+            our_race="Protoss",
+            p1_units=[["stalker", 4, -5.0, 0.0], ["zealot", 7, -19.0, 2.5]],
+            description="Can melee join the first ranged fight?",
+        )
+        cases.append(transfer)
     return {"schema_version": 3, "parents": parents, "scenarios": cases}
 
 

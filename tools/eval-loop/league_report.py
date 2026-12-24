@@ -16,6 +16,41 @@ from drill_league import BASE, digest, load, write
 from league_practice import comparable, displaced_start, status, verdict
 
 
+def opening_orders(row, deaths):
+    """Measure orders to starting units strictly before the first friendly death."""
+    start, end = row["start_loop"], row["end_loop"]
+    opening = (row.get("fight_snapshots") or {}).get("start") or {}
+    tags = {u["tag"] for u in opening.get("p1", []) if u.get("tag")}
+    if (
+        not tags
+        or len(tags) != row.get("p1_start_cnt")
+        or row.get("p1_command_log") is None
+    ):
+        return {}
+    first = min(
+        (
+            tick
+            for tag in tags
+            if (tick := deaths.get(tag & 0xFFFFFFFF)) is not None
+            and start <= tick <= end
+        ),
+        default=None,
+    )
+    cutoff = end + 1 if first is None else first
+    reached = {
+        actor
+        for tick, _, result, actors, *_ in row["p1_command_log"]
+        if result == 1 and start <= tick < cutoff
+        for actor in actors
+        if actor in tags
+    }
+    return {
+        "starting_units": len(tags),
+        "ordered_units": len(reached),
+        "first_loss_loop": None if first is None else first - start,
+    }
+
+
 def extract(directory, index):
     path = directory / "arena.json"
     report = load(path)
@@ -73,6 +108,13 @@ def extract(directory, index):
             summary["win_type"] = "invalid_setup"
             summary["setup_error"] = "displaced formation"
             return summary
+        if (
+            row.get("p1_command_log") is not None
+            and row.get("scoring_mode") == "combat"
+        ):
+            from approach_review import casualties
+
+            summary.update(opening_orders(row, casualties(replay, digest(replay))))
         for item in local_file((clip, plan)):
             outcome = review(item, index)
             summary["windows"].append(
@@ -340,6 +382,18 @@ def report(roots, out, index, version):
                         "control": verdict(control) if control else "",
                         "verdict_delta": diff,
                         "trade_delta": delta,
+                        **{
+                            prefix + field: source.get(field)
+                            for prefix, source in (
+                                ("", row),
+                                ("control_", control or {}),
+                            )
+                            for field in (
+                                "starting_units",
+                                "ordered_units",
+                                "first_loss_loop",
+                            )
+                        },
                         "orders": json.dumps(row["p1_ability_accepted"]),
                         "control_orders": json.dumps(control["p1_ability_accepted"])
                         if control
@@ -363,7 +417,8 @@ def report(roots, out, index, version):
     write_csv(
         out / "pairs.csv",
         pairs,
-        "bot id category status challenger control verdict_delta trade_delta orders control_orders directory",
+        "bot id category status challenger control verdict_delta trade_delta orders control_orders directory "
+        "starting_units ordered_units first_loss_loop control_starting_units control_ordered_units control_first_loss_loop",
     )
     write_csv(
         out / "later-review.csv",
