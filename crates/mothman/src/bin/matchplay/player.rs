@@ -20,6 +20,8 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "rally.rs"]
+mod rally;
 #[path = "research.rs"]
 mod research;
 #[path = "rush.rs"]
@@ -264,6 +266,7 @@ pub fn play(
     let mut battery_order = None;
     let mut first_supply_at_expansion = None;
     let mut chrono = chrono::Chrono::default();
+    let mut rallies = rally::Rallies::default();
     let mut construction = operations::objective::Progress::default();
     let mut first_retention = None;
     let mut retained_frames = 0u32;
@@ -604,6 +607,7 @@ pub fn play(
         if boost_pair {
             chrono.propose(&world, &mut external);
         }
+        rallies.propose(&world, &data, &map, &mut external);
         if support_tech && race == WorkerRace::Terran {
             if stats
                 .scans
@@ -742,6 +746,7 @@ pub fn play(
                     chrono.accepted(world.tick, action);
                 }
                 if result.accepted() {
+                    rallies.record(action);
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
                 if !result.accepted() {

@@ -2562,6 +2562,23 @@ It deliberately fills the first cap to test recovery from a supply block.
 The stop condition is a production test and supplies no strategic targets
 for a ladder game.
 
+### Production exits
+
+In matchplay, a busy Gateway or Robotics Facility with a blocked side
+can rally new units to a clear edge. The controller checks terrain,
+building foundations and resource obstacles along four short paths.
+It leaves the existing rally alone when all sides are open or none has
+a clear path. A production order for that building takes priority.
+The scheduler charges the rally like any other command. An accepted
+target suppresses repeats until the preferred exit changes.
+
+Compare frozen binaries with `tools/eval-loop/mobility_drill.py` using
+`--cases p7 t4 t5 t6 --cutoff 11200`. Look for ability 3673 in the command
+trace. Compare `departure_delays` in the report alongside first shots and
+worker losses.
+The edge check cannot establish that a unit has a path out of the whole
+base. Later construction and unit collisions can still block movement.
+
 ### Forecast the second supply purchase
 
 With `--second-army --forecast-supply`, a completed production structure

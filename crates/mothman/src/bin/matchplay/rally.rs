@@ -1,0 +1,231 @@
+//! Route newly trained ground units out of crowded production areas.
+use mothman::{
+    actions::{Action, Target},
+    arbitration::Intent,
+    scheduler::Candidate,
+    world::{MapInfo, Unit, UnitData, World},
+};
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+const RALLY: u32 = 3673;
+const GATEWAY: u32 = 62;
+const ROBOTICS_FACILITY: u32 = 71;
+const FACES: [(f32, f32); 4] = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
+// Leave room for a large ground unit next to a three-tile building.
+const CLEARANCE: f32 = 0.75;
+const EXIT: f32 = 1.5 + CLEARANCE;
+
+#[derive(Default)]
+pub struct Rallies(BTreeMap<u64, Target>);
+
+fn exit(u: &Unit, blockers: &[&Unit], map: &MapInfo) -> Option<Target> {
+    let center = (map.width as f32 / 2., map.height as f32 / 2.);
+    let open = |x: f32, y: f32| {
+        map.pathable(x, y)
+            && !blockers
+                .iter()
+                .any(|v| v.tag != u.tag && (v.x - x).hypot(v.y - y) < v.radius + CLEARANCE)
+    };
+    // Keep the default rally if every side is clear. For a crowded
+    // producer, check a short corridor but rally right at its edge.
+    if FACES
+        .into_iter()
+        .all(|(dx, dy)| open(u.x + dx * EXIT, u.y + dy * EXIT))
+    {
+        return None;
+    }
+    FACES
+        .into_iter()
+        .filter(|&(dx, dy)| {
+            [EXIT, 3., 4., 5.]
+                .into_iter()
+                .all(|r| open(u.x + dx * r, u.y + dy * r))
+        })
+        .map(|(dx, dy)| (u.x + dx * EXIT, u.y + dy * EXIT))
+        .min_by(|&(x, y), &(a, b)| {
+            (x - center.0)
+                .hypot(y - center.1)
+                .total_cmp(&(a - center.0).hypot(b - center.1))
+        })
+        .map(|(x, y)| Target::Point { x, y })
+}
+
+impl Rallies {
+    pub fn propose(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        external: &mut Vec<Candidate>,
+    ) {
+        let mut units: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, GATEWAY | ROBOTICS_FACILITY)
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !u.flying
+                    && !world.dead_units.contains(&u.tag)
+                    && !u.orders.is_empty()
+                    && u.progress >= 1.
+                    && !external.iter().any(|c| c.tags.contains(&u.tag))
+            })
+            .collect();
+        if units.is_empty() {
+            return;
+        }
+        // Foundations count. Moving units do not force rally changes.
+        let blockers: Vec<_> = world
+            .allies
+            .values()
+            .chain(world.neutral.values())
+            .filter(|v| {
+                !v.flying
+                    && (data.units.get(&v.kind).is_some_and(|k| k.structure)
+                        || v.mineral_contents > 0
+                        || v.vespene_contents > 0)
+            })
+            .collect();
+        units.sort_unstable_by_key(|u| u.tag);
+        for u in units {
+            if let Some(target) = exit(u, &blockers, map)
+                && self.0.get(&u.tag) != Some(&target)
+            {
+                external.push(Candidate {
+                    source: 3,
+                    intent: Intent::Routine,
+                    ability: RALLY,
+                    tags: vec![u.tag],
+                    target,
+                    value: 1,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
+    }
+    // Budget omissions and rejections must not consume a proposal.
+    pub fn record(&mut self, action: &Action) {
+        if let Action::UnitCommand {
+            ability: RALLY,
+            tags,
+            target,
+            ..
+        } = action
+        {
+            for &tag in tags {
+                self.0.insert(tag, *target);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::{Order, UnitType};
+
+    fn fixture() -> (World, UnitData, MapInfo) {
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend([0xff; 32]);
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: GATEWAY,
+                health: 500.,
+                progress: 1.,
+                x: 5.5,
+                y: 7.5,
+                radius: 1.5,
+                orders: vec![Order {
+                    ability: 917,
+                    ..Order::default()
+                }],
+                ..Unit::default()
+            },
+        );
+        let mut data = UnitData::default();
+        data.units.insert(
+            60,
+            UnitType {
+                structure: true,
+                ..UnitType::default()
+            },
+        );
+        (world, data, MapInfo::decode(&raw).unwrap())
+    }
+
+    fn foundation(world: &mut World, tag: u64, x: f32, y: f32) {
+        world.allies.insert(
+            tag,
+            Unit {
+                kind: 60,
+                tag,
+                x,
+                y,
+                radius: 1.,
+                health: 10.,
+                progress: 0.1,
+                ..Unit::default()
+            },
+        );
+    }
+
+    #[test]
+    fn reroute_only_after_new_blockage_and_retry_unacknowledged_orders() {
+        let (mut world, data, map) = fixture();
+        let mut rallies = Rallies::default();
+        let mut proposals = vec![];
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(proposals.is_empty());
+        foundation(&mut world, 2, 3., 7.);
+        rallies.propose(&world, &data, &map, &mut proposals);
+        let target = Target::Point { x: 7.75, y: 7.5 };
+        assert_eq!(proposals[0].target, target);
+        proposals.clear();
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert_eq!(proposals[0].target, target);
+        rallies.record(&Action::UnitCommand {
+            ability: RALLY,
+            tags: vec![1],
+            target,
+            queue: false,
+        });
+        proposals.clear();
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(proposals.is_empty());
+        // The tile next to the producer stays open, but its corridor closes.
+        foundation(&mut world, 3, 10., 7.);
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
+        foundation(&mut world, 4, 5., 10.);
+        foundation(&mut world, 5, 5., 5.);
+        proposals.clear();
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(proposals.is_empty());
+    }
+
+    #[test]
+    fn respect_production_claims_and_skip_idle_or_non_producers() {
+        let (mut world, data, map) = fixture();
+        foundation(&mut world, 2, 3., 7.);
+        let rallies = Rallies::default();
+        let mut proposals = vec![];
+        world.allies.get_mut(&1).unwrap().kind = ROBOTICS_FACILITY;
+        rallies.propose(&world, &data, &map, &mut proposals);
+        proposals[0].ability = 979;
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert_eq!(proposals.len(), 1);
+        proposals.clear();
+        world.allies.get_mut(&1).unwrap().kind = 59;
+        rallies.propose(&world, &data, &map, &mut proposals);
+        world.allies.get_mut(&1).unwrap().kind = GATEWAY;
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        rallies.propose(&world, &data, &map, &mut proposals);
+        assert!(proposals.is_empty());
+    }
+}
