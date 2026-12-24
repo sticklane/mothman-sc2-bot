@@ -24,6 +24,10 @@ impl Retreat {
         }
     }
 
+    pub(super) fn may_redirect(&self, unit: &Unit) -> bool {
+        unit.orders.is_empty() || self.attacking.contains(&unit.tag)
+    }
+
     pub(super) fn owns_route(&self, unit: &Unit) -> bool {
         self.attacking.contains(&unit.tag)
             && matches!(unit.orders.as_slice(),

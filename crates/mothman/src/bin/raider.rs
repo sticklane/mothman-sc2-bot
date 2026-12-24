@@ -151,6 +151,8 @@ fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
         ORACLE
+            | 98 // Spine Crawler
+            | 137 // Burrowed Creep Tumor
             | BURROWED_LURKER
             | 32
             | REAPER
@@ -231,7 +233,7 @@ impl Raid {
                     && (!front.iter().any(|w| !w.ally)
                         || front.iter().any(|w| {
                             !w.ally
-                                && (matches!(w.kind, 32 | BURROWED_LURKER)
+                                && (matches!(w.kind, 32 | 98 | 137 | BURROWED_LURKER)
                                     || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
@@ -976,10 +978,13 @@ mod tests {
         assert!(raid.validate(20, "Zerg").is_err());
         raid.advance = true;
         raid.withdraw = None;
-        raid.front.as_mut().unwrap()[2].kind = 32;
-        assert!(raid.validate(20, "Zerg").is_err());
-        raid.advance = false;
-        assert!(raid.validate(20, "Zerg").is_ok());
+        for kind in [32, 98, 137] {
+            raid.front.as_mut().unwrap()[2].kind = kind;
+            raid.advance = true;
+            assert!(raid.validate(20, "Zerg").is_err());
+            raid.advance = false;
+            assert!(raid.validate(20, "Zerg").is_ok());
+        }
     }
 
     #[test]

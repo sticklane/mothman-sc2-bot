@@ -257,6 +257,19 @@ python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report"
 - Each forecast compares three fits with the same examples, initial weights and training budget. The tracker control masks the extra channels. The next arm adds visible worker counts and injuries. The full arm adds nearby forces, health, support, distance to workers and other occupied sites. The inputs still include tracker evidence, so these are offline diagnostics. Neither network controls play.
 - The two targets are an additional worker death and an enemy-credited grounded town hall kill at the site within 30 seconds. The second fit requires a completed hall at contact. Lower Brier error is better. Compare `game_brier` first and check `window_brier` for sensitivity to long games. Five seeds check training variability on the same replays. Keep `windows.json` and `forecast.json` together for reproduction.
 
+## Can we draw defenders away from a Spine Crawler?
+
+In game 5231294 the first six Marines had full health at loop 4700. At 4704 they saw two Roaches and a Spine. Four Marines died before the first Roach. Test the formation on Ultralove with a real Spine on creep. The drill approximates Roach positions near the observed contact and lets SC2 choose their targets.
+
+Set the same paths as for the opening army drill below. Use a frozen `raider` with Creep Tumor and Spine support.
+
+```bash
+python3 -B tools/eval-loop/static_contact.py "$live" "$raider" "$trial/base" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new" --arena-dir "$arena" --jobs 3 --shadow "$live"
+```
+
+Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
+
 ## How much of the rush reaches the first fight?
 
 In game 5231043 two Zealots chased a scout and returned to their starting positions. The other two received the launch order. The bot counted the rush as launched before anyone crossed the map.

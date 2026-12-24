@@ -1,5 +1,6 @@
 //! Observation-driven initiatives for a group already assigned to home defense.
 
+pub mod fort;
 mod intercept;
 pub use intercept::defended_structure;
 mod mineral_escape;

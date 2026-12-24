@@ -30,6 +30,8 @@ mod guard;
 pub(super) mod objective;
 #[path = "operations/raid.rs"]
 mod raid;
+#[path = "operations/regroup.rs"]
+mod regroup;
 #[path = "operations/retreat.rs"]
 mod retreat;
 #[path = "operations/watch.rs"]
@@ -88,6 +90,7 @@ pub struct Operations {
     pub(super) diversion: divert::Diversion,
     zones: zones::Zones,
     spines: flank::Spines,
+    staging: BTreeMap<u64, regroup::Pause>,
     muster: contact::Muster,
     cohesion: Option<Cohesion>,
 }
@@ -584,6 +587,10 @@ impl Operations {
         }
         if self.wave.is_none() && self.cohesion.is_none() {
             self.spread_approach(world, data, map, &visible, &mut force, external);
+            self.regroup(world, data, map, &visible, &mut force, external);
+            if force.is_empty() {
+                return groups;
+            }
         }
         let prior_candidates = external.len();
         if let Some(cohesion) = &mut self.cohesion {
@@ -830,6 +837,97 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn regroup_keeps_the_local_fight_and_releases_with_support() {
+        use mothman::world::Weapon;
+        let (mut world, mut data, map) = fixture();
+        let weapon = |range, damage| Weapon {
+            target_type: 1,
+            damage,
+            speed: 1.,
+            attacks: 1,
+            range,
+            ..Default::default()
+        };
+        let marine = data.units.get_mut(&48).unwrap();
+        marine.movement_speed = 3.;
+        marine.weapons.push(weapon(5., 6.));
+        data.units.insert(
+            98,
+            UnitType {
+                structure: true,
+                ground_range: 7.,
+                weapons: vec![weapon(7., 25.)],
+                ..Default::default()
+            },
+        );
+        let mut gun = unit(20, 98, 2., 4.);
+        gun.health = 300.;
+        let goal = xy(&gun);
+        let mut ops = Operations {
+            home: Some((80., 80.)),
+            objective: Some(goal),
+            ..Default::default()
+        };
+        ops.structures.insert(
+            gun.tag,
+            Structure {
+                position: goal,
+                flying: false,
+            },
+        );
+        let mut lead = unit(2, 48, 7., 4.);
+        lead.orders.push(Order {
+            ability: ATTACK,
+            point: Some(goal),
+            target: 0,
+        });
+        let mut queued = lead.clone();
+        queued.tag = 3;
+        world.allies.insert(2, lead.clone());
+        world.allies.insert(3, queued.clone());
+        let attack = |tag, queue| Action::UnitCommand {
+            ability: ATTACK,
+            target: Target::Point { x: 2., y: 4. },
+            tags: vec![tag],
+            queue,
+        };
+        ops.record(&attack(2, false), true);
+        ops.record(&attack(3, false), true);
+        ops.record(&attack(3, true), true);
+        let distant = unit(4, 48, 60., 60.);
+        let mut orders = Vec::new();
+        let mut force = vec![&lead, &queued, &distant];
+        ops.regroup(&world, &data, &map, &[&gun], &mut force, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].ability, 16);
+        let Target::Point { x, y } = orders[0].target else {
+            panic!()
+        };
+        assert!(distance(goal, (x, y)) > 7.);
+        // The site remains in memory across fog. The other front is free.
+        world.tick += 2000;
+        let safe = unit(2, 48, x, y);
+        let mut force = vec![&safe, &distant];
+        ops.regroup(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(force, [&distant]);
+        let backup = unit(5, 48, x, y);
+        let mut force = vec![&safe, &backup, &queued, &distant];
+        ops.regroup(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(force.len(), 4);
+        assert!(ops.staging.is_empty());
+        // Finishing a weak gun and meeting an unfinished one need no detour.
+        for (hp, progress) in [(1., 1.), (300., 0.9)] {
+            gun.health = hp;
+            gun.progress = progress;
+            let mut force = vec![&lead];
+            ops.regroup(&world, &data, &map, &[&gun], &mut force, &mut orders);
+            assert!(ops.staging.is_empty());
+        }
+        assert_eq!(orders.len(), 1);
     }
 
     #[test]

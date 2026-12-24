@@ -79,7 +79,17 @@ def checked_front(
 
 
 def run_cases(
-    description, scenario, review, *, arena, seed, race, cases, limits, rush=False
+    description,
+    scenario,
+    review,
+    *,
+    arena,
+    seed,
+    race,
+    cases,
+    limits,
+    rush=False,
+    argv=None,
 ):
     parser = argparse.ArgumentParser(description=description)
     for name in ("binary", "raider", "out"):
@@ -90,7 +100,7 @@ def run_cases(
     parser.add_argument("--cases", choices=cases, nargs="+", default=cases)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--review", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if len(set(args.cases)) != len(args.cases) or args.jobs < 1:
         parser.error("use distinct cases and a positive job count")
     arena_map = resolve_map(args.arena_dir, arena)
