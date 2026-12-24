@@ -563,6 +563,11 @@ pub fn play(
                 });
             }
         }
+        if race == WorkerRace::Terran
+            && let Some(before) = previous.as_deref()
+        {
+            mining.recover(&world, before, &data, &slots, &mut external);
+        }
         if expand {
             mining.propose_expansion(&world, race, &slots, &mut external);
         }

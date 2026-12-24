@@ -12,6 +12,7 @@ use std::{collections::HashSet, num::NonZeroU32};
 mod expansion;
 pub use expansion::BaseOccupancy;
 mod gas;
+mod recovery;
 pub use gas::GasOccupancy;
 
 const MINING: u32 = u32::MAX;
@@ -124,15 +125,7 @@ impl Mining {
         if world.tick == 0 {
             return;
         }
-        let mut excluded = self.excluded(reserved, orders);
-        excluded.extend(self.gas.as_ref().and_then(|gas| gas.builder.map(|b| b.0)));
-        excluded.extend(
-            self.accepted
-                .iter()
-                .rev()
-                .take_while(|(tick, _, _)| world.tick.saturating_sub(*tick) < 8)
-                .map(|&(_, worker, _)| worker),
-        );
+        let excluded = self.transfer_exclusions(world, reserved, orders);
         if let Some((worker, patch)) = self.expansion.propose(world, race, &excluded) {
             orders.push(Candidate {
                 source: EXPANSION_MINING,
@@ -148,6 +141,25 @@ impl Mining {
 
     pub fn base_occupancy(&self, world: &World, race: WorkerRace) -> Vec<BaseOccupancy> {
         self.expansion.occupancy(world, race)
+    }
+
+    // Leave newly accepted mining transfers alone until they are visible.
+    fn transfer_exclusions(
+        &self,
+        world: &World,
+        reserved: &[ProductionSlot],
+        orders: &[Candidate],
+    ) -> HashSet<u64> {
+        let mut excluded = self.excluded(reserved, orders);
+        excluded.extend(self.gas.as_ref().and_then(|gas| gas.builder.map(|b| b.0)));
+        excluded.extend(
+            self.accepted
+                .iter()
+                .rev()
+                .take_while(|(tick, _, _)| world.tick.saturating_sub(*tick) < 8)
+                .map(|&(_, worker, _)| worker),
+        );
+        excluded
     }
 
     fn excluded(&self, reserved: &[ProductionSlot], orders: &[Candidate]) -> HashSet<u64> {

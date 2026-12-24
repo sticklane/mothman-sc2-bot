@@ -2,7 +2,7 @@
 
 use crate::{
     economy::WorkerRace,
-    perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, enemy_visible},
+    perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS},
     world::{Unit, World},
 };
 use serde::Serialize;
@@ -231,19 +231,17 @@ impl Expansion {
     }
 }
 
-fn safe_route(world: &World, from: &Unit, to: &Unit) -> bool {
+pub(super) fn safe_route(world: &World, from: &Unit, to: &Unit) -> bool {
     let x = f64::from(from.x);
     let y = f64::from(from.y);
     let dx = f64::from(to.x) - x;
     let dy = f64::from(to.y) - y;
     let length2 = dx * dx + dy * dy;
+    // The current raw observation can still contain attackers when their
+    // tiles enter fog. A worker needs a safe route even when no weapon
+    // can target the contact directly.
     !world.enemies.values().any(|enemy| {
-        if enemy.health <= 0.0
-            || enemy.hallucination
-            || enemy.cloak == 1
-            || world.dead_units.contains(&enemy.tag)
-            || !enemy_visible(world, enemy)
-        {
+        if enemy.health <= 0.0 || enemy.hallucination || world.dead_units.contains(&enemy.tag) {
             return false;
         }
         let ex = f64::from(enemy.x) - x;
@@ -274,13 +272,13 @@ fn worker_kind(race: WorkerRace) -> u32 {
         WorkerRace::Zerg => 104,
     }
 }
-fn is_gather(ability: u32) -> bool {
+pub(super) fn is_gather(ability: u32) -> bool {
     matches!(ability, 1 | 295 | 298 | 1183 | 3666)
 }
-fn carrying(unit: &Unit) -> bool {
+pub(super) fn carrying(unit: &Unit) -> bool {
     unit.buffs.iter().any(|buff| matches!(buff, 271..=275))
 }
-fn ready(unit: &Unit, tag: u64) -> bool {
+pub(super) fn ready(unit: &Unit, tag: u64) -> bool {
     tag != 0
         && unit.tag == tag
         && unit.x.is_finite()

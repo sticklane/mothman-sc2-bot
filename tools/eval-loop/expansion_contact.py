@@ -14,6 +14,7 @@ MAP = "MagannathaAIE_v2.SC2Map"
 HOME = [141.5, 38.5]
 SITE = [117.5, 28.5]
 LIMIT = 4480
+RECOVERY_LIMIT = 5376
 # First player-vision sample with a Zergling at 3296. Guest orders at
 # 3317, 3333 and 3345 targeted the new hall. Spawn points and the single
 # synchronized order are approximations. Keep the real economy and army.
@@ -22,6 +23,8 @@ WAVES = {
     "early": [(3120, 8, 116, 34)],
     "late": [(3616, 8, 116, 34)],
     "heavy": [(3296, 12, 116, 34)],
+    "heavy-late": [(3408, 12, 116, 34)],
+    "eleven": [(3296, 11, 116, 34)],
     "advance": [(3256, 8, 116, 39)],
     "advance-early": [(3080, 8, 116, 39)],
     "pair": [(3256, 2, 116, 39)],
@@ -50,7 +53,7 @@ def scenario(case):
         "waves": [],
         "front": front,
     }
-    if case in {"contact", "early", "late", "heavy"}:
+    if case in {"contact", "early", "late", "heavy", "heavy-late", "eleven"}:
         spec["attack_base"] = True
     return spec
 
@@ -76,7 +79,7 @@ def outcome(buildings, side):
     }
 
 
-def review(path, case):
+def review(path, case, *, recovery=False):
     m = json.loads(path.read_bytes())
     host, guest = m["host"], m["guest"]
     spec = scenario(case)
@@ -91,7 +94,9 @@ def review(path, case):
         or host["opponent_binary_sha256"] != guest["binary_sha256"]
         or guest["opponent_binary_sha256"] != host["binary_sha256"]
         or not host["seed"] == guest["seed"] == 6791
-        or not host["end_tick"] == guest["end_tick"] == LIMIT
+        or not host["end_tick"]
+        == guest["end_tick"]
+        == (RECOVERY_LIMIT if recovery else LIMIT)
         or not host["gas"]
         or not host["expand"]
         or not host.get("wait_for_support")
@@ -141,6 +146,14 @@ def review(path, case):
     diff = host.get("shadow", {}).get("first_difference")
     return dict(
         case=case,
+        end=host["end_tick"],
+        hall=hall,
+        interventions=[
+            (r["tick"], c["ability"], c["tags"])
+            for r in samples
+            for c in r["commands"]
+            if c["target"] == hall and c["code"] == 1 and c["ability"] in (1, 316)
+        ],
         **cc,
         visible=first["tick"],
         attack=order,
@@ -159,6 +172,11 @@ def main():
         parser.add_argument(arg, type=Path)
     parser.add_argument("case", choices=WAVES)
     parser.add_argument("--shadow", type=Path)
+    parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help="observe repairs and rebuilding through loop 5376",
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / (args.case + ".json")
@@ -172,7 +190,7 @@ def main():
         host_race="Terran",
         guest_race="Zerg",
         seed=6791,
-        loop_limit=LIMIT,
+        loop_limit=RECOVERY_LIMIT if args.recovery else LIMIT,
         gas=True,
         expand=True,
         host_support=True,
@@ -183,7 +201,7 @@ def main():
         shadow=args.shadow,
     )
     path.write_text(json.dumps(m))
-    print(json.dumps(review(path, args.case)))
+    print(json.dumps(review(path, args.case, recovery=args.recovery)))
 
 
 if __name__ == "__main__":

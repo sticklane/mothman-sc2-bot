@@ -177,6 +177,24 @@ The drill runs Terran production from the initial workers on Magannatha. Only th
 
 Compare the first visible attacker, the first accepted Marine or Reaper attack order and the first command difference on identical observations. Inspect the target in the saved commands before attributing a change to defense. A hold requires the original expansion to finish and survive through loop 4480. Report unfinished sites, later replacements, deaths and command errors separately. Recheck mining and survival over a longer window before concluding the economy recovered.
 
+### Check construction recovery and mining
+
+Run the same paired commands with `--recovery` to extend the window to loop 5376. Include `eleven` and `heavy-late` to vary damage near completion. Use a fresh trial directory. Run the following from the repository root to verify mineral returns with fog of war enabled.
+
+```bash
+vision="$trial/vision"
+python3 -B tools/eval-loop/expansion_mining.py stage "$vision" "$trial"/{live,candidate}/*.json
+xargs -r -n 2 -P 3 podman run --rm --network none --pull=never \
+  -v "$vision/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$vision/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out < "$vision/jobs.txt"
+python3 -B tools/eval-loop/expansion_mining.py report "$vision" "$trial"/{live,candidate}/*.json
+```
+
+An unload requires a mineral carrier returning to the original hall followed four loops later by the same SCV without cargo at that hall. Report sites that finished and survived separately from those that also received minerals. A lost hall may have received deliveries before it fell. Never convert the count into a mineral balance. Repairs cost resources too.
+
+Inspect the first changed command. Ability 1 on a stalled site orders a replacement SCV to resume construction. Ability 316 orders a repair. Check whether the SCV arrived and whether health recovered. Compare the current raw contacts with the visibility of their tiles before sending another worker through the fight.
+
 ## Compare orders at simultaneous threats
 
 Start with the saved Dec 18 run in `checks/fronts-1049`. Use **Compare orders** in the defense dashboard. **Hall fell, orders elsewhere** shows a specific failure to review. A site lost its town hall, at least one defender's first traceable order went to another threatened site and none went here. This happened in 10 of 75 held-out windows. Four of those sites subsequently received an order in the first five seconds. The bot may have been fighting already or unable to reach the site.

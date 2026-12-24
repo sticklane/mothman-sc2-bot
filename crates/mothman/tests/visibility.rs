@@ -42,6 +42,58 @@ fn visibility_uses_floored_world_cells_with_increasing_y() {
 }
 
 #[test]
+fn losing_sight_of_a_tile_does_not_clear_an_observed_threat_from_a_worker_route() {
+    use mothman::{
+        local::mining::Mining,
+        perception::enemy_visible,
+        world::{Unit, UnitData, UnitType},
+    };
+    let mut world = observation(Some((8, 1, 1, &[1])));
+    world.enemies.get_mut(&55).unwrap().health = 35.;
+    assert!(!enemy_visible(&world, &world.enemies[&55]));
+    let mut data = UnitData::default();
+    data.units.insert(
+        18,
+        UnitType {
+            structure: true,
+            ability: 318,
+            ..Default::default()
+        },
+    );
+    world.allies.insert(
+        1,
+        Unit {
+            tag: 1,
+            kind: 18,
+            x: 3.,
+            progress: 0.5,
+            health: 500.,
+            ..Default::default()
+        },
+    );
+    world.allies.insert(
+        2,
+        Unit {
+            tag: 2,
+            kind: 45,
+            x: 22.,
+            progress: 1.,
+            health: 45.,
+            ..Default::default()
+        },
+    );
+    let before = world.clone();
+    world.tick += 4;
+    let mut orders = Vec::new();
+    let mining = Mining::default();
+    mining.recover(&world, &before, &data, &[], &mut orders);
+    assert!(orders.is_empty());
+    world.enemies.clear();
+    mining.recover(&world, &before, &data, &[], &mut orders);
+    assert_eq!(orders[0].tags, [2]);
+}
+
+#[test]
 fn missing_and_malformed_grids_preserve_the_observation() {
     for grid in [
         None,
