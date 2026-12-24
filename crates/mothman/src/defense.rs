@@ -281,6 +281,7 @@ pub(crate) fn plan_orders(
             .copied()
             .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
         &shooters,
+        |target| directive == Directive::Hold && working_hall(world, data, target, &enemies),
     ) {
         let available = ready.len();
         if split_fire {
@@ -850,23 +851,62 @@ pub fn defer_shot(armed: bool, minimum_only: bool, lethal: bool) -> bool {
     !armed && minimum_only && !lethal
 }
 
+// The caller supplies player-visible contacts. A single passing worker
+// is insufficient evidence of a mineral line.
+fn working_hall(world: &World, data: &UnitData, hall: &Unit, contacts: &[&Unit]) -> bool {
+    use crate::perception::{MINERAL_RADIUS, town_hall, worker};
+    town_hall(hall, world)
+        && hall.progress >= 1.
+        && data
+            .units
+            .get(&hall.kind)
+            .is_some_and(|k| k.weapons.is_empty())
+        && contacts
+            .iter()
+            .filter(|u| {
+                worker(u)
+                    && !u.lifted()
+                    && !world.dead_units.contains(&u.tag)
+                    && distance_sq(xy(u), xy(hall)) <= MINERAL_RADIUS.powi(2)
+            })
+            .nth(1)
+            .is_some()
+}
+
 fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
     shooters: &[(&'a Unit, &UnitType)],
+    working_line: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
     enemies
         .filter_map(|enemy| {
             if !targetable(enemy) {
                 return None;
             }
-            let ready: Vec<_> = shooters
+            let mut ready: Vec<_> = shooters
                 .iter()
                 .filter(|(unit, kind)| in_reach(unit, kind, enemy))
                 .map(|&(unit, _)| unit)
                 .collect();
             if ready.is_empty() {
                 return None;
+            }
+            // Let mobile melee units continue through the line instead of
+            // pinning them to the hall. Keep finishing and uncertain shots.
+            if working_line(enemy)
+                && split_fire::volley(data, enemy, &ready).is_some_and(|v| v.lethal.is_none())
+            {
+                ready.retain(|u| {
+                    let kind = &data.units[&u.kind];
+                    u.flying
+                        || kind.movement_speed <= 0.
+                        || kind.ground_range > 1.
+                        || crate::perception::worker(u)
+                });
+                if ready.is_empty() {
+                    return None;
+                }
             }
             let active = ready
                 .iter()
@@ -1376,7 +1416,7 @@ mod tests {
         };
         let shooters = [(&tank, &deployed), (&marine, &rifle)];
         let data = UnitData::default();
-        let (_, ready) = focus(&data, [&target].into_iter(), &shooters).unwrap();
+        let (_, ready) = focus(&data, [&target].into_iter(), &shooters, |_| false).unwrap();
         assert_eq!(ready.iter().map(|u| u.tag).collect::<Vec<_>>(), [2]);
         target.x = 3.25;
         assert!(in_reach(&tank, &deployed, &target));
@@ -2324,5 +2364,99 @@ mod assault_tests {
         // Ordinary in-range focus already provides a response.
         world.allies.get_mut(&1).unwrap().x = 8.1;
         assert_eq!(responders(&world, Directive::Detachment), [1]);
+    }
+}
+
+#[cfg(test)]
+mod raid_tests {
+    use super::*;
+    use crate::world::Weapon;
+
+    fn unit(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bypass_requires_an_active_unarmed_hall_with_multiple_local_workers() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let mut hall = unit(10, 59);
+        let first = unit(11, 84);
+        let mut second = unit(12, 84);
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        assert!(working_hall(&world, &data, &hall, &[&first, &second]));
+        assert!(!working_hall(&world, &data, &hall, &[&first]));
+        second.x = crate::perception::MINERAL_RADIUS as f32 + 1.;
+        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        second.x = 0.;
+        world.dead_units.push(second.tag);
+        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        world.dead_units.clear();
+        hall.progress = 0.9;
+        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        hall.progress = 1.;
+        data.units
+            .get_mut(&59)
+            .unwrap()
+            .weapons
+            .push(Weapon::default());
+        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+    }
+
+    #[test]
+    fn only_mobile_melee_defers_and_a_lethal_volley_still_finishes() {
+        let mut data = UnitData::default();
+        let mut hall = unit(10, 59);
+        data.units.insert(
+            59,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let ling = unit(1, 105);
+        let marine = unit(2, 48);
+        for (kind, range) in [(105, 0.1), (48, 5.)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: range,
+                    movement_speed: 3.,
+                    weapons: vec![Weapon {
+                        damage: 5.,
+                        attacks: 1,
+                        target_type: 1,
+                        range,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let squad = [(&ling, &data.units[&105]), (&marine, &data.units[&48])];
+        let fire = |hall: &Unit, line: bool| {
+            focus(&data, [hall].into_iter(), &squad, |_| line)
+                .map(|(_, units)| units.into_iter().map(|u| u.tag).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(fire(&hall, false), [1, 2]);
+        assert_eq!(fire(&hall, true), [2]);
+        assert!(focus(&data, [&hall].into_iter(), &squad[..1], |_| true).is_none());
+        hall.health = 10.;
+        assert_eq!(fire(&hall, true), [1, 2]);
+        hall.shield = 5.;
+        assert_eq!(fire(&hall, true), [2]);
     }
 }

@@ -295,7 +295,7 @@ mod tests {
                 (u, &data.units[&u.kind])
             })
             .collect();
-        super::super::focus(data, world.enemies.values(), &shooters)
+        super::super::focus(data, world.enemies.values(), &shooters, |_| false)
             .unwrap()
             .0
             .tag
