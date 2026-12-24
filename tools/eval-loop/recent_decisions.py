@@ -290,6 +290,23 @@ def render(data, output, review=None):
     save(output, template.replace("__REPORT__", encode(dict(data, games=games))))
 
 
+def partition(games):
+    """Keep confirmed pregame failures separate. Missing played games still fail."""
+    failed = []
+    played = {}
+    for mid, entries in games.items():
+        if all(
+            g.get("cause") == "INITIALIZATION_FAILURE"
+            and g.get("result") == "NONE"
+            and g.get("delta") == 0
+            for g in entries
+        ):
+            failed.append(entries)
+        else:
+            played[mid] = entries
+    return played, failed
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("ratings", "replays", "play", "output"):
@@ -301,6 +318,7 @@ def main():
     snapshot = json.loads(args.ratings.read_bytes())
     games = roster(snapshot)
     versions(games, args.play.parent / "ratings", snapshot["at"])
+    games, failures = partition(games)
     tasks = [(args.replays / f"{i}.SC2Replay", entries) for i, entries in games.items()]
     with ProcessPoolExecutor(args.jobs) as pool:
         views = [g for group in pool.map(read_game, tasks) for g in group]
@@ -309,6 +327,7 @@ def main():
         "at": snapshot["at"],
         "baseline": snapshot["baseline"],
         "pro_games": len(builds) // 2,
+        "failed_starts": failures,
         "games": [compare(g, refs, builds) for g in views],
     }
     save(args.output, encode(data))

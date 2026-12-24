@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from decision_pairs import signature
-from recent_decisions import active, lead_up, roster, structural, versions
+from recent_decisions import active, lead_up, partition, roster, structural, versions
 from situations import WINDOW
 
 
@@ -84,3 +84,16 @@ class Recent(unittest.TestCase):
         self.assertEqual(lead["samples"], stream[1:3])
         self.assertEqual(lead["ready"], {"Refinery": 1})
         self.assertEqual(active([(start, None), (start, t), (t, None)], t), 2)
+
+    def test_no_replay_only_for_neutral_initialization_failure(self):
+        failure = {"result": "NONE", "cause": "INITIALIZATION_FAILURE", "delta": 0}
+        groups = {
+            1: [failure],
+            2: [dict(failure, result="LOSS")],
+            3: [dict(failure, delta=-1)],
+            4: [dict(failure, cause="GAME_RULES")],
+            5: [failure, dict(failure, result="WIN")],
+        }
+        played, failed = partition(groups)
+        self.assertEqual(failed, [[failure]])
+        self.assertEqual(set(played), {2, 3, 4, 5})

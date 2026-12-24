@@ -17,6 +17,7 @@ th,td{border-bottom:1px solid #344553;padding:8px;vertical-align:top}th{white-sp
 </style>
 <header><small id="stamp"></small><h1>Where games turn</h1>
 <p>See what was happening a minute before a base got hit. Compare the next 30 seconds with similar pro situations, including in games we won.</p></header>
+<p id="failures" hidden></p>
 <div class="grid" id="filters"></div>
 <div class="grid" id="totals"></div>
 <div id="summary"></div>
@@ -45,6 +46,11 @@ const all=data.games, options=[
  ['Matchup',g=>g.matchup],['Account',g=>g.bot.slice(8)],['Our opening',g=>g.openings[0]],['Their opening',g=>g.openings[1]],
  ['Archive',g=>g.archive?.slice(0,8)||'Unverified']];
 $('stamp').textContent='MATCHUP LAB   /   '+data.at.slice(0,16).replace('T',' ')+' UTC   /   '+data.pro_games+' pro training games';
+if(data.failed_starts?.length){
+ const status=$('failures');
+ status.hidden=false;
+ status.textContent='Excluded before play due to initialization failure. '+data.failed_starts.map(([g])=>g.id+' ('+g.bot+' vs '+g.opponent+')').join(', ');
+}
 for(const [name,f,initial] of options){
  const label=document.createElement('label'),s=document.createElement('select');
  label.append(name,s);$('filters').append(label);

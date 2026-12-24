@@ -4790,8 +4790,9 @@ python3 -B tools/eval-loop/recent_decisions.py \
   --html "$STUDY/recent.html" --review "$ARENA/replay-review-867078a6/situations"
 ```
 
-The reader checks account start dates and both replay names. A missing game
-stops the report. Filter by account, last verified archive at game start, actual
+The reader checks account start dates and both replay names. The report lists
+zero-delta initialization failures with no result separately. A missing replay
+for any played game stops the report. Filter by account, last verified archive at game start, actual
 matchup, profile, both openings and outcome. Internal games contribute both
 perspectives and are shown separately. The default view shows standard Rust
 against external opponents.
@@ -4808,3 +4809,27 @@ the score or training set. They require at least three distinct pro games,
 matching three-minute openings for both sides and the existing economy
 signature and distance filter. Separate repeated windows from independent
 games. The pro validation split remains untouched.
+
+## Retest gas production while defending expansions
+
+Build the siege binary for each revision with native_trial.py. Use a fresh
+output directory inside the local arena. Run from the checkout.
+
+```bash
+python3 -B tools/eval-loop/gas_pressure.py \
+  "$BASELINE/siege" "$CANDIDATE/siege" "$OUTPUT"
+```
+
+The four tests use ladder map and race combinations with synthetic attacks
+against a computer opponent. Use --seed 5229413 for two simultaneous attacks
+in TvZ, 5230256 for mixed Terran infantry in PvT, 5230724 for two Marine
+groups in ZvT or 5231300 for Stalkers after a Zerg rush. Each pair shares
+its seed and wave locations. Saved reports are reused only after checking
+the binaries, maps, settings and replay hashes. An early end before the
+injection or a missing common sample fails the comparison.
+
+Read the bank, army investment and worker count just before the attack and
+at the last common tracker sample. Worker deaths include all losses through
+that sample. Peak gas assignments and game results cover each full run.
+Inspect rejected and delayed commands even in wins. Check the first changed
+production command in the saved study frames. More gas alone is not a win.
