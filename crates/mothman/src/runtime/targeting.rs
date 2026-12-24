@@ -3,11 +3,18 @@
 //! the threat. Share the restriction only for direct attacks.
 use super::{ActionResult, Candidate, HashMap, Primary, Target, UnitData, World};
 use crate::perception::{enemy_visible, ground_range};
+use crate::world::Unit;
 
 // A stationary landing rejected ground fire through loop 24 and
 // allowed it at loop 28. A server error on its own gets one second.
 const LANDING_LOOPS: u32 = 24;
 const RETRY_LOOPS: u32 = 22;
+
+// SC2 can report the ground type before horizontal deceleration ends.
+// Always measure from the same landing point, never from the last step.
+fn within_footprint(u: &Unit, x: f32, y: f32) -> bool {
+    (u.x - x).hypot(u.y - y) <= u.radius
+}
 
 struct Window {
     tick: u32,
@@ -27,10 +34,8 @@ impl Restrictions {
             if let Some(old) = previous.enemies.get(&tag)
                 && old.flying
                 && !u.flying
-                // Buildings can land before changing type. A simultaneous
-                // morph can finish moving within the new footprint. Anchor
-                // at touchdown so subsequent ground movement releases fire.
-                && (old.kind == u.kind || (old.x - u.x).hypot(old.y - u.y) <= u.radius)
+                // Buildings can land before changing type.
+                && (old.kind == u.kind || within_footprint(u, old.x, old.y))
                 && old.health > 0.
                 && enemy_visible(previous, old)
                 && enemy_visible(now, u)
@@ -57,8 +62,8 @@ impl Restrictions {
             let Some(age) = world.tick.checked_sub(window.tick) else {
                 return false;
             };
-            if let Some(pos) = window.anchor {
-                age <= LANDING_LOOPS && pos == (u.kind, u.x, u.y)
+            if let Some((kind, x, y)) = window.anchor {
+                age <= LANDING_LOOPS && kind == u.kind && within_footprint(u, x, y)
             } else {
                 age <= RETRY_LOOPS
             }

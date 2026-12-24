@@ -450,6 +450,33 @@ fn landing_can_move_within_the_footprint_while_changing_type() {
 }
 
 #[test]
+fn touchdown_stays_anchored_during_deceleration_and_expires_on_schedule() {
+    // Two observed landings. One failed on the next frame, the other
+    // failed five frames later after horizontal motion had stopped.
+    for (approach, drift, end) in [(0.466, 0.303, 0.424), (0.264, 0.099, 0.099)] {
+        let mut rt = runtime();
+        let mut before = flight_frame(4, true);
+        before.enemies.get_mut(&50).unwrap().x = -approach;
+        let mut now = flight_frame(8, false);
+        now.enemies.get_mut(&50).unwrap().radius = 0.75;
+        rt.observe_transitions(&before, &now);
+        let ground = candidate(23, 50, &[1], Intent::Routine);
+        for elapsed in (4..=24).step_by(4) {
+            now.tick = 8 + elapsed;
+            now.enemies.get_mut(&50).unwrap().x = if elapsed == 4 { drift } else { end };
+            assert!(
+                attack_frame(&mut rt, &now, std::slice::from_ref(&ground))
+                    .0
+                    .actions()
+                    .is_empty()
+            );
+        }
+        now.tick = 36;
+        assert_eq!(attack_frame(&mut rt, &now, &[ground]).0.actions().len(), 1);
+    }
+}
+
+#[test]
 fn landing_can_start_before_the_flying_type_changes() {
     let mut rt = runtime();
     let mut before = flight_frame(4, true);
@@ -471,6 +498,7 @@ fn a_sighting_gap_movement_or_same_domain_morph_cannot_delay_fire() {
     let mut now = flight_frame(8, false);
     let mut changed = now.clone();
     changed.enemies.get_mut(&50).unwrap().kind = 99;
+    now.enemies.get_mut(&50).unwrap().radius = 0.75;
     let mut moved = now.clone();
     moved.enemies.get_mut(&50).unwrap().x += 1.;
     let mut rt = runtime();
@@ -482,6 +510,11 @@ fn a_sighting_gap_movement_or_same_domain_morph_cannot_delay_fire() {
     rt.observe_transitions(&flight_frame(12, true), &now);
     assert!(!rt.targeting.is_empty());
     moved.tick = 20;
+    moved.enemies.get_mut(&50).unwrap().x = 0.5;
+    rt.targeting.observe(&moved);
+    assert!(!rt.targeting.is_empty());
+    moved.tick = 24;
+    moved.enemies.get_mut(&50).unwrap().x = 1.;
     rt.targeting.observe(&moved);
     assert!(rt.targeting.is_empty());
 }
