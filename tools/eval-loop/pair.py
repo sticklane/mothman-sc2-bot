@@ -30,7 +30,21 @@ def invoke(*args):
     )
 
 
-def sim(lane, snap, out):
+def available_cpus():
+    return (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else (os.cpu_count() or 1)
+    )
+
+
+def sim_workers(lane):
+    # Leave capacity for the concurrent SC2 lane. Each histogram worker
+    # runs one independent episode. Keep the macro simulator unchanged.
+    return min(4, max(2, available_cpus() // 8)) if lane == "histogram" else 2
+
+
+def sim(lane, snap, out, workers):
     from sim_worker import simulate
 
     text = (snap / "lib/headless-macro-sim.rkt").read_text()
@@ -44,7 +58,7 @@ def sim(lane, snap, out):
         episodes=["all"],
         races=list("PTZ"),
         scripts=scripts,
-        workers=2,
+        workers=workers,
         timeout=900,
     )
 
@@ -81,11 +95,12 @@ def delta(lane, a, b):
 
 
 def sims(lane, snaps, out):
+    workers = sim_workers(lane)
     results = []
     for name, snap in snaps:
         print(time.ctime(), lane, name, snap, flush=True)
         dest = out / name
-        result = sim(lane, snap, dest)
+        result = sim(lane, snap, dest, workers)
         if lane == "macro":
             result.update(read(dest / result["artifacts"]["raw"]))
         results.append(result)
@@ -550,11 +565,7 @@ def ladder_manifest(lane, plan, n, candidate, *, workers=0):
 def arena_workers(drill):
     # Reserve a hardware thread per SC2 process, plus capacity for the bots
     # and the parallel CPU simulations. Pick once before launching either arm.
-    cpus = (
-        len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else (os.cpu_count() or 1)
-    )
+    cpus = available_cpus()
     return max(1, min(8 if drill else 6, cpus // 4))
 
 
