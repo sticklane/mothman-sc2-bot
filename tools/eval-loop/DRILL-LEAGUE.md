@@ -41,3 +41,23 @@ Rebuild the pro index with the current drill_choices.py before comparing Blink. 
 The attack_after_blink signal requires a later attack order from a Stalker on that front within the same four-second window. A teammate may give the attack. An order near the end of the window has little time for a follow-up. Review the next exchange and check actual displacements, weapon cooldowns and casualties before judging the decision. Replay orders alone cannot establish a successful cast or hit.
 
 In exchanges.csv and the per-game analysis, each side's deaths are split by the recorded killer. The by_roster count covers units on the opposing front at the start of the window. The by_other count covers known killers absent from that set, including possible reinforcements or units missing from the position sample. The by_unknown count covers deaths without a killer tag. The arrays use the same order as deaths, with our losses first. These counts describe last hits and cannot attribute all damage to the killer.
+
+## Which orders let the bot keep mining?
+
+Generate a small catalog before running the league. It contains five reference setups and ten variants. Use the same snapshot and roster throughout.
+
+```bash
+python3 -B opponent_drills.py "$OUT/lines.json"
+python3 -Bu drill_league.py --snapshot "$SNAPSHOT" --arena "$ARENA" --maps "$ARENA/maps" \
+  --catalog "$OUT/lines.json" --out "$OUT/lines" --workers 4
+```
+
+A packaged Rust challenger needs `"continuous_clock": true` in its roster entry to check simulated time across setup. Its setup actions are suppressed and acknowledged as unsupported. Check that the bot actually issued accepted orders after play started. Keep related implementations together in train and validation splits.
+
+* **Worker defense.** Compare a single attacking Probe with four or eight kiting Probes. Against eight, compare 75 and 100 minerals. Inspect the first accepted attack, group size and first production orders. Did an attack pull the builder off a gas order? Does the next worker resume the same job?
+* **Recovery.** The four and eight attacker cases opt into `measure_recovery`. They keep playing to the time limit after the last attacker dies. Check minerals collected after clearance alongside the number of loops left. A blank means no observation, and zero minerals over a long window deserves review even after a clean hold. Compare totals only across equal windows in economy.csv. Look for eliminations in pairs.csv and the underlying arena.json.
+* **Production.** Compare gatefixed and rushgate with the same Gateway, Pylon and defenders. Only the latter allows macro. Compare each bot to its paired control before comparing across scenarios. League seeds depend on scenario ID.
+* **Runbys.** Change the screen or approach and check transfer to SCVs. In addition to worker kills, check losses, direct building targets and whether destroying the last building stopped the drill early.
+* **Terran defense.** Move the Hellions nine tiles sideways. Check where the Marines fight and how many workers are lost before the Hellions can fire. Measure minerals over the full window.
+
+The initial Acropolis comparison used public AI Arena packages. The 12PoolBot micro controller estimates losses before choosing a runby, combat or retreat. The Protoss bot really stops its opening and clears pending construction on worker rush detection. SmoothBrain estimates when combatants can contribute to a fight. These source observations motivate tests. Verify the actual orders in the drill before attributing results to a particular branch.

@@ -4594,3 +4594,28 @@ unobserved. One tick can contain multiple orders. These are global orders,
 not worker births or proof of an idle producer. SC2 command frames and
 tracker completion times can differ by a few loops. Check losses, supply,
 jobs and the fate of the base before proposing earlier production.
+
+### Which reinforcements can reach a fight?
+
+Given player observations from observe_workers.py in WIRE, repeat the
+same command with several lookaheads, including zero. The ticks must have
+matching numbered protobuf files in the same directory as data.pb.
+
+```sh
+PYTHONPATH="$A/pylibs:tools/eval-loop" python3 -B tools/eval-loop/contact_groups.py "$WIRE" 9676 9728 --loops 48
+```
+
+Each edge links opponents when either weapon could reach the other in
+time. Groups include indirect connections through a common opponent.
+Compare tags, the ready subset and actual orders before scoring a
+withdrawal. Long horizons can join fights across a choke. The estimate
+uses observed cooldowns, fixed target positions, straight paths and
+base weapon stats. It excludes workers, spells and units with no listed
+weapon. A ready tag does not prove a shot or legal vision of a cloaked
+unit. Run this offline before changing deployment.
+
+The public package review during the Acropolis checks exposed a family
+relationship. The Random bot who dispatches to versions of really, why
+and what. Keep related implementations together when splitting practice
+from validation. Keep an author's historical rating separate from a
+downloaded version and exclude crashed opponents from outcome scoring.

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 
+import opponent_drills
 from drill_gallery import arena
 from drill_league import DuelSlots, fixtures, run, worker_limit
 from league_report import comparable, economy_pair, shared_orders, verdict
@@ -155,6 +156,13 @@ class LeagueTest(unittest.TestCase):
             "net_econ_score": 190,
             "mining_uptime_pct": 32.1,
         }
+        recovery = economy_pair(
+            {**base, "recovery_loops": 0, "recovery_minerals": None},
+            {**other, "recovery_loops": 128, "recovery_minerals": 0},
+        )
+        self.assertNotIn("control_recovery_minerals", recovery)
+        self.assertEqual(recovery["recovery_minerals"], 0)
+        self.assertEqual(recovery["recovery_loops"], 128)
         pair = economy_pair(base, other)
         self.assertEqual(
             (
@@ -218,10 +226,56 @@ class LeagueTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 self.arena.challenger_mount(directory, "demo", "Protoss")
+            self.assertNotIn(
+                "DRILL_CONTINUOUS_CLOCK=1",
+                self.arena.challenger_mount(directory, "demo", "Zerg"),
+            )
+            meta["continuous_clock"] = True
+            (bots / "roster.json").write_text(json.dumps([meta]))
+            self.assertIn(
+                "DRILL_CONTINUOUS_CLOCK=1",
+                self.arena.challenger_mount(directory, "demo", "Zerg"),
+            )
             meta["entrypoint"] = "../roster.json"
             (bots / "roster.json").write_text(json.dumps([meta]))
             with self.assertRaises(ValueError):
                 self.arena.challenger_mount(directory, "demo", "Zerg")
+
+    def test_opponent_catalog(self):
+        data = opponent_drills.catalog()
+        with TemporaryDirectory() as name:
+            path = Path(name) / "cases.json"
+            path.write_text(json.dumps(data))
+            specs = self.arena.load_scenarios(str(path))
+        cases = {case.id: case for case in specs}
+        self.assertEqual(len(cases), 15)
+        self.assertEqual(len(list(fixtures(data, []))), len(cases))
+        self.assertEqual(
+            {k for k, v in cases.items() if v.measure_recovery},
+            {"holdshort", "smallraid", "holdbudget"},
+        )
+        self.assertEqual(cases["holdbudget"].p1_minerals, 100)
+        self.assertEqual(cases["holdshort"].p1_minerals, 75)
+        self.assertEqual(cases["holdbudget"].p2_units, cases["holdshort"].p2_units)
+        self.assertFalse(cases["gatefixed"].allow_macro)
+        self.assertTrue(cases["rushgate"].allow_macro)
+        self.assertEqual(
+            cases["gatefixed"].p1_starter_buildings,
+            cases["rushgate"].p1_starter_buildings,
+        )
+        self.assertEqual(cases[opponent_drills.RAID].p2_units[1][1], 1)
+        self.assertEqual(cases["raidheavy"].p2_units[1][1], 2)
+        errors = self.arena.validate_scenarios(specs)
+        self.assertFalse([e for e in errors if any(key in e for key in cases)], errors)
+
+    def test_recovery_metrics(self):
+        metrics = self.arena.recovery_metrics
+        self.assertIsNone(metrics({}, 100)["recovery_minerals"])
+        state = {"rush_clear": (120, 35), "econ_cur_minerals": 155}
+        self.assertEqual(
+            metrics(state, 420),
+            {"rush_clear_loop": 120, "recovery_loops": 300, "recovery_minerals": 120},
+        )
 
     def test_block_only_production(self):
         def command(ability):

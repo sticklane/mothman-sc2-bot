@@ -1,0 +1,88 @@
+"""Generate matched mineral-line tests for drill_league.py."""
+
+import argparse
+import json
+from copy import deepcopy
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parents[1] / "arena-scenarios.json"
+RAID = "sc2-runby-ro15-zvp-speedling-runby-probes"
+TRANSFER = "sc2-runby-ro16-zvt-speedling-runby-scvs"
+RUSH = "sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes"
+DEFENSE = "sc2-def-rd13-tvz-speedling-runby-defense"
+LING = "sc2-econ-e04-6ling-runby-mineral-defense"
+
+
+def catalog(source=SOURCE):
+    rows = {row["id"]: row for row in json.loads(source.read_bytes())["scenarios"]}
+    cases = [rows[k] for k in (RAID, TRANSFER, RUSH, DEFENSE, LING)]
+    parents = {}
+
+    def vary(parent, key, description):
+        row = deepcopy(rows[parent])
+        row.update(id=key, source="local-opponent-review", description=description)
+        cases.append(row)
+        parents[key] = parent
+        return row
+
+    light = vary(
+        RAID, "raidlight", "10 Speedlings face a lone Zealot beside 16 miners."
+    )
+    light["p2_units"] = light["p2_units"][:2]
+    heavy = vary(
+        RAID, "raidheavy", "Add a second Zealot to the Zealot and Stalker screen."
+    )
+    heavy["p2_units"][1][1] = 2
+    wide = vary(
+        RAID,
+        "raidwide",
+        "Offset the Speedling approach by five tiles along the mineral line.",
+    )
+    wide["p1_units"][0][3] = 5.0
+    for key, count, minerals in (
+        ("soloscout", 1, 100),
+        ("smallraid", 4, 100),
+        ("holdbudget", 8, 100),
+        ("holdshort", 8, 75),
+    ):
+        attackers = "one attacking Probe" if count == 1 else f"{count} attacking Probes"
+        row = vary(
+            RUSH,
+            key,
+            f"Defend against {attackers} with a powered Gateway and {minerals} minerals.",
+        )
+        row["p2_units"][0][1] = count
+        row["p1_minerals"] = minerals
+        if count >= 4:
+            row["measure_recovery"] = True
+        else:
+            # A lone attacker uses ordinary combat orders and already runs to time.
+            row["p2_worker_micro"] = "brawl"
+
+    for key, macro in (("gatefixed", False), ("rushgate", True)):
+        choice = "Enable reinforcements" if macro else "Block reinforcements"
+        row = vary(
+            LING,
+            key,
+            f"{choice} while a Zealot defends mining against six Speedlings at a funded Gateway.",
+        )
+        row.update(
+            allow_macro=macro,
+            use_main_base=True,
+            p1_minerals=100,
+            p1_starter_buildings=deepcopy(rows[RUSH]["p1_starter_buildings"]),
+        )
+    late = vary(
+        DEFENSE,
+        "latehellions",
+        "Start both Hellions farther from the Speedlings. Can Marines protect mining until help arrives?",
+    )
+    late["p1_units"][1][3] += 9.0
+    return {"schema_version": 3, "parents": parents, "scenarios": cases}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.write_text(json.dumps(catalog(), indent=2) + "\n")

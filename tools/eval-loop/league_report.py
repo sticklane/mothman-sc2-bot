@@ -44,6 +44,8 @@ def extract(directory, index):
             "start_loop",
             "end_loop",
             "minerals_gathered",
+            "recovery_minerals",
+            "recovery_loops",
             "workers_lost",
             "net_econ_score",
             "pass_net_econ_min",
@@ -196,6 +198,11 @@ def economy_pair(control, challenger):
     ):
         return None
     result = {"loops": loops, "threshold": control["pass_net_econ_min"]}
+    # Different clear times leave different amounts of time to harvest.
+    for prefix, row in (("control_", control), ("", challenger)):
+        for key in ("recovery_loops", "recovery_minerals"):
+            if row.get(key) is not None:
+                result[prefix + key] = row[key]
     for key, label in (
         ("minerals_gathered", "minerals"),
         ("workers_lost", "lost"),
@@ -324,7 +331,8 @@ def report(roots, out, index, version):
         out / "economy.csv",
         economy,
         "bot id control challenger loops threshold control_minerals minerals minerals_delta "
-        "control_lost lost lost_delta control_net net net_delta uptime_delta_pp",
+        "control_lost lost lost_delta control_net net net_delta uptime_delta_pp "
+        "control_recovery_loops control_recovery_minerals recovery_loops recovery_minerals",
     )
     write_csv(
         out / "pairs.csv",

@@ -1102,8 +1102,11 @@ def challenger_mount(arena, name, race):
         raise ValueError("Invalid ladder bot package")
     if bot["race"] not in (RACE_CODES[race], "R"):
         raise ValueError(f"{name} cannot play {race}")
-    return ["-v", f"{directory}:/challenger:ro", "-e",
-            "DRILL_CHALLENGER=" + json.dumps([name, bot["type"], entry])]
+    mounts = ["-v", f"{directory}:/challenger:ro", "-e",
+              "DRILL_CHALLENGER=" + json.dumps([name, bot["type"], entry])]
+    if bot.get("continuous_clock"):
+        mounts.extend(["-e", "DRILL_CONTINUOUS_CLOCK=1"])
+    return mounts
 
 
 def challenger_command(config, directory, proxy, opponent):
@@ -2086,6 +2089,7 @@ class SkirmishSpec:
     pre_sieged: bool = False
     p1_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     p2_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
+    measure_recovery: bool = False
     p2_worker_micro: str = "brawl"       # brawl | cooldown-weave-kite
     p1_minerals: int = 0                 # optional target starting mineral bank for P1 (0 = default 50M)
     p1_vespene: int = 0                  # optional minimum starting vespene bank for P1 (0 = default 0G; >0 grants debug gas in isolated container)
@@ -4052,6 +4056,14 @@ def evaluate_combat_verdict(
     return "Draw", "draw"
 
 
+def recovery_metrics(state, end_loop):
+    if "rush_clear" not in state:
+        return {"rush_clear_loop": None, "recovery_loops": 0, "recovery_minerals": None}
+    clear, collected = state["rush_clear"]
+    return {"rush_clear_loop": clear, "recovery_loops": end_loop - clear,
+            "recovery_minerals": round(state["econ_cur_minerals"] - collected, 1)}
+
+
 def is_p2_worker_rush_spec(scen: SkirmishSpec) -> bool:
     """Return True when P2's entire spawned force is a pure worker rush (>= 4 workers, 0 combat units)."""
     if not scen.p2_units or scen.p2_loaded_transports or scen.scoring_mode == "worker-runby":
@@ -4457,6 +4469,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             pre_sieged=pre_s,
             p1_loaded_transports=p1_lt,
             p2_loaded_transports=p2_lt,
+            measure_recovery=sc.get("measure_recovery", False),
             p2_worker_micro=p2_wm,
             p1_shields=sc.get("p1_shields", {}),
             p2_raid_pairs=sc.get("p2_raid_pairs", []),
@@ -4524,6 +4537,10 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
                 errs.append(f"{s.id}: p2_upgrade {u!r} ({ur}) mismatches enemy_race={s.enemy_race!r}")
         if s.p2_worker_exit is not None and not valid_worker_exit(s):
             errs.append(f"{s.id}: p2_worker_exit needs a mining runby, workers, ordered departure and resume loops and distinct targets")
+        if not isinstance(s.measure_recovery, bool) or (
+            s.measure_recovery and (s.scoring_mode != "mineral-defense" or not is_p2_worker_rush_spec(s))
+        ):
+            errs.append(f"{s.id}: measure_recovery requires a boolean and a worker rush defense")
         if s.p2_worker_micro not in VALID_P2_WORKER_MICROS:
             errs.append(f"{s.id}: invalid p2_worker_micro={s.p2_worker_micro!r}")
         if s.p2_worker_micro != "brawl" and not is_p2_worker_rush_spec(s):
@@ -8890,6 +8907,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "net_econ_score": net_econ,
                                 "pass_net_econ_min": scen.pass_net_econ_min,
                             }
+                            if scen.measure_recovery:
+                                econ_extra.update(recovery_metrics(dstate, cur_loop))
                             if hall:
                                 econ_extra["defended_hall"] = dict(hall, status=hall_status)
                             if scen.paired_mining:
@@ -9278,6 +9297,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             action=sc2api_pb2.ResponseAction(),
                                             status=sc2api_pb2.in_game,
                                         )
+                                        if challenger:
+                                            # Strict clients reconcile every order, even during
+                                            # setup. A suppressed action never entered SC2.
+                                            from s2clientprotocol import error_pb2
+                                            dummy_resp.action.result.extend(
+                                                [error_pb2.NotSupported] * len(req.action.actions)
+                                            )
                                         if req.HasField("id"):
                                             dummy_resp.id = req.id
                                         await bot_ws.send_bytes(dummy_resp.SerializeToString())
@@ -11303,11 +11329,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         wire_abilities(scen.expected_abilities, dstate["shroud_id"])) < int(scen.min_expected_casts)
                                             )
                                             if scen.scoring_mode == "mineral-defense":
-                                                # Run full duration so gathered minerals reflect real mining uptime;
-                                                # stop early if all P1 workers/combat are eliminated OR all P2 worker-rush units are wiped!
+                                                cleared = p2_wr_f and not p2u and dstate["p2_start_cnt"] > 0
+                                                if cleared and scen.measure_recovery:
+                                                    dstate.setdefault("rush_clear", (gl, dstate["econ_cur_minerals"]))
                                                 if not p1u or (len(dstate["econ_cur_worker_tags"]) == 0 and dstate["p1_combat_alive_cnt"] == 0):
                                                     end_reason, ko_side = "ko_eliminated", 2
-                                                elif p2_wr_f and not p2u and dstate["p2_start_cnt"] > 0:
+                                                elif cleared and not scen.measure_recovery:
                                                     end_reason, ko_side = "worker_rush_wiped", 1
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "mineral_defense_complete"
@@ -11394,7 +11421,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     )
                                     hide_setup_contacts(dstate, resp.observation.observation)
                                     set_squad_playable(playable1, dstate)
-                                    if challenger:
+                                    # Clients that validate step continuity need every
+                                    # setup observation. Their orders remain suppressed.
+                                    if challenger and not os.environ.get("DRILL_CONTINUOUS_CLOCK"):
                                         if not initial_frame and not duel_playable(dstate) and not dstate["done"].is_set():
                                             advance_setup = True
                                             continue
