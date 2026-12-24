@@ -1182,8 +1182,9 @@ done
 Try `home` and `ramp` to move the Stalker. The `four` case starts a
 group near the Nexus based on four Stalkers observed at loop 6000
 in SKillous's Alcyone game aedd9746. They are free to leave before
-the attack, so check their orders too. Use `marines` for a distant
-Marine group or `probes`, `scvs` and `drones` to remove support. Add
+the attack, so check their orders too. Use `patrol` for four Marines
+near home and `marines` or `spearhead` for four Marines or four Stalkers
+far away. Try `probes`, `scvs` and `drones` to remove support. Add
 `--flank` to approach from the side. Omit `--rush` for the standard
 build goal. Add `--shadow "$RUN/control"` on the candidate to locate
 the first different request on identical observations.
@@ -1202,6 +1203,23 @@ loop and charged events together. Move counts cover workers with an
 observed order target before the attack. A worker assigned to a patch
 can still be on the way back to it. Compare several starts because
 the multiplayer seed varies.
+
+The support report tracks the original squad by tag. It records accepted
+attack orders within 14.5 tiles of home, the first observed local weapon
+cooldown and crossings onto the enemy half of the map. Compare the first
+crossing loop and the number crossing without a home order. A crossing
+measures progress along the attack route. It says nothing about damage
+at the far end. The replay supplies the Oracle death loop and losses.
+
+For visible air attacks on working bases, operations ranks nearby mobile
+anti-air by estimated travel time to the mineral line. It counts defenders
+already fighting or returning first. It can redirect idle units and its
+own accepted outbound routes if the group can clear the raid before the
+first predicted loss. SC2 spreads group destinations around their center,
+so a returning formation counts within the normal arrival radius. The
+estimate assumes continuous focused fire and omits travel delays, terrain,
+upgrades and healing. A confirmed beam with missing weapon data uses the
+SC2 profile of 15 damage plus 7 against Light per 0.8601074 game seconds.
 
 ### Approach a screened Siege Tank
 

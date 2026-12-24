@@ -1,6 +1,6 @@
 //! Spatial queries over a single current observation.
 
-use crate::world::{Unit, World};
+use crate::world::{Unit, UnitType, Weapon, World};
 use std::collections::HashMap;
 
 pub const ORACLE: u32 = 495;
@@ -23,7 +23,32 @@ pub(crate) fn visible_beams(world: &World) -> impl Iterator<Item = &Unit> {
     })
 }
 
-pub(crate) fn ground_range(unit: &Unit, kind: &crate::world::UnitType) -> f32 {
+/// Some ResponseData snapshots omit the Oracle weapon. These fallback
+/// values come from the SC2 Ground weapon profile when present. Attribute
+/// 1 is Light. Prefer the actual match profile and require a visible beam.
+pub(crate) fn raid_weapons<'a>(unit: &Unit, kind: &'a UnitType) -> Option<&'a [Weapon]> {
+    static BEAM: std::sync::LazyLock<[Weapon; 1]> = std::sync::LazyLock::new(|| {
+        [Weapon {
+            target_type: 1,
+            damage: 15.,
+            bonuses: vec![(1, 7.)],
+            attacks: 1,
+            range: PULSAR_RANGE,
+            speed: 0.8601074,
+        }]
+    });
+    if unit.kind == ORACLE && !beam_active(unit) {
+        None
+    } else if !kind.weapons.is_empty() {
+        Some(&kind.weapons)
+    } else if beam_active(unit) {
+        Some(&BEAM[..])
+    } else {
+        None
+    }
+}
+
+pub fn ground_range(unit: &Unit, kind: &UnitType) -> f32 {
     if unit.kind != ORACLE {
         kind.ground_range
     } else if beam_active(unit) {

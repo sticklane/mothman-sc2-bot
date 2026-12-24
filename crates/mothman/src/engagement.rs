@@ -121,6 +121,30 @@ pub(crate) fn exposure(
     targets: &[&Unit],
     data: &UnitData,
 ) -> Option<(f32, f32)> {
+    focused_fire(shooters, targets, data, false)
+}
+
+/// Only divert a group if concentrated fire can clear the raid before its
+/// first predicted loss. Ignore untargetable defenders in the incoming fire.
+pub fn can_intercept(group: &[&Unit], raid: &[&Unit], data: &UnitData) -> bool {
+    if group.is_empty() || raid.is_empty() {
+        return false;
+    }
+    let Some((_, clear)) = exposure(group, raid, data) else {
+        return false;
+    };
+    let Some((loss, _)) = focused_fire(raid, group, data, true) else {
+        return false;
+    };
+    clear < loss
+}
+
+fn focused_fire(
+    shooters: &[&Unit],
+    targets: &[&Unit],
+    data: &UnitData,
+    air_raid: bool,
+) -> Option<(f32, f32)> {
     let mut total = 0.;
     let mut earliest = f32::INFINITY;
     for target in targets {
@@ -129,7 +153,13 @@ pub(crate) fn exposure(
         let mut life = 0.;
         for shooter in shooters {
             // Do not add two alternative weapon modes as if both fired together.
-            let mut choices = data.units.get(&shooter.kind)?.weapons.iter().filter(|w| {
+            let kind = data.units.get(&shooter.kind)?;
+            let weapons = if air_raid {
+                crate::perception::raid_weapons(shooter, kind)?
+            } else {
+                &kind.weapons
+            };
+            let mut choices = weapons.iter().filter(|w| {
                 w.target_type == 3 || w.target_type == if target.flying { 2 } else { 1 }
             });
             let Some(weapon) = choices.next() else {
@@ -141,6 +171,9 @@ pub(crate) fn exposure(
             let (s, h) = rates(weapon, victim)?;
             shield += s;
             life += h;
+        }
+        if air_raid && target.flying && shield == 0. && life == 0. {
+            continue;
         }
         if shield <= 0. || life <= 0. {
             return None;

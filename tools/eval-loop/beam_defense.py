@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from math import dist
 from pathlib import Path
 
 from assault_study import frames, replay, score
@@ -17,11 +18,13 @@ CONTACT = 160
 # approach is unknown between samples. Test two different approaches.
 CASES = {
     "forward": ("Protoss", (74, 1, 93, 97)),
+    "spearhead": ("Protoss", (74, 4, 93, 97)),
     "ramp": ("Protoss", (74, 1, 57, 130)),
     "home": ("Protoss", (74, 1, 39, 145)),
     # SKillous on Alcyone, aedd9746 at loop 6000. Move the cluster
     # relative to this Nexus and let the bot decide whether to stay.
     "four": ("Protoss", (74, 4, 34, 143)),
+    "patrol": ("Terran", (48, 4, 34, 143)),
     "marines": ("Terran", (48, 4, 93, 97)),
     "probes": ("Protoss", None),
     "scvs": ("Terran", None),
@@ -56,6 +59,48 @@ def scenario(case, flank):
         "advance": True,
         "waves": [],
         "front": front,
+    }
+
+
+def support_outcome(samples, tags, home, away):
+    """Follow only the original support tags, even after reinforcements arrive."""
+    home_orders = []
+    sent_home = set()
+    across = {}
+    first_fire = None
+    for frame in samples:
+        tick = frame["tick"]
+        for cmd in frame["commands"]:
+            selected = tags.intersection(cmd["tags"])
+            if (
+                tick >= CONTACT
+                and selected
+                and cmd["code"] == 1
+                and cmd["ability"] in (23, 3674)
+                and cmd.get("point")
+                and dist(cmd["point"], home) <= 14.5
+            ):
+                home_orders.append([tick, len(selected)])
+                sent_home.update(selected)
+        for tag, enemy, _, x, y, _, cooldown, _ in frame["units"]:
+            if enemy or tag not in tags:
+                continue
+            if dist((x, y), away) < dist((x, y), home):
+                across.setdefault(tag, tick)
+            if (
+                first_fire is None
+                and tick >= CONTACT
+                and cooldown > 0
+                and dist((x, y), home) <= 14.5
+            ):
+                first_fire = tick
+    return {
+        "home_attack_orders": home_orders,
+        "sent_home": len(sent_home),
+        "first_home_cooldown": first_fire,
+        "crossed_midfield": len(across),
+        "first_crossing": min(across.values(), default=None),
+        "crossed_without_home_order": len(across.keys() - sent_home),
     }
 
 
@@ -107,7 +152,17 @@ def review(path, case, flank, rush):
         for c in s["commands"]
         if c["code"] == 1 and c["ability"] == 16 and miners.intersection(c["tags"])
     ]
-    losses = score(game["kills"], host["player_id"])
+    side = host["player_id"]
+    losses = score(game["kills"], side)
+    force = CASES[case][1]
+    support = {
+        u[0]
+        for u in samples[CONTACT // 4]["units"]
+        if force and not u[1] and u[2] == force[0]
+    }
+    if force and len(support) != force[1]:
+        raise ValueError("support group missing or ambiguous before contact")
+    away = game["bases"][str(3 - side)][1:3]
     diff = (host.get("shadow") or {}).get("first_difference")
     return {
         "case": case,
@@ -117,6 +172,15 @@ def review(path, case, flank, rush):
         "guest": guest["binary_sha256"],
         "lobby_seed": lobby_seed(host["replay_path"]),
         "beam_confirmed": tick,
+        "first_seen": next(
+            s["tick"]
+            for s in samples[1:]
+            if any(u[0] == int(tag) and u[1] and u[2] == 495 for u in s["units"])
+        ),
+        "oracle_lost_at": next(
+            (k[0] for k in game["kills"] if k[1] != side and k[2] == "Oracle"), None
+        ),
+        "support": support_outcome(samples[1:], support, spec["home"], away),
         "first_change": diff and diff["tick"],
         "first_move": min(moves, default=None),
         "move_commands": len(moves),

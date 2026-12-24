@@ -12,6 +12,8 @@ use std::{
     num::NonZeroU32,
 };
 
+#[path = "operations/air_cover.rs"]
+mod air_cover;
 #[path = "operations/artillery.rs"]
 mod artillery;
 #[path = "operations/cohesion.rs"]
@@ -187,31 +189,19 @@ impl Operations {
         }
     }
 
-    fn defend(
-        &mut self,
+    fn building_threat<'a>(
+        &self,
         world: &World,
         data: &UnitData,
-        map: &MapInfo,
-        force: &[&Unit],
-        visible: &[&Unit],
-        external: &mut Vec<Candidate>,
-    ) -> bool {
-        self.outbound.retain(|tag, point| {
-            let Some(unit) = world.allies.get(tag) else {
-                return false;
-            };
-            let [order] = unit.orders.as_slice() else {
-                return false;
-            };
-            matches!(order.ability, ATTACK | 3674)
-                && order.target == 0
-                && order.point.is_some_and(|p| distance(p, *point) <= 0.01)
-        });
-        let Some(base) = self.home else { return false };
+        visible: &[&'a Unit],
+        covered: &BTreeSet<u64>,
+    ) -> Option<&'a Unit> {
+        let base = self.home?;
         // Restrict the alert to a visible attacker in reach of a home building.
-        let threat = visible
+        visible
             .iter()
             .copied()
+            .filter(|enemy| !covered.contains(&enemy.tag))
             .filter(|enemy| {
                 let Some(kind) = data.units.get(&enemy.kind) else {
                     return false;
@@ -231,7 +221,19 @@ impl Operations {
                 distance(base, xy(a))
                     .total_cmp(&distance(base, xy(b)))
                     .then_with(|| a.tag.cmp(&b.tag))
-            });
+            })
+    }
+
+    fn defend(
+        &self,
+        threat: Option<&Unit>,
+        data: &UnitData,
+        map: &MapInfo,
+        force: &[&Unit],
+        visible: &[&Unit],
+        external: &mut Vec<Candidate>,
+    ) -> bool {
+        let Some(base) = self.home else { return false };
         let Some(goal) = threat
             .map(xy)
             .or_else(|| self.wave_aborted.then_some(base))
@@ -334,6 +336,17 @@ impl Operations {
     ) -> Vec<Group> {
         self.spines.observe(world);
         let lost = self.retreat.observe_deaths(world);
+        self.outbound.retain(|tag, point| {
+            let Some(unit) = world.allies.get(tag) else {
+                return false;
+            };
+            let [order] = unit.orders.as_slice() else {
+                return false;
+            };
+            matches!(order.ability, ATTACK | 3674)
+                && order.target == 0
+                && order.point.is_some_and(|p| distance(p, *point) <= 0.01)
+        });
         self.proposed = None;
         self.escort_goals.clear();
         self.assembled.clear();
@@ -401,9 +414,6 @@ impl Operations {
             tags: force.iter().map(|u| u.tag).collect(),
         }];
         let recall = self.recall || self.wave.is_some() || self.wave_aborted;
-        if !self.departed && !recall {
-            return groups;
-        }
 
         let visible: Vec<_> = world
             .enemies
@@ -411,10 +421,15 @@ impl Operations {
             .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
             .collect();
 
-        if recall
-            && (self.defend(world, data, map, &force, &visible, external) || self.wave_aborted)
-        {
+        let mut covered = self.air_cover(world, data, map, &visible, &mut force, external);
+        if force.is_empty() {
             return groups;
+        }
+        if recall {
+            let threat = self.building_threat(world, data, &visible, &covered);
+            if self.defend(threat, data, map, &force, &visible, external) || self.wave_aborted {
+                return groups;
+            }
         }
         if !self.departed && self.wave.is_none() {
             return groups;
@@ -475,18 +490,16 @@ impl Operations {
         }
         // A home raid can otherwise become the nearest strategic objective
         // for every idle reinforcement, even those across the map.
-        let covered = if !recall && self.cohesion.is_none() {
-            let assigned = self.cover_raids(world, data, &visible, &mut force, external);
+        if !recall && self.cohesion.is_none() {
+            covered.extend(self.cover_raids(world, data, &visible, &mut force, external));
             if !self.reserve && !self.guard_expansion && !self.protect_growth {
                 self.watch_lines(world, data, map, &visible, &mut force, external);
             } else {
                 self.reserves.clear();
             }
-            assigned
         } else {
             self.reserves.clear();
-            BTreeSet::new()
-        };
+        }
         if force.is_empty() {
             return groups;
         }
@@ -583,9 +596,7 @@ impl Operations {
                 })
                 .map(|unit| unit.tag)
                 .collect();
-            if recall {
-                self.proposed = Some(goal);
-            }
+            self.proposed = Some(goal);
             attack_route(external, goal, tags);
         }
         if self.wave.is_some() {
@@ -1279,6 +1290,220 @@ mod tests {
         w.enemies.get_mut(&9).unwrap().health = 20.;
         d.units.get_mut(&84).unwrap().weapons.clear();
         assert!(!objective::Progress::default().assign(&w, &d, &mut groups.clone(), &[]));
+    }
+
+    fn air_fixture() -> (World, UnitData, MapInfo) {
+        use mothman::{
+            perception::{ORACLE, ORACLE_WEAPON},
+            world::Weapon,
+        };
+        let (mut w, mut d, map) = fixture();
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 12;
+        for tag in 2..=5 {
+            let mut defender = unit(tag, 74, 10., tag as f32);
+            defender.health = 80.;
+            defender.shield = 80.;
+            w.allies.insert(tag, defender);
+        }
+        d.units.insert(
+            74,
+            UnitType {
+                movement_speed: 3.,
+                air_range: 6.,
+                ground_range: 6.,
+                food_required: 2.,
+                weapons: vec![Weapon {
+                    target_type: 3,
+                    damage: 18.,
+                    speed: 1.87,
+                    attacks: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let mut raid = unit(10, ORACLE, 1., 5.);
+        raid.flying = true;
+        raid.health = 100.;
+        raid.shield = 60.;
+        raid.buffs.push(ORACLE_WEAPON);
+        w.enemies.insert(10, raid);
+        d.units.insert(
+            ORACLE,
+            UnitType {
+                food_required: 3.,
+                ..Default::default()
+            },
+        );
+        (w, d, map)
+    }
+
+    #[test]
+    fn only_redirect_accepted_outbound_orders_and_count_the_returning_formation() {
+        let (mut w, d, map) = air_fixture();
+        let raid = w.enemies.remove(&10).unwrap();
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        let army = [2, 3, 4, 5];
+        ops.plan(&w, &d, &map, &army, &mut orders);
+        let target = orders[0].target;
+        let Target::Point { x, y } = target else {
+            panic!("expected an outbound point")
+        };
+        let route = Order {
+            ability: ATTACK,
+            point: Some((x, y)),
+            ..Default::default()
+        };
+        for tag in army {
+            w.allies.get_mut(&tag).unwrap().orders.push(route.clone());
+        }
+        w.enemies.insert(10, raid);
+        orders.clear();
+        Operations::default().plan(&w, &d, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+        // Receive an army receipt, then observe one queued path and one
+        // changed destination. Neither may be commandeered for the raid.
+        ops.record(
+            &Action::UnitCommand {
+                ability: ATTACK,
+                target,
+                tags: army.to_vec(),
+                queue: false,
+            },
+            true,
+        );
+        w.allies.get_mut(&4).unwrap().orders.push(route.clone());
+        w.allies.get_mut(&5).unwrap().orders[0].point = Some((12., 14.));
+        let groups = ops.plan(&w, &d, &map, &army, &mut orders);
+        assert_eq!(groups[0].tags, army);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags.len(), 2);
+        assert!(orders[0].tags.iter().all(|t| *t == 2 || *t == 3));
+        let action = Action::UnitCommand {
+            ability: ATTACK,
+            target: orders[0].target,
+            tags: orders[0].tags.clone(),
+            queue: false,
+        };
+        assert!(!ops.is_wave_launch(&action));
+        ops.record(&action, true);
+        for tag in [2, 3] {
+            w.allies.get_mut(&tag).unwrap().orders[0].point = Some((1.65, 5.));
+        }
+        // New idle support must not get sent after an already assigned pair.
+        for tag in [4, 5] {
+            w.allies.get_mut(&tag).unwrap().orders.clear();
+        }
+        orders.clear();
+        ops.plan(&w, &d, &map, &army, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [4, 5]);
+        assert_eq!(orders[0].target, Target::Point { x, y });
+    }
+
+    #[test]
+    fn raids_require_local_support_an_active_weapon_and_a_working_base() {
+        let (mut w, d, map) = air_fixture();
+        let check = |w: &World| {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            Operations::default().air_cover(
+                w,
+                &d,
+                &map,
+                &[&w.enemies[&10]],
+                &mut force,
+                &mut orders,
+            );
+            orders.len()
+        };
+        assert_eq!(check(&w), 1);
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 0;
+        assert_eq!(check(&w), 0);
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 12;
+        let buffs = std::mem::take(&mut w.enemies.get_mut(&10).unwrap().buffs);
+        assert_eq!(check(&w), 0);
+        w.enemies.get_mut(&10).unwrap().buffs = buffs;
+        for tag in 2..=5 {
+            w.allies.get_mut(&tag).unwrap().x = 42.;
+        }
+        assert_eq!(check(&w), 0);
+    }
+
+    #[test]
+    fn concurrent_raids_assign_disjoint_pairs_at_working_bases() {
+        let (mut w, mut d, map) = air_fixture();
+        let mut second = unit(11, 18, 15., 15.);
+        second.assigned_harvesters = 5;
+        w.allies.insert(11, second);
+        // Ordinary ground weapon, no toggled beam.
+        let mut flyer = unit(12, 55, 15., 13.);
+        flyer.flying = true;
+        w.enemies.insert(12, flyer);
+        d.units.insert(
+            55,
+            UnitType {
+                ground_range: 6.,
+                food_required: 3.,
+                weapons: vec![mothman::world::Weapon {
+                    target_type: 1,
+                    damage: 12.,
+                    speed: 1.,
+                    attacks: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        for tag in 2..=5 {
+            let u = w.allies.get_mut(&tag).unwrap();
+            (u.x, u.y) = if tag <= 3 { (9., 1.) } else { (6., 15.) };
+        }
+        let mut orders = Vec::new();
+        let groups = Operations::default().plan(&w, &d, &map, &[5, 3, 2, 4], &mut orders);
+        assert_eq!(groups[0].tags, [2, 3, 4, 5]);
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].tags, [2, 3]);
+        assert_eq!(orders[1].tags, [4, 5]);
+        assert_ne!(orders[0].target, orders[1].target);
+    }
+
+    #[test]
+    fn compare_the_first_defender_loss_with_clearing_the_whole_raid() {
+        use mothman::{engagement::can_intercept, world::Weapon};
+        let (mut w, mut d, _) = air_fixture();
+        let raid = w.enemies.remove(&10).unwrap();
+        let pair = [&w.allies[&2], &w.allies[&3]];
+        assert!(can_intercept(&pair, &[&raid], &d));
+        assert!(!can_intercept(&pair[..1], &[&raid], &d));
+        let mut second = raid.clone();
+        second.tag = 11;
+        assert!(!can_intercept(&pair, &[&raid, &second], &d));
+        let kind = d.units.get_mut(&48).unwrap();
+        kind.attributes = vec![1];
+        kind.weapons.push(Weapon {
+            target_type: 3,
+            damage: 6.,
+            speed: 0.86,
+            attacks: 1,
+            ..Default::default()
+        });
+        let squad: Vec<_> = (12..16).map(|t| unit(t, 48, 2., 2.)).collect();
+        assert!(!can_intercept(
+            &squad.iter().collect::<Vec<_>>(),
+            &[&raid],
+            &d
+        ));
+        // A live weapon profile supersedes the missing-weapon fallback.
+        d.units.get_mut(&raid.kind).unwrap().weapons.push(Weapon {
+            target_type: 1,
+            damage: 80.,
+            speed: 1.,
+            attacks: 1,
+            ..Default::default()
+        });
+        assert!(!can_intercept(&pair, &[&raid], &d));
     }
 
     #[test]

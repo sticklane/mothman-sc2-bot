@@ -14,7 +14,7 @@ pub fn keep_reserve(
     free && capable && away && (assigned || assembled)
 }
 
-fn post(world: &World, map: &MapInfo, base: &Unit) -> Option<Point> {
+pub(super) fn post(world: &World, map: &MapInfo, base: &Unit) -> Option<Point> {
     let center = xy(base);
     let mut patches: Vec<_> = world
         .neutral
@@ -33,7 +33,7 @@ fn post(world: &World, map: &MapInfo, base: &Unit) -> Option<Point> {
     approach(map, (center.0 + dx * scale, center.1 + dy * scale), true)
 }
 
-fn working_bases(world: &World) -> impl Iterator<Item = &Unit> {
+pub(super) fn working_bases(world: &World) -> impl Iterator<Item = &Unit> {
     world.allies.values().filter(|u| {
         matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
             && u.progress >= 1.
