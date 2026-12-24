@@ -68,7 +68,7 @@ def scenario(case):
     }
 
 
-def groups(samples, case):
+def groups(samples, case, *, forward=7):
     """Check that the expansion is actually mining before the attack."""
     sample = samples[-1]
     gather = {
@@ -86,7 +86,7 @@ def groups(samples, case):
         or len(miners) != 7
         or sum(u[2] == 18 for u in ours) != (3 if case == "growth" else 2)
         or not miners.issubset(gather)
-        or len(distant) != (7 if case in PARALLEL else 1)
+        or len(distant) != (forward if case in PARALLEL else 1)
     ):
         raise ValueError("missing expansion miners or distant squad")
     return miners, distant

@@ -270,6 +270,19 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
 
+## Can we keep attacking while the expansion survives a second raid?
+
+Game 5228135 put six Reapers at our expansion while our Reaper was across the map. This drill adds a synthetic second wave at loop 600. Seven SCVs start mining at the natural. A Reaper and three Marines attack a passive Hatchery while six Marines arrive to defend at home.
+
+```bash
+python3 -B tools/eval-loop/return_raid.py "$live" "$raider" "$trial/base" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/return_raid.py "$candidate" "$raider" "$trial/new" --arena-dir "$arena" --jobs 3 --shadow "$live"
+```
+
+Use fresh directories for repeats. Add `--review` to rescore saved runs. The `rest` control stops after one wave. Compare a smaller return (`light`), the original force (`line`), a flank (`side`) and two approaches with Roaches and Ravagers (`mix`, `crossfire`).
+
+Check the first changed order. Count worker deaths through loop 600 and afterward separately. Survivors from the original seven, total workers and minerals help distinguish saves from reduced production. Zero assigned workers means the natural stands idle. A missing base has a null count. Compare remaining base health, Marine deaths and raiders killed with the number of attackers still forward at loop 1120. The lowest visible Hatchery health is only what we saw. Losing vision can hide damage.
+
 ## Did pulling back improve the second attack?
 
 In game 5228832 the leading six Marines met three Stalkers, a Zealot and three Shield Batteries. The ramp drill uses our player view at loops 4800 and 4848. Both Pylons start complete. The scripted guest spawns those defenders on a passive Zerg base. It does not reproduce the opponent's production, building footprint or commands.
