@@ -109,6 +109,20 @@ class ReinforcementTest(unittest.TestCase):
         }
         rows = list(casualties(game, 1, [None, frame, None]))
         self.assertEqual([(r["nearby"], r["total"]) for r in rows], [(2, 3)])
-        frame["omissions"] = [1]
+        frame["omissions"] = [{"tag": 1, "reason": "Budget"}]
+        self.assertEqual(list(casualties(game, 1, [None, frame, None])), rows)
+        frame["units"] = None
         with self.assertRaisesRegex(ValueError, "incomplete"):
             list(casualties(game, 1, [None, frame, None]))
+
+    def test_both_tank_modes_count_toward_local_support(self):
+        game = {
+            "kills": [
+                (8, 1, "SiegeTank", 10, 10, "Marine"),
+                (8, 1, "SiegeTankSieged", 10, 10, "Marine"),
+            ]
+        }
+        frame = {"units": [[1, False, 32, 10, 11, 90], [2, False, 33, 10, 10, 5]]}
+        self.assertEqual(
+            [r["nearby"] for r in casualties(game, 1, [None, frame])], [2, 2]
+        )

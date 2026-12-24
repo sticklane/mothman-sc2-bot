@@ -159,19 +159,25 @@ def check_spawns(spec, game, side, evidence):
     return sum(v["energy_spent"] for v in batteries.values())
 
 
+ARMY = {
+    32: "SiegeTankSieged",
+    33: "SiegeTank",
+    48: "Marine",
+    49: "Reaper",
+    105: "Zergling",
+    110: "Roach",
+}
+
+
 def casualties(game, side, frames):
     # Same 8-tile window as the army controller. Include the dying unit.
     for tick, owner, name, x, y, killer, *_ in game["kills"]:
-        if owner != side or name not in ("Marine", "Reaper", "Zergling", "Roach"):
+        if owner != side or name not in ARMY.values():
             continue
         frame = frames[(tick - 1) // 4]
-        if frame["omissions"]:
+        if not frame or not isinstance(frame.get("units"), list):
             raise ValueError("incomplete local army sample")
-        ours = [
-            u
-            for u in frame["units"]
-            if not u[1] and u[2] in (48, 49, 105, 110) and u[5] > 0
-        ]
+        ours = [u for u in frame["units"] if not u[1] and u[2] in ARMY and u[5] > 0]
         nearby = sum(dist((x, y), u[3:5]) <= 8 for u in ours)
         yield {
             "tick": tick,
@@ -221,6 +227,14 @@ def review(path, limit, hashes, *, front):
         "end": game["end"],
         "result": host["result"],
         "battery_energy_spent": check_spawns(spec, game, side, evidence),
+        # Command omissions are separate from the observed units in study.rs.
+        "omitted_commands_by_reason": dict(
+            Counter(
+                omission["reason"]
+                for frame in frames
+                for omission in (frame.get("omissions") or [])
+            )
+        ),
         "casualties": losses,
         "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
         "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),

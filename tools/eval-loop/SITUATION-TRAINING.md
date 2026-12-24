@@ -295,7 +295,7 @@ do
 done
 ```
 
-Use `--cases open single` to check that weak defenses still fall. The open case has Marines only. The single case adds one Tank. The screen case adds a second Marine wave, and nest and deep add two and three forward Tanks respectively. Read the actual spawn cells in `tanks.placements` because SC2 separates units. Each histogram bin in `tanks.losses_by_group_size` counts deaths to sieged Tanks by how many living Marines, Reapers, Zerglings or Roaches were within eight tiles just before each loss. Compare the full distribution with defenders killed and the time to destroy the base. Check the first differing order against the live shadow. A win with no differing order supplies no evidence for the candidate.
+Use `--cases open single` to check that weak defenses still fall. The open case has Marines only. The single case adds one Tank. The screen case adds a second Marine wave, and nest and deep add two and three forward Tanks respectively. Read the actual spawn cells in `tanks.placements` because SC2 separates units. Each histogram bin in `tanks.losses_by_group_size` counts deaths to sieged Tanks by how many living Marines, Reapers, Zerglings, Roaches or friendly Tanks were within eight tiles just before each loss. The separate command omission counts show when the scheduler withheld orders during the drill. Compare the full distribution with defenders killed and the time to destroy the base. Check the first differing order against the live shadow. A win with no differing order supplies no evidence for the candidate.
 
 ## Can miners stop a Cannon before it fires?
 
