@@ -786,7 +786,14 @@ impl LocalGame {
     }
 
     fn join(&mut self, request: Join) -> Result<()> {
-        let (_, response) = self.call(Call::Join(request))?;
+        // The controller can hold both replies for up to 40 seconds while
+        // the second player joins. Send once and restore the gameplay limit.
+        let stream = self.client.socket.get_ref();
+        let previous = stream.read_timeout()?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(40)))?;
+        let result = self.call(Call::Join(request));
+        self.client.socket.get_ref().set_read_timeout(previous)?;
+        let (_, response) = result?;
         let joined = response.join.ok_or("no SC2 join response")?;
         if joined.error.is_some() || joined.player == 0 {
             return Err(format!("SC2 join error {:?} {}", joined.error, joined.details).into());
