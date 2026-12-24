@@ -95,6 +95,15 @@ fn each_race_issues_patch_priced_commands_only_from_compatible_physical_producer
             ..unit(9, 151)
         },
         unit(10, 86), // Hatchery, never a physical Drone producer.
+        // A visible Nexus one frame before completion rejected Train Probe.
+        Unit {
+            progress: 0.999375,
+            ..unit(12, 59)
+        },
+        Unit {
+            progress: 0.999375,
+            ..unit(13, 18)
+        },
         Unit {
             hallucination: true,
             ..unit(11, 59)

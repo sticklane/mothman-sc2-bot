@@ -141,8 +141,8 @@ impl WorkerProduction {
             .values()
             .filter(|u| u.tag != 0 && !u.hallucination && u.health > 0.0)
         {
-            // The same build-complete tolerance used by the Racket translator.
-            let ready = unit.progress >= 0.999;
+            // SC2 can reject training on the last frame before completion.
+            let ready = unit.progress >= 1.0;
             if unit.kind == worker_type {
                 if ready {
                     completed += 1;

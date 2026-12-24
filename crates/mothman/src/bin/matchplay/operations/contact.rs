@@ -161,6 +161,82 @@ fn ground_fighter(unit: &Unit, data: &UnitData) -> bool {
         })
 }
 
+// Keep idle reinforcements out of a losing march while a new group forms.
+// The tactical groups still own these units and can respond to local threats.
+#[derive(Default)]
+pub(super) struct Muster {
+    until: u32,
+    needed: f32,
+}
+
+impl Muster {
+    pub(super) fn plan(
+        &mut self,
+        tick: u32,
+        data: &UnitData,
+        home: Point,
+        visible: &[&Unit],
+        force: &mut Vec<&Unit>,
+    ) {
+        let supply = |u: &&Unit| data.units[&u.kind].food_required;
+        let usable = |u: &&Unit| ground_fighter(u, data) && !worker(u);
+        let enemies: Vec<_> = visible.iter().copied().filter(usable).collect();
+        if tick >= self.until {
+            self.needed = 0.;
+        }
+        for foe in &enemies {
+            let point = xy(foe);
+            let range = distance(home, point);
+            if range <= 2. * HOME_RADIUS {
+                continue;
+            }
+            let ours: f32 = force
+                .iter()
+                .copied()
+                .filter(usable)
+                .filter(|u| distance(xy(u), point) <= HOME_RADIUS)
+                .map(|u| supply(&u))
+                .sum();
+            if ours <= 0. {
+                continue;
+            }
+            let theirs: f32 = enemies
+                .iter()
+                .filter(|u| distance(xy(u), point) <= ASSEMBLY_RADIUS)
+                .map(supply)
+                .sum();
+            if theirs >= 2. * ours && theirs > DEPARTURE_SUPPLY && theirs >= self.needed {
+                // Keep the sighting for one estimated trip to our start.
+                // SC2 movement speed is per 16 simulation loops. Resolve
+                // equal supply without depending on observation order.
+                let travel = (16. * range / data.units[&foe.kind].movement_speed).ceil() as u32;
+                let until = tick.saturating_add(travel);
+                self.until = if theirs > self.needed {
+                    until
+                } else {
+                    self.until.max(until)
+                };
+                self.needed = theirs;
+            }
+        }
+        if self.needed == 0. {
+            return;
+        }
+        let fresh = |u: &&Unit| {
+            usable(u)
+                && u.orders.is_empty()
+                && distance(home, xy(u)) <= 2. * HOME_RADIUS
+                && !in_local_combat(u, data, visible)
+        };
+        let ready: f32 = force.iter().filter(|u| fresh(u)).map(supply).sum();
+        if ready >= self.needed {
+            self.needed = 0.;
+        } else {
+            force.retain(|u| !fresh(u));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +398,74 @@ mod tests {
             assert!(order.is_none());
             assert_eq!(force.len(), allies.len());
         }
+    }
+    #[test]
+    fn remember_a_losing_contact_only_until_reinforcements_or_expiry() {
+        let (_, mut data) = setup();
+        data.units.get_mut(&48).unwrap().food_required = 2.;
+        let army = [
+            fighter(1, 39.),
+            fighter(2, 3.),
+            fighter(3, 5.),
+            fighter(4, 6.),
+        ];
+        let opponents = [fighter(8, 42.), fighter(9, 43.), fighter(10, 44.)];
+        let mut m = Muster::default();
+        let mut force = vec![&army[0], &army[1]];
+        m.plan(
+            4,
+            &data,
+            HOME,
+            &opponents.iter().collect::<Vec<_>>(),
+            &mut force,
+        );
+        assert_eq!(force, [&army[0]]);
+        let mut fresh = vec![&army[1], &army[2]];
+        m.plan(8, &data, HOME, &[], &mut fresh);
+        assert!(fresh.is_empty());
+        let mut wave = army[1..].iter().collect();
+        m.plan(12, &data, HOME, &[], &mut wave);
+        assert_eq!(wave.len(), 3);
+        assert_eq!(m.needed, 0.);
+        m.plan(
+            16,
+            &data,
+            HOME,
+            &opponents.iter().rev().collect::<Vec<_>>(),
+            &mut force,
+        );
+        let deadline = m.until;
+        assert_eq!(deadline, 16 + (16. * 42_f32 / 3.).ceil() as u32);
+        let mut fresh = vec![&army[1]];
+        m.plan(deadline, &data, HOME, &[], &mut fresh);
+        assert_eq!(fresh, [&army[1]]);
+    }
+
+    #[test]
+    fn local_fights_and_existing_orders_take_priority_over_waiting() {
+        let (_, mut data) = setup();
+        data.units.get_mut(&48).unwrap().food_required = 2.;
+        let mut busy = fighter(1, 9.);
+        busy.orders.push(Order::default());
+        let guard = fighter(2, 3.);
+        let idle = fighter(3, 20.);
+        let raid = fighter(10, 5.);
+        let mut force = vec![&busy, &guard, &idle];
+        let mut m = Muster {
+            until: 100,
+            needed: 8.,
+        };
+        m.plan(8, &data, HOME, &[&raid], &mut force);
+        assert_eq!(force, [&busy, &guard]);
+        let distant = [fighter(11, 44.), fighter(12, 45.), fighter(13, 45.)];
+        let mut fresh = vec![&idle];
+        m.plan(
+            104,
+            &data,
+            HOME,
+            &distant.iter().collect::<Vec<_>>(),
+            &mut fresh,
+        );
+        assert_eq!(fresh, [&idle]);
     }
 }

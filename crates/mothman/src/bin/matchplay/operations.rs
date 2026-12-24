@@ -88,6 +88,7 @@ pub struct Operations {
     pub(super) diversion: divert::Diversion,
     zones: zones::Zones,
     spines: flank::Spines,
+    muster: contact::Muster,
     cohesion: Option<Cohesion>,
 }
 
@@ -585,6 +586,8 @@ impl Operations {
         } else {
             if self.wave.is_none() && !self.wave_aborted {
                 external.extend(self.flank(map, data, goal, &visible, &mut force));
+                self.muster
+                    .plan(world.tick, data, origin, &visible, &mut force);
                 self.retreat.observe_defenders(&visible, data);
                 for site in lost {
                     if let Some(order) = self.retreat.plan(world, data, map, &force, &visible, site)
