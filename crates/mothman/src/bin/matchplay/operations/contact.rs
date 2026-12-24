@@ -31,8 +31,8 @@ pub(super) fn screen(
                 .total_cmp(&distance(xy(front), xy(b)))
                 .then(a.tag.cmp(&b.tag))
         })?;
-    // Deployed support is unavailable for movement. Its fire still
-    // protects this approach while infantry close the gap.
+    // A deployed weapon can cover the approach. Reinforcements for
+    // a contested mineral line also need to keep moving toward it.
     if covered(defender) {
         return None;
     }

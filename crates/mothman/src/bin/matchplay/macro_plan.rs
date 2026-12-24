@@ -40,9 +40,13 @@ pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool
     finishing && sufficient && !threatened
 }
 
-// A finishing expansion may remove the reason for a Pylon purchase.
-// Never credit it to the ledger before the SC2 supply cap changes.
-fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
+// Base progress and local danger must agree before either forecasting
+// supply or training Probes for a new mineral line.
+fn pending_nexus(
+    world: &World,
+    data: &UnitData,
+    check: impl Fn(f32, &mothman::world::UnitType, bool) -> bool,
+) -> bool {
     world.allies.values().any(|u| {
         if u.kind != 59
             || u.flying
@@ -61,8 +65,27 @@ fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
                 && !enemy.hallucination
                 && (u.x - enemy.x).hypot(u.y - enemy.y) <= 14.5
         });
+        check(u.progress, kind, threatened)
+    })
+}
+
+// Leave just enough time for one cycle at each existing Nexus.
+pub(super) fn probe_due(world: &World, data: &UnitData) -> bool {
+    let Some(probe) = data.units.get(&84) else {
+        return false;
+    };
+    pending_nexus(world, data, |progress, nexus, threatened| {
+        let remaining = (1. - progress) * nexus.build_loops;
+        !threatened && remaining > 0. && remaining <= probe.build_loops
+    })
+}
+
+// A finishing expansion may remove the reason for a Pylon purchase.
+// Never credit it to the ledger before the SC2 supply cap changes.
+fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
+    pending_nexus(world, data, |progress, kind, threatened| {
         defer_supply(
-            u.progress >= 0.95,
+            progress >= 0.95,
             kind.food_provided.is_finite() && 2. * kind.food_provided >= demand as f32,
             threatened,
         )
@@ -804,10 +827,25 @@ mod tests {
         data.units.insert(
             59,
             mothman::world::UnitType {
+                build_loops: 1600.,
                 food_provided: 15.,
                 ..Default::default()
             },
         );
+        assert!(!probe_due(&w, &data));
+        data.units.insert(
+            84,
+            mothman::world::UnitType {
+                build_loops: 272.,
+                ..Default::default()
+            },
+        );
+        w.allies.get_mut(&1).unwrap().progress = 0.8;
+        assert!(!probe_due(&w, &data));
+        w.allies.get_mut(&1).unwrap().progress = 0.84;
+        assert!(probe_due(&w, &data));
+        assert!(!incoming_supply(&w, &data, 4));
+        w.allies.get_mut(&1).unwrap().progress = 0.98;
         assert!(incoming_supply(&w, &data, 4));
         assert!(!incoming_supply(&w, &data, 31));
         w.enemies.insert(
@@ -820,13 +858,16 @@ mod tests {
             },
         );
         assert!(!incoming_supply(&w, &data, 4));
+        assert!(!probe_due(&w, &data));
         w.enemies.clear();
         for progress in [0.94, 1.] {
             w.allies.get_mut(&1).unwrap().progress = progress;
             assert!(!incoming_supply(&w, &data, 4));
         }
         w.allies.get_mut(&1).unwrap().progress = 0.99;
+        assert!(probe_due(&w, &data));
         w.dead_units.push(1);
+        assert!(!probe_due(&w, &data));
         assert!(!incoming_supply(&w, &data, 4));
     }
 

@@ -61,16 +61,22 @@ pub fn release_claim(
 // while the next base is being built. The natural keeps its original gate.
 const MINERAL_LINE_HEADROOM: u32 = 8;
 
-// Keep the opening and rush caps intact. The paired expansion drills
-// support this rollout for SCVs. Probes lost trades, Drones competed for Larva.
-pub(super) fn prepare_workers(world: &World, frame: &mut super::macro_plan::Frame) {
-    if frame.race == mothman::economy::WorkerRace::Terran
-        && let Some(hall) = &frame.natural
-        && hall.completed_count() >= 2
-        && hall.observed_pending()
-    {
-        frame.workers_wanted += incoming_jobs(world, hall.kind());
+// The caller keeps rush caps intact. Larva remains shared with the army.
+pub(super) fn prepare_workers(
+    world: &World,
+    data: &mothman::world::UnitData,
+    frame: &mut super::macro_plan::Frame,
+) {
+    use mothman::economy::WorkerRace;
+    let Some(hall) = &frame.natural else { return };
+    if hall.completed_count() < 2 || !hall.observed_pending() {
+        return;
     }
+    frame.workers_wanted += match frame.race {
+        WorkerRace::Terran => incoming_jobs(world, hall.kind()),
+        WorkerRace::Protoss if super::macro_plan::probe_due(world, data) => hall.completed_count(),
+        _ => 0,
+    };
 }
 
 // Release the same headroom gradually while a later base is built.

@@ -619,7 +619,10 @@ impl Operations {
                     (origin, goal),
                     &visible,
                     &mut force,
-                    |enemy| super::siege_mode::covers(world, data, enemy),
+                    |enemy| {
+                        super::siege_mode::covers(world, data, enemy)
+                            || guard::reinforcing(world, data, army, &visible, enemy)
+                    },
                 ));
             }
             self.diversion
@@ -1450,6 +1453,24 @@ mod tests {
         assert_eq!(force, [&world.allies[&2]]);
         assert_eq!(ops.guards, BTreeSet::from([3]));
         assert!(external.iter().all(|c| !c.tags.contains(&2)));
+    }
+
+    #[test]
+    fn support_for_a_working_line_counts_posted_defenders_and_visible_raiders() {
+        let (mut world, data, _) = fixture();
+        world.allies.insert(10, unit(10, 18, 33., 7.));
+        world.allies.insert(11, unit(11, 48, 33., 8.));
+        let raids: Vec<_> = (0..6).map(|i| unit(100 + i, 48, 43., 7.)).collect();
+        let nearby: Vec<_> = raids.iter().collect();
+        let reinforce = |w: &World, count| {
+            guard::reinforcing(w, &data, &[2, 3, 4, 5, 11], &nearby[..count], nearby[0])
+        };
+        assert!(!reinforce(&world, 3));
+        world.allies.get_mut(&10).unwrap().assigned_harvesters = 8;
+        assert!(reinforce(&world, 3));
+        assert!(!reinforce(&world, 6));
+        world.dead_units.push(11);
+        assert!(!reinforce(&world, 3));
     }
 
     #[test]

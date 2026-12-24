@@ -121,6 +121,34 @@ fn rally(world: &World, map: &MapInfo, home: Point) -> Option<Point> {
     )
 }
 
+// A march across the map may already be reinforcing a local fight.
+// Include posted guards even after their tags leave the assault group.
+pub(super) fn reinforcing(
+    world: &World,
+    data: &UnitData,
+    army: &[u64],
+    enemies: &[&Unit],
+    enemy: &Unit,
+) -> bool {
+    super::watch::working_bases(world).any(|base| {
+        if distance(xy(enemy), xy(base)) > super::HOME_RADIUS {
+            return false;
+        }
+        let local: Vec<_> = army
+            .iter()
+            .filter_map(|tag| world.allies.get(tag))
+            .filter(|u| {
+                u.health > 0.
+                    && !u.hallucination
+                    && u.progress >= 1.
+                    && !world.dead_units.contains(&u.tag)
+                    && distance(xy(u), xy(base)) <= super::HOME_RADIUS
+            })
+            .collect();
+        !local.is_empty() && contestable(base, data, &local, enemies)
+    })
+}
+
 // Guards already posted at a working expansion stay there while they can
 // contest it. Regroup if the visible raid is ahead by an entire wave.
 fn contestable(base: &Unit, data: &UnitData, force: &[&Unit], enemies: &[&Unit]) -> bool {
