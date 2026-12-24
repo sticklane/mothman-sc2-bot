@@ -12,14 +12,24 @@ MAPS = {
     "creep": "PersephoneAIE_v4.SC2Map",
     "zvt": "TorchesAIE_v4.SC2Map",
     "tvt": "UltraloveAIE_v2.SC2Map",
+    "reserve": "UltraloveAIE_v2.SC2Map",
+    "ley": "LeyLinesAIE_v3.SC2Map",
 }
 TANK_CASES = ["single", "screen", "nest", "deep", "open"]
 CASES = {
     "zvt": TANK_CASES,
     "tvt": TANK_CASES,
+    "reserve": ["natural", "third", "split", "mass"],
+    "ley": ["quiet", "light", "full"],
     "battery": ["post", "thin", "late", "static", "open", "mass"],
     "creep": ["nest", "early", "thin", "late", "static", "open"],
 }
+
+
+def limits(front):
+    if front in ("reserve", "ley"):
+        return [12096, 13440, 15120]
+    return [10080, 8064, 6720, 13440, 15120]
 
 
 def settings(front):
@@ -50,6 +60,8 @@ def scenario(front_name, key):
         "battery": ([124.5, 48.5], [93, 150]),
         "zvt": ([124.5, 159.5], [115.4, 59.8]),
         "tvt": ([141.5, 137.5], [73.9, 45.7]),
+        "reserve": ([141.5, 137.5], [73.9, 45.7]),
+        "ley": ([42.5, 40.5], [40.5, 69.5]),
     }[front_name]
     front = []
 
@@ -67,6 +79,28 @@ def scenario(front_name, key):
 
     if front_name in ("zvt", "tvt"):
         tank_defense(front_name, key, add)
+    elif front_name == "reserve":
+        tank_defense("tvt", "deep", add)
+        if key == "natural":
+            add(9400, 48, 112, 133, 5)
+        elif key == "third":
+            add(10200, 48, 116, 108, 5)
+        else:
+            count = 8 if key == "mass" else 5
+            add(10400, 48, 112, 133, count)
+            add(10400, 48, 116, 108, count)
+    elif front_name == "ley":
+        # 5229394: a counterattack met the third while it was building.
+        add(2700, 86, 157.5, 104.5)
+        add(4576, 126, 145, 109, 2)
+        add(4632, 105, 148, 109, 10)
+        add(4920, 126, 136, 114)
+        add(6160, 110, 129, 115, 4)
+        add(6200, 105, 129, 115, 8)
+        add(6760, 98, 151, 107, 2)
+        if key != "quiet":
+            add(8860, 105, 72, 80, 10 if key == "light" else 22)
+            add(8860, 110, 76, 88, 5 if key == "light" else 10)
     elif front_name == "creep":
         add(3400, 86, 65.5, 30.5)
         add(4400, 126, 66, 38)
@@ -205,6 +239,42 @@ def tank_report(game, side, losses):
     }
 
 
+def raid_sites(front, case, frames):
+    # A wave can miss its target entirely when expansion placement varies.
+    if front == "ley":
+        sites = [] if case == "quiet" else [(8860, 72.5, 85.5)]
+    elif case == "natural":
+        sites = [(9400, 115.5, 141.5)]
+    elif case == "third":
+        sites = [(10200, 119.5, 113.5)]
+    else:
+        sites = [(10400, 115.5, 141.5), (10400, 119.5, 113.5)]
+
+    def hall(frame, site):
+        return next(
+            (
+                u[0]
+                for u in frame["units"]
+                if not u[1]
+                and u[2] in (18, 130, 132)
+                and u[5] > 0
+                and dist(site, u[3:5]) <= 1
+            ),
+            None,
+        )
+
+    for tick, x, y in sites:
+        before = hall(frames[tick // 4], (x, y))
+        yield {
+            "tick": tick,
+            "site": [x, y],
+            "present": before is not None,
+            "same_hall_at_end": None
+            if before is None
+            else hall(frames[-1], (x, y)) == before,
+        }
+
+
 def review(path, limit, hashes, *, front):
     spec = scenario(front, path.stem)
     host, game, frames, evidence = checked_front(
@@ -239,8 +309,21 @@ def review(path, limit, hashes, *, front):
         "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
         "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),
     }
-    if front in ("zvt", "tvt"):
+    if front in ("zvt", "tvt", "reserve"):
         row["tanks"] = tank_report(game, side, losses)
+    if front in ("reserve", "ley"):
+        row["raid_sites"] = list(raid_sites(front, path.stem, frames))
+        row["base_losses"] = [
+            [tick, name, x, y, killer]
+            for tick, owner, name, x, y, killer, *_ in game["kills"]
+            if owner == side
+            and name in ("CommandCenter", "OrbitalCommand", "PlanetaryFortress")
+        ]
+        row["expansions"] = [
+            [tick, x, y, done]
+            for tick, owner, name, x, y, done, *_ in game["buildings"]
+            if owner == side and name == "CommandCenter" and tick > 0
+        ]
     return row
 
 
@@ -249,12 +332,12 @@ if __name__ == "__main__":
     parser.add_argument("--front", choices=CASES, default="battery")
     args, rest = parser.parse_known_args()
     run_cases(
-        __doc__ + " Use --front battery, creep, tvt or zvt.",
+        __doc__ + " Use --front " + ", ".join(CASES) + ".",
         partial(scenario, args.front),
         partial(review, front=args.front),
         arena=MAPS[args.front],
         cases=CASES[args.front],
-        limits=[10080, 8064, 6720, 13440, 15120],
+        limits=limits(args.front),
         argv=rest,
         **settings(args.front),
     )

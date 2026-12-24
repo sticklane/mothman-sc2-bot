@@ -198,6 +198,13 @@ impl Operations {
         };
         self.guards
             .retain(|tag| force.binary_search_by_key(tag, |u| u.tag).is_ok());
+        // Once the expansion has flexible defenders, keep ground specialists
+        // available for the assault. An active raid can still call them back.
+        let covered = self.protect_growth
+            && force.iter().any(|u| {
+                let k = &data.units[&u.kind];
+                self.guards.contains(&u.tag) && k.ground_range > 0. && k.air_range > 0.
+            });
         let mut supply = force
             .iter()
             .filter(|a| self.guards.contains(&a.tag))
@@ -282,6 +289,7 @@ impl Operations {
             // A pause between assaults does not make the column a local
             // reserve. Leave emergency defense to the existing raid response.
             if supply < target
+                && (!covered || kind.vespene_cost == 0 || kind.air_range > 0.)
                 && free
                 && capable
                 && !engaged

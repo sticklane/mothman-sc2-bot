@@ -70,6 +70,12 @@ impl State {
         self.exit.is_none().then_some(self.goal)
     }
 
+    // After the mineral opening, hand the factory and its gas budget back
+    // to the normal Terran production planner, including a Random start.
+    pub fn plan_factory(&self, race: WorkerRace, gas: bool) -> bool {
+        self.exit.is_some() && gas && race == WorkerRace::Terran
+    }
+
     pub fn launch_accepted(&mut self, tick: u32, live_units: u32, ordered_units: usize) {
         if self.exit.is_none() {
             self.exit = Some(Exit::Launched {
@@ -95,7 +101,10 @@ mod tests {
             let mut rush = State::new(race);
             assert_eq!(rush.observe(0).unwrap().wave_units, wave_units);
             assert!(rush.observe(DEADLINE - 4).is_some());
+            assert!(!rush.plan_factory(race, true));
             rush.launch_accepted(DEADLINE - 4, wave_units, 1);
+            assert!(!rush.plan_factory(race, false));
+            assert_eq!(rush.plan_factory(race, true), race == WorkerRace::Terran);
             assert!(rush.observe(DEADLINE).is_none());
             assert_eq!(
                 rush.exit,
@@ -108,6 +117,10 @@ mod tests {
 
             let mut interrupted = State::new(race);
             assert!(interrupted.observe(DEADLINE).is_none());
+            assert_eq!(
+                interrupted.plan_factory(race, true),
+                race == WorkerRace::Terran
+            );
             interrupted.launch_accepted(DEADLINE + 4, wave_units, 1);
             assert_eq!(interrupted.exit, Some(Exit::TimedOut { tick: DEADLINE }));
         }

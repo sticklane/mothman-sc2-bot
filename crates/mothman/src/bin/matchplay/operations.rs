@@ -1290,6 +1290,39 @@ mod tests {
     }
 
     #[test]
+    fn growth_reserve_leaves_a_ground_specialist_free_only_after_cover_arrives() {
+        let (mut w, mut d, map) = fixture();
+        w.allies.insert(9, unit(9, 18, 8., 7.));
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        d.units.insert(
+            33,
+            UnitType {
+                ground_range: 7.,
+                movement_speed: 3.,
+                food_required: 3.,
+                vespene_cost: 125,
+                ..Default::default()
+            },
+        );
+        w.allies.get_mut(&3).unwrap().kind = 33;
+        for cover in [false, true] {
+            let mut ops = Operations {
+                home: Some((1., 1.)),
+                protect_growth: true,
+                ..Default::default()
+            };
+            if cover {
+                ops.guards.insert(2);
+            }
+            let mut army = vec![&w.allies[&2], &w.allies[&3], &w.allies[&4]];
+            ops.stage_guards(&w, &d, &map, &mut army, &[], &mut Vec::new());
+            assert_eq!(ops.guards.contains(&3), !cover);
+            assert!(ops.guards.contains(&4));
+            assert_eq!(army.contains(&&w.allies[&3]), cover);
+        }
+    }
+
+    #[test]
     fn growth_reserve_leaves_a_paused_assault_at_the_front() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;

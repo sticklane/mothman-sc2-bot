@@ -297,6 +297,24 @@ done
 
 Use `--cases open single` to check that weak defenses still fall. The open case has Marines only. The single case adds one Tank. The screen case adds a second Marine wave, and nest and deep add two and three forward Tanks respectively. Read the actual spawn cells in `tanks.placements` because SC2 separates units. Each histogram bin in `tanks.losses_by_group_size` counts deaths to sieged Tanks by how many living Marines, Reapers, Zerglings, Roaches or friendly Tanks were within eight tiles just before each loss. The separate command omission counts show when the scheduler withheld orders during the drill. Compare the full distribution with defenders killed and the time to destroy the base. Check the first differing order against the live shadow. A win with no differing order supplies no evidence for the candidate.
 
+## Can the rush transition to a Factory and still protect the next base?
+
+Use the Terran rush profile. It hands off to regular production when the scheduler accepts the first launch or the rush deadline expires. Inspect the paired first command change and verify that it follows the handoff. Check the actual Factory, Tech Lab and Tank timings in the replay and the support report under `host.rush.support_tech`. Random uses the race assigned by SC2.
+
+```sh
+for front in reserve ley
+do
+    python3 -B tools/eval-loop/reinforcement_drill.py "$live" "$raider" "$trial/$front-base" --front "$front" --arena-dir "$arena" --jobs 3
+    python3 -B tools/eval-loop/reinforcement_drill.py "$candidate" "$raider" "$trial/$front-new" --front "$front" --arena-dir "$arena" --jobs 3 --shadow "$live"
+done
+```
+
+The reserve cases add pressure to the same four-Tank defense on Ultralove. Five Marines appear by the natural, the third, or both at once. The mass case uses eight at each base. Use `--front tvt --cases nest deep --limit 15120` separately to check progress on offense.
+
+The Ley Lines cases use observed positions and force sizes from 5229394 against Necrobot-micro-test. The opponent has a second Hatchery, Queens, Zerglings, Roaches and Spine Crawlers. The quiet case omits the counterattack. The light and full cases place attackers around the third at loop 8860. These scripted units fight locally. They do not reproduce the opponent's movement between bases.
+
+Check `raid_sites` first. Exclude an empty site from hold rates. The same town hall must occupy the site at the end for a hold, including a morph to Orbital Command. Read `expansions` for the start loop, tracker cell and completion loop of each new Command Center. Compare those entries to `base_losses` and SCVs killed before crediting a hold. A delayed third or an early victory can reduce the time exposed. Use the same clock and inspect where troops were when the raid arrived.
+
 ## Can miners stop a Cannon before it fires?
 
 Game 5231325 exposed a window between seeing a foundation and taking fire. Use the same Protoss rush opening against a scripted Zerg guest. SC2 supplies completed Pylons, a Forge and Probes through debug spawns. The guest spends mined minerals to start each Cannon with a real Probe. The game determines the path, start and completion. The third site is two tiles west of the replay position so workers fighting at the second site are less likely to block placement.

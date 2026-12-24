@@ -382,6 +382,8 @@ pub fn play(
         let twelve_pool = pool.is_some();
         let rush_commit = rush.as_mut().and_then(|state| state.observe(world.tick));
         let macro_gas = use_gas && rush_commit.is_none();
+        let support_tech =
+            support_tech || rush.as_ref().is_some_and(|s| s.plan_factory(race, use_gas));
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
         }
@@ -939,6 +941,9 @@ pub fn play(
     launch.annotate(&mut report);
     if let Some(state) = rush {
         report["rush"] = json!(state);
+        if state.plan_factory(race, use_gas) && !support_tech {
+            report["rush"]["support_tech"] = json!(tech_stats);
+        }
     }
     if let Some(trace) = books {
         report["book_trace"] = trace.finish();

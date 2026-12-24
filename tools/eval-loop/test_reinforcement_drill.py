@@ -5,6 +5,8 @@ from reinforcement_drill import (
     TYPES,
     casualties,
     check_spawns,
+    limits,
+    raid_sites,
     scenario,
     settings,
     tank_report,
@@ -18,10 +20,43 @@ class ReinforcementTest(unittest.TestCase):
             for name in cases:
                 waves = scenario(front, name)["front"]
                 self.assertTrue(
-                    all(w["tick"] % 4 == 0 and w["tick"] < 6720 for w in waves)
+                    all(
+                        w["tick"] % 4 == 0 and w["tick"] < min(limits(front))
+                        for w in waves
+                    )
                 )
                 schedules.add(tuple((w["tick"], w["kind"], w["count"]) for w in waves))
             self.assertEqual(len(schedules), len(cases))
+
+    def test_reserve_keeps_the_same_front_while_both_expansions_are_hit(self):
+        deep = scenario("tvt", "deep")["front"]
+        for case, count in [("split", 5), ("mass", 8)]:
+            spec = scenario("reserve", case)
+            self.assertEqual(spec["front"][:-2], deep)
+            a, b = spec["front"][-2:]
+            self.assertEqual(a["tick"], b["tick"])
+            self.assertNotEqual(a["dy"], b["dy"])
+            self.assertEqual((a["count"], b["count"]), (count, count))
+        quiet = scenario("ley", "quiet")["front"]
+        full = scenario("ley", "full")["front"]
+        self.assertEqual(quiet, full[:-2])
+        self.assertEqual([w["count"] for w in full[-2:]], [22, 10])
+
+    def test_raid_separates_a_missing_target_from_an_actual_defense(self):
+        natural = [1, False, 18, 115.5, 141.5, 1500]
+        other = [2, False, 18, 84.5, 145.5, 1500]
+        frame = {"units": [natural, other]}
+        frames = [frame] * (10400 // 4 + 1)
+        frames.append({"units": [[1, False, 132, 115.5, 141.5, 1500]]})
+        a, b = raid_sites("reserve", "split", frames)
+        self.assertTrue(a["same_hall_at_end"])
+        self.assertFalse(b["present"])
+        self.assertIsNone(b["same_hall_at_end"])
+        frames[-1] = {"units": [[3, *natural[1:]]]}
+        self.assertFalse(
+            next(raid_sites("reserve", "split", frames))["same_hall_at_end"]
+        )
+        self.assertEqual(list(raid_sites("ley", "quiet", frames)), [])
 
     def test_tank_waves_and_races(self):
         for front, race in (("zvt", "Zerg"), ("tvt", "Terran")):
