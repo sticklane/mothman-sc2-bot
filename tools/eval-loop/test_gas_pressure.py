@@ -11,6 +11,7 @@ class GasPressure(unittest.TestCase):
             "siege": {"waves": [{"tick": 320}]},
             "player_id": 1,
             "seed": 1,
+            "study": {"frames": []},
             "result": "Limit",
             "stats": {"peak_gas_workers": 3, "rejected": {}, "delayed_errors": {}},
         }
@@ -27,14 +28,31 @@ class GasPressure(unittest.TestCase):
             "end": 800,
             "kills": [[520, 1, "Drone", 1, 1, "Marine", False]],
         }
+
+        def sample(n):
+            return {"used": n, "cap": n, "minerals": n, "army": n}
+
+        camera = {"ability": None, "code": 1}
+        pylon = {"ability": 881, "code": 1}
+        b["study"] = {"frames": [{"tick": 440, "commands": [camera, pylon]}]}
         with (
             patch("gas_pressure.replay", return_value=game),
             patch(
                 "gas_pressure.tracker",
-                side_effect=[{160: 1, 480: 2, 640: 3}, {160: 4, 480: 5, 800: 6}],
+                side_effect=[
+                    {160: sample(100), 480: sample(200), 640: sample(120)},
+                    {160: sample(110), 480: sample(115), 800: sample(140)},
+                ],
             ),
         ):
             result = compare(a, b)
         self.assertEqual(result["ticks"], [160, 480])
-        self.assertEqual(result["candidate"]["after"], 5)
+        self.assertEqual(result["candidate"]["after"], sample(115))
+        self.assertEqual(
+            result["first_changed_commands"], (None, dict(pylon, tick=440))
+        )
+        self.assertEqual(result["spending_ticks"], [160, 480])
+        self.assertEqual(result["baseline"]["spending"]["capped"], 1)
+        self.assertEqual(result["candidate"]["spending"]["capped"], 2)
+        self.assertEqual(result["candidate"]["spending"]["mean_army"], 112.5)
         self.assertEqual(result["baseline"]["workers_lost_through_sample"], 0)

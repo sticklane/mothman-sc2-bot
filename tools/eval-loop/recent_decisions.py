@@ -13,6 +13,7 @@ from statistics import median
 
 from decision_mining import extract
 from decision_pairs import References, contact_history, distance, grade, signature
+from local_comparison import Comparisons, inventory, opening_at
 from play_review import encode, parse, profile, save, standard_start
 from production_review import snapshot
 from replay_archive import load
@@ -61,9 +62,7 @@ def versions(games, folder, at):
 
 
 def openings(game, side):
-    # Use only the first three minutes for both sides of the economic comparison.
-    view = dict(game, buildings=[b for b in game["buildings"] if b[0] <= 6 * WINDOW])
-    return tuple(profile(view, s)["opening"] for s in (3 - side, side))
+    return opening_at(game, side, 6 * WINDOW)
 
 
 def gases(game, side):
@@ -151,6 +150,13 @@ def read_game(task):
         sites = gases(game, side)
         for seq, (s, tick, x, y, ctx, outcome) in enumerate(cases):
             if s == side:
+                if ctx["role"] == "economy":
+                    ctx["stock"] = inventory(game, side, tick)
+                    ctx["opening"] = (
+                        opening_at(game, side, tick)
+                        if tick < 6 * WINDOW
+                        else g["openings"]
+                    )
                 g["windows"].append(
                     {
                         "sha": sha,
@@ -205,13 +211,15 @@ def library(play):
             order by c.sha,c.tick,c.seq""")
             )
         )
-    keys = {p[1] for rows in refs.index.values() for p in rows}
+    keys = {p[1]: p[-2]["year"] for rows in refs.index.values() for p in rows}
+    local = Comparisons()
     builds = {}
-    for key in keys:
+    for key in sorted(keys):
         game = load(play, key)
+        local.add(key, dict(game, year=keys[key]))
         for side in (1, 2):
             builds[key, side] = openings(game, side), gases(game, side)
-    return refs, builds
+    return refs, builds, local
 
 
 def structural(refs, builds, g, row, ctx):
@@ -240,11 +248,12 @@ def structural(refs, builds, g, row, ctx):
         }
 
 
-def compare(g, refs, builds):
+def compare(g, refs, builds, local):
     for r in g["windows"]:
         ctx = json.loads(r["context"])
         role = r["role"]
         if r["complete"] and role != "loss":
+            r["local"] = local.find(g["sha"], g["matchup"], r["tick"], ctx)
             peers = refs.choose(r)
             r["grade"] = grade(role, r["threat"], r["outcome"], peers, g["baseBuild"])
             detail = shape(g["matchup"], r["tick"], ctx)
@@ -322,13 +331,13 @@ def main():
     tasks = [(args.replays / f"{i}.SC2Replay", entries) for i, entries in games.items()]
     with ProcessPoolExecutor(args.jobs) as pool:
         views = [g for group in pool.map(read_game, tasks) for g in group]
-    refs, builds = library(args.play)
+    refs, builds, local = library(args.play)
     data = {
         "at": snapshot["at"],
         "baseline": snapshot["baseline"],
         "pro_games": len(builds) // 2,
         "failed_starts": failures,
-        "games": [compare(g, refs, builds) for g in views],
+        "games": [compare(g, refs, builds, local) for g in views],
     }
     save(args.output, encode(data))
     if args.html:

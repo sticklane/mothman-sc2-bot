@@ -2,7 +2,9 @@
 
 import argparse
 import json
+from itertools import zip_longest
 from pathlib import Path
+from statistics import mean
 
 from assault_study import replay, score
 from breakoff_review import SETTINGS
@@ -103,6 +105,8 @@ def tracker(match):
         ):
             s = e["m_stats"]
             stats[e["_gameloop"]] = {
+                "used": s["m_scoreValueFoodUsed"] / 4096,
+                "cap": s["m_scoreValueFoodMade"] / 4096,
                 "workers": s["m_scoreValueWorkersActiveCount"],
                 "army": s["m_scoreValueMineralsUsedCurrentArmy"]
                 + s["m_scoreValueVespeneUsedCurrentArmy"],
@@ -112,6 +116,23 @@ def tracker(match):
 
     parse(Path(match["replay_path"]), on_tracker_event=record)
     return stats
+
+
+def orders(match):
+    for frame in match["study"]["frames"]:
+        for command in frame["commands"]:
+            if command["code"] == 1 and command["ability"] is not None:
+                yield {**command, "tick": frame["tick"]}
+
+
+def spending(samples):
+    capped = [s for s in samples if s["used"] >= s["cap"] and s["cap"] < 200]
+    return {
+        "samples": len(samples),
+        "capped": len(capped),
+        "mean_minerals": mean(s["minerals"] for s in samples),
+        "mean_army": mean(s["army"] for s in samples),
+    }
 
 
 def compare(before, after):
@@ -129,9 +150,17 @@ def compare(before, after):
     t0 = max(t for t in ticks if t < attack)
     t1 = max(t for t in ticks if t > attack and t <= min(g["end"] for g in games))
 
+    # Fix the observation window independently of how early the treatment acts.
+    shared = sorted(t for t in ticks if attack - 2688 <= t <= t1)
+    changed = next(
+        ((a, b) for a, b in zip_longest(orders(before), orders(after)) if a != b),
+        None,
+    )
+
     def result(m, g, stats):
         lost = score([k for k in g["kills"] if k[0] <= t1], m["player_id"])
         return {
+            "spending": spending([stats[t] for t in shared]),
             "before": stats[t0],
             "after": stats[t1],
             "workers_lost_through_sample": lost["worker_losses"],
@@ -145,6 +174,8 @@ def compare(before, after):
     return {
         "seed": before["seed"],
         "ticks": [t0, t1],
+        "first_changed_commands": changed,
+        "spending_ticks": shared,
         "baseline": result(before, games[0], left),
         "candidate": result(after, games[1], right),
     }

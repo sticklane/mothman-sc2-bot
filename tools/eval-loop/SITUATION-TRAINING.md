@@ -4833,3 +4833,59 @@ at the last common tracker sample. Worker deaths include all losses through
 that sample. Peak gas assignments and game results cover each full run.
 Inspect rejected and delayed commands even in wins. Check the first changed
 production command in the saved study frames. More gas alone is not a win.
+
+The paired report also records the first changed accepted unit command,
+excluding camera moves. Compare supply and production on the same tracker
+ticks from two minutes before the injected attack through the last common
+sample. A capped sample means food used reached food made below the maximum
+of 200. This is a count of samples. It does not measure seconds blocked or
+prove a funded order was waiting.
+
+## Compare a local interaction across patches
+
+Run recent_decisions.py as above. Its local comparisons are a second view
+alongside existing grades. They do not alter training labels. Use the
+coverage table to separate one or two examples from evidence in at least
+three distinct games. Each replay contributes at most one local example.
+The first death at contact is evidence for the following 30 seconds. It
+cannot count as part of that outcome. A recorded attacker and victim can
+identify an interaction between position reports, even if both sampled
+armies are missing. Never assume those armies were empty.
+
+The contact search preserves matchup, role, killer, victim and direction.
+A sighting has its own search. Time, main versus expansion, other contacts,
+static defense, repeated visits and observed forces affect the selection.
+Inspect the differences and actual samples before turning an example into
+a drill. A loss of more units can still be a good trade in resources.
+
+For construction, inspect the actual and predicted starts side by side.
+Use only the portion of each opening observed by the decision tick, up to
+three minutes. Match ready bases, pressure, worker losses and production,
+then compare structures already present and underway. The same structure
+can be both present and pending. Starts count once per type per window.
+The probabilities need not sum to one. They describe what pros started in
+similar conditions and cannot set a patch-independent build deadline.
+
+### Check whether the comparison transfers
+
+```bash
+python3 -B tools/eval-loop/validate_local_comparison.py \
+  "$RUNTIME/play" "$STUDY/cross-patch.json" --exclude-patch
+```
+
+The reference pool contains only training games. With the flag, each
+validation game also excludes every reference from its own game build.
+Compare errors on identical windows. Lower is better. Combat uses Brier
+scores for any subsequent worker damage or a negative net unit count in a
+field fight. Worker production uses mean absolute error. The broad reference
+is the same matchup, role, site and two-minute phase. The report compares
+the closest eight, up to 24, and a combat estimate that blends the latter
+with eight observations worth of the broad rate. These are repeated
+observations in games. The two views of one raid are related.
+
+Construction uses the sum of binary Brier scores over building types. Its
+baseline is the matchup at the same clock tick. The conditional estimate
+combines up to 24 local examples with the same-clock rate adjusted for how
+many copies already exist and whether a copy is underway. Compare actual
+starts on the ladder before proposing changes. A pro holdout does not
+establish a ladder gain.
