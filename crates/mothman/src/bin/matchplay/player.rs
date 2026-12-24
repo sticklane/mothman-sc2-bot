@@ -102,10 +102,55 @@ struct Stats {
     camera_moves: u32,
     charged_events: u32,
     rejected: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rejected_samples: Vec<serde_json::Value>,
     delayed_errors: BTreeMap<String, u32>,
 }
 
 impl Stats {
+    // A rejected command may be absent from the replay. Keep a small
+    // sample from the actual dispatch frame alongside the complete counts.
+    fn rejection(&mut self, world: &World, action: &Action, source: Option<u32>, code: i32) {
+        let Action::UnitCommand {
+            ability,
+            tags,
+            target,
+            queue,
+        } = action
+        else {
+            return;
+        };
+        *self
+            .rejected
+            .entry(format!("{ability}/{code}"))
+            .or_default() += 1;
+        if self.rejected_samples.len() >= 8 {
+            return;
+        }
+        let unit = |tag: &u64| {
+            let Some(u) = world
+                .allies
+                .get(tag)
+                .or_else(|| world.enemies.get(tag))
+                .or_else(|| world.neutral.get(tag))
+            else {
+                return json!({"tag":tag});
+            };
+            json!({"tag":tag,"kind":u.kind,"flying":u.flying,"lifted":u.lifted(),"position":[u.x,u.y],
+                "visibility":world.visibility(u.x,u.y),"progress":u.progress,"order":u.orders.first().map(|o|o.ability),
+                "buffs":u.buffs.iter().take(4).collect::<Vec<_>>()})
+        };
+        let destination = match target {
+            Target::Unit(tag) => unit(tag),
+            Target::Point { x, y } => {
+                json!({"position":[x,y],"visibility":world.visibility(*x,*y)})
+            }
+            Target::None => serde_json::Value::Null,
+        };
+        self.rejected_samples.push(json!({"tick":world.tick,"source":source,"code":code,"ability":ability,
+            "queue":queue,"count":tags.len(),"actors":tags.iter().take(3).map(unit).collect::<Vec<_>>(),"target":destination}));
+    }
+
     fn record(&mut self, tick: u32, receipt: Admission) {
         match receipt {
             Admission::Orbital(_) => {
@@ -674,6 +719,9 @@ pub fn play(
             retained_frames += 1;
             first_retention.get_or_insert(world.tick);
         }
+        if let Some(last) = previous.as_deref() {
+            runtime.observe_transitions(last, &world);
+        }
         let input = FrameInput {
             world: &world,
             data: &data,
@@ -754,14 +802,11 @@ pub fn play(
                     operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
                 }
                 if !result.accepted() {
-                    if let Action::UnitCommand { ability, tags, .. } = action {
-                        if origin.is_some_and(|o| o.source == 1) {
-                            admitted.retain(|s| !tags.contains(&s.producer.0));
-                        }
-                        *stats
-                            .rejected
-                            .entry(format!("{ability}/{}", result.0))
-                            .or_default() += 1;
+                    stats.rejection(&world, action, origin.map(|o| o.source), result.0);
+                    if origin.is_some_and(|o| o.source == 1)
+                        && let Action::UnitCommand { tags, .. } = action
+                    {
+                        admitted.retain(|s| !tags.contains(&s.producer.0));
                     }
                 } else if origin.is_none() {
                     stats.camera_moves += 1
@@ -920,4 +965,48 @@ pub fn play(
         report["study"] = json!(study);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+    use mothman::world::Unit;
+
+    #[test]
+    fn bounded_rejection_samples_keep_dispatch_state_and_total_count() {
+        let mut stats = Stats::default();
+        let mut world = World {
+            tick: 16,
+            ..Default::default()
+        };
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 35,
+                flying: true,
+                ..Default::default()
+            },
+        );
+        let order = Action::UnitCommand {
+            ability: 23,
+            tags: vec![1, 2, 3, 4],
+            target: Target::Unit(5),
+            queue: false,
+        };
+        for _ in 0..10 {
+            stats.rejection(&world, &order, Some(2), 113);
+            world.tick += 4;
+            world.enemies.clear();
+        }
+        assert_eq!(stats.rejected["23/113"], 10);
+        assert_eq!(stats.rejected_samples.len(), 8);
+        let sample = &stats.rejected_samples[0];
+        assert_eq!(sample["tick"], 16);
+        assert_eq!(sample["source"], 2);
+        assert_eq!(sample["count"], 4);
+        assert_eq!(sample["actors"].as_array().unwrap().len(), 3);
+        assert_eq!(sample["target"]["flying"], true);
+        assert_eq!(stats.rejected_samples[1]["target"], json!({"tag":5}));
+    }
 }

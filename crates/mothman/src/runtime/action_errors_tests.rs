@@ -340,3 +340,145 @@ fn only_an_accepted_recall_holds_passengers_and_starts_the_shared_cooldown() {
     w.tick = 116;
     assert_eq!(send(&mut runtime, &w, &solo, 1).actions().len(), 1);
 }
+
+fn flight_frame(tick: u32, flying: bool) -> World {
+    use crate::world::Unit;
+    let mut w = world(tick);
+    w.allies.get_mut(&1).unwrap().kind = 1;
+    w.allies.get_mut(&2).unwrap().kind = 2;
+    w.enemies.insert(
+        50,
+        Unit {
+            tag: 50,
+            kind: if flying { 35 } else { 34 },
+            flying,
+            health: 135.,
+            ..Default::default()
+        },
+    );
+    w
+}
+
+fn attack_frame(rt: &mut Runtime, w: &World, commands: &[Candidate]) -> (Batch, Vec<CommandTrace>) {
+    use crate::world::UnitType;
+    let data = UnitData {
+        units: [
+            (
+                1,
+                UnitType {
+                    ground_range: 5.,
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                UnitType {
+                    ground_range: 5.,
+                    air_range: 5.,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    rt.step_traced(FrameInput {
+        world: w,
+        data: &data,
+        map: &map(),
+        groups: &[],
+        external: commands,
+        camera: None,
+        request_id: w.tick,
+    })
+    .unwrap()
+}
+
+#[test]
+fn stationary_landing_keeps_the_flexible_shooter_and_preserves_the_other_order() {
+    let mut rt = runtime();
+    let before = flight_frame(4, true);
+    step(
+        &mut rt,
+        &before,
+        &[candidate(23, 60, &[1], Intent::Routine)],
+    )
+    .unwrap();
+    let mut w = flight_frame(8, false);
+    rt.observe_transitions(&before, &w);
+    let attack = candidate(23, 50, &[1, 2], Intent::Routine);
+    let (batch, traces) = attack_frame(&mut rt, &w, &[attack]);
+    assert!(matches!(batch.actions(),[Action::UnitCommand{tags,..}] if tags==&[2]));
+    assert_eq!(
+        traces[0].omissions,
+        [TagOmission {
+            tag: Some(1),
+            reason: OmissionReason::InvalidTarget
+        }]
+    );
+    rt.acknowledge(&[0x5a, 2, 8, 1, 0x88, 6, 8]).unwrap();
+    assert_eq!(rt.last_primary(1).unwrap().target, Target::Unit(60));
+    let attack = candidate(3674, 50, &[1], Intent::Routine);
+    w.tick = 32;
+    assert!(
+        attack_frame(&mut rt, &w, std::slice::from_ref(&attack))
+            .0
+            .actions()
+            .is_empty()
+    );
+    w.tick = 36;
+    assert_eq!(attack_frame(&mut rt, &w, &[attack]).0.actions().len(), 1);
+}
+
+#[test]
+fn a_sighting_gap_movement_or_same_domain_morph_cannot_delay_fire() {
+    let before = flight_frame(4, true);
+    let mut now = flight_frame(8, false);
+    let mut changed = now.clone();
+    changed.enemies.get_mut(&50).unwrap().kind = 99;
+    let mut moved = now.clone();
+    moved.enemies.get_mut(&50).unwrap().x += 1.;
+    let mut rt = runtime();
+    rt.observe_transitions(&before, &moved);
+    rt.observe_transitions(&changed, &now);
+    now.tick = 16;
+    rt.observe_transitions(&before, &now);
+    assert!(rt.targeting.is_empty());
+    rt.observe_transitions(&flight_frame(12, true), &now);
+    assert!(!rt.targeting.is_empty());
+    moved.tick = 20;
+    rt.targeting.observe(&moved);
+    assert!(rt.targeting.is_empty());
+}
+
+#[test]
+fn only_matched_weapon_failures_restrict_direct_attacks_on_that_target() {
+    for (code, air) in [(111, false), (112, true), (113, true), (114, false)] {
+        let mut rt = runtime();
+        let attack = candidate(23, 50, &[1], Intent::Routine);
+        attack_frame(
+            &mut rt,
+            &flight_frame(4, !air),
+            std::slice::from_ref(&attack),
+        );
+        assert!(rt.acknowledge(&[0x5a, 2, 8, code, 0x88, 6, 8]).is_err());
+        assert!(rt.targeting.is_empty());
+        rt.acknowledge(&[0x5a, 2, 8, code, 0x88, 6, 4]).unwrap();
+        assert_eq!(rt.targeting.requires(&attack), Some(air));
+        assert_eq!(
+            rt.targeting
+                .requires(&candidate(23, 60, &[1], Intent::Routine)),
+            None
+        );
+        assert_eq!(
+            rt.targeting
+                .requires(&candidate(16, 50, &[1], Intent::Routine)),
+            None
+        );
+        let mut later = flight_frame(8, !air);
+        rt.targeting.observe(&later);
+        assert_eq!(rt.targeting.requires(&attack), Some(air));
+        later.tick = 28;
+        rt.targeting.observe(&later);
+        assert!(rt.targeting.is_empty());
+    }
+}

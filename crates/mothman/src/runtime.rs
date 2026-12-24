@@ -1,6 +1,7 @@
 //! Connect assigned defenses and external proposals to the SC2 command scheduler.
 
 mod recall;
+mod targeting;
 use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
 use crate::arbitration::{Decision, Intent};
 use crate::defense;
@@ -91,6 +92,7 @@ impl std::error::Error for RuntimeError {
 
 pub struct Runtime {
     recall: recall::Transit,
+    targeting: targeting::Restrictions,
     scheduler: Scheduler,
     pending: Option<Pending>,
     last_request_id: Option<u32>,
@@ -111,6 +113,7 @@ impl Runtime {
     pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
         Ok(Self {
             recall: recall::Transit::default(),
+            targeting: Default::default(),
             scheduler: Scheduler::new(caps).map_err(RuntimeError::Schedule)?,
             pending: None,
             last_request_id: None,
@@ -118,6 +121,11 @@ impl Runtime {
             queued: HashSet::new(),
             attempts: HashMap::new(),
         })
+    }
+
+    /// Compare consecutive player observations before assigning direct attacks.
+    pub fn observe_transitions(&mut self, previous: &World, now: &World) {
+        self.targeting.transitions(previous, now);
     }
 
     pub fn recall_ready(&self, tick: u32) -> bool {
@@ -185,6 +193,7 @@ impl Runtime {
         }
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         self.recall.observe(world, data);
+        self.targeting.observe(world);
         let controlled: HashSet<_> = world
             .allies
             .iter()
@@ -202,6 +211,7 @@ impl Runtime {
         let candidates = proposals::<TRACE>(
             &input,
             &self.queued,
+            &self.targeting,
             directives,
             &controlled,
             &mut prefiltered,
@@ -318,6 +328,7 @@ impl Runtime {
                 let Some((tags, primary, decision)) = command else {
                     continue;
                 };
+                self.targeting.record(primary, *result);
                 if decision.replaces(result.accepted()) {
                     self.recall.accepted(primary);
                     for tag in tags {
@@ -388,6 +399,7 @@ impl Runtime {
 fn proposals<const TRACE: bool>(
     input: &FrameInput<'_>,
     queued: &HashSet<u64>,
+    targeting: &targeting::Restrictions,
     directives: &[(u32, defense::Directive)],
     controlled: &HashSet<u64>,
     prefiltered: &mut Vec<CommandTrace>,
@@ -457,15 +469,26 @@ fn proposals<const TRACE: bool>(
             }),
         );
     }
-    for proposal in external {
+    // Group proposals already have valid owners. Recheck them alongside
+    // external orders only while a target restriction is active.
+    let recheck = if targeting.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut candidates)
+    };
+    for proposal in recheck.iter().chain(external) {
         let fogged_attack = matches!((proposal.ability,proposal.target),(23|3674,Target::Unit(tag))
             if world.enemies.get(&tag).is_some_and(|enemy|!crate::perception::enemy_visible(world,enemy)));
+        let required = targeting.requires(proposal);
+        let valid = |tag| {
+            !fogged_attack && required.is_none_or(|air| targeting::can_hit(world, data, tag, air))
+        };
         let tags: Vec<_> = proposal
             .tags
             .iter()
             .copied()
             .filter(|tag| {
-                !fogged_attack
+                valid(*tag)
                     && controlled.contains(tag)
                     && owners.get(tag).is_none_or(|&id| id == proposal.source)
             })
@@ -488,7 +511,7 @@ fn proposals<const TRACE: bool>(
                     owners.get(&tag).filter(|&&owner| owner != proposal.source)
                 {
                     Some(OmissionReason::AssignedToGroup { owner })
-                } else if fogged_attack {
+                } else if !valid(tag) {
                     Some(OmissionReason::InvalidTarget)
                 } else {
                     None
