@@ -1,0 +1,399 @@
+//! Leave a costly wall fight and look for builders on nearby resource lines.
+use super::*;
+use mothman::{
+    defense::in_reach, engagement::end_raid, local::building::starting_resource_lines,
+    perception::worker,
+};
+
+pub const RAIDERS: u32 = 10;
+
+#[derive(Clone, Copy)]
+struct Route {
+    wall: Point,
+    post: Point,
+    started: u32,
+}
+
+#[derive(Default)]
+pub struct Diversion {
+    lines: Vec<Point>,
+    withdrawing: BTreeMap<u64, Route>,
+    patrolling: BTreeMap<u64, Route>,
+}
+
+fn melee(u: &Unit, data: &UnitData) -> bool {
+    !u.flying
+        && !u.lifted()
+        && !u.hallucination
+        && !worker(u)
+        && data.units.get(&u.kind).is_some_and(|k| {
+            !k.structure
+                && k.movement_speed > 0.
+                && k.ground_range > 0.
+                && k.ground_range <= MELEE_RANGE
+        })
+}
+
+// SC2 offsets a group's move destination per unit to preserve formation.
+// Release the unit on a different order, a queue, or a stalled escape.
+fn leaving(unit: &Unit, route: Route, tick: u32) -> bool {
+    tick.saturating_sub(route.started) <= 224
+        && unit.health > 0.
+        && !unit.lifted()
+        && distance(xy(unit), route.wall) <= ASSEMBLY_RADIUS
+        && matches!(unit.orders.as_slice(), [o] if matches!(o.ability, 16 | 3794)
+            && o.target == 0 && o.point.is_some_and(|p| distance(p, route.post) <= ARRIVAL_RADIUS))
+}
+
+// An attack move can acquire a building and retain the original point
+// attack behind it. Never discard another kind of follow-up.
+fn building_attack(unit: &Unit, buildings: &[u64]) -> bool {
+    let Some((order, tail)) = unit.orders.split_first() else {
+        return false;
+    };
+    matches!(order.ability, ATTACK | 3674)
+        && buildings.contains(&order.target)
+        && (tail.is_empty()
+            || matches!(tail,[o] if matches!(o.ability,ATTACK | 3674) && o.point.is_some()))
+}
+
+fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: Point) -> Vec<u64> {
+    let nearby = |u: &Unit| distance(xy(u), site) <= ASSEMBLY_RADIUS;
+    let pack: Vec<_> = army
+        .iter()
+        .filter_map(|t| world.allies.get(t))
+        .filter(|u| nearby(u) && !u.flying && u.health > 0.)
+        .collect();
+    if pack.is_empty() || !pack.iter().all(|u| melee(u, data)) {
+        return Vec::new();
+    }
+    let mut buildings = Vec::new();
+    let mut complete = 0;
+    for e in world.enemies.values().filter(|e| {
+        nearby(e) && !e.flying && e.health > 0. && !e.hallucination && enemy_visible(world, e)
+    }) {
+        let structure = data.units.get(&e.kind).is_some_and(|k| k.structure);
+        // Keep reachable mobile targets and breaches already half finished.
+        if (!structure || (e.health + e.shield) * 2. <= e.health_max + e.shield_max)
+            && pack.iter().any(|u| in_reach(u, &data.units[&u.kind], e))
+        {
+            return Vec::new();
+        }
+        if structure {
+            buildings.push(e.tag);
+            complete += usize::from(e.progress >= 1.);
+        }
+    }
+    let traded = world
+        .dead_units
+        .iter()
+        .any(|t| before.enemies.get(t).is_some_and(nearby));
+    if !end_raid(true, traded, complete >= 2, false) {
+        return Vec::new();
+    }
+    pack.into_iter()
+        .filter(|u| building_attack(u, &buildings))
+        .map(|u| u.tag)
+        .collect()
+}
+
+impl Diversion {
+    fn post(&self, site: Point) -> Option<Point> {
+        self.lines
+            .iter()
+            .copied()
+            .filter(|p| distance(site, *p) > HOME_RADIUS && distance(site, *p) < 3. * HOME_RADIUS)
+            .min_by(|a, b| distance(site, *a).total_cmp(&distance(site, *b)))
+    }
+
+    // Only redirect idle raiders that would otherwise return to the same
+    // wall. Keep local combat and the rest of the army on their own plans.
+    pub(super) fn redirect(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        force: &mut Vec<&Unit>,
+        goal: Point,
+        external: &mut Vec<Candidate>,
+    ) {
+        if self.patrolling.is_empty() {
+            return;
+        }
+        let supported = force.iter().any(|u| {
+            data.units[&u.kind].ground_range > MELEE_RANGE && distance(xy(u), goal) <= HOME_RADIUS
+        });
+        self.patrolling
+            .retain(|_, r| !supported && distance(r.wall, goal) < HOME_RADIUS);
+        let mut routes: Vec<(Point, Vec<u64>)> = Vec::new();
+        force.retain(|u| {
+            let Some(&Route { wall, post, .. }) = self.patrolling.get(&u.tag) else {
+                return true;
+            };
+            if !u.orders.is_empty() {
+                return true;
+            }
+            let next = if distance(xy(u), post) > ASSEMBLY_RADIUS {
+                Some(post)
+            } else {
+                self.lines
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        distance(*p, wall) > HOME_RADIUS
+                            && distance(*p, post) > ASSEMBLY_RADIUS
+                            && distance(*p, wall) < 3. * HOME_RADIUS
+                            && world.visibility(p.0, p.1) != Some(2)
+                    })
+                    .min_by(|a, b| distance(*a, post).total_cmp(&distance(*b, post)))
+            };
+            if let Some(point) = next {
+                if let Some((_, tags)) = routes.iter_mut().find(|(p, _)| *p == point) {
+                    tags.push(u.tag);
+                } else {
+                    routes.push((point, vec![u.tag]));
+                }
+            }
+            false
+        });
+        for (point, tags) in routes {
+            attack_route(external, point, tags);
+        }
+    }
+
+    pub fn assign(
+        &mut self,
+        (world, prior): (&World, Option<&World>),
+        data: &UnitData,
+        map: &MapInfo,
+        groups: &mut Vec<Group>,
+        external: &mut Vec<Candidate>,
+    ) -> bool {
+        let Some(before) = prior else {
+            self.lines = starting_resource_lines(world, data)
+                .into_iter()
+                .filter(|p| {
+                    map.pathable(p.0, p.1)
+                        && map
+                            .start_locations
+                            .iter()
+                            .all(|s| distance(*s, *p) > ASSEMBLY_RADIUS)
+                })
+                .collect();
+            return false;
+        };
+        let Some(army) = groups.iter_mut().find(|g| g.id == ARMY) else {
+            self.withdrawing.clear();
+            self.patrolling.clear();
+            return false;
+        };
+        // Only observed departures acquire a patrol. An unfunded proposal
+        // cannot keep the unit out of the next attack.
+        self.withdrawing.retain(|tag, r| {
+            army.tags.contains(tag)
+                && world
+                    .allies
+                    .get(tag)
+                    .is_some_and(|u| leaving(u, *r, world.tick))
+        });
+        self.patrolling.retain(|tag, _| army.tags.contains(tag));
+        self.patrolling
+            .extend(self.withdrawing.iter().map(|(&t, &r)| (t, r)));
+        for dead in world
+            .dead_units
+            .iter()
+            .filter_map(|t| before.allies.get(t))
+            .filter(|u| melee(u, data))
+        {
+            let wall = xy(dead);
+            if !home(world).is_some_and(|base| distance(wall, base) > 2. * HOME_RADIUS) {
+                continue;
+            }
+            let mut tags = stalled(world, before, data, &army.tags, wall);
+            tags.retain(|t| {
+                !self.withdrawing.contains_key(t) && !external.iter().any(|p| p.tags.contains(t))
+            });
+            if tags.is_empty() {
+                continue;
+            }
+            let Some(post) = self.post(wall) else {
+                continue;
+            };
+            let route = Route {
+                wall,
+                post,
+                started: world.tick,
+            };
+            self.withdrawing.extend(tags.iter().map(|&t| (t, route)));
+            external.push(Candidate {
+                source: RAIDERS,
+                intent: Intent::Escape,
+                ability: 16,
+                tags,
+                target: Target::Point {
+                    x: post.0,
+                    y: post.1,
+                },
+                value: 1,
+                events: NonZeroU32::MIN,
+            });
+        }
+        if self.withdrawing.is_empty() {
+            return false;
+        }
+        army.tags.retain(|t| !self.withdrawing.contains_key(t));
+        let value = army.value;
+        groups.retain(|g| !g.tags.is_empty());
+        groups.push(Group {
+            id: RAIDERS,
+            value,
+            tags: self.withdrawing.keys().copied().collect(),
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mothman::world::{Order, UnitType};
+
+    const WALL: Point = (50., 4.);
+    const POST: Point = (34., 4.);
+    fn unit(tag: u64, kind: u32, x: f32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            x,
+            y: 4.,
+            health: 40.,
+            health_max: 40.,
+            progress: 1.,
+            ..Unit::default()
+        }
+    }
+    fn fight() -> (World, UnitData) {
+        let mut w = World::default();
+        let mut data = UnitData::default();
+        for (kind, range) in [(105, 1.), (110, 4.)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: range,
+                    movement_speed: 3.,
+                    ..Default::default()
+                },
+            );
+        }
+        data.units.insert(
+            19,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut attacker = unit(1, 105, 50.);
+        attacker.orders.push(Order {
+            ability: ATTACK,
+            target: 3,
+            ..Default::default()
+        });
+        w.allies.insert(1, attacker);
+        w.enemies.insert(3, unit(3, 19, 51.));
+        w.enemies.insert(4, unit(4, 19, 53.));
+        (w, data)
+    }
+
+    #[test]
+    fn preserve_an_open_fight_a_breach_or_local_support() {
+        let (mut w, data) = fight();
+        let before = w.clone();
+        let choices = |w: &World| stalled(w, &before, &data, &[1, 2], WALL);
+        assert_eq!(choices(&w), [1]);
+        w.allies.insert(2, unit(2, 110, 47.));
+        assert!(choices(&w).is_empty());
+        w.allies.get_mut(&2).unwrap().x = 12.;
+        assert_eq!(choices(&w), [1]);
+        w.enemies.insert(5, unit(5, 48, 50.5));
+        assert!(choices(&w).is_empty());
+        w.enemies.remove(&5);
+        w.enemies.get_mut(&3).unwrap().health = 12.;
+        assert!(choices(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().health = 40.;
+        w.enemies.remove(&4);
+        assert!(choices(&w).is_empty());
+    }
+
+    #[test]
+    fn no_withdrawal_on_a_local_trade_or_over_an_unrelated_queue() {
+        let (mut w, data) = fight();
+        let mut before = w.clone();
+        before.enemies.insert(6, unit(6, 48, 51.));
+        w.dead_units.push(6);
+        assert!(stalled(&w, &before, &data, &[1], WALL).is_empty());
+        before.enemies.get_mut(&6).unwrap().x = 11.;
+        let orders = &mut w.allies.get_mut(&1).unwrap().orders;
+        orders.push(Order {
+            ability: ATTACK,
+            point: Some(WALL),
+            ..Default::default()
+        });
+        assert_eq!(stalled(&w, &before, &data, &[1], WALL), [1]);
+        w.allies.get_mut(&1).unwrap().orders[1].ability = 16;
+        assert!(stalled(&w, &before, &data, &[1], WALL).is_empty());
+    }
+
+    #[test]
+    fn group_offsets_keep_a_move_but_an_override_or_timeout_releases_it() {
+        let mut u = unit(1, 105, 50.);
+        let route = Route {
+            wall: WALL,
+            post: POST,
+            started: 200,
+        };
+        u.orders.push(Order {
+            ability: 16,
+            point: Some((32.74, 3.04)),
+            ..Default::default()
+        });
+        assert!(leaving(&u, route, 204));
+        assert!(!leaving(&u, route, 428));
+        u.orders[0].point = Some((20., 4.));
+        assert!(!leaving(&u, route, 208));
+        u.orders[0].point = Some(POST);
+        u.orders.push(Order::default());
+        assert!(!leaving(&u, route, 212));
+    }
+
+    #[test]
+    fn patrol_only_until_the_wave_has_support() {
+        let (w, data) = fight();
+        let mut plan = Diversion {
+            lines: vec![POST, (24., 4.)],
+            ..Default::default()
+        };
+        let a = unit(1, 105, 34.);
+        let b = unit(2, 105, 35.);
+        let support = unit(8, 110, 45.);
+        let mut force = vec![&a, &b];
+        let mut proposals = Vec::new();
+        for t in [1, 2] {
+            plan.patrolling.insert(
+                t,
+                Route {
+                    wall: WALL,
+                    post: POST,
+                    started: 0,
+                },
+            );
+        }
+        plan.redirect(&w, &data, &mut force, WALL, &mut proposals);
+        assert!(force.is_empty());
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].target, Target::Point { x: 24., y: 4. });
+        assert_eq!(proposals[0].tags, [1, 2]);
+        let mut force = vec![&a, &b, &support];
+        plan.redirect(&w, &data, &mut force, WALL, &mut proposals);
+        assert_eq!(force.len(), 3);
+        assert!(plan.patrolling.is_empty());
+    }
+}

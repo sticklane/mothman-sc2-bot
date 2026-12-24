@@ -612,6 +612,15 @@ pub fn play(
             });
         }
         let mut directives = Vec::new();
+        if operations.diversion.assign(
+            (&world, previous.as_deref()),
+            &data,
+            &map,
+            &mut groups,
+            &mut external,
+        ) {
+            directives.push((operations::divert::RAIDERS, Directive::MaintainAttack));
+        }
         if escort_battery && operations.crossing_group(&world, &mut groups) {
             directives.push((operations::ESCORT, Directive::ReachBattery));
         }
@@ -726,6 +735,7 @@ pub fn play(
                         o.source,
                         operations::ARMY
                             | operations::GUARDS
+                            | operations::divert::RAIDERS
                             | operations::ESCORT
                             | siege_mode::SOURCE
                             | siege_mode::FIRE

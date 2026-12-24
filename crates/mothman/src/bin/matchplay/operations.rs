@@ -20,6 +20,8 @@ mod artillery;
 mod cohesion;
 #[path = "operations/contact.rs"]
 mod contact;
+#[path = "operations/divert.rs"]
+pub(super) mod divert;
 #[path = "operations/flank.rs"]
 mod flank;
 #[path = "operations/guard.rs"]
@@ -83,6 +85,7 @@ pub struct Operations {
     objective: Option<Point>,
     visited: Vec<Point>,
     retreat: retreat::Retreat,
+    pub(super) diversion: divert::Diversion,
     zones: zones::Zones,
     spines: flank::Spines,
     cohesion: Option<Cohesion>,
@@ -599,6 +602,8 @@ impl Operations {
                     &mut force,
                 ));
             }
+            self.diversion
+                .redirect(world, data, &mut force, goal, external);
             let tags = force
                 .into_iter()
                 .filter(|unit| {
