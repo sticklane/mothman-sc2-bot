@@ -492,3 +492,41 @@ fn expansion_goal_counts_grounded_town_halls_and_their_upgrades() {
         );
     }
 }
+
+#[test]
+fn batch_counts_foundations_and_waits_for_workers_in_transit() {
+    let data = catalog();
+    for (kind, worker, tech, ability) in [
+        (OpeningBuilding::Barracks, 45, 19, 321),
+        (OpeningBuilding::Gateway, 84, 60, 883),
+    ] {
+        let mut w = world([
+            unit(1, worker, 1., 24., 26.),
+            unit(2, worker, 1., 24., 27.),
+            unit(3, tech, 1., 16., 17.),
+        ]);
+        let plan =
+            |world: &World| ProductionBuilding::observe_batch(world, &data, kind, 2).unwrap();
+        let busy = Order {
+            ability,
+            point: Some((35.5, 30.5)),
+            ..Default::default()
+        };
+        w.allies.get_mut(&2).unwrap().orders.push(busy);
+        assert!(!plan(&w).needs_site());
+        w.allies.insert(4, unit(4, kind.kind(), 0.5, 35.5, 30.5));
+        let first = plan(&w);
+        assert!(first.observed_pending() && first.needs_site());
+        let mut funds = ledger(&first, 300);
+        first.reserve(&mut funds, site(1)).unwrap().commit(true);
+        assert_eq!(funds.available(), resources(150, 4));
+        assert!(first.reserve(&mut funds, site(1)).is_none());
+        w.allies.get_mut(&2).unwrap().orders[0].point = Some((36.5, 35.5));
+        assert!(!plan(&w).needs_site());
+        w.allies.get_mut(&2).unwrap().orders.clear();
+        w.allies.insert(5, unit(5, kind.kind(), 0.1, 36.5, 35.5));
+        assert!(!plan(&w).needs_site());
+        w.dead_units.push(4);
+        assert!(plan(&w).needs_site());
+    }
+}

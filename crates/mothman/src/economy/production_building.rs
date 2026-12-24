@@ -162,6 +162,7 @@ pub struct ProductionBuilding {
     price: Resources,
     prerequisites_ready: bool,
     observed_pending: bool,
+    overlap: bool,
     goal: u32,
     completed_count: u32,
     producers: Vec<ProductionSlot>,
@@ -253,10 +254,63 @@ impl ProductionBuilding {
             },
             prerequisites_ready,
             observed_pending,
+            overlap: false,
             goal,
             completed_count: complete,
             producers,
         })
+    }
+
+    /// A build that needs several facilities before launch can start the
+    /// next one once each outstanding order has a visible foundation.
+    /// Ordinary macro and expansions still finish one at a time.
+    pub fn observe_batch(
+        world: &World,
+        data: &UnitData,
+        building: OpeningBuilding,
+        goal: u32,
+    ) -> Option<Self> {
+        let mut plan = Self::observe_goal(world, data, building, goal)?;
+        if !plan.observed_pending
+            || building.is_expansion()
+            || plan.completed_count.saturating_add(1) >= goal
+        {
+            return Some(plan);
+        }
+        let live = || {
+            world
+                .allies
+                .iter()
+                .filter(|(tag, u)| alive(world, **tag, u))
+                .map(|(_, u)| u)
+        };
+        let foundations: Vec<_> = live()
+            .filter(|u| building.matches_structure(u.kind) && u.progress < COMPLETE_PROGRESS)
+            .collect();
+        if foundations.is_empty() || foundations.len() >= (goal - plan.completed_count) as usize {
+            return Some(plan);
+        }
+        // A constructing worker can still show the build order. A walking
+        // builder has no matching site yet and must keep its reservation.
+        plan.overlap = live()
+            .filter(|u| u.kind == building.builder_kind())
+            .flat_map(|u| &u.orders)
+            .filter(|o| o.ability == plan.ability)
+            .all(|o| {
+                foundations.iter().any(|f| {
+                    o.target == f.tag
+                        || (o.target == 0
+                            && o.point.is_some_and(|(x, y)| {
+                                (f.x - x).abs() <= SITE_TOLERANCE
+                                    && (f.y - y).abs() <= SITE_TOLERANCE
+                            }))
+                })
+            });
+        Some(plan)
+    }
+
+    pub fn needs_site(&self) -> bool {
+        !self.goal_already_complete() && (!self.observed_pending || self.overlap)
     }
 
     pub fn ability(&self) -> u32 {
@@ -347,8 +401,7 @@ impl ProductionBuilding {
         placement: BuildingPlacement,
     ) -> Option<BuildingReservation<'a>> {
         if !self.prerequisites_ready
-            || self.observed_pending
-            || self.goal_already_complete()
+            || !self.needs_site()
             || ledger.opening_buildings_committed.contains(&self.kind())
             || !placement.x.is_finite()
             || !placement.y.is_finite()

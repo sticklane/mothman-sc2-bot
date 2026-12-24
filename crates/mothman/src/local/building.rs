@@ -310,7 +310,7 @@ impl FirstBuilding {
     fn can_place(&self, world: &World, building: &ProductionBuilding) -> bool {
         let cost = building.price();
         self.accepted.is_none()
-            && !building.observed_pending()
+            && building.needs_site()
             && building.prerequisites_ready()
             && world.minerals >= cost.minerals
             && world.vespene >= cost.gas

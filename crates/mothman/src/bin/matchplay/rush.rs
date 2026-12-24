@@ -17,8 +17,8 @@ pub(super) struct Goal {
 impl Goal {
     fn for_race(race: WorkerRace) -> Self {
         let (worker_cap, first_production_at, production_sites, wave_units) = match race {
-            WorkerRace::Terran => (14, 13, 2, 6),
-            WorkerRace::Protoss => (14, 13, 2, 4),
+            WorkerRace::Terran => (14, 13, 4, 10),
+            WorkerRace::Protoss => (14, 13, 3, 6),
             WorkerRace::Zerg => (12, 12, 1, 10),
         };
         Self {
@@ -94,8 +94,8 @@ mod tests {
     #[test]
     fn each_start_releases_only_on_an_accepted_launch_or_deadline() {
         for (race, wave_units) in [
-            (WorkerRace::Terran, 6),
-            (WorkerRace::Protoss, 4),
+            (WorkerRace::Terran, 10),
+            (WorkerRace::Protoss, 6),
             (WorkerRace::Zerg, 10),
         ] {
             let mut rush = State::new(race);

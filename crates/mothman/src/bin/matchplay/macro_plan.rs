@@ -227,7 +227,7 @@ impl Frame {
     ) -> Result<(), &'static str> {
         self.workers_wanted = self.workers_wanted.min(goal.worker_cap);
         self.building =
-            ProductionBuilding::observe_goal(world, data, self.tech, goal.production_sites)
+            ProductionBuilding::observe_batch(world, data, self.tech, goal.production_sites)
                 .ok_or("missing rush production data")?;
         self.rush = Some(goal);
         Ok(())
@@ -625,7 +625,7 @@ impl Frame {
             && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
         if has_home
             && (need_first || expand)
-            && !self.building.observed_pending()
+            && self.building.needs_site()
             && self.building.prerequisites_ready()
             && self.building.producer_tags().next().is_some()
         {

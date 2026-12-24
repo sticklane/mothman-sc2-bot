@@ -70,9 +70,6 @@ impl Operations {
                 || raid.iter().any(|e| {
                     e.flying || worker(e) || data.units[&e.kind].ground_range > MELEE_RANGE
                 })
-                || !force
-                    .iter()
-                    .any(|u| distance(center, xy(u)) > 2. * HOME_RADIUS)
             {
                 continue;
             }
@@ -84,6 +81,63 @@ impl Operations {
                 .collect();
             defenders.sort_by_key(|u| u.tag);
             let point = xy(raid[0]);
+            // A departing force can still be inside the base. Recall only
+            // enough of its own march to meet a group attacking the miners.
+            // A scout alone cannot turn the wave around.
+            if raid.len() > 1
+                && raid.iter().any(|e| {
+                    defenders
+                        .iter()
+                        .any(|w| distance(xy(w), xy(e)) <= ASSEMBLY_RADIUS)
+                })
+            {
+                let mut leaving = Vec::new();
+                let mut here = Vec::new();
+                for &unit in force
+                    .iter()
+                    .filter(|u| local(u) && !u.lifted() && data.units[&u.kind].ground_range > 0.)
+                {
+                    if self.outbound.contains_key(&unit.tag)
+                        && self.retreat.owns_route(unit)
+                        && !in_local_combat(unit, data, visible)
+                    {
+                        leaving.push(unit);
+                    } else if unit.orders.is_empty()
+                        || in_local_combat(unit, data, &raid)
+                        || self.retreat.owns_route(unit)
+                            && unit.orders[0]
+                                .point
+                                .is_some_and(|p| distance(p, center) <= HOME_RADIUS)
+                    {
+                        here.push(unit);
+                    }
+                }
+                leaving.sort_by(|a, b| {
+                    distance(xy(a), point)
+                        .total_cmp(&distance(xy(b), point))
+                        .then(a.tag.cmp(&b.tag))
+                });
+                let mut send = vec![];
+                for unit in leaving {
+                    if holds(&here, &raid, data) {
+                        break;
+                    }
+                    send.push(unit.tag);
+                    here.push(unit);
+                }
+                if !send.is_empty() {
+                    force.retain(|u| !send.contains(&u.tag));
+                    attack_route(external, point, send);
+                    covered.extend(raid.iter().map(|e| e.tag));
+                    continue;
+                }
+            }
+            if !force
+                .iter()
+                .any(|u| distance(center, xy(u)) > 2. * HOME_RADIUS)
+            {
+                continue;
+            }
             let mut assigned = Vec::new();
             let mut spare = Vec::new();
             for &u in force
@@ -189,6 +243,73 @@ mod tests {
             },
         );
         (world, data)
+    }
+
+    #[test]
+    fn recall_only_own_unqueued_departures_at_each_attacked_line() {
+        let (mut world, data) = fixture();
+        let mut ops = Operations::default();
+        let mut army = Vec::new();
+        let mut enemies = Vec::new();
+        for (tag, x) in [(10, 10.), (20, 90.)] {
+            if tag == 20 {
+                world.allies.insert(
+                    tag,
+                    Unit {
+                        kind: 86,
+                        ..unit(tag, x)
+                    },
+                );
+            }
+            world.allies.insert(
+                tag + 1,
+                Unit {
+                    kind: 104,
+                    orders: vec![Order {
+                        ability: ATTACK,
+                        target: tag + 2,
+                        ..Default::default()
+                    }],
+                    ..unit(tag + 1, x)
+                },
+            );
+            for n in 2..4 {
+                let foe = unit(tag + n, x + 2.);
+                world.enemies.insert(foe.tag, foe.clone());
+                enemies.push(foe);
+            }
+            for n in 4..8 {
+                let mut u = unit(tag + n, x - ((n - 3) as f32));
+                u.orders = vec![
+                    Order {
+                        ability: ATTACK,
+                        point: Some((180., 10.)),
+                        ..Default::default()
+                    };
+                    if n == 4 { 2 } else { 1 }
+                ];
+                ops.outbound.insert(u.tag, (180., 10.));
+                ops.retreat.record(u.tag, true);
+                army.push(u);
+            }
+        }
+        let mut force = army.iter().collect();
+        let mut orders = vec![];
+        let covered = ops.cover_raids(
+            &world,
+            &data,
+            &enemies.iter().collect::<Vec<_>>(),
+            &mut force,
+            &mut orders,
+        );
+        assert_eq!(covered, BTreeSet::from([12, 13, 22, 23]));
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].tags, [15, 16]);
+        assert_eq!(orders[1].tags, [25, 26]);
+        assert_eq!(
+            force.iter().map(|u| u.tag).collect::<Vec<_>>(),
+            [14, 17, 24, 27]
+        );
     }
 
     #[test]

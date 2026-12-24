@@ -397,6 +397,19 @@ Compare `site` against `pylons` to isolate Battery support. Then compare `open` 
 
 Check the first changed command and launch timing. Compare Marine deaths in the first ten seconds after seeing a Stalker with losses over the whole drill, defender kills and the end result. The arrival count includes each Marine seen within 20 tiles of the ramp once. A survivor at home contributes to total HP even if it never arrived.
 
+## Does the first wave survive a moving defense?
+
+In game 5228954, the first Marine reached the Torches Stalker screen at loop 4668. Six Marines were within ten map units of the nearest Stalker. Eight Marines died to Stalkers by loop 6720 without killing a defender. The drill starts the Terran bot from its normal rush opening. Stalkers spawn before contact and move toward the guest base between shots. The guest uses a Zerg base as the objective. The outcome measures a single attack.
+
+```bash
+python3 -B tools/eval-loop/rush_pursuit.py "$live" "$raider" "$trial/reference" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/rush_pursuit.py "$candidate" "$raider" "$trial/changed" --arena-dir "$arena" --shadow "$live" --jobs 3
+```
+
+Compare pair with still to isolate movement, then check single, a five-unit shift in wide, a third Stalker present from the start and a late reinforcement. Contact uses a six-unit distance threshold. Count nearby Marines within ten units of that defender. Check actual damage, losses, Barracks construction intervals and the accepted launch in the saved traces. Keep early terminal victories separate from trials that reach the clock limit.
+
+For changes to production, also run the defended ramp and Protoss contact drills. Check the mineral line even in a win. In the line case Zerglings enter near the workers at loop 3512. Compare the first outgoing attack with the number recalled and the Probe losses before deciding that an earlier launch helped.
+
 ## How much of the rush reaches the first fight?
 
 In game 5231043 two Zealots chased a scout and returned to their starting positions. The other two received the launch order. The bot counted the rush as launched before anyone crossed the map.
