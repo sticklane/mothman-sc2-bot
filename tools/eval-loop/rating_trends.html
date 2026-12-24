@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Arena rating history</title>
+<style>
+*{box-sizing:border-box}body{margin:26px auto 80px;padding:0 4%;max-width:1140px;background:#f7f8f6;color:#152e39;font:16px/1.48 system-ui;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:.45rem 0}h1{line-height:1.1;letter-spacing:-.03em}p{max-width:83ch}small,.note{color:#48626a}
+section{background:white;border-radius:14px;margin:1.3rem 0;padding:1rem}label,summary{font-weight:600}select{font:inherit;padding:.35rem;border:1px solid #8aa0aa;border-radius:5px;background:white;color:inherit}
+.row{display:grid;grid-template-columns:1fr repeat(3,.67fr) repeat(3,minmax(90px,2fr));align-items:center;gap:10px;min-height:56px;border-top:1px solid #d9e1e3}
+.row>*:nth-child(n+2){text-align:right}.row b{font-size:1.05rem}.metric{display:flex;align-items:center;gap:.45rem;justify-content:end}.metric span{min-width:2.3rem;font-weight:600}
+svg{width:100%;height:45px;display:block;min-width:0}.pos{color:#00765d}.neg{color:#af3726}
+summary{cursor:pointer;padding:.65rem 0}a{color:#075e80}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;padding:.4rem;border-bottom:1px solid #e2e7e9;overflow-wrap:anywhere}tr.new{background:#fff2c8}.axis{font-size:.8rem;color:#455d65}
+@media(max-width:800px){section{padding:.65rem}.row{grid-template-columns:repeat(4,1fr);gap:5px;font-size:.9rem;padding:6px 0}.metric{grid-column:1/-1}.metric:before{content:attr(data-name);min-width:6rem;text-align:left}.axis>*:nth-child(n+5){display:none}.axis{min-height:0}.row b{font-size:1rem}table{table-layout:fixed;font-size:.78rem}td,th{padding:.23rem}td:nth-child(1),th:nth-child(1){display:none}}
+</style>
+<main><small id="stamp"></small><h1>Ratings since the Rust switch</h1>
+<p>Each line starts at the December 23 handoff or the new account’s seed. A gold dot marks a game started after the latest upload. The graphs include games between our own bots.</p>
+<p><label>Compare blocks of <select id="window"><option>5</option><option selected>10</option></select> games</label></p>
+<p class="note">Gain is the Elo change in one block. Acceleration is the difference between the last two gains. A dot shows the latest value. Missing values need more games. Each column uses the same scale for every bot.</p>
+<div id="boards" aria-live="polite"></div>
+<p class="note">Ratings carry across releases. A start after upload does not confirm the binary used. The match lists separate our own opponents from external opponents. Times are UTC.</p></main>
+<script>
+const report=__REPORT__;
+const el=k=>document.getElementById(k), fmt=v=>v==null?'n/a':v>0?'+'+v:String(v);
+const races={Z:'Zerg',P:'Protoss',T:'Terran',X:'Random'};
+const groups=[['','Rust standard'],['R','Rust rush'],['2','Racket v2'],['C','Racket cheese']];
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const date=s=>s.slice(5,16).replace('T',' ');
+el('stamp').textContent='AI Arena · Competition 38 · '+date(report.at)+' UTC';
+function series(bot,n){
+  const elo=[bot.start,...bot.games.map(g=>g.elo)];
+  function difference(a){return a.map((x,i)=>i<n||x==null||a[i-n]==null?null:x-a[i-n])}
+  const gain=difference(elo);
+  return [elo.map(v=>v-bot.start),gain,difference(gain)]
+}
+function draw(){
+  const n=Number(el('window').value), bots=Object.values(report.bots);
+  const all=bots.map(b=>series(b,n)), longest=Math.max(1,...all.map(a=>a[0].length-1));
+  const ranges=[0,1,2].map(j=>Math.max(1,...all.flatMap(a=>a[j]).map(Math.abs)));
+  const labels=['Net Elo','Gain','Acceleration'];
+  function metric(bot,a,j){
+    const value=a.at(-1), tone=value>0?'pos':value<0?'neg':'';
+    let points=[], dots='';
+    a.forEach((v,i)=>{
+      if(v==null)return;
+      const x=4+i/longest*172,y=22-18*v/ranges[j];
+      points.push(x+','+y);
+      const recent=bot.games[i-1]?.after_upload;
+      if(i===a.length-1||recent)dots+='<circle cx="'+x+'" cy="'+y+'" r="3.3" fill="'+(recent?'#bf8303':'currentColor')+'"/>';
+    });
+    const graph=points.length?'<svg role="img" aria-label="'+labels[j]+' '+fmt(value)+'" viewBox="0 0 180 44" preserveAspectRatio="none"><path d="M4 22H176" stroke="#b6c4c9" stroke-dasharray="3,3"/><polyline stroke="currentColor" stroke-width="2" fill="none" points="'+points.join(' ')+'"/>'+dots+'</svg>':'';
+    return '<div class="metric '+tone+'" data-name="'+labels[j]+'">'+graph+'<span>'+fmt(value)+'</span></div>'
+  }
+  function row(k){
+    const bot=report.bots['Mothman-'+k], gs=bot.games, ext=gs.filter(g=>!g.internal);
+    const wins=ext.filter(g=>g.result==='WIN').length, draws=ext.filter(g=>g.result==='TIE').length;
+    const rows=gs.slice().reverse().map(g=>'<tr class="'+(g.after_upload?'new':'')+'"><td>'+date(g.started)+'</td><td><a href="https://aiarena.net/matches/'+g.id+'/">'+g.id+'</a></td><td>'+esc(g.opponent)+(g.internal?' (ours)':'')+'</td><td>'+esc(g.result)+'</td><td>'+fmt(g.delta)+'</td><td>'+g.elo+'</td></tr>').join('');
+    return '<div class="row"><b>'+races[k[0]]+'</b><span>'+gs.length+'</span><span>'+bot.start+'</span><b>'+(bot.current??'n/a')+'</b>'+series(bot,n).map((a,j)=>metric(bot,a,j)).join('')+'</div>'+
+      '<details><summary>'+k+' · External '+wins+'W '+(ext.length-wins-draws)+'L '+draws+'D · '+fmt(ext.reduce((s,g)=>s+g.delta,0))+' Elo</summary><p>Upload '+date(bot.updated)+' UTC · '+gs.filter(g=>g.after_upload).length+' rated starts since upload</p><table><thead><tr><th>Start</th><th>Game</th><th>Opponent</th><th>Result</th><th>Gain</th><th>Elo</th></tr></thead><tbody>'+rows+'</tbody></table></details>'
+  }
+  el('boards').innerHTML=groups.map(([suffix,title])=>'<section><h2>'+title+'</h2><div class="row axis"><span>Race</span><span>Games</span><span>Start</span><span>Now</span>'+labels.map((l,i)=>'<span>'+l+' ±'+ranges[i]+'</span>').join('')+'</div>'+Object.keys(races).map(r=>row(r+suffix)).join('')+'</section>').join('')
+}
+el('window').onchange=draw;draw()
+</script></html>

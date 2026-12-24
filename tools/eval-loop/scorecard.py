@@ -401,6 +401,8 @@ def latest_report(root, target):
         if has_history
         else ""
     )
+    if expanded and (root / "rating-trends.html").is_file():
+        history += '<p><a href="rating-trends.html">Elo changes since the Rust switch</a> · Compare recent gains, acceleration and external opponents.</p>'
     date = escape(latest["at"][:19].replace("T", " "))
     if "source" in latest:
         source = f"AI Arena competition 38 · Replay refresh on {date} UTC"

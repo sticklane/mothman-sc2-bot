@@ -8,6 +8,27 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Which bot is improving?
+
+Refresh the [rating curves](file:///home/sjaconette/sc2-local-arena/eval-loop/runtime/rating-trends.html) with read access to AI Arena. Keep the original 16-account readback in `runtime/ratings/51403101944.json`.
+
+```sh
+runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+python3 -B tools/eval-loop/rating_trends.py "$runtime"
+```
+
+Start standard Rust at each account's first Rust upload. Its rating carries forward from Racket. Start Rust rush at its seed and the Racket controls at the readback. Use game start to separate uploads, and result time to accumulate Elo. The refresh checks every final rating against the ladder. The number of games after upload describes timing only. Confirm the actual package separately before attributing a change to a release.
+
+Read gain over five or ten rated games and subtract the preceding block's gain to see acceleration. Both require complete blocks. Review the external record and the opponents behind a swing. Self-play moves both ratings and a short streak can track a change in schedule.
+
+### Which threats draw direct attacks?
+
+```sh
+python3 -B tools/eval-loop/target_choices.py "$orders" "$out/choices.json"
+```
+
+Use the compressed output of `role_orders.py` as `$orders`. Each row counts orders where the selected group has at least two members and the local sample has multiple enemy ground types. Check the first direct choice per game and nearby point attacks as well as repeated targeting. Examples include game, side, loop and target. A type in the sample may be out of range or obscured. Check player vision and viable approach paths before testing a change.
+
 ### Can a rush still defend its workers?
 
 Build each candidate in a new directory. Cargo can reuse another variant's library when copies of the same crate share a target directory and preserve file timestamps. The trial builder freezes the source and lockfile and records source and binary hashes. Keep all three output directories under the arena checks directory.
