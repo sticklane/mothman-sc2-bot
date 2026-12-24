@@ -784,6 +784,9 @@ impl Frame {
         {
             return Ok(army.reserve_idle(ledger).map(PurchasePlan::Army));
         }
+        if build_natural == super::natural::Action::DeferBasic {
+            return Ok(None);
+        }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }
 }

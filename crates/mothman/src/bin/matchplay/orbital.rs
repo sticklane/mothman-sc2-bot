@@ -17,7 +17,10 @@ impl Frame {
         if self.race != WorkerRace::Terran
             || self.threatened
             || self.orbital_pending
-            || natural != super::super::natural::Action::Wait
+            || matches!(
+                natural,
+                super::super::natural::Action::Build | super::super::natural::Action::Save
+            )
             || !(support.unit.observed_pending() || support.unit.completed_units() > 0)
         {
             return None;

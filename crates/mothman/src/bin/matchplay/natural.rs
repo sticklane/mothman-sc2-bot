@@ -10,7 +10,14 @@ use serde::Serialize;
 pub enum Action {
     Wait,
     Save,
+    DeferBasic,
     Build,
+}
+
+// A saturated first base can spend every mineral on routine production.
+// Keep training the opening army and its support before making room for growth.
+fn can_defer_basic(c: Census, sites: u32, cost: u32, support_ready: bool) -> bool {
+    c.bases == 1 && sites > c.bases && c.friendly_value >= f64::from(cost) && support_ready
 }
 
 // Only defer routine production. Keep replacements and the first defenders.
@@ -313,6 +320,7 @@ impl Planner {
         let safe = c.home_enemy_supply == 0. && c.home_enemy_value == 0. && !self.exposed;
         let available = site.open_slots().next().is_some();
         let ready = frame.sites > 0;
+        let eligible = staffed && safe && available && ready;
         let mut action = if allow_natural(staffed, safe, available, ready, bank.minerals, cost) {
             Action::Build
         } else {
@@ -324,7 +332,7 @@ impl Planner {
                 return Err("invalid expansion forecast");
             }
             if may_save(
-                staffed && safe && available && ready,
+                eligible,
                 bank.minerals >= cost,
                 within_window(cost.saturating_sub(bank.minerals), *rate, seconds),
                 frame.combat.completed_units() > 0,
@@ -348,6 +356,23 @@ impl Planner {
                 action,
                 awaiting_defense: self.exposed,
             });
+        } else if eligible
+            && bank.minerals < cost
+            && !frame.shelter
+            && !frame.threatened
+            && !frame.worker_raid
+            && frame.opening.is_none()
+            && can_defer_basic(
+                c,
+                frame.sites,
+                cost,
+                frame.support.as_ref().is_none_or(|p| p.committed()),
+            )
+            && mothman::local::income::observe(world, frame.race).mineral_workers > 0
+        {
+            // Reassess every observation. The normal ledger still buys
+            // supply, workers, tech and gas units, including replacements.
+            action = Action::DeferBasic;
         }
         Ok(action)
     }
@@ -356,6 +381,22 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn growth_waits_for_an_army_and_the_first_support_order() {
+        let mut c = Census {
+            bases: 1,
+            friendly_value: 400.,
+            ..Default::default()
+        };
+        assert!(!can_defer_basic(c, 4, 400, false));
+        assert!(!can_defer_basic(c, 1, 400, true));
+        assert!(can_defer_basic(c, 4, 400, true));
+        c.friendly_value = 350.;
+        assert!(!can_defer_basic(c, 4, 400, true));
+        c.bases = 2;
+        assert!(!can_defer_basic(c, 4, 300, true));
+    }
+
     #[test]
     fn salvage_requires_repeated_damage_to_a_foundation_and_a_surviving_base() {
         use mothman::world::Unit;
