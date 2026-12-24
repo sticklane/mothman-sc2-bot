@@ -60,6 +60,7 @@ const SUPPORT: u32 = 7;
 
 #[derive(Default, Serialize)]
 struct Stats {
+    capacity_frames: BTreeMap<&'static str, u32>,
     cheese_launch: Option<serde_json::Value>,
     pool_order: Option<serde_json::Value>,
     speed_order: Option<u32>,
@@ -539,14 +540,19 @@ pub fn play(
         frame.orbital_pending = stats
             .orbital_order
             .is_some_and(|t| world.tick.saturating_sub(t) <= 4);
+        frame.gas_receipt = stats.last_gas_order;
+        let mut placement = None;
         let plan = frame.reserve(
             &mut game,
             &world,
             &data,
             &mut ledger,
-            stats.last_gas_order,
+            &mut placement,
             build_natural,
         )?;
+        if let Some(reason) = frame.capacity(world.minerals, placement) {
+            *stats.capacity_frames.entry(reason).or_default() += 1;
+        }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
         let active = study_start.is_none_or(|start| world.tick >= start);
         if active {

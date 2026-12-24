@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from pathlib import Path
@@ -17,6 +18,8 @@ LONG = {
     "t4": "PersephoneAIE_v4.SC2Map",
     "t5": "TorchesAIE_v4.SC2Map",
     "t6": "IncorporealAIE_v4.SC2Map",
+    "p7": "LeyLinesAIE_v3.SC2Map",
+    "z8": "UltraloveAIE_v2.SC2Map",
 }
 
 
@@ -48,7 +51,37 @@ def research(stats, samples, game, side):
     return stats.get("charge_complete")
 
 
-def report(match, key, binary, maps):
+def zealot_support(trace, kills, side):
+    """Count nearby friendly army at the death location about two seconds earlier."""
+    counts = dict.fromkeys(("none", "1-3", "4-7", "8+", "unknown"), 0)
+    for tick, player, name, x, y, *_ in kills:
+        if name != "Zealot" or player != side:
+            continue
+        index = (tick - 44) // 4
+        if index < 0 or trace[index].get("units") is None:
+            counts["unknown"] += 1
+            continue
+        nearby = sum(
+            not enemy
+            and kind in (73, 74, 83)
+            and hp > 0
+            and math.hypot(px - x, py - y) <= 10
+            for _, enemy, kind, px, py, hp, *_ in trace[index]["units"]
+        )
+        bucket = (
+            "none"
+            if not nearby
+            else "1-3"
+            if nearby <= 3
+            else "4-7"
+            if nearby <= 7
+            else "8+"
+        )
+        counts[bucket] += 1
+    return counts
+
+
+def report(match, key, binary, maps, *, cutoff=None, cohesion=False):
     enemy, name, seed = settings(key)
     stats = match["stats"]
     if (
@@ -60,7 +93,8 @@ def report(match, key, binary, maps):
         or match["binary_sha256"] != sha256(binary)
         or match["caps"] != CAPS
         or match["difficulty"] != 4
-        or match["loop_limit"] != limit(key)
+        or match["loop_limit"] != (cutoff or limit(key))
+        or match["cohesion"] is not cohesion
         or not all(
             match[k] for k in ("expand", "gas", "wait_for_support", "support_tech")
         )
@@ -91,6 +125,7 @@ def report(match, key, binary, maps):
         events,
         {
             "result": match["result"],
+            "cohesion": cohesion,
             "rejected": stats["rejected"],
             "delayed_errors": stats["delayed_errors"],
             "end_tick": match["end_tick"],
@@ -98,6 +133,13 @@ def report(match, key, binary, maps):
             "charge_order": stats.get("charge_order"),
             "charge_complete": charge,
             "expansion_orders": stats["expansion_ticks"],
+            "army_near_zealot_deaths": zealot_support(trace, game["kills"], side),
+            "capacity_frames": stats.get("capacity_frames"),
+            "gateway_starts": [
+                [t, x, y]
+                for t, p, n, x, y, *_ in game["buildings"]
+                if p == side and n == "Gateway"
+            ],
             "probe_losses": sum(
                 p == side and name == "Probe" for _, p, name, *_ in game["kills"]
             ),
@@ -117,6 +159,7 @@ def at_tick(arm, tick):
     enemy = losses(rows, 3 - arm[4])
     return {
         "probe_losses": own["worker_losses"],
+        "gateways_started": sum(t <= tick for t, *_ in arm[2]["gateway_starts"]),
         "enemy_workers_lost": enemy["worker_losses"],
         "known_trade": enemy["known_value"] - own["known_value"],
         "unpriced_losses": dict(own["unpriced"] + enemy["unpriced"]),
@@ -157,11 +200,25 @@ def main():
         "--baseline", nargs=2, type=Path, metavar=("BINARY", "REPORT_DIR")
     )
     parser.add_argument("--review", action="store_true")
+    parser.add_argument(
+        "--cutoff", type=int, help="Stop both arms at this earlier loop"
+    )
+    parser.add_argument(
+        "--cohesion",
+        action="store_true",
+        help="Enable the existing formation controller for the candidate only",
+    )
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--cases", nargs="+", choices=(*CASES, *LONG), default=CASES)
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases):
         parser.error("duplicate case")
+    if args.cutoff is not None and (
+        args.cutoff <= 4
+        or args.cutoff % 4
+        or any(args.cutoff > limit(k) for k in args.cases)
+    ):
+        parser.error("cutoff must be a multiple of four above 4 within each case")
     maps = args.arena_dir.resolve() / "maps"
     out = args.output.resolve()
     binary = args.binary.resolve()
@@ -180,7 +237,8 @@ def main():
                 CAPS,
                 enemy,
                 4,
-                limit(key),
+                args.cutoff or limit(key),
+                cohesion=args.cohesion,
                 timeout=380,
                 replay=path.with_suffix(".SC2Replay"),
                 gas=True,
@@ -190,12 +248,25 @@ def main():
                 study_from=4,
             )
             path.write_text(json.dumps(h))
-        current = report(json.loads(path.read_bytes()), key, binary, maps)
+        current = report(
+            json.loads(path.read_bytes()),
+            key,
+            binary,
+            maps,
+            cutoff=args.cutoff,
+            cohesion=args.cohesion,
+        )
         if not args.baseline:
             return current[2]
         old, folder = args.baseline
         return compare(
-            report(json.loads((folder / path.name).read_bytes()), key, old, maps),
+            report(
+                json.loads((folder / path.name).read_bytes()),
+                key,
+                old,
+                maps,
+                cutoff=args.cutoff,
+            ),
             current,
         )
 

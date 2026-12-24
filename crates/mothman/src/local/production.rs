@@ -202,31 +202,8 @@ impl FirstSupply {
 // hall outward on integer centers away from gathering lanes. SC2 checks
 // placement, including buildability, terrain, obstructions and visibility.
 fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
-    let resources: Vec<_> = world
-        .neutral
-        .values()
-        .filter(|u| u.mineral_contents > 0 || u.vespene_contents > 0)
-        .collect();
-    let mut sites = vec![];
-    let pads: Vec<_> = super::building::factory_pads(world).collect();
-    for dx in -14..=14 {
-        for dy in -14..=14 {
-            let x = hall.x.round() + dx as f32;
-            let y = hall.y.round() + dy as f32;
-            let d = (x - hall.x).hypot(y - hall.y);
-            if (4.5..=14.).contains(&d)
-                && super::building::clear_of_pads((x, y), 1., &pads)
-                && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
-            {
-                sites.push((x, y));
-            }
-        }
-    }
-    sites.sort_by(|a, b| {
-        let dist = |(x, y): (f32, f32)| (x - hall.x).hypot(y - hall.y);
-        dist(*a).total_cmp(&dist(*b))
-    });
-    sites
+    use super::building::{Footprint, home_grid};
+    home_grid(hall, world, Footprint::Supply)
 }
 
 /// One producer per reservation slot. Production shares the command

@@ -157,7 +157,11 @@ impl FirstBuilding {
                     .collect()
             };
             let paths = game.path_distances(builder.0, &legal)?;
-            shortest_reachable(&legal, &paths)
+            if expansion {
+                shortest_reachable(&legal, &paths)
+            } else {
+                home_route(hall, &legal, &paths)
+            }
         };
         let Some((x, y)) = site else {
             return Ok(None);
@@ -641,21 +645,36 @@ fn shortest_reachable(points: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)
         .map(|(site, _)| site)
 }
 
-fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
+// Search the same home area for power, supply and production. Keep
+// resource lanes, add-on pads and one tile around the town hall clear.
+const HOME_RADIUS: i32 = 14;
+pub(super) enum Footprint {
+    Supply,
+    Production,
+}
+
+pub(super) fn home_grid(hall: &Unit, world: &World, footprint: Footprint) -> Vec<(f32, f32)> {
+    let (cx, cy, half) = match footprint {
+        Footprint::Supply => (hall.x.round(), hall.y.round(), 1.),
+        Footprint::Production => (hall.x, hall.y, 1.5),
+    };
     let pads: Vec<_> = factory_pads(world).collect();
+    let resources: Vec<_> = world
+        .neutral
+        .values()
+        .filter(|r| r.mineral_contents > 0 || r.vespene_contents > 0)
+        .collect();
     let mut sites = Vec::new();
-    for dx in -9..=9 {
-        for dy in -9..=9 {
-            let d = (dx as f32).hypot(dy as f32);
-            let point = (hall.x + dx as f32, hall.y + dy as f32);
-            if (5.0..=9.0).contains(&d)
-                && clear_of_pads(point, 1.5, &pads)
-                && world.neutral.values().all(|r| {
-                    (r.mineral_contents == 0 && r.vespene_contents == 0)
-                        || (point.0 - r.x).hypot(point.1 - r.y) > 5.
-                })
+    for dx in -HOME_RADIUS..=HOME_RADIUS {
+        for dy in -HOME_RADIUS..=HOME_RADIUS {
+            let x = cx + dx as f32;
+            let y = cy + dy as f32;
+            let d = (x - hall.x).hypot(y - hall.y);
+            if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
+                && clear_of_pads((x, y), half, &pads)
+                && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
             {
-                sites.push((point, d));
+                sites.push(((x, y), d));
             }
         }
     }
@@ -663,12 +682,44 @@ fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
     sites.into_iter().map(|(p, _)| p).collect()
 }
 
+fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
+    home_grid(hall, world, Footprint::Production)
+}
+
+// Home sites are ordered by radius, and the legal subset preserves that order.
+// Keep the compact opening when possible, then use any reachable outer site.
+fn home_route(hall: &Unit, legal: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)> {
+    let inner = legal.partition_point(|&(x, y)| (x - hall.x).hypot(y - hall.y) <= 9.);
+    shortest_reachable(&legal[..inner], &paths[..inner])
+        .or_else(|| shortest_reachable(&legal[inner..], &paths[inner..]))
+}
+
+// Tags can be reused. A rebuilt Nexus can have a lower tag than the main.
+// Prefer existing Pylon coverage. SC2 still checks power at the actual site.
+fn local_power(world: &World, hall: &Unit) -> usize {
+    if hall.kind != 59 {
+        return 0;
+    }
+    world
+        .allies
+        .values()
+        .filter(|p| {
+            p.kind == 60
+                && p.health > 0.
+                && p.progress >= 1.
+                && !p.hallucination
+                && !world.dead_units.contains(&p.tag)
+                && (p.x - hall.x).hypot(p.y - hall.y) <= HOME_RADIUS as f32
+        })
+        .count()
+}
+
 pub fn home_hall(world: &World) -> Option<&Unit> {
     world
         .allies
         .values()
         .filter(|u| town_hall(u, world) && u.progress.is_finite() && u.progress >= 1.)
-        .min_by_key(|u| u.tag)
+        .min_by_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag))
 }
 
 /// A live grounded town hall, including a foundation under construction.
@@ -822,6 +873,60 @@ fn grouped_expansion_sites(
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn a_reused_nexus_tag_does_not_move_production_away_from_power() {
+        let mut w = World::default();
+        let structure = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            y: 30.,
+            health: 90.,
+            progress: 1.,
+            ..Default::default()
+        };
+        w.allies.insert(15, structure(15, 59, 20.5));
+        w.allies.insert(2, structure(2, 59, 60.5));
+        w.allies.insert(42, structure(42, 60, 25.));
+        w.allies.insert(
+            43,
+            Unit {
+                progress: 0.5,
+                ..structure(43, 60, 66.)
+            },
+        );
+        w.allies.insert(
+            44,
+            Unit {
+                hallucination: true,
+                ..structure(44, 60, 67.)
+            },
+        );
+        assert_eq!(home_hall(&w).unwrap().tag, 15);
+        w.dead_units.push(42);
+        assert_eq!(home_hall(&w).unwrap().tag, 2);
+        w.dead_units.push(2);
+        assert_eq!(home_hall(&w).unwrap().tag, 15);
+    }
+
+    #[test]
+    fn when_home_is_full_use_reachable_outer_tiles() {
+        let hall = Unit {
+            x: 30.5,
+            y: 30.5,
+            ..Default::default()
+        };
+        let grid = home_sites(&hall, &World::default());
+        assert!(grid.contains(&(43.5, 30.5)));
+        assert!(!grid.contains(&(45.5, 30.5)));
+        let legal = [(36.5, 30.5), (40.5, 30.5), (43.5, 30.5)];
+        assert_eq!(home_route(&hall, &legal, &[8., 3., 2.]), Some(legal[0]));
+        assert_eq!(home_route(&hall, &legal, &[0., 3., 2.]), Some(legal[2]));
+        assert_eq!(home_route(&hall, &legal, &[0., 0., 0.]), None);
+        assert_eq!(home_route(&hall, &legal[1..], &[4., 8.]), Some(legal[1]));
+        assert_eq!(home_route(&hall, &[], &[]), None);
+    }
 
     #[test]
     fn pending_and_unfinished_factories_keep_an_empty_pad_until_lift_or_death() {

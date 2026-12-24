@@ -76,6 +76,7 @@ pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool
 }
 
 pub struct Frame {
+    pub(super) gas_receipt: Option<u32>,
     pub(super) book_gas_due: bool,
     pub(super) pair_due: bool,
     pub(super) pair_supply: bool,
@@ -185,6 +186,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            gas_receipt: None,
             support: None,
             threatened: false,
             book_gas_due: false,
@@ -290,13 +292,38 @@ impl Frame {
         )
     }
 
+    // Classify funded production growth after the opening. A site can be found
+    // even if the scheduler later declines the purchase.
+    pub fn capacity(&self, minerals: u32, placement: Option<bool>) -> Option<&'static str> {
+        if self.race == WorkerRace::Zerg
+            || self.sites < 3
+            || self.building.goal_already_complete()
+            || minerals < self.building.price().minerals + self.combat.price().minerals
+        {
+            return None;
+        }
+        Some(if let Some(placed) = placement {
+            if placed { "site_found" } else { "no_site" }
+        } else if self.building.observed_pending() {
+            "in_progress"
+        } else if self.combat.open_slots().next().is_some() {
+            "idle"
+        } else if self.threatened {
+            "danger"
+        } else if self.building.producer_tags().next().is_none() {
+            "no_worker"
+        } else {
+            "other_priority"
+        })
+    }
+
     pub fn reserve<'a>(
         &self,
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
-        gas_receipt: Option<u32>,
+        placement: &mut Option<bool>,
         build_natural: super::natural::Action,
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
@@ -383,7 +410,8 @@ impl Frame {
                     self.supply.open_slots().next().is_none(),
                     bank.minerals - self.supply.price().minerals >= gas.price().minerals
                         && bank.gas.saturating_sub(self.supply.price().gas) >= gas.price().gas,
-                    gas_receipt.is_some_and(|tick| world.tick.saturating_sub(tick) <= 4)
+                    self.gas_receipt
+                        .is_some_and(|tick| world.tick.saturating_sub(tick) <= 4)
                         || gas.observed_pending()
                         || gas.completed(),
                 )
@@ -449,7 +477,9 @@ impl Frame {
         {
             // Protect an accepted order for the first observation. Subsequent
             // worker orders and the foundation carry the claim until completion.
-            if gas_receipt.is_none_or(|tick| world.tick.saturating_sub(tick) > 4)
+            if self
+                .gas_receipt
+                .is_none_or(|tick| world.tick.saturating_sub(tick) > 4)
                 && gas.open_slots().next().is_some()
                 && bank.minerals >= gas.price().minerals
             {
@@ -603,7 +633,9 @@ impl Frame {
                     .reserve(game, world, data, &self.building, trigger, ledger)?
                     .map(|order| PurchasePlan::Building(self.tech, order)));
             }
-            if let Some(place) = state.find_sheltered(game, world, data, &self.building)? {
+            let site = state.find_sheltered(game, world, data, &self.building)?;
+            *placement = Some(site.is_some());
+            if let Some(place) = site {
                 return Ok(self
                     .building
                     .reserve(ledger, place)

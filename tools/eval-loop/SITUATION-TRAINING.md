@@ -23,6 +23,18 @@ Add `--review` to rescore saved traces and replays. Compare the first changed un
 
 SC2 trade sums minerals and gas killed minus lost. The difference is omitted for unequal clocks. The common tick uses both replays up to the earlier end, values casualties with the local price table and lists missing prices. Check the battle after Charge and the outcome of longer games. Changing the Council placement can change Gateway capacity, and adding gas can shift production away from Zealots.
 
+### Can the economy add production after the opening?
+
+Use the same commands with `--cases t4 t5 t6 p7 z8`. The last two add a Protoss mirror on Ley Lines and Zerg on Ultralove. Compare Gateway foundations by the earlier game end. The counts include replacements and unfinished buildings. Check worker losses, what the army killed and who won. A smaller bank alone can mean lost income.
+
+In the Torches start, the Nexus at the third base was destroyed twice. Its replacement had a lower tag than the main and no nearby Pylon. Inspect the friendly Nexus and Pylon tags and positions in the saved trace around loop 11000. The original bot stopped adding Gateways despite enough resources and busy producers. On Persephone, look beyond nine tiles of the main after the fourth Gateway. Compare the later sites with the Pylon locations.
+
+`capacity_frames` counts observations during funded production growth with at least three completed sites. It covers the entire run. An absent counter in an old report means the build lacked instrumentation. In an instrumented report, a missing category means zero. `no_site` counts unsuccessful sheltered searches. `site_found` means a placement was available before reservation and scheduling. The other categories describe pending work, available producers, danger, worker availability or other priorities. Use the replay to confirm what actually started.
+
+For each Zealot death, `army_near_zealot_deaths` counts friendly Zealots, Stalkers and Immortals within ten map units of the eventual loss location at the last observation at least 44 loops earlier. The victim can count. The bins summarize the whole replay. A small group can mean reinforcements arrived alone or a larger army had already died. Check the preceding orders before changing rally logic.
+
+To check reinforcement behavior, use `--cases t5 p7 --cutoff 15680` on both arms with the same matchplay binary. Add `--cohesion` only to the second command. This tests the existing formation controller as a whole. It also changes handling of flank and retreat orders, so inspect the first order difference and the fights that follow.
+
 ### Do miners escape and resume mining?
 
 Use the offline matchplay and raider binaries on Persephone. Start with all six cases at 896 loops. Repeat the single attacks at 1408 to expose late losses after the town hall falls.

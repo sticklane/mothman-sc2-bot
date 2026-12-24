@@ -1,9 +1,32 @@
 import unittest
 
-from mobility_drill import compare, research
+from mobility_drill import compare, research, zealot_support
 
 
 class MobilityDrill(unittest.TestCase):
+    def test_nearby_army_uses_earlier_frame_own_units_and_loss_location(self):
+        local = [1, False, 73, 10, 0, 50]
+        trace = [
+            {},
+            {
+                "units": [
+                    local,
+                    [2, True, 73, 10, 0, 50],
+                    [3, False, 84, 10, 0, 50],
+                    [4, False, 83, 21, 0, 50],
+                ]
+            },
+        ]
+        kills = [
+            [49, 1, "Zealot", 10, 0],
+            [49, 2, "Zealot", 10, 0],
+            [40, 1, "Zealot", 10, 0],
+        ]
+        result = zealot_support(trace, kills, 1)
+        self.assertEqual(result["1-3"], 1)
+        self.assertEqual(result["unknown"], 1)
+        self.assertEqual(sum(result.values()), 2)
+
     def test_completion_requires_both_a_receipt_and_our_replay_event(self):
         stats = {"charge_order": 12, "charge_complete": 20}
         samples = [
@@ -21,11 +44,17 @@ class MobilityDrill(unittest.TestCase):
             research(stats, samples, game, 1)
 
     def test_pair_requires_same_spawns_and_catches_extra_orders(self):
-        base = ([1, 2], [(4, "a")], {"trade": -75, "end_tick": 12}, [], 1)
+        base = (
+            [1, 2],
+            [(4, "a")],
+            {"gateway_starts": [], "trade": -75, "end_tick": 12},
+            [],
+            1,
+        )
         new = (
             [1, 2],
             [(4, "a"), (8, "b")],
-            {"trade": -25, "end_tick": 12},
+            {"gateway_starts": [[9, 12, 20]], "trade": -25, "end_tick": 12},
             [[11, 1, "Probe", 0, 0, "Marine", False]],
             1,
         )
@@ -33,8 +62,10 @@ class MobilityDrill(unittest.TestCase):
         self.assertEqual(diff["first_changed_order"], 8)
         self.assertEqual(diff["trade_delta"], 50)
         self.assertEqual(diff["candidate_at_tick"]["probe_losses"], 1)
+        self.assertEqual(diff["candidate_at_tick"]["gateways_started"], 1)
         base[2]["end_tick"] = 8
         shorter = compare(base, new)
+        self.assertEqual(shorter["candidate_at_tick"]["gateways_started"], 0)
         self.assertIsNone(shorter["trade_delta"])
         self.assertEqual(shorter["candidate_at_tick"]["probe_losses"], 0)
         with self.assertRaises(ValueError):
