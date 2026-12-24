@@ -46,11 +46,21 @@ class TestRecast(unittest.TestCase):
 
 
 class TestDuelInputs(unittest.TestCase):
+    def test_partial_requests_do_not_replace_the_unit_catalog(self):
+        with tempfile.TemporaryDirectory() as folder:
+            capture = arena.DuelInputs(Path(folder) / "practice.SC2Replay")
+            self.addCleanup(capture.temp.cleanup)
+            for units, payload in (([], b"effects"), ([1], b"weapons"), ([], b"upgrades")):
+                capture.record(NS(HasField=lambda key: key == "data", data=NS(units=units)), payload)
+            self.assertEqual((capture.frames / "data.pb").read_bytes(), b"weapons")
+            self.assertEqual((capture.frames / "data-1.pb").read_bytes(), b"effects")
+            self.assertEqual((capture.frames / "data-3.pb").read_bytes(), b"upgrades")
+
     def test_capture_records_proxy_payload_and_preserves_action_indices(self):
         with tempfile.TemporaryDirectory() as folder:
             capture = arena.DuelInputs(Path(folder) / "practice.SC2Replay")
             for kind in ("game_info", "data", "observation"):
-                capture.record(NS(HasField=lambda key: key == kind,
+                capture.record(NS(HasField=lambda key: key == kind, data=NS(units=[1]),
                                   observation=NS(observation=NS(game_loop=0))), b"setup")
             frame = NS(HasField=lambda key: key == "observation",
                        observation=NS(observation=NS(game_loop=4)))

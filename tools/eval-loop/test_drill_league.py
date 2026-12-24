@@ -297,7 +297,7 @@ class LeagueTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             specs = self.arena.load_scenarios(str(path))
         cases = {case.id: case for case in specs}
-        self.assertEqual(len(cases), 38)
+        self.assertEqual(len(cases), 44)
         runs = {r["id"]: r for r in fixtures(data, [])}
         for key, counts in (("edge", [3, 2]), ("mass", [5, 4]), ("nest", [7, 6])):
             line = cases[f"sc2-real-zvz-waves-{key}line"]
@@ -312,6 +312,18 @@ class LeagueTest(unittest.TestCase):
             self.assertFalse(home.allow_macro)
             self.assertEqual(home.fights, bare.fights)
             self.assertEqual(home.fights[0][1:], (line.p1_units, line.p2_units))
+            if key != "edge":
+                for suffix, count in (("front", 1), ("stack", 1), ("split", 2)):
+                    variant = cases[f"sc2-real-zvz-waves-{key}{suffix}"]
+                    self.assertTrue(variant.home_workers)
+                    self.assertEqual(runs[variant.id]["seed"], runs[home.id]["seed"])
+                    _, allies, foes = variant.fights[0]
+                    self.assertEqual(foes, line.p2_units)
+                    self.assertEqual(allies[0], line.p1_units[0])
+                    self.assertEqual(len(allies[1:]), count)
+                    self.assertEqual(
+                        sum(n for k, n, *_ in allies if k == "zergling"), 27
+                    )
             self.assertEqual(transfer.p2_units, rear.p2_units)
             self.assertEqual(transfer.our_race, "Protoss")
             self.assertEqual(list(transfer.p1_units[1]), ["zealot", 7, -19.0, 2.5])

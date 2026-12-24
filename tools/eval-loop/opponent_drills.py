@@ -166,6 +166,26 @@ def catalog(source=SOURCE):
             cases.append(row)
             parents[key] = original["id"]
             seed_groups[key] = original["id"]
+            if home and "edge" not in key:
+                for suffix, wings in (
+                    ("front", [[27, -2.5, 0.0]]),
+                    ("stack", [[27, -7.5, 0.0]]),
+                    ("split", [[13, -5.0, -4.0], [14, -5.0, 4.0]]),
+                ):
+                    variant = deepcopy(row)
+                    name = key.removesuffix("home") + suffix
+                    variant["id"] = name
+                    variant["description"] = {
+                        "front": "Can Zerglings screen the Roaches without outrunning them?",
+                        "stack": "Can Zerglings starting behind the Roaches reach the front?",
+                        "split": "Can two Zergling groups close from opposite flanks?",
+                    }[suffix]
+                    variant["fights"][0]["p1_units"][1:] = [
+                        ["zergling", *part] for part in wings
+                    ]
+                    cases.append(variant)
+                    parents[name] = key
+                    seed_groups[name] = original["id"]
     return {
         "schema_version": 3,
         "parents": parents,

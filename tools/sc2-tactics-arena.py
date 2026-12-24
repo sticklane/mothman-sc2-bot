@@ -609,6 +609,7 @@ class DuelInputs:
         self.frames.mkdir()
         self.ticks = []
         self.sent = {}
+        self.data_requests = 0
 
     def receipt(self, actions, results):
         for i, action in enumerate(actions):
@@ -632,7 +633,11 @@ class DuelInputs:
         elif response.HasField("game_info"):
             name = "info"
         elif response.HasField("data"):
-            name = "data"
+            # Matchplay requests upgrades separately after loading weapons.
+            # Keep the first unit catalog at the path used by replay readers.
+            self.data_requests += 1
+            catalog = response.data.units and not (self.frames / "data.pb").exists()
+            name = "data" if catalog else f"data-{self.data_requests}"
         else:
             return
         (self.frames / (name + ".pb")).write_bytes(payload)

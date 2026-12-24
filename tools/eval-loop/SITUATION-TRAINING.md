@@ -8,6 +8,22 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Did the melee screen arrive before the ranged line took damage?
+
+Use the same tracker and command caches as the contact study. Each key needs a pair file named `pro<SHA>.json` and a gzip file named `<SHA>.gz` containing the tracker and game event arrays. The command below omits patch 5.0.16 and lists missing or unsupported games.
+
+```sh
+python3 tools/eval-loop/role_orders.py "$PLAY/players.json" "$PAIRS" "$EVENTS" "$OUT/roles.jsonl.gz" --workers 4
+python3 tools/eval-loop/opponent_drills.py "$OUT/setups.json"
+python3 tools/eval-loop/guard_focus.py "$BASE/guards" "$TRIAL/guards" "$DUEL/arena.json"
+python3 tools/eval-loop/build_responses.py "$RUN" "$OUT/builds.json"
+```
+
+* For orders, start with a single matchup, year and role. Filter to groups of at least two. The analyzer matches an order to one sample within roughly four seconds. It requires at least half of the live selection sampled together and an opposing ground unit within 12 tiles. Recheck with all tags seen. Count nearby point attacks, direct ground targets, workers and structures separately. To study target choice, inspect the nearby alternatives and count independent games too. A move followed within 45 loops by an attack from the same selection is evidence of intent. A subgroup order breaks the chain.
+* For positions, the closest opposing ground pair anchors one local sample per side per tick. A positive front distance means the melee centroid is closer to the enemy. Angular coverage measures spread around the enemy. Wing depth measures how far both outer thirds extend past the center. These measurements alone cannot establish a surround, a deliberate concave or a successful withdrawal. Check the previous and next 240-loop samples for changes in lateral width and forward displacement of at least three matching tags. Missing tags stay unscored. Nearby prior deaths provide context. Subsequent losses follow sampled tags for 90 loops. Enemy losses are shared across the two role rows.
+* Compare the mass and nest variants ending in home, front, stack and split. They keep four Roaches and 27 Zerglings, with a mining base. Repeat each spawn, check actual positions, and compare the first melee weapon cooldown, ranged damage taken and survivors against a single attack-move. Use a fresh duel with `--capture-inputs` and step size four for the Rust guards comparison. It replays the starting group under Hold on recorded observations. Check reproduced assignments before attributing changes to that controller. Run SC2 separately to measure outcomes.
+* For openings, pair our standard and rush profiles against the same opponent on the same seed and map. Read the spawn flag and the common cutoff before comparing starts and births. Check the opponent log for a plan switch. A delayed building can also follow worker losses or a blocked site.
+
 ### Do Zealots get Charge without stranding the opening?
 
 In AI Arena game 5230275, Random rolled Protoss, destroyed the Terran natural and then lost all 182 Zealots without researching Charge. For a relevant pro comparison, select PvT games with Robotics started by the sixth Zealot and at least six Marines and a Tank produced during the game. Check Council construction against that Zealot, then check eventual Charge completion. This is a retrospective filter. Later enemy production cannot inform earlier orders. Keep patches separate and do not import a build clock.
