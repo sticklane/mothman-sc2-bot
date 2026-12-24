@@ -402,6 +402,7 @@ impl Operations {
         let wave_lost = self
             .wave
             .is_some_and(|(kind, _, _)| !force.iter().any(|u| u.kind == kind));
+        let mut waiting_for_support = false;
         if self.wave.is_none() && !self.wave_aborted {
             let supply = force
                 .iter()
@@ -415,6 +416,7 @@ impl Operations {
                 && !self.guard_expansion
             {
                 assembled = supported_departure(&force, data);
+                waiting_for_support = !assembled;
             }
             self.departed = continue_assault(self.departed, !force.is_empty(), assembled);
             self.first_departed |= self.departed;
@@ -451,6 +453,9 @@ impl Operations {
             if self.defend(threat, data, map, &force, &visible, external) || self.wave_aborted {
                 return groups;
             }
+        }
+        if waiting_for_support {
+            contact::reinforce(&force, data, map, &visible, external);
         }
         if !self.departed && self.wave.is_none() {
             return groups;
@@ -1090,6 +1095,43 @@ mod tests {
         assert!(!ops.departed);
         ops.plan(&world, &data, &map, &[2, 3], &mut external);
         assert!(route_for(&external, 2).is_some());
+    }
+
+    #[test]
+    fn scattered_army_reinforces_contact_without_launching_the_opening() {
+        let (mut w, mut d, map) = fixture();
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        d.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.,
+                food_required: 2.,
+                ..UnitType::default()
+            },
+        );
+        w.allies.insert(2, unit(2, 73, 1., 2.));
+        w.allies.insert(3, unit(3, 73, 1., 3.));
+        w.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 16,
+            ..Order::default()
+        });
+        w.allies.insert(4, unit(4, 48, 11., 10.));
+        let mut ops = Operations {
+            wait_for_support: true,
+            ..Default::default()
+        };
+        let mut external = Vec::new();
+        w.enemies.insert(99, unit(99, 48, 14., 12.));
+        ops.plan(&w, &d, &map, &[2, 3, 4], &mut external);
+        assert_eq!(route_for(&external, 2), Some((14., 12.)));
+        assert!(route_for(&external, 3).is_none());
+        assert!(route_for(&external, 4).is_none());
+        assert!(!ops.first_departed && !ops.departed);
+        external.clear();
+        w.enemies.clear();
+        ops.plan(&w, &d, &map, &[2, 3, 4], &mut external);
+        assert!(external.is_empty());
     }
 
     #[test]

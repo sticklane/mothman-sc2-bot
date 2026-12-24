@@ -2,6 +2,58 @@
 use super::*;
 use mothman::{engagement::estimate, perception::worker};
 
+// Waiting for the first assault must not strand a partner already facing
+// enemy troops. Keep this local and leave the strategic objective untouched.
+pub(super) fn reinforce(
+    force: &[&Unit],
+    data: &UnitData,
+    map: &MapInfo,
+    visible: &[&Unit],
+    external: &mut Vec<Candidate>,
+) {
+    let contacts: Vec<_> = visible
+        .iter()
+        .copied()
+        .filter(|e| {
+            ground_fighter(e, data)
+                && !worker(e)
+                && force
+                    .iter()
+                    .any(|u| ground_fighter(u, data) && distance(xy(u), xy(e)) <= HOME_RADIUS)
+        })
+        .collect();
+    if contacts.is_empty() {
+        return;
+    }
+    let mut routes = BTreeMap::new();
+    for &unit in force {
+        if !ground_fighter(unit, data)
+            || !unit.orders.is_empty()
+            || in_local_combat(unit, data, visible)
+        {
+            continue;
+        }
+        let gap = |enemy: &Unit| distance(xy(unit), xy(enemy));
+        if let Some(enemy) = contacts
+            .iter()
+            .copied()
+            .filter(|e| gap(e) <= 2. * HOME_RADIUS)
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)).then(a.tag.cmp(&b.tag)))
+        {
+            routes
+                .entry(enemy.tag)
+                .or_insert_with(|| (xy(enemy), Vec::new()))
+                .1
+                .push(unit.tag);
+        }
+    }
+    for (point, tags) in routes.into_values() {
+        if let Some(goal) = approach(map, point, true) {
+            attack_route(external, goal, tags);
+        }
+    }
+}
+
 pub(super) fn screen(
     map: &MapInfo,
     data: &UnitData,
