@@ -1,6 +1,6 @@
 # How to choose and test a situation
 
-The goal is a verified AI Arena rating of 1700 for each of the twelve entries, including Random and cheese. Use the ladder to choose problems. Use controlled SC2 starts to isolate decisions. Verify that improvements transfer to fresh games before changing a competition bot.
+The goal is a verified AI Arena rating of 1700 for each of the sixteen entries, including Random and cheese. Use the ladder to choose problems. Use controlled SC2 starts to isolate decisions. Verify that improvements transfer to fresh games before changing a competition bot.
 
 ## Start here
 
@@ -158,6 +158,24 @@ python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report"
 - Match 5213716 illustrates why to separate outcomes. At loop 9827, Z2 had 30 Drones near its main. Marines destroyed the Lair at loop 10414. The tracker recorded no local worker deaths at contact or in the following window. Check the building and army losses before crediting a clean defense.
 - Each forecast compares three fits with the same examples, initial weights and training budget. The tracker control masks the extra channels. The next arm adds visible worker counts and injuries. The full arm adds nearby forces, health, support, distance to workers and other occupied sites. The inputs still include tracker evidence, so these are offline diagnostics. Neither network controls play.
 - The two targets are an additional worker death and an enemy-credited grounded town hall kill at the site within 30 seconds. The second fit requires a completed hall at contact. Lower Brier error is better. Compare `game_brier` first and check `window_brier` for sensitivity to long games. Five seeds check training variability on the same replays. Keep `windows.json` and `forecast.json` together for reproduction.
+
+## Can the opening army save an expansion?
+
+In Arena game 5230246 the Terran player could see a Zergling at loop 3296. The first three Marines stood idle until the Command Center finished at 3748. The Zerglings targeted the building directly. It fell at 3798. Check those orders in the replay before substituting an attack move. When the attackers choose the builder instead, the foundation can survive with no SCV left to finish it.
+
+Use frozen static Linux builds of `matchplay` and `raider` with the offline SC2 image. Set `arena` to the arena directory, `trial` to a fresh output directory and the other variables to the three executable paths. Keep the same raider for both arms.
+
+```bash
+for case in contact early late heavy advance advance-early pair split main
+do
+  python3 -B tools/eval-loop/expansion_contact.py "$arena" "$live" "$raider" "$trial/live" "$case"
+  python3 -B tools/eval-loop/expansion_contact.py "$arena" "$candidate" "$raider" "$trial/candidate" "$case" --shadow "$live"
+done
+```
+
+The drill runs Terran production from the initial workers on Magannatha. Only the attackers are spawned. The first four cases give every attacker a direct order against the visible town hall. The rest use attack moves, including a diversion to the main. The timing and approach are approximations. Local multiplayer starts vary even with a fixed seed.
+
+Compare the first visible attacker, the first accepted Marine or Reaper attack order and the first command difference on identical observations. Inspect the target in the saved commands before attributing a change to defense. A hold requires the original expansion to finish and survive through loop 4480. Report unfinished sites, later replacements, deaths and command errors separately. Recheck mining and survival over a longer window before concluding the economy recovered.
 
 ## Compare orders at simultaneous threats
 

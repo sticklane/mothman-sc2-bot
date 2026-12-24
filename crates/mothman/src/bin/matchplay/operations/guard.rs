@@ -92,12 +92,7 @@ fn rally(world: &World, map: &MapInfo, home: Point) -> Option<Point> {
         .allies
         .values()
         .filter(|u| {
-            matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-                && !u.flying
-                && !u.hallucination
-                && u.health > 0.
-                && !world.dead_units.contains(&u.tag)
-                && distance(home, xy(u)) > ARRIVAL_RADIUS
+            mothman::local::building::town_hall(u, world) && distance(home, xy(u)) > ARRIVAL_RADIUS
         })
         .min_by(|a, b| {
             distance(home, xy(a))

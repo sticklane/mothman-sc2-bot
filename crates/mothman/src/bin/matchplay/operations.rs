@@ -195,9 +195,22 @@ impl Operations {
         data: &UnitData,
         visible: &[&'a Unit],
         covered: &BTreeSet<u64>,
+        recall: bool,
     ) -> Option<&'a Unit> {
         let base = self.home?;
-        // Restrict the alert to a visible attacker in reach of a home building.
+        // A forming army can defend a nearby town hall before it finishes.
+        // Keep the narrower home perimeter for recalling a committed wave.
+        let protected = |building: &Unit| {
+            if recall {
+                !building.flying
+                    && building.health > 0.
+                    && data.units.get(&building.kind).is_some_and(|b| b.structure)
+                    && distance(base, xy(building)) <= HOME_RADIUS
+            } else {
+                mothman::local::building::town_hall(building, world)
+                    && distance(base, xy(building)) <= 2. * HOME_RADIUS
+            }
+        };
         visible
             .iter()
             .copied()
@@ -209,10 +222,7 @@ impl Operations {
                 !kind.structure
                     && kind.ground_range > 0.0
                     && world.allies.values().any(|building| {
-                        !building.flying
-                            && building.health > 0.0
-                            && data.units.get(&building.kind).is_some_and(|b| b.structure)
-                            && distance(base, xy(building)) <= HOME_RADIUS
+                        protected(building)
                             && distance(xy(building), xy(enemy))
                                 <= kind.ground_range + enemy.radius + building.radius
                     })
@@ -425,8 +435,8 @@ impl Operations {
         if force.is_empty() {
             return groups;
         }
-        if recall {
-            let threat = self.building_threat(world, data, &visible, &covered);
+        if recall || (!self.departed && !self.first_departed) {
+            let threat = self.building_threat(world, data, &visible, &covered, recall);
             if self.defend(threat, data, map, &force, &visible, external) || self.wave_aborted {
                 return groups;
             }
@@ -1623,6 +1633,40 @@ mod tests {
         world.enemies.insert(10, unit(10, 48, 6., 1.));
         ops.plan(&world, &data, &map, &[3, 4, 5, 6, 7], &mut orders);
         assert_eq!(orders[0].tags, [5]);
+    }
+
+    #[test]
+    fn forming_army_covers_a_threatened_expansion_without_launching() {
+        let (mut world, data, map) = fixture();
+        let mut ops = Operations::default();
+        let mut site = unit(6, 18, 14., 14.);
+        site.progress = 0.55;
+        world.allies.insert(6, site);
+        let mut orders = Vec::new();
+        world.enemies.insert(10, unit(10, 48, 8., 14.));
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+        world.enemies.get_mut(&10).unwrap().x = 10.;
+        world
+            .allies
+            .get_mut(&3)
+            .unwrap()
+            .orders
+            .push(Default::default());
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].target, Target::Point { x: 10., y: 14. });
+        ops.record(&action_for(&orders[0]), true);
+        assert!(!ops.departed && !ops.first_departed && ops.outbound.is_empty());
+        orders.clear();
+        world.dead_units.push(6);
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+        world.dead_units.clear();
+        ops.first_departed = true;
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
     }
 
     #[test]

@@ -34,6 +34,9 @@ struct Raid {
     // Mobile front drills send each guest once toward the natural.
     #[serde(default)]
     advance: bool,
+    // Commit to the visible town hall at the nominated expansion.
+    #[serde(default)]
+    attack_base: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +146,11 @@ fn is_front_defender(kind: u32) -> bool {
 
 impl Raid {
     fn validate(&self, limit: u32, race: &str) -> Result<(), &'static str> {
+        if self.attack_base
+            && (!self.advance || self.focus || self.front.is_none() || race != "Zerg")
+        {
+            return Err("base attack requires a mobile ground front");
+        }
         if self.home == self.natural
             || !self
                 .home
@@ -305,6 +313,22 @@ impl Raid {
     }
 
     fn target(&self, actor: &Unit, world: &World, range: f32) -> Option<Target> {
+        if self.attack_base {
+            let [x, y] = self.natural;
+            return world
+                .enemies
+                .values()
+                .filter(|u| {
+                    matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+                        && !u.flying
+                        && u.health > 0.
+                        && !u.hallucination
+                        && (u.x - x).hypot(u.y - y) <= 1.
+                        && enemy_visible(world, u)
+                })
+                .min_by_key(|u| u.tag)
+                .map(|u| Target::Unit(u.tag));
+        }
         if self.focus && actor.kind != ORACLE {
             let target = world
                 .enemies
@@ -341,6 +365,8 @@ struct Stats {
     focus: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worker_targets: Vec<(u32, u64, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    base_targets: Vec<(u32, u64, u64)>,
     spawned: u32,
     issued: usize,
     observed: usize,
@@ -561,7 +587,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         for actor in actors {
-            if actor.health <= 0. {
+            if actor.health <= 0. || (raid.attack_base && ordered.contains_key(&actor.tag)) {
                 continue;
             }
             // SC2 accepts a toggle before the weapon is active. Only issue the
@@ -612,6 +638,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
+            if raid.attack_base {
+                for &(actor, target) in &commands {
+                    if let Target::Unit(tag) = target {
+                        stats.base_targets.push((world.tick, actor, tag));
+                    }
+                }
+            }
             if raid.focus && raid.advance {
                 for &(actor, target) in &commands {
                     if let Target::Unit(tag) = target {
@@ -638,6 +671,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .front_spawned
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
+        || (raid.attack_base && stats.base_targets.len() != stats.observed)
         || (raid.advance && stats.issued != stats.observed + stats.worker_targets.len())
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
@@ -669,6 +703,7 @@ mod tests {
     #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
+            attack_base: false,
             zone: None,
             front: None,
             advance: false,
@@ -814,6 +849,38 @@ mod tests {
     }
 
     #[test]
+    fn base_attack_needs_the_specified_grounded_hall() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "focus":false,
+            "advance":true, "attack_base":true, "waves":[],
+            "front":[{"tick":12,"dx":8.,"dy":7.,"kind":105,"count":6,"ally":false}]
+        }))
+        .unwrap();
+        assert!(raid.validate(24, "Zerg").is_ok());
+        let mut world = World::default();
+        let actor = Unit::default();
+        for (tag, kind, x) in [(1, 45, 23.), (2, 18, 20.), (3, 18, 23.)] {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y: 26.,
+                    health: 200.,
+                    progress: 0.6,
+                    ..Unit::default()
+                },
+            );
+        }
+        assert_eq!(raid.target(&actor, &world, 0.), Some(Target::Unit(3)));
+        world.enemies.get_mut(&3).unwrap().flying = true;
+        assert_eq!(raid.target(&actor, &world, 0.), None);
+        raid.advance = false;
+        assert!(raid.validate(24, "Zerg").is_err());
+    }
+
+    #[test]
     fn front_stats_include_zero_counts_without_changing_legacy_json() {
         let legacy = serde_json::to_value(Stats::default()).unwrap();
         assert!(legacy.get("front_spawned").is_none());
@@ -833,6 +900,7 @@ mod tests {
     #[test]
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
+            attack_base: false,
             zone: None,
             front: None,
             advance: false,

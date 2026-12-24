@@ -251,9 +251,26 @@ def validate(
     return {"host": host, "guest": guest}
 
 
-def validate_front_evidence(evidence, front, *, advance=False, focus=False):
+def validate_front_evidence(
+    evidence, front, *, advance=False, focus=False, attack_base=False
+):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
+    base = evidence.get("base_targets", []) if isinstance(evidence, dict) else []
+    if (
+        not isinstance(base, list)
+        or len(base) != (planned if attack_base else 0)
+        or (attack_base and (not advance or focus or not planned))
+        or any(
+            not isinstance(row, list)
+            or len(row) != 3
+            or any(type(n) is not int or n <= 0 for n in row)
+            or row[0] % 4
+            for row in base
+        )
+        or len({row[1] for row in base}) != len(base)
+    ):
+        raise ValueError("missing or unexpected town hall attack evidence")
     oracles = sum(wave["count"] for wave in defenders if wave["kind"] == 495)
     beams = evidence.get("beam_confirmed", {}) if isinstance(evidence, dict) else {}
     if (
@@ -346,6 +363,7 @@ def run_duel(
     split_fire=False,
     shadow=None,
     host_rush_goal=False,
+    host_support=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
@@ -513,6 +531,16 @@ def run_duel(
         guest_command = "/matchplay"
     front_drill = raid is not None and guest_race in ("Zerg", "Protoss")
     zone_drill = raid is not None and guest_race == "Terran" and host_race == "Terran"
+    if type(host_support) is not bool or (
+        host_support
+        and (
+            not front_drill
+            or host_race != "Terran"
+            or guard_expansion
+            or host_rush_goal
+        )
+    ):
+        raise ValueError("support production requires a Terran front drill")
     if raid is not None:
         raid = Path(raid).resolve()
         if (
@@ -530,6 +558,11 @@ def run_duel(
             raise ValueError("expected a raid specification object")
         zone = spec.get("zone")
         front = spec.get("front")
+        if type(spec.get("attack_base", False)) is not bool or (
+            spec.get("attack_base")
+            and (not front_drill or guest_race != "Zerg" or not spec.get("advance"))
+        ):
+            raise ValueError("base attack requires a mobile ground front")
         if front_drill:
             air_raid = guest_race == "Protoss"
             if (
@@ -561,7 +594,7 @@ def run_duel(
         guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
     host_option = ""
-    if zone_drill:
+    if zone_drill or host_support:
         host_option = "--support-tech"
     elif host_rush_goal:
         host_option = "--rush-goal"
@@ -739,7 +772,13 @@ def run_duel(
                     front,
                     advance=spec.get("advance", False),
                     focus=spec["focus"],
+                    attack_base=spec.get("attack_base", False),
                 )
+                if host_support and (
+                    not isinstance(report["host"].get("support_tech"), dict)
+                    or report["host"].get("wait_for_support") is not True
+                ):
+                    raise ValueError("missing host support policy")
             else:
                 planned = sum(wave["count"] for wave in spec["waves"])
                 if (

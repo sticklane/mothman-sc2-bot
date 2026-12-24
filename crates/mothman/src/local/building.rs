@@ -671,7 +671,8 @@ pub fn home_hall(world: &World) -> Option<&Unit> {
         .min_by_key(|u| u.tag)
 }
 
-fn town_hall(unit: &Unit, world: &World) -> bool {
+/// A live grounded town hall, including a foundation under construction.
+pub fn town_hall(unit: &Unit, world: &World) -> bool {
     matches!(unit.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
         && unit.tag != 0
         && unit.health.is_finite()

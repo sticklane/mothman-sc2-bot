@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from duel_review import economy, review
-from native_duel import RUN_DUEL, run_duel, validate
+from native_duel import RUN_DUEL, run_duel, validate, validate_front_evidence
 
 CAPS = (540, 260, 900)
 OPTIONS = {"gas": True, "expand": False, "cohesion": True}
@@ -47,6 +47,29 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_base_attack_requires_one_confirmed_order_per_attacker(self):
+        front = [{"kind": 105, "ally": False, "count": 2}]
+        evidence = {
+            "spawned": 2,
+            "observed": 2,
+            "focus": False,
+            "issued": 2,
+            "burrowed_frames": 0,
+            "front_spawned": 2,
+            "base_targets": [[44, 11, 3], [44, 12, 3]],
+        }
+        validate_front_evidence(evidence, front, advance=True, attack_base=True)
+        with self.assertRaises(ValueError):
+            validate_front_evidence(evidence, front, advance=True)
+        for targets in [[], [[44, 11, 3]] * 2, [[44, 11, 3], [44, 12, 0]]]:
+            with self.assertRaises(ValueError):
+                validate_front_evidence(
+                    dict(evidence, base_targets=targets),
+                    front,
+                    advance=True,
+                    attack_base=True,
+                )
+
     def test_support_wait_archive_reports_the_flag_only_when_enabled(self):
         host, guest = reports()
         guest.update(requested="Zerg", race="Zerg", wait_for_support=True)
