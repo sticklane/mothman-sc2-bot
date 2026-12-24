@@ -430,6 +430,26 @@ fn stationary_landing_keeps_the_flexible_shooter_and_preserves_the_other_order()
 }
 
 #[test]
+fn landing_can_move_within_the_footprint_while_changing_type() {
+    let mut rt = runtime();
+    let mut before = flight_frame(9780, true);
+    before.enemies.get_mut(&50).unwrap().y = 53.279053;
+    let mut now = flight_frame(9784, false);
+    let target = now.enemies.get_mut(&50).unwrap();
+    target.y = 53.269775;
+    target.radius = 0.75;
+    rt.observe_transitions(&before, &now);
+    let ground = candidate(23, 50, &[1], Intent::Routine);
+    for tick in [9784, 9808] {
+        now.tick = tick;
+        let (batch, _) = attack_frame(&mut rt, &now, std::slice::from_ref(&ground));
+        assert!(batch.actions().is_empty());
+    }
+    now.tick = 9812;
+    assert_eq!(attack_frame(&mut rt, &now, &[ground]).0.actions().len(), 1);
+}
+
+#[test]
 fn landing_can_start_before_the_flying_type_changes() {
     let mut rt = runtime();
     let mut before = flight_frame(4, true);

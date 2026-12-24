@@ -27,9 +27,10 @@ impl Restrictions {
             if let Some(old) = previous.enemies.get(&tag)
                 && old.flying
                 && !u.flying
-                // A moving building can snap to its landing site and lose
-                // flight before changing type. Anchor at the new location.
-                && (old.kind == u.kind || (old.x, old.y) == (u.x, u.y))
+                // Buildings can land before changing type. A simultaneous
+                // morph can finish moving within the new footprint. Anchor
+                // at touchdown so subsequent ground movement releases fire.
+                && (old.kind == u.kind || (old.x - u.x).hypot(old.y - u.y) <= u.radius)
                 && old.health > 0.
                 && enemy_visible(previous, old)
                 && enemy_visible(now, u)
