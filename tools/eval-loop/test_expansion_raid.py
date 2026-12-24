@@ -29,6 +29,14 @@ class ExpansionRaidTest(unittest.TestCase):
             )
             self.assertEqual({w["tick"] for w in spec["front"] if not w["ally"]}, {180})
 
+    def test_growth_adds_only_a_third_town_hall(self):
+        growth = scenario("growth")
+        hall = growth["front"].pop(1)
+        self.assertEqual(
+            (hall["kind"], hall["ally"], hall["count"], hall["tick"]), (18, True, 1, 8)
+        )
+        self.assertEqual(growth, scenario("parallel"))
+
     def test_advance_requires_one_order_per_enemy(self):
         front = scenario("line")["front"]
         evidence = {

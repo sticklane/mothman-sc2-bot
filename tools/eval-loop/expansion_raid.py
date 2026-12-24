@@ -21,7 +21,8 @@ WAVES = {
     "crossfire": [(110, 4, 95, 20), (688, 2, 94, 19)],
     "mix": [(110, 4, 104, 25), (688, 2, 104, 27)],
 }
-CASES = (*WAVES, "parallel")
+PARALLEL = ("parallel", "growth")
+CASES = (*WAVES, *PARALLEL)
 
 
 def scenario(case):
@@ -46,12 +47,16 @@ def scenario(case):
         )
 
     place(8, True, 18, 1, 96.5, 25.5)
+    if case == "growth":
+        # Activate the expansion reserve before the distant squad arrives.
+        # Keep all workers and both fights in their original positions.
+        place(8, True, 18, 1, 67.5, 25.5)
     place(12, True, 45, 7, 99, 23)
     place(252, True, 48, 6, 115, 23)
     place(144, True, 49, 1, 56, 128)
-    if case == "parallel":
+    if case in PARALLEL:
         place(144, True, 48, 6, 46, 132)
-    for wave in WAVES["line" if case == "parallel" else case]:
+    for wave in WAVES["line" if case in PARALLEL else case]:
         place(180, False, *wave)
     return {
         "home": home,
@@ -79,9 +84,9 @@ def groups(samples, case):
     if (
         sample["tick"] != 168
         or len(miners) != 7
-        or sum(u[2] == 18 for u in ours) != 2
+        or sum(u[2] == 18 for u in ours) != (3 if case == "growth" else 2)
         or not miners.issubset(gather)
-        or len(distant) != (7 if case == "parallel" else 1)
+        or len(distant) != (7 if case in PARALLEL else 1)
     ):
         raise ValueError("missing expansion miners or distant squad")
     return miners, distant

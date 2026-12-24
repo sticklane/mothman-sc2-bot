@@ -279,7 +279,19 @@ impl Operations {
                 && kind.food_required > 0.;
             let free = unit.orders.is_empty();
             let engaged = in_local_combat(unit, data, enemies);
-            if supply < target && free && capable && !engaged && self.guards.insert(unit.tag) {
+            // A pause between assaults does not make the column a local
+            // reserve. Leave emergency defense to the existing raid response.
+            if supply < target
+                && free
+                && capable
+                && !engaged
+                && (!self.protect_growth
+                    || world.allies.values().any(|base| {
+                        mothman::local::building::town_hall(base, world)
+                            && distance(xy(unit), xy(base)) <= super::HOME_RADIUS
+                    }))
+                && self.guards.insert(unit.tag)
+            {
                 supply += kind.food_required;
             }
             if self.guards.contains(&unit.tag)

@@ -1286,6 +1286,25 @@ mod tests {
     }
 
     #[test]
+    fn growth_reserve_leaves_a_paused_assault_at_the_front() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        world.allies.insert(9, unit(9, 18, 8., 7.));
+        world.allies.insert(2, unit(2, 48, 41., 38.));
+        let mut ops = Operations {
+            protect_growth: true,
+            home: Some((1., 1.)),
+            ..Default::default()
+        };
+        let mut force = vec![&world.allies[&2], &world.allies[&3]];
+        let mut external = Vec::new();
+        ops.stage_guards(&world, &data, &map, &mut force, &[], &mut external);
+        assert_eq!(force, [&world.allies[&2]]);
+        assert_eq!(ops.guards, BTreeSet::from([3]));
+        assert!(external.iter().all(|c| !c.tags.contains(&2)));
+    }
+
+    #[test]
     fn an_idle_guard_stays_at_a_working_line_until_outnumbered() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;

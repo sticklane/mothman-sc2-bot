@@ -1,4 +1,4 @@
-//! Find a walkable exit from a losing fight under an armed building.
+//! Find a walkable exit from a losing fight at a defended position.
 use super::*;
 use crate::engagement::exposure;
 
@@ -19,23 +19,93 @@ pub fn active(gun: &Unit, data: &UnitData) -> bool {
             .is_some_and(|k| k.structure && k.ground_range > 0.)
 }
 
-/// The operation supplies live combatants and visible enemies. Estimate
-/// sustained fire locally, including the stationary gun only in its range.
-/// Ordinary mobile encounters still use the mobile exchange model.
+// Only count a Battery through a visible defender it can recharge.
+// Keep the weapon centered on that unit and its firing radius separate
+// from the structure's recharge range.
+fn supported<'a>(
+    battery: &Unit,
+    enemies: &[&'a Unit],
+    data: &UnitData,
+) -> impl Iterator<Item = &'a Unit> {
+    enemies.iter().copied().filter(move |e| {
+        e.health > 0.
+            && e.shield_max > 0.
+            && !e.flying
+            && !e.lifted()
+            && !e.hallucination
+            && e.progress >= 1.
+            && data
+                .units
+                .get(&e.kind)
+                .is_some_and(|k| !k.structure && k.ground_range > 0.)
+            && distance_sq(xy(battery), xy(e)) <= BEAM.powi(2)
+    })
+}
+
+fn charged(site: &Unit) -> bool {
+    site.kind == SHIELD_BATTERY && site.powered && site.energy > 0. && site.progress >= 1.
+}
+
+pub fn defended(site: &Unit, enemies: &[&Unit], data: &UnitData) -> bool {
+    active(site, data) || (charged(site) && supported(site, enemies, data).next().is_some())
+}
+
+// A mobile guard can close another stride. A fixed weapon cannot.
+fn coverage<'a>(
+    site: &'a Unit,
+    enemies: &[&'a Unit],
+    force: &[&Unit],
+    data: &UnitData,
+) -> Option<(&'a Unit, f64)> {
+    if active(site, data) {
+        return Some((
+            site,
+            f64::from(data.units[&site.kind].ground_range + site.radius),
+        ));
+    }
+    if !charged(site) {
+        return None;
+    }
+    supported(site, enemies, data)
+        .filter_map(|guard| {
+            let radius = f64::from(data.units[&guard.kind].ground_range + guard.radius) + STRIDE;
+            force
+                .iter()
+                .any(|u| {
+                    !u.flying
+                        && !u.lifted()
+                        && distance_sq(xy(guard), xy(u)) <= (radius + f64::from(u.radius)).powi(2)
+                })
+                .then_some((guard, radius))
+        })
+        .max_by(|(a, _), (b, _)| {
+            data.units[&a.kind]
+                .ground_range
+                .total_cmp(&data.units[&b.kind].ground_range)
+                .then_with(|| b.tag.cmp(&a.tag))
+        })
+}
+
+fn supply(units: &[&Unit], data: &UnitData) -> f32 {
+    units
+        .iter()
+        .map(|u| data.units[&u.kind].food_required)
+        .sum()
+}
+
+/// The operation supplies live combatants and visible enemies. Count each
+/// weapon once. A Battery influences the approach but deals no damage.
 pub fn regroup(
     world: &World,
     data: &UnitData,
     map: &MapInfo,
     force: &[&Unit],
     enemies: &[&Unit],
-    gun: &Unit,
+    site: &Unit,
 ) -> Option<Withdrawal> {
-    if !active(gun, data) {
-        return None;
-    }
+    let (gun, radius) = coverage(site, enemies, force, data)?;
     let k = &data.units[&gun.kind];
     let center = xy(gun);
-    let radius = f64::from(k.ground_range + gun.radius);
     let distance = |u: &Unit| distance_sq(center, xy(u)).sqrt() - f64::from(u.radius);
     let squad: Vec<_> = force
         .iter()
@@ -98,9 +168,73 @@ pub fn regroup(
     (!tags.is_empty()).then(|| Withdrawal {
         tags,
         point: (goal.0 as f32, goal.1 as f32),
-        supply: squad
-            .iter()
-            .map(|u| data.units[&u.kind].food_required)
-            .sum(),
+        // A single replacement should not restart the same losing attack
+        // while the defenders can recharge between volleys.
+        supply: if site.kind == SHIELD_BATTERY {
+            supply(&squad, data).max(supply(&defenders, data))
+        } else {
+            supply(&squad, data)
+        },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recharge_needs_power_energy_and_a_reachable_shielded_weapon() {
+        let data = UnitData {
+            units: [(
+                74,
+                UnitType {
+                    ground_range: 6.,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        let mut site = Unit {
+            kind: SHIELD_BATTERY,
+            powered: true,
+            energy: 30.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut guard = Unit {
+            kind: 74,
+            health: 80.,
+            shield_max: 80.,
+            progress: 1.,
+            x: 5.,
+            ..Default::default()
+        };
+        let front = Unit {
+            x: 12.,
+            ..Default::default()
+        };
+        let covers = |b: &Unit, g: &Unit, u: &Unit| coverage(b, &[g], &[u], &data).is_some();
+        assert!(covers(&site, &guard, &front));
+        assert!(!active(&site, &data));
+        assert!(!defended(&site, &[], &data));
+        assert!(!covers(
+            &site,
+            &guard,
+            &Unit {
+                x: -7.,
+                ..Default::default()
+            }
+        ));
+        site.powered = false;
+        assert!(!covers(&site, &guard, &front));
+        site.powered = true;
+        site.energy = 0.;
+        assert!(!covers(&site, &guard, &front));
+        site.energy = 20.;
+        guard.x = 8.;
+        assert!(!covers(&site, &guard, &front));
+        guard.x = 5.;
+        guard.shield_max = 0.;
+        assert!(!covers(&site, &guard, &front));
+    }
 }

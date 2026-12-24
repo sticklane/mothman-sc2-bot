@@ -42,8 +42,10 @@ impl Operations {
                 && visible
                     .iter()
                     .find(|g| g.tag == *tag)
-                    .is_none_or(|g| mothman::defense::fort::active(g, data))
+                    .is_none_or(|g| mothman::defense::fort::defended(g, visible, data))
         });
+        // Adjacent structures may cover the same shooter. Offer one exit per unit.
+        let mut pulling = BTreeSet::new();
         for &gun in visible {
             let site = xy(gun);
             if distance(site, home) <= 2. * HOME_RADIUS {
@@ -54,8 +56,9 @@ impl Operations {
             else {
                 continue;
             };
-            exit.tags
-                .retain(|tag| self.retreat.may_redirect(&world.allies[tag]));
+            exit.tags.retain(|tag| {
+                self.retreat.may_redirect(&world.allies[tag]) && pulling.insert(*tag)
+            });
             if exit.tags.is_empty() {
                 continue;
             }
