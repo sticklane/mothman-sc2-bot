@@ -14,7 +14,7 @@ pub struct MineralSupport {
     preserve_movement: bool,
     // Only an accepted attack may transfer this flag into an assignment.
     contact_proposals: BTreeMap<u64, u64>,
-    escaping: BTreeMap<u64, u64>,
+    escaping: BTreeMap<u64, (u64, Point)>,
 }
 
 struct Assignment {
@@ -196,8 +196,11 @@ impl MineralSupport {
         // A short swing ends with an uninterrupted trip back to the patch.
         // Reacquiring that same worker as soon as Gather becomes visible
         // can keep toggling orders without either mining or firing.
-        if ability == GATHER && previous.as_ref().is_none_or(|a| a.brief) {
-            self.escaping.insert(tag, target);
+        if ability == GATHER
+            && previous.as_ref().is_none_or(|a| a.brief)
+            && let Some(worker) = world.allies.get(&tag)
+        {
+            self.escaping.insert(tag, (target, xy(worker)));
         }
         if ability == ATTACK
             && let Some(patch) = world
@@ -251,10 +254,10 @@ impl MineralSupport {
             && world.enemies.values().any(|e| {
                 data.units
                     .get(&e.kind)
-                    .is_some_and(|k| ground_range(e, k) > 2.)
+                    .is_some_and(|k| ground_range(e, k) > 0.)
             })
         {
-            let deadlines = mineral_escape::deadlines(world, data);
+            let deadlines = mineral_escape::deadlines(world, data, pressure);
             let beam_map = map.filter(|_| crate::perception::visible_beams(world).next().is_some());
             for w in world
                 .allies
@@ -289,9 +292,18 @@ impl MineralSupport {
             return out;
         }
         let hazards = hazards(world);
-        self.escaping.retain(|tag, patch| {
+        self.escaping.retain(|tag, (patch, _)| {
             world.allies.get(tag).and_then(|w| harvesting(world, w)) == Some(*patch)
         });
+        for (&tag, &(patch, origin)) in &self.escaping {
+            if !claimed.contains(&tag)
+                && let Some(local) =
+                    mineral_escape::settle(world, data, &world.allies[&tag], patch, origin)
+            {
+                out.push(harvest(tag, local, Intent::Escape));
+                claimed.insert(tag);
+            }
+        }
         let mut miners: Vec<_> = world
             .allies
             .values()

@@ -258,47 +258,101 @@ pub(super) fn evade_beam(
         })
 }
 
+fn ready_base(world: &World, u: &Unit) -> bool {
+    matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+        && alive(u)
+        && u.progress >= 0.999
+        && !u.flying
+        && !world.dead_units.contains(&u.tag)
+}
+
+pub(super) struct Deadline {
+    time: f32,
+    // Melee contact only warrants a preemptive exit on the far side.
+    front: Option<Point>,
+}
+
+impl Deadline {
+    // Project the melee group's center onto the exit direction. Require
+    // the group to be beyond the opposite edge of the hall. A side exit
+    // alongside the attackers can lead them to the next line.
+    fn exit(&self, hall: &Unit, to: Point) -> bool {
+        let Some((fx, fy)) = self.front else {
+            return true;
+        };
+        let (x, y) = xy(hall);
+        let (dx, dy) = (to.0 - x, to.1 - y);
+        (x - fx) * dx + (y - fy) * dy >= f64::from(hall.radius) * dx.hypot(dy)
+    }
+}
+
 // Plan for the loss of a mining base while the workers still have a way
 // out. Estimate exposure once per base, not once per miner.
-pub(super) fn deadlines(world: &World, data: &UnitData) -> BTreeMap<u64, f32> {
+pub(super) fn deadlines(
+    world: &World,
+    data: &UnitData,
+    pressure: &crate::engagement::Pressure,
+) -> BTreeMap<u64, Deadline> {
     let mut deadlines = BTreeMap::new();
-    for base in world.allies.values().filter(|u| {
-        matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-            && alive(u)
-            && u.progress >= 0.999
-            && !u.flying
-            && !world.dead_units.contains(&u.tag)
-    }) {
-        let shooters: Vec<_> = world
+    for base in world.allies.values().filter(|u| ready_base(world, u)) {
+        let (mut shooters, mut melee): (Vec<_>, Vec<_>) = world
             .enemies
             .values()
             .filter(|u| {
-                alive(u)
-                    && enemy_visible(world, u)
+                ground_reach(world, data, u).is_some()
+                    && super::in_reach(u, &data.units[&u.kind], base)
+            })
+            .partition(|u| ground_range(u, &data.units[&u.kind]) > 2.);
+        if shooters.len() > 1 {
+            shooters.sort_unstable_by_key(|u| u.tag);
+            if let Some((time, _)) = crate::engagement::exposure(&shooters, &[base], data) {
+                deadlines.insert(base.tag, Deadline { time, front: None });
+            }
+            continue;
+        }
+        if melee.len() < 2
+            || !pressure.affects(&[base.tag])
+            || world.allies.values().any(|u| {
+                !crate::perception::worker(u)
+                    && alive(u)
+                    && u.progress >= 1.
+                    && !u.lifted()
                     && !world.dead_units.contains(&u.tag)
+                    && distance_sq(xy(base), xy(u)) <= MINERAL_RADIUS.powi(2)
                     && data
                         .units
                         .get(&u.kind)
-                        .is_some_and(|k| ground_range(u, k) > 2. && super::in_reach(u, k, base))
+                        .is_some_and(|k| ground_range(u, k) > 0.)
             })
-            .collect();
-        if shooters.len() > 1
-            && let Some((time, _)) = crate::engagement::exposure(&shooters, &[base], data)
         {
-            deadlines.insert(base.tag, time);
+            continue;
+        }
+        melee.sort_unstable_by_key(|u| u.tag);
+        if let Some((time, _)) = crate::engagement::exposure(&melee, &[base], data) {
+            let n = melee.len() as f64;
+            let front = melee
+                .iter()
+                .fold((0., 0.), |(x, y), u| (x + xy(u).0 / n, y + xy(u).1 / n));
+            deadlines.insert(
+                base.tag,
+                Deadline {
+                    time,
+                    front: Some(front),
+                },
+            );
         }
     }
     deadlines
 }
 
-/// Miners exposed to concentrated ranged fire can mineral-walk to the
+/// Miners exposed to concentrated fire can mineral-walk to the
 /// next base. Leave builders, gas workers and existing transfers alone.
 pub(super) fn refuge(
     world: &World,
     data: &UnitData,
     worker: &Unit,
     hit: bool,
-    deadlines: &BTreeMap<u64, f32>,
+    deadlines: &BTreeMap<u64, Deadline>,
 ) -> Option<u64> {
     let start = xy(worker);
     let direct = world.enemies.values().any(|u| {
@@ -336,11 +390,8 @@ pub(super) fn refuge(
         .filter(|u| {
             u.tag != hall.tag
                 && !deadlines.contains_key(&u.tag)
-                && matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-                && alive(u)
-                && u.progress >= 0.999
-                && !u.flying
-                && !world.dead_units.contains(&u.tag)
+                && ready_base(world, u)
+                && (direct || deadline.is_some_and(|t| t.exit(hall, xy(u))))
                 && safe(xy(u))
         })
         .flat_map(|u| {
@@ -359,10 +410,76 @@ pub(super) fn refuge(
                 || deadline.is_some_and(|t| {
                     data.units.get(&worker.kind).is_some_and(|k| {
                         k.movement_speed > 0.
-                            && f64::from(*t * k.movement_speed) <= distance_sq(start, xy(p)).sqrt()
+                            && f64::from(t.time * k.movement_speed)
+                                <= distance_sq(start, xy(p)).sqrt()
                     })
                 })
         })
+        .map(|p| p.tag)
+}
+
+/// A cliff can route a mineral walk past another line. Only interrupt
+/// our own gather when SC2 has taken the worker out of the original
+/// line in the opposite direction from the target. A lateral bend can
+/// increase the distance to the patch while still making progress.
+pub(super) fn settle(
+    world: &World,
+    data: &UnitData,
+    worker: &Unit,
+    target: u64,
+    origin: Point,
+) -> Option<u64> {
+    let start = xy(worker);
+    let goal = world.neutral.get(&target)?;
+    if !alive(worker)
+        || worker.lifted()
+        || world.dead_units.contains(&worker.tag)
+        || distance_sq(start, origin) <= MINERAL_RADIUS.powi(2)
+        || (start.0 - origin.0) * (xy(goal).0 - origin.0)
+            + (start.1 - origin.1) * (xy(goal).1 - origin.1)
+            >= 0.
+        || distance_sq(start, xy(goal)) <= LOCAL_WORKER_RADIUS.powi(2)
+    {
+        return None;
+    }
+    let hall = world
+        .allies
+        .values()
+        .filter(|b| {
+            ready_base(world, b)
+                && !world.in_defender_zone(b)
+                && distance_sq(start, xy(b)) <= MINERAL_RADIUS.powi(2)
+                && distance_sq(xy(goal), xy(b)) > MINERAL_RADIUS.powi(2)
+        })
+        .min_by(|a, b| super::by_distance(start, a, b))?;
+    // A clear town hall is insufficient when the worker is still being
+    // chased. Allow a second of closing distance before changing course.
+    let mut threats = Vec::new();
+    for enemy in world.enemies.values() {
+        let Some(r) = reach(world, data, worker, enemy) else {
+            continue;
+        };
+        let point = xy(enemy);
+        let closing = f64::from(data.units[&enemy.kind].movement_speed);
+        if distance_sq(start, point) <= (r + closing).powi(2)
+            || distance_sq(xy(hall), point) <= LOCAL_WORKER_RADIUS.powi(2)
+            || !clears(start, xy(hall), point, r)
+        {
+            return None;
+        }
+        threats.push((point, r));
+    }
+    world
+        .neutral
+        .values()
+        .filter(|p| {
+            minerals(world, p)
+                && distance_sq(xy(p), xy(hall)) <= MINERAL_RADIUS.powi(2)
+                && threats.iter().all(|&(point, r)| {
+                    clears(start, xy(p), point, r) && clears(xy(p), xy(hall), point, r)
+                })
+        })
+        .min_by(|a, b| super::by_distance(start, a, b))
         .map(|p| p.tag)
 }
 
@@ -443,6 +560,10 @@ mod tests {
         assert_eq!(escape_patch(&world, &data, &worker, &threat), None);
     }
 
+    fn deadlines(world: &World, data: &UnitData) -> BTreeMap<u64, Deadline> {
+        super::deadlines(world, data, &Default::default())
+    }
+
     #[test]
     fn early_exit_needs_a_short_lived_base_and_a_miner_with_a_clear_job() {
         let unit = |tag, kind, x| Unit {
@@ -500,7 +621,7 @@ mod tests {
             assert!(deadlines(&world, &data).is_empty());
             world.enemies.insert(7, unit(7, 48, 6.));
             let times = deadlines(&world, &data);
-            assert_eq!(times[&1], 4.);
+            assert_eq!(times[&1].time, 4.);
             assert_eq!(refuge(&world, &data, &miner, false, &times), Some(4));
             world.allies.get_mut(&1).unwrap().shield = 200.;
             assert_eq!(
@@ -621,5 +742,129 @@ mod tests {
                 Some(4)
             );
         }
+    }
+
+    #[test]
+    fn melee_needs_damage_an_unguarded_line_and_a_far_side_exit() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 40.,
+            progress: 1.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let mut w = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(59, UnitType::default());
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 1.,
+                weapons: vec![crate::world::Weapon {
+                    damage: 8.,
+                    attacks: 1,
+                    speed: 1.,
+                    target_type: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let mut hall = unit(1, 59, 10.);
+        hall.radius = 2.5;
+        w.allies.insert(1, hall);
+        w.enemies.insert(2, unit(2, 73, 6.5));
+        w.enemies.insert(3, unit(3, 73, 6.5));
+        let before = w.clone();
+        w.tick = 4;
+        w.allies.get_mut(&1).unwrap().health -= 8.;
+        let hit = crate::engagement::Pressure::between(&before, &w);
+        assert!(deadlines(&w, &data).is_empty());
+        let times = super::deadlines(&w, &data, &hit);
+        let hall = &w.allies[&1];
+        assert!(times[&1].exit(hall, (40., 0.)));
+        assert!(!times[&1].exit(hall, (10., 30.)));
+        assert!(!times[&1].exit(hall, (-20., 0.)));
+        w.allies.insert(4, unit(4, 73, 11.));
+        assert!(super::deadlines(&w, &data, &hit).is_empty());
+        w.allies.remove(&4);
+        w.enemies.remove(&3);
+        assert!(super::deadlines(&w, &data, &hit).is_empty());
+    }
+
+    #[test]
+    fn only_our_uninterrupted_escape_can_stop_at_another_line() {
+        let mut w = World::default();
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        w.allies.insert(1, unit(1, 59, 10.));
+        w.allies.insert(2, unit(2, 59, 40.));
+        for (tag, x) in [(3, 14.), (4, 36.)] {
+            w.neutral.insert(
+                tag,
+                Unit {
+                    mineral_contents: 900,
+                    ..unit(tag, 341, x)
+                },
+            );
+        }
+        let gather = Order {
+            ability: 3666,
+            target: 4,
+            ..Default::default()
+        };
+        w.allies.insert(
+            5,
+            Unit {
+                orders: vec![gather.clone()],
+                ..unit(5, 84, 12.)
+            },
+        );
+        let mut data = UnitData::default();
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 1.,
+                movement_speed: 4.,
+                ..Default::default()
+            },
+        );
+        let mut support = super::super::MineralSupport::line_defense();
+        let run = |s: &mut super::super::MineralSupport, w: &World| {
+            s.plan(w, &data, &[], &Default::default())
+        };
+        assert!(run(&mut support, &w).is_empty());
+        let mut departure = w.clone();
+        departure.allies.get_mut(&5).unwrap().x = -10.;
+        support.accepted(&departure, 3666, 5, 4);
+        // Passing the line while getting closer is not a detour.
+        assert!(run(&mut support, &w).is_empty());
+        // The patch is farther away after this bend, but part of the
+        // movement was toward it. Preserve the route.
+        assert_eq!(settle(&w, &data, &w.allies[&5], 4, (20., 15.)), None);
+        departure.allies.get_mut(&5).unwrap().x = 34.;
+        support.accepted(&departure, 3666, 5, 4);
+        w.enemies.insert(6, unit(6, 73, 20.));
+        assert!(run(&mut support, &w).is_empty());
+        w.allies.get_mut(&5).unwrap().x = 21.;
+        w.enemies.get_mut(&6).unwrap().x = 25.;
+        assert!(run(&mut support, &w).is_empty());
+        w.allies.get_mut(&5).unwrap().x = 12.;
+        w.enemies.clear();
+        let actions = run(&mut support, &w);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].order.target, 3);
+        w.allies.get_mut(&5).unwrap().orders.push(gather);
+        assert!(run(&mut support, &w).is_empty());
+        w.allies.get_mut(&5).unwrap().orders.pop();
+        assert!(run(&mut support, &w).is_empty());
     }
 }
