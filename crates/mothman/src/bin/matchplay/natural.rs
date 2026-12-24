@@ -101,7 +101,49 @@ pub struct Advice {
     pub awaiting_defense: bool,
 }
 
+/// A last mining base taking damage inside an active emplacement's reach
+/// needs a successor before the workers lose their drop-off point.
+pub fn under_siege(world: &World, before: &World, data: &mothman::world::UnitData) -> bool {
+    let Some(hall) = mothman::local::building::home_hall(world) else {
+        return false;
+    };
+    before
+        .allies
+        .get(&hall.tag)
+        .is_some_and(|old| old.health + old.shield > hall.health + hall.shield)
+        && world.enemies.values().any(|gun| {
+            !gun.hallucination
+                && !world.dead_units.contains(&gun.tag)
+                && mothman::perception::enemy_visible(world, gun)
+                && mothman::defense::fort::active(gun, data)
+                && mothman::defense::in_reach(gun, &data.units[&gun.kind], hall)
+        })
+}
+
 impl Planner {
+    pub fn replace(
+        &mut self,
+        world: &World,
+        frame: &super::macro_plan::Frame,
+        bank: Resources,
+    ) -> Action {
+        let Some(site) = &frame.natural else {
+            return Action::Wait;
+        };
+        if !self.waiting(
+            world,
+            site.ability(),
+            site.observed_pending(),
+            site.goal_already_complete(),
+        ) && bank.minerals >= site.price().minerals + frame.combat.price().minerals
+            && site.open_slots().next().is_some()
+        {
+            Action::Build
+        } else {
+            Action::Wait
+        }
+    }
+
     pub fn accepted(&mut self, builder: u64, tick: u32) {
         self.builder = Some(builder);
         self.retry_after = tick.saturating_add(CONFIRM_LOOPS);
@@ -216,6 +258,57 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_needs_damage_and_a_live_weapon_in_reach() {
+        use mothman::world::{Unit, UnitData, UnitType};
+        let mut data = UnitData::default();
+        data.units.insert(
+            66,
+            UnitType {
+                structure: true,
+                ground_range: 7.,
+                ..Default::default()
+            },
+        );
+        let mut before = World::default();
+        let hall = Unit {
+            tag: 1,
+            kind: 59,
+            health: 1000.,
+            shield: 900.,
+            radius: 2.5,
+            progress: 1.,
+            ..Default::default()
+        };
+        before.allies.insert(1, hall.clone());
+        let mut now = World::default();
+        now.allies.insert(1, hall);
+        now.enemies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 66,
+                x: 10.,
+                health: 150.,
+                powered: true,
+                radius: 1.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(!under_siege(&now, &before, &data));
+        now.allies.get_mut(&1).unwrap().shield -= 20.;
+        assert!(under_siege(&now, &before, &data));
+        now.enemies.get_mut(&2).unwrap().progress = 0.8;
+        assert!(!under_siege(&now, &before, &data));
+        now.enemies.get_mut(&2).unwrap().progress = 1.;
+        now.enemies.get_mut(&2).unwrap().powered = false;
+        assert!(!under_siege(&now, &before, &data));
+        now.enemies.get_mut(&2).unwrap().powered = true;
+        now.enemies.get_mut(&2).unwrap().x = 12.;
+        assert!(!under_siege(&now, &before, &data));
+    }
+
     #[test]
     fn save_only_inside_a_live_window_and_never_interrupt_defense_or_an_opening() {
         for mask in 0u8..32 {

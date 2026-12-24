@@ -95,7 +95,6 @@ pub struct Predictor {
     models: Models,
     contacts: OwmContactHistory,
     workers: EnemyWorkerHistory,
-    structures: EnemyStructureHistory,
     lines: Vec<(f32, f32)>,
     observed_race: Option<Race>,
 }
@@ -112,7 +111,6 @@ impl Predictor {
             models: Models::load()?,
             contacts: Default::default(),
             workers: Default::default(),
-            structures: Default::default(),
             lines: Vec::new(),
             observed_race: None,
         })
@@ -129,6 +127,7 @@ impl Predictor {
         frame: &Frame,
         bank: Resources,
         mut c: Census,
+        structures: &EnemyStructureHistory,
     ) -> Decision {
         if world.tick == 0 {
             self.lines = mothman::local::building::starting_resource_lines(world, data);
@@ -165,20 +164,13 @@ impl Predictor {
         }
         self.contacts.observe(world, data);
         let workers = self.workers.observe(world, data);
-        self.structures.observe(world, data);
-        let mut scouting = OwmScouting::from_histories(workers, &self.structures, &self.lines);
+        let mut scouting = OwmScouting::from_histories(workers, structures, &self.lines);
         let open = if frame.race == WorkerRace::Zerg {
             frame.workers.open_slots().count()
         } else {
             frame.combat.open_slots().count()
         };
-        scouting.observe_aggression(
-            &mut self.aggression,
-            world,
-            data,
-            &self.structures,
-            self.anchors,
-        );
+        scouting.observe_aggression(&mut self.aggression, world, data, structures, self.anchors);
         let opening = frame.opening.map(|o| Window {
             worker_cap: o.book.worker_cap,
             fallback_tick: o.book.fallback_tick,

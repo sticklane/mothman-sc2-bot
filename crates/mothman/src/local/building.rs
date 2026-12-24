@@ -144,7 +144,10 @@ impl FirstBuilding {
             return Ok(None);
         };
         let expansion = building.is_expansion();
-        if expansion && compare_routes && building.completed_count() >= 2 {
+        if expansion
+            && compare_routes
+            && (building.completed_count() >= 2 || exposed_home(world, data))
+        {
             return self.find_repeat_expansion(game, world, data, building, hall);
         }
         let route_expansion = expansion && compare_routes;
@@ -283,7 +286,7 @@ impl FirstBuilding {
         };
         let request = SiteRequest {
             sites: home_sites(hall, world),
-            half_width: 1.5,
+            footprint: Footprint::Production,
             builders: building.producer_tags().collect(),
             ability: building.ability(),
         };
@@ -311,7 +314,7 @@ impl FirstBuilding {
 
 pub(super) struct SiteRequest {
     pub sites: Vec<(f32, f32)>,
-    pub half_width: f32,
+    pub footprint: Footprint,
     pub builders: Vec<ProducerTag>,
     pub ability: u32,
 }
@@ -345,7 +348,7 @@ impl SiteRequest {
             return Ok(SiteChoice::Exposed(None));
         };
         let threats = ground_threats(world, data);
-        let foundation_radius = self.half_width.hypot(self.half_width);
+        let foundation_radius = self.footprint.radius();
         let affected = threats.iter().any(|threat| {
             sites.iter().any(|&site| {
                 threat.covers(site, site, foundation_radius)
@@ -358,7 +361,7 @@ impl SiteRequest {
         if !affected {
             return Ok(SiteChoice::Unthreatened);
         }
-        let sites = rank_sheltered_sites(&sites, &threats, foundation_radius);
+        let sites = rank_sheltered_sites(&sites, &threats, self.footprint);
         let mut builders: Vec<_> = self
             .builders
             .into_iter()
@@ -369,7 +372,7 @@ impl SiteRequest {
                 .total_cmp(&distance(first, &world.allies[&b.0]))
                 .then(a.0.cmp(&b.0))
         });
-        // Pick the preferred worker who can approach the most sheltered site.
+        // Pick a worker who can approach the highest ranked safe site.
         // SC2 placement checks are specific to the worker, so query one batch
         // for that worker and try their remaining centers in shelter order.
         let Some(builder) = sites.iter().find_map(|&site| {
@@ -522,7 +525,7 @@ fn safe_approach(worker: &Unit, site: (f32, f32), threats: &[GroundThreat]) -> b
 fn rank_sheltered_sites(
     points: &[(f32, f32)],
     threats: &[GroundThreat],
-    footprint_radius: f32,
+    footprint: Footprint,
 ) -> Vec<(f32, f32)> {
     let mut ranked: Vec<_> = points
         .iter()
@@ -530,13 +533,41 @@ fn rank_sheltered_sites(
         .filter_map(|(x, y)| {
             let clearance = threats
                 .iter()
-                .map(|t| (x - t.x).hypot(y - t.y) - (t.reach + footprint_radius))
+                .map(|t| (x - t.x).hypot(y - t.y) - (t.reach + footprint.radius()))
                 .fold(f32::INFINITY, f32::min);
             (clearance > 0.).then_some(((x, y), clearance))
         })
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Keep supply close to the hall once it is safe. A Pylon at the far
+    // edge of the grid may leave no room for a powered production site.
+    if matches!(footprint, Footprint::Production) {
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
     ranked.into_iter().map(|(point, _)| point).collect()
+}
+
+/// An unfinished emplacement can open fire before our foundation completes.
+/// Use the full home search radius here. SiteRequest checks individual footprints
+/// and builder routes only when we can afford the purchase.
+pub fn exposed_home(world: &World, data: &UnitData) -> bool {
+    world.enemies.values().any(|gun| {
+        let Some(k) = data.units.get(&gun.kind) else {
+            return false;
+        };
+        k.structure
+            && k.ground_range > 0.
+            && !gun.flying
+            && !gun.hallucination
+            && !world.dead_units.contains(&gun.tag)
+            && crate::perception::enemy_visible(world, gun)
+            && home_hall(world).is_some_and(|hall| {
+                (hall.x - gun.x).hypot(hall.y - gun.y)
+                    <= HOME_RADIUS as f32
+                        + Footprint::Production.radius()
+                        + gun.radius
+                        + k.ground_range
+            })
+    })
 }
 
 fn ground_threats(world: &World, data: &UnitData) -> Vec<GroundThreat> {
@@ -692,15 +723,30 @@ fn shortest_reachable(points: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)
 // Search the same home area for power, supply and production. Keep
 // resource lanes, add-on pads and one tile around the town hall clear.
 const HOME_RADIUS: i32 = 14;
+#[derive(Clone, Copy)]
 pub(super) enum Footprint {
     Supply,
     Production,
 }
 
+impl Footprint {
+    fn half_width(self) -> f32 {
+        match self {
+            Self::Supply => 1.,
+            Self::Production => 1.5,
+        }
+    }
+    fn radius(self) -> f32 {
+        let r = self.half_width();
+        r.hypot(r)
+    }
+}
+
 pub(super) fn home_grid(hall: &Unit, world: &World, footprint: Footprint) -> Vec<(f32, f32)> {
-    let (cx, cy, half) = match footprint {
-        Footprint::Supply => (hall.x.round(), hall.y.round(), 1.),
-        Footprint::Production => (hall.x, hall.y, 1.5),
+    let half = footprint.half_width();
+    let (cx, cy) = match footprint {
+        Footprint::Supply => (hall.x.round(), hall.y.round()),
+        Footprint::Production => (hall.x, hall.y),
     };
     let pads: Vec<_> = factory_pads(world).collect();
     let resources: Vec<_> = world
@@ -1119,12 +1165,76 @@ mod tests {
                 reach: 2.,
             },
         ];
-        let sites = [(6., 0.), (0., -10.), (5., 0.), (12., 6.), (0., 10.)];
+        let sites = [(7., 0.), (0., -10.), (5., 0.), (12., 6.), (0., 10.)];
         assert_eq!(
-            rank_sheltered_sites(&sites, &threats, 1.),
-            [(0., -10.), (0., 10.), (12., 6.), (6., 0.)]
+            rank_sheltered_sites(&sites, &threats, Footprint::Production),
+            [(0., -10.), (0., 10.), (12., 6.), (7., 0.)]
         );
-        assert_eq!(rank_sheltered_sites(&sites, &[], 1.), sites);
+        assert_eq!(
+            rank_sheltered_sites(&sites, &[], Footprint::Production),
+            sites
+        );
+    }
+
+    #[test]
+    fn safe_supply_retains_compact_home_order() {
+        let threat = GroundThreat {
+            x: 0.,
+            y: 0.,
+            reach: 4.,
+        };
+        assert_eq!(
+            rank_sheltered_sites(
+                &[(5., 0.), (6., 0.), (12., 0.)],
+                &[threat],
+                Footprint::Supply
+            ),
+            [(6., 0.), (12., 0.)]
+        );
+    }
+
+    #[test]
+    fn shelter_home_construction_against_nearby_static_weapons() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 59,
+                health: 100.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 66,
+                x: 10.,
+                health: 30.,
+                progress: 0.1,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            66,
+            UnitType {
+                structure: true,
+                ground_range: 7.,
+                ..Default::default()
+            },
+        );
+        assert!(exposed_home(&world, &data));
+        world.enemies.get_mut(&2).unwrap().x = 40.;
+        assert!(!exposed_home(&world, &data));
+        world.enemies.get_mut(&2).unwrap().x = 10.;
+        data.units.get_mut(&66).unwrap().structure = false;
+        assert!(!exposed_home(&world, &data));
+        data.units.get_mut(&66).unwrap().structure = true;
+        world.dead_units.push(2);
+        assert!(!exposed_home(&world, &data));
     }
 
     #[test]
@@ -1168,7 +1278,7 @@ mod tests {
             panic!("expected one live ground attacker");
         };
         let site = (17., 10.);
-        assert!(threat.covers(site, site, 1.5_f32.hypot(1.5)));
+        assert!(threat.covers(site, site, Footprint::Production.radius()));
         assert!(!threat.covers(site, site, 0.5));
         assert!(threat.covers((3., 10.), site, 0.5));
         assert!(!threat.covers((17., 3.), site, 0.5));

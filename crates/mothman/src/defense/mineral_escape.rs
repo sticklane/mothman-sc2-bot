@@ -382,7 +382,13 @@ pub(super) fn deadlines(
                     && super::in_reach(u, &data.units[&u.kind], base)
             })
             .partition(|u| ground_range(u, &data.units[&u.kind]) > 2.);
-        if shooters.len() > 1 {
+        // One stationary weapon can keep firing until the drop-off falls.
+        // The travel deadline still decides when an individual miner leaves.
+        if shooters.len() > 1
+            || shooters
+                .first()
+                .is_some_and(|gun| super::fort::active(gun, data))
+        {
             shooters.sort_unstable_by_key(|u| u.tag);
             if let Some((time, _)) = crate::engagement::exposure(&shooters, &[base], data) {
                 let mut early_exits = Vec::new();
@@ -827,6 +833,15 @@ mod tests {
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 48, 6.));
             assert!(deadlines(&world, &data).is_empty());
+            data.units.get_mut(&48).unwrap().structure = true;
+            let times = deadlines(&world, &data);
+            assert_eq!(times[&1].time, 8.);
+            assert_eq!(refuge(&world, &data, &miner, false, None, &times), None);
+            world.allies.get_mut(&1).unwrap().health = 30.;
+            let times = deadlines(&world, &data);
+            assert_eq!(refuge(&world, &data, &miner, false, None, &times), Some(4));
+            world.allies.get_mut(&1).unwrap().health = 40.;
+            data.units.get_mut(&48).unwrap().structure = false;
             world.enemies.insert(7, unit(7, 48, 6.));
             let times = deadlines(&world, &data);
             assert_eq!(times[&1].time, 4.);
@@ -844,7 +859,7 @@ mod tests {
                 None
             );
             // A sturdy base does not protect a miner against a lethal group.
-            // Builders and a lone attacker must not empty the line.
+            // Builders and a lone mobile attacker must not empty the line.
             for tag in 10..10 + MIN_EVACUATION_GROUP as u64 {
                 world.allies.insert(
                     tag,

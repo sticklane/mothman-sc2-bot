@@ -12,6 +12,7 @@ pub struct EnemyStructure {
     pub kind: u32,
     pub x: f32,
     pub y: f32,
+    pub radius: f32,
     pub progress: f32,
     pub first_seen_tick: u32,
     pub estimated_start_tick: Option<u32>,
@@ -43,6 +44,19 @@ impl EnemyStructureHistory {
     /// Records are ordered by tag. Inspect `visible` to distinguish current sightings.
     pub fn records(&self) -> impl ExactSizeIterator<Item = &EnemyStructure> + '_ {
         self.records.values()
+    }
+
+    /// Known static weapons still cover a build site when the builder retreats
+    /// into fog. A death or a fresh view of the empty tile clears the sighting.
+    pub fn under_fire(&self, data: &UnitData, site: &Unit) -> bool {
+        self.records().any(|gun| {
+            !gun.flying
+                && data.units.get(&gun.kind).is_some_and(|k| {
+                    k.ground_range > 0.
+                        && (gun.x - site.x).hypot(gun.y - site.y)
+                            <= k.ground_range + gun.radius + site.radius
+                })
+        })
     }
 
     /// Process one player observation. Use fresh history when beginning a match.
@@ -102,6 +116,7 @@ impl EnemyStructureHistory {
                     kind: unit.kind,
                     x: unit.x,
                     y: unit.y,
+                    radius: unit.radius,
                     progress,
                     first_seen_tick: old.map_or(world.tick, |old| old.first_seen_tick),
                     estimated_start_tick: old

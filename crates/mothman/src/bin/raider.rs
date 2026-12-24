@@ -152,6 +152,7 @@ fn is_front_defender(kind: u32) -> bool {
         kind,
         ORACLE
             | 60 // Pylon
+            | 66 // Photon Cannon
             | 1910 // Shield Battery
             | 98 // Spine Crawler
             | 137 // Burrowed Creep Tumor
@@ -235,8 +236,10 @@ impl Raid {
                     && (!front.iter().any(|w| !w.ally)
                         || front.iter().any(|w| {
                             !w.ally
-                                && (matches!(w.kind, 32 | 60 | 1910 | 98 | 137 | BURROWED_LURKER)
-                                    || w.tick.saturating_add(4) >= limit)
+                                && (matches!(
+                                    w.kind,
+                                    32 | 60 | 66 | 1910 | 98 | 137 | BURROWED_LURKER
+                                ) || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
                 || !self.waves.is_empty()
@@ -964,7 +967,7 @@ mod tests {
         raid.focus = false;
         raid.front.as_mut().unwrap()[2].ally = false;
         assert!(raid.validate(16, "Zerg").is_ok());
-        for kind in [23, 66, 35, 498, 500, 692] {
+        for kind in [23, 35, 498, 500, 692] {
             raid.front.as_mut().unwrap()[1].kind = kind;
             assert!(raid.validate(16, "Zerg").is_ok());
             raid.front.as_mut().unwrap()[1].ally = false;
@@ -1023,7 +1026,7 @@ mod tests {
         assert!(raid.validate(20, "Zerg").is_err());
         raid.advance = true;
         raid.withdraw = None;
-        for kind in [32, 60, 98, 137, 1910] {
+        for kind in [32, 60, 66, 98, 137, 1910] {
             raid.front.as_mut().unwrap()[2].kind = kind;
             raid.advance = true;
             assert!(raid.validate(20, "Zerg").is_err());

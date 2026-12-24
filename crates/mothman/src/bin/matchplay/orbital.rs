@@ -135,8 +135,16 @@ mod tests {
             );
         }
         let observed = |world: &World| {
-            let mut frame =
-                Frame::observe(world, &data, WorkerRace::Terran, false, false, 0).unwrap();
+            let mut frame = Frame::observe(
+                world,
+                &data,
+                WorkerRace::Terran,
+                false,
+                false,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
             frame.support =
                 super::super::super::support_tech::Plan::observe(world, &data, WorkerRace::Terran);
             frame

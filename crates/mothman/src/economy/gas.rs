@@ -32,6 +32,17 @@ pub struct GasProduction {
 
 impl GasProduction {
     pub fn observe(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
+        Self::observe_sites(world, data, race, |_| true)
+    }
+
+    /// Filter before choosing a geyser per builder so another safe geyser
+    /// at the same base can still receive the purchase.
+    pub fn observe_sites(
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        eligible: impl Fn(&Unit) -> bool,
+    ) -> Option<Self> {
         let (kind, rich, worker, halls): (u32, u32, u32, &[u32]) = match race {
             WorkerRace::Terran => (20, 1943, 45, &[18, 130, 132]),
             WorkerRace::Protoss => (61, 1994, 84, &[59]),
@@ -128,7 +139,8 @@ impl GasProduction {
                 }
                 let base = nearest_base(geyser, &bases)?;
                 let distance = distance_sq(geyser, base);
-                (distance <= MINERAL_RADIUS.powi(2)).then_some((geyser, base, distance))
+                (distance <= MINERAL_RADIUS.powi(2) && eligible(geyser))
+                    .then_some((geyser, base, distance))
             })
             .collect();
 
@@ -422,6 +434,43 @@ mod tests {
             let plan = GasProduction::observe(&world, &data, race).unwrap();
             assert_eq!(plan.open_slots().count(), 0);
         }
+    }
+
+    #[test]
+    fn gas_avoids_a_known_weapon_until_its_death() {
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 59, 10., 10.));
+        world.allies.insert(2, unit(2, 84, 11., 10.));
+        world.neutral.insert(10, geyser(10, 342, 16., 10.));
+        world.neutral.insert(11, geyser(11, 342, 3., 10.));
+        let mut data = catalog();
+        data.units.insert(
+            66,
+            UnitType {
+                structure: true,
+                ground_range: 7.,
+                ..Default::default()
+            },
+        );
+        let mut gun = unit(3, 66, 24., 10.);
+        gun.radius = 1.;
+        world.enemies.insert(3, gun);
+        let mut history = crate::owm::EnemyStructureHistory::default();
+        let mut sites = |w: &World| {
+            history.observe(w, &data);
+            GasProduction::observe_sites(w, &data, WorkerRace::Protoss, |site| {
+                !history.under_fire(&data, site)
+            })
+            .unwrap()
+            .geysers
+        };
+        assert_eq!(sites(&world), [11]);
+        world.tick += 4;
+        world.enemies.clear();
+        assert_eq!(sites(&world), [11]);
+        world.tick += 4;
+        world.dead_units.push(3);
+        assert_eq!(sites(&world), [10]);
     }
 
     #[test]

@@ -286,6 +286,7 @@ pub fn play(
     operations.guard_step = guard_step;
     operations.escort_battery = escort_battery;
     let trace_strategy = shadow_models || reinforce_models || (neural && study_start.is_some());
+    let mut structures = mothman::owm::EnemyStructureHistory::default();
     let mut observer = (trace_strategy || neural)
         .then(|| strategy::Predictor::load(&map.start_locations, trace_strategy, reinforce_models))
         .transpose()?;
@@ -394,16 +395,24 @@ pub fn play(
         if macro_gas {
             mining.observe_gas(&world, race);
         }
+        structures.observe(&world, &data);
         let occupancy = mining.gas_occupancy(&world);
-        let mut frame =
-            macro_plan::Frame::observe(&world, &data, race, macro_gas, expand, occupancy.hidden)?;
+        let mut frame = macro_plan::Frame::observe(
+            &world,
+            &data,
+            race,
+            macro_gas,
+            expand,
+            occupancy.hidden,
+            &structures,
+        )?;
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
         }
         if rush.is_some() {
             operations.set_wave(rush_commit.map(|goal| goal.wave(&frame.combat)));
         }
-        frame.shelter = shelter;
+        frame.shelter |= shelter;
         frame.pair_supply = pair_supply && battery_order.is_some() && first_pair.len() < 2;
         if natural_battery && let Some(trace) = study.as_mut() {
             trace.production(&world, &frame);
@@ -552,7 +561,7 @@ pub fn play(
             let census = strategy::census(&world, &data, &frame, occupancy.hidden);
             let bank = ledger.available();
             let inference = if let Some(observer) = &mut observer {
-                let decision = observer.snapshot(&world, &data, &frame, bank, census);
+                let decision = observer.snapshot(&world, &data, &frame, bank, census, &structures);
                 frame.prefer_army = decision.prefer_army;
                 strategy_rows.extend(decision.row);
                 Some((decision.inference, decision.mineral_rate))
@@ -564,7 +573,15 @@ pub fn play(
             } else {
                 None
             };
-            if expand && rush_commit.is_none() {
+            if expand
+                && frame.shelter
+                && census.bases == 1
+                && previous
+                    .as_deref()
+                    .is_some_and(|w| natural::under_siege(&world, w, &data))
+            {
+                planner.replace(&world, &frame, bank)
+            } else if expand && rush_commit.is_none() {
                 planner.observe(
                     &world,
                     census,

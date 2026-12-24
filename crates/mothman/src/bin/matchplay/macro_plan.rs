@@ -113,6 +113,7 @@ impl Frame {
         use_gas: bool,
         expand: bool,
         hidden: u32,
+        structures: &mothman::owm::EnemyStructureHistory,
     ) -> Result<Self, &'static str> {
         let workers =
             WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
@@ -150,8 +151,10 @@ impl Frame {
             .filter(|u| u.kind == building.kind() && u.health > 0. && u.progress >= 1.)
             .count() as u32;
         let (gas, research, advanced) = if use_gas {
-            let gas =
-                GasProduction::observe(world, data, race).ok_or("missing gas structure data")?;
+            let gas = GasProduction::observe_sites(world, data, race, |site| {
+                !structures.under_fire(data, site)
+            })
+            .ok_or("missing gas structure data")?;
             let research = match race {
                 WorkerRace::Terran => None,
                 WorkerRace::Zerg => Some(OpeningBuilding::RoachWarren),
@@ -195,7 +198,7 @@ impl Frame {
             pair_budget: false,
             orbital_pending: false,
             battery: None,
-            shelter: false,
+            shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
             rush: None,

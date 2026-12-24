@@ -144,7 +144,7 @@ impl FirstSupply {
         };
         let request = SiteRequest {
             sites: home_sites(hall, world),
-            half_width: 1.,
+            footprint: super::building::Footprint::Supply,
             builders: supply.producer_tags().collect(),
             ability: supply.ability(),
         };

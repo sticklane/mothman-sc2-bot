@@ -270,6 +270,19 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
 
+## Does production recover after a cannon rush?
+
+In AI Arena game 5231325, the bot saw a Cannon foundation at loop 1824. After losing its first Gateway it tried the same tile twice under fire. Run the Protoss rush opening with a current raider build that supports enemy Photon Cannons.
+
+```bash
+python3 -B tools/eval-loop/cannon_contact.py "$live" "$raider" "$trial/base" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/cannon_contact.py "$candidate" "$raider" "$trial/new" --arena-dir "$arena" --shadow "$live" --jobs 3
+```
+
+Use `--review` to rescore existing evidence. The guest spawns completed buildings and has a passive Zerg home base. The `site` Cannons appear near their completion times. The `early` variant gives the first Cannon its full weapon at first sight. Compare with `flank`, a single Cannon and an unarmed Pylon control. SC2 can move a spawn off an occupied tile. Check the actual Cannon coordinates, opening placements and first changed query or order before comparing results.
+
+Count unfinished losses separately from completed buildings destroyed. A later Zealot could come from another surviving Gateway. Check completion of a fresh Gateway and the surviving Nexus health as well. Add `--limit 7392` to check worker assignments after the main falls. Stopping replacement orders alone can leave production permanently idle.
+
 ## Can we keep attacking while the expansion survives a second raid?
 
 Game 5228135 put six Reapers at our expansion while our Reaper was across the map. This drill adds a synthetic second wave at loop 600. Seven SCVs start mining at the natural. A Reaper and three Marines attack a passive Hatchery while six Marines arrive to defend at home.
