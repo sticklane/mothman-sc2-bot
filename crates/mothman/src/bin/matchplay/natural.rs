@@ -60,6 +60,37 @@ pub fn release_claim(
 // Leave up to one mineral worker per patch on a standard line to train
 // while the next base is being built. The natural keeps its original gate.
 const MINERAL_LINE_HEADROOM: u32 = 8;
+
+// Keep the opening and rush caps intact. The paired expansion drills
+// support this rollout for SCVs. Probes lost trades, Drones competed for Larva.
+pub(super) fn prepare_workers(world: &World, frame: &mut super::macro_plan::Frame) {
+    if frame.race == mothman::economy::WorkerRace::Terran
+        && let Some(hall) = &frame.natural
+        && hall.completed_count() >= 2
+        && hall.observed_pending()
+    {
+        frame.workers_wanted += incoming_jobs(world, hall.kind());
+    }
+}
+
+// Release the same headroom gradually while a later base is built.
+fn incoming_jobs(world: &World, kind: u32) -> u32 {
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.kind == kind
+                && (0.0..1.0).contains(&u.progress)
+                && u.health > 0.
+                && !u.flying
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+        })
+        .map(|hall| (MINERAL_LINE_HEADROOM as f32 * hall.progress) as u32)
+        .max()
+        .unwrap_or(0)
+}
+
 const CONFIRM_LOOPS: u32 = 24;
 // If a builder is killed en route, avoid feeding the same unseen threat.
 const LOST_BUILDER_LOOPS: u32 = 224;
@@ -586,5 +617,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prepare_only_for_the_furthest_live_foundation() {
+        let mut world = World::default();
+        for (tag, progress) in [(1, 1.), (2, 0.5), (3, 0.25)] {
+            world.allies.insert(
+                tag,
+                mothman::world::Unit {
+                    tag,
+                    kind: 59,
+                    health: 100.,
+                    progress,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(incoming_jobs(&world, 59), 4);
+        assert_eq!(incoming_jobs(&world, 18), 0);
+        world.dead_units.push(2);
+        assert_eq!(incoming_jobs(&world, 59), 2);
+        world.allies.get_mut(&3).unwrap().progress = 1.;
+        assert_eq!(incoming_jobs(&world, 59), 0);
     }
 }

@@ -413,6 +413,8 @@ pub fn play(
         }
         if rush.is_some() {
             operations.set_wave(rush_commit.map(|goal| goal.wave(&frame.combat)));
+        } else {
+            natural::prepare_workers(&world, &mut frame);
         }
         frame.shelter |= shelter;
         frame.pair_supply = pair_supply && battery_order.is_some() && first_pair.len() < 2;

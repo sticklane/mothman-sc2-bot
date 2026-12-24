@@ -4442,3 +4442,54 @@ python3 -B tools/eval-loop/natural_defense.py "$OUT" --score-report "$OUT/result
 ```
 
 The drill starts with 17 attackers and six defenders observed at loop 15120. Four additional defender positions are estimates. Two Tanks start sieged in positions observed at 15360. The controls move only the defenders or remove only the Tanks. The dummy uses its own orders. Starting health and weapon cooldowns use arena defaults. Sentries and High Templars start with 75 energy. Check `evidence.json` for the reconstruction. Compare accepted spell orders, actual damage and objective survival separately. The optional summary score assigns 50 points for keeping the Nexus, 20 for keeping the Warp Gate, 20 for the fraction of defender value retained and 10 for the fraction of attacking value removed. These weights express a preference for saving the base. They have no Elo calibration.
+
+## Find and replay economic slowdowns
+
+Use the packed HTML from the local matchup lab. Regenerate that snapshot when its
+replay inventory changes. Keep results outside the repository. The input is
+read as data. The study does not execute any scripts from the report.
+
+```bash
+A="$HOME/sc2-local-arena"
+LAB="$A/matchup-lab"
+OUT="$A/eval-loop/runtime/checks/growth-$(date +%s)"
+export PYTHONPATH="$A/pylibs:tools:tools/eval-loop"
+python3 -B tools/eval-loop/growth_study.py "$LAB/report.html" "$OUT" --train
+python3 -B tools/eval-loop/growth_practice.py "$OUT/windows.json" "$OUT/base" --arena "$A" --binary "$BASELINE"
+python3 -B tools/eval-loop/growth_practice.py "$OUT/windows.json" "$OUT/test" --arena "$A" --binary "$CANDIDATE" --baseline "$OUT/base"
+python3 -B tools/eval-loop/growth_report.py "$LAB/report.html" "$OUT" --pair "Worker production" "$OUT/test"
+```
+
+Set BASELINE and CANDIDATE to frozen matchplay executables before running the
+drills. Both arms use the same map, race pair, source game ID as seed, built-in
+difficulty and eight-minute cutoff. The opponent selects its own build. These
+are transfer tests, not recreations of the source games. Use separate directories
+and add `--rank 2` to both calls for the next distinct training replay per
+matchup. Missing matchups have no further qualifying example. To resume an
+interrupted arm use `--resume` with the original executable. To rescore existing
+captures omit `--binary`. The companion growth.html belongs beside report.html.
+
+Each window begins at minute 3 through 6 with at least two completed bases.
+Compare changes over the following minute. Match by matchup, opponent opening,
+clock, number of finished bases and whether any workers have been killed.
+Use the latest year with four distinct pro games, ranking up to twelve by
+initial active workers, supply and army value. Distances give one worker the
+weight of two supply or 100 army value. Record the pro IDs, sides and patches.
+These nearest examples can still be far apart and builds differ between
+tournaments and Arena. Do not copy pro timings into the planner.
+
+A slow window falls below the pro lower quartile for active worker change
+plus workers killed by the opponent. This proxy includes workers consumed by
+buildings and changes in active jobs. Check actual worker orders, mineral jobs,
+gas jobs, completed foundations, worker losses, unpriced losses, supply,
+available army and known trades before promotion. Lower bank alone proves
+nothing. The first macro difference compares accepted ability IDs and times.
+Inspect targets in the captured commands for placement changes.
+
+The optional offline learner uses PyTorch. Group both sides and all windows
+of each ladder replay together. Hold out one fifth of games within each of
+two groups, those with an external Rust standard example and the remainder.
+A fresh snapshot can change membership. Compare methods on the same frozen
+manifest. Keep the retrospective opening label and post-window state out of
+features. Compare per-game Brier scores against the overall frequency and
+the training rate by race, profile group and minute. No weights are installed.
