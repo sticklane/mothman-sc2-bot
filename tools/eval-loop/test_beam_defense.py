@@ -1,6 +1,6 @@
 import unittest
 
-from beam_defense import CASES, scenario, support_outcome
+from beam_defense import CASES, reload_steps, scenario, support_outcome
 from native_duel import validate_front_evidence
 
 
@@ -25,6 +25,14 @@ class BeamDefense(unittest.TestCase):
                     )
         self.assertEqual(scenario("forward", False)["front"][0]["kind"], 74)
         self.assertEqual(len(scenario("drones", False)["front"]), 1)
+
+    def test_change_squad_size_without_changing_the_raid(self):
+        for flank in (False, True):
+            for case, size in (("trio", 3), ("patrol", 4), ("reinforced", 5)):
+                spec = scenario(case, flank)
+                self.assertEqual(spec["front"][0]["count"], size)
+                spec["front"][0]["count"] = 4
+                self.assertEqual(spec, scenario("patrol", flank))
 
     def test_follow_original_squad_across_simultaneous_orders(self):
         sent = {"tags": [1, 2, 9], "point": [1, 5], "ability": 23, "code": 1}
@@ -62,6 +70,37 @@ class BeamDefense(unittest.TestCase):
         self.assertEqual(result["first_crossing"], 172)
         self.assertEqual(result["crossed_midfield"], 2)
         self.assertEqual(result["crossed_without_home_order"], 1)
+
+    def test_reload_displacement_stops_at_next_shot_or_lost_vision(self):
+        move = {"code": 1, "tags": [1, 2], "ability": 16, "point": [3, 0]}
+
+        def frame(tick, x, cooldown, visible, *commands):
+            units = [[1, False, 48, x, 0, 23, cooldown, None]]
+            if visible:
+                units.append([5, True, 495, -4, 0, 160, 0, None])
+            return {"tick": tick, "units": units, "commands": commands}
+
+        events = reload_steps(
+            [
+                frame(100, 0, 0, True, move),
+                frame(104, 0, 10, True, move),
+                frame(108, 0.25, 6, True, move | {"code": 2}),
+                frame(112, 0.5, 2, True),
+                frame(116, 0.5, 12, True),
+                frame(120, 1, 8, True, move),
+                frame(124, 2, 4, False),
+                frame(128, 3, 11, True),
+            ],
+            {1},
+            5,
+        )
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["requested"], 3)
+        self.assertEqual(events[0]["distance_moved"], 0.5)
+        self.assertEqual(events[0]["next_cooldown_rise"], 116)
+        self.assertEqual(events[0]["range_after"], 4.5)
+        self.assertIsNone(events[1]["next_cooldown_rise"])
+        self.assertIsNone(events[1]["distance_moved"])
 
     def test_toggle_without_observed_buff_cannot_pass(self):
         front = scenario("forward", False)["front"]

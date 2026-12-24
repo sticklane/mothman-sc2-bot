@@ -993,12 +993,21 @@ python3 -B tools/eval-loop/native_standings.py --summary "$SUMMARY" \
 ### Measure movement between shots
 
 During a reload, a ground shooter holding a position can step away
-from the nearest armed mobile opponent before taking damage. It needs
+from an armed ground opponent before taking damage. It needs
 longer range, enough speed to keep pace and enough room to move at
 least its radius without losing the next shot. A short move already
 in progress gets the remainder of the reload before the next attack.
 If nearby weapons can finish the target before the shooter falls,
 the shooter holds its position.
+
+A wounded shooter can also give ground to a faster enemy or aircraft
+when a healthier combat unit is in range to cover it. The shooter must
+outrange the threat and currently be within its reach. Check the direct
+escape and then adjacent angles. Aim just outside the enemy weapon
+circle, leaving a half-radius margin where possible. The step must fit
+within the existing short movement limit. A unit can delay its next shot
+during this maneuver. Health and shields show current wounds, but they
+do not identify who fired the last shot. SC2 handles moving blockers.
 
 An automatic attack in SC2 can leave two observed orders even when
 the bot sent no queue. The runtime records accepted appends per unit
@@ -1017,7 +1026,7 @@ movement and safety checks in control.
 The movement stays within weapon range of the observed target position.
 It must clear terrain, structures and known hazards without ending
 deeper in another enemy's range. It costs a regular order. Rattle checks
-the range, speed, commitment and reload decision in `can_kite`. Rust
+the range, speed, cover, commitment and reload decision in `can_kite`. Rust
 tests cover nearby support, target continuity, pathing and crossfire.
 Use the drills below to measure how those decisions play out in SC2.
 
@@ -1203,6 +1212,15 @@ loop and charged events together. Move counts cover workers with an
 observed order target before the attack. A worker assigned to a patch
 can still be on the way back to it. Compare several starts because
 the multiplayer seed varies.
+
+Run `patrol --rush` to keep four Marines near the mineral line during
+the raid. Change `patrol` to `trio` or `reinforced` for three or five
+Marines at the same location. Repeat with `--flank`. In `reload_steps`,
+compare requested distance to the observed displacement from the order
+to the next cooldown rise. A later move, disappearance or end of the drill can cut
+the observation short. A missing rise gives no evidence of a shot. The
+range fields measure center-to-center distance to the visible Oracle.
+Cooldown rises alone cannot identify the target or confirm damage.
 
 The support report tracks the original squad by tag. It records accepted
 attack orders within 14.5 tiles of home, the first observed local weapon

@@ -139,7 +139,7 @@ pub fn can_intercept(group: &[&Unit], raid: &[&Unit], data: &UnitData) -> bool {
     clear < loss
 }
 
-fn focused_fire(
+pub(crate) fn focused_fire(
     shooters: &[&Unit],
     targets: &[&Unit],
     data: &UnitData,

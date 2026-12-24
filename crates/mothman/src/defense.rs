@@ -1452,6 +1452,89 @@ mod assault_tests {
         }
     }
 
+    fn covered_pair() -> (World, UnitData) {
+        let (mut world, mut data) = reloading_pair();
+        world.enemies.remove(&4);
+        let foe = world.enemies.get_mut(&3).unwrap();
+        foe.x = 8.;
+        foe.flying = true;
+        foe.radius = 0.75;
+        let actor = world.allies.get_mut(&1).unwrap();
+        actor.health_max = 45.;
+        actor.health = 23.;
+        actor.radius = 0.375;
+        actor.cooldown = 10.;
+        let ally = world.allies.get_mut(&2).unwrap();
+        ally.progress = 1.;
+        ally.x = 4.;
+        ally.y = 5.;
+        ally.radius = 0.375;
+        let gun = data.units.get_mut(&48).unwrap();
+        gun.air_range = 5.;
+        gun.movement_speed = 2.25;
+        let foe = data.units.get_mut(&74).unwrap();
+        foe.ground_range = 4.;
+        foe.movement_speed = 4.;
+        (world, data)
+    }
+
+    #[test]
+    fn wounded_ground_shooter_can_clear_a_faster_air_or_ground_threat() {
+        let (mut w, mut d) = covered_pair();
+        for flying in [true, false] {
+            w.enemies.get_mut(&3).unwrap().flying = flying;
+            let orders = plan(&w, &d, &terrain(true), &[1]);
+            assert_eq!(orders.len(), 1);
+            let step = &orders[0];
+            assert_eq!((step.order.ability, step.intent), (MOVE, Intent::Routine));
+            let (x, y) = step.order.point.unwrap();
+            let gap = (x - 8.).hypot(y - 4.);
+            assert!(gap > 5.125 && gap <= 6.125);
+            assert!(plan(&w, &d, &terrain(false), &[1]).is_empty());
+        }
+        // The air weapon, not the ground weapon, bounds this move.
+        w.enemies.get_mut(&3).unwrap().flying = true;
+        d.units.get_mut(&48).unwrap().air_range = 4.;
+        assert!(plan(&w, &d, &terrain(true), &[1]).is_empty());
+    }
+
+    #[test]
+    fn relief_requires_a_real_range_advantage_and_available_support() {
+        let (mut w, d) = covered_pair();
+        let moves = |w: &World| plan(w, &d, &terrain(true), &[1]);
+        w.allies.get_mut(&1).unwrap().health = 45.;
+        assert!(moves(&w).is_empty());
+        w.allies.get_mut(&1).unwrap().health = 23.;
+        w.allies.get_mut(&2).unwrap().health = 22.;
+        assert!(moves(&w).is_empty());
+        w.allies.get_mut(&2).unwrap().health = 45.;
+        w.allies.get_mut(&2).unwrap().x = 0.;
+        assert!(moves(&w).is_empty());
+        w.allies.get_mut(&2).unwrap().x = 4.;
+        w.enemies.get_mut(&3).unwrap().x = 9.5;
+        assert!(moves(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().x = 8.;
+        assert_eq!(moves(&w).len(), 1);
+        w.allies.get_mut(&1).unwrap().orders[0].target = 8;
+        assert!(moves(&w).is_empty());
+    }
+
+    #[test]
+    fn a_blocked_straight_step_uses_an_open_side_or_holds() {
+        let (mut w, d) = covered_pair();
+        let blocker = w.allies.get_mut(&2).unwrap();
+        blocker.x = 3.;
+        blocker.y = 4.;
+        let step = plan(&w, &d, &terrain(true), &[1]);
+        let (x, y) = step[0].order.point.unwrap();
+        assert_ne!(y, 4.);
+        assert!((x - 3.).hypot(y - 4.) > 0.75);
+        assert!((x - 8.).hypot(y - 4.) > 5.125);
+        // No single step can leave the opponent's range this deep.
+        w.enemies.get_mut(&3).unwrap().x = 5.;
+        assert!(plan(&w, &d, &terrain(true), &[1]).is_empty());
+    }
+
     #[test]
     fn nearby_support_can_finish_the_target_before_the_wounded_shooter_falls() {
         let (mut w, mut d) = reloading_pair();

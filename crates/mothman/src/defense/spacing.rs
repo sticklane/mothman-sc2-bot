@@ -1,8 +1,14 @@
-//! Use a range advantage while a ground weapon reloads.
+//! Use a range advantage while a ground unit reloads.
 use super::*;
 
-pub fn can_kite(longer_reach: bool, keeps_pace: bool, busy: bool, reloading: bool) -> bool {
-    reloading && !busy && longer_reach && keeps_pace
+pub fn can_kite(
+    longer_reach: bool,
+    keeps_pace: bool,
+    covered: bool,
+    busy: bool,
+    reloading: bool,
+) -> bool {
+    reloading && !busy && longer_reach && (keeps_pace || covered)
 }
 
 /// A local auto-attack can leave its point order behind it. Only allow the
@@ -36,15 +42,16 @@ pub(super) fn kite(
     hazards: &[Hazard],
 ) -> Option<Proposal> {
     let kind = &data.units[&unit.kind];
-    if unit.flying || kind.movement_speed <= 0. || kind.ground_range <= 0. {
+    if unit.flying || kind.movement_speed <= 0. || kind.ground_range.max(kind.air_range) <= 0. {
         return None;
     }
+    let wounded = unit.health + unit.shield < unit.health_max + unit.shield_max;
     let start = xy(unit);
     let target = enemies
         .iter()
         .copied()
         .filter(|e| {
-            !e.flying
+            (!e.flying || wounded)
                 && targetable(e)
                 && e.health > 0.
                 && !crate::perception::worker(e)
@@ -52,7 +59,7 @@ pub(super) fn kite(
                 && data
                     .units
                     .get(&e.kind)
-                    .is_some_and(|foe| foe.ground_range > 0. && !foe.structure)
+                    .is_some_and(|foe| ground_range(e, foe) > 0. && !foe.structure)
         })
         .min_by(|a, b| by_distance(start, a, b))?;
     let foe = &data.units[&target.kind];
@@ -60,9 +67,32 @@ pub(super) fn kite(
         .orders
         .first()
         .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag);
+    let range = weapon_range(kind, target);
+    let incoming = ground_range(target, foe);
+    let keeps_pace = !target.flying && kind.movement_speed >= foe.movement_speed;
+    let exposed = in_reach(target, foe, unit);
+    if !keeps_pace && (!wounded || !exposed) {
+        return None;
+    }
+    let mut support = frame.query_radius(
+        Units::Allies,
+        target.x,
+        target.y,
+        range + target.radius + frame.max_ally_radius,
+    );
+    support.retain(|a| covers(a, target, data));
+    let covered = wounded
+        && exposed
+        && support.iter().any(|a| {
+            a.tag != unit.tag
+                && a.progress >= 1.
+                && !data.units[&a.kind].structure
+                && a.health + a.shield > unit.health + unit.shield
+        });
     if !can_kite(
-        kind.ground_range > foe.ground_range,
-        kind.movement_speed >= foe.movement_speed,
+        range > incoming,
+        keeps_pace,
+        covered,
         busy,
         unit.cooldown > READY_COOLDOWN,
     ) {
@@ -71,61 +101,113 @@ pub(super) fn kite(
 
     // SC2 reports speed per normal game second, which contains 16 loops.
     // Keep the current target in range even if it stops advancing.
-    let reach = f64::from(kind.ground_range + unit.radius + target.radius);
+    let reach = f64::from(range + unit.radius + target.radius);
     let separation = distance_sq(start, xy(target)).sqrt();
-    if finish_first(frame, data, unit, target, enemies) == Some(true) {
+    if finish_first(&support, data, unit, target, enemies) == Some(true) {
         return None;
     }
-    let margin = reach - separation;
-    let travel = f64::from(kind.movement_speed * unit.cooldown / 16.);
-    let stride = margin.min(travel).min(2. * STRIDE);
-    if stride <= 0. || stride < f64::from(unit.radius) {
-        return None;
-    }
-    let dest = step(start, direction(xy(target), start), stride);
-    if !map.walkable(start, dest)
-        || !clear_footprint(frame.world, data, dest)
-        || !opens_hazards(start, dest, unit, hazards)
-        || enemies.iter().any(|e| {
-            data.units.get(&e.kind).is_some_and(|k| {
-                k.ground_range > 0.
-                    && distance_sq(dest, xy(e))
-                        < distance_sq(start, xy(e))
-                            .min(f64::from(k.ground_range + e.radius + unit.radius).powi(2))
+    let angle = direction(xy(target), start);
+    let valid = |dest| {
+        map.walkable(start, dest)
+            && clear_footprint(frame.world, data, dest)
+            && opens_hazards(start, dest, unit, hazards)
+            && !enemies.iter().any(|e| {
+                data.units.get(&e.kind).is_some_and(|k| {
+                    let reach = ground_range(e, k);
+                    reach > 0.
+                        && distance_sq(dest, xy(e))
+                            < distance_sq(start, xy(e))
+                                .min(f64::from(reach + e.radius + unit.radius).powi(2))
+                })
             })
-        })
-    {
-        return None;
-    }
+    };
+    let dest = if keeps_pace {
+        let travel = f64::from(kind.movement_speed * unit.cooldown / 16.);
+        let stride = (reach - separation).min(travel).min(2. * STRIDE);
+        if stride <= 0. || stride < f64::from(unit.radius) {
+            return None;
+        }
+        let dest = step(start, angle, stride);
+        valid(dest).then_some(dest)?
+    } else {
+        let danger = f64::from(incoming + unit.radius + target.radius);
+        relief_steps(frame, unit, target, danger, reach).find(|&p| valid(p))?
+    };
     let mut order = move_proposal(vec![unit.tag], dest);
     order.intent = Intent::Routine;
     Some(order)
 }
 
+// A faster pursuer can catch the shooter again. Only try one short
+// step beyond its current fire, with a healthier ally covering the exit.
+// Intersect each ray with the desired range circle, nearest to straight
+// back first. SC2 steers around teammates. Keep their centers clear and
+// leave room for both footprints at the destination.
+fn relief_steps(
+    frame: &FramePerception<'_>,
+    unit: &Unit,
+    target: &Unit,
+    danger: f64,
+    reach: f64,
+) -> impl Iterator<Item = Point> {
+    let start = xy(unit);
+    let center = xy(target);
+    let angle = direction(center, start);
+    let separation = distance_sq(start, center).sqrt();
+    let radius = f64::from(unit.radius);
+    let edge = (danger + radius / 2.).min(reach);
+    let nearby = frame.query_radius(
+        Units::Allies,
+        unit.x,
+        unit.y,
+        STRIDE as f32 + unit.radius + frame.max_ally_radius,
+    );
+    [0, 1, -1, 2, -2, 3, -3, 4, -4]
+        .into_iter()
+        .map(move |offset| {
+            let turn = f64::from(offset) * FRAC_PI_8;
+            let stride =
+                (edge * edge - (separation * turn.sin()).powi(2)).sqrt() - separation * turn.cos();
+            step(start, angle + turn, STRIDE.min(stride))
+        })
+        .filter(move |&point| {
+            distance_sq(point, center) > danger.powi(2)
+                && distance_sq(point, start) > radius.powi(2)
+                && nearby.iter().all(|a| {
+                    a.tag == unit.tag
+                        || a.flying
+                        || (distance_sq(point, xy(a)) > f64::from(a.radius + unit.radius).powi(2)
+                            && crate::perception::clears(start, point, xy(a), f64::from(a.radius)))
+                })
+        })
+}
+
+fn covers(a: &Unit, b: &Unit, data: &UnitData) -> bool {
+    a.health > 0.
+        && !a.hallucination
+        && !a.lifted()
+        && data.units.get(&a.kind).is_some_and(|k| in_reach(a, k, b))
+}
+
 // Compare sustained fire in this local fight. Unknown weapons leave the
 // decision to the range and movement checks. An order is no guarantee of a hit.
 fn finish_first(
-    frame: &FramePerception<'_>,
+    support: &[&Unit],
     data: &UnitData,
     unit: &Unit,
     target: &Unit,
     enemies: &[&Unit],
 ) -> Option<bool> {
-    let radius = data.units[&unit.kind].ground_range + target.radius + frame.max_ally_radius;
-    let covers = |a: &Unit, b: &Unit| {
-        a.health > 0.
-            && !a.hallucination
-            && !a.lifted()
-            && data.units.get(&a.kind).is_some_and(|k| in_reach(a, k, b))
-    };
-    let mut support = frame.query_radius(Units::Allies, target.x, target.y, radius);
-    support.retain(|a| covers(a, target));
     let attackers: Vec<_> = enemies
         .iter()
         .copied()
-        .filter(|e| covers(e, unit))
+        .filter(|e| covers(e, unit, data))
         .collect();
-    let (kill, _) = crate::engagement::exposure(&support, &[target], data)?;
-    let (loss, _) = crate::engagement::exposure(&attackers, &[unit], data)?;
+    let (kill, _) = crate::engagement::exposure(support, &[target], data)?;
+    let (loss, _) = if target.flying {
+        crate::engagement::focused_fire(&attackers, &[unit], data, true)?
+    } else {
+        crate::engagement::exposure(&attackers, &[unit], data)?
+    };
     Some(kill < loss)
 }

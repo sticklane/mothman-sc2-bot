@@ -24,6 +24,8 @@ CASES = {
     # SKillous on Alcyone, aedd9746 at loop 6000. Move the cluster
     # relative to this Nexus and let the bot decide whether to stay.
     "four": ("Protoss", (74, 4, 34, 143)),
+    "trio": ("Terran", (48, 3, 34, 143)),
+    "reinforced": ("Terran", (48, 5, 34, 143)),
     "patrol": ("Terran", (48, 4, 34, 143)),
     "marines": ("Terran", (48, 4, 93, 97)),
     "probes": ("Protoss", None),
@@ -60,6 +62,56 @@ def scenario(case, flank):
         "waves": [],
         "front": front,
     }
+
+
+def reload_steps(samples, tags, attacker):
+    """Measure displacement while the squad and the raider are both visible."""
+    events = []
+    pending = {}
+    last = {}
+    for frame in samples:
+        tick = frame["tick"]
+        units = {u[0]: u for u in frame["units"] if not u[1] and u[0] in tags}
+        raid = next((u for u in frame["units"] if u[1] and u[0] == attacker), None)
+        if not raid:
+            pending.clear()
+            last = {}
+            continue
+        for tag, event in list(pending.items()):
+            unit = units.get(tag)
+            if not unit:
+                del pending[tag]
+                continue
+            event["through"] = tick
+            event["distance_moved"] = dist(event["start"], unit[3:5])
+            event["range_after"] = dist(raid[3:5], unit[3:5])
+            if unit[6] > last[tag][6] + 0.5:
+                event["next_cooldown_rise"] = tick
+                del pending[tag]
+        for cmd in frame["commands"]:
+            if cmd["code"] != 1 or cmd["ability"] != 16 or not cmd.get("point"):
+                continue
+            for tag in sorted(units.keys() & set(cmd["tags"])):
+                unit = units[tag]
+                if unit[6] <= 0:
+                    continue
+                event = {
+                    "tick": tick,
+                    "tag": tag,
+                    "vitals": unit[5],
+                    "cooldown": unit[6],
+                    "start": unit[3:5],
+                    "requested": dist(unit[3:5], cmd["point"]),
+                    "range_before": dist(raid[3:5], unit[3:5]),
+                    "through": tick,
+                    "distance_moved": None,
+                    "range_after": None,
+                    "next_cooldown_rise": None,
+                }
+                pending[tag] = event
+                events.append(event)
+        last = units
+    return events
 
 
 def support_outcome(samples, tags, home, away):
@@ -180,6 +232,7 @@ def review(path, case, flank, rush):
         "oracle_lost_at": next(
             (k[0] for k in game["kills"] if k[1] != side and k[2] == "Oracle"), None
         ),
+        "reload_steps": reload_steps(samples[CONTACT // 4 :], support, int(tag)),
         "support": support_outcome(samples[1:], support, spec["home"], away),
         "first_change": diff and diff["tick"],
         "first_move": min(moves, default=None),

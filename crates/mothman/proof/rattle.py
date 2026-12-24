@@ -18,7 +18,7 @@ CONTRACTS = (
     (
         "defense/spacing.rs",
         "can_kite",
-        "not (not longer_reach || not keeps_pace || busy || not reloading)",
+        "not (not longer_reach || (not keeps_pace && not covered) || busy || not reloading)",
     ),
     (
         "bin/matchplay/macro_plan.rs",
