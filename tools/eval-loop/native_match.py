@@ -134,6 +134,7 @@ def run_match(
     reserve=False,
     steady=False,
     twelve_pool=False,
+    rush_goal=False,
     batch_waves=False,
     pursue_worker=False,
     yield_ground=False,
@@ -263,6 +264,8 @@ def run_match(
             raise ValueError(
                 f"{policy} requires Protoss, gas and expansion guards without another combat directive"
             )
+    if type(rush_goal) is not bool or (rush_goal and (twelve_pool or guard_expansion)):
+        raise ValueError("rush goal requires sole opening control")
     if type(batch_waves) is not bool or (batch_waves and not twelve_pool):
         raise ValueError("batching requires a 12 Pool opening")
     if type(twelve_pool) is not bool or (
@@ -381,6 +384,7 @@ def run_match(
         *([model_flag] if model_flag is not None else []),
         *(["--cohesion"] if cohesion else []),
         *(["--twelve-pool"] if twelve_pool else []),
+        *(["--rush-goal"] if rush_goal else []),
         *(["--batch-waves"] if batch_waves else []),
         *(["--finish-site"] if finish_site else []),
         *(["--guard-expansion"] if guard_expansion else []),
@@ -466,6 +470,7 @@ def run_match(
             ("reinforce_models", reinforce_models is not None),
             ("cohesion", cohesion),
             ("twelve_pool", twelve_pool),
+            ("rush_goal", rush_goal),
             ("batch_waves", batch_waves),
             ("intercept", intercept),
             ("pursue_worker", pursue_worker),
@@ -707,6 +712,7 @@ def main():
         help="Let assault groups intercept nearby defenders while attacking unarmed buildings",
     )
     parser.add_argument("--twelve-pool", action="store_true")
+    parser.add_argument("--rush-goal", action="store_true")
     parser.add_argument("--batch-waves", action="store_true")
     parser.add_argument(
         "--recall",
@@ -757,6 +763,7 @@ def main():
             reinforce_models=args.reinforce_models,
             cohesion=args.cohesion,
             twelve_pool=args.twelve_pool,
+            rush_goal=args.rush_goal,
             batch_waves=args.batch_waves,
             detachment=args.detachment,
             intercept=args.intercept,

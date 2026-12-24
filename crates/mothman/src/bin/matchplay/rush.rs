@@ -19,11 +19,13 @@ impl Goal {
         let (worker_cap, first_production_at, production_sites, wave_units) = match race {
             WorkerRace::Terran => (14, 13, 4, 10),
             WorkerRace::Protoss => (14, 13, 3, 6),
-            WorkerRace::Zerg => (12, 12, 1, 10),
+            WorkerRace::Zerg => (12, 12, 1, 12),
         };
         Self {
             worker_cap,
-            first_supply_at: 13,
+            // Waiting for supply above the worker cap spends the first
+            // combat production cycle on supply instead of the opening wave.
+            first_supply_at: 13.min(worker_cap),
             first_production_at,
             production_sites,
             wave_units,
@@ -92,11 +94,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_supply_is_reachable_before_training_army() {
+        for (race, supply, wave) in [
+            (WorkerRace::Zerg, 12, 12),
+            (WorkerRace::Protoss, 13, 6),
+            (WorkerRace::Terran, 13, 10),
+        ] {
+            let goal = Goal::for_race(race);
+            assert!(goal.first_supply_at <= goal.worker_cap);
+            assert_eq!(goal.first_supply_at, supply);
+            assert_eq!(goal.wave_units, wave);
+        }
+    }
+
+    #[test]
     fn each_start_releases_only_on_an_accepted_launch_or_deadline() {
         for (race, wave_units) in [
             (WorkerRace::Terran, 10),
             (WorkerRace::Protoss, 6),
-            (WorkerRace::Zerg, 10),
+            (WorkerRace::Zerg, 12),
         ] {
             let mut rush = State::new(race);
             assert_eq!(rush.observe(0).unwrap().wave_units, wave_units);

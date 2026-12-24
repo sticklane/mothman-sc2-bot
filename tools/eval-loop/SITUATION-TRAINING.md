@@ -8,6 +8,20 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Can a rush still defend its workers?
+
+Build each candidate in a new directory. Cargo can reuse another variant's library when copies of the same crate share a target directory and preserve file timestamps. The trial builder freezes the source and lockfile and records source and binary hashes. Keep all three output directories under the arena checks directory.
+
+```sh
+python3 -B tools/eval-loop/native_trial.py "$BASE_CRATE" "$OUT/base" --bin matchplay --bin siege
+python3 -B tools/eval-loop/native_trial.py crates/mothman "$OUT/trial" --bin matchplay --bin siege
+python3 -B tools/eval-loop/rush_breach.py "$OUT/breach" "$ARENA/maps/AcropolisAIE.SC2Map" "$OUT/base/siege" "$OUT/trial/siege"
+```
+
+Use the actual rush profile through `--rush-goal`. The separate `--twelve-pool` book owns its own opening. The breach drill adds ten opposing Zerglings at 2304, 3120 or 4096 loops in separate games. Check the initial spawn, surviving workers, Hatcheries and workers assigned to minerals. A Drone missing from the last observation may have built a structure or entered gas. Use economy losses to check damage. Compare with enemy bot replays to see whether the timing transfers to a moving attack.
+
+For the mineral-only Zerg rush, order the Overlord by the worker cap so it leaves larvae available for the first Zerglings. Compare the first six births, first accepted departure, gas and worker losses together. Launching ten sooner left the base vulnerable in repeated trials. Twelve can leave at the old departure time.
+
 ### Did the melee screen arrive before the ranged line took damage?
 
 Use the same tracker and command caches as the contact study. Each key needs a pair file named `pro<SHA>.json` and a gzip file named `<SHA>.gz` containing the tracker and game event arrays. The command below omits patch 5.0.16 and lists missing or unsupported games.

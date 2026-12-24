@@ -89,6 +89,21 @@ class NativeMatch(unittest.TestCase):
         ):
             run_match(*self.arguments(), gas=True)
 
+    def test_rush_profile_requires_sole_control_and_receipt(self):
+        args = self.arguments()
+        for flags in ({"twelve_pool": True}, {"guard_expansion": True, "expand": True}):
+            with self.assertRaises(ValueError):
+                run_match(*args, rush_goal=True, **flags)
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(rush_goal=True)
+            run_match(*args, rush_goal=True)
+            self.assertIn("--rush-goal", launch.call_args.args[0])
+            with self.assertRaises(ValueError):
+                run_match(*args)
+            launch.return_value = self.response()
+            with self.assertRaises(ValueError):
+                run_match(*args, rush_goal=True)
+
     def test_batch_waves_requires_explicit_build_and_matching_report(self):
         args = list(self.arguments())
         args[2], args[5] = "Zerg", "Protoss"
