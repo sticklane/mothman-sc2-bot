@@ -157,6 +157,7 @@ fn is_front_defender(kind: u32) -> bool {
             | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
             | 1910 // Shield Battery
+            | 86 | 126 // Hatchery and Queen
             | 98 // Spine Crawler
             | 137 // Burrowed Creep Tumor
             | BURROWED_LURKER
@@ -227,6 +228,11 @@ impl Raid {
             return Err("invalid raid anchors");
         }
         let guest = |kind| self.spawn_waves().iter().any(|w| !w.ally && w.kind == kind);
+        if (guest(86) || guest(126))
+            && (race != "Zerg" || self.front.is_none() || self.advance || self.kite || self.focus)
+        {
+            return Err("Hatcheries and Queens require a passive Zerg front");
+        }
         if (!self.warp.is_empty() || guest(63) || guest(84))
             && (self.front.is_none()
                 || race != "Zerg"
@@ -262,7 +268,7 @@ impl Raid {
                             !w.ally
                                 && (matches!(
                                     w.kind,
-                                    32 | 60 | 66 | 1910 | 98 | 137 | BURROWED_LURKER
+                                    32 | 60 | 66 | 1910 | 86 | 98 | 137 | BURROWED_LURKER
                                 ) || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
@@ -554,6 +560,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Stats::default()
     };
     let mut seen = BTreeSet::new();
+    let mut initial_hall = None;
     let mut dead = BTreeSet::new();
     let mut ordered = BTreeMap::new();
     let mut toggled = BTreeSet::new();
@@ -585,6 +592,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if world.tick == 0 {
             raid.validate_map(&map, &world)?;
+            initial_hall = world.allies.values().find(|u| u.kind == 86).map(|u| u.tag);
         }
         if !front {
             if world.tick == 0 {
@@ -616,7 +624,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             .values()
             .filter(|unit| {
                 if front {
-                    is_front_defender(unit.kind) && (raid.warp.is_empty() || unit.kind != 66)
+                    Some(unit.tag) != initial_hall
+                        && is_front_defender(unit.kind)
+                        && (raid.warp.is_empty() || unit.kind != 66)
                 } else {
                     unit.kind == REAPER
                 }
@@ -913,6 +923,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_hall_and_queens_require_a_passive_zerg_front() {
+        let mut raid: Raid = serde_json::from_value(json!({
+          "home":[20,20],"natural":[30,30],"waves":[],"focus":false,
+          "front":[{"kind":86,"ally":false,"count":1,"dx":10,"dy":10,"tick":8},
+                   {"kind":126,"ally":false,"count":2,"dx":9,"dy":6,"tick":12}]
+        }))
+        .unwrap();
+        assert!(raid.validate(100, "Zerg").is_ok());
+        assert!(raid.validate(100, "Protoss").is_err());
+        raid.advance = true;
+        assert!(raid.validate(100, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[0].kind = ORACLE;
+        assert!(raid.validate(100, "Protoss").is_err());
+    }
 
     #[test]
     fn construction_requires_a_static_front_with_real_builders() {

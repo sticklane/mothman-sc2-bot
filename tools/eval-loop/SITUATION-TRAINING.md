@@ -270,6 +270,19 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
 
+## When should a Terran rush retry a defended base?
+
+Start with the two positions from AI Arena games 5228954 and 5229580. On Torches, vary the number of Shield Batteries and when the next Stalkers arrive. On Persephone, vary the timing and strength of a Queen and Roach defense. The Terran player runs its normal rush from the start. The passive Zerg guest spawns completed units and structures, including Protoss defenders on Torches. The guest does not reproduce the original opponent's economy, decisions or micro.
+
+```sh
+python3 -B tools/eval-loop/reinforcement_drill.py "$live" "$raider" "$trial/battery-base" --front battery --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/reinforcement_drill.py "$candidate" "$raider" "$trial/battery-new" --front battery --arena-dir "$arena" --shadow "$live" --jobs 3
+python3 -B tools/eval-loop/reinforcement_drill.py "$live" "$raider" "$trial/creep-base" --front creep --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/reinforcement_drill.py "$candidate" "$raider" "$trial/creep-new" --front creep --arena-dir "$arena" --shadow "$live" --jobs 3
+```
+
+Use separate directories for repeats. Add `--review` to rescore a run. Check the first changed order, launches, enemy kills, battery energy spent and our losses by loop 10080. For each Marine or Reaper death, compare the number of living Marines and Reapers within eight tiles of the loss with the total on the map at the last observation before death. This count can include the casualty. A smaller death count from delaying an attack alone is inconclusive. Require progress against the defenders while retaining wins on open and lightly guarded bases. Repeat close fights even with the same seed. A two-Stalker defense produced both a win and a timeout with unchanged attacker code.
+
 ## Can miners stop a Cannon before it fires?
 
 Game 5231325 exposed a window between seeing a foundation and taking fire. Use the same Protoss rush opening against a scripted Zerg guest. SC2 supplies completed Pylons, a Forge and Probes through debug spawns. The guest spends mined minerals to start each Cannon with a real Probe. The game determines the path, start and completion. The third site is two tiles west of the replay position so workers fighting at the second site are less likely to block placement.

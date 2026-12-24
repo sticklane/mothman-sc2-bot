@@ -1,0 +1,168 @@
+"""Check when a Terran rush retries against a reinforced position."""
+
+import argparse
+from collections import Counter
+from functools import partial
+from math import dist
+
+from front_drill import checked_front, run_cases
+
+MAPS = {"battery": "TorchesAIE_v4.SC2Map", "creep": "PersephoneAIE_v4.SC2Map"}
+CASES = {
+    "battery": ["post", "thin", "late", "static", "open", "mass"],
+    "creep": ["nest", "early", "thin", "late", "static", "open"],
+}
+SETTINGS = {"seed": 6791, "race": "Terran", "rush": True}
+TYPES = {
+    60: "Pylon",
+    74: "Stalker",
+    86: "Hatchery",
+    98: "SpineCrawler",
+    105: "Zergling",
+    110: "Roach",
+    126: "Queen",
+    1910: "ShieldBattery",
+}
+
+
+# Player vision from 5228954 and 5229580 supplies the positions and
+# arrival windows. The guest builds no economy beyond its starting base.
+def scenario(front_name, key):
+    if key not in CASES[front_name]:
+        raise ValueError("unknown reinforcement case")
+    z = front_name == "creep"
+    home = [37.5, 145.5] if z else [124.5, 48.5]
+    target = [65.5, 30.5] if z else [93, 150]
+    front = []
+
+    def add(t, k, x, y, n=1):
+        front.append(
+            {
+                "tick": t,
+                "kind": k,
+                "dx": x - home[0],
+                "dy": y - home[1],
+                "count": n,
+                "ally": False,
+            }
+        )
+
+    if z:
+        add(3400, 86, 65.5, 30.5)
+        add(4400, 126, 66, 38)
+        if key != "open":
+            add(4440, 126, 66, 35)
+            add(4500, 105, 69, 40, 8)
+            if key != "static":
+                add(
+                    {"early": 4900, "late": 5660}.get(key, 5300),
+                    110,
+                    64,
+                    36,
+                    1 if key == "thin" else 3,
+                )
+                add(5800, 98, 67, 36)
+                add(6176, 105, 68, 38, 12)
+    else:
+        add(3940, 60, 94, 152)
+        if key != "open":
+            add(4040, 1910, 93, 150)
+            if key != "thin":
+                add(4200, 1910, 93, 148)
+        add(4320, 74, 92, 151)
+        if key not in ("open", "thin"):
+            add(4776, 74, 95, 148)
+            if key != "static":
+                add(
+                    6100 if key == "late" else 5512,
+                    74,
+                    91,
+                    150,
+                    4 if key == "mass" else 2,
+                )
+    return {
+        "home": home,
+        "natural": target,
+        "focus": False,
+        "waves": [],
+        "front": front,
+    }
+
+
+def check_spawns(spec, game, side, evidence):
+    expected = Counter()
+    for wave in spec["front"]:
+        expected[wave["tick"], TYPES[wave["kind"]]] += wave["count"]
+    # A debug spawn appears between the issuing tick and the next observation.
+    seen = Counter(
+        ((tick - 1) // 4 * 4, name)
+        for stream in ("born", "buildings")
+        for tick, owner, name, *_ in game[stream]
+        # The replay parser records town halls separately from combat spawns.
+        if (name == "Hatchery") == (stream == "buildings")
+        if owner != side and tick > 0 and name in TYPES.values()
+    )
+    if seen != expected:
+        raise ValueError("missing, mistimed or unexpected front units")
+    batteries = evidence.get("batteries", {})
+    if len(batteries) != sum(
+        n for (_, k), n in expected.items() if k == "ShieldBattery"
+    ) or any(v["powered_frames"] <= 0 for v in batteries.values()):
+        raise ValueError("expected powered batteries")
+    return sum(v["energy_spent"] for v in batteries.values())
+
+
+def casualties(game, side, frames):
+    # Same 8-tile window as the army controller. Include the dying unit.
+    for tick, owner, name, x, y, killer, *_ in game["kills"]:
+        if owner != side or name not in ("Marine", "Reaper"):
+            continue
+        frame = frames[(tick - 1) // 4]
+        if frame["omissions"]:
+            raise ValueError("incomplete local army sample")
+        ours = [u for u in frame["units"] if not u[1] and u[2] in (48, 49) and u[5] > 0]
+        nearby = sum(dist((x, y), u[3:5]) <= 8 for u in ours)
+        yield {
+            "tick": tick,
+            "unit": name,
+            "killer": killer,
+            "nearby": nearby,
+            "total": len(ours),
+        }
+
+
+def review(path, limit, hashes, *, front):
+    spec = scenario(front, path.stem)
+    host, game, frames, evidence = checked_front(
+        path, limit, hashes, spec, arena=MAPS[front], allow_terminal=True, **SETTINGS
+    )
+    side = host["player_id"]
+    diff = host.get("shadow", {}).get("first_difference")
+    return {
+        "case": path.stem,
+        "front": front,
+        "first_change": diff["tick"] if diff else None,
+        "launch": host["rush"]["exit"],
+        "end": game["end"],
+        "result": host["result"],
+        "battery_energy_spent": check_spawns(spec, game, side, evidence),
+        "casualties": list(casualties(game, side, frames)),
+        "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
+        "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--front", choices=CASES, default="battery")
+    args, rest = parser.parse_known_args()
+    run_cases(
+        __doc__ + " Use --front battery or --front creep.",
+        partial(scenario, args.front),
+        partial(review, front=args.front),
+        arena=MAPS[args.front],
+        cases=CASES[args.front],
+        limits=[10080, 8064, 6720],
+        argv=rest,
+        **SETTINGS,
+    )
