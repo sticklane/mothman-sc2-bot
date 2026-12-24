@@ -48,6 +48,20 @@ pub(crate) fn raid_weapons<'a>(unit: &Unit, kind: &'a UnitType) -> Option<&'a [W
     }
 }
 
+/// Upper bound in normal game seconds of equivalent sustained fire.
+/// Allow one immediate shot even if the remaining beam lasts less than
+/// one attack interval. The visible beam in the Persephone raid drains
+/// 0.359375 energy per four loops (16 loops per normal game second).
+pub(crate) fn fire_window(unit: &Unit, kind: &UnitType) -> Option<f32> {
+    if !beam_active(unit) || unit.energy <= 0. {
+        return None;
+    }
+    let [weapon] = raid_weapons(unit, kind)? else {
+        return None;
+    };
+    Some(unit.energy / 1.4375 + weapon.speed)
+}
+
 pub fn ground_range(unit: &Unit, kind: &UnitType) -> f32 {
     if unit.kind != ORACLE {
         kind.ground_range

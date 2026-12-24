@@ -1009,6 +1009,16 @@ within the existing short movement limit. A unit can delay its next shot
 during this maneuver. Health and shields show current wounds, but they
 do not identify who fired the last shot. SC2 handles moving blockers.
 
+When the shooter is the only friendly unit in the local exchange,
+it can instead use its full range advantage during a reload if it is
+already in reach and sustained fire predicts a loss or tie. The step
+is bounded by movement speed times remaining cooldown, up to 4.4 tiles.
+Acceleration, turning and pathing can make the actual move shorter.
+Unknown damage cannot authorize this solo move. If only a Pulsar Beam
+can hit the defender, the estimate allows an immediate shot and uses
+the visible energy to bound the remaining fire. This assumes no energy
+recharge during the exchange.
+
 An automatic attack in SC2 can leave two observed orders even when
 the bot sent no queue. The runtime records accepted appends per unit
 until a new primary command succeeds or the unit dies. On defense,
@@ -1026,7 +1036,7 @@ movement and safety checks in control.
 The movement stays within weapon range of the observed target position.
 It must clear terrain, structures and known hazards without ending
 deeper in another enemy's range. It costs a regular order. Rattle checks
-the range, speed, cover, commitment and reload decision in `can_kite`. Rust
+the range, speed, cover, solo risk, commitment and reload decision in `can_kite`. Rust
 tests cover nearby support, target continuity, pathing and crossfire.
 Use the drills below to measure how those decisions play out in SC2.
 
@@ -1221,6 +1231,20 @@ to the next cooldown rise. A later move, disappearance or end of the drill can c
 the observation short. A missing rise gives no evidence of a shot. The
 range fields measure center-to-center distance to the visible Oracle.
 Cooldown rises alone cannot identify the target or confirm damage.
+
+Add `--workers` to have the Oracle select visible workers after
+its initial approach. It keeps its target while visible and alive.
+The guest reports accepted target orders in `worker_targets`, with
+the loop, Oracle tag and victim tag. Check deaths separately. Use both
+this mode and the default attack-move. A Stalker can survive a pursuit
+while failing to protect the workers against direct attacks.
+
+`visible_beam` reports the first and last positive beam observations
+and transitions to inactive. The energy range uses only consecutive
+active samples four loops apart for the same Oracle. In the Persephone
+drills that cost was 0.359375 energy, or 1.4375 per normal game second.
+Recheck that measurement after a patch. A gap in vision or an older
+trace without energy samples cannot establish that the beam turned off.
 
 For split defenses, compare `split` with `split-ramp` for two Stalkers.
 Use `reserve --rush` and `reserve-ramp --rush` for three Marines and

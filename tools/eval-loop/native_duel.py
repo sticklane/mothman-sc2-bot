@@ -251,7 +251,7 @@ def validate(
     return {"host": host, "guest": guest}
 
 
-def validate_front_evidence(evidence, front, *, advance=False):
+def validate_front_evidence(evidence, front, *, advance=False, focus=False):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
     oracles = sum(wave["count"] for wave in defenders if wave["kind"] == 495)
@@ -272,6 +272,22 @@ def validate_front_evidence(evidence, front, *, advance=False):
         )
     ):
         raise ValueError("missing Oracle beam confirmation")
+    targets = evidence.get("worker_targets", []) if isinstance(evidence, dict) else []
+    if (
+        not isinstance(targets, list)
+        or bool(targets) != focus
+        or (focus and oracles != planned)
+        or any(
+            not isinstance(row, list)
+            or len(row) != 3
+            or any(type(n) is not int or n <= 0 for n in row)
+            or row[0] % 4
+            or str(row[1]) not in beams
+            or row[0] <= beams[str(row[1])]
+            for row in targets
+        )
+    ):
+        raise ValueError("missing or unexpected worker attack evidence")
     total = sum(wave["count"] for wave in front)
     if (
         not isinstance(evidence, dict)
@@ -281,10 +297,10 @@ def validate_front_evidence(evidence, front, *, advance=False):
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", planned if advance else 0),
+                ("issued", planned + len(targets) if advance else 0),
             )
         )
-        or evidence.get("focus") is not False
+        or evidence.get("focus") is not focus
         or type(evidence.get("burrowed_frames")) is not int
         or evidence["burrowed_frames"] < 0
         or (
@@ -519,7 +535,8 @@ def run_duel(
             if (
                 type(spec.get("advance", False)) is not bool
                 or "zone" in spec
-                or spec.get("focus") is not False
+                or type(spec.get("focus")) is not bool
+                or (spec["focus"] and not air_raid)
                 or spec.get("waves") != []
                 or not isinstance(front, list)
                 or not front
@@ -718,7 +735,10 @@ def run_duel(
             evidence = report["guest"].get("raid", {})
             if front_drill:
                 validate_front_evidence(
-                    evidence, front, advance=spec.get("advance", False)
+                    evidence,
+                    front,
+                    advance=spec.get("advance", False),
+                    focus=spec["focus"],
                 )
             else:
                 planned = sum(wave["count"] for wave in spec["waves"])

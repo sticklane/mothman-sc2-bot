@@ -1520,6 +1520,53 @@ mod assault_tests {
     }
 
     #[test]
+    fn solo_shooter_uses_its_reload_only_while_losing_a_known_exchange() {
+        use crate::world::Weapon;
+        let (mut w, mut d) = covered_pair();
+        w.allies.remove(&2);
+        let gun = d.units.get_mut(&48).unwrap();
+        gun.air_range = 6.;
+        gun.weapons.push(Weapon {
+            target_type: 3,
+            damage: 10.,
+            speed: 1.,
+            attacks: 1,
+            ..Default::default()
+        });
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.health = 45.;
+        actor.cooldown = 12.;
+        let foe = w.enemies.get_mut(&3).unwrap();
+        foe.kind = ORACLE;
+        foe.buffs.push(crate::perception::ORACLE_WEAPON);
+        foe.energy = 20.;
+        foe.health = 100.;
+        d.units.insert(
+            ORACLE,
+            UnitType {
+                movement_speed: 4.,
+                ..Default::default()
+            },
+        );
+        let run = |world: &World| plan(world, &d, &terrain(true), &[1]);
+        let step = run(&w);
+        let (x, y) = step[0].order.point.unwrap();
+        let travel = (x - 4.).hypot(y - 4.);
+        assert!(travel <= 2.25 * 12. / 16.);
+        assert!((x - 8.).hypot(y - 4.) > 5.125);
+        assert!((x - 8.).hypot(y - 4.) <= 7.125);
+        // Even an immediate last shot cannot kill this defender.
+        w.enemies.get_mut(&3).unwrap().energy = 1.;
+        assert!(run(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().energy = 20.;
+        w.enemies.get_mut(&3).unwrap().health = 5.;
+        assert!(run(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().health = 100.;
+        w.enemies.get_mut(&3).unwrap().buffs.clear();
+        assert!(run(&w).is_empty());
+    }
+
+    #[test]
     fn a_blocked_straight_step_uses_an_open_side_or_holds() {
         let (mut w, d) = covered_pair();
         let blocker = w.allies.get_mut(&2).unwrap();

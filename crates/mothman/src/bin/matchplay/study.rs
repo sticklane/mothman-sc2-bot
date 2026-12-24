@@ -36,6 +36,8 @@ struct Frame {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     batteries: Vec<(u64, bool, f32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    oracles: Vec<(u64, bool, f32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     zones: Vec<(u32, u32, f32, f32, f32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     enemy_cells: Vec<(u64, u8)>,
@@ -148,6 +150,16 @@ impl Study {
             }
             town_halls.sort_unstable_by_key(|entry| entry.0);
         }
+        let mut oracles = Vec::new();
+        if units.is_some() {
+            for u in world.enemies.values().filter(|u| {
+                u.kind == mothman::perception::ORACLE
+                    && mothman::perception::enemy_visible(world, u)
+            }) {
+                oracles.push((u.tag, mothman::perception::beam_active(u), u.energy));
+            }
+            oracles.sort_unstable_by_key(|u| u.0);
+        }
         let mut batteries = Vec::new();
         if units.is_some() {
             batteries.extend(
@@ -184,6 +196,7 @@ impl Study {
             zones,
             production: None,
             batteries,
+            oracles,
             town_halls,
             maintained: Vec::new(),
             queued,

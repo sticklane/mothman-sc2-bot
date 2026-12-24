@@ -1,6 +1,13 @@
 import unittest
 
-from beam_defense import CASES, reload_steps, scenario, support_groups, support_outcome
+from beam_defense import (
+    CASES,
+    beam_state,
+    reload_steps,
+    scenario,
+    support_groups,
+    support_outcome,
+)
 from native_duel import validate_front_evidence
 
 
@@ -119,6 +126,50 @@ class BeamDefense(unittest.TestCase):
         self.assertEqual(events[0]["range_after"], 4.5)
         self.assertIsNone(events[1]["next_cooldown_rise"])
         self.assertIsNone(events[1]["distance_moved"])
+
+    def test_beam_energy_does_not_bridge_visibility_gaps_or_different_tags(self):
+        observed = [
+            {"tick": 168, "oracles": [[4, True, 12.5]]},
+            {"tick": 172, "oracles": [[4, True, 12.0], [5, True, 6.0]]},
+            {"tick": 176, "oracles": [[5, False, 0.0]]},
+            {"tick": 180, "oracles": [[4, True, 1.0]]},
+            {"tick": 184, "oracles": [[4, False, 0.0]]},
+        ]
+        result = beam_state(observed, 4)
+        self.assertEqual(result["intervals"], 1)
+        self.assertEqual(result["energy_per_four_loops"], [0.5, 0.5])
+        self.assertEqual(result["last_active"], [180, 1.0])
+        self.assertEqual(result["observed_off"], [184])
+        self.assertIsNone(beam_state([{"tick": 180}], 4))
+
+    def test_worker_raid_requires_accepted_orders_from_the_active_oracle(self):
+        spec = scenario("home", False, True)
+        evidence = {
+            "spawned": 1,
+            "observed": 1,
+            "front_spawned": 2,
+            "issued": 2,
+            "focus": True,
+            "burrowed_frames": 0,
+            "beam_confirmed": {"4": 168},
+            "worker_targets": [[172, 4, 5]],
+        }
+
+        def check(e):
+            validate_front_evidence(e, spec["front"], advance=True, focus=True)
+
+        check(evidence)
+        for change in (
+            {"issued": 1},
+            {"worker_targets": []},
+            {"worker_targets": [[172, 3, 5]]},
+            {"worker_targets": [[168, 4, 5]]},
+            {"worker_targets": [[173, 4, 5]]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(evidence | change)
+        with self.assertRaises(ValueError):
+            validate_front_evidence(evidence, spec["front"], advance=True)
 
     def test_toggle_without_observed_buff_cannot_pass(self):
         front = scenario("forward", False)["front"]

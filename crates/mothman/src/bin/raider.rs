@@ -4,7 +4,7 @@ mod ladder;
 
 use mothman::{
     actions::{Action, ActionAck, Target},
-    perception::{ORACLE, beam_active},
+    perception::{ORACLE, beam_active, enemy_visible, worker},
     transport::game::{LocalGame, MatchObservation, Spawn},
     world::{MapInfo, Unit, World},
 };
@@ -160,7 +160,7 @@ impl Raid {
                 || front
                     .iter()
                     .any(|w| !w.ally && w.kind == ORACLE && w.tick.saturating_add(8) >= limit)
-                || self.focus
+                || (self.focus && (!air_raid || front.iter().any(|w| !w.ally && w.kind != ORACLE)))
                 || (self.advance
                     && (!front.iter().any(|w| !w.ally)
                         || front.iter().any(|w| {
@@ -275,8 +275,37 @@ impl Raid {
         self.front.as_deref().unwrap_or(&self.waves)
     }
 
+    // Keep a visible worker selected until it dies or leaves vision.
+    // This is the local opponent's choice, independent of the host bot.
+    fn worker_target(actor: &Unit, world: &World) -> Option<Target> {
+        if !beam_active(actor) {
+            return None;
+        }
+        let current = actor.orders.first().map(|o| o.target);
+        let rank = |u: &Unit| {
+            (
+                current != Some(u.tag),
+                (actor.x - u.x).hypot(actor.y - u.y),
+                u.tag,
+            )
+        };
+        world
+            .enemies
+            .values()
+            .filter(|u| {
+                worker(u)
+                    && !u.flying
+                    && !u.lifted()
+                    && enemy_visible(world, u)
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .map(rank)
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+            .map(|(_, _, tag)| Target::Unit(tag))
+    }
+
     fn target(&self, actor: &Unit, world: &World, range: f32) -> Option<Target> {
-        if self.focus {
+        if self.focus && actor.kind != ORACLE {
             let target = world
                 .enemies
                 .values()
@@ -310,6 +339,8 @@ struct Stats {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     beam_confirmed: BTreeMap<u64, u32>,
     focus: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_targets: Vec<(u32, u64, u64)>,
     spawned: u32,
     issued: usize,
     observed: usize,
@@ -550,7 +581,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 stats.beam_confirmed.insert(actor.tag, world.tick);
             }
-            let Some(target) = raid.target(actor, &world, reaper_range.unwrap_or_default()) else {
+            let next = if raid.focus && actor.kind == ORACLE && ordered.contains_key(&actor.tag) {
+                Raid::worker_target(actor, &world)
+            } else {
+                raid.target(actor, &world, reaper_range.unwrap_or_default())
+            };
+            let Some(target) = next else {
                 continue;
             };
             if ordered.get(&actor.tag) == Some(&target)
@@ -576,6 +612,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
+            if raid.focus && raid.advance {
+                for &(actor, target) in &commands {
+                    if let Target::Unit(tag) = target {
+                        stats.worker_targets.push((world.tick, actor, tag));
+                    }
+                }
+            }
             stats.issued += commands.len();
             ordered.extend(commands);
         }
@@ -595,7 +638,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .front_spawned
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
-        || (raid.advance && stats.issued != stats.observed)
+        || (raid.advance && stats.issued != stats.observed + stats.worker_targets.len())
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
     {
@@ -649,6 +692,39 @@ mod tests {
         raid.waves[0].kind = 48;
         assert!(raid.validate(12, "Terran").is_err());
     }
+    #[test]
+    fn raid_keeps_the_selected_worker_until_it_is_lost() {
+        let mut world = World::default();
+        let mut actor = Unit {
+            kind: ORACLE,
+            tag: 8,
+            buffs: vec![mothman::perception::ORACLE_WEAPON],
+            ..Default::default()
+        };
+        for (tag, kind) in [(1, 48), (2, 84), (3, 45), (4, 104)] {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x: tag as f32,
+                    health: 25.,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(2)));
+        actor.orders.push(mothman::world::Order {
+            target: 4,
+            ..Default::default()
+        });
+        assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(4)));
+        world.dead_units.push(4);
+        assert_eq!(Raid::worker_target(&actor, &world), Some(Target::Unit(2)));
+        actor.buffs.clear();
+        assert_eq!(Raid::worker_target(&actor, &world), None);
+    }
+
     #[test]
     fn beam_needs_time_to_activate_before_the_attack() {
         let mut raid: Raid = serde_json::from_value(json!({

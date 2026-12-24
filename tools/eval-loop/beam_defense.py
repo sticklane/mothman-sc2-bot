@@ -49,7 +49,7 @@ CASES = {
 }
 
 
-def scenario(case, flank):
+def scenario(case, flank, focus=False):
     home = [37.5, 145.5]
     front = []
 
@@ -71,10 +71,42 @@ def scenario(case, flank):
     return {
         "home": home,
         "natural": [34, 149],
-        "focus": False,
+        "focus": focus,
         "advance": True,
         "waves": [],
         "front": front,
+    }
+
+
+def beam_state(samples, tag):
+    """Keep gaps in vision separate from observed changes to Pulsar Beam."""
+    previous = None
+    seen_on = []
+    off = []
+    spent = []
+    for frame in samples:
+        tick = frame["tick"]
+        state = next((u for u in frame.get("oracles", []) if u[0] == tag), None)
+        if not state:
+            previous = None
+            continue
+        _, active, energy = state
+        if active:
+            seen_on.append([tick, energy])
+        if previous and previous[1] and tick == previous[0] + 4:
+            if active:
+                spent.append(previous[2] - energy)
+            else:
+                off.append(tick)
+        previous = tick, active, energy
+    if not seen_on:
+        return None
+    return {
+        "first_active": seen_on[0],
+        "last_active": seen_on[-1],
+        "observed_off": off,
+        "intervals": len(spent),
+        "energy_per_four_loops": [min(spent), max(spent)] if spent else None,
     }
 
 
@@ -189,11 +221,11 @@ def support_outcome(samples, tags, home, away):
     }
 
 
-def review(path, case, flank, rush):
+def review(path, case, flank, rush, focus=False):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
     raid = path.with_suffix(".raid")
-    spec = scenario(case, flank)
+    spec = scenario(case, flank, focus)
     if (
         json.loads(raid.read_bytes()) != spec
         or not sha256(raid) == host["raid_sha256"] == guest["raid_sha256"]
@@ -212,7 +244,7 @@ def review(path, case, flank, rush):
         or host["stats"]["rejected"]
     ):
         raise ValueError("unexpected raid conditions or failed commands")
-    validate_front_evidence(guest["raid"], spec["front"], advance=True)
+    validate_front_evidence(guest["raid"], spec["front"], advance=True, focus=focus)
     samples = frames(host)
     game = replay(host)
     tag, tick = next(iter(guest["raid"]["beam_confirmed"].items()))
@@ -223,6 +255,12 @@ def review(path, case, flank, rush):
     ):
         raise ValueError("expected a visible Oracle after beam activation")
     workers = {45, 84, 104}
+    for at, _, victim in guest["raid"].get("worker_targets", []):
+        if at >= LIMIT or not any(
+            u[0] == victim and not u[1] and u[2] in workers
+            for u in samples[at // 4]["units"]
+        ):
+            raise ValueError("attack did not target an observed host worker")
     miners = {
         u[0]
         for u in samples[CONTACT // 4]["units"]
@@ -252,6 +290,8 @@ def review(path, case, flank, rush):
         "guest": guest["binary_sha256"],
         "lobby_seed": lobby_seed(host["replay_path"]),
         "beam_confirmed": tick,
+        "visible_beam": beam_state(samples, int(tag)),
+        "worker_targets": guest["raid"].get("worker_targets", []),
         "first_seen": next(
             s["tick"]
             for s in samples[1:]
@@ -286,6 +326,11 @@ def main():
     for key in ("arena", "binary", "guest", "output"):
         parser.add_argument(key, type=Path)
     parser.add_argument("case", choices=CASES)
+    parser.add_argument(
+        "--workers",
+        action="store_true",
+        help="Have the Oracle target visible workers after its initial approach",
+    )
     parser.add_argument("--rush", action="store_true")
     parser.add_argument("--flank", action="store_true")
     parser.add_argument("--shadow", type=Path)
@@ -293,7 +338,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     path = args.output / "match.json"
     raid = path.with_suffix(".raid")
-    raid.write_text(json.dumps(scenario(args.case, args.flank)))
+    raid.write_text(json.dumps(scenario(args.case, args.flank, args.workers)))
     match = run_duel(
         args.binary,
         resolve_map(args.arena, MAP),
@@ -311,7 +356,11 @@ def main():
         replay=path.with_suffix(".SC2Replay"),
     )
     path.write_text(json.dumps(match))
-    print(json.dumps(review(path, args.case, args.flank, args.rush), indent=2))
+    print(
+        json.dumps(
+            review(path, args.case, args.flank, args.rush, args.workers), indent=2
+        )
+    )
 
 
 if __name__ == "__main__":
