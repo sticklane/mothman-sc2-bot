@@ -265,7 +265,15 @@ class LeagueTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             specs = self.arena.load_scenarios(str(path))
         cases = {case.id: case for case in specs}
-        self.assertEqual(len(cases), 23)
+        self.assertEqual(len(cases), 29)
+        for key, counts in (("edge", [3, 2]), ("mass", [5, 4]), ("nest", [7, 6])):
+            line = cases[f"sc2-real-zvz-waves-{key}line"]
+            rear = cases[f"sc2-real-zvz-waves-{key}rear"]
+            self.assertEqual(line.p2_units, rear.p2_units)
+            self.assertEqual([u[1] for u in rear.p2_units], counts)
+            self.assertEqual(line.p1_units[0], rear.p1_units[0])
+            self.assertEqual(list(line.p1_units[1]), ["zergling", 27, -5.0, 2.5])
+            self.assertEqual(list(rear.p1_units[1]), ["zergling", 27, -19.0, 2.5])
         fixed = [case for case in cases.values() if case.fixed_runby_window]
         self.assertEqual(len(fixed), 8)
         self.assertTrue(

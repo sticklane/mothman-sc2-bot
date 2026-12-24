@@ -1,4 +1,4 @@
-"""Generate matched mineral-line tests for drill_league.py."""
+"""Generate matched economy and combat tests for drill_league.py."""
 
 import argparse
 import json
@@ -110,6 +110,29 @@ def catalog(source=SOURCE):
         "Start both Hellions farther from the Speedlings. Can Marines protect mining until help arrives?",
     )
     late["p1_units"][1][3] += 9.0
+    # ZvZ2, seed 5229046. Isolate the support distance from the size of
+    # the defense. Both groups are controllable from the first observation.
+    for key, roaches, hydras in (("edge", 3, 2), ("mass", 5, 4), ("nest", 7, 6)):
+        for form, x in (("line", -5.0), ("rear", -19.0)):
+            cases.append(
+                {
+                    "id": f"sc2-real-zvz-waves-{key}{form}",
+                    "our_race": "Zerg",
+                    "enemy_race": "Zerg",
+                    "description": (
+                        "ZvZ2 waves. Support four Roaches against Roach and Hydralisk fire."
+                    ),
+                    "p1_units": [["roach", 4, -5.0, 0.0], ["zergling", 27, x, 2.5]],
+                    "p2_units": [
+                        ["roach", roaches, 4.0, 0.0],
+                        ["hydralisk", hydras, 6.5, 0.0],
+                    ],
+                    "max_loops": 896,
+                    "tier": "canonical",
+                    "category": "kiting-concave",
+                    "fast_core": False,
+                }
+            )
     return {"schema_version": 3, "parents": parents, "scenarios": cases}
 
 

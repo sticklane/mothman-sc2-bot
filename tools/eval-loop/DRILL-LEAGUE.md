@@ -70,3 +70,21 @@ The extended runbys use a second building so a town hall loss need not end the g
 * Use secondp and secondt to compare a guarded mineral line over 960 loops.
 * Use screen, marines, flanking and detour to test stronger guards and alternate approaches over 672 loops. Chargez and charget check transfer to Charge Zealots over the same duration.
 * Check runbys.csv for attacker losses, remaining town hall health, kills and actual defender income. The current pass threshold still reflects worker kills. Preserve separate objectives when choosing a change. Compare income only for complete windows that pairs.csv marks paired. An actual SC2 victory can end both the game and collection early. Review its end reason and replay separately.
+
+## Do reinforcements get an order in time?
+
+The six sc2-real-zvz-waves cases isolate a pattern from computer opening 5229046.
+Four Roaches died before the main Zergling attack. These drills give control
+of both groups immediately. They omit the economy, terrain and fog of that game.
+Use the lines.json catalog above. Compare each controller on the same spawn
+and seed with no displaced units.
+
+* In line cases the 27 Zerglings start alongside the Roaches. In rear cases their starting x coordinate is 14 tiles farther back.
+* Edge, mass and nest have 3/2, 5/4 and 7/6 enemy Roaches/Hydralisks respectively.
+* Use accepted orders in p1_command_log relative to start_loop. Count distinct units reached before the first friendly death. Check replay losses on both sides, time to clear and surviving Roaches. A defender wipe can conceal a late dispatch.
+
+On Acropolis seed 6791, 12PoolBot issued one order to all 31 units at the
+start of edgerear. Mothman-Z gave its first 26 Zerglings orders at +256,
+two loops after its fourth Roach died. In nestline Mothman cleared the
+defenders and 12PoolBot lost its army. Test dispatch of idle support
+separately from retargeting units already in combat.
