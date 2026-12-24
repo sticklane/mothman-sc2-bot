@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replay review · Where games turn</title>
+<style>
+*{box-sizing:border-box}body{background:#0e171f;color:#e4edf4;margin:auto;padding:24px;max-width:1280px;font:15px/1.55 system-ui}
+h1{font-size:clamp(28px,4vw,46px);margin:6px 0}h2{margin:24px 0 6px}
+p{max-width:90ch;color:#bdced9}small,th{color:#a2bacb}strong,a,summary{color:#70e2c5}
+a,summary{cursor:pointer}a:hover{text-decoration:none}label{display:grid;gap:4px;font-size:13px}
+select,input,button{background:#132531;color:#e4edf4;font:inherit;border:1px solid #415c70;border-radius:6px;padding:8px;min-width:0;max-width:100%}
+button{cursor:pointer}button:hover{border-color:#70e2c5}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
+.card,details{background:#152430;border-radius:8px;padding:14px;margin:10px 0;overflow-wrap:anywhere}.card b{font-size:28px;display:block}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px;text-align:left;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #344553;padding:8px;vertical-align:top}th{white-space:nowrap}
+.warn{color:#ffb185}summary{font-weight:600}#cases details{border-left:3px solid #39566c}
+@media(max-width:520px){body{padding:14px}.grid{grid-template-columns:1fr 1fr}td,th{padding:6px}}
+</style>
+<header><small id="stamp"></small><h1>Where games turn</h1>
+<p>See what was happening a minute before a base got hit. Compare the next 30 seconds with similar pro situations, including in games we won.</p></header>
+<div class="grid" id="filters"></div>
+<div class="grid" id="totals"></div>
+<div id="summary"></div>
+<h2>Matchups</h2><div id="races"></div>
+<details><summary>How the comparisons work</summary>
+<p>Each game contributes once per account. Internal games have two perspectives. The version is the last verified upload by game start. Random uses the race played. The archive prefix identifies a package, which can differ across accounts running the same code.</p>
+<p>We match before looking at outcomes. Contact matching uses matchup, role, site, threat, time, nearby unit samples, static defenses, repeat visits and other activity. Other activity covers the previous 30 seconds and the same tick. Sparse tracker samples can miss defenders. An initial threat can differ from the unit that killed a worker.</p>
+<p>Grades require at least three distinct professional games. For base defense and raids we compare workers lost or killed after contact with the median of up to eight games. Different patches are allowed for these descriptive comparisons. Field and economy grades require the same build. An empty grade is unknown.</p>
+<p>The separate economy comparison matches both three-minute openings, matchup, time, started and ready bases, recent worker losses, home pressure and similar worker production. Gas means completed live structures, including depleted sites. This cross-patch comparison never changes a grade. Windows can repeat within games.</p>
+<p>Large losses mean at least eight workers killed at one base in a complete 30-second window after contact. We use the first per game for the summary. Army and bank use the last tracker sample at or before each cutoff. The spending flag requires at least 1,000 minerals, under 100 gas and at least four supply free in a majority of samples in the preceding minute. It cannot establish why resources went unspent.</p></details>
+<h2>Inspect a decision</h2>
+<div class="grid"><label>Evidence<select id="mode"><option>Large worker losses</option><option>Graded contacts</option><option>Economy comparisons</option><option>All complete windows</option><option>All events</option></select></label>
+<label>Threat, opponent or game ID<input id="search" type="search"></label>
+<label>Activity<select id="busy"><option>Any</option><option>Other contact</option><option>Isolated</option></select></label>
+<label>Page<button id="back">Previous</button></label><label><span id="range"></span><button id="next">Next</button></label></div>
+<div id="cases"></div>
+<script>
+const data=__REPORT__, $=id=>document.getElementById(id);
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const clock=t=>new Date(Math.round(t/22.4)*1000).toISOString().slice(t>=80640?11:14,19);
+const count=(a,f)=>a.filter(f).length;
+const table=(cols,rows)=>'<div class="scroll"><table><thead><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+const all=data.games, options=[
+ ['Engine',g=>g.engine,'rust'],['Profile',g=>g.rush?'Rush':'Standard','Standard'],
+ ['Opposition',g=>g.internal?'Internal':'External','External'],['Result',g=>g.result],
+ ['Matchup',g=>g.matchup],['Account',g=>g.bot.slice(8)],['Our opening',g=>g.openings[0]],['Their opening',g=>g.openings[1]],
+ ['Archive',g=>g.archive?.slice(0,8)||'Unverified']];
+$('stamp').textContent='MATCHUP LAB   /   '+data.at.slice(0,16).replace('T',' ')+' UTC   /   '+data.pro_games+' pro training games';
+for(const [name,f,initial] of options){
+ const label=document.createElement('label'),s=document.createElement('select');
+ label.append(name,s);$('filters').append(label);
+ for(const x of ['All',...new Set(all.map(f).sort())])s.add(new Option(x,x,false,x===initial));
+ s.onchange=refresh;
+}
+const large=w=>w.complete&&w.role==='defend'&&w.outcome.worker[0]>=8;
+const constrained=w=>w&&count(w.lead.samples,z=>z[3]>=1000&&z[4]<100&&z[5]>=4)>w.lead.samples.length/2;
+const graded=w=>w.grade?.gap!=null;
+const comparable=w=>w.structural&&w.context.ready>=2;
+const other=w=>w.context.parallel.some(Boolean);
+let cases=[],page=0;
+function refresh(){
+ const filters=$('filters').querySelectorAll('select');
+ const games=all.filter(g=>options.every(([,f],i)=>{const x=filters[i].value;return x==='All'||f(g)===x}));
+ const windows=games.flatMap(g=>g.windows);
+ const cards=[[games.length,'Game perspectives'],[count(games,g=>g.windows.some(large)),'With large worker losses'],[count(windows,graded),'Graded contacts'],[count(windows,comparable),'Matched economy windows with 2+ ready bases']];
+ $('totals').innerHTML=cards.map(([n,v])=>'<div class="card"><b>'+n+'</b>'+v+'</div>').join('');
+ const rows=[];
+ for(const result of ['WIN','LOSS','TIE']){
+  const v=games.filter(g=>g.result===result);if(!v.length)continue;
+  const first=v.map(g=>g.windows.find(large)).filter(Boolean),econ=v.flatMap(g=>g.windows.filter(comparable));
+  rows.push([result,v.length,first.length,count(first,w=>w.prior.every(Boolean)&&w.prior[0][2]<w.prior[1][2]),count(first,constrained),count(econ,w=>w.gas_sites<w.structural.gas_sites)+' / '+econ.length,count(v,g=>g.windows.some(w=>w.grade?.gap>0))]);
+ }
+ $('summary').innerHTML=table(['Result','Games','Large loss','Behind in army 1 min earlier','Spending flag','Fewer gas sites / windows','Games below pro at least once'],rows);
+ const byRace=[];
+ for(const mu of [...new Set(games.map(g=>g.matchup))].sort()){
+  const v=games.filter(g=>g.matchup===mu);
+  const attacks=v.map(g=>g.windows.find(large)).filter(Boolean),killers=new Map();
+  for(const w of attacks)for(const [,n] of w.outcome.workerHits[0])killers.set(n,(killers.get(n)||0)+1);
+  const top=[...killers].sort((a,b)=>b[1]-a[1]).slice(0,2).map(([n,k])=>n+' × '+k);
+  const contacts=v.flatMap(g=>g.windows.filter(graded));
+  byRace.push([mu,['WIN','LOSS','TIE'].map(r=>count(v,g=>g.result===r)).join(' / '),attacks.length,count(v,g=>g.result==='WIN'&&g.windows.some(large)),top.join(', ')||'None',count(contacts,w=>w.grade.gap>0)+' / '+contacts.length]);
+ }
+ $('races').innerHTML=table(['Matchup','W / L / D','Large loss','In wins','Worker killers in first large losses','Below pro / graded'],byRace);
+ const mode=$('mode').selectedIndex,busy=$('busy').selectedIndex,query=$('search').value.trim().toLowerCase();
+ cases=[];
+ for(const g of games)for(const w of g.windows){
+  if(![large(w),graded(w),!!w.structural,w.complete&&w.role!=='loss',true][mode])continue;
+  if(busy&&other(w)!==(busy===1))continue;
+  if(![g.opponent,g.id,w.threat,w.role,w.context.site].join(' ').toLowerCase().includes(query))continue;
+  cases.push([g,w]);
+ }
+ const rank=w=>mode===0?w.outcome.worker[0]:mode===1?w.grade.gap:mode===2?w.structural.gas_sites-w.gas_sites:0;
+ cases.sort(([g,w],[h,v])=>rank(v)-rank(w)||h.started.localeCompare(g.started)||w.tick-v.tick);
+ page=0;show();
+}
+function show(){
+ const i=page*25;
+ $('back').disabled=!page;$('next').disabled=i+25>=cases.length;$('range').textContent=(cases.length?i+1:0)+' to '+Math.min(i+25,cases.length)+' of '+cases.length;
+ $('cases').innerHTML=cases.slice(i,i+25).map(([g,w])=>{
+  const c=w.context,y=w.outcome,p=w.peers||[],a=w.structural;
+  const label=w.role==='economy'?w.gas_sites+' gas sites':w.role==='field'?'Units lost / killed '+y.unit.join(' / '):'Workers lost / killed '+y.worker.join(' / ');
+  const desc=a?'Pro median '+a.gas_sites+' gas sites in '+Object.keys(a.peers).length+' games':graded(w)?'Pro median '+w.grade.median+' '+(w.role==='defend'?'workers lost':w.role==='economy'?'workers made':w.role==='field'?'net unit kills':'workers killed'):'Ungraded';
+  const states=[w.prior,...w.states].map((v,k)=>[['1 min earlier','Before','After'][k],...v.flatMap(x=>x?[clock(x[0]),x[1],x[2],x[3],x[4],x[5]]:Array(6).fill('?'))]);
+  const killers=(y.workerHits?.[0]||[]).map(x=>x[1]);
+  const details=c.sample?'Local samples '+JSON.stringify(c.sample)+' · Static '+(c.static.join(', ')||'none'):'Bases ready '+c.ready+' of '+c.bases+' · Workers made '+y.workers;
+  return '<details><summary>'+esc([g.bot.slice(8),g.matchup,g.result,g.opponent,clock(w.tick),w.role,c.site,w.threat,label,desc].join(' · '))+'</summary>'+
+   '<p><a href="'+esc(g.review)+'">Review '+g.id+'</a> · '+esc([g.map,...g.openings,g.started.slice(0,16)+' UTC',g.archive?.slice(0,8)].join(' · '))+'</p>'+
+   '<p>'+esc(details)+'<br>Other contacts at home / away / field '+c.parallel.join(' / ')+(killers.length?'<br>Worker kills credited to '+esc([...new Set(killers)].map(k=>k+' × '+count(killers,x=>x===k)).join(', ')):'')+'</p>'+
+   table(['State','Time','Workers','Army','Minerals','Gas','Free supply','Foe time','Workers','Army','Minerals','Gas','Free supply'],states)+
+   (w.lead?'<p>Structures ready throughout the preceding minute · '+esc(JSON.stringify(w.lead.ready))+'</p>'+table(['Time','Workers','Army','Minerals','Gas','Free supply'],w.lead.samples.map(x=>[clock(x[0]),...x.slice(1)])):'')+
+   (a?table(['Pro replay','Side','Year','Workers made','Gas sites'],Object.entries(a.peers).map(([k,v])=>[k.slice(0,12),...v])):p.length?table(['Pro replay','Year','Side','Time','Exact shape','Workers lost / killed','Units lost / killed'],p.map(r=>[r.sha.slice(0,12),r.year,r.side,clock(r.tick),r.exact?'Yes':'No',r.outcome.worker?.join(' / ')??'?',r.outcome.unit?.join(' / ')??'?'])):'<p>No comparable pro window.</p>')+'</details>';
+ }).join('')||'<p>No cases match these filters.</p>';
+}
+$('back').onclick=()=>{page--;show()};$('next').onclick=()=>{page++;show()};
+$('mode').onchange=$('busy').onchange=$('search').oninput=refresh;refresh();
+</script></html>

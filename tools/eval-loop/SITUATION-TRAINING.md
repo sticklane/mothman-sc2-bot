@@ -4774,3 +4774,37 @@ escort orders and tracker starts. A second arrival does not guarantee
 a second rejection. Keep unrelated new Command Center orders separate
 from starts. This comparison requires an initial attempt at the original
 site and cannot evaluate a plan that chose a different site from the outset.
+
+## Compare recent wins and losses with the pro training split
+
+Freeze a rating snapshot from rating_trends.py and collect each listed match as
+a numeric ID followed by .SC2Replay in one directory. Include both internal
+and external matches. From the repository root, with the arena Python libraries
+available, run this after setting STUDY to a fresh directory outside the checkout.
+
+```bash
+ARENA="$HOME/sc2-local-arena"
+RUNTIME="$ARENA/eval-loop/runtime"
+python3 -B tools/eval-loop/recent_decisions.py \
+  "$STUDY/ratings.json" "$STUDY/games" "$RUNTIME/play" "$STUDY/comparisons.json" \
+  --html "$STUDY/recent.html" --review "$ARENA/replay-review-867078a6/situations"
+```
+
+The reader checks account start dates and both replay names. A missing game
+stops the report. Filter by account, last verified archive at game start, actual
+matchup, profile, both openings and outcome. Internal games contribute both
+perspectives and are shown separately. The default view shows standard Rust
+against external opponents.
+
+Every contact uses decision_mining.extract and the decision_pairs matcher.
+The JSON retains pro IDs, sides, ticks, samples and outcomes. Use the report
+to find the first large loss at a base, inspect both players a minute before,
+just before and after, then check the local replay. Sparse position samples can
+miss units. Recent activity can include another visit by the same force.
+
+The spending flag and the eight-worker threshold are review filters. Neither
+is a gameplay constant. Cross-patch gas counts are descriptive and never enter
+the score or training set. They require at least three distinct pro games,
+matching three-minute openings for both sides and the existing economy
+signature and distance filter. Separate repeated windows from independent
+games. The pro validation split remains untouched.
