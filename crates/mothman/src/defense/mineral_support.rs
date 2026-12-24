@@ -29,6 +29,20 @@ pub fn contact_shot(covered: bool, adjacent: bool, hit: bool, survives: bool) ->
     covered && adjacent && survives && !hit
 }
 
+// A mineral walk lets workers overlap until they attack. Estimate how
+// much of a full surround each needs at the outer edge of melee range.
+// Obstacles and other units may leave less room than this open circle.
+fn contact_angle(worker: &Unit, target: &Unit, data: &UnitData) -> f32 {
+    let Some(k) = data.units.get(&worker.kind) else {
+        return 0.;
+    };
+    let reach = target.radius + worker.radius + k.ground_range;
+    if worker.radius <= 0. || reach <= worker.radius {
+        return 0.;
+    }
+    2. * (worker.radius / reach).asin()
+}
+
 fn engaged(world: &World, data: &UnitData, guards: &[u64], enemy: &Unit) -> bool {
     guards.iter().filter_map(|t| world.allies.get(t)).any(|u| {
         u.health > 0. && u.progress >= 1. && !u.hallucination
@@ -521,7 +535,16 @@ impl MineralSupport {
             available.sort_by(|a, b| by_distance(xy(enemy), a, b));
             let mut tags = vec![];
             let mut enough = false;
+            let mut arc: f32 = responders
+                .iter()
+                .filter(|w| crate::perception::worker(w))
+                .map(|w| contact_angle(w, enemy, data))
+                .sum();
             for &worker in &available {
+                arc += contact_angle(worker, enemy, data);
+                if arc > std::f32::consts::TAU {
+                    break;
+                }
                 responders.push(worker);
                 tags.push(worker.tag);
                 if sufficient(&responders) {

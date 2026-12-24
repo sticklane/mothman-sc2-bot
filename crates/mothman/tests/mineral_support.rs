@@ -880,6 +880,22 @@ fn count_covering_fire_even_when_the_support_is_not_a_worker_target() {
             .flat_map(|p| p.tags)
             .count()
     };
+    // At full health, beating the attacker on aggregate endurance
+    // requires more Probes than can fit around it. Give those same
+    // workers a wider target and check that they can still be called.
+    let mut crowded = world.clone();
+    crowded.enemies.get_mut(&RAIDER).unwrap().health = 500.;
+    for tag in 20..36 {
+        let mut miner = crowded.allies[&1].clone();
+        miner.tag = tag;
+        miner.x += 1. + (tag % 4) as f32;
+        miner.y += 1. + (tag / 4 - 5) as f32;
+        crowded.allies.insert(tag, miner);
+    }
+    assert_eq!(pull(&crowded), 0);
+    crowded.enemies.get_mut(&RAIDER).unwrap().radius = 2.5;
+    assert!(pull(&crowded) > 7);
+
     assert_eq!(pull(&world), 7);
     world
         .enemies
