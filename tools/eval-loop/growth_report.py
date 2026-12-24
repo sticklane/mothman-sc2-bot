@@ -37,7 +37,9 @@ def summary(rows):
         def fraction(outcome=None, group=group):
             sample = [r for r in group if not outcome or r["result"] == outcome]
             return (
-                f"{sum(r['label'] for r in sample)} / {len(sample)}" if sample else "n/a"
+                f"{sum(r['label'] for r in sample)} / {len(sample)}"
+                if sample
+                else "n/a"
             )
 
         def delta(k, group=group):
@@ -66,10 +68,22 @@ def pairs(folder):
                 return "n/a"
             return f"{b['jobs'][minute][k] - a['jobs'][minute][k]:+}"
 
+        def timing(k, a=a, b=b):
+            left = a.get("opening_orders", {}).get(k)
+            right = b.get("opening_orders", {}).get(k)
+            if left is None and right is None:
+                return "n/a"
+            return f"{left if left is not None else 'n/a'} → {right if right is not None else 'n/a'}"
+
         yield [
             escape(mu),
             match(case),
             escape(case["map"]),
+            timing("expansion"),
+            timing("army_point"),
+            timing("enemy_main"),
+            timing("main_group"),
+            change("3", "workers"),
             change("6", "workers"),
             change("8", "workers"),
             change("8", "mineral_jobs"),
@@ -128,12 +142,17 @@ summary{cursor:pointer;margin:1em 0;color:#00665d;font-weight:bold}
         html.extend(
             [
                 f"<h2>{escape(title)}</h2>",
-                "<p>Candidate minus control at eight minutes unless marked otherwise. These short local games share the source map and matchup. The built-in opponent chooses its own opening. Positive trade means fewer resources lost relative to the enemy. n/a means the checkpoint was unavailable.</p>",
+                "<p>The arrows show control and candidate in order. Expand gives the first base order loop. Army point includes defense. Enemy main gives the first army attack order aimed at the opposing start tile. Group size counts units on that command. Orders can be replaced before arrival.</p><p>Other changes show candidate minus control at eight minutes unless marked otherwise. These short local games share the source map and matchup. The built-in opponent chooses its own opening. Positive trade means a better estimated resource exchange. n/a means the checkpoint was unavailable.</p>",
                 table(
                     [
                         "Matchup",
                         "Source",
                         "Map",
+                        "Expand",
+                        "Army point",
+                        "Enemy main",
+                        "Group size",
+                        "Workers 3m",
                         "Workers 6m",
                         "Workers 8m",
                         "Mineral jobs",

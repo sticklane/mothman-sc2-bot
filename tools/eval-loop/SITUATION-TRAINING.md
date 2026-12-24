@@ -4469,6 +4469,19 @@ matchup. Missing matchups have no further qualifying example. To resume an
 interrupted arm use `--resume` with the original executable. To rescore existing
 captures omit `--binary`. The companion growth.html belongs beside report.html.
 
+In each arm, inspect `opening_orders` alongside `worker_orders`. The former
+reports the first accepted expansion order, the mineral bank in that frame
+and the first accepted Marine, Zealot or Zergling order. The latter uses the
+actual start of construction. A builder can die between these observations.
+Check the order target before associating an attempt with a specific site.
+
+Compare the first army point order with the first one targeting the opposing
+start tile. Local defense can precede a departure by minutes. The group size
+counts tags on that one order. Check the replay for arrival, subsequent
+reinforcements, diversions and losses. An attack on another tile will not
+count here. For Zerg, count Zergling production commands separately from
+live Zerglings. One command normally produces a pair.
+
 Each window begins at minute 3 through 6 with at least two completed bases.
 Compare changes over the following minute. Match by matchup, opponent opening,
 clock, number of finished bases and whether any workers have been killed.

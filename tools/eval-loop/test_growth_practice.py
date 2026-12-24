@@ -1,6 +1,6 @@
 import unittest
 
-from growth_practice import worker_orders
+from growth_practice import opening_orders, worker_orders
 
 
 class WorkerOrdersTest(unittest.TestCase):
@@ -21,3 +21,53 @@ class WorkerOrdersTest(unittest.TestCase):
         self.assertIsNone(lost["completed"])
         self.assertEqual((lost["during"], lost["next"]), ([16], 20))
         self.assertEqual((pending["during"], pending["next"]), ([20], None))
+
+
+class OpeningOrderTest(unittest.TestCase):
+    def test_separate_defense_and_an_accepted_order_at_the_enemy_main(self):
+        def order(tick, ability, source=1, point=None, code=1):
+            cmd = {
+                "ability": ability,
+                "code": code,
+                "source": source,
+                "point": point,
+                "tags": [17, 18],
+            }
+            return {"tick": tick, "commands": [cmd], "bank": tick + 200}
+
+        frames = [
+            order(4, 1152, code=44),
+            order(8, 1152),
+            order(12, 1343),
+            order(16, 23, 2, [51.5, 25.5]),
+            order(20, 23, 2, [42.5, 40.5], 113),
+            order(24, 23, 3, [42.5, 40.5]),
+            order(28, 1343),
+            order(32, 23, 2, [42.5, 40.5]),
+            order(36, 1343),
+            order(40, 23, 2, [42.5, 40.5]),
+        ]
+        self.assertEqual(
+            opening_orders("Zerg", frames, [42, 40]),
+            {
+                "expansion": 8,
+                "bank_at_expansion": 208,
+                "first_basic": 12,
+                "army_point": 16,
+                "enemy_main": 32,
+                "main_group": 2,
+                "basic_orders_by_main": 2,
+            },
+        )
+
+    def test_defense_does_not_imply_departure(self):
+        for race, hall, unit in (("Terran", 318, 560), ("Protoss", 880, 916)):
+            commands = [{"code": 1, "ability": n, "source": 1} for n in (hall, unit)]
+            commands.append({"code": 1, "ability": 23, "source": 2, "point": [6, 7]})
+            row = opening_orders(race, [{"tick": 4, "commands": commands}], [42, 40])
+            self.assertEqual(row["expansion"], 4)
+            self.assertEqual(row["first_basic"], 4)
+            self.assertEqual(row["army_point"], 4)
+            self.assertIsNone(row["enemy_main"])
+            self.assertIsNone(row["main_group"])
+            self.assertIsNone(row["basic_orders_by_main"])

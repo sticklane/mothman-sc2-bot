@@ -86,6 +86,55 @@ def worker_orders(race, frames, sites):
     return rows
 
 
+def opening_orders(race, frames, enemy_start):
+    """Measure accepted orders. Local defense also uses the army command source."""
+    hall, basic = {
+        "Zerg": (1152, 1343),
+        "Terran": (318, 560),
+        "Protoss": (880, 916),
+    }[race]
+    result = {
+        "expansion": None,
+        "bank_at_expansion": None,
+        "first_basic": None,
+        "army_point": None,
+        "enemy_main": None,
+        "main_group": None,
+        "basic_orders_by_main": None,
+    }
+    basic_orders = 0
+    for frame in frames:
+        tick = frame["tick"]
+        for cmd in frame["commands"]:
+            if cmd["code"] != 1:
+                continue
+            if cmd["source"] == 1:
+                if cmd["ability"] == hall and result["expansion"] is None:
+                    result["expansion"] = tick
+                    result["bank_at_expansion"] = frame.get("bank")
+                if cmd["ability"] == basic:
+                    if result["first_basic"] is None:
+                        result["first_basic"] = tick
+                    basic_orders += 1
+            if (
+                cmd["source"] != 2
+                or cmd["ability"] != 23
+                or not cmd.get("point")
+                or result["enemy_main"] is not None
+            ):
+                continue
+            if result["army_point"] is None:
+                result["army_point"] = tick
+            # Replay tracker positions use the integer tile of the town hall.
+            if tuple(map(int, cmd["point"])) == tuple(enemy_start):
+                result.update(
+                    enemy_main=tick,
+                    main_group=len(cmd["tags"]),
+                    basic_orders_by_main=basic_orders,
+                )
+    return result
+
+
 def summarize(h):
     game = replay(h)
     side = h["player_id"]
@@ -121,6 +170,9 @@ def summarize(h):
     return {
         "jobs": jobs,
         "sites": sites,
+        "opening_orders": opening_orders(
+            h["race"], h["study"]["frames"], game["bases"][str(3 - side)][1:]
+        ),
         "worker_orders": worker_orders(h["race"], h["study"]["frames"], sites),
         "worker_losses": own["worker_losses"],
         "net_trade": enemy["known_value"] - own["known_value"],
