@@ -4632,3 +4632,32 @@ relationship. The Random bot who dispatches to versions of really, why
 and what. Keep related implementations together when splitting practice
 from validation. Keep an author's historical rating separate from a
 downloaded version and exclude crashed opponents from outcome scoring.
+
+### Which army orders follow a loss of vision?
+
+Use local growth practice captures and a data.pb from the same SC2 build.
+Keep the corresponding SC2Replay beside each JSON capture with the same
+stem. The audit checks the replay digest and rejects duplicate replays.
+
+```sh
+PYTHONPATH="$A/pylibs:tools/eval-loop:tools" python3 -B tools/eval-loop/approach_review.py \
+  "$WIRE/data.pb" "$OUT/approaches.csv" "$OUT/base/"?v?.json
+```
+
+Each row tracks one unit receiving an accepted army attack move. The default
+screen looks for at least three mobile ground weapon carriers last seen
+within 64 loops and 14.5 tiles of the actor, closer to the goal than it is.
+Workers are excluded. Change these review settings with `--memory`, `--radius`
+and `--minimum`. The last known positions can be stale and the destination
+test does not establish which path the unit followed.
+
+Current means every qualifying defender is visible, mixed means some are,
+and lost means none are. Fog observations never refresh a position. The
+default horizon is 224 loops. Another order to the same unit during that
+window is skipped. Only tracker deaths matched by index and recycle bits
+count as deaths. Exclude truncated windows and unresolved disappearances.
+The unit can move elsewhere or receive new commands during follow-up.
+
+Break down results by replay, matchup, actor type and group size. One order
+can have many recipients and one battle can affect multiple orders. Check
+what the group gained in exchange before treating casualties as a mistake.
