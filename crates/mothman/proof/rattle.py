@@ -223,6 +223,11 @@ CONTRACTS = (
     ),
     (
         "defense.rs",
+        "defer_shot",
+        "not (armed || lethal || not minimum_only)",
+    ),
+    (
+        "defense.rs",
         "hold_aim",
         "weaker && active && reachable && armed && reloading",
     ),

@@ -811,6 +811,12 @@ fn keep_aim(world: &World, data: &UnitData, unit: &Unit, next: &Unit) -> bool {
     )
 }
 
+/// A target that only takes minimum damage is still worth a finishing
+/// volley. Keep the normal threat order for every armed opponent.
+pub fn defer_shot(armed: bool, minimum_only: bool, lethal: bool) -> bool {
+    !armed && minimum_only && !lethal
+}
+
 fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
@@ -826,6 +832,9 @@ fn focus<'a>(
                 .filter(|(unit, kind)| in_reach(unit, kind, enemy))
                 .map(|&(unit, _)| unit)
                 .collect();
+            if ready.is_empty() {
+                return None;
+            }
             let active = ready
                 .iter()
                 .filter(|unit| {
@@ -838,13 +847,16 @@ fn focus<'a>(
                 .units
                 .get(&enemy.kind)
                 .is_some_and(|kind| kind.ground_range > 0.0 || kind.air_range > 0.0);
+            let defer = !armed
+                && split_fire::volley(data, enemy, &ready)
+                    .is_some_and(|v| defer_shot(armed, v.minimum_only, v.lethal.is_some()));
             let hp = enemy.health + enemy.shield;
-            (!ready.is_empty()).then_some((enemy, ready, armed, hp, active))
+            Some((enemy, ready, (armed, !defer), hp, active))
         })
         .max_by(
-            |(a, shots_a, armed_a, hp_a, active_a), (b, shots_b, armed_b, hp_b, active_b)| {
-                armed_a
-                    .cmp(armed_b)
+            |(a, shots_a, rank_a, hp_a, active_a), (b, shots_b, rank_b, hp_b, active_b)| {
+                rank_a
+                    .cmp(rank_b)
                     .then(shots_a.len().cmp(&shots_b.len()))
                     .then_with(|| hp_b.total_cmp(hp_a))
                     .then(active_a.cmp(active_b))

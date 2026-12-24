@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
@@ -60,7 +60,15 @@ def confirmed_switches(frames, reversal_loops):
         # Only the last accepted replacing order can explain the next sample.
         last_orders = {}
         for cmd in commands:
-            if cmd["code"] == SUCCESS and "queue: false" in cmd["action"]:
+            if cmd["code"] != SUCCESS:
+                continue
+            # Newer traces expose the queue flag independently of debug text.
+            replaces = (
+                cmd["queue"] is False
+                if "queue" in cmd
+                else "queue: false" in cmd["action"]
+            )
+            if replaces:
                 last_orders.update(dict.fromkeys(cmd["tags"], cmd))
 
         for tag, first in list(recent.items()):
@@ -130,6 +138,40 @@ def confirmed_switches(frames, reversal_loops):
             ):
                 recent.pop(tag, None)
     return switches, unconfirmed, reversals, actors
+
+
+def squad_focus(study, start, end, actors, reversal_loops=8):
+    """Report confirmed changes by target type for one original squad.
+
+    A re-aim at an enemy after its partner disappears cannot confirm a
+    reversal. Keep those observations separate from deliberate switches.
+    """
+    if start >= end or reversal_loops < STEP or not actors:
+        raise ValueError("expected a squad, increasing window and at least one step")
+    frames = read_frames(study, start, end)
+    switches, unconfirmed, reversals, _ = confirmed_switches(frames, reversal_loops)
+    squad = set(actors)
+    counts = Counter()
+    returns = Counter()
+    for change in switches:
+        if change["actor"] in squad:
+            units = frames[change["loop"]][0]
+            counts[(units[change["from"]].kind, units[change["to"]].kind)] += 1
+    for event in reversals:
+        if event["actor"] in squad:
+            units = frames[event["command_loops"][0]][0]
+            a, b, _ = event["targets"]
+            returns[(units[a].kind, units[b].kind)] += 1
+    return {
+        "switches": sum(counts.values()),
+        "reversals": sum(returns.values()),
+        "unconfirmed": sum(row["actor"] in squad for row in unconfirmed),
+        "reversal_loops": reversal_loops,
+        "targets": [
+            {"from_kind": a, "to_kind": b, "switches": n, "returns": returns[(a, b)]}
+            for (a, b), n in sorted(counts.items())
+        ],
+    }
 
 
 def combat_intervals(frames, actors, targets):

@@ -31,12 +31,24 @@ pub(super) fn limit_volley(
 }
 
 pub(super) fn lethal_prefix(data: &UnitData, target: &Unit, shooters: &[&Unit]) -> Option<usize> {
+    volley(data, target, shooters)?.lethal
+}
+
+pub(super) struct Volley {
+    pub lethal: Option<usize>,
+    pub minimum_only: bool,
+}
+
+/// Shares armor, shield and multi-hit accounting with split fire. When the
+/// weapon is ambiguous neither controller should infer a damage advantage.
+pub(super) fn volley(data: &UnitData, target: &Unit, shooters: &[&Unit]) -> Option<Volley> {
     let victim = data.units.get(&target.kind)?;
     if !target.health.is_finite() || target.health <= 0.0 || !target.shield.is_finite() {
         return None;
     }
     let mut shield = target.shield.max(0.0);
     let mut health = target.health;
+    let mut minimum_only = shield == 0.0 && !shooters.is_empty();
     for (index, unit) in shooters.iter().enumerate() {
         let kind = data.units.get(&unit.kind)?;
         let mut weapons = kind.weapons.iter().filter(|weapon| {
@@ -54,6 +66,7 @@ pub(super) fn lethal_prefix(data: &UnitData, target: &Unit, shooters: &[&Unit]) 
             return None;
         }
         let (shield_damage, health_damage) = damage_per_hit(weapon, victim)?;
+        minimum_only &= health_damage <= 0.5;
         for _ in 0..weapon.attacks {
             if shield >= shield_damage {
                 shield -= shield_damage;
@@ -65,11 +78,17 @@ pub(super) fn lethal_prefix(data: &UnitData, target: &Unit, shooters: &[&Unit]) 
                 health -= health_damage;
             }
             if health <= 0.0 {
-                return Some(index + 1);
+                return Some(Volley {
+                    lethal: Some(index + 1),
+                    minimum_only,
+                });
             }
         }
     }
-    None
+    Some(Volley {
+        lethal: None,
+        minimum_only,
+    })
 }
 
 #[cfg(test)]
@@ -267,5 +286,80 @@ mod tests {
         data.units.get_mut(&74).unwrap().weapons[0].bonuses = vec![(1, 3.0)];
         limit_volley(&data, target, &mut shooters, |_| false);
         assert_eq!(shooters.len(), 1);
+    }
+
+    fn choose(world: &World, data: &UnitData) -> u64 {
+        let shooters: Vec<_> = (1..=3)
+            .map(|tag| {
+                let u = &world.allies[&tag];
+                (u, &data.units[&u.kind])
+            })
+            .collect();
+        super::super::focus(data, world.enemies.values(), &shooters)
+            .unwrap()
+            .0
+            .tag
+    }
+
+    fn armored_pair() -> (World, UnitData) {
+        let (mut world, mut data, _) = fixture();
+        world.enemies.get_mut(&5).unwrap().kind = 5000;
+        world.enemies.get_mut(&5).unwrap().health = 900.;
+        data.units.insert(
+            5000,
+            UnitType {
+                structure: true,
+                armor: 1.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            49,
+            UnitType {
+                armor: 10.,
+                attributes: vec![1],
+                ..Default::default()
+            },
+        );
+        (world, data)
+    }
+
+    #[test]
+    fn minimum_damage_loses_priority_only_with_a_useful_alternative() {
+        let (mut world, mut data) = armored_pair();
+        assert_eq!(choose(&world, &data), 5);
+        world.enemies.get_mut(&5).unwrap().x = 15.;
+        assert_eq!(choose(&world, &data), 4);
+        world.enemies.get_mut(&5).unwrap().x = 6.;
+        data.units.get_mut(&49).unwrap().ground_range = 1.;
+        assert_eq!(choose(&world, &data), 4);
+    }
+
+    #[test]
+    fn keep_a_finishing_volley_and_respect_shields_and_mixed_weapons() {
+        let (mut world, mut data) = armored_pair();
+        world.enemies.get_mut(&4).unwrap().health = 3.;
+        data.units.get_mut(&74).unwrap().weapons[0].attacks = 2;
+        assert_eq!(choose(&world, &data), 4);
+        world.enemies.get_mut(&4).unwrap().health = 4.;
+        assert_eq!(choose(&world, &data), 5);
+        world.enemies.get_mut(&4).unwrap().shield = 60.;
+        assert_eq!(choose(&world, &data), 4);
+        world.enemies.get_mut(&4).unwrap().shield = 0.;
+        let mut bonus = data.units[&74].clone();
+        bonus.weapons[0].bonuses = vec![(1, 1.)];
+        data.units.insert(5001, bonus);
+        world.allies.get_mut(&3).unwrap().kind = 5001;
+        assert_eq!(choose(&world, &data), 4);
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_weapons_preserve_the_usual_health_order() {
+        let (world, mut data) = armored_pair();
+        let weapon = data.units[&74].weapons[0].clone();
+        data.units.get_mut(&74).unwrap().weapons.push(weapon);
+        assert_eq!(choose(&world, &data), 4);
+        data.units.get_mut(&74).unwrap().weapons.clear();
+        assert_eq!(choose(&world, &data), 4);
     }
 }

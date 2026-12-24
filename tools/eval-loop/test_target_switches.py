@@ -1,5 +1,5 @@
 import pytest
-from target_switches import summarize
+from target_switches import squad_focus, summarize
 
 
 def unit(tag, *, enemy=False, target=None, hp=45, cooldown=0):
@@ -163,3 +163,30 @@ def test_explicit_actors_filter_switches_and_reversals():
     assert not result["switches"]
     assert not result["reversals"]
     assert not result["enemy_tags"]
+
+
+def test_separate_squads_and_confirm_reversal_against_tags_before_grouping():
+    frames = [
+        frame(4, 20, commands=[attack(30, tags=(10, 11))]),
+        frame(8, 30, commands=[attack(20, tags=(10, 11))]),
+        frame(12, 20),
+    ]
+    for sample in frames:
+        sample["units"][-1][2] = 86
+        sample["units"].append(unit(11, target=sample["units"][0][-1]))
+    report = squad_focus({"frames": frames}, 4, 12, {10})
+    assert report["switches"] == 2
+    assert report["reversals"] == 1
+    assert report["targets"] == [
+        {"from_kind": 73, "to_kind": 86, "switches": 1, "returns": 1},
+        {"from_kind": 86, "to_kind": 73, "switches": 1, "returns": 0},
+    ]
+    frames[1]["commands"][0]["queue"] = True
+    report = squad_focus({"frames": frames}, 4, 12, {10, 11})
+    assert report["reversals"] == 0
+    assert report["switches"] == 2
+    frames[2]["units"].pop(2)
+    frames[1]["commands"][0]["queue"] = False
+    report = squad_focus({"frames": frames}, 4, 12, {11})
+    assert report["unconfirmed"] == 1
+    assert report["reversals"] == 0

@@ -1139,6 +1139,19 @@ The candidate also feeds the control identical observations until their
 first different request. A difference in deaths alone can come from the
 lobby even with identical requests.
 
+The `distant_focus` report follows the original attackers from loop 168.
+It counts each unit whose observed attack target changed after a successful
+order, grouped by the two target types. A return requires the same unit
+to switch back to the original enemy tag within eight loops. Check that
+both enemies stayed visible and compare the trades before treating a
+switch as a mistake. A group command can change several units at once.
+
+When ranking unarmed targets, the controller checks the same weapon,
+armor and shield data used to split a volley. It gives lower priority
+to a target that would survive and take only minimum damage from every
+hit. Armed enemies keep priority. The Rattle check covers the decision
+to defer a shot. The damage calculation has separate unit tests.
+
 The default worker defense can send a miner to another completed base
 after a hit or a potentially lethal volley with a visible ranged threat
 in reach. The direct segments to both the base and patch must open the

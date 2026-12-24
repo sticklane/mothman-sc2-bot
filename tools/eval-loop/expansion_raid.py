@@ -8,6 +8,7 @@ from assault_study import frames, replay, score
 from duel_review import lobby_seed
 from native_duel import run_duel, validate_front_evidence
 from native_opening import resolve_map, sha256
+from target_switches import squad_focus
 
 MAP = "IncorporealAIE_v4.SC2Map"
 LIMIT = 704
@@ -139,6 +140,7 @@ def review(path):
         "gather_orders": escape_orders,
         "original_miners_at_main": sum(u[0] in miners and u[3] > 114 for u in final),
         "attackers_still_forward": sum(u[0] in away and u[3] < 60 for u in final),
+        "distant_focus": squad_focus(host["study"], 168, LIMIT, away),
         "lowest_observed_hatchery_hp": min(enemy_base, default=None),
     }
 
