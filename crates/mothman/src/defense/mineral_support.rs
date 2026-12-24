@@ -254,6 +254,7 @@ impl MineralSupport {
                     .is_some_and(|k| ground_range(e, k) > 2.)
             })
         {
+            let deadlines = mineral_escape::deadlines(world, data);
             let beam_map = map.filter(|_| crate::perception::visible_beams(world).next().is_some());
             for w in world
                 .allies
@@ -272,7 +273,7 @@ impl MineralSupport {
                     out.push(move_proposal(vec![w.tag], point));
                     claimed.insert(w.tag);
                 } else if let Some(patch) =
-                    mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]))
+                    mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]), &deadlines)
                 {
                     out.push(harvest(w.tag, patch, Intent::Escape));
                     claimed.insert(w.tag);

@@ -1,0 +1,193 @@
+"""Measure survival, return trips and reassignment after a mineral line attack."""
+
+import math
+
+from front_drill import checked_front, run_cases
+
+MAP = "PersephoneAIE_v4.SC2Map"
+SEED = 6791
+HOME = [37.5, 34.5]
+NORTH = (60.5, 56.5)
+SOUTH = (65.5, 30.5)
+WEST = (30.5, 61.5)
+CASES = ("first", "full", "south", "light", "double", "covered")
+# Arena 5230268, loops 12208, 12224 and 12544. Positions only.
+FIRST = [
+    (48, 69.65, 49.25),
+    (48, 68.04, 49.83),
+    (48, 68.87, 47.89),
+    (48, 68.01, 48.84),
+    (51, 67.28, 49.34),
+    (48, 69.19, 48.72),
+    (48, 66.27, 49.86),
+]
+FULL = [
+    (48, 66.15, 49.45),
+    (51, 68.35, 49.29),
+    (51, 67.9, 48.16),
+    (48, 69.34, 48.8),
+    (48, 66.28, 51.0),
+    (48, 66.33, 50.11),
+    (48, 65.89, 48.79),
+    (48, 66.84, 48.99),
+    (48, 69.15, 48.14),
+    (48, 66.97, 49.77),
+    (51, 67.7, 50.62),
+    (48, 67.53, 48.97),
+]
+LATE = [
+    (51, 75.85, 40.37),
+    (48, 70.75, 39.39),
+    (48, 73.13, 41.47),
+    (48, 71.47, 40.52),
+    (48, 71.61, 42.68),
+    (51, 73.49, 42.99),
+    (51, 75.51, 38.33),
+    (48, 70.06, 42.65),
+    (51, 76.08, 36.86),
+    (48, 71.6, 38.87),
+    (48, 71.15, 41.27),
+    (48, 71.24, 43.29),
+    (48, 73.22, 42.15),
+    (51, 72.66, 40.69),
+    (48, 70.57, 43.12),
+    (51, 72.42, 42.96),
+    (51, 71.27, 44.17),
+    (48, 70.93, 42.56),
+]
+
+
+def scenario(key):
+    if key not in CASES:
+        raise ValueError("unknown evacuation case")
+    front = []
+
+    def add(tick, ally, kind, count, x, y):
+        front.append(
+            {
+                "tick": tick,
+                "ally": ally,
+                "kind": kind,
+                "count": count,
+                "dx": x - HOME[0],
+                "dy": y - HOME[1],
+            }
+        )
+
+    for base in (NORTH, SOUTH, WEST):
+        add(8, True, 59, 1, *base)
+    for x, y in (NORTH, SOUTH):
+        add(12, True, 84, 16, x - 3, y - 3)
+    if key == "covered":
+        add(244, True, 74, 14, 60, 50)
+    attackers = {
+        "first": FIRST,
+        "south": LATE,
+        "light": FULL[:1],
+        "double": FULL + LATE,
+    }.get(key, FULL)
+    for kind, x, y in attackers:
+        add(300, False, kind, 1, x, y)
+    # The two simultaneous groups use one shared attack-move destination.
+    return {
+        "home": HOME,
+        "natural": [62, 28] if key in ("south", "double") else [57, 53],
+        "focus": False,
+        "advance": True,
+        "front": front,
+        "waves": [],
+    }
+
+
+def line(samples, center):
+    before = {u[0] for u in samples[3]["units"]}
+    miners = {
+        u[0]
+        for u in samples[4]["units"]
+        if not u[1]
+        and u[2] == 84
+        and u[0] not in before
+        and math.dist(u[3:5], center) < 12
+    }
+    at_raid = samples[75]["units"]
+    halls = {
+        u[0]
+        for u in at_raid
+        if not u[1] and u[2] == 59 and math.dist(u[3:5], center) < 2
+    }
+    present = {u[0] for u in at_raid if math.dist(u[3:5], center) < 12}
+    returning = {u[0] for s in samples[4:76] for u in s["units"] if u[7] in halls}
+    if len(halls) != 1 or len(miners) != 16 or not miners <= returning & present:
+        raise ValueError("expected sixteen working miners at the attacked line")
+    departed = set()
+    reentered = set()
+    exits = set()
+    reassigned = set()
+    recovered = {}
+    for s in samples[75:]:
+        for c in s["commands"]:
+            if c["code"] == 1 and c["ability"] == 3666:
+                group = miners.intersection(c["tags"])
+                if c["source"] == 7:
+                    exits.update(group)
+                elif c["source"] == 2**32 - 2:
+                    reassigned.update(group & exits)
+        other = {
+            u[0]: u
+            for u in s["units"]
+            if not u[1] and u[2] == 59 and math.dist(u[3:5], center) > 15
+        }
+        for u in s["units"]:
+            tag = u[0]
+            if tag not in miners:
+                continue
+            distance = math.dist(u[3:5], center)
+            if distance > 15:
+                departed.add(tag)
+            if tag in departed and distance < 12:
+                reentered.add(tag)
+            if u[7] in other and math.dist(u[3:5], other[u[7]][3:5]) < 10:
+                recovered.setdefault(tag, s["tick"])
+    alive = {u[0] for u in samples[-1]["units"] if u[5] > 0}
+    return {
+        "original_survivors": len(alive & miners),
+        "hall_survived": bool(alive & halls),
+        "ordered_out": len(exits),
+        "reassigned_after_escape": len(reassigned),
+        "departed": len(departed),
+        "reentered": len(reentered),
+        "alive_with_other_return": len(alive.intersection(recovered)),
+        "first_other_return": min(recovered.values(), default=None),
+    }
+
+
+def review(path, limit, hashes):
+    host, game, samples, _ = checked_front(
+        path, limit, hashes, scenario(path.stem), arena=MAP, seed=SEED, race="Protoss"
+    )
+    losses = [k[2] for k in game["kills"] if k[1] == host["player_id"]]
+    return {
+        "case": path.stem,
+        "limit": limit,
+        "north": line(samples, NORTH),
+        "south": line(samples, SOUTH),
+        "probe_losses": losses.count("Probe"),
+        "nexus_losses": losses.count("Nexus"),
+        "minerals": host["score"]["collected_minerals"],
+        "first_difference": (host.get("shadow", {}).get("first_difference") or {}).get(
+            "tick"
+        ),
+    }
+
+
+if __name__ == "__main__":
+    run_cases(
+        __doc__,
+        scenario,
+        review,
+        arena=MAP,
+        seed=SEED,
+        race="Protoss",
+        cases=CASES,
+        limits=(896, 1408),
+    )

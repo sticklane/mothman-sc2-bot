@@ -3,6 +3,7 @@
 use super::{MapInfo, Point, distance_sq, xy};
 use crate::perception::{clears, ground_range, visible_beams};
 use crate::world::{Unit, UnitData, World};
+use std::collections::BTreeMap;
 
 use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, enemy_visible};
 
@@ -254,12 +255,50 @@ pub(super) fn evade_beam(
         })
 }
 
+// Plan for the loss of a mining base while the workers still have a way
+// out. Estimate exposure once per base, not once per miner.
+pub(super) fn deadlines(world: &World, data: &UnitData) -> BTreeMap<u64, f32> {
+    let mut deadlines = BTreeMap::new();
+    for base in world.allies.values().filter(|u| {
+        matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+            && alive(u)
+            && u.progress >= 0.999
+            && !u.flying
+            && !world.dead_units.contains(&u.tag)
+    }) {
+        let shooters: Vec<_> = world
+            .enemies
+            .values()
+            .filter(|u| {
+                alive(u)
+                    && enemy_visible(world, u)
+                    && !world.dead_units.contains(&u.tag)
+                    && data
+                        .units
+                        .get(&u.kind)
+                        .is_some_and(|k| ground_range(u, k) > 2. && super::in_reach(u, k, base))
+            })
+            .collect();
+        if shooters.len() > 1
+            && let Some((time, _)) = crate::engagement::exposure(&shooters, &[base], data)
+        {
+            deadlines.insert(base.tag, time);
+        }
+    }
+    deadlines
+}
+
 /// Miners exposed to concentrated ranged fire can mineral-walk to the
 /// next base. Leave builders, gas workers and existing transfers alone.
-pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -> Option<u64> {
+pub(super) fn refuge(
+    world: &World,
+    data: &UnitData,
+    worker: &Unit,
+    hit: bool,
+    deadlines: &BTreeMap<u64, f32>,
+) -> Option<u64> {
     let start = xy(worker);
-    // A distant fight must not trigger a base search for every worker.
-    if !world.enemies.values().any(|u| {
+    let direct = world.enemies.values().any(|u| {
         data.units.get(&u.kind).is_some_and(|k| {
             ground_range(u, k) > 2.
                 && super::in_reach(u, k, worker)
@@ -267,16 +306,17 @@ pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -
                 && enemy_visible(world, u)
                 && !world.dead_units.contains(&u.tag)
         })
-    }) {
-        return None;
-    }
-    if !hit
-        && !super::visible_volley(world, data, worker)
-            .is_some_and(|damage| damage >= f64::from(worker.health + worker.shield))
-    {
+    }) && (hit
+        || super::visible_volley(world, data, worker)
+            .is_some_and(|damage| damage >= f64::from(worker.health + worker.shield)));
+    if !direct && deadlines.is_empty() {
         return None;
     }
     let hall = mining_base(world, worker, None)?;
+    let deadline = deadlines.get(&hall.tag);
+    if !direct && deadline.is_none() {
+        return None;
+    }
     let threats: Vec<_> = world
         .enemies
         .values()
@@ -292,6 +332,7 @@ pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -
         .values()
         .filter(|u| {
             u.tag != hall.tag
+                && !deadlines.contains_key(&u.tag)
                 && matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
                 && alive(u)
                 && u.progress >= 0.999
@@ -309,6 +350,15 @@ pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -
             distance_sq(start, xy(a))
                 .total_cmp(&distance_sq(start, xy(b)))
                 .then(a.tag.cmp(&b.tag))
+        })
+        .filter(|p| {
+            direct
+                || deadline.is_some_and(|t| {
+                    data.units.get(&worker.kind).is_some_and(|k| {
+                        k.movement_speed > 0.
+                            && f64::from(*t * k.movement_speed) <= distance_sq(start, xy(p)).sqrt()
+                    })
+                })
         })
         .map(|p| p.tag)
 }
@@ -391,6 +441,89 @@ mod tests {
     }
 
     #[test]
+    fn early_exit_needs_a_short_lived_base_and_a_miner_with_a_clear_job() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.,
+                weapons: vec![crate::world::Weapon {
+                    damage: 5.,
+                    attacks: 1,
+                    speed: 1.,
+                    target_type: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        for (base, worker) in [(18, 45), (59, 84), (86, 104)] {
+            data.units.insert(base, UnitType::default());
+            data.units.insert(
+                worker,
+                UnitType {
+                    movement_speed: 3.,
+                    ..Default::default()
+                },
+            );
+            world.allies.insert(1, unit(1, base, 10.));
+            world.allies.insert(2, unit(2, base, 40.));
+            for (tag, x) in [(3, 14.), (4, 36.)] {
+                world.neutral.insert(
+                    tag,
+                    Unit {
+                        mineral_contents: 900,
+                        ..unit(tag, 341, x)
+                    },
+                );
+            }
+            let mut miner = unit(5, worker, 14.);
+            miner.orders.push(Order {
+                ability: 3666,
+                target: 3,
+                ..Default::default()
+            });
+            world.enemies.clear();
+            world.enemies.insert(6, unit(6, 48, 6.));
+            assert!(deadlines(&world, &data).is_empty());
+            world.enemies.insert(7, unit(7, 48, 6.));
+            let times = deadlines(&world, &data);
+            assert_eq!(times[&1], 4.);
+            assert_eq!(refuge(&world, &data, &miner, false, &times), Some(4));
+            world.allies.get_mut(&1).unwrap().shield = 200.;
+            assert_eq!(
+                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                None
+            );
+            for (ability, target) in [(3666, 99), (881, 0), (3666, 4)] {
+                miner.orders[0].ability = ability;
+                miner.orders[0].target = target;
+                assert_eq!(refuge(&world, &data, &miner, false, &times), None);
+            }
+            miner.orders[0].target = 3;
+            miner.orders.push(Order::default());
+            assert_eq!(refuge(&world, &data, &miner, false, &times), None);
+            miner.orders.pop();
+            world.enemies.insert(8, unit(8, 48, 43.));
+            world.enemies.insert(9, unit(9, 48, 43.));
+            world.allies.get_mut(&1).unwrap().shield = 0.;
+            assert_eq!(
+                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn only_move_exposed_miner_to_clear_completed_base() {
         let unit = |tag, kind, x| Unit {
             tag,
@@ -436,30 +569,54 @@ mod tests {
             });
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 49, -2.));
-            assert_eq!(refuge(&world, &data, &miner, false), None);
-            assert_eq!(refuge(&world, &data, &miner, true), Some(4));
+            assert_eq!(
+                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                None
+            );
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                Some(4)
+            );
             for tag in 7..12 {
                 world.enemies.insert(tag, unit(tag, 49, -2.));
             }
-            assert_eq!(refuge(&world, &data, &miner, false), Some(4));
+            assert_eq!(
+                refuge(&world, &data, &miner, false, &deadlines(&world, &data)),
+                Some(4)
+            );
             world.allies.get_mut(&2).unwrap().progress = 0.6;
-            assert_eq!(refuge(&world, &data, &miner, true), None);
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                None
+            );
             world.allies.get_mut(&2).unwrap().progress = 1.;
             world.enemies.insert(12, unit(12, 49, 14.));
-            assert_eq!(refuge(&world, &data, &miner, true), None);
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                None
+            );
             world.enemies.remove(&12);
             miner.orders[0].target = 4;
-            assert_eq!(refuge(&world, &data, &miner, true), None);
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                None
+            );
             miner.orders[0].target = 3;
             miner.orders.push(Order::default());
-            assert_eq!(refuge(&world, &data, &miner, true), None);
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                None
+            );
             miner.orders = vec![Order {
                 ability: 299,
                 target: 1,
                 ..Default::default()
             }];
             miner.buffs.push(271);
-            assert_eq!(refuge(&world, &data, &miner, true), Some(4));
+            assert_eq!(
+                refuge(&world, &data, &miner, true, &deadlines(&world, &data)),
+                Some(4)
+            );
         }
     }
 }

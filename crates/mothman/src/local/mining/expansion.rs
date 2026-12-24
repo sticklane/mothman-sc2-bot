@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const PATCH_LIMIT: usize = 8;
 const WORKERS_PER_PATCH: u32 = 2;
 const CONFIRM_LOOPS: u32 = 8;
+// Ten seconds of fog can hide a force that just destroyed the source of vision.
+const CONTACT_LOOPS: u32 = 224;
+const ROUTE_RETRY_LOOPS: u32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BaseOccupancy {
@@ -28,6 +31,15 @@ pub(super) struct Expansion {
     pending: HashMap<u64, (u32, u64)>,
     tick: Option<u32>,
     proposed_tick: Option<u32>,
+    retry: HashMap<(u64, u64), u32>,
+    hazards: HashMap<u64, (f32, f32, u32)>,
+}
+
+struct Transfer<'a> {
+    worker: &'a Unit,
+    patch: &'a Unit,
+    destination: &'a Unit,
+    origin: u64,
 }
 
 struct Census<'a> {
@@ -139,16 +151,68 @@ impl Expansion {
         }
     }
 
-    pub(super) fn propose(
+    pub(super) fn transfer(
         &mut self,
         world: &World,
         race: WorkerRace,
         excluded: &HashSet<u64>,
-    ) -> Option<(u64, u64)> {
+        path: impl FnOnce(u64, (f32, f32)) -> Result<f32, Box<dyn std::error::Error>>,
+    ) -> Result<Option<(u64, u64)>, Box<dyn std::error::Error>> {
+        let Some(t) = self.select(world, race, excluded) else {
+            return Ok(None);
+        };
+        if !self.hazards.is_empty() {
+            // Mineral centers are unpathable. Sample the approach on the drop-off side.
+            let d = distance2(t.destination, t.patch).sqrt() as f32;
+            let offset = 1.75_f32.min(d * 0.5);
+            if offset <= 0. {
+                return Ok(None);
+            }
+            let edge = (
+                t.patch.x + (t.destination.x - t.patch.x) * offset / d,
+                t.patch.y + (t.destination.y - t.patch.y) * offset / d,
+            );
+            let length = path(t.worker.tag, edge)?;
+            // For a path entering an enemy's radius, the sum of distances to
+            // that enemy cannot exceed path length plus twice the radius.
+            let unsafe_route = self.hazards.values().any(|&(x, y, _)| {
+                let dist = |u: &Unit| (u.x - x).hypot(u.y - y);
+                dist(t.worker) + dist(t.patch) <= length + offset + 2. * MINERAL_RADIUS as f32
+            });
+            if !length.is_finite() || length <= 0. || unsafe_route {
+                // Budget one SC2 query per step. Try another pair next step.
+                self.retry.insert(
+                    (t.origin, t.destination.tag),
+                    world.tick.saturating_add(ROUTE_RETRY_LOOPS),
+                );
+                return Ok(None);
+            }
+        }
+        Ok(Some((t.worker.tag, t.patch.tag)))
+    }
+
+    fn select<'a>(
+        &mut self,
+        world: &'a World,
+        race: WorkerRace,
+        excluded: &HashSet<u64>,
+    ) -> Option<Transfer<'a>> {
         if self.tick.is_some_and(|tick| world.tick < tick) {
             *self = Self::default();
         }
         self.tick = Some(world.tick);
+        self.hazards.retain(|tag, &mut (x, y, tick)| {
+            world.tick - tick <= CONTACT_LOOPS
+                && !world.dead_units.contains(tag)
+                && world.visibility(x, y) != Some(2)
+        });
+        for e in world.enemies.values() {
+            if e.health > 0. && !e.hallucination && !world.dead_units.contains(&e.tag) {
+                self.hazards.insert(e.tag, (e.x, e.y, world.tick));
+            }
+        }
+        self.retry
+            .retain(|_, tick| !self.hazards.is_empty() && world.tick < *tick);
         let census = self.census(world, race);
         self.pending.retain(|tag, (tick, patch)| {
             world.tick.saturating_sub(*tick) < CONFIRM_LOOPS
@@ -190,7 +254,8 @@ impl Expansion {
                 continue;
             };
             let source = census.occupancy[origin];
-            if source.ideal == 0 || source.assigned < source.ideal {
+            let present = source.assigned.saturating_sub(source.in_transit);
+            if source.ideal == 0 || present < source.ideal {
                 continue;
             }
             let idle = unit.orders.is_empty();
@@ -204,7 +269,7 @@ impl Expansion {
                 }
                 _ => false,
             };
-            if !idle && !(mineral && source.assigned > source.ideal) {
+            if !idle && !(mineral && present > source.ideal) {
                 continue;
             }
             for (&tag, &(patch, line)) in &census.patches {
@@ -212,13 +277,23 @@ impl Expansion {
                 let destination = census.occupancy[line];
                 if destination.assigned < destination.ideal
                     && load < WORKERS_PER_PATCH
+                    && !self.retry.contains_key(&(source.base, destination.base))
                     && safe_route(world, unit, patch)
+                    && safe_route(world, unit, census.bases[line])
                 {
-                    options.push((line, !idle, load, distance2(unit, patch), unit.tag, tag));
+                    options.push((
+                        line,
+                        !idle,
+                        load,
+                        distance2(unit, patch),
+                        unit.tag,
+                        tag,
+                        source.base,
+                    ));
                 }
             }
         }
-        let (_, _, _, _, worker, patch) = options.into_iter().min_by(|a, b| {
+        let (line, _, _, _, worker, patch, origin) = options.into_iter().min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then(a.1.cmp(&b.1))
                 .then(a.2.cmp(&b.2))
@@ -227,7 +302,12 @@ impl Expansion {
                 .then(a.5.cmp(&b.5))
         })?;
         self.proposed_tick = Some(world.tick);
-        Some((worker, patch))
+        Some(Transfer {
+            worker: &world.allies[&worker],
+            patch: census.patches[&patch].0,
+            destination: census.bases[line],
+            origin,
+        })
     }
 }
 
@@ -257,7 +337,7 @@ pub(super) fn safe_route(world: &World, from: &Unit, to: &Unit) -> bool {
     })
 }
 
-fn town_hall(race: WorkerRace, kind: u32) -> bool {
+pub(super) fn town_hall(race: WorkerRace, kind: u32) -> bool {
     matches!(
         (race, kind),
         (WorkerRace::Terran, 18 | 130 | 132)
@@ -325,6 +405,17 @@ mod tests {
         }
     }
 
+    impl Expansion {
+        fn propose(
+            &mut self,
+            world: &World,
+            race: WorkerRace,
+            excluded: &HashSet<u64>,
+        ) -> Option<(u64, u64)> {
+            self.select(world, race, excluded)
+                .map(|t| (t.worker.tag, t.patch.tag))
+        }
+    }
     fn fixture() -> World {
         let gather = |tag| Unit {
             orders: vec![Order {
@@ -380,7 +471,15 @@ mod tests {
         let mut world = fixture();
         let mut mining = Mining::default();
         let mut orders = Vec::new();
-        mining.propose_expansion(&world, WorkerRace::Zerg, &[], &mut orders);
+        mining
+            .propose_expansion(
+                &world,
+                WorkerRace::Zerg,
+                &[],
+                &mut orders,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
         assert_eq!(orders[0].tags, [4]);
         assert_eq!(orders[0].target, Target::Unit(11));
         let mut scheduler = Scheduler::new(Caps {
@@ -407,7 +506,15 @@ mod tests {
 
         world.tick += 4;
         orders.clear();
-        mining.propose_expansion(&world, WorkerRace::Zerg, &[], &mut orders);
+        mining
+            .propose_expansion(
+                &world,
+                WorkerRace::Zerg,
+                &[],
+                &mut orders,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
         assert_eq!(orders[0].tags, [1]);
         let batch = scheduler
             .schedule(world.tick, &orders, &controlled, &HashSet::new(), None)
@@ -415,7 +522,15 @@ mod tests {
         mining.record_accepted(world.tick, &batch, &ack);
         world.tick += 2;
         orders.clear();
-        mining.propose_expansion(&world, WorkerRace::Zerg, &[], &mut orders);
+        mining
+            .propose_expansion(
+                &world,
+                WorkerRace::Zerg,
+                &[],
+                &mut orders,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
         assert!(orders.is_empty());
         mining.propose(&world, WorkerRace::Zerg, &[], &mut orders);
         assert!(!orders.iter().any(|order| order.tags.contains(&4)));
@@ -494,6 +609,81 @@ mod tests {
                 [2, 2, 1]
             );
             assert_eq!(expansion.propose(&world, race, &HashSet::new()), None);
+        }
+    }
+
+    #[test]
+    fn arriving_evacuees_do_not_displace_settled_miners() {
+        let mut world = fixture();
+        world.allies.remove(&4);
+        world.allies.get_mut(&3).unwrap().x = 24.;
+        let mut e = Expansion::default();
+        assert_eq!(e.occupancy(&world, WorkerRace::Zerg)[0].in_transit, 1);
+        assert_eq!(e.propose(&world, WorkerRace::Zerg, &HashSet::new()), None);
+        world.allies.get_mut(&3).unwrap().x = 5.;
+        assert!(
+            e.propose(&world, WorkerRace::Zerg, &HashSet::new())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn detour_rejection_leaves_an_alternate_route_next_step() {
+        let mut world = fixture();
+        add_third_base(&mut world);
+        world.enemies.insert(300, unit(300, 48, 32., 24.));
+        let mut e = Expansion::default();
+        let excluded = HashSet::new();
+        let race = WorkerRace::Zerg;
+        let result = e
+            .transfer(&world, race, &excluded, |worker, point| {
+                assert_eq!(worker, 4);
+                assert_eq!(point, (31., 5.5));
+                Ok(55.)
+            })
+            .unwrap();
+        assert!(result.is_none());
+        world.tick += 4;
+        assert_eq!(
+            e.transfer(&world, race, &excluded, |_, point| {
+                assert_eq!(point, (5., 31.5));
+                Ok(27.)
+            })
+            .unwrap(),
+            Some((4, 12))
+        );
+    }
+
+    #[test]
+    fn fog_does_not_immediately_reopen_a_dangerous_transfer() {
+        for dead in [true, false] {
+            let mut world = fixture();
+            let mut e = Expansion::default();
+            world.enemies.insert(300, unit(300, 48, 18., 5.));
+            let excluded = HashSet::new();
+            let race = WorkerRace::Zerg;
+            assert_eq!(
+                e.transfer(&world, race, &excluded, |_, _| unreachable!())
+                    .unwrap(),
+                None
+            );
+            world.enemies.clear();
+            world.tick += 4;
+            assert_eq!(
+                e.transfer(&world, race, &excluded, |_, _| Ok(26.)).unwrap(),
+                None
+            );
+            if dead {
+                world.dead_units.push(300);
+            } else {
+                world.tick += CONTACT_LOOPS;
+            }
+            world.tick += 4;
+            assert_eq!(
+                e.transfer(&world, race, &excluded, |_, _| unreachable!())
+                    .unwrap(),
+                Some((4, 11))
+            );
         }
     }
 

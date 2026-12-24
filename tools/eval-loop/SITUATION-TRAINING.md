@@ -8,6 +8,22 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Do miners escape and resume mining?
+
+Use the offline matchplay and raider binaries on Persephone. Start with all six cases at 896 loops. Repeat the single attacks at 1408 to expose late losses after the town hall falls.
+
+```bash
+python3 -B tools/eval-loop/evacuation_drill.py "$LIVE" "$RAIDER" "$OUT/base" --arena-dir "$ARENA" --jobs 3
+python3 -B tools/eval-loop/evacuation_drill.py "$CANDIDATE" "$RAIDER" "$OUT/change" --arena-dir "$ARENA" --jobs 3 --shadow "$LIVE"
+python3 -B tools/eval-loop/evacuation_drill.py "$CANDIDATE" "$RAIDER" "$OUT/late" --arena-dir "$ARENA" --limit 1408 --cases south first full light --jobs 3 --shadow "$LIVE"
+```
+
+Repeat the last command with the live binary, a fresh output directory and no shadow for the paired comparison. Add `--review` to rescore a saved run with the original arguments. It checks both binaries, map, starting side, spawn and attack counts, replay hash, clock and initial mining. An early victory can end a covered game before 1408 loops. Keep it separate from fixed-clock comparisons.
+
+The first, full and south starts reproduce Marine and Marauder positions from AI Arena match 5230268 at loops 12208, 12224 and 12544. Units are fresh. The scripted Zerg guest controls the Terran attackers. All cases use natural resource fields, two working expansions with 16 original Probes each and a spare Nexus. The light case sends one Marine. The covered case adds 14 Stalkers before contact. The double case starts both groups simultaneously with the same southern attack-move destination.
+
+Read each line separately. Compare the original miners alive, their Nexus and all Probe deaths across the map. A defense gather order counts once per miner. A later expansion order can send the same worker back. Reentry means passing within 12 of the starting hall after moving more than 15 away. A return trip counts when the miner targets a different Nexus within 10 of it. That is evidence of mining activity. Only the total minerals collected measure income, and new workers also contribute. Check orders after the first divergence and through the loss of vision.
+
 ### Can the raiders catch a retreating shooter?
 
 Use the offline matchplay and raider binaries with Ultralove installed in the arena. Keep each run in a fresh directory outside the checkout.

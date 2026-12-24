@@ -121,12 +121,13 @@ impl Mining {
         race: WorkerRace,
         reserved: &[ProductionSlot],
         orders: &mut Vec<Candidate>,
-    ) {
+        path: impl FnOnce(u64, (f32, f32)) -> Result<f32, Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if world.tick == 0 {
-            return;
+            return Ok(());
         }
         let excluded = self.transfer_exclusions(world, reserved, orders);
-        if let Some((worker, patch)) = self.expansion.propose(world, race, &excluded) {
+        if let Some((worker, patch)) = self.expansion.transfer(world, race, &excluded, path)? {
             orders.push(Candidate {
                 source: EXPANSION_MINING,
                 intent: Intent::Routine,
@@ -137,6 +138,7 @@ impl Mining {
                 events: NonZeroU32::MIN,
             });
         }
+        Ok(())
     }
 
     pub fn base_occupancy(&self, world: &World, race: WorkerRace) -> Vec<BaseOccupancy> {

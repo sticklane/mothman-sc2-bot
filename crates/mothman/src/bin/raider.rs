@@ -107,6 +107,8 @@ impl Wave {
             matches!(
                 self.kind,
                 18 | 35
+                    | 59
+                    | 84
                     | 498
                     | 500
                     | 692
@@ -143,7 +145,7 @@ impl Wave {
 fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
-        ORACLE | BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110 | 53
+        ORACLE | BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 51 | 73 | 74 | 110 | 53
     )
 }
 

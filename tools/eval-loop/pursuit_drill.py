@@ -1,16 +1,9 @@
 """Measure whether melee raiders survive pursuit and still threaten the opponent."""
 
-import argparse
-import json
 import math
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-from assault_study import frames, replay
-from native_duel import run_duel, validate_front_evidence
-from native_match import resolve_map
-from native_opening import sha256
+from front_drill import checked_front, run_cases
 
 MAP = "UltraloveAIE_v2.SC2Map"
 SEED = 6792
@@ -104,44 +97,11 @@ def identify(samples, spec):
 
 
 def review(path, limit, hashes):
-    match = json.loads(path.read_bytes())
-    host, guest = match["host"], match["guest"]
     spec = scenario(path.stem)
-    raid = path.with_suffix(".raid")
-    common = {
-        "map": MAP,
-        "map_sha256": hashes["map"],
-        "seed": SEED,
-        "race": "Zerg",
-        "loop_limit": limit,
-        "end_tick": limit,
-        "result": "Limit",
-        "gas": True,
-        "expand": True,
-        "raid_sha256": sha256(raid),
-        "replay_sha256": host["replay_sha256"],
-    }
-    if (
-        json.loads(raid.read_bytes()) != spec
-        or any(row.get(k) != v for row in (host, guest) for k, v in common.items())
-        or host["binary_sha256"] != guest["opponent_binary_sha256"]
-        or guest["binary_sha256"] != host["opponent_binary_sha256"]
-        or host["binary_sha256"] != hashes["host"]
-        or guest["binary_sha256"] != hashes["guest"]
-        or host.get("shadow", {}).get("binary_sha256") != hashes["shadow"]
-        or guest["player_id"] != 3 - host["player_id"]
-        or host["stats"]["rejected"]
-        or host["stats"]["delayed_errors"]
-        or host["study"]["start"] != 4
-    ):
-        raise ValueError("unexpected drill settings, build or command errors")
-    evidence = guest["raid"]
-    validate_front_evidence(evidence, spec["front"], kite=spec["kite"])
-    game = replay(host)
+    host, game, samples, evidence = checked_front(
+        path, limit, hashes, spec, arena=MAP, seed=SEED, race="Zerg"
+    )
     side = host["player_id"]
-    if math.dist(game["bases"][str(side)][1:], spec["home"]) > 1:
-        raise ValueError("reversed start")
-    samples = frames(host)
     pack, enemy = identify(samples, spec)
     steps = evidence.get("kite_orders", [])
     if any(actor != enemy or not 44 <= tick < limit for tick, actor, _ in steps):
@@ -175,57 +135,16 @@ def review(path, limit, hashes):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("binary", "raider", "out"):
-        parser.add_argument(name, type=Path)
-    parser.add_argument("--arena-dir", type=Path, required=True)
-    parser.add_argument("--shadow", type=Path)
-    parser.add_argument("--limit", type=int, choices=(480, 960), default=480)
-    parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
-    parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--review", action="store_true")
-    args = parser.parse_args()
-    if len(set(args.cases)) != len(args.cases) or args.jobs < 1:
-        parser.error("use distinct cases and a positive job count")
-    arena_map = resolve_map(args.arena_dir, MAP)
-    hashes = {
-        "host": sha256(args.binary),
-        "guest": sha256(args.raider),
-        "map": sha256(arena_map),
-        "shadow": sha256(args.shadow) if args.shadow else None,
-    }
-
-    def run(key):
-        path = args.out / (key + ".json")
-        if not args.review:
-            args.out.mkdir(parents=True, exist_ok=True)
-            raid = path.with_suffix(".raid")
-            recording = path.with_suffix(".SC2Replay")
-            if path.exists() or recording.exists():
-                raise FileExistsError("choose a fresh output directory")
-            with raid.open("x") as f:
-                json.dump(scenario(key), f)
-            match = run_duel(
-                args.binary,
-                arena_map,
-                host_race="Zerg",
-                guest_race="Zerg",
-                seed=SEED,
-                loop_limit=args.limit,
-                gas=True,
-                expand=True,
-                study_from=4,
-                raid=raid,
-                guest_binary=args.raider,
-                shadow=args.shadow,
-                replay=recording,
-            )
-            path.write_text(json.dumps(match))
-        return review(path, args.limit, hashes)
-
-    with ThreadPoolExecutor(args.jobs) as pool:
-        for result in pool.map(run, args.cases):
-            print(json.dumps(result), flush=True)
+    run_cases(
+        __doc__,
+        scenario,
+        review,
+        arena=MAP,
+        seed=SEED,
+        race="Zerg",
+        cases=CASES,
+        limits=(480, 960),
+    )
 
 
 if __name__ == "__main__":

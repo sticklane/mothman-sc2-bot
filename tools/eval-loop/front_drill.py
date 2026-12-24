@@ -1,0 +1,113 @@
+"""Run fixed-clock SC2 front drills and check both players against the frozen inputs."""
+
+import argparse
+import json
+import math
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from assault_study import frames, replay
+from native_duel import run_duel, validate_front_evidence
+from native_match import resolve_map
+from native_opening import sha256
+
+
+def checked_front(path, limit, hashes, spec, *, arena, seed, race):
+    match = json.loads(path.read_bytes())
+    host, guest = match["host"], match["guest"]
+    raid = path.with_suffix(".raid")
+    common = {
+        "map": arena,
+        "map_sha256": hashes["map"],
+        "seed": seed,
+        "loop_limit": limit,
+        "end_tick": limit,
+        "result": "Limit",
+        "gas": True,
+        "expand": True,
+        "raid_sha256": sha256(raid),
+        "replay_sha256": host["replay_sha256"],
+    }
+    if (
+        json.loads(raid.read_bytes()) != spec
+        or any(row.get(k) != v for row in (host, guest) for k, v in common.items())
+        or host["race"] != race
+        or guest["race"] != "Zerg"
+        or host["binary_sha256"] != guest["opponent_binary_sha256"]
+        or guest["binary_sha256"] != host["opponent_binary_sha256"]
+        or host["binary_sha256"] != hashes["host"]
+        or guest["binary_sha256"] != hashes["guest"]
+        or host.get("shadow", {}).get("binary_sha256") != hashes["shadow"]
+        or guest["player_id"] != 3 - host["player_id"]
+        or host["stats"]["rejected"]
+        or host["stats"]["delayed_errors"]
+        or host["study"]["start"] != 4
+    ):
+        raise ValueError("unexpected drill settings, build or command errors")
+    evidence = guest["raid"]
+    validate_front_evidence(
+        evidence,
+        spec["front"],
+        kite=spec.get("kite", False),
+        advance=spec.get("advance", False),
+    )
+    game = replay(host)
+    side = host["player_id"]
+    if math.dist(game["bases"][str(side)][1:], spec["home"]) > 1:
+        raise ValueError("reversed start")
+    samples = frames(host)
+    return host, game, samples, evidence
+
+
+def run_cases(description, scenario, review, *, arena, seed, race, cases, limits):
+    parser = argparse.ArgumentParser(description=description)
+    for name in ("binary", "raider", "out"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--arena-dir", type=Path, required=True)
+    parser.add_argument("--shadow", type=Path)
+    parser.add_argument("--limit", type=int, choices=limits, default=limits[0])
+    parser.add_argument("--cases", choices=cases, nargs="+", default=cases)
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--review", action="store_true")
+    args = parser.parse_args()
+    if len(set(args.cases)) != len(args.cases) or args.jobs < 1:
+        parser.error("use distinct cases and a positive job count")
+    arena_map = resolve_map(args.arena_dir, arena)
+    hashes = {
+        "host": sha256(args.binary),
+        "guest": sha256(args.raider),
+        "map": sha256(arena_map),
+        "shadow": sha256(args.shadow) if args.shadow else None,
+    }
+
+    def run(key):
+        path = args.out / (key + ".json")
+        if not args.review:
+            args.out.mkdir(parents=True, exist_ok=True)
+            raid = path.with_suffix(".raid")
+            recording = path.with_suffix(".SC2Replay")
+            if path.exists() or recording.exists():
+                raise FileExistsError("choose a fresh output directory")
+            with raid.open("x") as f:
+                json.dump(scenario(key), f)
+            match = run_duel(
+                args.binary,
+                arena_map,
+                host_race=race,
+                guest_race="Zerg",
+                seed=seed,
+                loop_limit=args.limit,
+                gas=True,
+                expand=True,
+                study_from=4,
+                raid=raid,
+                guest_binary=args.raider,
+                shadow=args.shadow,
+                replay=recording,
+            )
+            path.write_text(json.dumps(match))
+        return review(path, args.limit, hashes)
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for result in pool.map(run, args.cases):
+            print(json.dumps(result), flush=True)
