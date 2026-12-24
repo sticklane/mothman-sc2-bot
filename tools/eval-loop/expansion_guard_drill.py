@@ -99,6 +99,52 @@ def response(frames, guards, center=SOUTH):
     }
 
 
+def rebuilds(frames, center):
+    """Track accepted orders and visible foundations separately at this line."""
+    if not frames or frames[0]["tick"] != START:
+        raise ValueError("missing original expansion")
+
+    def halls(frame):
+        return {
+            u[0]
+            for u in frame["units"]
+            if not u[1] and u[2] == 59 and math.dist(u[3:5], center) < 12 and u[5] > 0
+        }
+
+    initial = halls(frames[0])
+    if len(initial) != 1:
+        raise ValueError("expected one original Nexus")
+    first_missing = None
+    attempts = []
+    seen = set()
+    for frame in frames:
+        present = halls(frame)
+        if initial & present:
+            continue
+        if first_missing is None:
+            first_missing = frame["tick"]
+        seen.update(present)
+        for c in frame["commands"]:
+            if (
+                c["code"] != 1
+                or c["ability"] != 880
+                or not c.get("point")
+                or math.dist(c["point"], center) >= 12
+            ):
+                continue
+            visible = sum(
+                u[1] and u[2] in (48, 51) and math.dist(u[3:5], c["point"]) <= RADIUS
+                for u in frame["units"]
+            )
+            attempts.append({"tick": frame["tick"], "visible_attackers": visible})
+    return {
+        "first_missing": first_missing,
+        "orders": attempts,
+        "foundations": len(seen),
+        "replacements_lost": len(seen - halls(frames[-1])),
+    }
+
+
 def review(path, limit, hashes):
     key = path.stem
     host, game, samples, _ = checked_front(
@@ -112,6 +158,7 @@ def review(path, limit, hashes):
         "limit": limit,
         "response": response(samples[START // 4 :], CASES[key][0]),
         "line": line(samples, SOUTH),
+        "rebuilds": rebuilds(samples[START // 4 :], SOUTH),
         "losses": losses,
         "kills": kills,
         "minerals": host["score"]["collected_minerals"],

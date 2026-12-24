@@ -72,6 +72,8 @@ python3 -B tools/eval-loop/expansion_guard_drill.py "$CANDIDATE" "$RAIDER" "$OUT
 
 Use `--cases two8 four8` to change guard strength against the same eight attackers. Compare the first sighting with the peak visible force. Check how many original guards were sent away before contact and then ordered back. A return order alone tells you nothing about whether they arrived in time. Check guard losses, the Nexus, surviving original miners with a return at another base and map-wide income together. Run both arms through 2016 loops (90 game seconds) or extend both with `--limit 2688`. A damaged Nexus can still fall after the guards arrive.
 
+Use the longer run to check whether a second Nexus falls at the same site. Under `rebuilds`, `first_missing` records the first observation without the original Nexus. Each accepted build order within 12 tiles includes the number of visible Marines and Marauders nearby. Zero can mean the bot lost vision. Count distinct new Nexus tags in `foundations` and check `replacements_lost` at the end. An accepted order may never produce a foundation. A missing foundation can also mean a cancellation. Check the replay for kills and look for alternate expansion sites before crediting a recovery.
+
 ### Is there enough time to get everyone back to the main?
 
 On Incorporeal the t6 expansion came under fire while the third Nexus was unfinished. The drill omits that construction site and starts 16 working Probes at the expansion. Only the main can take them at first contact. The scripted attack uses the approximate approach at loop 7540, fresh units and no later reinforcements.

@@ -324,7 +324,7 @@ impl Frame {
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
         placement: &mut Option<bool>,
-        build_natural: super::natural::Action,
+        (build_natural, expansion): (super::natural::Action, &mut FirstBuilding),
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
             return Ok(None);
@@ -461,8 +461,7 @@ impl Frame {
         }
         if build_natural == super::natural::Action::Build
             && let Some(site) = &self.natural
-            && let Some(place) =
-                FirstBuilding::default().find_placement(game, world, data, site, true)?
+            && let Some(place) = expansion.find_placement(game, world, data, site, true)?
         {
             return Ok(site.reserve(ledger, place).map(|order| {
                 PurchasePlan::Building(OpeningBuilding::expansion(self.race), order)

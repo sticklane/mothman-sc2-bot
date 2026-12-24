@@ -293,6 +293,7 @@ pub fn play(
     let mut expansion_log = Vec::new();
     let mut last_expansion_state = None;
     let mut planner = natural::Planner::default();
+    let mut expansion = mothman::local::building::FirstBuilding::default();
     let mut starting_base = None;
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
@@ -542,6 +543,9 @@ pub fn play(
             )?;
         }
         let mut ledger = frame.ledger(&world);
+        if expand && let Some(w) = previous.as_deref() {
+            expansion.observe_losses(w, &world);
+        }
         let build_natural = if expand || trace_strategy {
             // Forecasts may infer more workers from assignment counts.
             // Physical eligibility always uses the original census.
@@ -596,7 +600,7 @@ pub fn play(
             &data,
             &mut ledger,
             &mut placement,
-            build_natural,
+            (build_natural, &mut expansion),
         )?;
         if let Some(reason) = frame.capacity(world.minerals, placement) {
             *stats.capacity_frames.entry(reason).or_default() += 1;
@@ -613,15 +617,11 @@ pub fn play(
             let recall = (race == WorkerRace::Protoss && runtime.recall_ready(world.tick))
                 .then(|| recall_miners(&world, &data, || mining.vacancies(&world, race)))
                 .flatten();
-            for proposal in defense.into_iter().chain(recall) {
-                // The exchange estimate assumes the whole group can respond.
-                // Never split off a builder that the ledger has already reserved.
-                if slots
-                    .iter()
-                    .any(|slot| proposal.tags.contains(&slot.producer.0))
-                {
-                    continue;
-                }
+            let orders =
+                MineralSupport::available_orders(defense.into_iter().chain(recall), |tag| {
+                    slots.iter().any(|slot| slot.producer.0 == tag)
+                });
+            for proposal in orders {
                 external.push(Candidate {
                     source: SUPPORT,
                     intent: proposal.intent,

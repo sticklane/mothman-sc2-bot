@@ -203,6 +203,31 @@ impl MineralSupport {
         }
     }
 
+    /// Exclude reserved producers before joining independent mineral walks.
+    /// A coordinated attack still needs every member of its original group.
+    pub fn available_orders(
+        proposals: impl IntoIterator<Item = Proposal>,
+        reserved: impl Fn(u64) -> bool,
+    ) -> Vec<Proposal> {
+        let mut orders: Vec<Proposal> = Vec::new();
+        for proposal in proposals {
+            if proposal.tags.iter().copied().any(&reserved) {
+                continue;
+            }
+            if proposal.intent == Intent::Escape
+                && proposal.order.ability == GATHER
+                && let Some(group) = orders
+                    .iter_mut()
+                    .find(|other| other.intent == proposal.intent && other.order == proposal.order)
+            {
+                group.tags.extend(proposal.tags);
+            } else {
+                orders.push(proposal);
+            }
+        }
+        orders
+    }
+
     /// Call only for members of an acknowledged support command.
     pub fn accepted(&mut self, world: &World, ability: u32, tag: u64, target: u64) {
         let previous = self.assignments.remove(&tag);
@@ -597,5 +622,40 @@ impl MineralSupport {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_orders_share_a_patch_only_after_builder_reservations() {
+        let escape = |tag| harvest(tag, 100, Intent::Escape);
+        let other = harvest(4, 101, Intent::Escape);
+        let resume = harvest(5, 100, Intent::Routine);
+        let attack = Proposal {
+            tags: vec![2, 6],
+            order: Order {
+                ability: ATTACK,
+                target: 77,
+                ..Default::default()
+            },
+            intent: Intent::Routine,
+        };
+        let orders = MineralSupport::available_orders(
+            [
+                escape(1),
+                other.clone(),
+                escape(2),
+                resume.clone(),
+                escape(3),
+                attack,
+            ],
+            |tag| tag == 2,
+        );
+        let mut group = escape(1);
+        group.tags.push(3);
+        assert_eq!(orders, [group, other, resume]);
     }
 }

@@ -121,6 +121,23 @@ fn rally(world: &World, map: &MapInfo, home: Point) -> Option<Point> {
     )
 }
 
+// Guards already posted at a working expansion stay there while they can
+// contest it. Regroup if the visible raid is ahead by an entire wave.
+fn contestable(base: &Unit, data: &UnitData, force: &[&Unit], enemies: &[&Unit]) -> bool {
+    let nearby = |units: &[&Unit]| {
+        units
+            .iter()
+            .filter(|u| {
+                distance(xy(u), xy(base)) <= super::HOME_RADIUS && !mothman::perception::worker(u)
+            })
+            .filter_map(|u| data.units.get(&u.kind))
+            .filter(|k| !k.structure && k.ground_range > 0.)
+            .map(|k| k.food_required)
+            .sum::<f32>()
+    };
+    nearby(enemies) < nearby(force) + DEPARTURE_SUPPLY
+}
+
 impl Operations {
     // Only accepted movement still visible in the current observation
     // can defer a shot. Expire a stalled route and never inherit a queue.
@@ -237,6 +254,17 @@ impl Operations {
                 }
             }
         }
+        let other_expansions: Vec<_> = super::watch::working_bases(world)
+            .filter(|b| {
+                self.protect_growth
+                    && self
+                        .home
+                        .is_some_and(|home| distance(home, xy(b)) > ARRIVAL_RADIUS)
+                    && distance(goal, xy(b)) > super::HOME_RADIUS
+            })
+            .map(|b| (xy(b), contestable(b, data, force, enemies)))
+            .collect();
+        let mut regroup = Vec::new();
         let mut route = Vec::new();
         let target = if self.protect_growth {
             DEPARTURE_SUPPLY * 3.
@@ -262,8 +290,36 @@ impl Operations {
                     distance(xy(unit), goal) <= ARRIVAL_RADIUS,
                 )
             {
-                route.push(unit.tag);
+                let nearby = other_expansions
+                    .iter()
+                    .filter(|(base, _)| distance(xy(unit), *base) <= super::HOME_RADIUS)
+                    .min_by(|(a, _), (b, _)| {
+                        distance(xy(unit), *a)
+                            .total_cmp(&distance(xy(unit), *b))
+                            .then_with(|| a.0.total_cmp(&b.0))
+                            .then_with(|| a.1.total_cmp(&b.1))
+                    });
+                match nearby {
+                    Some((_, true)) => (),
+                    Some((_, false)) => regroup.push(unit.tag),
+                    None => route.push(unit.tag),
+                }
             }
+        }
+        // An attack-move would immediately reacquire the larger force.
+        if !regroup.is_empty() {
+            external.push(Candidate {
+                source: super::ARMY,
+                intent: super::Intent::Routine,
+                ability: 16,
+                target: super::Target::Point {
+                    x: goal.0,
+                    y: goal.1,
+                },
+                tags: regroup,
+                value: 1,
+                events: super::NonZeroU32::MIN,
+            });
         }
         self.reserve_formed |= supply >= target;
         attack_route(external, goal, route);

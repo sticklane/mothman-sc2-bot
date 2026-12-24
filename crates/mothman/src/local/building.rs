@@ -10,8 +10,12 @@ use std::{
     error::Error,
 };
 
+const SEPARATE_BASE_DISTANCE: f32 = 12.0;
+
 #[derive(Debug, Serialize, Default)]
 pub struct FirstBuilding {
+    #[serde(skip)]
+    lost: Vec<(f32, f32)>,
     kind: u32,
     trigger_supply: u32,
     cost: (u32, u32),
@@ -25,7 +29,41 @@ pub struct FirstBuilding {
     pub builder: Option<u64>,
 }
 
+fn clear_site(point: (f32, f32), visibility: Option<u8>, world: &World, data: &UnitData) -> bool {
+    visibility == Some(2)
+        && !world.enemies.values().any(|u| {
+            !u.hallucination
+                && u.health > 0.
+                && !world.dead_units.contains(&u.tag)
+                && distance(point, u) <= SEPARATE_BASE_DISTANCE
+                && data
+                    .units
+                    .get(&u.kind)
+                    .is_some_and(|k| crate::perception::ground_range(u, k) > 0.)
+        })
+}
+
 impl FirstBuilding {
+    /// A placement query can succeed while the army that just destroyed
+    /// the base is in fog. Check current vision at placement, even after a scout passed.
+    pub fn observe_losses(&mut self, before: &World, world: &World) {
+        for tag in &world.dead_units {
+            if let Some(hall) = before.allies.get(tag)
+                && town_hall(hall, before)
+                && !self.lost.contains(&(hall.x, hall.y))
+            {
+                self.lost.push((hall.x, hall.y));
+            }
+        }
+    }
+
+    fn awaiting_clearance(&self, p: (f32, f32), world: &World, data: &UnitData) -> bool {
+        self.lost
+            .iter()
+            .any(|&(x, y)| (p.0 - x).hypot(p.1 - y) <= SEPARATE_BASE_DISTANCE)
+            && !clear_site(p, world.visibility(p.0, p.1), world, data)
+    }
+
     pub fn observe(
         &mut self,
         world: &World,
@@ -112,6 +150,11 @@ impl FirstBuilding {
         let route_expansion = expansion && compare_routes;
         let site_groups = if expansion {
             let mut groups = expansion_sites(hall, world, data);
+            if compare_routes {
+                for group in &mut groups {
+                    group.retain(|p| !self.awaiting_clearance(*p, world, data));
+                }
+            }
             if !compare_routes {
                 // Scripted opening drills test the first mineral line.
                 groups.truncate(1);
@@ -184,7 +227,8 @@ impl FirstBuilding {
             .filter(|p| can_leave_line(world, &world.allies[&p.0]))
             .collect();
         let mut batches = BTreeMap::<u64, Vec<_>>::new();
-        for group in groups {
+        for mut group in groups {
+            group.retain(|p| !self.awaiting_clearance(*p, world, data));
             if let Some((builder, sites)) = repeat_group(world, group, &builders, &threats) {
                 batches.entry(builder.0).or_default().push(sites);
             }
@@ -765,7 +809,6 @@ fn grouped_expansion_sites(
     data: &UnitData,
     repeat_threats: Option<&[GroundThreat]>,
 ) -> Vec<Vec<(f32, f32)>> {
-    const SEPARATE_BASE_DISTANCE: f32 = 12.0;
     const CLUSTER_RADIUS: f32 = 15.0;
     let occupied: Vec<_> = world
         .allies
@@ -873,6 +916,45 @@ fn grouped_expansion_sites(
 mod tests {
     use super::*;
     use crate::world::UnitType;
+
+    #[test]
+    fn a_lost_base_needs_fresh_vision_and_no_ground_threat() {
+        let mut before = World::default();
+        let mut now = World::default();
+        let mut data = UnitData::default();
+        let unit = |tag, kind| Unit {
+            tag,
+            kind,
+            health: 100.,
+            x: 16.,
+            y: 18.,
+            ..Unit::default()
+        };
+        let point = (16., 18.);
+        for kind in [18, 59, 86] {
+            let mut sites = FirstBuilding::default();
+            before.allies.insert(1, unit(1, kind));
+            now.dead_units = vec![1];
+            sites.observe_losses(&before, &now);
+            sites.observe_losses(&World::default(), &now);
+            assert!(sites.awaiting_clearance((16., 20.), &now, &data));
+            assert!(!sites.awaiting_clearance((40., 18.), &now, &data));
+        }
+        assert!(!clear_site(point, Some(1), &now, &data));
+        assert!(!clear_site(point, None, &now, &data));
+        assert!(clear_site(point, Some(2), &now, &data));
+        now.enemies.insert(2, unit(2, 48));
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.,
+                ..Default::default()
+            },
+        );
+        assert!(!clear_site(point, Some(2), &now, &data));
+        now.dead_units.push(2);
+        assert!(clear_site(point, Some(2), &now, &data));
+    }
 
     #[test]
     fn a_reused_nexus_tag_does_not_move_production_away_from_power() {

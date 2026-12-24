@@ -1183,6 +1183,47 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_guard_stays_at_a_working_line_until_outnumbered() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        world.allies.insert(9, unit(9, 18, 8., 7.));
+        world.allies.insert(10, unit(10, 18, 33., 7.));
+        world.allies.insert(2, unit(2, 48, 33., 8.));
+        let orders = |world: &World, visible: u64| {
+            let mut ops = Operations {
+                protect_growth: true,
+                home: Some((1., 1.)),
+                ..Default::default()
+            };
+            let mut force = vec![&world.allies[&2]];
+            let raid: Vec<_> = (0..visible).map(|i| unit(100 + i, 48, 43., 7.)).collect();
+            let mut out = Vec::new();
+            ops.stage_guards(
+                world,
+                &data,
+                &map,
+                &mut force,
+                &raid.iter().collect::<Vec<_>>(),
+                &mut out,
+            );
+            out.into_iter()
+                .map(|c| (c.ability, c.tags))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(orders(&world, 0), [(ATTACK, vec![2])]);
+        world.allies.get_mut(&10).unwrap().assigned_harvesters = 8;
+        assert!(orders(&world, 0).is_empty());
+        assert!(orders(&world, 3).is_empty());
+        assert_eq!(orders(&world, 6), [(16, vec![2])]);
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 100,
+            ..Default::default()
+        });
+        assert!(orders(&world, 6).is_empty());
+    }
+
+    #[test]
     fn only_reserve_members_get_the_guard_directive_and_rally() {
         let (mut w, mut d, map) = fixture();
         w.allies.insert(9, unit(9, 18, 8., 7.));

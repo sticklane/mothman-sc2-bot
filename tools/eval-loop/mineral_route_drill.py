@@ -2,7 +2,7 @@
 
 from assault_study import score
 from evacuation_drill import line
-from expansion_guard_drill import START, response
+from expansion_guard_drill import START, rebuilds, response
 from front_drill import checked_front, run_cases
 
 HOME = [123.5, 24.5]
@@ -66,6 +66,7 @@ def review(path, limit, hashes):
             samples[START // 4 :], {73: guards} if guards else {}, BASE
         ),
         "line": line(samples, BASE),
+        "rebuilds": rebuilds(samples[START // 4 :], BASE),
         "losses": score(game["kills"], host["player_id"]),
         "kills": score(game["kills"], 3 - host["player_id"]),
         "minerals": host["score"]["collected_minerals"],

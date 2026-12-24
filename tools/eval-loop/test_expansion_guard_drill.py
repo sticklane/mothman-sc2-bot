@@ -1,6 +1,6 @@
 import unittest
 
-from expansion_guard_drill import CASES, SOUTH, response, scenario
+from expansion_guard_drill import CASES, SOUTH, rebuilds, response, scenario
 
 
 def sample(tick, *, seen=0, commands=(), extra=()):
@@ -49,6 +49,35 @@ class GuardTest(unittest.TestCase):
                 "guard_survivors": 1,
             },
         )
+
+    def test_rebuild_orders_do_not_imply_a_replacement_survived(self):
+        def hall(tag):
+            return [tag, False, 59, *SOUTH, 100]
+
+        build = {**order(3), "ability": 880}
+        rejected = {**build, "code": 2}
+        elsewhere = {**build, "point": [10, 10]}
+        frames = [
+            sample(300, extra=[hall(7)]),
+            sample(320, seen=3, commands=[build, rejected, elsewhere]),
+            sample(328, extra=[hall(8)]),
+            sample(340, commands=[build]),
+            sample(356, extra=[hall(9)]),
+        ]
+        self.assertEqual(
+            rebuilds(frames, SOUTH),
+            {
+                "first_missing": 320,
+                "orders": [
+                    {"tick": 320, "visible_attackers": 3},
+                    {"tick": 340, "visible_attackers": 0},
+                ],
+                "foundations": 2,
+                "replacements_lost": 1,
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "original Nexus"):
+            rebuilds([sample(300)], SOUTH)
 
     def test_held_position_is_not_a_return(self):
         rows = [sample(300), sample(320, seen=4, commands=[order(1, 2)])]
