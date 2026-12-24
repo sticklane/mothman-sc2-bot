@@ -37,6 +37,9 @@ struct Raid {
     // Commit to the visible town hall at the nominated expansion.
     #[serde(default)]
     attack_base: bool,
+    // Each attacker commits to the closest visible nominated hall.
+    #[serde(default)]
+    additional_bases: Vec<[f32; 2]>,
     // During a front drill, retreat toward the second anchor between shots.
     #[serde(default)]
     kite: bool,
@@ -182,11 +185,15 @@ impl Raid {
         {
             return Err("base attack requires a mobile ground front");
         }
+        if !self.additional_bases.is_empty() && !self.attack_base {
+            return Err("extra bases require a town hall attack");
+        }
         if self.home == self.natural
             || !self
                 .home
                 .into_iter()
                 .chain(self.natural)
+                .chain(self.additional_bases.iter().flatten().copied())
                 .all(f32::is_finite)
         {
             return Err("invalid raid anchors");
@@ -296,6 +303,7 @@ impl Raid {
         let inside =
             |[x, y]: [f32; 2]| x >= 0. && y >= 0. && x < map.width as f32 && y < map.height as f32;
         if !inside(self.natural)
+            || self.additional_bases.iter().any(|&p| !inside(p))
             || self
                 .zone
                 .as_ref()
@@ -345,7 +353,7 @@ impl Raid {
 
     fn target(&self, actor: &Unit, world: &World, range: f32) -> Option<Target> {
         if self.attack_base {
-            let [x, y] = self.natural;
+            let distance = |u: &Unit| (u.x - actor.x).hypot(u.y - actor.y);
             return world
                 .enemies
                 .values()
@@ -354,10 +362,12 @@ impl Raid {
                         && !u.flying
                         && u.health > 0.
                         && !u.hallucination
-                        && (u.x - x).hypot(u.y - y) <= 1.
+                        && std::iter::once(&self.natural)
+                            .chain(&self.additional_bases)
+                            .any(|&[x, y]| (u.x - x).hypot(u.y - y) <= 1.)
                         && enemy_visible(world, u)
                 })
-                .min_by_key(|u| u.tag)
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.tag.cmp(&b.tag)))
                 .map(|u| Target::Unit(u.tag));
         }
         if self.focus && actor.kind != ORACLE {
@@ -673,8 +683,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             let Some(target) = next else {
                 continue;
             };
+            // A base assault needs one acknowledged order per attacker.
+            // Auto-acquisition can precede its first observation.
             if ordered.get(&actor.tag) == Some(&target)
-                || matches!(target, Target::Unit(tag) if actor.orders.first().is_some_and(|order| order.target == tag))
+                || (!raid.attack_base
+                    && matches!(target, Target::Unit(tag) if actor.orders.first().is_some_and(|order| order.target == tag)))
             {
                 continue;
             }
@@ -763,6 +776,7 @@ mod tests {
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
             attack_base: false,
+            additional_bases: vec![],
             kite: false,
             zone: None,
             front: None,
@@ -943,7 +957,20 @@ mod tests {
             );
         }
         assert_eq!(raid.target(&actor, &world, 0.), Some(Target::Unit(3)));
+        raid.additional_bases.push([20., 26.]);
+        assert_eq!(raid.target(&actor, &world, 0.), Some(Target::Unit(2)));
+        let near = Unit {
+            x: 24.,
+            y: 26.,
+            ..Default::default()
+        };
+        assert_eq!(raid.target(&near, &world, 0.), Some(Target::Unit(3)));
         world.enemies.get_mut(&3).unwrap().flying = true;
+        assert_eq!(raid.target(&near, &world, 0.), Some(Target::Unit(2)));
+        raid.attack_base = false;
+        assert!(raid.validate(24, "Zerg").is_err());
+        raid.attack_base = true;
+        raid.additional_bases.clear();
         assert_eq!(raid.target(&actor, &world, 0.), None);
         raid.advance = false;
         assert!(raid.validate(24, "Zerg").is_err());
@@ -970,6 +997,7 @@ mod tests {
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
             attack_base: false,
+            additional_bases: vec![],
             kite: false,
             zone: None,
             front: None,

@@ -12,17 +12,33 @@ from native_match import resolve_map
 from native_opening import sha256
 
 
-def checked_front(path, limit, hashes, spec, *, arena, seed, race):
+def check_finish(host, guest, limit, *, allow_terminal=False):
+    result, end = host["result"], host["end_tick"]
+    expected = (
+        {"Victory": "Defeat", "Defeat": "Victory", "Tie": "Tie"}
+        if allow_terminal
+        else {}
+    )
+    complete = result == "Limit" and end == limit and guest["result"] == "Limit"
+    terminal = (
+        result in expected and guest["result"] == expected[result] and 0 < end <= limit
+    )
+    if guest["end_tick"] != end or not (complete or terminal):
+        raise ValueError("inconsistent drill results or end ticks")
+
+
+def checked_front(
+    path, limit, hashes, spec, *, arena, seed, race, allow_terminal=False
+):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
+    check_finish(host, guest, limit, allow_terminal=allow_terminal)
     raid = path.with_suffix(".raid")
     common = {
         "map": arena,
         "map_sha256": hashes["map"],
         "seed": seed,
         "loop_limit": limit,
-        "end_tick": limit,
-        "result": "Limit",
         "gas": True,
         "expand": True,
         "raid_sha256": sha256(raid),
@@ -50,12 +66,13 @@ def checked_front(path, limit, hashes, spec, *, arena, seed, race):
         spec["front"],
         kite=spec.get("kite", False),
         advance=spec.get("advance", False),
+        attack_base=spec.get("attack_base", False),
     )
     game = replay(host)
     side = host["player_id"]
     if math.dist(game["bases"][str(side)][1:], spec["home"]) > 1:
         raise ValueError("reversed start")
-    samples = frames(host)
+    samples = frames(host, allow_terminal=allow_terminal)
     return host, game, samples, evidence
 
 
