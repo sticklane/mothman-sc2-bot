@@ -459,7 +459,17 @@ impl MineralSupport {
                     .get(&w.kind)
                     .is_some_and(|k| reaches(w, k, enemy))
             };
-            let threats: Vec<_> = enemies.iter().copied().filter(|u| local(u)).collect();
+            // Direct targets must be reachable, but the weapons covering
+            // them can still hit a miner who cannot retaliate.
+            let mut threats: Vec<_> = enemies.iter().copied().filter(|u| local(u)).collect();
+            if self.line_only {
+                threats.extend(world.enemies.values().filter(|u| {
+                    distance_sq(xy(u), xy(enemy)) <= crate::perception::MINERAL_RADIUS.powi(2)
+                        && enemies.binary_search_by_key(&u.tag, |e| e.tag).is_err()
+                        && mineral_escape::ground_reach(world, data, u).is_some()
+                }));
+                threats.sort_unstable_by_key(|e| e.tag);
+            }
             let mut responders: Vec<_> = guards
                 .iter()
                 .filter_map(|t| world.allies.get(t))

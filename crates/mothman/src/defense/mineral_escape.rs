@@ -129,18 +129,21 @@ fn mining_base<'a>(
         })
 }
 
-fn reach(world: &World, data: &UnitData, worker: &Unit, attacker: &Unit) -> Option<f64> {
+pub(super) fn ground_reach(world: &World, data: &UnitData, attacker: &Unit) -> Option<f64> {
     if !alive(attacker)
-        || attacker.hallucination
+        || attacker.lifted()
         || !enemy_visible(world, attacker)
         || world.dead_units.contains(&attacker.tag)
     {
         return None;
     }
     let range = ground_range(attacker, data.units.get(&attacker.kind)?);
-    (range.is_finite() && range > 0.0).then(|| {
-        f64::from(range) + f64::from(attacker.radius.max(0.0)) + f64::from(worker.radius.max(0.0))
-    })
+    (range.is_finite() && range > 0.0)
+        .then(|| f64::from(range) + f64::from(attacker.radius.max(0.0)))
+}
+
+fn reach(world: &World, data: &UnitData, worker: &Unit, attacker: &Unit) -> Option<f64> {
+    Some(ground_reach(world, data, attacker)? + f64::from(worker.radius.max(0.0)))
 }
 
 // An early move can buy time for nearby anti-air. Do not count a

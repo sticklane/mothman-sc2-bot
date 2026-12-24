@@ -41,7 +41,7 @@ Inspect `departure_delays` by tag and order tick. The clock starts with the firs
 
 ### Do miners escape and resume mining?
 
-Use the offline matchplay and raider binaries on Persephone. Start with all six cases at 896 loops. Repeat the single attacks at 1408 to expose late losses after the town hall falls.
+Use the offline matchplay and raider binaries on Persephone. Start with all twelve cases at 896 loops. Repeat individual attacks at 1408 to expose late losses after the town hall falls.
 
 ```bash
 python3 -B tools/eval-loop/evacuation_drill.py "$LIVE" "$RAIDER" "$OUT/base" --arena-dir "$ARENA" --jobs 3
@@ -52,6 +52,10 @@ python3 -B tools/eval-loop/evacuation_drill.py "$CANDIDATE" "$RAIDER" "$OUT/late
 Repeat the last command with the live binary, a fresh output directory and no shadow for the paired comparison. Add `--review` to rescore a saved run with the original arguments. It checks both binaries, map, starting side, spawn and attack counts, replay hash, clock and initial mining. An early victory can end a covered game before 1408 loops. Keep it separate from fixed-clock comparisons.
 
 The first, full and south starts reproduce Marine and Marauder positions from AI Arena match 5230268 at loops 12208, 12224 and 12544. Units are fresh. The scripted Zerg guest controls the Terran attackers. All cases use natural resource fields, two working expansions with 16 original Probes each and a spare Nexus. The light case sends one Marine. The covered case adds 14 Stalkers before contact. The double case starts both groups simultaneously with the same southern attack-move destination.
+
+Use `--cases mixed melee screened approach single pair` to isolate worker pulls. Mixed places four Ultralisks and a Hydralisk relative to the southern Nexus using positions from the Ultralove PvZ drill at loop 25200. The original Ultralisks were injured. The drill starts with full health, omits casters and air units, and lets SC2 resolve collisions. The Rust mineral support test separately checks the wounded target with and without covering fire.
+
+Melee removes the Hydralisk. Screened adds six Immortals. Approach moves the attackers four tiles west and four north. Single and pair send one or two Zerglings. Compare the number of distinct original miners ordered to attack, the first such order and the first defensive gather. A defensive gather can be a short dodge or a return to mining. Check survival, income and the next drop-off before counting it as a successful escape.
 
 Read each line separately. Compare the original miners alive, their Nexus and all Probe deaths across the map. A defense gather order counts once per miner. A later expansion order can send the same worker back. Reentry means passing within 12 of the starting hall after moving more than 15 away. A return trip counts when the miner targets a different Nexus within 10 of it. That is evidence of mining activity. Only the total minerals collected measure income, and new workers also contribute. Check orders after the first divergence and through the loss of vision.
 

@@ -10,7 +10,25 @@ HOME = [37.5, 34.5]
 NORTH = (60.5, 56.5)
 SOUTH = (65.5, 30.5)
 WEST = (30.5, 61.5)
-CASES = ("first", "full", "south", "light", "double", "covered")
+# Ultralove PvZ, loop 25200. Preserve the positions of the visible
+# Ultralisks and Hydralisk relative to the Nexus. SC2 starts them at
+# full health and resolves collisions. Exclude casters and air units.
+HEAVY = [
+    (109, -2.77, 5.18),
+    (109, -4.21, 6.48),
+    (109, -6.42, 6.71),
+    (109, -5.50, 9.65),
+    (107, -6.12, 8.21),
+]
+ASSAULTS = {
+    "mixed": HEAVY,
+    "approach": [(kind, dx - 4, dy + 4) for kind, dx, dy in HEAVY],
+    "screened": HEAVY,
+    "melee": HEAVY[:-1],
+    "single": [(105, -2.77, 5.18)],
+    "pair": [(105, -2.77, 5.18), (105, -4.21, 6.48)],
+}
+CASES = ("first", "full", "south", "light", "double", "covered", *ASSAULTS)
 # Arena 5230268, loops 12208, 12224 and 12544. Positions only.
 FIRST = [
     (48, 69.65, 49.25),
@@ -80,18 +98,24 @@ def scenario(key):
         add(12, True, 84, 16, x - 3, y - 3)
     if key == "covered":
         add(244, True, 74, 14, 60, 50)
+    if key == "screened":
+        add(244, True, 83, 6, SOUTH[0] - 4, SOUTH[1] + 1)
     attackers = {
         "first": FIRST,
         "south": LATE,
         "light": FULL[:1],
         "double": FULL + LATE,
     }.get(key, FULL)
+    if key in ASSAULTS:
+        attackers = [
+            (kind, SOUTH[0] + dx, SOUTH[1] + dy) for kind, dx, dy in ASSAULTS[key]
+        ]
     for kind, x, y in attackers:
         add(300, False, kind, 1, x, y)
     # The two simultaneous groups use one shared attack-move destination.
     return {
         "home": HOME,
-        "natural": [62, 28] if key in ("south", "double") else [57, 53],
+        "natural": [62, 28] if key in ("south", "double", *ASSAULTS) else [57, 53],
         "focus": False,
         "advance": True,
         "front": front,
@@ -124,14 +148,26 @@ def line(samples, center):
     exits = set()
     reassigned = set()
     recovered = {}
+    attackers = set()
+    first_attack = None
+    first_gather = None
     for s in samples[75:]:
         for c in s["commands"]:
-            if c["code"] == 1 and c["ability"] == 3666:
-                group = miners.intersection(c["tags"])
-                if c["source"] == 7:
-                    exits.update(group)
-                elif c["source"] == 2**32 - 2:
-                    reassigned.update(group & exits)
+            if c["code"] != 1 or c["ability"] not in (23, 3666):
+                continue
+            group = miners.intersection(c["tags"])
+            if not group:
+                continue
+            if c["source"] == 7 and c["ability"] == 23:
+                if not attackers:
+                    first_attack = s["tick"]
+                attackers.update(group)
+            elif c["source"] == 7:
+                if not exits:
+                    first_gather = s["tick"]
+                exits.update(group)
+            elif c["source"] == 2**32 - 2 and c["ability"] == 3666:
+                reassigned.update(group & exits)
         other = {
             u[0]: u
             for u in s["units"]
@@ -152,6 +188,9 @@ def line(samples, center):
     return {
         "original_survivors": len(alive & miners),
         "hall_survived": bool(alive & halls),
+        "ordered_to_attack": len(attackers),
+        "first_attack_order": first_attack,
+        "first_defensive_gather": first_gather,
         "ordered_out": len(exits),
         "reassigned_after_escape": len(reassigned),
         "departed": len(departed),

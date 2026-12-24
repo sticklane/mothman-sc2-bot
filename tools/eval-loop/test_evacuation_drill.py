@@ -4,6 +4,26 @@ from evacuation_drill import NORTH, SOUTH, line, scenario
 
 
 class EvacuationTests(unittest.TestCase):
+    def test_heavy_attack_controls_change_only_support_or_attackers(self):
+        def group(key, ally):
+            return [w for w in scenario(key)["front"] if w["ally"] == ally]
+
+        heavy = group("mixed", False)
+        self.assertEqual([w["kind"] for w in heavy], [109, 109, 109, 109, 107])
+        self.assertEqual(group("melee", False), heavy[:-1])
+        self.assertEqual(group("screened", False), heavy)
+        guards = group("screened", True)
+        self.assertEqual(guards[:-1], group("mixed", True))
+        self.assertEqual((guards[-1]["kind"], guards[-1]["count"]), (83, 6))
+        self.assertEqual([w["kind"] for w in group("single", False)], [105])
+        self.assertEqual([w["kind"] for w in group("pair", False)], [105, 105])
+        for actor, moved in zip(heavy, group("approach", False), strict=True):
+            self.assertEqual(moved["kind"], actor["kind"])
+            self.assertAlmostEqual(moved["dx"], actor["dx"] - 4)
+            self.assertAlmostEqual(moved["dy"], actor["dy"] + 4)
+        for key in ("mixed", "melee", "screened", "single", "pair", "approach"):
+            self.assertEqual(scenario(key)["natural"], scenario("south")["natural"])
+
     def test_parallel_raid_adds_both_groups_after_initial_mining(self):
         spec = scenario("double")
         attackers = [w for w in spec["front"] if not w["ally"]]
@@ -30,7 +50,16 @@ class EvacuationTests(unittest.TestCase):
         samples = [sample() for _ in range(76)]
         samples[4] = samples[75] = sample(a, b, *original)
         samples.append(
-            sample(b, worker(1, SOUTH, 42), worker(2, SOUTH, 42), commands=[order(7)])
+            sample(
+                b,
+                worker(1, SOUTH, 42),
+                worker(2, SOUTH, 42),
+                commands=[
+                    {**order(7), "ability": 23, "code": 113},
+                    {**order(7), "ability": 23, "tags": [1, 17]},
+                    order(7),
+                ],
+            )
         )
         samples.append(
             sample(
@@ -43,6 +72,9 @@ class EvacuationTests(unittest.TestCase):
         )
         result = line(samples, NORTH)
         self.assertFalse(result["hall_survived"])
+        self.assertEqual(result["ordered_to_attack"], 1)
+        self.assertEqual(result["first_attack_order"], 300)
+        self.assertEqual(result["first_defensive_gather"], 300)
         self.assertEqual(result["original_survivors"], 15)
         self.assertEqual(result["reassigned_after_escape"], 2)
         self.assertEqual(result["alive_with_other_return"], 1)

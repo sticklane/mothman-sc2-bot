@@ -794,3 +794,109 @@ fn a_second_order_ends_ownership_even_when_a_redirect_is_available() {
         world.allies.get_mut(&1).unwrap().orders.truncate(1);
     }
 }
+
+// Ultralove PvZ, loop 25200. Use the observed weapon data, positions
+// and remaining life. Give all seven available miners one local patch.
+#[test]
+fn count_covering_fire_even_when_the_support_is_not_a_worker_target() {
+    let mut world = World::default();
+    let mut data = UnitData::default();
+    for (kind, range, damage, speed, armor, movement_speed) in [
+        (84, 0.2, 5., 1.5, 0., 2.8125),
+        (107, 5., 12., 0.82495, 0., 2.25),
+        (109, 1., 35., 0.86011, 2., 2.953125),
+    ] {
+        data.units.insert(
+            kind,
+            UnitType {
+                ground_range: range,
+                movement_speed,
+                armor,
+                weapons: vec![Weapon {
+                    target_type: 1,
+                    damage,
+                    attacks: 1,
+                    range,
+                    speed,
+                    ..Weapon::default()
+                }],
+                ..UnitType::default()
+            },
+        );
+    }
+    world.neutral.insert(
+        PATCH,
+        Unit {
+            tag: PATCH,
+            x: 146.,
+            y: 83.,
+            mineral_contents: 500,
+            ..Unit::default()
+        },
+    );
+    for (tag, x, y) in [
+        (1, 145.07, 82.63),
+        (2, 145.23, 80.72),
+        (3, 146.31, 83.64),
+        (4, 145.92, 80.51),
+        (5, 147.65, 82.66),
+        (6, 148.51, 77.93),
+        (7, 150.50, 79.04),
+    ] {
+        world.allies.insert(
+            tag,
+            Unit {
+                tag,
+                x,
+                y,
+                kind: 84,
+                radius: 0.375,
+                health: 20.,
+                shield: 20.,
+                progress: 1.,
+                orders: vec![order(GATHER, PATCH)],
+                ..Unit::default()
+            },
+        );
+    }
+    let attacker = |tag, kind, x, y, health| Unit {
+        tag,
+        kind,
+        x,
+        y,
+        health,
+        radius: if kind == 109 { 1. } else { 0.625 },
+        progress: 1.,
+        ..Unit::default()
+    };
+    world
+        .enemies
+        .insert(RAIDER, attacker(RAIDER, 109, 142.73, 82.68, 92.73));
+    let pull = |world: &World| {
+        MineralSupport::line_defense()
+            .plan(world, &data, &[], &Pressure::default())
+            .into_iter()
+            .filter(|p| p.order.ability == ATTACK)
+            .flat_map(|p| p.tags)
+            .count()
+    };
+    assert_eq!(pull(&world), 7);
+    world
+        .enemies
+        .insert(12, attacker(12, 107, 139.38, 85.71, 89.08));
+    assert_eq!(pull(&world), 0);
+    world.dead_units.push(12);
+    assert_eq!(pull(&world), 7);
+    world.dead_units.clear();
+    world.enemies.get_mut(&12).unwrap().x = 95.;
+    assert_eq!(pull(&world), 7);
+    world.enemies.get_mut(&12).unwrap().x = 139.38;
+    for (tag, x, y, hp) in [
+        (13, 141.29, 83.98, 121.63),
+        (14, 139.08, 84.21, 286.06),
+        (15, 140., 87.15, 124.36),
+    ] {
+        world.enemies.insert(tag, attacker(tag, 109, x, y, hp));
+    }
+    assert_eq!(pull(&world), 0);
+}
