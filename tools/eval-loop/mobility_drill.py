@@ -81,6 +81,73 @@ def zealot_support(trace, kills, side):
     return counts
 
 
+def departure_delays(trace):
+    """Flag units still near their initial position 30 seconds after a distant order."""
+    origins, ordered, finished = {}, {}, set()
+    delays = []
+    for frame in trace:
+        tick = frame["tick"]
+        allies = {u[0]: u for u in frame.get("units", []) if not u[1] and u[5] > 0}
+        for tag, unit in allies.items():
+            if unit[2] not in (73, 74, 83) or tag in finished:
+                continue
+            origin = origins.setdefault(tag, unit[3:5])
+            if math.dist(origin, unit[3:5]) > 4:
+                finished.add(tag)
+            elif tag in ordered and tick - ordered[tag] >= 672:
+                delays.append(
+                    {"tick": tick, "tag": tag, "kind": unit[2], "order": ordered[tag]}
+                )
+                finished.add(tag)
+        for cmd in frame["commands"]:
+            if cmd["code"] != 1 or cmd["queue"] or cmd["ability"] not in (16, 23):
+                continue
+            point = cmd.get("point")
+            if not point and cmd["target"] in allies:
+                point = allies[cmd["target"]][3:5]
+            if not point:
+                continue
+            for tag in cmd["tags"]:
+                if (
+                    tag in origins
+                    and tag in allies
+                    and tag not in finished
+                    and math.dist(allies[tag][3:5], point) > 8
+                ):
+                    ordered.setdefault(tag, tick)
+    return delays
+
+
+def first_crossings(trace, bases):
+    """Classify each army tag once, on first reaching the enemy half."""
+    home, away = (b[1:3] for b in bases)
+    seen = set()
+    crossings = []
+    for f in trace:
+        army = [
+            u
+            for u in f.get("units", [])
+            if not u[1] and u[2] in (73, 74, 83) and u[5] > 0
+        ]
+        for unit in army:
+            tag, xy = unit[0], unit[3:5]
+            if tag in seen or math.dist(xy, home) < math.dist(xy, away):
+                continue
+            seen.add(tag)
+            peers = {u[2] for u in army if u[0] != tag and math.dist(xy, u[3:5]) <= 10}
+            group = "solo" if not peers else "same" if peers == {unit[2]} else "mixed"
+            crossings.append((f["tick"], group))
+    return crossings
+
+
+def arrivals(events, tick):
+    groups = dict.fromkeys(("solo", "same", "mixed"), 0)
+    for t, group in events:
+        if t <= tick:
+            groups[group] += 1
+    return groups
+
+
 def report(match, key, binary, maps, *, cutoff=None, cohesion=False):
     enemy, name, seed = settings(key)
     stats = match["stats"]
@@ -114,6 +181,7 @@ def report(match, key, binary, maps, *, cutoff=None, cohesion=False):
         return sum(sum(score[kind + "_" + r].values()) for r in ("minerals", "vespene"))
 
     bases = [game["bases"][str(p)] for p in (side, 3 - side)]
+    crossings = first_crossings(trace, bases)
     events = [
         (f["tick"], c["action"])
         for f in trace
@@ -125,6 +193,16 @@ def report(match, key, binary, maps, *, cutoff=None, cohesion=False):
         events,
         {
             "result": match["result"],
+            "crossings": arrivals(crossings, match["end_tick"]),
+            "departure_delays": departure_delays(trace),
+            "army_follow_orders": sum(
+                c["source"] == 2
+                and c["ability"] == 16
+                and bool(c["target"])
+                and c["code"] == 1
+                for f in trace
+                for c in f["commands"]
+            ),
             "cohesion": cohesion,
             "rejected": stats["rejected"],
             "delayed_errors": stats["delayed_errors"],
@@ -150,6 +228,7 @@ def report(match, key, binary, maps, *, cutoff=None, cohesion=False):
         },
         game["kills"],
         side,
+        crossings,
     )
 
 
@@ -159,6 +238,8 @@ def at_tick(arm, tick):
     enemy = losses(rows, 3 - arm[4])
     return {
         "probe_losses": own["worker_losses"],
+        "crossings": arrivals(arm[5], tick),
+        "departure_delays": sum(d["tick"] <= tick for d in arm[2]["departure_delays"]),
         "gateways_started": sum(t <= tick for t, *_ in arm[2]["gateway_starts"]),
         "enemy_workers_lost": enemy["worker_losses"],
         "known_trade": enemy["known_value"] - own["known_value"],

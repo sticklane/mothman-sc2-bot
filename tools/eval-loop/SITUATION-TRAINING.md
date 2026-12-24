@@ -35,6 +35,10 @@ For each Zealot death, `army_near_zealot_deaths` counts friendly Zealots, Stalke
 
 To check reinforcement behavior, use `--cases t5 p7 --cutoff 15680` on both arms with the same matchplay binary. Add `--cohesion` only to the second command. This tests the existing formation controller as a whole. It also changes handling of flank and retreat orders, so inspect the first order difference and the fights that follow.
 
+Use the common tick to compare departures and arrivals. The drill tracks Zealots, Stalkers and Immortals. Each unit counts once in `crossings` when it first gets as close to the enemy start as to its own. The closest ten tiles determine whether it has no friendly peers, only peers of the same type, or at least one other type. A nearby unit can still be on the home side.
+
+Inspect `departure_delays` by tag and order tick. The clock starts with the first accepted, unqueued move or attack toward a point or friendly unit over eight tiles away. A unit gets flagged if it stays within four tiles of its first sighting for another 672 loops (30 game seconds). Check the replay for combat, replacement orders and building gaps before concluding a unit was trapped.
+
 ### Do miners escape and resume mining?
 
 Use the offline matchplay and raider binaries on Persephone. Start with all six cases at 896 loops. Repeat the single attacks at 1408 to expose late losses after the town hall falls.
