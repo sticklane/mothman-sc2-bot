@@ -183,3 +183,52 @@ fn four_simultaneous_contacts_match_independent_naive_scans() {
         }
     }
 }
+
+#[test]
+fn field_army_uses_observed_weapons_and_leaves_specialists_to_their_controllers() {
+    use mothman::{
+        perception::field_army,
+        world::{UnitData, UnitType},
+    };
+    let mut world = World::default();
+    let mut data = UnitData::default();
+    for (tag, kind) in [
+        (1, 45),
+        (2, 126),
+        (3, 35),
+        (4, 692),
+        (5, 48),
+        (6, 48),
+        (7, 48),
+        (8, 48),
+        (9, 48),
+        (10, 32),
+        (11, 23),
+        (12, 498),
+        (13, 50),
+    ] {
+        world.allies.insert(
+            tag,
+            Unit {
+                progress: 1.,
+                ..unit(tag, kind, 2., 4.)
+            },
+        );
+        data.units.insert(
+            kind,
+            UnitType {
+                ground_range: if matches!(kind, 35 | 498) { 0. } else { 5. },
+                air_range: if kind == 35 { 9. } else { 0. },
+                movement_speed: if kind == 32 { 0. } else { 3. },
+                food_required: if kind == 50 { 0. } else { 1. },
+                structure: kind == 23,
+                ..Default::default()
+            },
+        );
+    }
+    world.allies.get_mut(&6).unwrap().progress = 0.9;
+    world.allies.get_mut(&7).unwrap().health = 0.;
+    world.allies.get_mut(&8).unwrap().hallucination = true;
+    world.dead_units.push(9);
+    assert_eq!(field_army(&world, &data), vec![3, 4, 5]);
+}

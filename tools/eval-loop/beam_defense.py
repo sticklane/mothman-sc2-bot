@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from collections import Counter
 from math import dist
 from pathlib import Path
 
@@ -24,13 +25,27 @@ CASES = {
     # SKillous on Alcyone, aedd9746 at loop 6000. Move the cluster
     # relative to this Nexus and let the bot decide whether to stay.
     "four": ("Protoss", (74, 4, 34, 143)),
+    "split": ("Protoss", (74, 1, 34, 143), (74, 1, 41, 149)),
+    "split-ramp": ("Protoss", (74, 1, 34, 143), (74, 1, 57, 130)),
     "trio": ("Terran", (48, 3, 34, 143)),
     "reinforced": ("Terran", (48, 5, 34, 143)),
+    # Clem on Amphion (6a0cdbd8) had a Marine and Cyclone near home.
+    # Vary support position without changing the three-Marine defense.
+    "reserve": ("Terran", (48, 3, 34, 143), (48, 1, 41, 149)),
+    "reserve-ramp": ("Terran", (48, 3, 34, 143), (48, 1, 57, 130)),
+    "cyclone": ("Terran", (48, 3, 34, 143), (692, 1, 41, 149)),
+    "cyclone-ramp": ("Terran", (48, 3, 34, 143), (692, 1, 57, 130)),
+    # Cure on Alcyone (b56ab4e0). A burrowed mine killed the Oracle.
+    # A Viking was sampled nearby. Test its contribution separately.
+    "mine": ("Terran", (500, 1, 34, 143)),
+    "mine-viking": ("Terran", (500, 1, 34, 143), (35, 1, 42, 148)),
+    "mobile-mine": ("Terran", (498, 1, 34, 143), (35, 1, 42, 148)),
+    "viking": ("Terran", (35, 1, 42, 148)),
     "patrol": ("Terran", (48, 4, 34, 143)),
     "marines": ("Terran", (48, 4, 93, 97)),
-    "probes": ("Protoss", None),
-    "scvs": ("Terran", None),
-    "drones": ("Zerg", None),
+    "probes": ("Protoss",),
+    "scvs": ("Terran",),
+    "drones": ("Zerg",),
 }
 
 
@@ -50,8 +65,7 @@ def scenario(case, flank):
             }
         )
 
-    _, force = CASES[case]
-    if force:
+    for force in CASES[case][1:]:
         place(100, True, *force)
     place(CONTACT, False, 495, 1, *((26, 149) if flank else (35, 135)))
     return {
@@ -112,6 +126,25 @@ def reload_steps(samples, tags, attacker):
                 events.append(event)
         last = units
     return events
+
+
+def support_groups(samples, case):
+    """Identify new units after the debug spawn and retain their original tags."""
+    expected = Counter()
+    for kind, count, _, _ in CASES[case][1:]:
+        expected[kind] += count
+    previous = {u[0] for u in samples[100 // 4]["units"]}
+    groups = {kind: set() for kind in expected}
+    for tag, enemy, kind, *_ in samples[104 // 4]["units"]:
+        if not enemy and kind in groups and tag not in previous:
+            groups[kind].add(tag)
+    present = {u[0] for u in samples[CONTACT // 4]["units"] if not u[1]}
+    tags = set().union(*groups.values())
+    if len(tags) != expected.total() or any(
+        len(ids) != expected[kind] or not ids <= present for kind, ids in groups.items()
+    ):
+        raise ValueError("support group missing or ambiguous before contact")
+    return groups
 
 
 def support_outcome(samples, tags, home, away):
@@ -206,14 +239,9 @@ def review(path, case, flank, rush):
     ]
     side = host["player_id"]
     losses = score(game["kills"], side)
-    force = CASES[case][1]
-    support = {
-        u[0]
-        for u in samples[CONTACT // 4]["units"]
-        if force and not u[1] and u[2] == force[0]
-    }
-    if force and len(support) != force[1]:
-        raise ValueError("support group missing or ambiguous before contact")
+    groups = support_groups(samples, case)
+    support = set().union(*groups.values())
+    kill = next((k for k in game["kills"] if k[1] != side and k[2] == "Oracle"), None)
     away = game["bases"][str(3 - side)][1:3]
     diff = (host.get("shadow") or {}).get("first_difference")
     return {
@@ -229,9 +257,15 @@ def review(path, case, flank, rush):
             for s in samples[1:]
             if any(u[0] == int(tag) and u[1] and u[2] == 495 for u in s["units"])
         ),
-        "oracle_lost_at": next(
-            (k[0] for k in game["kills"] if k[1] != side and k[2] == "Oracle"), None
-        ),
+        "oracle_lost_at": kill and kill[0],
+        "oracle_killer": kill and kill[5],
+        "by_kind": {
+            kind: {
+                "tags": sorted(ids),
+                **support_outcome(samples[1:], ids, spec["home"], away),
+            }
+            for kind, ids in groups.items()
+        },
         "reload_steps": reload_steps(samples[CONTACT // 4 :], support, int(tag)),
         "support": support_outcome(samples[1:], support, spec["home"], away),
         "first_change": diff and diff["tick"],

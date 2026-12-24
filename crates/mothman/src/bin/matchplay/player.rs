@@ -398,12 +398,11 @@ pub fn play(
         {
             frame.speed = speed.as_ref().map(|s| s.upgrade);
         }
-        let mut army = frame.combat.completed_tags().to_vec();
+        let mut army = mothman::perception::field_army(&world, &data);
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
-            army.extend_from_slice(tech.unit.completed_tags());
             frame.threatened =
                 danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
             frame.support = Some(tech);
@@ -414,7 +413,6 @@ pub fn play(
                 stats.first_advanced.get_or_insert(world.tick);
             }
             stats.peak_advanced = stats.peak_advanced.max(tags.len());
-            army.extend_from_slice(tags);
             stats.peak_gas_workers = stats.peak_gas_workers.max(occupancy.assigned);
             if world.vespene > 0 {
                 stats.first_gas_income.get_or_insert(world.tick);

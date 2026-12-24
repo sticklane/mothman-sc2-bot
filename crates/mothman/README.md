@@ -1222,6 +1222,27 @@ the observation short. A missing rise gives no evidence of a shot. The
 range fields measure center-to-center distance to the visible Oracle.
 Cooldown rises alone cannot identify the target or confirm damage.
 
+For split defenses, compare `split` with `split-ramp` for two Stalkers.
+Use `reserve --rush` and `reserve-ramp --rush` for three Marines and
+one reinforcement. Swap `reserve` for `cyclone` to change the fourth
+unit. Repeat each from both directions. Check how many defenders leave
+before the raid, when each receives an order and when it can actually
+shoot. Orders can precede arrival by hundreds of loops on this map.
+
+Clem had a Marine and Cyclone near his main on Amphion (6a0cdbd8).
+Cure killed an Oracle with a burrowed Widow Mine on Alcyone (b56ab4e0).
+A Viking was nearby in a later sample. Both games were in 2024.
+The squads here test those combinations at synthetic positions.
+Compare `mine`, `viking`, `mine-viking` and `mobile-mine` with
+`--rush`. The last case starts the mine unburrowed. SC2 supplies
+the mine's automatic fire when burrowed. The drill does not issue
+burrow orders. The regular production plan still chooses its own units.
+
+`by_kind` separates the original defenders by their unit type at spawn.
+`oracle_killer` comes from the replay tracker. A missing record does
+not establish survival beyond the drill. Cooldown traces can miss
+automatic abilities such as a mine shot.
+
 The support report tracks the original squad by tag. It records accepted
 attack orders within 14.5 tiles of home, the first observed local weapon
 cooldown and crossings onto the enemy half of the map. Compare the first

@@ -1426,6 +1426,12 @@ mod tests {
         assert_eq!(check(&w), 0);
         w.enemies.get_mut(&10).unwrap().buffs = buffs;
         for tag in 2..=5 {
+            w.allies.get_mut(&tag).unwrap().x = 19.;
+        }
+        assert_eq!(check(&w), 0);
+        w.allies.get_mut(&2).unwrap().x = 10.;
+        assert_eq!(check(&w), 1);
+        for tag in 3..=5 {
             w.allies.get_mut(&tag).unwrap().x = 42.;
         }
         assert_eq!(check(&w), 0);
@@ -1470,16 +1476,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_reinforcement_joins_the_fight_unless_already_guarding_another_line() {
+        let (mut w, d, map) = air_fixture();
+        let guard = w.allies.get_mut(&2).unwrap();
+        guard.x = 3.;
+        guard.y = 4.;
+        guard.shield = 0.;
+        guard.health = 5.;
+        w.allies.insert(3, unit(3, 74, 14., 14.));
+        w.allies.get_mut(&3).unwrap().health = 160.;
+        let mut orders = Vec::new();
+        let send = |w: &World, orders: &mut Vec<Candidate>| {
+            Operations::default().plan(w, &d, &map, &[2, 3], orders);
+        };
+        send(&w, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [3]);
+        assert_eq!(orders[0].target, Target::Point { x: 3., y: 4. });
+        orders.clear();
+        let mut other = unit(12, 18, 15., 15.);
+        other.assigned_harvesters = 12;
+        w.allies.insert(12, other);
+        send(&w, &mut orders);
+        assert!(
+            orders
+                .iter()
+                .all(|o| o.target != Target::Point { x: 3., y: 4. })
+        );
+    }
+
+    #[test]
     fn compare_the_first_defender_loss_with_clearing_the_whole_raid() {
         use mothman::{engagement::can_intercept, world::Weapon};
         let (mut w, mut d, _) = air_fixture();
         let raid = w.enemies.remove(&10).unwrap();
         let pair = [&w.allies[&2], &w.allies[&3]];
-        assert!(can_intercept(&pair, &[&raid], &d));
-        assert!(!can_intercept(&pair[..1], &[&raid], &d));
+        assert!(can_intercept(&pair, &pair, &[&raid], &d));
+        assert!(!can_intercept(&pair[..1], &pair[..1], &[&raid], &d));
         let mut second = raid.clone();
         second.tag = 11;
-        assert!(!can_intercept(&pair, &[&raid, &second], &d));
+        assert!(!can_intercept(&pair, &pair, &[&raid, &second], &d));
         let kind = d.units.get_mut(&48).unwrap();
         kind.attributes = vec![1];
         kind.weapons.push(Weapon {
@@ -1490,11 +1526,8 @@ mod tests {
             ..Default::default()
         });
         let squad: Vec<_> = (12..16).map(|t| unit(t, 48, 2., 2.)).collect();
-        assert!(!can_intercept(
-            &squad.iter().collect::<Vec<_>>(),
-            &[&raid],
-            &d
-        ));
+        let members = squad.iter().collect::<Vec<_>>();
+        assert!(!can_intercept(&members, &members, &[&raid], &d));
         // A live weapon profile supersedes the missing-weapon fallback.
         d.units.get_mut(&raid.kind).unwrap().weapons.push(Weapon {
             target_type: 1,
@@ -1503,7 +1536,7 @@ mod tests {
             attacks: 1,
             ..Default::default()
         });
-        assert!(!can_intercept(&pair, &[&raid], &d));
+        assert!(!can_intercept(&pair, &pair, &[&raid], &d));
     }
 
     #[test]

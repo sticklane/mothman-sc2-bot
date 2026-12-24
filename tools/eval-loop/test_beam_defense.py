@@ -1,6 +1,6 @@
 import unittest
 
-from beam_defense import CASES, reload_steps, scenario, support_outcome
+from beam_defense import CASES, reload_steps, scenario, support_groups, support_outcome
 from native_duel import validate_front_evidence
 
 
@@ -33,6 +33,24 @@ class BeamDefense(unittest.TestCase):
                 self.assertEqual(spec["front"][0]["count"], size)
                 spec["front"][0]["count"] = 4
                 self.assertEqual(spec, scenario("patrol", flank))
+
+    def test_mixed_squad_requires_each_spawn_and_the_same_tags_at_contact(self):
+        frames = [{"units": []} for _ in range(41)]
+        original = [[1, False, 48], [2, False, 48], [3, False, 48], [4, False, 692]]
+        frames[25]["units"] = [[7, False, 48]]
+        frames[26]["units"] = original + [[7, False, 48], [8, True, 692]]
+        frames[40]["units"] = original + [[9, False, 692]]
+        self.assertEqual(support_groups(frames, "cyclone"), {48: {1, 2, 3}, 692: {4}})
+        frames[40]["units"] = original[:3] + [[9, False, 692]]
+        with self.assertRaises(ValueError):
+            support_groups(frames, "cyclone")
+        frames[40]["units"] = original
+        frames[26]["units"] = original[:3] + [[4, False, 48]]
+        with self.assertRaises(ValueError):
+            support_groups(frames, "cyclone")
+        frames[26]["units"] = original + [[5, False, 692]]
+        with self.assertRaises(ValueError):
+            support_groups(frames, "cyclone")
 
     def test_follow_original_squad_across_simultaneous_orders(self):
         sent = {"tags": [1, 2, 9], "point": [1, 5], "ability": 23, "code": 1}

@@ -1,6 +1,6 @@
 //! Spatial queries over a single current observation.
 
-use crate::world::{Unit, UnitType, Weapon, World};
+use crate::world::{Unit, UnitData, UnitType, Weapon, World};
 use std::collections::HashMap;
 
 pub const ORACLE: u32 = 495;
@@ -254,4 +254,31 @@ fn positioned(unit: &Unit) -> bool {
 
 pub fn worker(unit: &Unit) -> bool {
     matches!(unit.kind, 45 | 84 | 104 | 268) && unit.health > 0.0 && !unit.hallucination
+}
+
+/// The build plan owns production. Operations can also use armed units
+/// from earlier plans. Workers and Queens have separate controllers.
+pub fn field_army(world: &World, data: &UnitData) -> Vec<u64> {
+    let mut tags: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            u.tag != 0
+                && u.progress >= 1.
+                && u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && !worker(u)
+                && u.kind != 126
+                && data.units.get(&u.kind).is_some_and(|k| {
+                    !k.structure
+                        && k.food_required > 0.
+                        && k.movement_speed > 0.
+                        && (k.ground_range > 0. || k.air_range > 0.)
+                })
+        })
+        .map(|u| u.tag)
+        .collect();
+    tags.sort_unstable();
+    tags
 }

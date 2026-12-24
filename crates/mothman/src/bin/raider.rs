@@ -100,7 +100,23 @@ impl Wave {
             // Turrets and Cannons reproduce occupied 2x2 footprints without adding supply.
             matches!(
                 self.kind,
-                18 | 45 | REAPER | 107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33 | 23 | 66
+                18 | 35
+                    | 498
+                    | 500
+                    | 692
+                    | 45
+                    | REAPER
+                    | 107
+                    | 105
+                    | 110
+                    | 129
+                    | 48
+                    | 74
+                    | 73
+                    | 83
+                    | 33
+                    | 23
+                    | 66
             )
         } else {
             is_front_defender(self.kind)
@@ -680,7 +696,7 @@ mod tests {
         raid.focus = false;
         raid.front.as_mut().unwrap()[2].ally = false;
         assert!(raid.validate(16, "Zerg").is_ok());
-        for kind in [23, 66] {
+        for kind in [23, 66, 35, 498, 500, 692] {
             raid.front.as_mut().unwrap()[1].kind = kind;
             assert!(raid.validate(16, "Zerg").is_ok());
             raid.front.as_mut().unwrap()[1].ally = false;

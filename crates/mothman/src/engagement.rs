@@ -124,16 +124,21 @@ pub(crate) fn exposure(
     focused_fire(shooters, targets, data, false)
 }
 
-/// Only divert a group if concentrated fire can clear the raid before its
-/// first predicted loss. Ignore untargetable defenders in the incoming fire.
-pub fn can_intercept(group: &[&Unit], raid: &[&Unit], data: &UnitData) -> bool {
-    if group.is_empty() || raid.is_empty() {
+/// Include covering fire, but only test the risk to new responders.
+/// A wounded ally already in the fight should not veto its own rescue.
+pub fn can_intercept(
+    group: &[&Unit],
+    responding: &[&Unit],
+    raid: &[&Unit],
+    data: &UnitData,
+) -> bool {
+    if group.is_empty() || responding.is_empty() || raid.is_empty() {
         return false;
     }
     let Some((_, clear)) = exposure(group, raid, data) else {
         return false;
     };
-    let Some((loss, _)) = focused_fire(raid, group, data, true) else {
+    let Some((loss, _)) = focused_fire(raid, responding, data, true) else {
         return false;
     };
     clear < loss

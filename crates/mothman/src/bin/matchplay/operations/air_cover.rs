@@ -33,7 +33,7 @@ impl Operations {
         raiders.sort_by_key(|u| u.tag);
         let mut bases: Vec<_> = watch::working_bases(world).collect();
         bases.sort_by_key(|u| u.tag);
-        for base in bases {
+        for &base in &bases {
             let local = |u: &Unit| distance(xy(base), xy(u)) <= HOME_RADIUS;
             let raid: Vec<_> = raiders
                 .iter()
@@ -43,21 +43,36 @@ impl Operations {
             if raid.is_empty() {
                 continue;
             }
-            // Use one stable post behind the town hall even while the raider
-            // moves over unpathable terrain or switches targets.
-            let Some(goal) =
-                watch::post(world, map, base).or_else(|| approach(map, xy(raid[0]), true))
+            // Join the nearest ground engagement. A mineral-line post can
+            // leave the responders out of range on the far side of the hall.
+            let engagement = force
+                .iter()
+                .copied()
+                .filter(|u| local(u) && !u.flying && !u.lifted() && in_local_combat(u, data, &raid))
+                .min_by(|a, b| distance(xy(a), xy(base)).total_cmp(&distance(xy(b), xy(base))));
+            let Some(goal) = engagement
+                .and_then(|u| approach(map, xy(u), true))
+                .or_else(|| watch::post(world, map, base))
+                .or_else(|| approach(map, xy(raid[0]), true))
             else {
                 continue;
             };
             let mut choices = Vec::new();
-            for &u in force.iter().filter(|u| local(u)) {
+            for &u in force.iter() {
                 let k = &data.units[&u.kind];
                 let capable = k.air_range > 0.
                     && k.movement_speed > 0.
                     && k.food_required > 0.
                     && !u.lifted();
                 if !capable {
+                    continue;
+                }
+                // Reinforce across the gap between bases, up to two base
+                // radii of travel to firing range. Leave other lines covered.
+                if !local(u)
+                    && (distance(xy(u), xy(base)) - k.air_range > 2. * HOME_RADIUS
+                        || bases.iter().any(|b| distance(xy(b), xy(u)) <= HOME_RADIUS))
+                {
                     continue;
                 }
                 let fighting = in_local_combat(u, data, &raid);
@@ -92,16 +107,18 @@ impl Operations {
                 assigned.push(u);
                 need -= data.units[&u.kind].food_required;
                 if route && distance(xy(u), goal) > 0.25 {
-                    send.push(u.tag);
+                    send.push(u);
                 }
                 if need <= 0. {
                     break;
                 }
             }
-            if !assigned.is_empty() && (send.is_empty() || can_intercept(&assigned, &raid, data)) {
+            if assigned.iter().any(|u| local(u))
+                && (send.is_empty() || can_intercept(&assigned, &send, &raid, data))
+            {
                 force.retain(|u| !assigned.iter().any(|a| a.tag == u.tag));
                 covered.extend(raid.iter().map(|e| e.tag));
-                attack_route(external, goal, send);
+                attack_route(external, goal, send.iter().map(|u| u.tag).collect());
             }
         }
         covered
