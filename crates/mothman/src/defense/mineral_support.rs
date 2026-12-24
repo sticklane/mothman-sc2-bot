@@ -5,6 +5,7 @@ use super::*;
 use crate::engagement::{Pressure, estimate};
 use std::collections::BTreeMap;
 
+mod construction;
 const GATHER: u32 = 3666;
 #[derive(Default)]
 pub struct MineralSupport {
@@ -180,7 +181,7 @@ pub fn approaching_line(melee: bool, closing: bool, near_patch: bool, safe: bool
 }
 
 impl MineralSupport {
-    /// Ordinary games only mobilize miners against close melee raids.
+    /// Ordinary games defend the line against close melee raids and unfinished guns.
     /// The broader support policy remains an explicit experimental option.
     pub fn line_defense() -> Self {
         Self {
@@ -328,9 +329,15 @@ impl MineralSupport {
             }
             out.sort_by_key(|p| p.tags[0]);
         }
+        let sites = if self.line_only {
+            construction::threats(world, data)
+        } else {
+            Vec::new()
+        };
         if self.line_only
             && self.assignments.is_empty()
             && self.escaping.is_empty()
+            && sites.is_empty()
             && !world.enemies.values().any(melee)
         {
             return out;
@@ -425,6 +432,10 @@ impl MineralSupport {
                 return false;
             }
             claimed.insert(tag);
+            if !u.orders.is_empty() && sites.iter().any(|site|site.tag==target)
+                && !pressure.affects(&[tag]) && !overlapping(u,&hazards){
+                return true;
+            }
             // The assignment owns this attack. Use its reload window to
             // mineral-walk out of melee contact after a confirmed hit.
             if self.line_only && rotate_defender(
@@ -485,6 +496,20 @@ impl MineralSupport {
             });
         }
         if enemies.is_empty() {
+            for site in sites {
+                if self.assignments.values().any(|a| a.target == site.tag) {
+                    continue;
+                }
+                let free = miners.iter().copied().filter(|w| {
+                    !claimed.contains(&w.tag)
+                        && !self.escaping.contains_key(&w.tag)
+                        && !pressure.affects(&[w.tag])
+                });
+                if let Some(team) = construction::dispatch(world, data, site, free, &hazards) {
+                    claimed.extend(&team.tags);
+                    out.push(team);
+                }
+            }
             return out;
         }
         for &worker in &miners {

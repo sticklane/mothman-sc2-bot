@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf, process::Command};
 use mothman::world::UnitData;
 
 type WeaponRow = (i32, f32, Vec<(i32, f32)>, u32, f32, f32);
-type UnitRow = (f32, Vec<i32>, f32, f32, Vec<WeaponRow>);
+type UnitRow = (f32, Vec<i32>, f32, f32, f32, Vec<WeaponRow>);
 
 const PYTHON_ORACLE: &str = r#"
 import json
@@ -25,7 +25,7 @@ for unit in response.data.units:
          w.attacks, w.range, w.speed)
         for w in unit.weapons
     ]
-    table[unit.unit_id] = (unit.armor, list(unit.attributes), ground, air, weapons)
+    table[unit.unit_id] = (unit.armor, list(unit.attributes), ground, air, unit.build_time, weapons)
 print(json.dumps(table))
 "#;
 
@@ -74,6 +74,7 @@ fn captured_weapon_stats_match_the_python_sc2_descriptors() {
                 unit.attributes.clone(),
                 unit.ground_range,
                 unit.air_range,
+                unit.build_loops,
                 weapons
             ),
             row,

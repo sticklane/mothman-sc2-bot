@@ -270,6 +270,17 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
 
+## Can miners stop a Cannon before it fires?
+
+Game 5231325 exposed a window between seeing a foundation and taking fire. Use the same Protoss rush opening against a scripted Zerg guest. SC2 supplies completed Pylons, a Forge and Probes through debug spawns. The guest spends mined minerals to start each Cannon with a real Probe. The game determines the path, start and completion. The third site is two tiles west of the replay position so workers fighting at the second site are less likely to block placement.
+
+```bash
+python3 -B tools/eval-loop/warp_contact.py "$live" "$raider" "$trial/control" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/warp_contact.py "$candidate" "$raider" "$trial/new" --arena-dir "$arena" --jobs 3 --shadow "$live"
+```
+
+Use a fresh directory per run. Add `--review` to check recordings with the same binaries. Compare the first changed order, the worker tags sent to each site, completion and death loops, own losses, assigned miners and minerals collected at loop 5600. The optional 3200 cap checks the first response only. Compare single, sequential, simultaneous and offset placements with the Stalker guard. Only a recorded destruction before completion counts as denial. Incomplete surviving sites stay separate. A missing start or rejected placement invalidates the run. Report it separately. The guest has no adaptive follow-up.
+
 ## Does production recover after a cannon rush?
 
 In AI Arena game 5231325, the bot saw a Cannon foundation at loop 1824. After losing its first Gateway it tried the same tile twice under fire. Run the Protoss rush opening with a current raider build that supports enemy Photon Cannons.

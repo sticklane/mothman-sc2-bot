@@ -416,6 +416,7 @@ impl Unit {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnitType {
+    pub build_loops: f32,
     pub race: i32,
     pub mineral_cost: u32,
     pub vespene_cost: u32,
@@ -487,6 +488,7 @@ impl UnitData {
             .into_iter()
             .map(|unit| {
                 let mut entry = UnitType {
+                    build_loops: unit.build_time,
                     race: unit.race,
                     mineral_cost: unit.mineral_cost,
                     vespene_cost: unit.vespene_cost,

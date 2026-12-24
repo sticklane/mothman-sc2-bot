@@ -291,6 +291,8 @@ pub(super) struct UnitType {
     pub ability: u32,
     #[prost(int32, tag = "16")]
     pub race: i32,
+    #[prost(float, tag = "17")]
+    pub build_time: f32,
     #[prost(float, tag = "18")]
     pub food_provided: f32,
     #[prost(bool, tag = "19")]

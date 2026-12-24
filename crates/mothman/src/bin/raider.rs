@@ -28,6 +28,8 @@ struct Raid {
     home: [f32; 2],
     natural: [f32; 2],
     waves: Vec<Wave>,
+    #[serde(default)]
+    warp: Vec<(u32, f32, f32)>,
     focus: bool,
     zone: Option<Zone>,
     front: Option<Vec<Wave>>,
@@ -152,6 +154,7 @@ fn is_front_defender(kind: u32) -> bool {
         kind,
         ORACLE
             | 60 // Pylon
+            | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
             | 1910 // Shield Battery
             | 98 // Spine Crawler
@@ -222,6 +225,27 @@ impl Raid {
                 .all(f32::is_finite)
         {
             return Err("invalid raid anchors");
+        }
+        let guest = |kind| self.spawn_waves().iter().any(|w| !w.ally && w.kind == kind);
+        if (!self.warp.is_empty() || guest(63) || guest(84))
+            && (self.front.is_none()
+                || race != "Zerg"
+                || self.advance
+                || self.kite
+                || self.focus
+                || !guest(63)
+                || !guest(84)
+                || guest(66)
+                || !(1..=64).contains(&self.warp.len())
+                || self.warp.iter().any(|&(t, x, y)| {
+                    t < STUDY_START
+                        || !t.is_multiple_of(4)
+                        || t.saturating_add(8) >= limit
+                        || !x.is_finite()
+                        || !y.is_finite()
+                }))
+        {
+            return Err("invalid Cannon construction drill");
         }
         if let Some(front) = &self.front {
             let air_raid = front.iter().any(|w| !w.ally && w.kind == ORACLE);
@@ -330,6 +354,7 @@ impl Raid {
         let inside =
             |[x, y]: [f32; 2]| x >= 0. && y >= 0. && x < map.width as f32 && y < map.height as f32;
         if !inside(self.natural)
+            || self.warp.iter().any(|&(_, x, y)| !inside([x, y]))
             || self.withdraw.is_some_and(|point| !inside(point))
             || self.additional_bases.iter().any(|&p| !inside(p))
             || self
@@ -450,6 +475,8 @@ struct Stats {
     burrowed_frames: Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     batteries: BTreeMap<u64, Battery>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warp_orders: Vec<(u32, u64, f32, f32)>,
 }
 
 #[derive(Default, Serialize)]
@@ -554,7 +581,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         };
         if world.tick != expected || !world.action_errors.is_empty() {
-            return Err("unexpected guest clock or delayed action error".into());
+            return Err(format!("clock {} error {:?}", world.tick, world.action_errors).into());
         }
         if world.tick == 0 {
             raid.validate_map(&map, &world)?;
@@ -589,7 +616,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .values()
             .filter(|unit| {
                 if front {
-                    is_front_defender(unit.kind)
+                    is_front_defender(unit.kind) && (raid.warp.is_empty() || unit.kind != 66)
                 } else {
                     unit.kind == REAPER
                 }
@@ -645,6 +672,44 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(total) = stats.front_spawned.as_mut() {
                 *total += spawns.iter().map(|spawn| spawn.count).sum::<u32>();
             }
+        }
+        for &(tick, x, y) in &raid.warp {
+            if world.tick != tick {
+                continue;
+            }
+            let probe = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 84
+                        && !stats
+                            .warp_orders
+                            .iter()
+                            .any(|&(t, tag, _, _)| t == tick && tag == u.tag)
+                })
+                .min_by(|a, b| {
+                    (a.x - x)
+                        .hypot(a.y - y)
+                        .total_cmp(&(b.x - x).hypot(b.y - y))
+                        .then(a.tag.cmp(&b.tag))
+                })
+                .ok_or("missing Probe")?;
+            let orders = [Action::UnitCommand {
+                ability: data
+                    .units
+                    .get(&66)
+                    .ok_or("missing Photon Cannon data")?
+                    .ability,
+                tags: vec![probe.tag],
+                target: Target::Point { x, y },
+                queue: false,
+            }];
+            let id = game.next_id()?;
+            let ack = ActionAck::decode(&game.send(&orders)?, Some(id), 1)?;
+            if ack.results.iter().any(|r| !r.accepted()) {
+                return Err(format!("build failure at {tick}: {:?}", ack.results).into());
+            }
+            stats.warp_orders.push((tick, probe.tag, x, y));
         }
         if front && !raid.advance && !raid.kite {
             game.advance(4)?;
@@ -818,6 +883,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .front_spawned
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
+        || stats.warp_orders.len() != raid.warp.len()
         || (raid.attack_base && stats.base_targets.len() != stats.observed)
         || (raid.kite && (stats.kite_orders.is_empty() || stats.kite_orders.len() != stats.issued))
         || (raid.advance && stats.issued != stats.observed + stats.worker_targets.len())
@@ -849,8 +915,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn construction_requires_a_static_front_with_real_builders() {
+        let mut r: Raid = serde_json::from_value(json!({
+          "home":[20,20],"natural":[30,30],"waves":[],"focus":false,
+          "front":[{"kind":63,"ally":false,"count":1,"dx":4,"dy":3,"tick":8},
+                   {"kind":84,"ally":false,"count":1,"dx":1,"dy":2,"tick":12}],
+          "warp":[[16,22,23]]}))
+        .unwrap();
+        assert!(r.validate(100, "Zerg").is_ok());
+        assert!(r.validate(24, "Zerg").is_err());
+        r.advance = true;
+        assert!(r.validate(100, "Zerg").is_err());
+        r.advance = false;
+        r.warp[0].0 = 17;
+        assert!(r.validate(100, "Zerg").is_err());
+        r.warp[0].0 = 16;
+        r.front.as_mut().unwrap()[1].kind = 66;
+        assert!(r.validate(100, "Zerg").is_err());
+    }
+
+    #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
+            warp: vec![],
             attack_base: false,
             additional_bases: vec![],
             kite: false,
@@ -1100,6 +1187,7 @@ mod tests {
     #[test]
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
+            warp: vec![],
             attack_base: false,
             additional_bases: vec![],
             kite: false,
