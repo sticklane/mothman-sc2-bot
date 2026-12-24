@@ -151,6 +151,8 @@ fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
         ORACLE
+            | 60 // Pylon
+            | 1910 // Shield Battery
             | 98 // Spine Crawler
             | 137 // Burrowed Creep Tumor
             | BURROWED_LURKER
@@ -233,7 +235,7 @@ impl Raid {
                     && (!front.iter().any(|w| !w.ally)
                         || front.iter().any(|w| {
                             !w.ally
-                                && (matches!(w.kind, 32 | 98 | 137 | BURROWED_LURKER)
+                                && (matches!(w.kind, 32 | 60 | 1910 | 98 | 137 | BURROWED_LURKER)
                                     || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
@@ -443,6 +445,28 @@ struct Stats {
     front_spawned: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     burrowed_frames: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    batteries: BTreeMap<u64, Battery>,
+}
+
+#[derive(Default, Serialize)]
+struct Battery {
+    powered_frames: u32,
+    energy_spent: f32,
+    #[serde(skip)]
+    last_energy: Option<f32>,
+}
+
+impl Battery {
+    fn observe(&mut self, unit: &Unit) {
+        if unit.powered {
+            self.powered_frames += 1;
+        }
+        // Regeneration between observations makes this a lower bound.
+        if let Some(previous) = self.last_energy.replace(unit.energy) {
+            self.energy_spent += (previous - unit.energy).max(0.);
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -568,6 +592,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             })
             .collect();
+        for battery in actors.iter().filter(|u| u.kind == 1910) {
+            stats
+                .batteries
+                .entry(battery.tag)
+                .or_default()
+                .observe(battery);
+        }
         if let Some(frames) = stats.burrowed_frames.as_mut()
             && actors.iter().any(|unit| unit.kind == BURROWED_LURKER)
         {
@@ -948,6 +979,20 @@ mod tests {
     }
 
     #[test]
+    fn battery_drain_ignores_regeneration_and_initial_charge() {
+        let mut battery = Battery::default();
+        for (energy, powered) in [(50., false), (51., true), (41., true), (42., false)] {
+            battery.observe(&Unit {
+                energy,
+                powered,
+                ..Unit::default()
+            });
+        }
+        assert_eq!(battery.powered_frames, 2);
+        assert_eq!(battery.energy_spent, 10.);
+    }
+
+    #[test]
     fn mobile_front_orders_even_an_auto_attacking_raider() {
         let mut raid: Raid = serde_json::from_value(json!({
             "home":[20.,20.], "natural":[23.,26.], "focus":false, "advance":true,
@@ -978,7 +1023,7 @@ mod tests {
         assert!(raid.validate(20, "Zerg").is_err());
         raid.advance = true;
         raid.withdraw = None;
-        for kind in [32, 98, 137] {
+        for kind in [32, 60, 98, 137, 1910] {
             raid.front.as_mut().unwrap()[2].kind = kind;
             raid.advance = true;
             assert!(raid.validate(20, "Zerg").is_err());

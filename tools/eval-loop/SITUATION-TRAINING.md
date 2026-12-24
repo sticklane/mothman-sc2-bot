@@ -270,6 +270,21 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
 
+## Did pulling back improve the second attack?
+
+In game 5228832 the leading six Marines met three Stalkers, a Zealot and three Shield Batteries. The ramp drill uses our player view at loops 4800 and 4848. Both Pylons start complete. The scripted guest spawns those defenders on a passive Zerg base. It does not reproduce the opponent's production, building footprint or commands.
+
+Use the same frozen binary paths as above and a fresh directory for each arm. Rebuild the guest with Battery telemetry. Repeat the commands with `--opening` and new output directories to play from normal Terran production through loop 8736. Add `--review` to rescore saved runs with the original binaries.
+
+```bash
+python3 -B tools/eval-loop/ramp_contact.py "$live" "$raider" "$trial/ramp-base" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/ramp_contact.py "$candidate" "$raider" "$trial/ramp-new" --arena-dir "$arena" --jobs 3 --shadow "$live"
+```
+
+Compare `site` against `pylons` to isolate Battery support. Then compare `open` with neither structure and `even` with one Stalker alone. Short runs also compare twelve Marines together in `mass` with a second six after 236 loops in `delay`. The scorer requires power on every Battery. The sum of observed energy drops is a lower bound on expenditure because regeneration continues between samples. A zero is possible if the attackers leave without firing.
+
+Check the first changed command and launch timing. Compare Marine deaths in the first ten seconds after seeing a Stalker with losses over the whole drill, defender kills and the end result. The arrival count includes each Marine seen within 20 tiles of the ramp once. A survivor at home contributes to total HP even if it never arrived.
+
 ## How much of the rush reaches the first fight?
 
 In game 5231043 two Zealots chased a scout and returned to their starting positions. The other two received the launch order. The bot counted the rush as launched before anyone crossed the map.
