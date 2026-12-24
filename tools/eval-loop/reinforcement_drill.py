@@ -1,4 +1,4 @@
-"""Check when a Terran rush retries against a reinforced position."""
+"""Check when a rush retries against a reinforced position."""
 
 import argparse
 from collections import Counter
@@ -7,13 +7,28 @@ from math import dist
 
 from front_drill import checked_front, run_cases
 
-MAPS = {"battery": "TorchesAIE_v4.SC2Map", "creep": "PersephoneAIE_v4.SC2Map"}
+MAPS = {
+    "battery": "TorchesAIE_v4.SC2Map",
+    "creep": "PersephoneAIE_v4.SC2Map",
+    "zvt": "TorchesAIE_v4.SC2Map",
+    "tvt": "UltraloveAIE_v2.SC2Map",
+}
+TANK_CASES = ["single", "screen", "nest", "deep", "open"]
 CASES = {
+    "zvt": TANK_CASES,
+    "tvt": TANK_CASES,
     "battery": ["post", "thin", "late", "static", "open", "mass"],
     "creep": ["nest", "early", "thin", "late", "static", "open"],
 }
-SETTINGS = {"seed": 6791, "race": "Terran", "rush": True}
+
+
+def settings(front):
+    return {"seed": 6791, "race": "Zerg" if front == "zvt" else "Terran", "rush": True}
+
+
 TYPES = {
+    32: "SiegeTankSieged",
+    48: "Marine",
     60: "Pylon",
     74: "Stalker",
     86: "Hatchery",
@@ -25,14 +40,17 @@ TYPES = {
 }
 
 
-# Player vision from 5228954 and 5229580 supplies the positions and
-# arrival windows. The guest builds no economy beyond its starting base.
+# The battery and creep schedules use player vision from 5228954 and 5229580.
+# The guest builds no economy beyond its starting base.
 def scenario(front_name, key):
     if key not in CASES[front_name]:
         raise ValueError("unknown reinforcement case")
-    z = front_name == "creep"
-    home = [37.5, 145.5] if z else [124.5, 48.5]
-    target = [65.5, 30.5] if z else [93, 150]
+    home, target = {
+        "creep": ([37.5, 145.5], [65.5, 30.5]),
+        "battery": ([124.5, 48.5], [93, 150]),
+        "zvt": ([124.5, 159.5], [115.4, 59.8]),
+        "tvt": ([141.5, 137.5], [73.9, 45.7]),
+    }[front_name]
     front = []
 
     def add(t, k, x, y, n=1):
@@ -47,7 +65,9 @@ def scenario(front_name, key):
             }
         )
 
-    if z:
+    if front_name in ("zvt", "tvt"):
+        tank_defense(front_name, key, add)
+    elif front_name == "creep":
         add(3400, 86, 65.5, 30.5)
         add(4400, 126, 66, 38)
         if key != "open":
@@ -85,8 +105,35 @@ def scenario(front_name, key):
         "natural": target,
         "focus": False,
         "waves": [],
-        "front": front,
+        "front": sorted(front, key=lambda wave: wave["tick"]),
     }
+
+
+def tank_defense(front, key, add):
+    # AI Arena 5229909 and 5229213. The forward line arrives earlier here
+    # so even the short drill includes a second contact with the position.
+    z = front == "zvt"
+    if z:
+        add(1760, 48, 104, 64, 4)
+        add(2912, 48, 118, 50, 6)
+    else:
+        add(4212, 48, 66, 45, 5)
+        add(4412, 48, 53, 48, 4)
+    if key == "open":
+        return
+    if z:
+        add(5500, 32, 115.4, 59.8)
+    else:
+        add(4912, 32, 58.6, 49.1)
+    if key == "single":
+        return
+    add(5800, 48, 101 if z else 76, 55 if z else 48, 4)
+    if key in ("nest", "deep"):
+        count = 2 if key == "nest" else 3
+        if z:
+            add(5880, 32, 103, 58, count)
+        else:
+            add(5552, 32, 73.9, 45.7, count)
 
 
 def check_spawns(spec, game, side, evidence):
@@ -115,12 +162,16 @@ def check_spawns(spec, game, side, evidence):
 def casualties(game, side, frames):
     # Same 8-tile window as the army controller. Include the dying unit.
     for tick, owner, name, x, y, killer, *_ in game["kills"]:
-        if owner != side or name not in ("Marine", "Reaper"):
+        if owner != side or name not in ("Marine", "Reaper", "Zergling", "Roach"):
             continue
         frame = frames[(tick - 1) // 4]
         if frame["omissions"]:
             raise ValueError("incomplete local army sample")
-        ours = [u for u in frame["units"] if not u[1] and u[2] in (48, 49) and u[5] > 0]
+        ours = [
+            u
+            for u in frame["units"]
+            if not u[1] and u[2] in (48, 49, 105, 110) and u[5] > 0
+        ]
         nearby = sum(dist((x, y), u[3:5]) <= 8 for u in ours)
         yield {
             "tick": tick,
@@ -131,14 +182,38 @@ def casualties(game, side, frames):
         }
 
 
+def tank_report(game, side, losses):
+    # Debug spawns separate overlapping units. Report the tracker cells
+    # actually occupied, including every Tank in a multi-unit wave.
+    return {
+        "placements": [
+            [t, x, y]
+            for t, s, k, x, y, *_ in game["born"]
+            if s != side and k == "SiegeTankSieged"
+        ],
+        "losses_by_group_size": dict(
+            Counter(
+                row["nearby"] for row in losses if row["killer"] == "SiegeTankSieged"
+            )
+        ),
+    }
+
+
 def review(path, limit, hashes, *, front):
     spec = scenario(front, path.stem)
     host, game, frames, evidence = checked_front(
-        path, limit, hashes, spec, arena=MAPS[front], allow_terminal=True, **SETTINGS
+        path,
+        limit,
+        hashes,
+        spec,
+        arena=MAPS[front],
+        allow_terminal=True,
+        **settings(front),
     )
     side = host["player_id"]
     diff = host.get("shadow", {}).get("first_difference")
-    return {
+    losses = list(casualties(game, side, frames))
+    row = {
         "case": path.stem,
         "front": front,
         "first_change": diff["tick"] if diff else None,
@@ -146,10 +221,13 @@ def review(path, limit, hashes, *, front):
         "end": game["end"],
         "result": host["result"],
         "battery_energy_spent": check_spawns(spec, game, side, evidence),
-        "casualties": list(casualties(game, side, frames)),
+        "casualties": losses,
         "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
         "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),
     }
+    if front in ("zvt", "tvt"):
+        row["tanks"] = tank_report(game, side, losses)
+    return row
 
 
 if __name__ == "__main__":
@@ -157,12 +235,12 @@ if __name__ == "__main__":
     parser.add_argument("--front", choices=CASES, default="battery")
     args, rest = parser.parse_known_args()
     run_cases(
-        __doc__ + " Use --front battery or --front creep.",
+        __doc__ + " Use --front battery, creep, tvt or zvt.",
         partial(scenario, args.front),
         partial(review, front=args.front),
         arena=MAPS[args.front],
         cases=CASES[args.front],
-        limits=[10080, 8064, 6720],
+        limits=[10080, 8064, 6720, 13440, 15120],
         argv=rest,
-        **SETTINGS,
+        **settings(args.front),
     )

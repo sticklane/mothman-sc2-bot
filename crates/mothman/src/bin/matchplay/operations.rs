@@ -16,6 +16,8 @@ use std::{
 mod air_cover;
 #[path = "operations/artillery.rs"]
 mod artillery;
+#[path = "operations/barrage.rs"]
+mod barrage;
 #[path = "operations/cohesion.rs"]
 mod cohesion;
 #[path = "operations/contact.rs"]
@@ -92,6 +94,7 @@ pub struct Operations {
     spines: flank::Spines,
     staging: BTreeMap<u64, regroup::Pause>,
     muster: contact::Muster,
+    barrage: barrage::Barrage,
     cohesion: Option<Cohesion>,
 }
 
@@ -586,6 +589,7 @@ impl Operations {
             return groups;
         }
         if self.wave.is_none() && self.cohesion.is_none() {
+            self.assemble_outside_fire(world, data, &visible, &mut force, external);
             self.spread_approach(world, data, map, &visible, &mut force, external);
             self.regroup(world, data, map, &visible, &mut force, external);
             if force.is_empty() {

@@ -283,6 +283,20 @@ python3 -B tools/eval-loop/reinforcement_drill.py "$candidate" "$raider" "$trial
 
 Use separate directories for repeats. Add `--review` to rescore a run. Check the first changed order, launches, enemy kills, battery energy spent and our losses by loop 10080. For each Marine or Reaper death, compare the number of living Marines and Reapers within eight tiles of the loss with the total on the map at the last observation before death. This count can include the casualty. A smaller death count from delaying an attack alone is inconclusive. Require progress against the defenders while retaining wins on open and lightly guarded bases. Repeat close fights even with the same seed. A two-Stalker defense produced both a win and a timeout with unchanged attacker code.
 
+## Does the next wave survive overlapping Tank fire?
+
+Use the two Tank fronts in `reinforcement_drill.py`. The Zerg attack on Torches uses positions observed by Mothman-ZR against Zummok in 5229909. The Terran attack on Ultralove uses Mothman-TR against t-bone in 5229213. Each guest has a Zerg starting base and scripted Terran defenders. The guest spawns sieged Tanks directly, including one near the location of a mobile Tank in 5229213. The forward line arrives early to test more than one attack. The drills measure assault decisions against these deployments. They cannot establish a full matchup win rate.
+
+```sh
+for front in zvt tvt
+do
+    python3 -B tools/eval-loop/reinforcement_drill.py "$live" "$raider" "$trial/$front-base" --front "$front" --arena-dir "$arena" --limit 13440 --jobs 3
+    python3 -B tools/eval-loop/reinforcement_drill.py "$candidate" "$raider" "$trial/$front-new" --front "$front" --arena-dir "$arena" --limit 13440 --jobs 3 --shadow "$live"
+done
+```
+
+Use `--cases open single` to check that weak defenses still fall. The open case has Marines only. The single case adds one Tank. The screen case adds a second Marine wave, and nest and deep add two and three forward Tanks respectively. Read the actual spawn cells in `tanks.placements` because SC2 separates units. Each histogram bin in `tanks.losses_by_group_size` counts deaths to sieged Tanks by how many living Marines, Reapers, Zerglings or Roaches were within eight tiles just before each loss. Compare the full distribution with defenders killed and the time to destroy the base. Check the first differing order against the live shadow. A win with no differing order supplies no evidence for the candidate.
+
 ## Can miners stop a Cannon before it fires?
 
 Game 5231325 exposed a window between seeing a foundation and taking fire. Use the same Protoss rush opening against a scripted Zerg guest. SC2 supplies completed Pylons, a Forge and Probes through debug spawns. The guest spends mined minerals to start each Cannon with a real Probe. The game determines the path, start and completion. The third site is two tiles west of the replay position so workers fighting at the second site are less likely to block placement.

@@ -1,6 +1,14 @@
 import unittest
 
-from reinforcement_drill import CASES, TYPES, casualties, check_spawns, scenario
+from reinforcement_drill import (
+    CASES,
+    TYPES,
+    casualties,
+    check_spawns,
+    scenario,
+    settings,
+    tank_report,
+)
 
 
 class ReinforcementTest(unittest.TestCase):
@@ -14,6 +22,46 @@ class ReinforcementTest(unittest.TestCase):
                 )
                 schedules.add(tuple((w["tick"], w["kind"], w["count"]) for w in waves))
             self.assertEqual(len(schedules), len(cases))
+
+    def test_tank_waves_and_races(self):
+        for front, race in (("zvt", "Zerg"), ("tvt", "Terran")):
+            self.assertEqual(settings(front)["race"], race)
+            for key, count in (
+                ("open", 0),
+                ("single", 1),
+                ("screen", 1),
+                ("nest", 3),
+                ("deep", 4),
+            ):
+                waves = scenario(front, key)["front"]
+                self.assertEqual(waves, sorted(waves, key=lambda w: w["tick"]))
+                self.assertEqual(
+                    sum(w["count"] for w in waves if w["kind"] == 32), count
+                )
+
+    def test_tank_fire_preserves_local_support_and_actual_cells(self):
+        game = {
+            "born": [
+                (12, 1, "SiegeTankSieged", 1, 1),
+                (16, 2, "SiegeTankSieged", 2, 3),
+            ],
+            "kills": [
+                (24, 1, "Roach", 10, 10, "SiegeTankSieged"),
+                (25, 1, "Zergling", 10, 10, "Marine"),
+            ],
+        }
+        units = [
+            [1, False, 110, 10, 10, 5],
+            [2, False, 105, 10, 11, 35],
+            [3, False, 105, 20, 10, 35],
+            [4, True, 48, 11, 10, 45],
+        ]
+        losses = list(casualties(game, 1, [{"omissions": [], "units": units}] * 7))
+        self.assertEqual(len(losses), 2)
+        self.assertEqual(
+            tank_report(game, 1, losses),
+            {"placements": [[16, 2, 3]], "losses_by_group_size": {2: 1}},
+        )
 
     def test_separate_hall_and_ignore_starting_base(self):
         spec = scenario("creep", "open")
