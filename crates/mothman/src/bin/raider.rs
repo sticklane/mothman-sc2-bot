@@ -31,6 +31,8 @@ struct Raid {
     #[serde(default)]
     warp: Vec<(u32, f32, f32)>,
     focus: bool,
+    #[serde(default)]
+    worker_first: bool,
     zone: Option<Zone>,
     front: Option<Vec<Wave>>,
     // Mobile front drills send each guest once toward the natural.
@@ -188,6 +190,9 @@ impl Raid {
     }
 
     fn validate(&self, limit: u32, race: &str) -> Result<(), &'static str> {
+        if self.worker_first && (!self.focus || self.front.is_some() || self.zone.is_some()) {
+            return Err("worker priority requires a focused Reaper raid");
+        }
         if self.withdraw.is_some()
             && (!self.advance
                 || self.attack_base
@@ -437,6 +442,8 @@ impl Raid {
                 .filter(|unit| !unit.flying && unit.health > 0.)
                 .filter_map(|unit| {
                     let priority = match unit.kind {
+                        60 if self.worker_first => 2,
+                        84 if self.worker_first => 0,
                         60 => 0,
                         59 => 1,
                         84 => 2,
@@ -458,6 +465,7 @@ impl Raid {
 
 #[derive(Default, Serialize)]
 struct Stats {
+    worker_first: bool,
     sentries: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     zone_orders: Vec<u32>,
@@ -556,6 +564,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut expected = 0u32;
     let mut stats = Stats {
         focus: raid.focus,
+        worker_first: raid.worker_first,
         front_spawned: front.then_some(0),
         burrowed_frames: front.then_some(0),
         ..Stats::default()
@@ -964,6 +973,7 @@ mod tests {
     #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
+            worker_first: false,
             warp: vec![],
             attack_base: false,
             additional_bases: vec![],
@@ -1214,6 +1224,7 @@ mod tests {
     #[test]
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
+            worker_first: false,
             warp: vec![],
             attack_base: false,
             additional_bases: vec![],
@@ -1242,6 +1253,9 @@ mod tests {
             );
         }
         assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(4)));
+        raid.worker_first = true;
+        assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(1)));
+        raid.worker_first = false;
         world.enemies.remove(&4);
         assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(2)));
         raid.focus = false;

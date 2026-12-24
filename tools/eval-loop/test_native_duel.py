@@ -501,6 +501,28 @@ class NativeDuelTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 run_duel(binary, map_path, replay=replay)
 
+    def test_reaper_target_priority_must_match_the_recording(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            host, guest = self.raid_reports()
+            raid = options["raid"]
+            spec = json.loads(raid.read_text()) | {"worker_first": True}
+            raid.write_text(json.dumps(spec))
+            with self.assertRaisesRegex(ValueError, "focused Reaper"):
+                run_duel(binary, map_path, **options)
+            raid.write_text(json.dumps(spec | {"focus": True}))
+            guest["raid"]["focus"] = True
+            with (
+                patch(
+                    "native_duel.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=lines(host, guest)
+                    ),
+                ),
+                self.assertRaisesRegex(ValueError, "raid evidence"),
+            ):
+                run_duel(binary, map_path, **options)
+
     def test_local_raid_mounts_frozen_inputs_and_checks_host_guard(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

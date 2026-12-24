@@ -52,6 +52,89 @@ pub fn reassemble(front_ready: bool, threatened: bool) -> bool {
 }
 
 impl Operations {
+    // Melee raids already consider worker support in cover_raids.
+    // Against ranged attackers, rally mobile defenders before posting
+    // idle troops at quiet mineral lines.
+    fn reinforce(
+        &self,
+        active: &[&Unit],
+        data: &UnitData,
+        visible: &[&Unit],
+        force: &mut Vec<&Unit>,
+        external: &mut Vec<Candidate>,
+    ) {
+        for &base in active {
+            let center = xy(base);
+            let local = |u: &Unit| distance(center, xy(u)) <= HOME_RADIUS;
+            let mut need = 0.;
+            let mut ranged = false;
+            for e in visible
+                .iter()
+                .filter(|u| local(u) && !u.flying && !u.lifted())
+            {
+                if let Some(k) = data.units.get(&e.kind)
+                    && !k.structure
+                    && k.ground_range > 0.
+                    && !mothman::perception::worker(e)
+                {
+                    need += k.food_required;
+                    ranged |= k.ground_range > MELEE_RANGE;
+                }
+            }
+            if !ranged || need <= 0. {
+                continue;
+            }
+            // Count units already fighting here or following our route.
+            // Leave combat and queued orders under their existing owner.
+            let mut options = Vec::new();
+            for &u in force.iter() {
+                let k = &data.units[&u.kind];
+                if k.ground_range <= 0. || k.food_required <= 0. || u.lifted() {
+                    continue;
+                }
+                if in_local_combat(u, data, visible) {
+                    if local(u) {
+                        need -= k.food_required;
+                    }
+                    continue;
+                }
+                if self.retreat.owns_route(u)
+                    && u.orders[0]
+                        .point
+                        .is_some_and(|p| distance(p, center) <= ARRIVAL_RADIUS)
+                {
+                    need -= k.food_required;
+                    continue;
+                }
+                let gap = distance(center, xy(u)) - k.ground_range;
+                if !u.orders.is_empty() || k.movement_speed <= 0. || gap > 2. * HOME_RADIUS {
+                    continue;
+                }
+                // A simultaneous contact keeps its own local guard.
+                if !local(u)
+                    && active
+                        .iter()
+                        .any(|other| distance(xy(other), xy(u)) <= HOME_RADIUS)
+                {
+                    continue;
+                }
+                options.push((gap / k.movement_speed, u.tag, k.food_required));
+            }
+            // Fill the remaining supply in order of time to weapon range.
+            options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut send = vec![];
+            for (_, tag, food) in options {
+                if need <= 0. {
+                    break;
+                }
+                send.push(tag);
+                need -= food;
+            }
+            force.retain(|u| !send.contains(&u.tag));
+            attack_route(external, center, send);
+        }
+    }
+
     pub(super) fn watch_lines(
         &mut self,
         world: &World,
@@ -64,21 +147,15 @@ impl Operations {
         let prior = std::mem::take(&mut self.reserves);
         let mut bases: Vec<_> = working_bases(world).collect();
         bases.sort_by_key(|u| u.tag);
-        let threatened = bases.iter().any(|base| {
+        let (active, quiet): (Vec<_>, Vec<_>) = bases.into_iter().partition(|base| {
             visible
                 .iter()
-                .any(|unit| distance(xy(base), xy(unit)) <= HOME_RADIUS)
+                .any(|e| distance(xy(base), xy(e)) <= HOME_RADIUS)
         });
-        for base in bases {
+        let threatened = !active.is_empty();
+        self.reinforce(&active, data, visible, force, external);
+        for base in quiet {
             let center = xy(base);
-            // Active contacts already have a local response. Keep every
-            // tag in its tactical group even when omitting it from a march.
-            if visible
-                .iter()
-                .any(|u| distance(xy(u), center) <= HOME_RADIUS)
-            {
-                continue;
-            }
             let forward: f32 = force
                 .iter()
                 .filter(|u| distance(xy(u), center) > 2. * HOME_RADIUS)

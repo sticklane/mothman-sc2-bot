@@ -332,6 +332,17 @@ Use a fresh directory per run. Add `--review` to check recordings with the same 
 
 To isolate the escort, use `--cases pair guard near back twice marine pack`. All seven share the same two build orders. The Stalker starts behind the first site, closer to the mineral line, farther back, or with a second Stalker. The single Marine and three Marines test response to different weapon periods and combined fire. These are controlled variations. Compare worker deaths and Gateway and Nexus survival even if the attackers destroyed both foundations. Check for a worker receiving another attack or a build order during its return to a patch. Follow the first army order to see whether the defender attacks the shooter or an unarmed Pylon.
 
+## Can nearby guards save a second mineral line?
+
+In game 5229646 the first Reaper came into view at the Protoss natural at loop 5096. Six were visible by 5112. Eight Probes switched to a shared mineral target at 5140 and the first died at 5158. Use the same side of Incorporeal with a scripted Terran guest. Build both matchplay and raider from the Rust crate. Use a new output directory for each arm.
+
+```bash
+python3 -B tools/eval-loop/mineral_raid.py "$live" "$raider" "$trial/control" --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/mineral_raid.py "$candidate" "$raider" "$trial/support" --arena-dir "$arena" --shadow "$live" --jobs 3
+```
+
+Each size has three starts. Compare base and workers to change the first target in weapon range while keeping the spawn fixed. Approach starts at the first sighting with the same worker priority. All attackers spawn together and the guest has tanks at home. Check the first changed order, Probe deaths across the map, survival of the original Nexus and its assigned workers at each checkpoint. A missing assignment is unknown. Zero means the base reported no assignments. Inspect the saved replay when the army took a different route or when survival changes between repeats. Use `--review` with the original arguments to rescore captures.
+
 ## Can production survive a mobile attack?
 
 In AI Arena game 5228970 the Random rush rolled Protoss. Interceptors destroyed the Cybernetics Core at loop 11389 and eleven replacements before completion. Use a current raider executable with Carrier support. The drill starts the attack earlier on Persephone after a completed Core. It uses a passive Zerg guest with scripted units. The guest has no opponent economy or build policy comparable to that replay.

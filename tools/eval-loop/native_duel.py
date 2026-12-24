@@ -388,6 +388,32 @@ def validate_front_evidence(
         raise ValueError("missing guest raid evidence")
 
 
+def validate_raid_evidence(evidence, spec, host):
+    zone = spec.get("zone")
+    zone_drill = isinstance(zone, dict)
+    planned = sum(wave["count"] for wave in spec["waves"])
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("spawned") != planned
+        or evidence.get("observed") != planned
+        or evidence.get("focus") is not spec.get("focus", False)
+        or evidence.get("worker_first", False) is not spec.get("worker_first", False)
+        or evidence.get("sentries") != (zone.get("sentries", 3) if zone_drill else 3)
+        or type(evidence.get("issued")) is not int
+        or (planned > 0 and evidence["issued"] <= 0)
+        or (not planned and not zone_drill)
+        or (
+            zone_drill
+            and (
+                evidence.get("zone_orders") != [zone["tick"] + 4, zone["release"]]
+                or not isinstance(host.get("support_tech"), dict)
+                or host.get("wait_for_support") is not True
+            )
+        )
+    ):
+        raise ValueError("missing guest raid evidence")
+
+
 def run_duel(
     binary,
     map_path,
@@ -618,6 +644,11 @@ def run_duel(
             raise ValueError("expected a raid specification object")
         zone = spec.get("zone")
         front = spec.get("front")
+        if type(spec.get("worker_first", False)) is not bool or (
+            spec.get("worker_first")
+            and (front_drill or zone_drill or spec.get("focus") is not True)
+        ):
+            raise ValueError("worker priority requires a focused Reaper raid")
         if type(spec.get("attack_base", False)) is not bool or (
             spec.get("attack_base")
             and (not front_drill or guest_race != "Zerg" or not spec.get("advance"))
@@ -723,12 +754,15 @@ def run_duel(
     if shadow is not None:
         shadow = Path(shadow).resolve()
         if (
-            not front_drill
+            raid is None
+            or zone_drill
             or not shadow.is_file()
             or ":" in str(shadow)
             or not os.access(shadow, os.X_OK)
         ):
-            raise ValueError("expected a frozen shadow executable for a front drill")
+            raise ValueError(
+                "expected a frozen shadow executable for a front drill or Reaper raid"
+            )
         shadow_digest = sha256(shadow)
         script = Path(__file__).resolve().with_name("duel_shadow.py")
         script_digest = sha256(script)
@@ -843,28 +877,7 @@ def run_duel(
                 ):
                     raise ValueError("missing host support policy")
             else:
-                planned = sum(wave["count"] for wave in spec["waves"])
-                if (
-                    not isinstance(evidence, dict)
-                    or evidence.get("spawned") != planned
-                    or evidence.get("observed") != planned
-                    or evidence.get("focus") is not spec.get("focus", False)
-                    or evidence.get("sentries")
-                    != (zone.get("sentries", 3) if zone_drill else 3)
-                    or type(evidence.get("issued")) is not int
-                    or (planned > 0 and evidence["issued"] <= 0)
-                    or (not planned and not zone_drill)
-                    or (
-                        zone_drill
-                        and (
-                            evidence.get("zone_orders")
-                            != [zone["tick"] + 4, zone["release"]]
-                            or not isinstance(report["host"].get("support_tech"), dict)
-                            or report["host"].get("wait_for_support") is not True
-                        )
-                    )
-                ):
-                    raise ValueError("missing guest raid evidence")
+                validate_raid_evidence(evidence, spec, report["host"])
             for side in ("host", "guest"):
                 report[side]["raid_sha256"] = raid_digest
         if report["host"].get("seed") != seed:

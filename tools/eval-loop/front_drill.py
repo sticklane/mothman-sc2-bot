@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from assault_study import frames, replay
-from native_duel import run_duel, validate_front_evidence
+from native_duel import run_duel, validate_front_evidence, validate_raid_evidence
 from native_match import resolve_map
 from native_opening import sha256
 
@@ -28,7 +28,17 @@ def check_finish(host, guest, limit, *, allow_terminal=False):
 
 
 def checked_front(
-    path, limit, hashes, spec, *, arena, seed, race, allow_terminal=False, rush=False
+    path,
+    limit,
+    hashes,
+    spec,
+    *,
+    arena,
+    seed,
+    race,
+    allow_terminal=False,
+    rush=False,
+    guest_race="Zerg",
 ):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
@@ -49,7 +59,7 @@ def checked_front(
         or any(row.get(k) != v for row in (host, guest) for k, v in common.items())
         or host.get("rush_goal", False) is not rush
         or host["race"] != race
-        or guest["race"] != "Zerg"
+        or guest["race"] != guest_race
         or host["binary_sha256"] != guest["opponent_binary_sha256"]
         or guest["binary_sha256"] != host["opponent_binary_sha256"]
         or host["binary_sha256"] != hashes["host"]
@@ -62,14 +72,17 @@ def checked_front(
     ):
         raise ValueError("unexpected drill settings, build or command errors")
     evidence = guest["raid"]
-    validate_front_evidence(
-        evidence,
-        spec["front"],
-        kite=spec.get("kite", False),
-        withdraw=spec.get("withdraw"),
-        advance=spec.get("advance", False),
-        attack_base=spec.get("attack_base", False),
-    )
+    if guest_race == "Terran":
+        validate_raid_evidence(evidence, spec, host)
+    else:
+        validate_front_evidence(
+            evidence,
+            spec["front"],
+            kite=spec.get("kite", False),
+            withdraw=spec.get("withdraw"),
+            advance=spec.get("advance", False),
+            attack_base=spec.get("attack_base", False),
+        )
     game = replay(host)
     side = host["player_id"]
     if math.dist(game["bases"][str(side)][1:], spec["home"]) > 1:
@@ -89,6 +102,7 @@ def run_cases(
     cases,
     limits,
     rush=False,
+    guest_race="Zerg",
     argv=None,
 ):
     parser = argparse.ArgumentParser(description=description)
@@ -126,7 +140,7 @@ def run_cases(
                 arena_map,
                 host_race=race,
                 host_rush_goal=rush,
-                guest_race="Zerg",
+                guest_race=guest_race,
                 seed=seed,
                 loop_limit=args.limit,
                 gas=True,

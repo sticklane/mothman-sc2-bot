@@ -935,6 +935,54 @@ mod tests {
     }
 
     #[test]
+    fn ranged_raid_draws_idle_support_from_quiet_lines_only() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        world.allies.get_mut(&1).unwrap().assigned_harvesters = 8;
+        let mut expansion = unit(6, 18, 28., 1.);
+        expansion.assigned_harvesters = 8;
+        world.allies.insert(6, expansion);
+        let idle = unit(7, 48, 1., 2.);
+        let mut busy = unit(8, 48, 15., 2.);
+        busy.orders = vec![
+            Order {
+                ability: ATTACK,
+                point: Some((55., 2.)),
+                ..Default::default()
+            };
+            2
+        ];
+        let distant = unit(9, 48, 70., 2.);
+        let engaged = unit(10, 48, 26., 2.);
+        let attack = unit(11, 48, 27., 2.);
+        let extra = unit(12, 48, 28., 2.);
+        let second = unit(13, 48, 4., 2.);
+        let mut ops = Operations::default();
+        let mut orders = vec![];
+        for enemies in [vec![&attack], vec![&attack, &extra, &second]] {
+            let mut force = vec![&idle, &busy, &distant, &engaged];
+            ops.watch_lines(&world, &data, &map, &enemies, &mut force, &mut orders);
+            assert!(orders.is_empty());
+        }
+        let mut force = vec![&idle, &busy, &distant, &engaged];
+        ops.watch_lines(
+            &world,
+            &data,
+            &map,
+            &[&attack, &extra],
+            &mut force,
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [idle.tag]);
+        assert_eq!(orders[0].target, Target::Point { x: 28., y: 1. });
+        assert_eq!(
+            force.iter().map(|u| u.tag).collect::<Vec<_>>(),
+            [busy.tag, distant.tag, engaged.tag]
+        );
+    }
+
+    #[test]
     fn local_watch_regroups_after_losses_and_releases_a_full_wave() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;
