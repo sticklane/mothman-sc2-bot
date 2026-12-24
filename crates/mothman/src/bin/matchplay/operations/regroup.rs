@@ -13,12 +13,16 @@ impl Pause {
             && distance(self.site, xy(unit)) <= HOME_RADIUS + ASSEMBLY_RADIUS
     }
 
-    fn waiting(&self, force: &[&Unit], data: &UnitData) -> bool {
-        let available: f32 = force
+    fn nearby(&self, force: &[&Unit], data: &UnitData) -> f32 {
+        force
             .iter()
             .filter(|u| self.local(u))
             .map(|u| data.units[&u.kind].food_required)
-            .sum();
+            .sum()
+    }
+
+    fn waiting(&self, force: &[&Unit], data: &UnitData) -> bool {
+        let available = self.nearby(force, data);
         available > 0. && available <= self.supply
     }
 }
@@ -62,11 +66,15 @@ impl Operations {
             if exit.tags.is_empty() {
                 continue;
             }
-            // A timeout alone cannot turn this trade around. Release on a
-            // stronger local force or a change in the defended position.
-            self.staging.entry(gun.tag).or_insert(Pause {
-                site,
-                supply: exit.supply,
+            // Measure reserves in the same area on entry and release. Units
+            // already behind the lead squad are not new reinforcements.
+            self.staging.entry(gun.tag).or_insert_with(|| {
+                let mut p = Pause {
+                    site,
+                    supply: exit.supply,
+                };
+                p.supply = p.supply.max(p.nearby(force, data));
+                p
             });
             let (x, y) = exit.point;
             external.push(Candidate {

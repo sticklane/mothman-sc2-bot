@@ -903,7 +903,9 @@ mod tests {
         ops.record(&attack(3, true), true);
         let distant = unit(4, 48, 60., 60.);
         let mut orders = Vec::new();
-        let mut force = vec![&lead, &queued, &distant];
+        // One reserve already nearby, but outside the exposed squad.
+        let reserve = unit(6, 48, 20., 4.);
+        let mut force = vec![&lead, &queued, &reserve, &distant];
         ops.regroup(&world, &data, &map, &[&gun], &mut force, &mut orders);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].tags, [2]);
@@ -919,9 +921,12 @@ mod tests {
         ops.regroup(&world, &data, &map, &[], &mut force, &mut orders);
         assert_eq!(force, [&distant]);
         let backup = unit(5, 48, x, y);
-        let mut force = vec![&safe, &backup, &queued, &distant];
+        let mut force = vec![&safe, &reserve, &queued, &distant];
         ops.regroup(&world, &data, &map, &[], &mut force, &mut orders);
-        assert_eq!(force.len(), 4);
+        assert_eq!(force, [&queued, &distant]);
+        let mut force = vec![&safe, &backup, &reserve, &queued, &distant];
+        ops.regroup(&world, &data, &map, &[], &mut force, &mut orders);
+        assert_eq!(force.len(), 5);
         assert!(ops.staging.is_empty());
         // Finishing a weak gun and meeting an unfinished one need no detour.
         for (hp, progress) in [(1., 1.), (300., 0.9)] {
