@@ -4519,3 +4519,37 @@ costs. Inspect unpriced units and the affected actors in results.json.
 No change is expected without a tank, when it is too far away, or with the
 opposing line shifted out of range. Compare the first changed order and the
 next fight in the longer growth drill before promoting a change.
+
+### Does the column keep its orders under overlapping fire?
+
+Use the short Ley Lines drill first. In AI Arena game 5229227, the Zerg
+attack saw two deployed Tanks. When reinforcements arrived under fog, ten
+units received a point attack at loop 7125, then Stop at 7133. Seven resumed
+the attack at 7141. With the original assembly policy, the order in which the
+planner visited the guns changed the size of the stop group. Check the Rust
+barrage tests for the reversed tags and the separated approaches.
+
+Build a local siege executable at each revision as in the preceding drill.
+Run both on the same fixed seed.
+
+```sh
+OUT="$A/eval-loop/runtime/checks/approach-$(date +%s)"
+PYTHONPATH="$A/pylibs:tools:tools/eval-loop" python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT" "$BASE_SIEGE" "$TEST_SIEGE" --assault
+```
+
+The first eight Zerglings provide vision. The next group approximates
+the positions at loop 7124. SC2 separates stacked units. Its Terran computer
+can reposition the Tanks. The earlier damage, tech and prior orders differ
+from the ladder game. Compare the pair, smaller and larger groups and extra
+Marines. Check closer and wider Tank spacing and the single Tank control.
+Use `--review` to validate the replay hashes, births, starting base and
+first differing order again. For `march_restarts` in results.json, each row
+gives a unit tag, the first point attack tick, the stop tick and the renewed
+attack tick at that point. A long pause can be intentional. Review the gaps,
+losses on both sides and contact position before interpreting a change.
+
+For a longer transfer check, run the reinforcement drill above with
+`--front column --limit 10080` and the matchplay executable. The defender
+has a Zerg base and scripted Terran units. Early Marines delay the rush.
+Read the actual Tank positions and compare accepted orders with the shadow.
+If none changed, use the short drill to test the specific decision.

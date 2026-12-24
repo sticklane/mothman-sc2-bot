@@ -7,6 +7,7 @@ from reinforcement_drill import (
     casualties,
     check_spawns,
     limits,
+    march_restarts,
     raid_sites,
     scenario,
     settings,
@@ -26,8 +27,32 @@ class ReinforcementTest(unittest.TestCase):
                         for w in waves
                     )
                 )
-                schedules.add(tuple((w["tick"], w["kind"], w["count"]) for w in waves))
+                schedules.add(
+                    tuple(
+                        (w["tick"], w["kind"], w["count"], w["dx"], w["dy"])
+                        for w in waves
+                    )
+                )
             self.assertEqual(len(schedules), len(cases))
+
+    def test_resume_tracks_individual_orders_and_excludes_redirection(self):
+        def frame(tick, tags, ability, **fields):
+            order = {"tags": tags, "ability": ability, "source": 2, "code": 1} | fields
+            return {"tick": tick, "commands": [order]}
+
+        frames = [
+            frame(20, [1, 2, 3, 4, 5], 23, point=[5, 7]),
+            frame(28, [1, 2, 3, 4, 5], 4),
+            frame(32, [3], 16, source=9),
+            frame(32, [1], 16, code=2),
+            frame(36, [1, 3], 23, point=[5, 7]),
+            frame(36, [2], 23, point=[5, 8]),
+            frame(36, [4], 23, point=[5, 7], queue=True),
+            frame(48, [5], 3674, point=[5, 7]),
+        ]
+        self.assertEqual(
+            list(march_restarts(frames)), [[1, 20, 28, 36], [5, 20, 28, 48]]
+        )
 
     def test_reserve_keeps_the_same_front_while_both_expansions_are_hit(self):
         deep = scenario("tvt", "deep")["front"]

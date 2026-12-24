@@ -88,56 +88,72 @@ impl Operations {
         }
         // A delayed column stays in its tactical group. Only the strategic
         // attack route may be stopped, and only before it crosses into range.
-        let mut stop = Vec::new();
-        for gun in guns.values() {
-            let covering = || {
-                guns.values()
-                    .filter(|g| distance(gun.site, g.site) < gun.reach)
-            };
-            if covering().count() < 2 {
+        let mobile = |u: &Unit| {
+            let k = &data.units[&u.kind];
+            !u.flying && !u.lifted() && k.ground_range > 0. && k.movement_speed > 0.
+        };
+        // Measure every approach before holding anyone. A column entering
+        // one field of fire may already have assembled at its neighbor.
+        let approaches: Vec<_> = guns
+            .values()
+            .map(|gun| {
+                let support: f32 = force
+                    .iter()
+                    .filter(|u| mobile(u) && gun.gap(u) <= ASSEMBLY_RADIUS)
+                    .map(|u| data.units[&u.kind].food_required)
+                    .sum();
+                (gun, support)
+            })
+            .collect();
+        let mut blocked = Vec::new();
+        for &(gun, support) in &approaches {
+            let covering = guns
+                .values()
+                .filter(|g| distance(gun.site, g.site) < gun.reach);
+            if covering.clone().count() < 2 {
                 continue;
             }
-            // Match the deployed supply and keep a normal assault group
-            // in reserve for the approach through enemy fire.
-            let required = DEPARTURE_SUPPLY + covering().map(|g| g.supply).sum::<f32>();
-            let mobile = |u: &Unit| {
-                let k = &data.units[&u.kind];
-                !u.flying && !u.lifted() && k.ground_range > 0. && k.movement_speed > 0.
-            };
-            let support: f32 = force
-                .iter()
-                .filter(|u| mobile(u) && gun.gap(u) <= ASSEMBLY_RADIUS)
-                .map(|u| data.units[&u.kind].food_required)
-                .sum();
-            if support >= required {
-                continue;
+            let required = DEPARTURE_SUPPLY + covering.map(|g| g.supply).sum::<f32>();
+            if support < required {
+                blocked.push((gun, required));
             }
-            force.retain(|u| {
-                let owned = self.retreat.owns_route(u);
-                if !owned && !u.orders.is_empty() {
-                    return true;
-                }
-                let dest = u.orders.first().and_then(|o| o.point).unwrap_or(goal);
-                if !mobile(u)
-                    || gun.gap(u) > ARRIVAL_RADIUS
-                    || flank::clearance(xy(u), dest, gun.site) > gun.reach + u.radius
-                    || distance(dest, home) + HOME_RADIUS < distance(gun.site, home)
-                    || guns.values().any(|g| g.gap(u) <= 0.)
-                    || in_local_combat(u, data, visible)
-                    || visible.iter().any(|e| {
-                        data.units
-                            .get(&e.kind)
-                            .is_some_and(|k| mothman::defense::in_reach(e, k, u))
-                    })
-                {
-                    return true;
-                }
-                if owned {
-                    stop.push(u.tag);
-                }
-                false
-            });
         }
+        if blocked.is_empty() {
+            return;
+        }
+        let mut stop = Vec::new();
+        force.retain(|u| {
+            let owned = self.retreat.owns_route(u);
+            if !owned && !u.orders.is_empty() {
+                return true;
+            }
+            let dest = u.orders.first().and_then(|o| o.point).unwrap_or(goal);
+            if !mobile(u)
+                || !blocked.iter().any(|&(gun, required)| {
+                    gun.gap(u) <= ARRIVAL_RADIUS
+                        && flank::clearance(xy(u), dest, gun.site) <= gun.reach + u.radius
+                        && distance(dest, home) + HOME_RADIUS >= distance(gun.site, home)
+                        && !approaches.iter().any(|&(other, support)| {
+                            support >= required
+                                && distance(gun.site, other.site) < gun.reach
+                                && other.gap(u) <= ASSEMBLY_RADIUS
+                        })
+                })
+                || guns.values().any(|g| g.gap(u) <= 0.)
+                || in_local_combat(u, data, visible)
+                || visible.iter().any(|e| {
+                    data.units
+                        .get(&e.kind)
+                        .is_some_and(|k| mothman::defense::in_reach(e, k, u))
+                })
+            {
+                return true;
+            }
+            if owned {
+                stop.push(u.tag);
+            }
+            false
+        });
         if !stop.is_empty() {
             external.push(Candidate {
                 source: ARMY,
@@ -259,6 +275,61 @@ mod tests {
         );
         assert_eq!(column.len(), 1);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn overlapping_guns_share_a_column_regardless_of_tag_order() {
+        for reverse in [false, true] {
+            let (mut ops, data, mut guns) = setup();
+            guns[1].x = 72.;
+            if reverse {
+                guns[0].tag = 52;
+            }
+            // Only the lead is at the second edge. The rest of the
+            // column is already assembled at the first.
+            let mut column: Vec<_> = (1..=10).map(march).collect();
+            for u in &mut column {
+                (u.x, u.y) = if u.tag == 1 { (66., -15.) } else { (56., -16.) };
+                u.orders[0].point = Some((66., 0.));
+                ops.retreat.record(u.tag, true);
+            }
+            let mut force: Vec<_> = column.iter().collect();
+            let mut orders = Vec::new();
+            ops.assemble_outside_fire(
+                &World::default(),
+                &data,
+                &[&guns[0], &guns[1]],
+                &mut force,
+                &mut orders,
+            );
+            assert!(orders.is_empty());
+            assert_eq!(force.len(), 10);
+
+            // Counting the same lead twice would release nine as well.
+            force.pop();
+            ops.assemble_outside_fire(&World::default(), &data, &[], &mut force, &mut orders);
+            assert_eq!(orders[0].tags, (1..=9).collect::<Vec<_>>());
+            assert!(force.is_empty());
+        }
+    }
+
+    #[test]
+    fn backing_on_the_far_side_does_not_release_an_isolated_march() {
+        let (mut ops, data, mut guns) = setup();
+        guns[1].x = 72.;
+        let mut troops = vec![march(1)];
+        troops.extend((2..=11).map(|tag| unit(tag, 48, 88.)));
+        let mut force: Vec<_> = troops.iter().collect();
+        let mut orders = Vec::new();
+        ops.assemble_outside_fire(
+            &World::default(),
+            &data,
+            &[&guns[0], &guns[1]],
+            &mut force,
+            &mut orders,
+        );
+        assert_eq!(orders[0].tags, [1]);
+        assert_eq!(force.len(), 10);
     }
 
     #[test]

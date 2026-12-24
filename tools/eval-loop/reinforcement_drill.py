@@ -14,6 +14,7 @@ MAPS = {
     "zvt": "TorchesAIE_v4.SC2Map",
     "tvt": "UltraloveAIE_v2.SC2Map",
     "reserve": "UltraloveAIE_v2.SC2Map",
+    "column": "LeyLinesAIE_v3.SC2Map",
     "ley": "LeyLinesAIE_v3.SC2Map",
 }
 TANK_CASES = ["single", "screen", "nest", "deep", "open"]
@@ -21,6 +22,7 @@ CASES = {
     "zvt": TANK_CASES,
     "tvt": TANK_CASES,
     "reserve": ["natural", "third", "split", "mass"],
+    "column": ["pair", "close", "wide", "screen", "single", "open"],
     "ley": ["quiet", "probe", "early", "light", "full"],
     "battery": ["post", "thin", "late", "static", "open", "mass"],
     "creep": ["nest", "early", "thin", "late", "static", "open"],
@@ -34,7 +36,11 @@ def limits(front):
 
 
 def settings(front):
-    return {"seed": 6791, "race": "Zerg" if front == "zvt" else "Terran", "rush": True}
+    return {
+        "seed": 6791,
+        "race": "Zerg" if front in ("zvt", "column") else "Terran",
+        "rush": True,
+    }
 
 
 TYPES = {
@@ -62,6 +68,7 @@ def scenario(front_name, key):
         "zvt": ([124.5, 159.5], [115.4, 59.8]),
         "tvt": ([141.5, 137.5], [73.9, 45.7]),
         "reserve": ([141.5, 137.5], [73.9, 45.7]),
+        "column": ([42.5, 40.5], [150.5, 126.5]),
         "ley": ([42.5, 40.5], [40.5, 69.5]),
     }[front_name]
     front = []
@@ -90,6 +97,18 @@ def scenario(front_name, key):
             count = 8 if key == "mass" else 5
             add(10400, 48, 112, 133, count)
             add(10400, 48, 116, 108, count)
+    elif front_name == "column":
+        # 5229227, Ley Lines. Keep the defenders on the observed approach.
+        # An early screen keeps the first rush from ending the drill.
+        add(1740, 48, 150, 125, 5)
+        add(2900, 48, 149, 122, 5)
+        if key != "open":
+            add(5300, 32, 147.69, 123.04)
+        if key not in ("single", "open"):
+            x = {"close": 155, "wide": 165}.get(key, 161.08)
+            add(5300, 32, x, 120.61)
+        if key == "screen":
+            add(5820, 48, 150, 126, 4)
     elif front_name == "ley":
         # 5229394: a counterattack met the third while it was building.
         add(2700, 86, 157.5, 104.5)
@@ -243,6 +262,28 @@ def tank_report(game, side, losses):
     }
 
 
+def march_restarts(frames):
+    """Measure accepted attack, stop, same destination sequences per unit."""
+    last = {}
+    for frame in frames:
+        tick = frame["tick"]
+        for command in frame["commands"]:
+            if command["code"] != 1:
+                continue
+            for tag in command["tags"]:
+                previous = last.pop(tag, None)
+                if command["source"] != 2 or command.get("queue"):
+                    continue
+                ability = command["ability"]
+                point = command.get("point")
+                if ability in (23, 3674) and point is not None:
+                    if previous and previous[1] is not None and previous[2] == point:
+                        yield [tag, previous[0], previous[1], tick]
+                    last[tag] = (tick, None, point)
+                elif ability == 4 and previous and previous[1] is None:
+                    last[tag] = (previous[0], tick, previous[2])
+
+
 def cancelled_halls(frames):
     """Join accepted cancellations to the exact building in the next observation."""
     for frame, after in pairwise(frames):
@@ -377,8 +418,9 @@ def review(path, limit, hashes, *, front):
         "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
         "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),
     }
-    if front in ("zvt", "tvt", "reserve"):
+    if front in ("zvt", "tvt", "reserve", "column"):
         row["tanks"] = tank_report(game, side, losses)
+        row["march_restarts"] = list(march_restarts(frames))
     if front in ("reserve", "ley"):
         row["cancelled_halls"] = list(cancelled_halls(frames))
         row["raid_sites"] = list(raid_sites(front, path.stem, frames))
