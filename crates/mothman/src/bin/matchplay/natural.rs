@@ -76,6 +76,7 @@ pub fn may_extend(
 
 #[derive(Default)]
 pub struct Planner {
+    last_damage: std::collections::BTreeMap<u64, u32>,
     builder: Option<u64>,
     retry_after: u32,
     exposed: bool,
@@ -121,6 +122,66 @@ pub fn under_siege(world: &World, before: &World, data: &mothman::world::UnitDat
 }
 
 impl Planner {
+    /// Recover the investment when recent damage would kill an unfinished
+    /// expansion within a few observations. Never cancel a town hall upgrade.
+    pub fn salvage(
+        &mut self,
+        world: &World,
+        before: &World,
+        out: &mut Vec<mothman::scheduler::Candidate>,
+    ) {
+        // A worker can die and take vision of the attackers with it.
+        // Require two separate drops in our own health bar within about a second.
+        const DAMAGE_WINDOW: u32 = 24;
+        self.last_damage
+            .retain(|_, tick| world.tick.saturating_sub(*tick) <= DAMAGE_WINDOW);
+        let mut at_risk = Vec::new();
+        for hall in world.allies.values().filter(|u| {
+            matches!(u.kind, 18 | 59 | 86)
+                && u.progress < 1.
+                && mothman::perception::town_hall(u, world)
+        }) {
+            let Some(old) = before.allies.get(&hall.tag) else {
+                continue;
+            };
+            let life = hall.health + hall.shield;
+            let loss = old.health + old.shield - life;
+            let maximum = hall.health_max + hall.shield_max;
+            // A foundation has initial HP even if the builder dies before
+            // progress advances. Keep the damage test meaningful at that point.
+            let expected = maximum * hall.progress.max(0.1);
+            if loss > 0.
+                && self
+                    .last_damage
+                    .insert(hall.tag, world.tick)
+                    .is_some_and(|t| t < world.tick)
+                && life <= 4. * loss
+                && life * 2. <= expected
+            {
+                at_risk.push(hall.tag);
+            }
+        }
+        if !at_risk.is_empty()
+            && world
+                .allies
+                .values()
+                .any(|u| u.progress >= 1. && mothman::perception::town_hall(u, world))
+        {
+            at_risk.sort_unstable();
+            for tag in at_risk {
+                out.push(mothman::scheduler::Candidate {
+                    source: super::SUPPORT,
+                    intent: mothman::arbitration::Intent::Escape,
+                    ability: 314,
+                    tags: vec![tag],
+                    target: mothman::actions::Target::None,
+                    value: 1,
+                    events: std::num::NonZeroU32::MIN,
+                });
+            }
+        }
+    }
+
     pub fn replace(
         &mut self,
         world: &World,
@@ -258,6 +319,68 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn salvage_requires_repeated_damage_to_a_foundation_and_a_surviving_base() {
+        use mothman::world::Unit;
+        let mut before = World::default();
+        let base = Unit {
+            tag: 1,
+            kind: 18,
+            health: 1500.,
+            health_max: 1500.,
+            progress: 1.,
+            ..Default::default()
+        };
+        before.allies.insert(1, base.clone());
+        before.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                health: 160.,
+                progress: 0.4,
+                ..base
+            },
+        );
+        let mut now = before.clone();
+        now.tick = 8;
+        now.allies.get_mut(&2).unwrap().health = 100.;
+        let count = |world: &World| {
+            let mut out = vec![];
+            let mut planner = Planner::default();
+            let mut initial = before.clone();
+            initial.allies.get_mut(&2).unwrap().health = 220.;
+            planner.salvage(&before, &initial, &mut out);
+            assert!(out.is_empty());
+            planner.salvage(world, &before, &mut out);
+            for command in &out {
+                assert_eq!(command.tags, [2]);
+                assert_eq!(command.ability, 314);
+            }
+            out.len()
+        };
+        for kind in [18, 59, 86, 100, 101, 130, 132, 21] {
+            now.allies.get_mut(&2).unwrap().kind = kind;
+            assert_eq!(count(&now), usize::from(matches!(kind, 18 | 59 | 86)));
+        }
+        let foundation = now.allies.get_mut(&2).unwrap();
+        foundation.kind = 59;
+        foundation.shield = 50.;
+        assert_eq!(count(&now), 0);
+        now.allies.get_mut(&2).unwrap().shield = 0.;
+        for progress in [0.1, 1.] {
+            now.allies.get_mut(&2).unwrap().progress = progress;
+            assert_eq!(count(&now), 0);
+        }
+        now.allies.get_mut(&2).unwrap().progress = 0.01;
+        now.allies.get_mut(&2).unwrap().health = 28.;
+        assert_eq!(count(&now), 1);
+        now.tick = 32;
+        assert_eq!(count(&now), 0);
+        now.tick = 8;
+        now.allies.remove(&1);
+        assert_eq!(count(&now), 0);
+    }
+
     #[test]
     fn replacement_needs_damage_and_a_live_weapon_in_reach() {
         use mothman::world::{Unit, UnitData, UnitType};

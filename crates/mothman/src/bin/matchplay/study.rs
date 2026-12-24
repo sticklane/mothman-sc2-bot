@@ -17,6 +17,7 @@ pub(super) struct Study {
 
 #[derive(Serialize)]
 struct Frame {
+    bank: u32,
     tick: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     production: Option<ProductionSample>,
@@ -192,6 +193,7 @@ impl Study {
             enemy_cells.sort_unstable();
         }
         self.frames.push(Frame {
+            bank: world.minerals,
             enemy_cells,
             zones,
             production: None,

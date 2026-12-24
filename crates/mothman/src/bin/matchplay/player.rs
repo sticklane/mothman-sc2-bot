@@ -625,6 +625,9 @@ pub fn play(
             *stats.capacity_frames.entry(reason).or_default() += 1;
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
+        if expand && let Some(before) = previous.as_deref() {
+            planner.salvage(&world, before, &mut external);
+        }
         let active = study_start.is_none_or(|start| world.tick >= start);
         if active {
             let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {

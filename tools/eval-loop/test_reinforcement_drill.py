@@ -3,6 +3,7 @@ import unittest
 from reinforcement_drill import (
     CASES,
     TYPES,
+    cancelled_halls,
     casualties,
     check_spawns,
     limits,
@@ -57,6 +58,46 @@ class ReinforcementTest(unittest.TestCase):
             next(raid_sites("reserve", "split", frames))["same_hall_at_end"]
         )
         self.assertEqual(list(raid_sites("ley", "quiet", frames)), [])
+
+    def test_raid_response_requires_visible_contact_and_distinguishes_late_help(self):
+        hall = [1, False, 18, 72.5, 85.5, 650]
+        worker = [2, False, 45, 72, 88, 45]
+        raider = [3, True, 110, 73, 86, 145]
+        marine = [4, False, 48, 70, 86, 45]
+        distant = [5, False, 48, 47, 72, 45]
+        frames = [{}] * (8860 // 4)
+        self.assertEqual(list(raid_sites("ley", "light", frames)), [])
+        frames += [
+            {"units": [hall, worker, raider, distant], "enemy_cells": [[3, 1]]},
+            {"units": [hall, raider], "enemy_cells": [[3, 2]]},
+            {"units": [marine]},
+        ]
+        row = next(raid_sites("ley", "light", frames))
+        self.assertEqual(row["defenders_at_wave"], 0)
+        self.assertEqual(row["contact_tick"], 8864)
+        self.assertEqual(row["first_defender_tick"], 8868)
+        self.assertEqual((row["workers_at_wave"], row["workers_at_end"]), (1, 0))
+        self.assertFalse(row["same_hall_at_end"])
+        frames[-2]["units"].append(marine)
+        self.assertEqual(
+            next(raid_sites("ley", "light", frames))["first_defender_tick"], 8864
+        )
+
+    def test_cancel_needs_an_accepted_order_and_the_same_hall_to_disappear(self):
+        base = [1, False, 18, 72.5, 85.5, 81]
+        cmd = {"tags": [1], "ability": 314, "code": 1}
+        frame = {"tick": 8916, "units": [base], "bank": 40, "commands": [cmd]}
+        after = {"tick": 8920, "units": [], "bank": 345, "commands": []}
+        found = list(cancelled_halls([frame, after]))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["mineral_change"], 305)
+        del frame["bank"]
+        self.assertIsNone(next(cancelled_halls([frame, after]))["mineral_change"])
+        for changed in [{"code": 44}, {"tags": [3]}, {"ability": 23}]:
+            self.assertFalse(
+                list(cancelled_halls([frame | {"commands": [cmd | changed]}, after]))
+            )
+        self.assertFalse(list(cancelled_halls([frame, after | {"units": [base]}])))
 
     def test_tank_waves_and_races(self):
         for front, race in (("zvt", "Zerg"), ("tvt", "Terran")):

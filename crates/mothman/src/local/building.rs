@@ -47,8 +47,10 @@ impl FirstBuilding {
     /// A placement query can succeed while the army that just destroyed
     /// the base is in fog. Check current vision at placement, even after a scout passed.
     pub fn observe_losses(&mut self, before: &World, world: &World) {
-        for tag in &world.dead_units {
-            if let Some(hall) = before.allies.get(tag)
+        // A cancelled foundation can disappear without a death event.
+        for hall in before.allies.values() {
+            if (world.dead_units.contains(&hall.tag)
+                || (hall.progress < 1. && !world.allies.contains_key(&hall.tag)))
                 && town_hall(hall, before)
                 && !self.lost.contains(&(hall.x, hall.y))
             {
@@ -61,7 +63,10 @@ impl FirstBuilding {
         self.lost
             .iter()
             .any(|&(x, y)| (p.0 - x).hypot(p.1 - y) <= SEPARATE_BASE_DISTANCE)
-            && !clear_site(p, world.visibility(p.0, p.1), world, data)
+            && (!clear_site(p, world.visibility(p.0, p.1), world, data)
+                // Seeing only the near edge can hide attackers beyond the foundation.
+                || [-2., 2.].into_iter().any(|dx| [-2., 2.].into_iter().any(|dy|
+                    world.visibility(p.0 + dx, p.1 + dy) != Some(2))))
     }
 
     pub fn observe(
@@ -975,6 +980,10 @@ mod tests {
             assert!(sites.awaiting_clearance((16., 20.), &now, &data));
             assert!(!sites.awaiting_clearance((40., 18.), &now, &data));
         }
+        let mut cancelled = FirstBuilding::default();
+        now.dead_units.clear();
+        cancelled.observe_losses(&before, &now);
+        assert!(cancelled.awaiting_clearance(point, &now, &data));
         assert!(!clear_site(point, Some(1), &now, &data));
         assert!(!clear_site(point, None, &now, &data));
         assert!(clear_site(point, Some(2), &now, &data));

@@ -315,6 +315,10 @@ The Ley Lines cases use observed positions and force sizes from 5229394 against 
 
 Check `raid_sites` first. Exclude an empty site from hold rates. The same town hall must occupy the site at the end for a hold, including a morph to Orbital Command. Read `expansions` for the start loop, tracker cell and completion loop of each new Command Center. Compare those entries to `base_losses` and SCVs killed before crediting a hold. A delayed third or an early victory can reduce the time exposed. Use the same clock and inspect where troops were when the raid arrived.
 
+For each scheduled site reached before the drill ends, compare the Terran combat units within 12 map units at wave start with the first visible attacking Marine, Zergling or Roach in that area. `first_defender_tick` is the first sample with a defender there at or after `contact_tick`. Compare it with the hall loss loop. Help can arrive too late. A missing contact has no response time. Worker counts at the wave and end show local presence. Verify gathering orders before claiming mining recovered.
+
+On Ley Lines use `probe` to check for an unnecessary cancellation under light pressure and `early` to hit a new foundation. Check `cancelled_halls` even when `base_losses` is empty. This records an accepted cancellation followed by disappearance of that tag by the next observation. It counts as a lost position. The change in mineral balance includes simultaneous income and spending. Check the completion of a replacement and any new losses at the same site.
+
 ## Can miners stop a Cannon before it fires?
 
 Game 5231325 exposed a window between seeing a foundation and taking fire. Use the same Protoss rush opening against a scripted Zerg guest. SC2 supplies completed Pylons, a Forge and Probes through debug spawns. The guest spends mined minerals to start each Cannon with a real Probe. The game determines the path, start and completion. The third site is two tiles west of the replay position so workers fighting at the second site are less likely to block placement.

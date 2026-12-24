@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from functools import partial
+from itertools import pairwise
 from math import dist
 
 from front_drill import checked_front, run_cases
@@ -20,7 +21,7 @@ CASES = {
     "zvt": TANK_CASES,
     "tvt": TANK_CASES,
     "reserve": ["natural", "third", "split", "mass"],
-    "ley": ["quiet", "light", "full"],
+    "ley": ["quiet", "probe", "early", "light", "full"],
     "battery": ["post", "thin", "late", "static", "open", "mass"],
     "creep": ["nest", "early", "thin", "late", "static", "open"],
 }
@@ -98,9 +99,12 @@ def scenario(front_name, key):
         add(6160, 110, 129, 115, 4)
         add(6200, 105, 129, 115, 8)
         add(6760, 98, 151, 107, 2)
-        if key != "quiet":
-            add(8860, 105, 72, 80, 10 if key == "light" else 22)
-            add(8860, 110, 76, 88, 5 if key == "light" else 10)
+        if key == "probe":
+            add(8860, 105, 72, 80, 2)
+        elif key != "quiet":
+            tick = 8520 if key == "early" else 8860
+            add(tick, 105, 72, 80, 22 if key == "full" else 10)
+            add(tick, 110, 76, 88, 10 if key == "full" else 5)
     elif front_name == "creep":
         add(3400, 86, 65.5, 30.5)
         add(4400, 126, 66, 38)
@@ -239,10 +243,71 @@ def tank_report(game, side, losses):
     }
 
 
+def cancelled_halls(frames):
+    """Join accepted cancellations to the exact building in the next observation."""
+    for frame, after in pairwise(frames):
+        for command in frame["commands"]:
+            if command["ability"] not in (314, 3659) or command["code"] != 1:
+                continue
+            for u in frame["units"]:
+                if u[1] or u[2] != 18 or u[0] not in command["tags"]:
+                    continue
+                if any(other[0] == u[0] for other in after["units"]):
+                    continue
+                yield {
+                    "tick": frame["tick"],
+                    "tag": u[0],
+                    "site": u[3:5],
+                    "health": u[5],
+                    "mineral_change": after["bank"] - frame["bank"]
+                    if "bank" in after and "bank" in frame
+                    else None,
+                }
+
+
+def raid_response(frames, site, tick):
+    """Use only the Terran roster and attackers fielded in these drills."""
+
+    def near(u):
+        return u[5] > 0 and dist(site, u[3:5]) <= 12
+
+    def defenders(frame):
+        return sum(
+            not u[1] and u[2] in (32, 33, 48, 49, 51) and near(u)
+            for u in frame["units"]
+        )
+
+    def workers(frame):
+        return sum(not u[1] and u[2] == 45 and near(u) for u in frame["units"])
+
+    before = frames[tick // 4]
+    contact = arrival = None
+    for i in range(tick // 4, len(frames)):
+        frame = frames[i]
+        cells = dict(frame.get("enemy_cells", []))
+        if contact is None and any(
+            u[1] and u[2] in (48, 105, 110) and near(u) and cells.get(u[0]) == 2
+            for u in frame["units"]
+        ):
+            contact = i * 4
+        if contact is not None and defenders(frame):
+            arrival = i * 4
+            break
+    return {
+        "defenders_at_wave": defenders(before),
+        "contact_tick": contact,
+        "first_defender_tick": arrival,
+        "workers_at_wave": workers(before),
+        "workers_at_end": workers(frames[-1]),
+    }
+
+
 def raid_sites(front, case, frames):
     # A wave can miss its target entirely when expansion placement varies.
     if front == "ley":
-        sites = [] if case == "quiet" else [(8860, 72.5, 85.5)]
+        sites = (
+            [] if case == "quiet" else [(8520 if case == "early" else 8860, 72.5, 85.5)]
+        )
     elif case == "natural":
         sites = [(9400, 115.5, 141.5)]
     elif case == "third":
@@ -264,11 +329,14 @@ def raid_sites(front, case, frames):
         )
 
     for tick, x, y in sites:
+        if tick // 4 >= len(frames):
+            continue
         before = hall(frames[tick // 4], (x, y))
         yield {
             "tick": tick,
             "site": [x, y],
             "present": before is not None,
+            **raid_response(frames, (x, y), tick),
             "same_hall_at_end": None
             if before is None
             else hall(frames[-1], (x, y)) == before,
@@ -312,6 +380,7 @@ def review(path, limit, hashes, *, front):
     if front in ("zvt", "tvt", "reserve"):
         row["tanks"] = tank_report(game, side, losses)
     if front in ("reserve", "ley"):
+        row["cancelled_halls"] = list(cancelled_halls(frames))
         row["raid_sites"] = list(raid_sites(front, path.stem, frames))
         row["base_losses"] = [
             [tick, name, x, y, killer]
