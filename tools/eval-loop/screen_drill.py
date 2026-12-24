@@ -1,13 +1,14 @@
-"""Check infantry advancing with or against deployed tanks."""
+"""Compare escort and assault decisions on fixed SC2 encounters."""
 
 import argparse
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from assault_study import replay, score
+import builder_drill
+from assault_study import frames, replay, score
 from cohesion_review import first_change
 from native_match import run_match
 from native_opening import sha256
@@ -117,6 +118,18 @@ ASSAULT = Drill(
     approach,
     False,
 )
+BUILDER = Drill(
+    "AcropolisAIE.SC2Map",
+    6791,
+    "Terran",
+    "Zerg",
+    (142, 33),
+    4,
+    7200,
+    tuple(builder_drill.CASES),
+    builder_drill.scenario,
+    True,
+)
 NAMES = {
     32: "SiegeTankSieged",
     33: "SiegeTank",
@@ -153,6 +166,8 @@ def check_positions(game, drill, key):
 
 
 def review(h, key, binary, level, drill=COVER):
+    construction = drill.waves is builder_drill.scenario
+    errors = h["stats"]["delayed_errors"]
     if (
         h["binary_sha256"] != sha256(binary)
         or h["map_sha256"] != sha256(level)
@@ -168,13 +183,15 @@ def review(h, key, binary, level, drill=COVER):
         or bool(h.get("support_tech")) != drill.support
         or bool(h.get("wait_for_support")) != drill.support
         or h["stats"]["rejected"]
-        or h["stats"]["delayed_errors"]
+        or (errors and not (construction and set(errors) == {builder_drill.BLOCKED}))
     ):
         raise ValueError(f"invalid drill capture for {key}")
     game = replay(h)
     check_positions(game, drill, key)
     scores = {name: score(game["kills"], i) for i, name in [(1, "us"), (2, "them")]}
     scores["march_restarts"] = list(march_restarts(h["study"]["frames"]))
+    if construction:
+        scores["construction"] = builder_drill.measure(game, frames(h), errors)
     return scores
 
 
@@ -185,23 +202,28 @@ def main():
     p.add_argument("before", type=Path)
     p.add_argument("after", type=Path)
     p.add_argument("--review", action="store_true")
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--builder", action="store_true", help="Protect the third base on Acropolis"
+    )
+    mode.add_argument(
         "--assault", action="store_true", help="Approach hostile tanks on Ley Lines"
     )
     p.add_argument("--cases", nargs="+")
     args = p.parse_args()
-    drill = ASSAULT if args.assault else COVER
-    args.cases = args.cases or drill.cases
-    if set(args.cases) - set(drill.cases):
-        p.error("choose cases from " + ", ".join(drill.cases))
+    suite = BUILDER if args.builder else ASSAULT if args.assault else COVER
+    args.cases = args.cases or suite.cases
+    if set(args.cases) - set(suite.cases):
+        p.error("choose cases from " + ", ".join(suite.cases))
     root = args.output.resolve()
-    level = args.arena.resolve() / "maps" / drill.level
+    level = args.arena.resolve() / "maps" / suite.level
     if len(set(args.cases)) != len(args.cases):
         p.error("duplicate cases")
     if not args.review:
         root.mkdir(parents=True, exist_ok=False)
 
     def run(key):
+        drill = replace(suite, seed=builder_drill.seed(key)) if args.builder else suite
         rows = {}
         arms = []
         for name, binary in [("before", args.before), ("after", args.after)]:

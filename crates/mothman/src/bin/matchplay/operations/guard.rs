@@ -183,6 +183,119 @@ impl Operations {
         true
     }
 
+    // Keep a small part of the reserve with the next base. These units
+    // remain in the tactical group, including during a fight en route.
+    fn escort_builder(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        force: &mut Vec<&Unit>,
+        enemies: &[&Unit],
+        external: &mut Vec<Candidate>,
+    ) {
+        if enemies.is_empty() {
+            return;
+        }
+        let Some(goal) = self
+            .construction_site(world)
+            .and_then(|p| approach(map, p, true))
+        else {
+            return;
+        };
+        // Ignore passing workers. Leave larger fights to the army.
+        // The other half of a departure group can still defend the natural.
+        let escort = DEPARTURE_SUPPLY / 2.;
+        let mut raid = 0.;
+        for &u in enemies {
+            let Some(k) = data.units.get(&u.kind) else {
+                continue;
+            };
+            if !u.flying
+                && !k.structure
+                && k.ground_range > 0.
+                && !mothman::perception::worker(u)
+                && distance(goal, xy(u)) <= super::ASSEMBLY_RADIUS + k.ground_range
+            {
+                raid += k.food_required;
+            }
+        }
+        if raid <= 0. || raid > escort {
+            return;
+        }
+        let mut free = Vec::new();
+        let mut needed = escort;
+        force.retain(|&unit| {
+            let k = &data.units[&unit.kind];
+            if k.ground_range <= 0. || k.movement_speed <= 0. || k.food_required <= 0. {
+                return true;
+            }
+            let gap = distance(xy(unit), goal);
+            // Count an accepted march only while SC2 still shows that order.
+            let inbound = self.retreat.owns_route(unit)
+                && unit.orders[0]
+                    .point
+                    .is_some_and(|p| distance(p, goal) <= ARRIVAL_RADIUS);
+            if inbound || (gap <= ARRIVAL_RADIUS && needed > 0.) {
+                needed -= k.food_required;
+                return false;
+            }
+            if (unit.orders.is_empty()
+                || (self.guards.contains(&unit.tag) && self.retreat.owns_route(unit)))
+                && !in_local_combat(unit, data, enemies)
+                && world.allies.values().any(|b| {
+                    mothman::perception::town_hall(b, world)
+                        && distance(xy(b), xy(unit)) <= super::HOME_RADIUS
+                })
+            {
+                free.push((gap, unit));
+            }
+            true
+        });
+        free.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.tag.cmp(&b.1.tag)));
+        let mut tags = Vec::new();
+        for (_, u) in free {
+            if needed <= 0. {
+                break;
+            }
+            tags.push(u.tag);
+            needed -= data.units[&u.kind].food_required;
+        }
+        force.retain(|u| !tags.contains(&u.tag));
+        attack_route(external, goal, tags);
+    }
+
+    fn construction_site(&self, world: &World) -> Option<Point> {
+        let ability = self.build_hall?;
+        // Follow the worker before a foundation exists. Once construction
+        // starts the worker can lose its point order or be consumed.
+        world
+            .allies
+            .values()
+            .filter(|u| mothman::perception::worker(u) && !world.dead_units.contains(&u.tag))
+            .filter_map(|u| {
+                let order = u.orders.first()?;
+                (order.ability == ability && order.target == 0).then_some((u.tag, order.point?))
+            })
+            .filter(|(_, p)| {
+                !world.allies.values().any(|b| {
+                    mothman::perception::town_hall(b, world)
+                        && b.progress >= 1.
+                        && distance(*p, xy(b)) <= ARRIVAL_RADIUS
+                })
+            })
+            .min_by_key(|(tag, _)| *tag)
+            .map(|(_, p)| p)
+            .or_else(|| {
+                world
+                    .allies
+                    .values()
+                    .filter(|u| mothman::perception::town_hall(u, world) && u.progress < 1.)
+                    .min_by_key(|u| u.tag)
+                    .map(xy)
+            })
+    }
+
     pub(super) fn stage_guards(
         &mut self,
         world: &World,
@@ -196,6 +309,9 @@ impl Operations {
             self.guards.clear();
             return;
         };
+        if self.protect_growth {
+            self.escort_builder(world, data, map, force, enemies, external);
+        }
         self.guards
             .retain(|tag| force.binary_search_by_key(tag, |u| u.tag).is_ok());
         // Once the expansion has flexible defenders, keep ground specialists

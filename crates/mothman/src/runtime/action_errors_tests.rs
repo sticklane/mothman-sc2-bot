@@ -430,6 +430,22 @@ fn stationary_landing_keeps_the_flexible_shooter_and_preserves_the_other_order()
 }
 
 #[test]
+fn landing_can_start_before_the_flying_type_changes() {
+    let mut rt = runtime();
+    let mut before = flight_frame(4, true);
+    before.enemies.get_mut(&50).unwrap().y = 0.002;
+    let mut landing = flight_frame(8, true);
+    landing.enemies.get_mut(&50).unwrap().flying = false;
+    rt.observe_transitions(&before, &landing);
+    landing.tick += 12;
+    let attack = candidate(23, 50, &[1, 2], Intent::Routine);
+    let (batch, _) = attack_frame(&mut rt, &landing, &[attack]);
+    assert!(matches!(batch.actions(),[Action::UnitCommand{tags,..}] if tags==&[2]));
+    rt.targeting.observe(&flight_frame(24, false));
+    assert!(rt.targeting.is_empty());
+}
+
+#[test]
 fn a_sighting_gap_movement_or_same_domain_morph_cannot_delay_fire() {
     let before = flight_frame(4, true);
     let mut now = flight_frame(8, false);

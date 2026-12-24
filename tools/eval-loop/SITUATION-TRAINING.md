@@ -4553,3 +4553,44 @@ For a longer transfer check, run the reinforcement drill above with
 has a Zerg base and scripted Terran units. Early Marines delay the rush.
 Read the actual Tank positions and compare accepted orders with the shadow.
 If none changed, use the short drill to test the specific decision.
+
+### Protect a builder while another base is under attack
+
+Use the siege binaries and arena path from the preceding drills.
+
+```sh
+OUT="$A/eval-loop/runtime/checks/builder-$(date +%s)"
+PYTHONPATH="$A/pylibs:tools:tools/eval-loop" python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT" "$BASE_SIEGE" "$TEST_SIEGE" --builder
+```
+
+The third Command Center in the Acropolis launch check at 7dd2efa6 met a
+Zergling on the footprint. SC2 rejected placement after accepting the order.
+The first builder died. The next one started the building 497 loops after
+the rejection. The drill keeps a real Terran opening against a Zerg computer
+and varies the position, number and arrival of Zerglings. The computer
+controls them after spawning. Expect different chases from the original
+Racket game. Compare the first changed army order to the first sighting,
+including any intervening local fight.
+
+Use `--cases approach both natural` to isolate the two sites. The natural
+control places the other Zergling far from the third base. The blocked and
+second cases use different seeds. Three and late test contact during
+construction. Add `--review` to score saved captures. The two numbers for
+each arm on stdout are estimated resource losses for us and the computer.
+
+In results.json, construction.orders records the tick and builder tag for
+each accepted attempt. Compare those with foundation starts, placement
+errors, escort orders, losses near the site and remaining Command Center
+health at loop 7200. An absent foundation has null health. Only the delayed
+Command Center invalid-location error is allowed and reported. Compare
+whole-game losses and worker kills as well. A surviving building alone
+cannot establish that diverting defenders helped the rest of the map.
+
+For economy transfer, rerun growth_practice.py with the saved capture
+directory and no --binary. In results.json each side's worker_orders
+lists the last accepted worker order before each new base, order ticks
+during construction and the next one after completion or loss. Null means
+unobserved. One tick can contain multiple orders. These are global orders,
+not worker births or proof of an idle producer. SC2 command frames and
+tracker completion times can differ by a few loops. Check losses, supply,
+jobs and the fate of the base before proposing earlier production.

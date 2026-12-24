@@ -58,6 +58,34 @@ def capture(binary, root, maps, case):
     return h
 
 
+def worker_orders(race, frames, sites):
+    """Bracket construction with accepted worker orders, even on lost sites."""
+    ability = {"Terran": 524, "Protoss": 1006, "Zerg": 1342}[race]
+    ticks = [
+        frame["tick"]
+        for frame in frames
+        if any(c["ability"] == ability and c["code"] == 1 for c in frame["commands"])
+    ]
+    rows = []
+    for name, start, done, lost in sites:
+        if not start or name not in ("Nexus", "CommandCenter", "Hatchery"):
+            continue
+        end = done if done is not None else lost
+        if end is None:
+            end = frames[-1]["tick"] + 1
+        rows.append(
+            {
+                "start": start,
+                "completed": done,
+                "lost": lost,
+                "previous": max((t for t in ticks if t < start), default=None),
+                "during": [t for t in ticks if start <= t < end],
+                "next": min((t for t in ticks if t >= end), default=None),
+            }
+        )
+    return rows
+
+
 def summarize(h):
     game = replay(h)
     side = h["player_id"]
@@ -93,6 +121,7 @@ def summarize(h):
     return {
         "jobs": jobs,
         "sites": sites,
+        "worker_orders": worker_orders(h["race"], h["study"]["frames"], sites),
         "worker_losses": own["worker_losses"],
         "net_trade": enemy["known_value"] - own["known_value"],
         "unpriced": [own["unpriced"], enemy["unpriced"]],

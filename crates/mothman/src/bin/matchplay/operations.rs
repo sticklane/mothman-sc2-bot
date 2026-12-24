@@ -69,6 +69,7 @@ pub struct Operations {
     pub(super) escort_battery: bool,
     pub wait_for_support: bool,
     pub(super) protect_growth: bool,
+    pub(super) build_hall: Option<u32>,
     reserve_formed: bool,
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
@@ -1309,6 +1310,63 @@ mod tests {
         for tag in 2..=3 {
             assert_eq!(route_for(&external, tag), Some((14., 14.)));
         }
+    }
+
+    #[test]
+    fn a_small_raid_can_draw_idle_guards_to_an_expansion_under_construction() {
+        let (mut world, mut data, map) = fixture();
+        world.allies.insert(9, unit(9, 18, 8., 7.));
+        let goal = (13., 2.);
+        let mut builder = unit(12, 45, 8., 6.);
+        builder.orders.push(Order {
+            ability: 318,
+            point: Some(goal),
+            ..Order::default()
+        });
+        world.allies.insert(12, builder);
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        data.units.insert(
+            45,
+            UnitType {
+                ground_range: 0.1,
+                food_required: 1.,
+                ..UnitType::default()
+            },
+        );
+        let mut ops = Operations {
+            home: Some((1., 1.)),
+            protect_growth: true,
+            build_hall: Some(318),
+            ..Default::default()
+        };
+        let mut responses = |w: &World, enemies: &[&Unit]| {
+            let mut force: Vec<_> = (2..=5).map(|tag| &w.allies[&tag]).collect();
+            let mut external = vec![];
+            ops.stage_guards(w, &data, &map, &mut force, enemies, &mut external);
+            (2..=5)
+                .filter(|&tag| route_for(&external, tag) == Some(goal))
+                .collect::<Vec<_>>()
+        };
+        let scout = unit(50, 45, 13., 2.);
+        let attacker = unit(51, 48, 13., 2.);
+        assert!(responses(&world, &[]).is_empty());
+        assert!(responses(&world, &[&scout]).is_empty());
+        let flank = unit(52, 48, 13., 3.);
+        let rear = unit(53, 48, 13., 4.);
+        assert!(responses(&world, &[&attacker, &flank, &rear]).is_empty());
+        assert_eq!(responses(&world, &[&attacker]), [2, 3]);
+        // An attack queue and a unit in another fight must be left alone.
+        world.allies.get_mut(&2).unwrap().orders = vec![Order::default(); 2];
+        let local = unit(52, 48, 2., -1.5);
+        assert_eq!(responses(&world, &[&attacker, &local]), [4, 5]);
+        world.allies.get_mut(&12).unwrap().orders.clear();
+        assert!(responses(&world, &[&attacker]).is_empty());
+        let mut hall = unit(20, 18, goal.0, goal.1);
+        hall.progress = 0.1;
+        world.allies.insert(20, hall);
+        assert_eq!(responses(&world, &[&attacker]), [3, 4]);
+        world.allies.get_mut(&20).unwrap().progress = 1.;
+        assert!(responses(&world, &[&attacker]).is_empty());
     }
 
     #[test]

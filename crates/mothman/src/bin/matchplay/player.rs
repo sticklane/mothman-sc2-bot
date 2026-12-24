@@ -698,6 +698,7 @@ pub fn play(
                 site.completed_count() >= 3
                     || (site.completed_count() == 2 && site.observed_pending())
             });
+        operations.build_hall = frame.natural.as_ref().map(|site| site.ability());
         operations.wait_for_support = wait_for_support
             && frame.expects_support(
                 &world,

@@ -25,10 +25,11 @@ impl Restrictions {
         }
         for (&tag, u) in &now.enemies {
             if let Some(old) = previous.enemies.get(&tag)
-                && old.kind != u.kind
                 && old.flying
                 && !u.flying
-                && (old.x, old.y) == (u.x, u.y)
+                // A moving building can snap to its landing site and lose
+                // flight before changing type. Anchor at the new location.
+                && (old.kind == u.kind || (old.x, old.y) == (u.x, u.y))
                 && old.health > 0.
                 && enemy_visible(previous, old)
                 && enemy_visible(now, u)
