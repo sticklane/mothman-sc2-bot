@@ -1107,6 +1107,46 @@ controllers can take over by issuing a new order. Compare
 workers left and minerals gathered through loop 1344 as well as
 the first kill. A defense can fail after the first attacker dies.
 
+### Defend a mining expansion during an attack
+
+Match 5228135 on Incorporeal had six Reapers at the natural while our
+Reaper was across the map. The drills use the same map and side.
+The guest starts as Zerg and gets one attack-move per raider.
+It does not model Reaper grenades, deliberate focus fire or kiting.
+The bot assigns seven new SCVs to real patches at the second Command
+Center. The drill checks all seven accepted gather orders before the raid.
+The starting positions, reinforcement timing and health are approximations.
+
+Use frozen static Linux binaries in a fresh directory under the arena.
+Build the guest with the same target as matchplay and the raider source
+from this revision.
+
+```bash
+for case in line light side parallel crossfire mix; do
+  python3 -B tools/eval-loop/expansion_raid.py "$ARENA" "$RUN/control" \
+    "$RUN/candidate" "$RUN/raider" "$RUN/$case" "$case"
+done
+```
+
+Compare line with parallel to see how a distant attack changes defense.
+Light halves the Reapers. Side shifts the entry point. Crossfire and mix
+put Roaches and Ravagers on opposite sides of the route to the main.
+Count SCV and Marine deaths, minerals collected and charged events
+together. Use the lowest observed Hatchery health and attackers still
+forward to check what happened to pressure elsewhere. An unseen Hatchery
+has no health reading. Each multiplayer lobby has its own random seed.
+The candidate also feeds the control identical observations until their
+first different request. A difference in deaths alone can come from the
+lobby even with identical requests.
+
+The default worker defense can send a miner to another completed base
+after a hit or a potentially lethal volley with a visible ranged threat
+in reach. The direct segments to both the base and patch must open the
+distance from attackers and avoid entering another visible weapon range.
+SC2 chooses the actual path. A cliff or a moving attacker can still make
+that route unsafe. The worker keeps mining if no such refuge is available
+unless another defense applies.
+
 ### Approach a screened Siege Tank
 
 These Acropolis drills use the Tank, screening Marine and two approaching

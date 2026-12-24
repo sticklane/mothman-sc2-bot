@@ -1,4 +1,4 @@
-//! Find a local mineral-walk endpoint without claiming or changing the order.
+//! Find a mineral-walk endpoint without claiming or changing the order.
 
 use super::{distance_sq, xy};
 use crate::world::{Unit, UnitData, World};
@@ -17,6 +17,60 @@ pub(super) fn choose_patch(
     threat: &Unit,
     assigned_patch: Option<u64>,
 ) -> Option<u64> {
+    let hall = mining_base(world, worker, assigned_patch)?;
+    let start = xy(worker);
+    let order = &worker.orders[0];
+    let reach = |a: &Unit| reach(world, data, worker, a);
+    let primary = reach(threat)?;
+    if distance_sq(start, xy(threat)) > primary.powi(2) {
+        return None;
+    }
+    let others: Vec<_> = world
+        .enemies
+        .values()
+        .filter(|u| u.tag != threat.tag)
+        .filter_map(|u| reach(u).map(|r| (xy(u), r)))
+        .collect();
+
+    let safe = |patch: &Unit| {
+        minerals(world, patch)
+            && distance_sq(xy(hall), xy(patch)) <= MINERAL_RADIUS.powi(2)
+            && distance_sq(start, xy(patch)) <= LOCAL_WORKER_RADIUS.powi(2)
+            && clears(start, xy(patch), xy(threat), primary)
+            && others
+                .iter()
+                .all(|&(point, range)| clears(start, xy(patch), point, range))
+    };
+    if world.neutral.get(&order.target).is_some_and(safe) {
+        return None;
+    }
+    world
+        .neutral
+        .values()
+        .filter(|patch| safe(patch))
+        .min_by(|a, b| {
+            distance_sq(start, xy(a))
+                .total_cmp(&distance_sq(start, xy(b)))
+                .then_with(|| a.tag.cmp(&b.tag))
+        })
+        .map(|patch| patch.tag)
+}
+
+fn minerals(world: &World, patch: &Unit) -> bool {
+    patch.tag != 0
+        && patch.mineral_contents > 0
+        && positioned(patch)
+        && !world.dead_units.contains(&patch.tag)
+        && world
+            .visibility(patch.x, patch.y)
+            .is_none_or(|state| state == 2)
+}
+
+fn mining_base<'a>(
+    world: &'a World,
+    worker: &Unit,
+    assigned_patch: Option<u64>,
+) -> Option<&'a Unit> {
     let town_halls: &[u32] = match worker.kind {
         45 => &[18, 130, 132],
         84 => &[59],
@@ -29,17 +83,9 @@ pub(super) fn choose_patch(
     let [order] = worker.orders.as_slice() else {
         return None;
     };
-    let minerals = |patch: &Unit| {
-        patch.tag != 0
-            && patch.mineral_contents > 0
-            && positioned(patch)
-            && !world.dead_units.contains(&patch.tag)
-            && world
-                .visibility(patch.x, patch.y)
-                .is_none_or(|state| state == 2)
-    };
+    let available = |p: &Unit| minerals(world, p);
     let gathering = matches!(order.ability, 1 | 295 | 298 | 1183 | 3666)
-        && world.neutral.get(&order.target).is_some_and(minerals);
+        && world.neutral.get(&order.target).is_some_and(available);
     let returning = matches!(order.ability, 296 | 299 | 1184 | 3667)
         && worker.buffs.iter().any(|buff| matches!(buff, 271 | 272));
     let anchor = if gathering {
@@ -52,7 +98,7 @@ pub(super) fn choose_patch(
     }
 
     let start = xy(worker);
-    let hall = world
+    world
         .allies
         .values()
         .filter(|u| {
@@ -66,7 +112,7 @@ pub(super) fn choose_patch(
                     world
                         .neutral
                         .get(&tag)
-                        .filter(|p| minerals(p))
+                        .filter(|p| available(p))
                         .is_some_and(|patch| {
                             distance_sq(xy(u), xy(patch)) <= MINERAL_RADIUS.powi(2)
                         })
@@ -78,56 +124,80 @@ pub(super) fn choose_patch(
             distance_sq(start, xy(a))
                 .total_cmp(&distance_sq(start, xy(b)))
                 .then_with(|| a.tag.cmp(&b.tag))
-        })?;
-
-    let reach = |attacker: &Unit| {
-        if !alive(attacker)
-            || attacker.hallucination
-            || !enemy_visible(world, attacker)
-            || world.dead_units.contains(&attacker.tag)
-        {
-            return None;
-        }
-        let range = data.units.get(&attacker.kind)?.ground_range;
-        (range.is_finite() && range > 0.0).then(|| {
-            f64::from(range)
-                + f64::from(attacker.radius.max(0.0))
-                + f64::from(worker.radius.max(0.0))
         })
-    };
-    let primary = reach(threat)?;
-    if distance_sq(start, xy(threat)) > primary.powi(2) {
+}
+
+fn reach(world: &World, data: &UnitData, worker: &Unit, attacker: &Unit) -> Option<f64> {
+    if !alive(attacker)
+        || attacker.hallucination
+        || !enemy_visible(world, attacker)
+        || world.dead_units.contains(&attacker.tag)
+    {
         return None;
     }
-    let others: Vec<_> = world
+    let range = data.units.get(&attacker.kind)?.ground_range;
+    (range.is_finite() && range > 0.0).then(|| {
+        f64::from(range) + f64::from(attacker.radius.max(0.0)) + f64::from(worker.radius.max(0.0))
+    })
+}
+
+/// Miners exposed to concentrated ranged fire can mineral-walk to the
+/// next base. Leave builders, gas workers and existing transfers alone.
+pub(super) fn refuge(world: &World, data: &UnitData, worker: &Unit, hit: bool) -> Option<u64> {
+    let start = xy(worker);
+    // A distant fight must not trigger a base search for every worker.
+    if !world.enemies.values().any(|u| {
+        data.units.get(&u.kind).is_some_and(|k| {
+            k.ground_range > 2.
+                && super::in_reach(u, k, worker)
+                && alive(u)
+                && enemy_visible(world, u)
+                && !world.dead_units.contains(&u.tag)
+        })
+    }) {
+        return None;
+    }
+    if !hit
+        && !super::visible_volley(world, data, worker)
+            .is_some_and(|damage| damage >= f64::from(worker.health + worker.shield))
+    {
+        return None;
+    }
+    let hall = mining_base(world, worker, None)?;
+    let threats: Vec<_> = world
         .enemies
         .values()
-        .filter(|u| u.tag != threat.tag)
-        .filter_map(|u| reach(u).map(|r| (xy(u), r)))
+        .filter_map(|u| reach(world, data, worker, u).map(|r| (xy(u), r)))
         .collect();
-
-    let safe = |patch: &Unit| {
-        minerals(patch)
-            && distance_sq(xy(hall), xy(patch)) <= MINERAL_RADIUS.powi(2)
-            && distance_sq(start, xy(patch)) <= LOCAL_WORKER_RADIUS.powi(2)
-            && clears(start, xy(patch), xy(threat), primary)
-            && others
-                .iter()
-                .all(|&(point, range)| clears(start, xy(patch), point, range))
+    let safe = |point| {
+        threats
+            .iter()
+            .all(|&(enemy, r)| clears(start, point, enemy, r))
     };
-    if gathering && world.neutral.get(&order.target).is_some_and(safe) {
-        return None;
-    }
     world
-        .neutral
+        .allies
         .values()
-        .filter(|patch| safe(patch))
+        .filter(|u| {
+            u.tag != hall.tag
+                && matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
+                && alive(u)
+                && u.progress >= 0.999
+                && !u.flying
+                && !world.dead_units.contains(&u.tag)
+                && safe(xy(u))
+        })
+        .flat_map(|u| {
+            world.neutral.values().filter(move |p| {
+                minerals(world, p) && distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2)
+            })
+        })
+        .filter(|p| safe(xy(p)))
         .min_by(|a, b| {
             distance_sq(start, xy(a))
                 .total_cmp(&distance_sq(start, xy(b)))
-                .then_with(|| a.tag.cmp(&b.tag))
+                .then(a.tag.cmp(&b.tag))
         })
-        .map(|patch| patch.tag)
+        .map(|p| p.tag)
 }
 
 fn clears(start: (f64, f64), end: (f64, f64), enemy: (f64, f64), reach: f64) -> bool {
@@ -224,5 +294,78 @@ mod tests {
         assert_eq!(escape_patch(&world, &data, &worker, &threat), Some(5));
         world.enemies.insert(8, u(8, 49, 5.0));
         assert_eq!(escape_patch(&world, &data, &worker, &threat), None);
+    }
+
+    #[test]
+    fn only_move_exposed_miner_to_clear_completed_base() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 45.,
+            progress: 1.,
+            ..Unit::default()
+        };
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            49,
+            UnitType {
+                ground_range: 5.,
+                weapons: vec![crate::world::Weapon {
+                    damage: 4.,
+                    attacks: 2,
+                    target_type: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        for (worker, base) in [(45, 18), (104, 86), (84, 59)] {
+            data.units.insert(worker, UnitType::default());
+            world.allies.insert(1, unit(1, base, 1.));
+            world.allies.insert(2, unit(2, base, 27.));
+            for (tag, x) in [(3, 4.), (4, 24.)] {
+                world.neutral.insert(
+                    tag,
+                    Unit {
+                        mineral_contents: 1500,
+                        ..unit(tag, 341, x)
+                    },
+                );
+            }
+            let mut miner = unit(5, worker, 2.);
+            miner.orders.push(Order {
+                ability: 3666,
+                target: 3,
+                ..Default::default()
+            });
+            world.enemies.clear();
+            world.enemies.insert(6, unit(6, 49, -2.));
+            assert_eq!(refuge(&world, &data, &miner, false), None);
+            assert_eq!(refuge(&world, &data, &miner, true), Some(4));
+            for tag in 7..12 {
+                world.enemies.insert(tag, unit(tag, 49, -2.));
+            }
+            assert_eq!(refuge(&world, &data, &miner, false), Some(4));
+            world.allies.get_mut(&2).unwrap().progress = 0.6;
+            assert_eq!(refuge(&world, &data, &miner, true), None);
+            world.allies.get_mut(&2).unwrap().progress = 1.;
+            world.enemies.insert(12, unit(12, 49, 14.));
+            assert_eq!(refuge(&world, &data, &miner, true), None);
+            world.enemies.remove(&12);
+            miner.orders[0].target = 4;
+            assert_eq!(refuge(&world, &data, &miner, true), None);
+            miner.orders[0].target = 3;
+            miner.orders.push(Order::default());
+            assert_eq!(refuge(&world, &data, &miner, true), None);
+            miner.orders = vec![Order {
+                ability: 299,
+                target: 1,
+                ..Default::default()
+            }];
+            miner.buffs.push(271);
+            assert_eq!(refuge(&world, &data, &miner, true), Some(4));
+        }
     }
 }

@@ -251,7 +251,7 @@ def validate(
     return {"host": host, "guest": guest}
 
 
-def validate_front_evidence(evidence, front):
+def validate_front_evidence(evidence, front, *, advance=False):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
     total = sum(wave["count"] for wave in front)
@@ -263,7 +263,7 @@ def validate_front_evidence(evidence, front):
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", 0),
+                ("issued", planned if advance else 0),
             )
         )
         or evidence.get("focus") is not False
@@ -497,7 +497,8 @@ def run_duel(
         front = spec.get("front")
         if front_drill:
             if (
-                "zone" in spec
+                type(spec.get("advance", False)) is not bool
+                or "zone" in spec
                 or spec.get("focus") is not False
                 or spec.get("waves") != []
                 or not isinstance(front, list)
@@ -694,7 +695,9 @@ def run_duel(
             report["start_attempts"] = attempt
             evidence = report["guest"].get("raid", {})
             if front_drill:
-                validate_front_evidence(evidence, front)
+                validate_front_evidence(
+                    evidence, front, advance=spec.get("advance", False)
+                )
             else:
                 planned = sum(wave["count"] for wave in spec["waves"])
                 if (

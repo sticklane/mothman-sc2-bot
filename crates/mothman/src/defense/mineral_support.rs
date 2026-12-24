@@ -234,15 +234,36 @@ impl MineralSupport {
                     .get(&u.kind)
                     .is_some_and(|k| !k.structure && k.ground_range > 0. && k.ground_range <= 2.)
         };
+        let mut out = Vec::new();
+        let mut claimed = BTreeSet::new();
+        if self.line_only
+            && world
+                .enemies
+                .values()
+                .any(|e| data.units.get(&e.kind).is_some_and(|k| k.ground_range > 2.))
+        {
+            for w in world
+                .allies
+                .values()
+                .filter(|u| crate::perception::worker(u))
+            {
+                if !self.assignments.contains_key(&w.tag)
+                    && let Some(patch) =
+                        mineral_escape::refuge(world, data, w, pressure.affects(&[w.tag]))
+                {
+                    out.push(harvest(w.tag, patch, Intent::Escape));
+                    claimed.insert(w.tag);
+                }
+            }
+            out.sort_by_key(|p| p.tags[0]);
+        }
         if self.line_only
             && self.assignments.is_empty()
             && self.escaping.is_empty()
             && !world.enemies.values().any(melee)
         {
-            return Vec::new();
+            return out;
         }
-        let mut out = Vec::new();
-        let mut claimed = BTreeSet::new();
         let hazards = hazards(world);
         self.escaping.retain(|tag, patch| {
             world.allies.get(tag).and_then(|w| harvesting(world, w)) == Some(*patch)

@@ -29,6 +29,9 @@ struct Raid {
     focus: bool,
     zone: Option<Zone>,
     front: Option<Vec<Wave>>,
+    // Mobile front drills send each guest once toward the natural.
+    #[serde(default)]
+    advance: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,7 +98,7 @@ impl Wave {
             // Turrets and Cannons reproduce occupied 2x2 footprints without adding supply.
             matches!(
                 self.kind,
-                107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33 | 23 | 66
+                18 | 45 | REAPER | 107 | 105 | 110 | 129 | 48 | 74 | 73 | 83 | 33 | 23 | 66
             )
         } else {
             is_front_defender(self.kind)
@@ -114,7 +117,10 @@ impl Wave {
 }
 
 fn is_front_defender(kind: u32) -> bool {
-    matches!(kind, BURROWED_LURKER | 32 | 107 | 105 | 48 | 73 | 74 | 110)
+    matches!(
+        kind,
+        BURROWED_LURKER | 32 | REAPER | 688 | 107 | 105 | 48 | 73 | 74 | 110
+    )
 }
 
 impl Raid {
@@ -131,6 +137,13 @@ impl Raid {
         if let Some(front) = &self.front {
             if race != "Zerg"
                 || self.focus
+                || (self.advance
+                    && (!front.iter().any(|w| !w.ally)
+                        || front.iter().any(|w| {
+                            !w.ally
+                                && (matches!(w.kind, 32 | BURROWED_LURKER)
+                                    || w.tick.saturating_add(4) >= limit)
+                        })))
                 || self.zone.is_some()
                 || !self.waves.is_empty()
                 || !(1..=64).contains(&front.len())
@@ -143,7 +156,8 @@ impl Raid {
             }
             return Ok(());
         }
-        if race != "Terran"
+        if self.advance
+            || race != "Terran"
             || (self.waves.is_empty() && self.zone.is_none())
             || self.zone.as_ref().is_some_and(|z| {
                 z.sentries.is_some_and(|n| n > 3)
@@ -250,7 +264,7 @@ impl Raid {
             }
         }
         let [x, y] = self.natural;
-        actor.orders.is_empty().then_some(Target::Point { x, y })
+        (self.advance || actor.orders.is_empty()).then_some(Target::Point { x, y })
     }
 }
 
@@ -436,7 +450,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 *total += spawns.iter().map(|spawn| spawn.count).sum::<u32>();
             }
         }
-        let Some(reaper_range) = reaper_range else {
+        if front && !raid.advance {
             game.advance(4)?;
             expected += 4;
             continue;
@@ -482,7 +496,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if actor.health <= 0. {
                 continue;
             }
-            let Some(target) = raid.target(actor, &world, reaper_range) else {
+            let Some(target) = raid.target(actor, &world, reaper_range.unwrap_or_default()) else {
                 continue;
             };
             if ordered.get(&actor.tag) == Some(&target)
@@ -527,6 +541,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .front_spawned
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
+        || (raid.advance && stats.issued != stats.observed)
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
     {
@@ -559,6 +574,7 @@ mod tests {
         let mut raid = Raid {
             zone: None,
             front: None,
+            advance: false,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![Wave {
@@ -627,6 +643,33 @@ mod tests {
     }
 
     #[test]
+    fn mobile_front_orders_even_an_auto_attacking_raider() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "focus":false, "advance":true,
+            "waves":[], "front":[
+                {"tick":4,"dx":3.,"dy":6.,"kind":18,"count":1,"ally":true},
+                {"tick":8,"dx":4.,"dy":5.,"kind":45,"count":7,"ally":true},
+                {"tick":12,"dx":8.,"dy":7.,"kind":49,"count":6,"ally":false}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(20, "Zerg").is_ok());
+        assert!(raid.validate(16, "Zerg").is_err());
+        let actor = Unit {
+            orders: vec![Default::default()],
+            ..Unit::default()
+        };
+        assert_eq!(
+            raid.target(&actor, &World::default(), 0.),
+            Some(Target::Point { x: 23., y: 26. })
+        );
+        raid.front.as_mut().unwrap()[2].kind = 32;
+        assert!(raid.validate(20, "Zerg").is_err());
+        raid.advance = false;
+        assert!(raid.validate(20, "Zerg").is_ok());
+    }
+
+    #[test]
     fn front_stats_include_zero_counts_without_changing_legacy_json() {
         let legacy = serde_json::to_value(Stats::default()).unwrap();
         assert!(legacy.get("front_spawned").is_none());
@@ -648,6 +691,7 @@ mod tests {
         let mut raid = Raid {
             zone: None,
             front: None,
+            advance: false,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![],
