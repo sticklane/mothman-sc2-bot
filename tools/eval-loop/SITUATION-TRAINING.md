@@ -257,6 +257,21 @@ python3 -B tools/eval-loop/vision_report.py "$arena" "$work/report"
 - Each forecast compares three fits with the same examples, initial weights and training budget. The tracker control masks the extra channels. The next arm adds visible worker counts and injuries. The full arm adds nearby forces, health, support, distance to workers and other occupied sites. The inputs still include tracker evidence, so these are offline diagnostics. Neither network controls play.
 - The two targets are an additional worker death and an enemy-credited grounded town hall kill at the site within 30 seconds. The second fit requires a completed hall at contact. Lower Brier error is better. Compare `game_brier` first and check `window_brier` for sensitivity to long games. Five seeds check training variability on the same replays. Keep `windows.json` and `forecast.json` together for reproduction.
 
+## How much of the rush reaches the first fight?
+
+In game 5231043 two Zealots chased a scout and returned to their starting positions. The other two received the launch order. The bot counted the rush as launched before anyone crossed the map.
+
+Use frozen Linux builds of `matchplay` and `raider` and a fresh directory under the local arena. The guest needs support for the `withdraw` field. Set `arena`, `trial`, `live`, `candidate` and `raider` to the corresponding paths.
+
+```bash
+python3 -B tools/eval-loop/rush_contact.py "$live" "$raider" "$trial/base" --arena-dir "$arena" --jobs 2
+python3 -B tools/eval-loop/rush_contact.py "$candidate" "$raider" "$trial/new" --arena-dir "$arena" --jobs 2 --shadow "$live"
+```
+
+Add `--review` to rescore saved runs with the same inputs. Check the first changed command in the host shadow trace. The opening receipt can undercount a wave when the scheduler splits commands. The drill counts friendly Zealots within eight tiles of the first one to come within two tiles of a Zergling near the defensive post. Missing contact gives a null tick and zero strength. Compare worker and army losses, the first Probe born from loop 3504 onward and both town halls through loop 6048 or game end.
+
+The scout moves away without fighting. The two home raid variants place attackers near production or mining and allow them to acquire targets. The scripted defense uses twelve Zerglings as a stress test. The real defense also had Queens. Repeat the timing variants and the clear control before drawing conclusions from a change in kills.
+
 ## Can the opening army save an expansion?
 
 In Arena game 5230246 the Terran player could see a Zergling at loop 3296. The first three Marines stood idle until the Command Center finished at 3748. The Zerglings targeted the building directly. It fell at 3798. Check those orders in the replay before substituting an attack move. When the attackers choose the builder instead, the foundation can survive with no SCV left to finish it.

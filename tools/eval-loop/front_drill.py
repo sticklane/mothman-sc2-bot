@@ -28,7 +28,7 @@ def check_finish(host, guest, limit, *, allow_terminal=False):
 
 
 def checked_front(
-    path, limit, hashes, spec, *, arena, seed, race, allow_terminal=False
+    path, limit, hashes, spec, *, arena, seed, race, allow_terminal=False, rush=False
 ):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
@@ -47,6 +47,7 @@ def checked_front(
     if (
         json.loads(raid.read_bytes()) != spec
         or any(row.get(k) != v for row in (host, guest) for k, v in common.items())
+        or host.get("rush_goal", False) is not rush
         or host["race"] != race
         or guest["race"] != "Zerg"
         or host["binary_sha256"] != guest["opponent_binary_sha256"]
@@ -65,6 +66,7 @@ def checked_front(
         evidence,
         spec["front"],
         kite=spec.get("kite", False),
+        withdraw=spec.get("withdraw"),
         advance=spec.get("advance", False),
         attack_base=spec.get("attack_base", False),
     )
@@ -76,7 +78,9 @@ def checked_front(
     return host, game, samples, evidence
 
 
-def run_cases(description, scenario, review, *, arena, seed, race, cases, limits):
+def run_cases(
+    description, scenario, review, *, arena, seed, race, cases, limits, rush=False
+):
     parser = argparse.ArgumentParser(description=description)
     for name in ("binary", "raider", "out"):
         parser.add_argument(name, type=Path)
@@ -111,6 +115,7 @@ def run_cases(description, scenario, review, *, arena, seed, race, cases, limits
                 args.binary,
                 arena_map,
                 host_race=race,
+                host_rush_goal=rush,
                 guest_race="Zerg",
                 seed=seed,
                 loop_limit=args.limit,

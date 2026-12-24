@@ -34,6 +34,8 @@ struct Raid {
     // Mobile front drills send each guest once toward the natural.
     #[serde(default)]
     advance: bool,
+    // Move the first guest wave away without engaging. Later waves attack as usual.
+    withdraw: Option<[f32; 2]>,
     // Commit to the visible town hall at the nominated expansion.
     #[serde(default)]
     attack_base: bool,
@@ -166,7 +168,25 @@ fn is_front_defender(kind: u32) -> bool {
 }
 
 impl Raid {
+    fn first_guest_tick(&self) -> Option<u32> {
+        self.front
+            .as_ref()?
+            .iter()
+            .filter(|w| !w.ally)
+            .map(|w| w.tick)
+            .min()
+    }
+
     fn validate(&self, limit: u32, race: &str) -> Result<(), &'static str> {
+        if self.withdraw.is_some()
+            && (!self.advance
+                || self.attack_base
+                || self.focus
+                || race != "Zerg"
+                || self.first_guest_tick().is_none())
+        {
+            return Err("withdrawal requires a mobile ground front");
+        }
         if self.kite
             && (self.advance
                 || self.attack_base
@@ -303,6 +323,7 @@ impl Raid {
         let inside =
             |[x, y]: [f32; 2]| x >= 0. && y >= 0. && x < map.width as f32 && y < map.height as f32;
         if !inside(self.natural)
+            || self.withdraw.is_some_and(|point| !inside(point))
             || self.additional_bases.iter().any(|&p| !inside(p))
             || self
                 .zone
@@ -410,6 +431,8 @@ struct Stats {
     base_targets: Vec<(u32, u64, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     kite_orders: Vec<(u32, u64, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    withdrawals: Vec<(u32, u64, [f32; 2])>,
     spawned: u32,
     issued: usize,
     observed: usize,
@@ -630,7 +653,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         for actor in actors {
-            if actor.health <= 0. || (raid.attack_base && ordered.contains_key(&actor.tag)) {
+            if actor.health <= 0.
+                || ((raid.attack_base || raid.withdraw.is_some())
+                    && ordered.contains_key(&actor.tag))
+            {
+                continue;
+            }
+            if let Some([x, y]) = raid.withdraw
+                && raid.first_guest_tick() == Some(world.tick - 4)
+            {
+                let target = Target::Point { x, y };
+                actions.push(Action::UnitCommand {
+                    ability: 16,
+                    target,
+                    tags: vec![actor.tag],
+                    queue: false,
+                });
+                commands.push((actor.tag, target));
+                stats.withdrawals.push((world.tick, actor.tag, [x, y]));
                 continue;
             }
             if raid.kite {
@@ -781,6 +821,7 @@ mod tests {
             zone: None,
             front: None,
             advance: false,
+            withdraw: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![Wave {
@@ -925,6 +966,16 @@ mod tests {
             raid.target(&actor, &World::default(), 0.),
             Some(Target::Point { x: 23., y: 26. })
         );
+        raid.withdraw = Some([2., 7.]);
+        assert_eq!(raid.first_guest_tick(), Some(12));
+        assert!(raid.validate(20, "Zerg").is_ok());
+        raid.attack_base = true;
+        assert!(raid.validate(20, "Zerg").is_err());
+        raid.attack_base = false;
+        raid.advance = false;
+        assert!(raid.validate(20, "Zerg").is_err());
+        raid.advance = true;
+        raid.withdraw = None;
         raid.front.as_mut().unwrap()[2].kind = 32;
         assert!(raid.validate(20, "Zerg").is_err());
         raid.advance = false;
@@ -1002,6 +1053,7 @@ mod tests {
             zone: None,
             front: None,
             advance: false,
+            withdraw: None,
             home: [20., 20.],
             natural: [35., 35.],
             waves: vec![],

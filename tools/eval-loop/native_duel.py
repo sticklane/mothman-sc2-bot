@@ -252,7 +252,14 @@ def validate(
 
 
 def validate_front_evidence(
-    evidence, front, *, advance=False, focus=False, attack_base=False, kite=False
+    evidence,
+    front,
+    *,
+    advance=False,
+    focus=False,
+    attack_base=False,
+    kite=False,
+    withdraw=None,
 ):
     defenders = [wave for wave in front if not wave["ally"]]
     planned = sum(wave["count"] for wave in defenders)
@@ -327,6 +334,37 @@ def validate_front_evidence(
         )
     ):
         raise ValueError("missing or unexpected worker attack evidence")
+    moves = evidence.get("withdrawals", []) if isinstance(evidence, dict) else []
+    if withdraw is not None:
+        if (
+            not advance
+            or attack_base
+            or focus
+            or not defenders
+            or not isinstance(withdraw, list)
+            or len(withdraw) != 2
+            or not all(type(v) in (float, int) and math.isfinite(v) for v in withdraw)
+        ):
+            raise ValueError("invalid withdrawal settings")
+        first = min(w["tick"] for w in defenders)
+        count = sum(w["count"] for w in defenders if w["tick"] == first)
+        if (
+            not isinstance(moves, list)
+            or len(moves) != count
+            or any(
+                not isinstance(row, list)
+                or len(row) != 3
+                or row[0] != first + 4
+                or type(row[1]) is not int
+                or row[1] <= 0
+                or row[2] != withdraw
+                for row in moves
+            )
+            or len({row[1] for row in moves}) != count
+        ):
+            raise ValueError("missing or inconsistent withdrawal evidence")
+    elif moves != []:
+        raise ValueError("unexpected withdrawal evidence")
     total = sum(wave["count"] for wave in front)
     if (
         not isinstance(evidence, dict)
@@ -797,6 +835,7 @@ def run_duel(
                     focus=spec["focus"],
                     attack_base=spec.get("attack_base", False),
                     kite=spec.get("kite", False),
+                    withdraw=spec.get("withdraw"),
                 )
                 if host_support and (
                     not isinstance(report["host"].get("support_tech"), dict)

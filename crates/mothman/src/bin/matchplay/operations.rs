@@ -102,7 +102,7 @@ pub fn initial_assault_ready(has_melee: bool, nearby_ranged: bool) -> bool {
     !has_melee || nearby_ranged
 }
 
-/// Start a wave only when its live supply and game loop reach the thresholds.
+/// Start a wave only when its available supply and game loop reach the thresholds.
 /// A launched wave can continue as long as its unit kind has survivors.
 pub fn continue_wave(
     active: bool,
@@ -477,6 +477,11 @@ impl Operations {
             let supply = force
                 .iter()
                 .filter(|u| !self.wave_members.contains(&u.tag))
+                // A pursuit can include a queued return home. Count only units
+                // free to take a route before the first departure.
+                .filter(|u| {
+                    self.departed || (u.orders.is_empty() && !in_local_combat(u, data, &visible))
+                })
                 .map(|u| data.units[&u.kind].food_required)
                 .sum::<f32>();
             let supply_halves = (supply * 2.0).round() as u32;
@@ -1807,6 +1812,35 @@ mod tests {
         world.allies.insert(13, unit(13, 105, 2.0, 2.0));
         ops.plan(&world, &data, &map, &[12, 13], &mut orders);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn a_pursuit_cannot_supply_the_opening_wave() {
+        let (mut world, data, map, mut army) = ling_wave();
+        let mut ops = Operations::default();
+        ops.set_wave(Some((105, 10, 0)));
+        let mut orders = Vec::new();
+        world.allies.get_mut(&2).unwrap().orders = vec![
+            Order {
+                ability: ATTACK,
+                target: 50,
+                point: None,
+            },
+            Order {
+                ability: 16,
+                target: 0,
+                point: Some((2., 2.)),
+            },
+        ];
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert!(orders.is_empty());
+
+        // A replacement can fill the slot without interrupting either order.
+        world.allies.insert(13, unit(13, 105, 3., 3.));
+        army.push(13);
+        ops.plan(&world, &data, &map, &army, &mut orders);
+        assert_eq!(orders[0].tags, (3..=11).chain([13]).collect::<Vec<_>>());
+        assert!(ops.is_wave_launch(&action_for(&orders[0])));
     }
 
     #[test]
