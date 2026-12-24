@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const GATHER: u32 = 3666;
-const GAS_WORKERS: u32 = 3;
+const GAS_WORKERS: u32 = crate::economy::GasProduction::WORKERS_PER_SITE;
 // Give a successful command two four-loop match observations to become visible.
 const CONFIRM_LOOPS: u32 = 8;
 

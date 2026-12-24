@@ -5,6 +5,7 @@ use mothman::{
     economy::*,
     local::{
         building::FirstBuilding,
+        income::{self, IDEAL_MINERAL_LINE, Income},
         production::{FirstSupply, PurchasePlan},
     },
     transport::game::LocalGame,
@@ -129,6 +130,21 @@ pub struct Frame {
     pub(super) workers_wanted: u32,
 }
 
+// Expand one site at a time. Staff existing fields and protect mineral income
+// before diverting more workers. Rich gas is already reflected in income.
+fn gas_goal(income: Income) -> u32 {
+    let sites = income.ready_geysers;
+    if income.ready_bases >= 2
+        && income.mineral_workers >= 2 * IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE
+        && income.gas_workers >= sites * GasProduction::WORKERS_PER_SITE
+        && income.facility_gas_drain > income.gas
+    {
+        sites + 1
+    } else {
+        1
+    }
+}
+
 impl Frame {
     pub fn observe(
         world: &World,
@@ -175,7 +191,12 @@ impl Frame {
             .filter(|u| u.kind == building.kind() && u.health > 0. && u.progress >= 1.)
             .count() as u32;
         let (gas, research, advanced) = if use_gas {
-            let gas = GasProduction::observe_sites(world, data, race, |site| {
+            let target = if expand {
+                gas_goal(income::observe(world, race))
+            } else {
+                1
+            };
+            let gas = GasProduction::observe_goal(world, data, race, target, |site| {
                 !structures.under_fire(data, site)
             })
             .ok_or("missing gas structure data")?;
@@ -199,11 +220,10 @@ impl Frame {
             (None, None, None)
         };
         // SC2 can temporarily remove workers inside an extractor from the raw list.
-        let gas_workers = if gas.as_ref().is_some_and(GasProduction::productive) {
-            3u32.saturating_sub(hidden)
-        } else {
-            0
-        };
+        let gas_workers = gas
+            .as_ref()
+            .map_or(0, GasProduction::worker_target)
+            .saturating_sub(hidden);
         let natural = if expand {
             Some(
                 ProductionBuilding::observe_expansion(world, data, race)
@@ -343,6 +363,37 @@ impl Frame {
         } else {
             "other_priority"
         })
+    }
+
+    fn needs_more_gas(
+        &self,
+        bank: Resources,
+        natural: super::natural::Action,
+        price: Resources,
+    ) -> bool {
+        if self.opening.is_some()
+            || self.rush.is_some()
+            || self.threatened
+            || self.shelter
+            || self.worker_raid
+            || natural != super::natural::Action::Wait
+        {
+            return false;
+        }
+        let next = self
+            .advanced
+            .iter()
+            .chain(self.support.iter().map(|s| &s.unit))
+            .filter(|army| army.prerequisites_ready())
+            .map(|army| army.price().gas)
+            .max()
+            .unwrap_or_default();
+        // A temporary gas shortage must not spend the next town hall's minerals.
+        bank.gas < next
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(|site| bank.minerals >= price.minerals + site.price().minerals)
     }
 
     pub fn reserve<'a>(
@@ -511,6 +562,7 @@ impl Frame {
                 .is_none_or(|tick| world.tick.saturating_sub(tick) > 4)
                 && gas.open_slots().next().is_some()
                 && bank.minerals >= gas.price().minerals
+                && (!gas.productive() || self.needs_more_gas(bank, build_natural, gas.price()))
             {
                 return Ok(gas.reserve(ledger).map(PurchasePlan::Gas));
             }
@@ -795,6 +847,29 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn scale_gas_only_after_staffing_and_when_facilities_need_it() {
+        let mut i = mothman::local::income::observe(&World::default(), WorkerRace::Zerg);
+        i.ready_bases = 2;
+        i.mineral_workers = 2 * IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE;
+        i.ready_geysers = 1;
+        i.gas_workers = 3;
+        i.gas = 2.7;
+        i.facility_gas_drain = 4.4;
+        assert_eq!(gas_goal(i), 2);
+        i.gas = 5.4;
+        assert_eq!(gas_goal(i), 1);
+        i.gas = 2.7;
+        i.ready_bases = 1;
+        assert_eq!(gas_goal(i), 1);
+        i.ready_bases = 2;
+        i.gas_workers = 2;
+        assert_eq!(gas_goal(i), 1);
+        i.gas_workers = 3;
+        i.mineral_workers -= 1;
+        assert_eq!(gas_goal(i), 1);
+    }
 
     #[test]
     fn speed_respects_expansion_savings_and_live_army_outside_the_book() {

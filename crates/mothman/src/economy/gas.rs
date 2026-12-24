@@ -25,7 +25,7 @@ pub struct GasProduction {
     price: Resources,
     pending: bool,
     completed: bool,
-    productive: bool,
+    productive: u32,
     slots: Vec<ProductionSlot>,
     geysers: Vec<u64>,
 }
@@ -41,6 +41,17 @@ impl GasProduction {
         world: &World,
         data: &UnitData,
         race: WorkerRace,
+        eligible: impl Fn(&Unit) -> bool,
+    ) -> Option<Self> {
+        Self::observe_goal(world, data, race, 1, eligible)
+    }
+
+    /// Only offer another site when no worker or foundation is carrying the order.
+    pub fn observe_goal(
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        target: u32,
         eligible: impl Fn(&Unit) -> bool,
     ) -> Option<Self> {
         let (kind, rich, worker, halls): (u32, u32, u32, &[u32]) = match race {
@@ -79,7 +90,7 @@ impl GasProduction {
             },
             pending: false,
             completed: false,
-            productive: false,
+            productive: 0,
             slots: Vec::new(),
             geysers: Vec::new(),
         };
@@ -96,7 +107,7 @@ impl GasProduction {
         for &unit in &living_allies {
             if unit.kind == kind || unit.kind == rich {
                 plan.completed |= ready(unit);
-                plan.productive |= ready(unit) && unit.vespene_contents > 0;
+                plan.productive += u32::from(ready(unit) && unit.vespene_contents > 0);
                 plan.pending |= !ready(unit);
             } else if unit.kind == worker {
                 plan.pending |= unit.orders.iter().any(|order| {
@@ -104,7 +115,7 @@ impl GasProduction {
                 });
             }
         }
-        if plan.productive || plan.pending {
+        if plan.productive >= target || plan.pending {
             return Some(plan);
         }
 
@@ -206,9 +217,14 @@ impl GasProduction {
     }
 
     /// A depleted structure still satisfies tech and occupies its site.
-    /// Only one usable or pending field is needed for the current opening.
     pub fn productive(&self) -> bool {
-        self.productive
+        self.productive > 0
+    }
+
+    pub const WORKERS_PER_SITE: u32 = 3;
+
+    pub fn worker_target(&self) -> u32 {
+        self.productive * Self::WORKERS_PER_SITE
     }
 
     pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
@@ -516,6 +532,25 @@ mod tests {
             let active = observe(&world);
             assert!(active.productive() && !active.observed_pending());
             assert_eq!(active.open_slots().count(), 0);
+            assert_eq!(active.worker_target(), 3);
+
+            let scale =
+                |w: &World| GasProduction::observe_goal(w, &data, race, 2, |_| true).unwrap();
+            let expansion = scale(&world);
+            assert_eq!(expansion.geysers, [12]);
+            let mut next = unit(5, gas, 10., 15.);
+            next.vespene_contents = 2250;
+            next.progress = 0.5;
+            world.allies.insert(5, next);
+            world.neutral.insert(13, geyser(13, 342, 10., 16.));
+            assert!(scale(&world).observed_pending());
+            assert_eq!(scale(&world).open_slots().count(), 0);
+            world.allies.get_mut(&5).unwrap().progress = 1.;
+            assert_eq!(scale(&world).worker_target(), 6);
+            assert_eq!(scale(&world).open_slots().count(), 0);
+            world.allies.get_mut(&4).unwrap().vespene_contents = 0;
+            assert_eq!(scale(&world).worker_target(), 3);
+            assert_eq!(scale(&world).geysers, [13]);
         }
     }
 

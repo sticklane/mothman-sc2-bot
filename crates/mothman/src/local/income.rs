@@ -2,6 +2,7 @@
 use crate::{economy::WorkerRace, world::World};
 use serde::Serialize;
 
+pub const IDEAL_MINERAL_LINE: u32 = 16;
 const MINERALS_PER_WORKER: f64 = 58.0 / 60.0;
 const OVERSATURATION_FACTOR: f64 = 0.35;
 const MINERALS_PER_MULE: f64 = 210.0 / 60.0;
@@ -73,7 +74,7 @@ pub fn observe(world: &World, race: WorkerRace) -> Income {
         gas_workers += geyser.assigned_harvesters.max(0) as u32;
     }
 
-    let ideal_mineral_workers = 16 * ready_bases.max(1);
+    let ideal_mineral_workers = IDEAL_MINERAL_LINE * ready_bases.max(1);
     let physical_mineral_workers = 24 * ready_bases.max(1);
     let standard_workers = mineral_workers.min(ideal_mineral_workers);
     let oversaturated_workers = mineral_workers
