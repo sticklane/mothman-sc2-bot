@@ -141,6 +141,18 @@ impl Mining {
         Ok(())
     }
 
+    pub fn vacancies(&self, world: &World, race: WorkerRace) -> Vec<(u64, u32)> {
+        self.base_occupancy(world, race)
+            .into_iter()
+            .map(|line| {
+                (
+                    line.base,
+                    line.ideal.saturating_sub(line.assigned + line.idle_nearby),
+                )
+            })
+            .collect()
+    }
+
     pub fn base_occupancy(&self, world: &World, race: WorkerRace) -> Vec<BaseOccupancy> {
         self.expansion.occupancy(world, race)
     }

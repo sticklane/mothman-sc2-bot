@@ -68,7 +68,7 @@ fn minerals(world: &World, patch: &Unit) -> bool {
             .is_none_or(|state| state == 2)
 }
 
-fn mining_base<'a>(
+pub(super) fn mining_base<'a>(
     world: &'a World,
     worker: &Unit,
     assigned_patch: Option<u64>,

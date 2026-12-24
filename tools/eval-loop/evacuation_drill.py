@@ -143,6 +143,9 @@ def line(samples, center):
     returning = {u[0] for s in samples[4:76] for u in s["units"] if u[7] in halls}
     if len(halls) != 1 or len(miners) != 16 or not miners <= returning & present:
         raise ValueError("expected sixteen working miners at the attacked line")
+    arrivals = {}
+    receivers = {}
+    previous = {}
     departed = set()
     reentered = set()
     exits = set()
@@ -153,6 +156,9 @@ def line(samples, center):
     first_gather = None
     for s in samples[75:]:
         for c in s["commands"]:
+            if c["code"] == 1 and c["ability"] == 3757:
+                for tag in c["tags"]:
+                    receivers[tag] = s["tick"]
             if c["code"] != 1 or c["ability"] not in (23, 3666):
                 continue
             group = miners.intersection(c["tags"])
@@ -177,6 +183,19 @@ def line(samples, center):
             tag = u[0]
             if tag not in miners:
                 continue
+            # A cast alone does not prove that a worker arrived. Require a
+            # jump between consecutive four-loop samples to the casting Nexus.
+            if (
+                tag in previous
+                and math.dist(previous[tag], u[3:5]) > 10
+                and any(
+                    caster in other
+                    and 0 < s["tick"] - tick <= 108
+                    and math.dist(u[3:5], other[caster][3:5]) < 10
+                    for caster, tick in receivers.items()
+                )
+            ):
+                arrivals[tag] = s["tick"]
             distance = math.dist(u[3:5], center)
             if distance > 15:
                 departed.add(tag)
@@ -184,9 +203,13 @@ def line(samples, center):
                 reentered.add(tag)
             if u[7] in other and math.dist(u[3:5], other[u[7]][3:5]) < 10:
                 recovered.setdefault(tag, s["tick"])
+        previous = {u[0]: u[3:5] for u in s["units"] if u[0] in miners}
     alive = {u[0] for u in samples[-1]["units"] if u[5] > 0}
     return {
         "original_survivors": len(alive & miners),
+        "recall_arrivals": len(arrivals),
+        "first_recall_arrival": min(arrivals.values(), default=None),
+        "recall_survivors": len(alive.intersection(arrivals)),
         "hall_survived": bool(alive & halls),
         "ordered_to_attack": len(attackers),
         "first_attack_order": first_attack,
@@ -208,6 +231,12 @@ def review(path, limit, hashes):
     return {
         "case": path.stem,
         "limit": limit,
+        "recall_casts": [
+            s["tick"]
+            for s in samples
+            for c in s["commands"]
+            if c["code"] == 1 and c["ability"] == 3757
+        ],
         "north": line(samples, NORTH),
         "south": line(samples, SOUTH),
         "probe_losses": losses.count("Probe"),

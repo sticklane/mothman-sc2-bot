@@ -42,7 +42,7 @@ mod threats;
 use mothman::{
     actions::{Action, Target},
     camera::CameraTour,
-    defense::MineralSupport,
+    defense::{MineralSupport, recall_miners},
     economy::{OpeningBuilding, WorkerRace},
     engagement::Pressure,
     local::{
@@ -564,7 +564,11 @@ pub fn play(
             });
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
-            for proposal in support.plan_with_map(&world, &data, &guards, &pressure, Some(&map)) {
+            let defense = support.plan_with_map(&world, &data, &guards, &pressure, Some(&map));
+            let recall = (race == WorkerRace::Protoss && runtime.recall_ready(world.tick))
+                .then(|| recall_miners(&world, &data, || mining.vacancies(&world, race)))
+                .flatten();
+            for proposal in defense.into_iter().chain(recall) {
                 // The exchange estimate assumes the whole group can respond.
                 // Never split off a builder that the ledger has already reserved.
                 if slots

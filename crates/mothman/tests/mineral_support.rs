@@ -900,3 +900,95 @@ fn count_covering_fire_even_when_the_support_is_not_a_worker_target() {
     }
     assert_eq!(pull(&world), 0);
 }
+
+#[test]
+fn recall_needs_an_overrun_line_and_a_safe_receiver_with_work() {
+    use mothman::defense::recall_miners;
+    let (mut world, mut data) = fixture();
+    let probe = data.units.remove(&SCV).unwrap();
+    data.units.insert(84, probe);
+    for u in world.allies.values_mut() {
+        u.kind = 84;
+    }
+    world.allies.insert(
+        4,
+        Unit {
+            tag: 4,
+            ..world.allies[&1].clone()
+        },
+    );
+    for (tag, x) in [(5, 10.), (6, 40.), (7, 70.)] {
+        world.allies.insert(
+            tag,
+            Unit {
+                tag,
+                kind: 59,
+                x,
+                y: 10.,
+                progress: 1.,
+                health: 500.,
+                energy: 50.,
+                radius: 2.5,
+                ..Default::default()
+            },
+        );
+    }
+    data.units.insert(
+        109,
+        UnitType {
+            movement_speed: 3.,
+            ground_range: 1.,
+            weapons: vec![Weapon {
+                target_type: 1,
+                damage: 35.,
+                attacks: 1,
+                range: 1.,
+                speed: 1.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    world.enemies.insert(
+        RAIDER,
+        Unit {
+            tag: RAIDER,
+            kind: 109,
+            health: 500.,
+            radius: 1.,
+            x: 5.,
+            y: 10.,
+            progress: 1.,
+            ..Default::default()
+        },
+    );
+    let plan = |w: &World| recall_miners(w, &data, || vec![(5, 16), (6, 4), (7, 9)]);
+    assert_eq!(plan(&world), None);
+    world.enemies.insert(
+        12,
+        Unit {
+            tag: 12,
+            y: 11.,
+            ..world.enemies[&RAIDER].clone()
+        },
+    );
+    let rescue = plan(&world).unwrap();
+    assert_eq!(rescue.order.ability, 3757);
+    assert!(rescue.order.point.is_some());
+    assert_eq!(rescue.tags, [7]);
+    assert_eq!(recall_miners(&world, &data, || vec![(6, 0), (7, 3)]), None);
+    world.allies.get_mut(&7).unwrap().energy = 49.;
+    assert_eq!(plan(&world).unwrap().tags, [6]);
+    world.enemies.insert(
+        13,
+        Unit {
+            tag: 13,
+            x: 43.,
+            ..world.enemies[&RAIDER].clone()
+        },
+    );
+    assert_eq!(plan(&world), None);
+    world.dead_units.push(13);
+    world.allies.get_mut(&4).unwrap().orders.push(order(16, 0));
+    assert_eq!(plan(&world), None);
+}

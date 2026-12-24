@@ -1,5 +1,6 @@
 //! Connect assigned defenses and external proposals to the SC2 command scheduler.
 
+mod recall;
 use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
 use crate::arbitration::{Decision, Intent};
 use crate::defense;
@@ -89,6 +90,7 @@ impl std::error::Error for RuntimeError {
 }
 
 pub struct Runtime {
+    recall: recall::Transit,
     scheduler: Scheduler,
     pending: Option<Pending>,
     last_request_id: Option<u32>,
@@ -108,6 +110,7 @@ struct Pending {
 impl Runtime {
     pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
         Ok(Self {
+            recall: recall::Transit::default(),
             scheduler: Scheduler::new(caps).map_err(RuntimeError::Schedule)?,
             pending: None,
             last_request_id: None,
@@ -115,6 +118,10 @@ impl Runtime {
             queued: HashSet::new(),
             attempts: HashMap::new(),
         })
+    }
+
+    pub fn recall_ready(&self, tick: u32) -> bool {
+        self.recall.ready(tick)
     }
 
     /// Schedule one observation. Only live, controlled tags can be selected.
@@ -177,6 +184,7 @@ impl Runtime {
             });
         }
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
+        self.recall.observe(world, data);
         let controlled: HashSet<_> = world
             .allies
             .iter()
@@ -186,6 +194,7 @@ impl Runtime {
                     && unit.health > 0.0
                     && !dead.contains(tag)
                     && !unit.lifted()
+                    && !self.recall.holds(unit.tag)
             })
             .map(|(&tag, _)| tag)
             .collect();
@@ -310,6 +319,7 @@ impl Runtime {
                     continue;
                 };
                 if decision.replaces(result.accepted()) {
+                    self.recall.accepted(primary);
                     for tag in tags {
                         self.queued.remove(&tag);
                         self.primary.insert(tag, primary);

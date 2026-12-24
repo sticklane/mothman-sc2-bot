@@ -2,6 +2,14 @@
 
 mod wire;
 
+pub(crate) mod recall {
+    pub const NEXUS_RECALL: u32 = 3757;
+    pub const RADIUS: f32 = 2.5;
+    pub const WINDUP: u32 = 68;
+    pub const RELEASE: u32 = 108;
+    pub const COOLDOWN: u32 = 2912;
+}
+
 use crate::actions::{ActionError, ActionResult};
 use prost::Message;
 use std::collections::HashMap;

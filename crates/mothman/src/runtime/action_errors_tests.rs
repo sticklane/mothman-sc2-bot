@@ -267,3 +267,76 @@ fn only_accepted_appends_protect_a_follow_up_until_the_next_primary() {
     step(&mut rt, &world(44), &commands[..1]).unwrap();
     assert!(rt.queued.is_empty());
 }
+
+#[test]
+fn only_an_accepted_recall_holds_passengers_and_starts_the_shared_cooldown() {
+    use crate::world::{Order, UnitType};
+    let mut runtime = runtime();
+    let mut data = UnitData::default();
+    data.units.insert(
+        84,
+        UnitType {
+            movement_speed: 2.8125,
+            ..Default::default()
+        },
+    );
+    let map = map();
+    let mut w = world(4);
+    let mut probe = crate::world::Unit {
+        tag: 3,
+        kind: 84,
+        health: 20.,
+        x: 2.88,
+        radius: 0.375,
+        ..Default::default()
+    };
+    // A Probe on the rim was 2.85 tiles away on cast and 2.88 on the
+    // next frame. An unrelated miner beside it still has its order.
+    w.allies.insert(3, probe.clone());
+    probe.tag = 4;
+    probe.orders.push(Order {
+        ability: 3666,
+        target: 19,
+        ..Default::default()
+    });
+    w.allies.insert(4, probe);
+    let cast = Candidate {
+        target: Target::Point { x: 0., y: 0. },
+        ..candidate(3757, 0, &[1], Intent::Escape)
+    };
+    let gather = candidate(3666, 21, &[3, 4], Intent::Routine);
+    let send = |rt: &mut Runtime, w: &World, command: &Candidate, code: u8| {
+        let batch = rt
+            .step(FrameInput {
+                world: w,
+                data: &data,
+                map: &map,
+                groups: &[],
+                external: std::slice::from_ref(command),
+                camera: None,
+                request_id: w.tick,
+            })
+            .unwrap();
+        if !batch.actions().is_empty() {
+            assert_eq!(batch.actions().len(), 1);
+            rt.acknowledge(&[0x5a, 2, 8, code, 0x88, 6, w.tick as u8])
+                .unwrap();
+        }
+        batch
+    };
+    send(&mut runtime, &w, &cast, 3);
+    assert!(runtime.recall_ready(8));
+    w.tick = 8;
+    send(&mut runtime, &w, &cast, 1);
+    assert!(!runtime.recall_ready(2919));
+    assert!(runtime.recall_ready(2920));
+    w.tick = 12;
+    let batch = send(&mut runtime, &w, &gather, 1);
+    assert!(matches!(batch.actions(),[Action::UnitCommand{tags,..}] if tags==&[4]));
+    w.allies.get_mut(&3).unwrap().x = 42.;
+    w.tick = 92;
+    let solo = candidate(3666, 21, &[3], Intent::Escape);
+    assert!(send(&mut runtime, &w, &solo, 1).actions().is_empty());
+    w.tick = 116;
+    assert_eq!(send(&mut runtime, &w, &solo, 1).actions().len(), 1);
+}

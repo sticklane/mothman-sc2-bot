@@ -79,6 +79,25 @@ class EvacuationTests(unittest.TestCase):
         self.assertEqual(result["reassigned_after_escape"], 2)
         self.assertEqual(result["alive_with_other_return"], 1)
         self.assertEqual(result["reentered"], 1)
+        self.assertEqual(result["recall_arrivals"], 0)
+        samples[76]["tick"] = 384
+        samples[77]["tick"] = 388
+        samples[75]["tick"] = 380
+        cast = {"tags": [42], "code": 3, "ability": 3757}
+        samples[75]["commands"] = [cast]
+        self.assertEqual(line(samples, NORTH)["recall_arrivals"], 0)
+        cast["code"] = 1
+        cast["tags"] = [41]
+        self.assertEqual(line(samples, NORTH)["recall_arrivals"], 0)
+        cast["tags"] = [42]
+        samples[75]["tick"] = 300
+        samples[76:76] = [
+            dict(sample(a, b, *original), tick=t) for t in range(304, 384, 4)
+        ]
+        result = line(samples, NORTH)
+        self.assertEqual(result["recall_arrivals"], 2)
+        self.assertEqual(result["first_recall_arrival"], 384)
+        self.assertEqual(result["recall_survivors"], 1)
         samples[3] = sample(original[0])
         with self.assertRaisesRegex(ValueError, "working miners"):
             line(samples, NORTH)
