@@ -51,6 +51,10 @@ impl Plan {
         })
     }
 
+    pub fn committed(&self) -> bool {
+        self.unit.observed_pending() || self.unit.completed_units() > 0
+    }
+
     pub fn gas_floor(&self, requested: u32, threatened: bool) -> u32 {
         let committed = self.building.observed_pending() || self.building.goal_already_complete();
         if reserve_tank_gas(self.kind == OpeningBuilding::Factory, committed, threatened) {

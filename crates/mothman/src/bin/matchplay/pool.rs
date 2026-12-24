@@ -1,6 +1,6 @@
 //! Spawning Pool research and the optional ZvP 12 Pool opening. Only the frame ledger can spend.
-use super::{Stats, threats::Threats};
-use mothman::world::{Upgrade, World};
+use super::{Stats, research::Status as Research, threats::Threats};
+use mothman::world::World;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -63,65 +63,6 @@ pub fn must_defend(workers: bool, cannons: bool, unsafe_now: bool, late_rush: bo
 
 pub fn release_cap(tick: u32, deadline: u32, pivot: u32, expanded: bool, started: bool) -> bool {
     tick >= deadline || (expanded && started && tick >= pivot)
-}
-
-// Both openings use the same observation and retry rules. A command
-// receipt alone cannot satisfy the 12 Pool transition.
-pub struct Speed {
-    pub upgrade: Upgrade,
-    pending: Option<(u64, u32)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Research {
-    Available,
-    Pending,
-    Started,
-    Complete,
-}
-
-impl Speed {
-    pub fn new(upgrade: Upgrade) -> Self {
-        Self {
-            upgrade,
-            pending: None,
-        }
-    }
-
-    pub fn research_accepted(&mut self, producer: u64, tick: u32) {
-        self.pending = Some((producer, tick));
-    }
-
-    pub fn observe(&mut self, w: &World, stats: &mut Stats) -> Research {
-        if w.upgrades.contains(&self.upgrade.id) {
-            stats.speed_complete.get_or_insert(w.tick);
-            self.pending = None;
-            return Research::Complete;
-        }
-        let researching = w
-            .allies
-            .values()
-            .any(|u| u.kind == 89 && u.orders.iter().any(|o| o.ability == self.upgrade.ability));
-        // Hold a receipt until the next observation catches up. A destroyed pool,
-        // interrupted research or an explicit failure must allow another attempt.
-        if let Some((tag, tick)) = self.pending
-            && (w.tick > tick.saturating_add(4)
-                || w.dead_units.contains(&tag)
-                || w.action_errors.iter().any(|e| {
-                    e.unit_tag == Some(tag) && e.ability == Some(self.upgrade.ability.into())
-                }))
-        {
-            self.pending = None;
-        }
-        if researching {
-            self.pending = None;
-            Research::Started
-        } else if self.pending.is_some() {
-            Research::Pending
-        } else {
-            Research::Available
-        }
-    }
 }
 
 impl State {
@@ -239,6 +180,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use super::super::research::Project;
     use super::*;
     #[test]
     fn cap_release_requires_a_confirmed_expansion_and_first_wave_or_timeout() {
@@ -276,13 +218,16 @@ mod tests {
         );
     }
 
-    fn speed() -> Speed {
-        Speed::new(Upgrade {
-            id: 66,
-            ability: 1253,
-            minerals: 100,
-            gas: 100,
-        })
+    fn speed() -> Project {
+        Project::new(
+            mothman::economy::OpeningBuilding::SpawningPool,
+            mothman::world::Upgrade {
+                id: 66,
+                ability: 1253,
+                minerals: 100,
+                gas: 100,
+            },
+        )
     }
     #[test]
     fn branch_windows_and_handoff_are_latched() {
@@ -379,7 +324,7 @@ mod tests {
                 kind: 89,
                 tag: 7,
                 orders: vec![Order {
-                    ability: speed.upgrade.ability,
+                    ability: speed.goal.upgrade.ability,
                     ..Default::default()
                 }],
                 ..Default::default()

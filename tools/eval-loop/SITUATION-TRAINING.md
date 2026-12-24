@@ -8,6 +8,21 @@ Start each iteration with a short drill that reproduces a bad decision. Check th
 
 Before spending another batch on the same loss, [compare orders on identical observations](#did-the-change-affect-the-decision). If the intended order stays the same, check the choice of layer or change the drill.
 
+### Do Zealots get Charge without stranding the opening?
+
+In AI Arena game 5230275, Random rolled Protoss, destroyed the Terran natural and then lost all 182 Zealots without researching Charge. For a relevant pro comparison, select PvT games with Robotics started by the sixth Zealot and at least six Marines and a Tank produced during the game. Check Council construction against that Zealot, then check eventual Charge completion. This is a retrospective filter. Later enemy production cannot inform earlier orders. Keep patches separate and do not import a build clock.
+
+Use two frozen matchplay binaries with the same map files. Run from the repository root with fresh output paths outside the checkout. The defaults cover three Terran, two Zerg and one Protoss opening at 11200 loops. For the longer Terran games, add `--cases t4 t5 t6` to both runs with new directories.
+
+```bash
+python3 -B tools/eval-loop/mobility_drill.py "$LIVE" "$RUN/control" --arena-dir "$ARENA"
+python3 -B tools/eval-loop/mobility_drill.py "$CANDIDATE" "$RUN/trial" --arena-dir "$ARENA" --baseline "$LIVE" "$RUN/control"
+```
+
+Add `--review` to rescore saved traces and replays. Compare the first changed unit or building order, first Immortal, expansion orders, accepted Charge command and replay upgrade. Inspect worker losses and income separately. Short drills reject any command errors. The longer games report both rejected orders and delayed errors for review. An order can still be pending at the cutoff. Check the action ID in the reviewer when changing SC2 patches.
+
+SC2 trade sums minerals and gas killed minus lost. The difference is omitted for unequal clocks. The common tick uses both replays up to the earlier end, values casualties with the local price table and lists missing prices. Check the battle after Charge and the outcome of longer games. Changing the Council placement can change Gateway capacity, and adding gas can shift production away from Zealots.
+
 ### Do miners escape and resume mining?
 
 Use the offline matchplay and raider binaries on Persephone. Start with all six cases at 896 loops. Repeat the single attacks at 1408 to expose late losses after the town hall falls.

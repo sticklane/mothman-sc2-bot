@@ -24,6 +24,7 @@ pub enum OpeningBuilding {
     SpawningPool,
     CyberneticsCore,
     RoboticsFacility,
+    TwilightCouncil,
     ShieldBattery,
     RoachWarren,
     CommandCenter,
@@ -60,13 +61,14 @@ impl OpeningBuilding {
         }
     }
 
-    fn kind(self) -> u32 {
+    pub fn kind(self) -> u32 {
         match self {
             Self::Barracks => 21,
             Self::Factory => 27,
             Self::Gateway => 62,
             Self::CyberneticsCore => 72,
             Self::RoboticsFacility => 71,
+            Self::TwilightCouncil => 65,
             Self::ShieldBattery => 1910,
             Self::RoachWarren => 97,
             Self::Hatchery => 86,
@@ -81,6 +83,7 @@ impl OpeningBuilding {
             Self::Barracks | Self::Factory | Self::CommandCenter => 45,
             Self::Gateway
             | Self::CyberneticsCore
+            | Self::TwilightCouncil
             | Self::RoboticsFacility
             | Self::ShieldBattery
             | Self::Nexus => 84,
@@ -124,7 +127,9 @@ impl OpeningBuilding {
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoachWarren => unit.kind == 89,
-            Self::RoboticsFacility | Self::ShieldBattery => unit.kind == 72 && unit.powered,
+            Self::RoboticsFacility | Self::TwilightCouncil | Self::ShieldBattery => {
+                unit.kind == 72 && unit.powered
+            }
             Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
         }
     }

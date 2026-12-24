@@ -86,13 +86,16 @@ def mine(game, side, radius):
     return anchors
 
 
-def frames(match):
+def frames(match, *, allow_terminal=False):
     study = match["study"]
     start = study["start"]
     end = match["loop_limit"]
     samples = study["frames"]
+    terminal = allow_terminal and match["result"] in ("Victory", "Defeat", "Tie")
+    if terminal and match["end_tick"] <= end:
+        end = match["end_tick"]
     if (
-        match["result"] != "Limit"
+        (not terminal and match["result"] != "Limit")
         or match["end_tick"] != end
         or not 0 < start < end
         or start % 4

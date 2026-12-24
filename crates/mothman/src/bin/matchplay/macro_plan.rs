@@ -1,5 +1,6 @@
 //! A continuous production plan. Re-evaluate from the latest
 //! observation each step. The shared ledger owns all physical purchases.
+use super::research::Step;
 use mothman::{
     economy::*,
     local::{
@@ -83,7 +84,7 @@ pub struct Frame {
     pub(super) battery: Option<super::battery::Support>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
-    pub(super) speed: Option<mothman::world::Upgrade>,
+    pub(super) mobility: Option<Step>,
     pub(super) opening: Option<super::pool::Opening>,
     rush: Option<super::rush::Goal>,
     pub(super) natural: Option<ProductionBuilding>,
@@ -196,7 +197,7 @@ impl Frame {
             prefer_army: false,
             opening: None,
             rush: None,
-            speed: None,
+            mobility: None,
             natural,
             gas,
             research,
@@ -244,34 +245,12 @@ impl Frame {
         })
     }
 
-    fn upgrade_slot(&self, world: &World) -> Option<ProductionSlot> {
-        self.speed?;
-        world
-            .allies
-            .values()
-            .filter(|u| {
-                u.kind == 89
-                    && u.health > 0.
-                    && u.progress >= 1.
-                    && u.orders.is_empty()
-                    && !u.lifted()
-                    && !u.hallucination
-                    && !world.dead_units.contains(&u.tag)
-            })
-            .map(|u| u.tag)
-            .min()
-            .map(|tag| ProductionSlot {
-                producer: ProducerTag(tag),
-                index: 0,
-            })
-    }
-
     pub fn ledger(&self, world: &World) -> ResourceLedger {
         ResourceLedger::new(
             Resources::opening_bank(world, Some(&self.combat)),
             self.workers
                 .open_slots()
-                .chain(self.upgrade_slot(world))
+                .chain(self.mobility.iter().flat_map(Step::slots))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
                 .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
@@ -550,6 +529,28 @@ impl Frame {
                     .is_some_and(|a| a.completed_units() > 0),
                 self.threatened,
             );
+            if safe
+                && plan.committed()
+                && let Some(step) = &self.mobility
+                && step.funded(bank)
+            {
+                match step {
+                    Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                    Step::Build(kind, lab) => {
+                        let mut builder = FirstBuilding::default();
+                        let site = if self.shelter {
+                            builder.find_sheltered(game, world, data, lab)?
+                        } else {
+                            builder.find_placement(game, world, data, lab, false)?
+                        };
+                        if let Some(site) = site {
+                            return Ok(lab
+                                .reserve(ledger, site)
+                                .map(|r| PurchasePlan::Building(*kind, r)));
+                        }
+                    }
+                }
+            }
             match plan.decide(game, world, data, bank, safe, self.shelter)? {
                 Decision::Train(product) => {
                     return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
@@ -610,12 +611,12 @@ impl Frame {
             }
             // No safe construction this frame. Keep producing from surviving sites.
         }
-        if let Some(speed) = self.speed
-            && let Some(slot) = self.upgrade_slot(world)
+        if let Some(Step::Study(goal, slot)) = &self.mobility
+            && goal.facility == OpeningBuilding::SpawningPool
             && prioritize_speed(
                 self.opening.is_some(),
-                bank.gas >= speed.gas,
-                bank.minerals >= speed.minerals,
+                bank.gas >= goal.upgrade.gas,
+                bank.minerals >= goal.upgrade.minerals,
                 build_natural == super::natural::Action::Save,
                 self.combat.completed_units() > 0,
                 self.advanced
@@ -623,20 +624,7 @@ impl Frame {
                     .is_some_and(|army| army.completed_units() > 0),
             )
         {
-            let price = Resources {
-                minerals: speed.minerals,
-                gas: speed.gas,
-                supply_halves: 0,
-            };
-            return Ok(ledger
-                .reserve(Purchase {
-                    price,
-                    count: 1,
-                    candidates: &[slot],
-                    claim: Claim::Producer,
-                    upgrade: Some(UpgradeId(speed.id)),
-                })
-                .map(|r| PurchasePlan::Research(r, speed)));
+            return Ok(goal.reserve(*slot, ledger));
         }
         if self.rush.is_none()
             && let Some(plan) = &self.queen

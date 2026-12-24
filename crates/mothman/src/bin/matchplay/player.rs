@@ -20,6 +20,8 @@ mod natural;
 mod operations;
 #[path = "pool.rs"]
 mod pool;
+#[path = "research.rs"]
+mod research;
 #[path = "rush.rs"]
 mod rush;
 #[path = "scanner.rs"]
@@ -39,7 +41,7 @@ use mothman::{
     actions::{Action, Target},
     camera::CameraTour,
     defense::MineralSupport,
-    economy::WorkerRace,
+    economy::{OpeningBuilding, WorkerRace},
     engagement::Pressure,
     local::{
         mining::Mining,
@@ -62,6 +64,8 @@ struct Stats {
     pool_order: Option<serde_json::Value>,
     speed_order: Option<u32>,
     speed_complete: Option<u32>,
+    charge_order: Option<u32>,
+    charge_complete: Option<u32>,
     first_contact: Option<u32>,
     first_army: Option<u32>,
     peak_army: usize,
@@ -103,6 +107,9 @@ impl Stats {
         match receipt {
             Admission::Orbital(_) => {
                 self.orbital_order = Some(tick);
+            }
+            Admission::Research(id) if id.0 == research::CHARGE => {
+                self.charge_order.get_or_insert(tick);
             }
             Admission::Research(_) => {
                 self.speed_order.get_or_insert(tick);
@@ -218,7 +225,7 @@ pub fn play(
     let opponent = game.opponent_requested();
     let mut pool = None;
     let mut rush = None;
-    let mut speed = None;
+    let mut mobility = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -307,7 +314,15 @@ pub fn play(
                 pool = Some(pool::State::new());
             }
             if own == WorkerRace::Zerg && (use_gas || pool.is_some()) {
-                speed = Some(pool::Speed::new(game.upgrade(66)?));
+                mobility = Some(research::Project::new(
+                    OpeningBuilding::SpawningPool,
+                    game.upgrade(research::METABOLIC_BOOST)?,
+                ));
+            } else if own == WorkerRace::Protoss && support_tech {
+                mobility = Some(research::Project::new(
+                    OpeningBuilding::TwilightCouncil,
+                    game.upgrade(research::CHARGE)?,
+                ));
             }
             rush = rush_goal.then(|| rush::State::new(own));
             race = Some(own);
@@ -368,7 +383,7 @@ pub fn play(
         } else {
             threats::Threats::default()
         };
-        let research = speed.as_mut().map(|s| s.observe(&world, &mut stats));
+        let research = mobility.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
             frame.opening = state.update(
                 &world,
@@ -390,13 +405,15 @@ pub fn play(
             );
         }
         if rush_commit.is_none()
-            && research == Some(pool::Research::Available)
+            && research == Some(research::Status::Available)
             && (frame
                 .opening
                 .is_some_and(|o| world.food_used >= o.book.speed_supply)
                 || !twelve_pool)
         {
-            frame.speed = speed.as_ref().map(|s| s.upgrade);
+            frame.mobility = mobility
+                .as_ref()
+                .and_then(|p| research::Step::observe(p.goal, &world, &data, &frame.combat));
         }
         let mut army = mothman::perception::field_army(&world, &data);
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
@@ -783,15 +800,11 @@ pub fn play(
             {
                 planner.accepted(admitted[0].producer.0, world.tick);
             }
-            if twelve_pool
-                && matches!(
-                    &receipt,
-                    Admission::Building(mothman::economy::OpeningBuilding::SpawningPool)
-                )
+            if twelve_pool && matches!(&receipt, Admission::Building(OpeningBuilding::SpawningPool))
             {
                 stats.pool_order.get_or_insert_with(||json!({"tick":world.tick,"food_used":world.food_used,"live_drones":world.allies.values().filter(|u|u.kind==104 && u.health>0. && u.progress>=1.).count()}));
             }
-            if let Some(state) = speed.as_mut()
+            if let Some(state) = mobility.as_mut()
                 && matches!(&receipt, Admission::Research(_))
             {
                 state.research_accepted(admitted[0].producer.0, world.tick);
@@ -811,7 +824,7 @@ pub fn play(
             }
             if matches!(
                 &receipt,
-                Admission::Building(mothman::economy::OpeningBuilding::ShieldBattery)
+                Admission::Building(OpeningBuilding::ShieldBattery)
             ) {
                 battery_order = Some(world.tick);
             }
