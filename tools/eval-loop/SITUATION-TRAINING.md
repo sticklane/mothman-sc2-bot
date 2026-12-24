@@ -61,6 +61,17 @@ Read `recall_casts` alongside `recall_arrivals` at each base. A cast counts when
 
 Read each line separately. Compare the original miners alive, their Nexus and all Probe deaths across the map. A defense gather order counts once per miner. A later expansion order can send the same worker back. Reentry means passing within 12 of the starting hall after moving more than 15 away. A return trip counts when the miner targets a different Nexus within 10 of it. That is evidence of mining activity. Only the total minerals collected measure income, and new workers also contribute. Check orders after the first divergence and through the loss of vision.
 
+### Can the guards hold the expansion while miners escape?
+
+On Persephone, start two Zealots or three Zealots and a Stalker near the southern mining line. Each group faces four, six, eight or twelve attackers, including two Marauders. These are controlled variations on a fight from the Incorporeal t6 game. The Zerg guest scripts the Terran raid.
+
+```bash
+python3 -B tools/eval-loop/expansion_guard_drill.py "$LIVE" "$RAIDER" "$OUT/guard-base" --arena-dir "$ARENA" --jobs 3
+python3 -B tools/eval-loop/expansion_guard_drill.py "$CANDIDATE" "$RAIDER" "$OUT/guard-change" --arena-dir "$ARENA" --jobs 3 --shadow "$LIVE"
+```
+
+Use `--cases two8 four8` to change guard strength against the same eight attackers. Compare the first sighting with the peak visible force. Check how many original guards were sent away before contact and then ordered back. A return order alone tells you nothing about whether they arrived in time. Check guard losses, the Nexus, surviving original miners with a return at another base and map-wide income together. Run both arms through 2016 loops (90 game seconds) or extend both with `--limit 2688`. A damaged Nexus can still fall after the guards arrive.
+
 ### Can the raiders catch a retreating shooter?
 
 Use the offline matchplay and raider binaries with Ultralove installed in the arena. Keep each run in a fresh directory outside the checkout.
