@@ -6,10 +6,10 @@ pub(super) fn screen(
     map: &MapInfo,
     data: &UnitData,
     retreat: &retreat::Retreat,
-    home: Point,
-    goal: Point,
+    (home, goal): (Point, Point),
     visible: &[&Unit],
     force: &mut Vec<&Unit>,
+    covered: impl Fn(&Unit) -> bool,
 ) -> Option<Candidate> {
     let front = force
         .iter()
@@ -31,6 +31,11 @@ pub(super) fn screen(
                 .total_cmp(&distance(xy(front), xy(b)))
                 .then(a.tag.cmp(&b.tag))
         })?;
+    // Deployed support is unavailable for movement. Its fire still
+    // protects this approach while infantry close the gap.
+    if covered(defender) {
+        return None;
+    }
     let contact = xy(defender);
     let mut threats: Vec<_> = visible
         .iter()
@@ -311,7 +316,31 @@ mod tests {
         retreat.record(owned.tag, true);
         retreat.record(queued.tag, true);
         let mut force = vec![&front, &owned, &unowned, &queued, &idle, &distant];
-        let order = screen(&map, &data, &retreat, HOME, GOAL, &visible, &mut force).unwrap();
+        // Cover on the nearest defender keeps the screen intact. A gun
+        // pointing into a different fight cannot justify advancing here.
+        assert!(
+            screen(
+                &map,
+                &data,
+                &retreat,
+                (HOME, GOAL),
+                &visible,
+                &mut force,
+                |u| u.tag == 11
+            )
+            .is_none()
+        );
+        assert_eq!(force.len(), 6);
+        let order = screen(
+            &map,
+            &data,
+            &retreat,
+            (HOME, GOAL),
+            &visible,
+            &mut force,
+            |u| u.tag == 13,
+        )
+        .unwrap();
 
         assert_eq!(
             force.iter().map(|u| u.tag).collect::<Vec<_>>(),
@@ -338,10 +367,10 @@ mod tests {
             &map,
             &data,
             &retreat::Retreat::default(),
-            HOME,
-            GOAL,
+            (HOME, GOAL),
             &visible,
             &mut force,
+            |_| false,
         );
         assert!(order.is_none());
         assert_eq!(force.len(), allies.len());
@@ -370,10 +399,10 @@ mod tests {
             &map,
             &data,
             &retreat::Retreat::default(),
-            HOME,
-            GOAL,
+            (HOME, GOAL),
             &visible,
             &mut force,
+            |_| false,
         );
         assert!(order.is_none());
         assert_eq!(force.len(), allies.len());
@@ -390,10 +419,10 @@ mod tests {
                 &map,
                 &data,
                 &retreat::Retreat::default(),
-                HOME,
-                GOAL,
+                (HOME, GOAL),
                 &visible,
                 &mut force,
+                |_| false,
             );
             assert!(order.is_none());
             assert_eq!(force.len(), allies.len());

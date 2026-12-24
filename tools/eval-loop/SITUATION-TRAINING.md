@@ -4493,3 +4493,29 @@ A fresh snapshot can change membership. Compare methods on the same frozen
 manifest. Keep the retrospective opening label and post-window state out of
 features. Compare per-game Brier scores against the overall frequency and
 the training rate by race, profile group and minute. No weights are installed.
+
+### Will the infantry advance under tank cover?
+
+The Ultralove case adapts the observation at loop 9104 from the second
+TvP growth drill seeded by game 5227978. The first tank had deployed. Three
+Marines were in front with a larger group trailing. The earlier controller
+summoned the screen back toward the tanks while the defenders were already in
+siege range. The drill places the same types in two waves, with fresh units
+and scripted spacing. It does not reproduce earlier movement, damage or orders.
+
+Build the local `siege` binary at each revision. Save each executable under
+the arena directory. The ladder uses the distinct `matchplay` executable.
+
+```bash
+A="$HOME/sc2-local-arena"
+OUT="$A/eval-loop/runtime/checks/screen-$(date +%s)"
+PYTHONPATH="$A/pylibs:tools:tools/eval-loop" python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT" "$BASE_SIEGE" "$TEST_SIEGE"
+```
+
+Add `--review` to check the saved captures again. Output columns are case,
+first command difference, our losses and enemy losses in the control, then
+our losses and enemy losses with the change. Values are estimated resource
+costs. Inspect unpriced units and the affected actors in results.json.
+No change is expected without a tank, when it is too far away, or with the
+opposing line shifted out of range. Compare the first changed order and the
+next fight in the longer growth drill before promoting a change.

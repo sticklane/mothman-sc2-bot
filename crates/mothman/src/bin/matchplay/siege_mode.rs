@@ -229,6 +229,22 @@ fn counter_fire(tank: &Unit, range: f32, targets: &[&Unit], world: &World) -> Op
         .map(|e| e.tag)
 }
 
+pub(super) fn covers(world: &World, data: &UnitData, enemy: &Unit) -> bool {
+    if enemy.flying || enemy.lifted() || enemy.cloak == 1 {
+        return false;
+    }
+    let Some(gun) = data.units.get(&SIEGED_TANK) else {
+        return false;
+    };
+    world.allies.values().any(|tank| {
+        tank.kind == SIEGED_TANK
+            && ready(world, tank)
+            && can_hit(tank, enemy, gun.ground_range)
+            && !world.in_defender_zone(tank)
+            && !tank.orders.iter().any(|order| order.ability == UNSIEGE)
+    })
+}
+
 pub(super) fn ready(world: &World, tank: &Unit) -> bool {
     matches!(tank.kind, TANK | SIEGED_TANK)
         && tank.tag != 0
@@ -320,6 +336,31 @@ mod tests {
         assert_eq!(counter_fire(&tank, 13., &targets, &world), None);
         assert!(!can_hit(&tank, &unit(8, 32, 2.99), 13.));
         assert!(!can_hit(&tank, &unit(8, 32, 14.01), 13.));
+    }
+
+    #[test]
+    fn only_a_deployed_gun_with_a_real_shot_can_cover_the_approach() {
+        let (mut world, data) = fixture();
+        let mut target = unit(6, 74, 10.);
+        assert!(!covers(&world, &data, &target));
+        world.allies.get_mut(&1).unwrap().kind = SIEGED_TANK;
+        assert!(covers(&world, &data, &target));
+        for x in [1., 15.] {
+            target.x = x;
+            assert!(!covers(&world, &data, &target));
+        }
+        target.x = 10.;
+        target.cloak = 1;
+        assert!(!covers(&world, &data, &target));
+        target.cloak = 0;
+        world.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability: UNSIEGE,
+            ..Order::default()
+        });
+        assert!(!covers(&world, &data, &target));
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        world.dead_units.push(1);
+        assert!(!covers(&world, &data, &target));
     }
 
     #[test]

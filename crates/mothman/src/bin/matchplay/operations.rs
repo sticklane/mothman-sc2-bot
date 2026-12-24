@@ -615,10 +615,10 @@ impl Operations {
                     map,
                     data,
                     &self.retreat,
-                    origin,
-                    goal,
+                    (origin, goal),
                     &visible,
                     &mut force,
+                    |enemy| super::siege_mode::covers(world, data, enemy),
                 ));
             }
             self.diversion
