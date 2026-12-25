@@ -134,7 +134,7 @@ def differences(c, other):
     ]
 
 
-def distance(t, c, u, other):
+def distance(t, c, u, other, *, wider=False):
     # Evaluate each side independently. Missing position samples give no
     # evidence for either an empty base or a one-unit force.
     dt = abs(t - u)
@@ -158,24 +158,30 @@ def distance(t, c, u, other):
             + 2 * len(differences(c, other))
             + stock_distance(c["stock"], other["stock"]) / 2
         )
-    if dt > (2 if min(t, u) < 8 * WINDOW else 8) * WINDOW:
+    limit = 12 if wider else 8
+    if dt > (2 if min(t, u) < 8 * WINDOW else limit) * WINDOW:
         return
-    cost = dt / (4 * WINDOW) + (c["site"] != other["site"])
-    cost += abs(c["hit"] - other["hit"])
+    if bool(c["static"]) != bool(other["static"]):
+        return
+    if wider and abs(c["hit"] - other["hit"]) > 1:
+        return
+    cost = dt / ((6 if wider else 4) * WINDOW)
     cost += abs(len(c["front"]) - len(other["front"])) / 4
     for left, right in zip(c["sample"], other["sample"], strict=True):
         small, large = sorted((sum(left.values()), sum(right.values())))
         if small:
             shared = sum(min(count, right.get(name, 0)) for name, count in left.items())
-            if not shared or large > 2 * small:
+            if not shared or large > (3 if wider else 2) * small:
                 return
             cost += 1 - shared / large
         elif large:
-            if large > 3:
+            if large > (6 if wider else 3):
                 return
             cost += 1
-    if bool(c["static"]) != bool(other["static"]):
-        return
+    if wider:
+        cost += len(differences(c, other)) / 2
+        return cost if cost <= 5 else None
+    cost += (c["site"] != other["site"]) + abs(c["hit"] - other["hit"])
     cost += len(set(c["static"]) ^ set(other["static"]))
     cost += bool(c.get("recentContact")) != bool(other.get("recentContact"))
     cost += (
@@ -186,6 +192,43 @@ def distance(t, c, u, other):
         / 4
     )
     return cost if cost <= 4 else None
+
+
+def state_key(match, tick, c):
+    """After the opening, compare economies that have converged."""
+    return (match, tick, c["ready"], c["bases"])
+
+
+def state_distance(t, c, u, other):
+    if min(t, u) < 6 * WINDOW:
+        return
+    # Do not cross a proxy or all-in commitment during the opening response.
+    for a, b in zip(c["opening"], other["opening"], strict=True):
+        if a == b:
+            continue
+        if min(t, u) < 12 * WINDOW and any(
+            name.startswith(("Forward ", "Multiple "))
+            or name in {"Pool by 0:30", "Forge first", "Unknown"}
+            for name in (a, b)
+        ):
+            return
+    d = distance(t, c, u, other)
+    if d is None:
+        return
+    # A different opening label needs supporting evidence from current buildings.
+    if stock_distance(c["stock"], other["stock"]) > (
+        4 if min(t, u) < 12 * WINDOW else 8
+    ):
+        return
+    return d
+
+
+def worker_killers(role, outcome):
+    """Describe the following exchange only after selecting peers."""
+    if role not in ("defend", "raid") or not outcome.get("workerHits"):
+        return {}
+    hits = outcome["workerHits"][int(role == "raid")]
+    return dict(Counter(name for _, name in hits).most_common())
 
 
 def measure(role, y):
@@ -221,6 +264,7 @@ def estimate(role, values, prior):
 class Comparisons:
     def __init__(self):
         self.rows = defaultdict(list)
+        self.states = defaultdict(list)
         self.timeline = defaultdict(list)
         self.totals = defaultdict(Counter)
         self.counts = defaultdict(Counter)
@@ -232,26 +276,35 @@ class Comparisons:
             if k:
                 if k[1] == "economy":
                     self.timeline[match, tick].append(
-                        (sha, ctx["stock"], {s[0] for s in outcome["starts"]})
+                        (
+                            sha,
+                            ctx["stock"],
+                            {s[0] for s in outcome["starts"]},
+                            game["build"],
+                        )
                     )
                 bucket = prior_key(match, tick, ctx)
                 self.totals[bucket][sha] += label(k[1], measure(k[1], outcome))
                 self.counts[bucket][sha] += 1
-                self.rows[k].append(
-                    (sha, side, tick, game.get("year"), game["build"], ctx, outcome)
-                )
+                row = (sha, side, tick, game.get("year"), game["build"], ctx, outcome)
+                self.rows[k].append(row)
+                if k[1] == "economy" and tick >= 6 * WINDOW:
+                    self.states[state_key(match, tick, ctx)].append(row)
 
-    def construction(self, sha, match, tick, stock, nearest):
+    def construction(self, sha, match, tick, stock, nearest, build):
         """Blend local play with the same-clock frequency by current structure count."""
         group = [r for r in self.timeline[match, tick] if r[0] != sha]
         if len(nearest) < 3 or len({r[0] for r in group}) < 3:
             return None
+        same_build = [r for r in group if r[3] == build]
+        if len({r[0] for r in same_build}) >= 3:
+            group = same_build
         nearby = Counter(
             name
             for _, row in nearest[:24]
             for name in {s[0] for s in row[-1]["starts"]}
         )
-        baseline = Counter(name for _, _, starts in group for name in starts)
+        baseline = Counter(name for _, _, starts, _ in group for name in starts)
         probabilities = {}
         for name in sorted(baseline.keys() | nearby.keys()):
             # Use all races' own production history. Distinguish, for example,
@@ -260,7 +313,7 @@ class Comparisons:
             pending = bool(stock.get("pending " + name))
             same = [
                 name in starts
-                for _, other, starts in group
+                for _, other, starts, _ in group
                 if min(2, other.get(name, 0)) == started
                 and bool(other.get("pending " + name)) == pending
             ]
@@ -270,41 +323,77 @@ class Comparisons:
             )
         return probabilities
 
-    def find(self, sha, match, tick, ctx):
+    def find(self, sha, match, tick, ctx, build=None):
         k = key(match, tick, ctx)
         if k is None:
             return
+        economy = ctx["role"] == "economy"
         choices = {}
-        for row in self.rows.get(k, ()):
-            ref, side, u, year, build, other, _ = row
-            if ref == sha:
-                continue
-            cost = distance(tick, ctx, u, other)
-            if cost is None:
-                continue
-            rank = (cost, -(year or 0), ref, side, u)
-            if ref not in choices or rank < choices[ref][0]:
-                choices[ref] = (rank, row)
+
+        def consider(rows, wider=False):
+            for row in rows:
+                ref, side, u, year, patch, other, _ = row
+                if ref == sha:
+                    continue
+                if economy and wider:
+                    cost = state_distance(tick, ctx, u, other)
+                else:
+                    cost = distance(tick, ctx, u, other, wider=wider)
+                if cost is None:
+                    continue
+                # Keep timing on the same build where possible. Contact identity
+                # matters more than the patch for an individual fight.
+                cross = build is not None and patch != build
+                rank = (
+                    wider,
+                    economy and cross,
+                    cost,
+                    cross,
+                    -(year or 0),
+                    ref,
+                    side,
+                    u,
+                )
+                if ref not in choices or rank < choices[ref][0]:
+                    choices[ref] = (rank, row)
+
+        consider(self.rows.get(k, ()))
+        close = len(choices)
+        if close < 3:
+            if economy and tick >= 6 * WINDOW:
+                for offset in range(-2, 3):
+                    state = state_key(match, tick + offset * WINDOW, ctx)
+                    consider(self.states.get(state, ()), wider=True)
+            elif not economy:
+                consider(self.rows.get(k, ()), wider=True)
         if not choices:
             return
         nearest = sorted(choices.values())
+        if economy and build is not None:
+            same_build = [pair for pair in nearest if pair[1][4] == build]
+            if len(same_build) >= 3:
+                nearest = same_build
+                close = sum(not rank[0] for rank, _ in nearest)
         refs = []
-        for rank, (ref, side, u, year, build, other, y) in nearest[:8]:
+        for rank, (ref, side, u, year, patch, other, y) in nearest[:8]:
             refs.append(
                 {
                     "sha": ref,
                     "side": side,
                     "tick": u,
                     "year": year,
-                    "build": build,
+                    "build": patch,
                     "value": measure(ctx["role"], y),
+                    "worker_killers": worker_killers(ctx["role"], y),
                     "changes": differences(ctx, other),
                     "parallel": other["parallel"],
                     "site": other["site"],
                     "opening": other.get("opening"),
                     "starts": sorted({b[0] for b in y.get("starts", [])}),
                     "sample": other.get("sample"),
-                    "distance": round(rank[0], 3),
+                    "distance": round(rank[2], 3),
+                    "wider": rank[0],
+                    "cross_build": build is not None and patch != build,
                 }
             )
         bucket = prior_key(match, tick, ctx)
@@ -313,7 +402,9 @@ class Comparisons:
         prior = (totals.total() - totals[sha]) / n if n else None
         values = [measure(ctx["role"], row[-1]) for _, row in nearest[:24]]
         return {
-            "construction": self.construction(sha, match, tick, ctx["stock"], nearest)
+            "construction": self.construction(
+                sha, match, tick, ctx["stock"], nearest, build
+            )
             if ctx["role"] == "economy"
             else {},
             "prior": prior,
@@ -327,6 +418,9 @@ class Comparisons:
             ).most_common(4),
             "median": median(r["value"] for r in refs) if len(refs) >= 3 else None,
             "available": len(nearest),
+            "close": close,
+            "cross_build": build is not None
+            and any(row[4] != build for _, row in nearest[:24]),
             "values": values,
             "peers": refs,
         }

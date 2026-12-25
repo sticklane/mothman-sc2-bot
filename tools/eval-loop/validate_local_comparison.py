@@ -20,6 +20,17 @@ def construction_error(counts, n, actual):
     )
 
 
+def construction_summary(rows):
+    if rows:
+        return {
+            "games": len({r[0] for r in rows}),
+            "windows": len(rows),
+            "matchup_time": mean(r[1] for r in rows),
+            "local": mean(r[2] for r in rows),
+            "conditional": mean(r[3] for r in rows),
+        }
+
+
 def validate(play, exclude_patch=False):
     path = play / "decisions/decisions.sqlite"
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -27,7 +38,7 @@ def validate(play, exclude_patch=False):
             where source='pro' and split in ('train','validation') and error='' order by sha""").fetchall()
     train = {sha for sha, _, split in games if split == "train"}
     errors = defaultdict(list)
-    starts = []
+    starts = defaultdict(list)
     builds = (
         {sha: load(play, sha)["build"] for sha, _, _ in games} if exclude_patch else {}
     )
@@ -59,7 +70,7 @@ def validate(play, exclude_patch=False):
                     game["bases"][str(side)][0] + "v" + game["bases"][str(3 - side)][0]
                 )
                 role = ctx["role"]
-                result = model.find(sha, match, tick, ctx)
+                result = model.find(sha, match, tick, ctx, game["build"])
                 if not result or result["median"] is None:
                     continue
                 assert all(r["sha"] in train for r in result["peers"])
@@ -68,7 +79,7 @@ def validate(play, exclude_patch=False):
                     closest = Counter(
                         name for peer in result["peers"] for name in peer["starts"]
                     )
-                    starts.append(
+                    starts[result["close"] < 3].append(
                         (
                             sha,
                             construction_error(
@@ -90,7 +101,7 @@ def validate(play, exclude_patch=False):
                 larger = [label(role, value) for value in result["values"]]
                 pooled = result["estimate"]
                 power = 1 if role == "economy" else 2
-                errors[role, result["basis"]].append(
+                errors[role, result["basis"], result["close"] < 3].append(
                     (
                         sha,
                         abs(actual - broad) ** power,
@@ -101,21 +112,20 @@ def validate(play, exclude_patch=False):
                 )
     return {
         "exclude_patch": exclude_patch,
-        "construction": {
-            "games": len({r[0] for r in starts}),
-            "windows": len(starts),
-            "matchup_time": mean(r[1] for r in starts),
-            "local": mean(r[2] for r in starts),
-            "conditional": mean(r[3] for r in starts),
-        }
-        if starts
-        else None,
+        "construction": construction_summary(
+            [r for group in starts.values() for r in group]
+        ),
+        "construction_by_support": [
+            {"wider": wider, **construction_summary(rows)}
+            for wider, rows in sorted(starts.items())
+        ],
         "train": len(train),
         "validation": len(games) - len(train),
         "results": [
             {
                 "role": role,
                 "basis": basis,
+                "wider": wider,
                 "windows": len(v),
                 "games": len({r[0] for r in v}),
                 "metric": "worker MAE" if role == "economy" else "Brier",
@@ -124,7 +134,7 @@ def validate(play, exclude_patch=False):
                 "larger": mean(r[3] for r in v),
                 "pooled": mean(r[4] for r in v),
             }
-            for (role, basis), v in sorted(errors.items())
+            for (role, basis, wider), v in sorted(errors.items())
         ],
     }
 

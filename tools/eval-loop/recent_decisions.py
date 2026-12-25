@@ -253,7 +253,9 @@ def compare(g, refs, builds, local):
         ctx = json.loads(r["context"])
         role = r["role"]
         if r["complete"] and role != "loss":
-            r["local"] = local.find(g["sha"], g["matchup"], r["tick"], ctx)
+            r["local"] = local.find(
+                g["sha"], g["matchup"], r["tick"], ctx, g["baseBuild"]
+            )
             peers = refs.choose(r)
             r["grade"] = grade(role, r["threat"], r["outcome"], peers, g["baseBuild"])
             detail = shape(g["matchup"], r["tick"], ctx)

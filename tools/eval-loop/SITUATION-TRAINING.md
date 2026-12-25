@@ -4858,6 +4858,36 @@ static defense, repeated visits and observed forces affect the selection.
 Inspect the differences and actual samples before turning an example into
 a drill. A loss of more units can still be a good trade in resources.
 
+When fewer than three games match, the report tries a wider search.
+Use the evidence filter to isolate those cases. The "close" count is
+the number of games found before widening. "Wider" labels the added
+examples. Strict grades and the separate structural study stay unchanged.
+
+For combat, keep the same first interaction, direction and base status.
+Allow the usual twofold force difference to reach threefold and a
+missing position report opposite up to six observed units. The clock can
+drift by six minutes after minute four. Before then it can drift by one.
+Reject disjoint sampled forces, a change in static defense presence or
+large combined differences. Check the units that killed workers in the
+next 30 seconds on both sides of the comparison. An initial sighting
+can be a scout ahead of a different force. The different worker killers
+filter requires known killers in both this game and the displayed pro
+examples, with no unit type in common. It flags diverging outcomes for
+review. It cannot tell whether the original decisions were equivalent.
+Never use later kills to choose
+a reference or assume the same follow-up.
+
+For economy, use the original search through the first three minutes.
+After that, compare different openings only with matching ready and
+started base counts, similar recent worker production and the same flags
+for worker loss and home pressure. Compare current and pending structures.
+Keep proxies, fast pools, multiple early production buildings, unknown
+openings and Forge first separate until six minutes. If three selected
+economy games share the query build, use only those games. Apply the same
+minimum to prefer that build for the clock baseline independently.
+"Includes other game builds" refers to the selected local examples.
+A build identifier is a proxy for patch compatibility.
+
 For construction, inspect the actual and predicted starts side by side.
 Use only the portion of each opening observed by the decision tick, up to
 three minutes. Match ready bases, pressure, worker losses and production,
@@ -4875,7 +4905,9 @@ python3 -B tools/eval-loop/validate_local_comparison.py \
 
 The reference pool contains only training games. With the flag, each
 validation game also excludes every reference from its own game build.
-Compare errors on identical windows. Lower is better. Combat uses Brier
+Compare errors on identical windows. Check rows with wider set to true
+and construction_by_support separately. A stronger overall average can
+hide weak predictions on newly covered cases. Lower is better. Combat uses Brier
 scores for any subsequent worker damage or a negative net unit count in a
 field fight. Worker production uses mean absolute error. The broad reference
 is the same matchup, role, site and two-minute phase. The report compares
