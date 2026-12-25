@@ -239,6 +239,8 @@ pub(super) struct Order {
     pub ability: u32,
     #[prost(oneof = "Target", tags = "2, 3")]
     pub target: Option<Target>,
+    #[prost(float, tag = "4")]
+    pub progress: f32,
 }
 
 #[derive(prost::Oneof)]

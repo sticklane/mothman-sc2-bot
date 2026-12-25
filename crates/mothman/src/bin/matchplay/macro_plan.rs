@@ -43,13 +43,14 @@ pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool
 
 // Base progress and local danger must agree before either forecasting
 // supply or training Probes for a new mineral line.
-fn pending_nexus(
+fn pending_base(
     world: &World,
+    base_kind: u32,
     data: &UnitData,
     check: impl Fn(f32, &mothman::world::UnitType, bool) -> bool,
 ) -> bool {
     world.allies.values().any(|u| {
-        if u.kind != 59
+        if u.kind != base_kind
             || u.flying
             || u.hallucination
             || u.health <= 0.
@@ -75,7 +76,7 @@ pub(super) fn probe_due(world: &World, data: &UnitData) -> bool {
     let Some(probe) = data.units.get(&84) else {
         return false;
     };
-    pending_nexus(world, data, |progress, nexus, threatened| {
+    pending_base(world, 59, data, |progress, nexus, threatened| {
         let remaining = (1. - progress) * nexus.build_loops;
         !threatened && remaining > 0. && remaining <= probe.build_loops
     })
@@ -84,12 +85,25 @@ pub(super) fn probe_due(world: &World, data: &UnitData) -> bool {
 // A finishing expansion may remove the reason for a Pylon purchase.
 // Never credit it to the ledger before the SC2 supply cap changes.
 fn incoming_supply(world: &World, data: &UnitData, demand: u32) -> bool {
-    pending_nexus(world, data, |progress, kind, threatened| {
+    pending_base(world, 59, data, |progress, kind, threatened| {
         defer_supply(
             progress >= 0.95,
             kind.food_provided.is_finite() && 2. * kind.food_provided >= demand as f32,
             threatened,
         )
+    })
+}
+
+// Compare supply from a safe expansion to the remaining shortage. Ignore
+// travel time and never spend the projected supply in the current frame.
+fn covers_shortfall(world: &World, data: &UnitData, base: u32, horizon: f32, missing: u32) -> bool {
+    pending_base(world, base, data, |progress, kind, threatened| {
+        let remaining = (1. - progress) * kind.build_loops;
+        !threatened
+            && remaining > 0.
+            && remaining <= horizon
+            && kind.food_provided.is_finite()
+            && 2. * kind.food_provided >= missing as f32
     })
 }
 
@@ -143,6 +157,24 @@ fn gas_goal(income: Income) -> u32 {
     } else {
         1
     }
+}
+
+// Count one future purchase only when the current train order will finish
+// before the provider. A consumed producer or a longer queue has no such slot.
+fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horizon: f32) -> bool {
+    let Some(unit) = world.allies.get(&tag.0) else {
+        return false;
+    };
+    let Some(product) = data.units.get(&kind) else {
+        return false;
+    };
+    matches!(unit.orders.as_slice(), [o] if o.ability == product.ability)
+        && data.units.get(&unit.kind).is_some_and(|ty| ty.structure)
+        && !unit.flying
+        && unit.progress >= 1.
+        && (0.0..=1.0).contains(&unit.order_progress)
+        && product.build_loops > 0.
+        && (1. - unit.order_progress) * product.build_loops <= horizon
 }
 
 impl Frame {
@@ -365,6 +397,73 @@ impl Frame {
         })
     }
 
+    // A second provider is useful only if production before it finishes can
+    // consume more than the first adds. Each producer gets one purchase.
+    fn supply_goal(&self, world: &World, data: &UnitData, bank: Resources, demand: u32) -> u32 {
+        if bank.supply_halves > demand {
+            return 0;
+        }
+        let Some(base) = &self.natural else {
+            return 1;
+        };
+        let capacity = self.supply.capacity();
+        if !self.supply.observed_pending()
+            || !self.supply.can_start(2)
+            || world.food_cap + capacity >= 200
+            || self.opening.is_some()
+            || self.rush.is_some()
+            || self.shelter
+            || self.worker_raid
+            || self.threatened
+            || base.completed_count() < 2
+            || bank.minerals
+                < base.price().minerals
+                    + self.supply.price().minerals
+                    + self.combat.price().minerals
+        {
+            return 1;
+        }
+        let Some(provider) = self.supply.open_slots().next() else {
+            return 1;
+        };
+        let Some(provider_data) = data.units.get(&self.supply.kind()) else {
+            return 1;
+        };
+        let horizon = provider_data.build_loops;
+        let mut claimed = std::collections::HashSet::from([provider.producer]);
+        let mut needed = 0;
+        for product in std::iter::once(&self.combat)
+            .chain(&self.advanced)
+            .chain(self.support.iter().map(|p| &p.unit))
+        {
+            let releasing = product
+                .occupied_producers()
+                .filter(|tag| ready_next(world, data, *tag, product.kind(), horizon));
+            for tag in product.open_slots().map(|s| s.producer).chain(releasing) {
+                if claimed.insert(tag) {
+                    needed += product.price().supply_halves;
+                }
+            }
+        }
+        let workers = self
+            .workers_wanted
+            .saturating_sub(self.workers.workers_including_orders());
+        let releasing = self
+            .workers
+            .occupied_producers()
+            .filter(|tag| ready_next(world, data, *tag, self.race.worker_type(), horizon));
+        let available = self
+            .workers
+            .open_slots()
+            .map(|s| s.producer)
+            .chain(releasing)
+            .filter(|tag| claimed.insert(*tag))
+            .count() as u32;
+        needed += workers.min(available) * self.workers.price().supply_halves;
+        let missing = needed.saturating_sub(bank.supply_halves + 2 * capacity);
+        1 + u32::from(missing > 0 && !covers_shortfall(world, data, base.kind(), horizon, missing))
+    }
+
     fn needs_more_gas(
         &self,
         bank: Resources,
@@ -466,10 +565,14 @@ impl Frame {
                 && (world.food_used >= book.overlord_supply || world.food_used >= world.food_cap);
             wave_due = opening.started < book.first_lings;
         }
+        let goal = if world.food_cap <= 15 {
+            u32::from(first_due)
+        } else {
+            self.supply_goal(world, data, bank, demand)
+        };
         if has_home
             && world.food_cap < 200
-            && !self.supply.observed_pending()
-            && (first_due || (world.food_cap > 15 && bank.supply_halves <= demand))
+            && self.supply.can_start(goal)
             && !(self.pair_supply
                 && !first_due
                 && self
@@ -511,7 +614,7 @@ impl Frame {
             if let Some(target) = target {
                 return Ok(self
                     .supply
-                    .reserve(ledger, target)
+                    .reserve_to(ledger, target, goal)
                     .map(PurchasePlan::Supply));
             }
             if !self.shelter {
@@ -849,6 +952,73 @@ mod tests {
     use mothman::world::Unit;
 
     #[test]
+    fn forecast_only_credits_a_building_finishing_its_last_train_order() {
+        use mothman::world::{Order, UnitType};
+        let mut data = UnitData::default();
+        data.units.insert(
+            62,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            73,
+            UnitType {
+                ability: 916,
+                build_loops: 600.,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        let tag = ProducerTag(1);
+        let order = Order {
+            ability: 916,
+            ..Default::default()
+        };
+        let building = Unit {
+            kind: 62,
+            tag: tag.0,
+            orders: vec![order.clone()],
+            progress: 1.,
+            order_progress: 0.5,
+            ..Default::default()
+        };
+        world.allies.insert(tag.0, building.clone());
+        assert!(ready_next(&world, &data, tag, 73, 300.));
+        assert!(!ready_next(&world, &data, tag, 73, 299.));
+        for unit in [
+            Unit {
+                orders: vec![order.clone(), order],
+                ..building.clone()
+            },
+            Unit {
+                orders: vec![Order::default()],
+                ..building.clone()
+            },
+            Unit {
+                order_progress: f32::NAN,
+                ..building.clone()
+            },
+            Unit {
+                flying: true,
+                ..building.clone()
+            },
+            Unit {
+                progress: 0.5,
+                ..building.clone()
+            },
+            Unit {
+                kind: 151,
+                ..building
+            },
+        ] {
+            world.allies.insert(tag.0, unit);
+            assert!(!ready_next(&world, &data, tag, 73, 300.));
+        }
+    }
+
+    #[test]
     fn scale_gas_only_after_staffing_and_when_facilities_need_it() {
         let mut i = mothman::local::income::observe(&World::default(), WorkerRace::Zerg);
         i.ready_bases = 2;
@@ -926,6 +1096,10 @@ mod tests {
         assert!(!probe_due(&w, &data));
         w.allies.get_mut(&1).unwrap().progress = 0.84;
         assert!(probe_due(&w, &data));
+        assert!(covers_shortfall(&w, &data, 59, 400., 30));
+        assert!(!covers_shortfall(&w, &data, 59, 400., 31));
+        assert!(!covers_shortfall(&w, &data, 59, 200., 30));
+        assert!(!covers_shortfall(&w, &data, 18, 400., 30));
         assert!(!incoming_supply(&w, &data, 4));
         w.allies.get_mut(&1).unwrap().progress = 0.98;
         assert!(incoming_supply(&w, &data, 4));
@@ -940,6 +1114,7 @@ mod tests {
             },
         );
         assert!(!incoming_supply(&w, &data, 4));
+        assert!(!covers_shortfall(&w, &data, 59, 400., 10));
         assert!(!probe_due(&w, &data));
         w.enemies.clear();
         for progress in [0.94, 1.] {

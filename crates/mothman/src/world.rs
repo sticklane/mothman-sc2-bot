@@ -85,6 +85,8 @@ pub struct Unit {
     pub vespene_contents: i32,
     pub assigned_harvesters: i32,
     pub ideal_harvesters: i32,
+    /// Fraction complete for the first queued order, when reported by SC2.
+    pub order_progress: f32,
     pub orders: Vec<Order>,
 }
 
@@ -394,6 +396,7 @@ impl Unit {
             vespene_contents: unit.vespene_contents,
             assigned_harvesters: unit.assigned_harvesters,
             ideal_harvesters: unit.ideal_harvesters,
+            order_progress: unit.orders.first().map_or(0., |o| o.progress),
             orders: unit
                 .orders
                 .into_iter()
@@ -711,6 +714,21 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_order_progress_is_separate_from_building_progress() {
+        // SC2 UnitOrder.progress is field four, fixed32.
+        let order = wire::Order::decode(&[0x25, 0, 0, 0, 0x3f][..]).unwrap();
+        let decoded = Unit::from_wire(wire::Unit {
+            progress: 1.,
+            pos: Some(wire::Point::default()),
+            orders: vec![order, wire::Order::default()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(decoded.progress, 1.);
+        assert_eq!(decoded.order_progress, 0.5);
+    }
 
     #[test]
     fn only_currently_visible_enemy_contacts_enter_the_world() {

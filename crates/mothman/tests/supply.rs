@@ -273,3 +273,67 @@ fn stale_slot_and_unaffordable_price_cannot_fund_a_provider() {
     let mut ledger = ResourceLedger::new(bank(99, 2), supply.open_slots(), [], []);
     assert!(supply.reserve(&mut ledger, SupplyTarget::Larva).is_none());
 }
+
+#[test]
+fn concurrent_supply_waits_for_distinct_foundations_and_uses_one_receipt() {
+    let data = UnitData {
+        units: [(60, provider(881, 100))].into(),
+    };
+    let foundation = Unit {
+        progress: 0.5,
+        ..unit(1, 60)
+    };
+    let mut observed = world([foundation, unit(2, 84), unit(3, 84)]);
+    let supply = SupplyProduction::observe(&observed, &data, WorkerRace::Protoss).unwrap();
+    let mut ledger = ResourceLedger::new(bank(200, 0), supply.open_slots(), [], []);
+    assert!(!supply.can_start(1));
+    assert!(supply.can_start(2));
+    supply
+        .reserve_to(&mut ledger, placement(2), 2)
+        .unwrap()
+        .commit(false);
+    supply
+        .reserve_to(&mut ledger, placement(2), 2)
+        .unwrap()
+        .commit(true);
+    assert!(supply.reserve_to(&mut ledger, placement(3), 2).is_none());
+    assert_eq!(ledger.available(), bank(100, 0));
+
+    observed.allies.get_mut(&2).unwrap().orders.push(order(881));
+    let walking = SupplyProduction::observe(&observed, &data, WorkerRace::Protoss).unwrap();
+    assert!(!walking.can_start(2));
+    observed.allies.get_mut(&2).unwrap().orders.clear();
+    observed.allies.insert(
+        4,
+        Unit {
+            progress: 0.2,
+            ..unit(4, 60)
+        },
+    );
+    let full = SupplyProduction::observe(&observed, &data, WorkerRace::Protoss).unwrap();
+    assert!(!full.can_start(2));
+}
+
+#[test]
+fn count_only_eggs_morphing_into_supply() {
+    let data = UnitData {
+        units: [(106, provider(1344, 100))].into(),
+    };
+    let mut seen = world([
+        Unit {
+            orders: vec![order(1344)],
+            ..unit(1, 103)
+        },
+        Unit {
+            orders: vec![order(1342)],
+            ..unit(2, 103)
+        },
+        unit(3, 151),
+    ]);
+    let supply = SupplyProduction::observe(&seen, &data, WorkerRace::Zerg).unwrap();
+    assert!(!supply.can_start(1));
+    assert!(supply.can_start(2));
+    seen.allies.get_mut(&2).unwrap().orders = vec![order(1344)];
+    let full = SupplyProduction::observe(&seen, &data, WorkerRace::Zerg).unwrap();
+    assert!(!full.can_start(2));
+}

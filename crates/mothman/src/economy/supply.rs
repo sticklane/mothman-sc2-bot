@@ -29,7 +29,8 @@ pub struct SupplyProduction {
     price: Resources,
     capacity: u32,
     producers: Vec<ProductionSlot>,
-    observed_pending: bool,
+    started: u32,
+    ordered: bool,
 }
 
 impl SupplyProduction {
@@ -52,7 +53,8 @@ impl SupplyProduction {
             supply_halves: units(f64::from(provider.food_required) * 2.0)?,
         };
         let mut producers = Vec::new();
-        let mut observed_pending = false;
+        let mut started = 0;
+        let mut ordered = false;
         for (&tag, unit) in &world.allies {
             if tag == 0
                 || unit.tag != tag
@@ -71,10 +73,11 @@ impl SupplyProduction {
                     .any(|order| order.ability == provider.ability)
             };
             if (unit.kind == kind && unit.progress < 0.999)
-                || ((unit.kind == producer_kind || (race == WorkerRace::Zerg && unit.kind == 103))
-                    && has_provider_order())
+                || (race == WorkerRace::Zerg && unit.kind == 103 && has_provider_order())
             {
-                observed_pending = true;
+                started += 1;
+            } else if unit.kind == producer_kind && has_provider_order() {
+                ordered = true;
             }
             if unit.kind != producer_kind
                 || unit.flying
@@ -103,7 +106,8 @@ impl SupplyProduction {
             price,
             capacity,
             producers,
-            observed_pending,
+            started,
+            ordered,
         })
     }
 
@@ -126,7 +130,13 @@ impl SupplyProduction {
     }
 
     pub fn observed_pending(&self) -> bool {
-        self.observed_pending
+        self.ordered || self.started > 0
+    }
+
+    /// A builder in transit can still be headed to the same placement.
+    /// Wait for a visible foundation or Egg before authorizing another.
+    pub fn can_start(&self, goal: u32) -> bool {
+        !self.ordered && self.started < goal
     }
 
     pub fn producer_tags(&self) -> impl Iterator<Item = ProducerTag> + '_ {
@@ -146,7 +156,17 @@ impl SupplyProduction {
         ledger: &'a mut ResourceLedger,
         target: SupplyTarget,
     ) -> Option<SupplyReservation<'a>> {
-        if self.observed_pending || ledger.first_supply_committed {
+        self.reserve_to(ledger, target, 1)
+    }
+
+    /// The plan sets a total in-progress goal. Each frame may commit only one.
+    pub fn reserve_to<'a>(
+        &self,
+        ledger: &'a mut ResourceLedger,
+        target: SupplyTarget,
+        goal: u32,
+    ) -> Option<SupplyReservation<'a>> {
+        if !self.can_start(goal) || ledger.first_supply_committed {
             return None;
         }
         let builder_slot;

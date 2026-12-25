@@ -29,7 +29,7 @@ impl WorkerRace {
         }
     }
 
-    fn worker_type(self) -> u32 {
+    pub fn worker_type(self) -> u32 {
         // SC2 UnitTypeId: Drone, SCV, Probe.
         match self {
             Self::Zerg => 104,
