@@ -4797,6 +4797,32 @@ matchup, profile, both openings and outcome. Internal games contribute both
 perspectives and are shown separately. The default view shows standard Rust
 against external opponents.
 
+Choose Building order in the Evidence menu to compare the start of each
+building in the first six minutes with up to eight different pro games.
+Matching uses the current start, matchup, base count, both openings so far,
+live and pending structures and up to four previous starts. Proxy, early pool,
+forge and multiple production openings stay separate. Allow two minutes of
+drift and prefer the same patch when three games qualify. A comparison can
+span patches without authorizing a timing grade.
+
+Each row shows up to three subsequent starts. Simultaneous starts form a
+single group. If at least two thirds of five or more examples agree on the
+next structure and its copy number, inspect whether we already had that
+many, started it later, or went three starts without it. Counts include live
+and unfinished structures at the comparison point. A difference is a drill
+candidate. Check the threat, supply and available resources before deciding
+that the other order was better.
+
+Run the following check against validation games with their entire patch
+excluded from the reference set. Compare exact next starts against other
+starts in the same matchup and half minute, then against the same building
+in that half minute. The check omits queries with no later recorded start.
+Windows within a game can overlap.
+
+```bash
+python3 -B tools/eval-loop/validate_build_paths.py "$RUNTIME/play"
+```
+
 Every contact uses decision_mining.extract and the decision_pairs matcher.
 The JSON retains pro IDs, sides, ticks, samples and outcomes. Use the report
 to find the first large loss at a base, inspect both players a minute before,

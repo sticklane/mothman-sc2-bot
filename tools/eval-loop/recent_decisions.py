@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from statistics import median
 
+from build_paths import BuildPaths, difference, steps
 from decision_mining import extract
 from decision_pairs import References, contact_history, distance, grade, signature
 from local_comparison import Comparisons, inventory, opening_at, worker_intervals
@@ -145,6 +146,7 @@ def read_game(task):
             matchup=profile(game, side)["match"],
             end=game["end"],
             openings=openings(game, side),
+            paths=list(steps(game, side)),
             windows=[],
         )
         sites = gases(game, side)
@@ -213,13 +215,15 @@ def library(play):
         )
     keys = {p[1]: p[-2]["year"] for rows in refs.index.values() for p in rows}
     local = Comparisons()
+    paths = BuildPaths()
     builds = {}
     for key in sorted(keys):
         game = load(play, key)
+        paths.add(key, game)
         local.add(key, dict(game, year=keys[key]))
         for side in (1, 2):
             builds[key, side] = openings(game, side), gases(game, side)
-    return refs, builds, local
+    return refs, builds, local, paths
 
 
 def structural(refs, builds, g, row, ctx):
@@ -248,8 +252,15 @@ def structural(refs, builds, g, row, ctx):
         }
 
 
-def compare(g, refs, builds, local):
+def compare(g, refs, builds, local, paths):
+    by_time = defaultdict(list)
+    for step in g.pop("paths"):
+        step["peers"] = paths.find(g["sha"], g["matchup"], g["baseBuild"], step)
+        step["difference"] = difference(step, step["peers"])
+        by_time[step["tick"] // WINDOW].append(step)
     for r in g["windows"]:
+        if r["role"] == "economy" and r["tick"] // WINDOW in by_time:
+            r["paths"] = by_time[r["tick"] // WINDOW]
         ctx = json.loads(r["context"])
         role = r["role"]
         if r["complete"] and role != "loss":
@@ -334,13 +345,13 @@ def main():
     tasks = [(args.replays / f"{i}.SC2Replay", entries) for i, entries in games.items()]
     with ProcessPoolExecutor(args.jobs) as pool:
         views = [g for group in pool.map(read_game, tasks) for g in group]
-    refs, builds, local = library(args.play)
+    refs, builds, local, paths = library(args.play)
     data = {
         "at": snapshot["at"],
         "baseline": snapshot["baseline"],
         "pro_games": len(builds) // 2,
         "failed_starts": failures,
-        "games": [compare(g, refs, builds, local) for g in views],
+        "games": [compare(g, refs, builds, local, paths) for g in views],
     }
     save(args.output, encode(data))
     if args.html:
