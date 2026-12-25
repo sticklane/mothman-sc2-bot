@@ -89,6 +89,8 @@ def trial(rpc, args, units, guard, restart):
     tags = set(ours + theirs)
     prefix = hashlib.sha256(repr(state(obs)).encode()).hexdigest()
     deaths, frames, checks = {}, {}, {}
+    start_tick = obs.game_loop
+    warmup = getattr(args, "warmup", 0)
     for n in range(0, END + STEP, STEP):
         if n:
             obs = observe(rpc, n + 2 * STEP)
@@ -102,12 +104,15 @@ def trial(rpc, args, units, guard, restart):
         live = [t for t in ours if t in frames[n] and t not in deaths]
         if not live or n == END:
             continue
+        guard.skip_duplicates = n >= warmup and guard.omit_at in ("all", obs.game_loop)
         guard(rpc, obs, live)
         foe = visible_opponents(obs, frames[n], theirs)
         if foe and any(u.tag in live and not u.is_flying for u in obs.raw_data.units):
             send(rpc, [(foe, 23, tuple(args.press))])
     return {
         "prefix": prefix,
+        "start_tick": start_tick,
+        "warmup": warmup,
         "checks": checks,
         "commands": guard.log,
         "deaths": deaths,
@@ -117,17 +122,42 @@ def trial(rpc, args, units, guard, restart):
     }
 
 
+def first_repeat(control):
+    """Use the accepted baseline inputs and the pre-command observation only."""
+    for tick, commands in control["commands"]:
+        if tick - control["start_tick"] < control.get("warmup", 0):
+            continue
+        frame = control["frames"][tick - control["start_tick"]]
+        for c in commands:
+            if c["ability"] not in (23, 3674) or not c["target"] or c["queued"]:
+                continue
+            matches = [frame[tag][4] == c["target"] for tag in c["units"]]
+            if any(matches) and not all(matches):
+                return tick
+    return None
+
+
 def run(rpc, args, units, folder):
     hold_only = getattr(args, "hold_only", False)
     policies = {"hold": args.before}
-    if not hold_only:
+    recipients = getattr(args, "recipients", False)
+    if recipients:
+        policies.update(first=args.before, all=args.before)
+    elif not hold_only:
         policies["intercept"] = args.before
     if args.after:
         policies["candidate"] = args.after
     trials = {}
     for arm in (*policies, *reversed(policies)):
         guard = ScheduledGuards(policies[arm].resolve(), folder, args.caps)
-        guard.intercept_banelings = not hold_only and arm != "hold"
+        guard.intercept_banelings = arm == "intercept" or (
+            arm == "candidate" and not hold_only
+        )
+        guard.omit_at = (
+            first_repeat(trials["hold"])
+            if arm == "first"
+            else ("all" if arm == "all" else None)
+        )
         try:
             result = trial(rpc, args, units, guard, bool(trials))
         finally:
@@ -145,6 +175,20 @@ if __name__ == "__main__":
         p.add_argument(name, type=Path)
     p.add_argument("--after", type=Path)
     p.add_argument(
+        "--warmup",
+        type=int,
+        default=0,
+        help="keep Hold for this many loops before testing recipient changes",
+    )
+    p.add_argument(
+        "--seed", type=int, help="override the captured seed for all restarts"
+    )
+    p.add_argument(
+        "--recipients",
+        action="store_true",
+        help="omit active attackers on the first overlapping step or throughout the fight",
+    )
+    p.add_argument(
         "--hold-only",
         action="store_true",
         help="compare default scheduling without experimental interception",
@@ -158,10 +202,20 @@ if __name__ == "__main__":
         or min(args.caps) <= 0
     ):
         p.error("need finite geometry and positive command limits")
+    if args.warmup and (
+        not args.recipients or not 0 < args.warmup < END or args.warmup % STEP
+    ):
+        p.error("warmup requires a recipient test and a valid observation step")
+    if args.recipients and (args.after or args.hold_only):
+        p.error("--recipients uses a single dispatcher without other trial policies")
     if args.hold_only and not args.after:
         p.error("--hold-only requires --after")
     row, units = formation(args.arena)
-    args.race, args.map, args.seed = row["race"], MAP, row["duel_seed"]
+    args.race, args.map = row["race"], MAP
+    if args.seed is None:
+        args.seed = row["duel_seed"]
+    if not 0 < args.seed < 2**32:
+        p.error("expected a positive 32-bit seed")
     files = [args.arena, args.before, args.home / "Maps" / MAP]
     if args.after:
         files.append(args.after)
@@ -180,6 +234,7 @@ if __name__ == "__main__":
                 "build": BUILD,
                 "scenario": row["id"],
                 "hold_only": args.hold_only,
+                "recipients": args.recipients,
                 "seed": args.seed,
                 "units": units,
                 "arena_sha256": hashes[0],

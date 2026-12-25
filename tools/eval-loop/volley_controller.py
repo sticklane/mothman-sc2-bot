@@ -50,6 +50,7 @@ class ScheduledGuards:
         self.folder = folder
         self.caps = caps
         self.intercept_banelings = False
+        self.skip_duplicates = False
         self.stack = ExitStack()
         self.runtime = None
         self.log = []
@@ -65,7 +66,11 @@ class ScheduledGuards:
             )
         tick = obs.game_loop
         commands = self.runtime.plan(
-            tick, tags, orders, intercept_banelings=self.intercept_banelings
+            tick,
+            tags,
+            orders,
+            intercept_banelings=self.intercept_banelings,
+            skip_duplicates=self.skip_duplicates,
         )
         if commands:
             request = sc.Request.FromString(self.runtime.request_bytes)

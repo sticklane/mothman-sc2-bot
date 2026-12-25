@@ -6330,3 +6330,73 @@ and orders that add any recipient, including partial regrouping. These are
 outcomes only. A group can repeat a target to bring more units into focus
 fire. A new recipient might already have that order from another selection.
 Check the observed order on each recipient before calling the input wasted.
+
+## Should a group reissue an attack to units already on target?
+
+Use the scheduled formation setup above with an Acropolis capture. Set
+`arena` to its arena.json and choose the enemy attack point for that
+formation. The example point below is the center of the initial defenders
+in the tank and Marine drill against Roaches and Zerglings. Both armies
+must be fully visible at the start. Run from the repository root.
+
+```bash
+home="$HOME/sc2-local-arena/sc2-host"
+out="$HOME/sc2-local-arena/eval-loop/runtime/checks/recipient-study"
+mkdir -p "$out"
+export CARGO_TARGET_DIR="$HOME/sc2-local-arena/eval-loop/runtime/cargo-shared"
+cargo build --release --locked --manifest-path crates/mothman/Cargo.toml --bin dispatch
+cp "$CARGO_TARGET_DIR/release/dispatch" "$out/dispatch"
+python3 -B tools/eval-loop/scheduled_formation.py "$home" "$arena" \
+  "$out/dispatch" "$out/tanks.json" --recipients --press 76.23125 87.90595703125 \
+  --seed 7101 --caps 540 260 900
+python3 -B tools/eval-loop/recipient_exchange.py "$out/results.json" "$out/tanks.json"
+```
+
+Change the seed, enemy offset or attack point one at a time. Give each run
+a distinct file. Pass all the resulting paths to recipient_exchange.py.
+The three policies run forward and in reverse. The harness requires exact
+repeats. Hold uses the normal controller. First applies the filter during
+the first step containing an overlapping target order. All applies it on
+every step. The filter leaves each existing attack in place and sends the
+order to the remaining recipients. This can preserve queued work too.
+All three use the same Rust dispatcher, scheduler caps and SC2 receipts.
+
+The comparison checks initial state, sampled positions, orders, health,
+cooldowns and earlier commands through the first intervention. It rejects
+unrelated command changes on that step. Inputs for training are confined
+to the features field. The omitted tags link to the trace for review.
+Group changes in health and shields, deaths, kills and cooldown rises are
+outcomes at 16 loops, 48 loops and the end of the fight. Net is enemy
+durability lost minus allied durability lost. A missing net means the
+evidence is incomplete. A cooldown rise estimates firing within the sample
+interval and does not prove damage. The first and all arms may diverge
+after the decision even when the next shot appears on the same sample.
+
+For a learning study, keep every seed and variant of a formation together.
+Score the first intervention separately from continuous filtering. The
+latter measures a whole policy and cannot label a single actor's choice.
+Count each fight once even when several recipients share the intervention.
+
+Use `--warmup 16` with `--recipients` to leave the first 16 loops unchanged
+in every arm. This allows observations before the choice. Neighbor positions
+and movement use the line to the target as the forward axis. Motion and
+durability changes refer to the previous four loops. Missing history stays
+unknown. The comparison does not use enemy order or cooldown fields.
+
+With at least two distinct source formations, run a small outcome baseline
+on the saved examples. It estimates the change in net durability from
+omitting repeats on the first overlapping step only.
+
+```bash
+python3 -B tools/eval-loop/recipient_value.py "$out/results.json" "$out/value.json"
+```
+
+The ridge regression leaves out one entire source capture at a time.
+Training, standardization and scoring weight each capture equally.
+Use one source capture per distinct formation. Avoid supplying copies or
+other captures of the same setup. Compare model_mae with zero_mae, the
+mean absolute error of predicting no difference. Lower is better.
+The two policy scores are average changes relative to Hold. Positive
+values favor the intervention. Compare them at every horizon. Missing
+outcomes are excluded and counted. A favorable average on a few families
+of fights needs more independent formations before use in play.

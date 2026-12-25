@@ -192,6 +192,9 @@ pub(crate) fn plan_orders(
         .filter(|_| directive == Directive::InterceptBanelings)
         .map(|m| &m.contacts);
     let mut intercepts = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+    // This drill varies recipients only. Retain the normal Hold targeting,
+    // movement and threat decisions before filtering individual orders.
+    let skip_duplicates = directive == Directive::SkipDuplicates;
     let cap_ranged = directive == Directive::RangedVolley;
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
@@ -203,7 +206,8 @@ pub(crate) fn plan_orders(
     let directive = if matches!(
         directive,
         Directive::BlinkAssault | Directive::InterceptBanelings
-    ) || cap_ranged
+    ) || skip_duplicates
+        || cap_ranged
         || bonus_fire
         || idle_attack_move
         || withdraw
@@ -516,7 +520,7 @@ pub(crate) fn plan_orders(
         }
         // Preserve queued work on actors already attacking the intended
         // target even when another member needs a new order.
-        if directive == Directive::SkipDuplicates {
+        if skip_duplicates {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
         }
         // Local drill only. Let idle guards acquire their own targets on

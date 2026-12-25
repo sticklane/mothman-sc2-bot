@@ -21,6 +21,8 @@ struct Step {
     orders: Vec<External>,
     #[serde(default)]
     intercept_banelings: bool,
+    #[serde(default)]
+    skip_duplicates: bool,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             tags,
             orders,
             intercept_banelings,
+            skip_duplicates,
         } = serde_json::from_str(&line)?;
         let world = World::decode(&fs::read(dir.join(format!("{tick}.pb")))?, 0)?;
         if world.tick != tick {
@@ -143,7 +146,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             camera: None,
             request_id: tick,
         };
-        let batch = if intercept_banelings {
+        let batch = if intercept_banelings && skip_duplicates {
+            return Err("only one trial directive is allowed".into());
+        } else if skip_duplicates {
+            runtime.step_with_directives(input, &[(1, Directive::SkipDuplicates)])?
+        } else if intercept_banelings {
             runtime.step_with_directives(input, &[(1, Directive::InterceptBanelings)])?
         } else {
             runtime.step(input)?
@@ -157,6 +164,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut reply = json!({ "request": request, "count": count });
         if intercept_banelings {
             reply["intercept_banelings"] = json!(true);
+        }
+        if skip_duplicates {
+            reply["skip_duplicates"] = json!(true);
         }
         emit(&mut out, reply)?;
         if count > 0 {
