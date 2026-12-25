@@ -1,8 +1,11 @@
 //! Leave a costly wall fight and look for builders on nearby resource lines.
 use super::*;
 use mothman::{
-    defense::in_reach, engagement::end_raid, local::building::starting_resource_lines,
+    defense::in_reach,
+    engagement::{can_break_ground_defense, end_raid},
+    local::building::starting_resource_lines,
     perception::worker,
+    transport::game::Sc2Race,
 };
 
 pub const RAIDERS: u32 = 10;
@@ -46,19 +49,28 @@ fn leaving(unit: &Unit, route: Route, tick: u32) -> bool {
             && o.target == 0 && o.point.is_some_and(|p| distance(p, route.post) <= ARRIVAL_RADIUS))
 }
 
-// An attack move can acquire a building and retain the original point
-// attack behind it. Never discard another kind of follow-up.
-fn building_attack(unit: &Unit, buildings: &[u64]) -> bool {
+// An acquired attack can retain either an attack-move or a move behind it.
+// Only accepted, unqueued army attacks authorize replacing that follow-up.
+fn building_attack(unit: &Unit, buildings: &[u64], orders: &retreat::Retreat) -> bool {
     let Some((order, tail)) = unit.orders.split_first() else {
         return false;
     };
     matches!(order.ability, ATTACK | 3674)
         && buildings.contains(&order.target)
         && (tail.is_empty()
-            || matches!(tail,[o] if matches!(o.ability,ATTACK | 3674) && o.point.is_some()))
+            || matches!(tail, [route] if route.point.is_some()
+            && matches!(route.ability, ATTACK | 3674 | 16 | 3794)
+            && orders.may_redirect(unit)))
 }
 
-fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: Point) -> Vec<u64> {
+fn stalled(
+    world: &World,
+    before: &World,
+    data: &UnitData,
+    army: &[u64],
+    site: Point,
+    orders: &retreat::Retreat,
+) -> Vec<u64> {
     let nearby = |u: &Unit| distance(xy(u), site) <= ASSEMBLY_RADIUS;
     let pack: Vec<_> = army
         .iter()
@@ -69,7 +81,6 @@ fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: P
         return Vec::new();
     }
     let mut buildings = Vec::new();
-    let mut complete = 0;
     for e in world.enemies.values().filter(|e| {
         nearby(e) && !e.flying && e.health > 0. && !e.hallucination && enemy_visible(world, e)
     }) {
@@ -82,18 +93,31 @@ fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: P
         }
         if structure {
             buildings.push(e.tag);
-            complete += usize::from(e.progress >= 1.);
         }
     }
     let traded = world
         .dead_units
         .iter()
         .any(|t| before.enemies.get(t).is_some_and(nearby));
-    if !end_raid(true, traded, complete >= 2, false) {
+    // A single armed site can hold a whole approach. Only give up on it
+    // if the group loses even with focus fire and a full enemy reload.
+    let mut complete = buildings
+        .iter()
+        .map(|tag| &world.enemies[tag])
+        .filter(|b| b.progress >= 1.);
+    let Some(gun) = complete.next() else {
+        return Vec::new();
+    };
+    let wall = complete.next().is_some();
+    let kind = &data.units[&gun.kind];
+    let armed = (kind.race != Sc2Race::Protoss as i32 || gun.powered)
+        && pack.iter().any(|u| in_reach(gun, kind, u));
+    let finish = !wall && armed && can_break_ground_defense(&pack, gun, data) != Some(false);
+    if !end_raid(true, traded, wall || armed, finish) {
         return Vec::new();
     }
     pack.into_iter()
-        .filter(|u| building_attack(u, &buildings))
+        .filter(|u| building_attack(u, &buildings, orders))
         .map(|u| u.tag)
         .collect()
 }
@@ -182,8 +206,10 @@ impl Diversion {
             attack_route(external, point, tags);
         }
     }
+}
 
-    pub fn assign(
+impl Operations {
+    pub fn divert(
         &mut self,
         (world, prior): (&World, Option<&World>),
         data: &UnitData,
@@ -192,8 +218,9 @@ impl Diversion {
         groups: &mut Vec<Group>,
         external: &mut Vec<Candidate>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let diversion = &mut self.diversion;
         let Some(before) = prior else {
-            self.lines = starting_resource_lines(world, data)
+            diversion.lines = starting_resource_lines(world, data)
                 .into_iter()
                 .filter(|p| {
                     map.pathable(p.0, p.1)
@@ -206,22 +233,25 @@ impl Diversion {
             return Ok(false);
         };
         let Some(army) = groups.iter_mut().find(|g| g.id == ARMY) else {
-            self.withdrawing.clear();
-            self.patrolling.clear();
+            diversion.withdrawing.clear();
+            diversion.patrolling.clear();
             return Ok(false);
         };
         // Only observed departures acquire a patrol. An unfunded proposal
         // cannot keep the unit out of the next attack.
-        self.withdrawing.retain(|tag, r| {
+        diversion.withdrawing.retain(|tag, r| {
             army.tags.contains(tag)
                 && world
                     .allies
                     .get(tag)
                     .is_some_and(|u| leaving(u, *r, world.tick))
         });
-        self.patrolling.retain(|tag, _| army.tags.contains(tag));
-        self.patrolling
-            .extend(self.withdrawing.iter().map(|(&t, &r)| (t, r)));
+        diversion
+            .patrolling
+            .retain(|tag, _| army.tags.contains(tag));
+        diversion
+            .patrolling
+            .extend(diversion.withdrawing.iter().map(|(&t, &r)| (t, r)));
         for dead in world
             .dead_units
             .iter()
@@ -232,15 +262,16 @@ impl Diversion {
             if !home(world).is_some_and(|base| distance(wall, base) > 2. * HOME_RADIUS) {
                 continue;
             }
-            let mut tags = stalled(world, before, data, &army.tags, wall);
+            let mut tags = stalled(world, before, data, &army.tags, wall, &self.retreat);
             tags.retain(|t| {
-                !self.withdrawing.contains_key(t) && !external.iter().any(|p| p.tags.contains(t))
+                !diversion.withdrawing.contains_key(t)
+                    && !external.iter().any(|p| p.tags.contains(t))
             });
             if tags.is_empty() {
                 continue;
             }
-            let paths = path_lengths(tags[0], &self.lines)?;
-            let Some(route) = patrol(wall, world.tick, &self.lines, &paths, |a, b| {
+            let paths = path_lengths(tags[0], &diversion.lines)?;
+            let Some(route) = patrol(wall, world.tick, &diversion.lines, &paths, |a, b| {
                 let start = (a.0.into(), a.1.into());
                 let end = (b.0.into(), b.1.into());
                 // A ridge can block a straight line while leaving a safe
@@ -254,7 +285,9 @@ impl Diversion {
                 continue;
             };
             let post = route.post;
-            self.withdrawing.extend(tags.iter().map(|&t| (t, route)));
+            diversion
+                .withdrawing
+                .extend(tags.iter().map(|&t| (t, route)));
             external.push(Candidate {
                 source: RAIDERS,
                 intent: Intent::Escape,
@@ -268,16 +301,16 @@ impl Diversion {
                 events: NonZeroU32::MIN,
             });
         }
-        if self.withdrawing.is_empty() {
+        if diversion.withdrawing.is_empty() {
             return Ok(false);
         }
-        army.tags.retain(|t| !self.withdrawing.contains_key(t));
+        army.tags.retain(|t| !diversion.withdrawing.contains_key(t));
         let value = army.value;
         groups.retain(|g| !g.tags.is_empty());
         groups.push(Group {
             id: RAIDERS,
             value,
-            tags: self.withdrawing.keys().copied().collect(),
+            tags: diversion.withdrawing.keys().copied().collect(),
         });
         Ok(true)
     }
@@ -338,7 +371,8 @@ mod tests {
     fn preserve_an_open_fight_a_breach_or_local_support() {
         let (mut w, data) = fight();
         let before = w.clone();
-        let choices = |w: &World| stalled(w, &before, &data, &[1, 2], WALL);
+        let history = retreat::Retreat::default();
+        let choices = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history);
         assert_eq!(choices(&w), [1]);
         w.allies.insert(2, unit(2, 110, 47.));
         assert!(choices(&w).is_empty());
@@ -360,7 +394,9 @@ mod tests {
         let mut before = w.clone();
         before.enemies.insert(6, unit(6, 48, 51.));
         w.dead_units.push(6);
-        assert!(stalled(&w, &before, &data, &[1], WALL).is_empty());
+        let mut history = retreat::Retreat::default();
+        history.record(1, true);
+        assert!(stalled(&w, &before, &data, &[1], WALL, &history).is_empty());
         before.enemies.get_mut(&6).unwrap().x = 11.;
         let orders = &mut w.allies.get_mut(&1).unwrap().orders;
         orders.push(Order {
@@ -368,9 +404,88 @@ mod tests {
             point: Some(WALL),
             ..Default::default()
         });
-        assert_eq!(stalled(&w, &before, &data, &[1], WALL), [1]);
+        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history), [1]);
         w.allies.get_mut(&1).unwrap().orders[1].ability = 16;
-        assert!(stalled(&w, &before, &data, &[1], WALL).is_empty());
+        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history), [1]);
+        history.record(1, false);
+        assert!(stalled(&w, &before, &data, &[1], WALL, &history).is_empty());
+    }
+
+    #[test]
+    fn reassess_a_lone_ground_weapon_with_the_surviving_pack() {
+        use mothman::world::Weapon;
+        let (mut w, mut data) = fight();
+        w.enemies.remove(&4);
+        let weapon = |damage, range| Weapon {
+            target_type: 1,
+            damage,
+            range,
+            speed: 1.,
+            attacks: 1,
+            ..Default::default()
+        };
+        data.units
+            .get_mut(&105)
+            .unwrap()
+            .weapons
+            .push(weapon(4., 1.));
+        let gun = data.units.get_mut(&19).unwrap();
+        gun.ground_range = 6.;
+        gun.weapons.push(weapon(8., 6.));
+        let before = w.clone();
+        let history = retreat::Retreat::default();
+        let choices =
+            |w: &World, data: &UnitData| stalled(w, &before, data, &[1, 2], WALL, &history);
+        assert_eq!(choices(&w, &data), [1]);
+        w.enemies.get_mut(&3).unwrap().health = 24.;
+        assert!(choices(&w, &data).is_empty(), "within one enemy reload");
+        w.enemies.get_mut(&3).unwrap().health = 25.;
+        assert_eq!(choices(&w, &data), [1]);
+        w.enemies.get_mut(&3).unwrap().health = 40.;
+        w.allies.insert(2, unit(2, 105, 51.));
+        assert!(choices(&w, &data).is_empty(), "support can finish");
+        w.allies.remove(&2);
+        w.enemies.get_mut(&3).unwrap().x = 57.;
+        assert!(choices(&w, &data).is_empty(), "outside gun range");
+        w.enemies.get_mut(&3).unwrap().x = 51.;
+        data.units.get_mut(&19).unwrap().race = Sc2Race::Protoss as i32;
+        assert!(choices(&w, &data).is_empty(), "unpowered");
+        w.enemies.get_mut(&3).unwrap().powered = true;
+        assert_eq!(choices(&w, &data), [1]);
+        data.units.get_mut(&19).unwrap().weapons.clear();
+        assert!(choices(&w, &data).is_empty(), "missing weapon evidence");
+    }
+
+    #[test]
+    fn sc2_return_move_and_player_append_have_different_authority() {
+        let (mut w, _) = fight();
+        let actor = w.allies.get_mut(&1).unwrap();
+        actor.orders.push(Order {
+            ability: 16,
+            point: Some(WALL),
+            ..Default::default()
+        });
+        let mut ops = Operations::default();
+        let command = |ability, queue| Action::UnitCommand {
+            ability,
+            queue,
+            tags: vec![1],
+            target: Target::Point {
+                x: WALL.0,
+                y: WALL.1,
+            },
+        };
+        for ability in [16, ATTACK] {
+            actor.orders[1].ability = ability;
+            let can_leave = |ops: &Operations| building_attack(actor, &[3], &ops.retreat);
+            assert!(!can_leave(&ops));
+            ops.record(&command(ATTACK, false), true);
+            assert!(can_leave(&ops));
+            ops.record(&command(ability, true), true);
+            assert!(!can_leave(&ops));
+            ops.record(&command(ATTACK, false), false);
+            assert!(!can_leave(&ops));
+        }
     }
 
     #[test]

@@ -69,6 +69,12 @@ fn main() {
         println!("\nexit{i} : released {prior} {selected} {funded} {ok} ≡ {result}");
         println!("unfolding released\nexit{i} = refl");
     }
+    for i in 0..16 {
+        let (lost, killed, defended, finish) = (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result = mothman::engagement::end_raid(lost, killed, defended, finish);
+        println!("\nraidCase{i} : endRaid {lost} {killed} {defended} {finish} ≡ {result}");
+        println!("unfolding endRaid\nraidCase{i} = refl");
+    }
     use mothman::economy::{SupplyEvent as Event, SupplyPhase as Phase};
     let label = |phase| match phase {
         Phase::Planned => "planned",

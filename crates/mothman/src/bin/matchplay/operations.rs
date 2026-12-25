@@ -93,7 +93,7 @@ pub struct Operations {
     visited: Vec<Point>,
     resource_lines: Vec<Point>,
     retreat: retreat::Retreat,
-    pub(super) diversion: divert::Diversion,
+    diversion: divert::Diversion,
     zones: zones::Zones,
     spines: flank::Spines,
     staging: BTreeMap<u64, regroup::Pause>,

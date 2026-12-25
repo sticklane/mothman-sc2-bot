@@ -791,7 +791,7 @@ pub fn play(
             });
         }
         let mut directives = Vec::new();
-        if operations.diversion.assign(
+        if operations.divert(
             (&world, previous.as_deref()),
             &data,
             &map,

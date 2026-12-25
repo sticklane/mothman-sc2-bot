@@ -223,6 +223,44 @@ keepCommitment false exposed hazard = refl
 keepCommitment true false hazard = refl
 keepCommitment true true hazard = refl
 
+-- The caller supplies loss, enemy kill, established defense and finishability.
+endRaid : Bool → Bool → Bool → Bool → Bool
+endRaid false killed defended finish = false
+endRaid true true defended finish = false
+endRaid true false false finish = false
+endRaid true false true true = false
+endRaid true false true false = true
+
+keepWithoutLoss : (killed defended finish : Bool) →
+  endRaid false killed defended finish ≡ false
+unfolding endRaid
+keepWithoutLoss killed defended finish = refl
+
+keepAfterKill : (lost defended finish : Bool) →
+  endRaid lost true defended finish ≡ false
+unfolding endRaid
+keepAfterKill false defended finish = refl
+keepAfterKill true defended finish = refl
+
+keepWithoutDefense : (lost killed finish : Bool) →
+  endRaid lost killed false finish ≡ false
+unfolding endRaid
+keepWithoutDefense false killed finish = refl
+keepWithoutDefense true false finish = refl
+keepWithoutDefense true true finish = refl
+
+keepWhenFinishable : (lost killed defended : Bool) →
+  endRaid lost killed defended true ≡ false
+unfolding endRaid
+keepWhenFinishable false killed defended = refl
+keepWhenFinishable true true defended = refl
+keepWhenFinishable true false false = refl
+keepWhenFinishable true false true = refl
+
+withdrawAfterUnansweredLoss : endRaid true false true false ≡ true
+unfolding endRaid
+withdrawAfterUnansweredLoss = refl
+
 -- Exposure is measured in quarter hits. These facts apply to the
 -- selection decision, conditional on the supplied measurements.
 

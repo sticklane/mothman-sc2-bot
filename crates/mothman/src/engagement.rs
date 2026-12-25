@@ -258,6 +258,21 @@ pub(crate) fn can_finish_raid(
     Some(finish <= endurance)
 }
 
+/// Let a close ground fight continue. The remaining reload of an enemy
+/// defense is unknown, so allow up to one more firing interval before
+/// withdrawing. This assumes sustained focus fire by the surviving group.
+pub fn can_break_ground_defense(actors: &[&Unit], gun: &Unit, data: &UnitData) -> Option<bool> {
+    let weapon = data
+        .units
+        .get(&gun.kind)?
+        .weapons
+        .iter()
+        .find(|w| matches!(w.target_type, 1 | 3))?;
+    let (_, endurance) = exposure(&[gun], actors, data)?;
+    let (finish, _) = exposure(actors, &[gun], data)?;
+    Some(finish <= endurance + weapon.speed)
+}
+
 /// Test sustained damage against both current vitals and construction
 /// during the attackers' estimated lifetime. Rates use SC2 game seconds.
 /// Full maximum life and shields over the whole build give a conservative
