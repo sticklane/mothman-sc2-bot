@@ -6,7 +6,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from engagement_comparison import first_order_change
+from engagement_comparison import check_prefix, first_order_change
 from formation_advisor import leave_one_game_out, omitted, verified_trials
 from study_formations import identity, net_trade, sha, write_json
 
@@ -60,12 +60,24 @@ def exchange(before, after, loops):
         if not change or change["tick"] != first:
             continue
         left, right = (orders_by_actor(change[k]) for k in ("defend", "policy"))
+        observed = {
+            tag: (cooldown, order)
+            for tick, units, _ in a["samples"]
+            if tick == first
+            for tag, _, _, _, cooldown, order in units
+        }
         actors = {k for k in left.keys() | right.keys() if left[k] != right[k]}
         sites.append(
             {
                 "site": index,
                 "actors": [
-                    {"tag": k, "before": left[k], "after": right[k]}
+                    {
+                        "tag": k,
+                        "before": left[k],
+                        "after": right[k],
+                        "cooldown": observed[k][0],
+                        "observed_order": observed[k][1],
+                    }
                     for k in sorted(actors)
                 ],
                 "defend": observe(a, actors, first, first + loops),
@@ -91,20 +103,63 @@ def by_source(trials):
     }
 
 
-def analyze(study, loops):
+def study_pairs(study, previous, failures):
+    """Match by the complete fixture, independently of file order or batching."""
+    if previous is None:
+        for fixture, trial, cfg, delta in verified_trials([study], failures):
+            yield fixture, trial, cfg, delta, None
+        return
+
+    def conditions(path):
+        cfg = json.loads(path.read_bytes())["config"]
+        return {k: v for k, v in cfg.items() if k != "binary_sha256"}
+
+    if conditions(study) != conditions(previous):
+        raise ValueError("different study settings")
+    prior = {
+        identity(f): (f, t, d) for f, t, _, d in verified_trials([previous], failures)
+    }
+    for fixture, trial, cfg, delta in verified_trials([study], failures):
+        old = prior.pop(identity(fixture), None)
+        if old is None:
+            failures.append({"fixture": fixture, "error": "missing previous trial"})
+            continue
+        _, before, earlier_delta = old
+        if before["defend"] != trial["defend"]:
+            raise ValueError("different control history")
+        yield fixture, trial, cfg, delta, (before, earlier_delta)
+    for fixture, _, _ in prior.values():
+        failures.append({"fixture": fixture, "error": "missing current trial"})
+
+
+def analyze(study, loops, previous=None):
     if loops <= 0 or loops % 4:
         raise ValueError("window must contain complete four-loop intervals")
     failures = []
     trials = []
     totals = Counter()
-    for fixture, trial, cfg, d in verified_trials([study], failures):
+    for fixture, trial, cfg, d, old in study_pairs(study, previous, failures):
         arm = cfg["alternative"]
-        first = exchange(trial["defend"]["fronts"], trial[arm]["fronts"], loops)
-        trade = net_trade(d["score"], include_friendly_fire=True)
-        if trade is None:
+        left, baseline = (old[0], arm) if old else (trial, "defend")
+        before, after = left[baseline], trial[arm]
+        first = exchange(before["fronts"], after["fronts"], loops)
+        if old:
+            matched = check_prefix(before, after, first)
+            if matched["coverage"] != "player_history":
+                raise ValueError("missing decision history")
+        current = net_trade(d["score"], include_friendly_fire=True)
+        prior = net_trade(old[1]["score"], include_friendly_fire=True) if old else 0
+        if current is None or prior is None:
             raise ValueError("missing trade")
+        trade = current - prior
+        saved = (old[1]["totals"]["guard_deaths"] if old else 0) - d["totals"][
+            "guard_deaths"
+        ]
+        if not first and (trade or saved):
+            raise ValueError("outcome differs without a changed order")
+        totals["defenders_saved"] += saved
         totals["trade"] += trade
-        totals["extra_omissions"] += omitted(trial, arm) - omitted(trial, "defend")
+        totals["extra_omissions"] += omitted(trial, arm) - omitted(left, baseline)
         if first:
             totals["changed_trials"] += 1
             for site in first["sites"]:
@@ -127,6 +182,9 @@ def analyze(study, loops):
                 "side": fixture["side"],
                 "anchor": fixture.get("contact", {}).get("anchor"),
                 "first": first,
+                "defenders_saved": saved,
+                "current_vs_control": current,
+                "previous_vs_control": prior,
                 "trade": trade,
             }
         )
@@ -139,6 +197,7 @@ def analyze(study, loops):
     )
     return {
         "study": sha(study),
+        "previous": sha(previous) if previous else None,
         "window_loops": loops,
         "unpaired": failures,
         "trials": trials,
@@ -147,6 +206,8 @@ def analyze(study, loops):
             totals,
             paired=len(trials),
             games=len(sources),
+            better=sum(r["trade"] > 0 for r in trials),
+            worse=sum(r["trade"] < 0 for r in trials),
             mixed_sign_games=sum(
                 v["minimum"] < 0 < v["maximum"] for v in sources.values()
             ),
@@ -160,7 +221,10 @@ if __name__ == "__main__":
     parser.add_argument("study", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--loops", type=int, default=24)
+    parser.add_argument(
+        "--previous", type=Path, help="same study from a previous binary"
+    )
     args = parser.parse_args()
-    result = analyze(args.study, args.loops)
+    result = analyze(args.study, args.loops, args.previous)
     write_json(args.out, result)
     print(json.dumps(result["summary"]))

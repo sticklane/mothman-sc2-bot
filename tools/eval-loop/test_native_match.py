@@ -906,6 +906,17 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*args, **settings)
 
+    def test_ranged_volley_requires_acknowledgement_and_is_exclusive(self):
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(ranged_volley=True)
+            run_match(*self.arguments(), ranged_volley=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--ranged-volley")
+            launch.return_value = self.response()
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments(), ranged_volley=True)
+            with self.assertRaisesRegex(ValueError, "one assault policy"):
+                run_match(*self.arguments(), ranged_volley=True, break_chase=True)
+
     def test_objective_assignment_is_independent_of_chase_policy(self):
         with patch(
             "native_match.subprocess.run",

@@ -155,6 +155,38 @@ Review every study error before interpreting the scores. The advisor excludes tr
 
 Read `front_comparison` for identical fixtures under the same map, seed, limits and binaries. The result lists missing fixtures and changes in the sign of the trade. Each total covers the entire trial, so divide by the number of sites before comparing magnitudes. Positive trade means the experimental policy gained estimated army value relative to control. First-order timing counts each guard once. A missing first order means only the control issued one. Omission counts can include repeated proposals for the same unit. An order can arrive later because the policy chose to wait even with spare budget.
 
+### Does a different binary change how a formation fights?
+
+Use the same policy name, fixtures and settings with each frozen opening binary. Supply the older set of runs to `--previous`. Both sets must include a normal defense control. This compares the alternatives directly, requires identical controls, and checks observed states and previous commands across all sites through the first change. Inspect `unpaired` for excluded trials. Actor details include the observed active order and weapon cooldown. An active target may come from automatic acquisition.
+
+```bash
+python3 -B tools/eval-loop/formation_exchange.py "$new/TvZ-3/summary.json" \
+  "$out/changes.json" --previous "$old/TvZ-3/summary.json"
+```
+
+### Did the loss start in the current fight or an earlier one?
+
+Run a full opening once per policy. Then switch the experimental policy on just before the later fight, leaving earlier play intact. The local matchplay flag affects only the main army. It does not enable the policy on the ladder. This example reproduces the Terran approach to the Protoss natural. Use an empty output folder under the arena.
+
+```bash
+for arm in control 4 9984 10432 10880; do
+  start=4
+  extra=()
+  limit=16128
+  if [ "$arm" != control ]; then start=$arm; extra+=(--ranged-volley); fi
+  if [ "$start" -gt 4 ]; then limit=11328; fi
+  python3 -B tools/eval-loop/native_match.py "$matchplay" \
+    --race Terran --opponent Protoss --difficulty 3 --map AcropolisAIE.SC2Map \
+    --seed 5233444 --caps 540 260 900 --loop-limit "$limit" --timeout 330 \
+    --gas --expand --support-tech --wait-for-support --study-from "$start" "${extra[@]}" \
+    --replay "$out/$arm.SC2Replay" > "$out/$arm.json"
+done
+python3 -B tools/eval-loop/volley_transfer.py "$out/control.json" \
+  "$out"/{4,9984,10432,10880}.json --start 9984 --end 11328 > "$out/transfer.json"
+```
+
+The comparison checks a common command and observation history up to the first intervention. It reports differences in neutral tags separately. Commands at the end tick cannot affect the measured interval. Trade is the value of enemy casualties minus friendly casualties across the map during the same window. Check unpriced units. A change to other commands on the first frame can indicate competition for a limited action budget. Inspect the full command lists before attributing a difference to aiming. Compare later positions even when early kills are identical.
+
 ### Can the model recognize danger at a working expansion?
 
 Use the frozen motion weights above. Build immutable copies of the Rust matchplay and raider binaries and point `control`, `candidate` and `raider` at those copies. Use a fresh output directory. Each case starts with seven SCVs ordered to gather at a natural and a separate forward force. The guest advances on the mining line. The attack angles, sizes and reinforcement timing are synthetic.

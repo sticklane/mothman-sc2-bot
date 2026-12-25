@@ -1,7 +1,11 @@
+import json
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
 
-from formation_exchange import by_source, exchange, observe
+from formation_exchange import analyze, by_source, exchange, observe, study_pairs
 
 
 class ExchangeTest(unittest.TestCase):
@@ -17,6 +21,7 @@ class ExchangeTest(unittest.TestCase):
         }
 
     def test_isolate_changed_actor_and_measure_same_tick_across_sites(self):
+        self.front["samples"][0][1][0][-2:] = [2.8, [23, 99, None]]
         other = deepcopy(self.front)
         other["orders"] = [[4, 23, [2], 99, False], [4, 16, [1], [-1, 0], False]]
         other["samples"][1][1][0][4] = 0
@@ -28,6 +33,8 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual(trace["tick"], 4)
         self.assertEqual([s["site"] for s in trace["sites"]], [1, 3])
         first = trace["sites"][0]
+        self.assertEqual(first["actors"][0]["observed_order"], [23, 99, None])
+        self.assertEqual(first["actors"][0]["cooldown"], 2.8)
         self.assertEqual([actor["tag"] for actor in first["actors"]], [1])
         self.assertEqual(
             first["defend"], {"cooldown_rises": 1, "deaths": 0, "hp_change": -25}
@@ -63,3 +70,58 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual(
             summary["a"], {"pairs": 2, "mean": 50, "minimum": -25, "maximum": 125}
         )
+
+
+class StudyPairTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.old, self.new = [Path(temp.name) / n for n in ["old", "new"]]
+        for path in (self.old, self.new):
+            path.write_text(
+                json.dumps({"config": {"binary_sha256": path.name, "seed": 1}})
+            )
+        self.fixture = {"key": "a", "side": 1, "tick": 240}
+        self.cfg = {"alternative": "split"}
+        self.trial = {"defend": {"history": [0]}, "split": {"fronts": []}}
+        self.entry = (
+            self.fixture,
+            self.trial,
+            self.cfg,
+            {"score": 0, "totals": {"guard_deaths": 0}},
+        )
+
+    def test_check_same_settings(self):
+        self.old.write_text(json.dumps({"config": {"seed": 2}}))
+        with self.assertRaisesRegex(ValueError, "settings"):
+            list(study_pairs(self.new, self.old, []))
+
+    @patch("formation_exchange.verified_trials")
+    def test_reject_control_drift_and_report_unmatched_fixtures(self, verified):
+        changed = deepcopy(self.entry)
+        changed[1]["defend"]["history"] = [1]
+        verified.side_effect = [[self.entry], [changed]]
+        with self.assertRaisesRegex(ValueError, "control history"):
+            list(study_pairs(self.new, self.old, []))
+        changed[0]["tick"] = 244
+        verified.side_effect = [[self.entry], [changed]]
+        errors = []
+        self.assertEqual(list(study_pairs(self.new, self.old, errors)), [])
+        self.assertEqual(len(errors), 2)
+
+    @patch("formation_exchange.check_prefix")
+    @patch("formation_exchange.exchange", return_value={"tick": 4, "sites": []})
+    @patch("formation_exchange.net_trade", side_effect=[20, 50])
+    @patch("formation_exchange.verified_trials")
+    def test_measure_relative_to_previous_arm_and_verify_prefix(
+        self, verified, trade, first, prefix
+    ):
+        old = deepcopy(self.entry)
+        old[3]["totals"]["guard_deaths"] = 2
+        verified.side_effect = [[old], [self.entry]]
+        prefix.return_value = {"coverage": "player_history"}
+        report = analyze(self.new, 24, self.old)
+        prefix.assert_called_once()
+        self.assertEqual(report["summary"]["trade"], -30)
+        self.assertEqual(report["summary"]["defenders_saved"], 2)
+        self.assertEqual(report["summary"]["worse"], 1)

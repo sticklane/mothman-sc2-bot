@@ -11,6 +11,7 @@ fn combat_flag(flag: &str) -> Option<Directive> {
         "--pursue-worker" => Some(Directive::PursueWorker),
         "--yield-ground" => Some(Directive::Yield),
         "--break-chase" => Some(Directive::BreakChase),
+        "--ranged-volley" => Some(Directive::RangedVolley),
         _ => None,
     }
 }
@@ -72,6 +73,10 @@ impl Launch {
             ("shadow_models", self.shadow_models),
             ("reinforce_models", self.reinforce_models),
             ("break_chase", self.directive == Some(Directive::BreakChase)),
+            (
+                "ranged_volley",
+                self.directive == Some(Directive::RangedVolley),
+            ),
             ("yield_ground", self.directive == Some(Directive::Yield)),
             (
                 "pursue_worker",
@@ -319,7 +324,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley]"
                 .into(),
         );
     };
@@ -702,6 +707,11 @@ mod tests {
             options(&format!("{base} --pursue-worker")).directive,
             Some(Directive::PursueWorker)
         );
+        let mut report = json!({});
+        let trial = options(&format!("{base} --study-from 3320 --ranged-volley"));
+        assert_eq!(trial.directive, Some(Directive::RangedVolley));
+        trial.annotate(&mut report);
+        assert_eq!(report["ranged_volley"], true);
         for other in [
             "--counterattack",
             "--detachment",
@@ -709,6 +719,7 @@ mod tests {
             "--pursue-worker",
             "--yield-ground",
             "--break-chase",
+            "--ranged-volley",
         ] {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());

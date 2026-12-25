@@ -139,6 +139,7 @@ def run_match(
     pursue_worker=False,
     yield_ground=False,
     break_chase=False,
+    ranged_volley=False,
     finish_site=False,
     guard_expansion=False,
     at_opponent=False,
@@ -228,6 +229,7 @@ def run_match(
         pursue_worker,
         yield_ground,
         break_chase,
+        ranged_volley,
     )
     if any(type(policy) is not bool for policy in policies) or sum(policies) > 1:
         raise ValueError("choose at most one assault policy")
@@ -423,6 +425,7 @@ def run_match(
         *(["--pursue-worker"] if pursue_worker else []),
         *(["--yield-ground"] if yield_ground else []),
         *(["--break-chase"] if break_chase else []),
+        *(["--ranged-volley"] if ranged_volley else []),
         *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
@@ -490,6 +493,7 @@ def run_match(
             ("pursue_worker", pursue_worker),
             ("yield_ground", yield_ground),
             ("break_chase", break_chase),
+            ("ranged_volley", ranged_volley),
             ("finish_site", finish_site),
             ("guard_expansion", guard_expansion),
             ("early_pair", early_pair),
@@ -724,6 +728,11 @@ def main():
         help="Keep supported attacks on an exposed town hall during worker contact",
     )
     policy.add_argument(
+        "--ranged-volley",
+        action="store_true",
+        help="Limit immediate ranged volleys for the main army in a local study",
+    )
+    policy.add_argument(
         "--break-chase",
         action="store_true",
         help="Only yield on cooldown during an unshared attack on a mobile target",
@@ -802,6 +811,7 @@ def main():
             pursue_worker=args.pursue_worker,
             yield_ground=args.yield_ground,
             break_chase=args.break_chase,
+            ranged_volley=args.ranged_volley,
             finish_site=args.finish_site,
             guard_expansion=args.guard_expansion,
             early_pair=args.early_pair,
