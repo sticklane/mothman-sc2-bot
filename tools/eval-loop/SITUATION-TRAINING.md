@@ -126,6 +126,24 @@ python3 -B tools/eval-loop/mine_formations.py "$out/large" --review "$runtime/pl
 
 The default remains five units per side. Use up to 64 per side for native formation studies. Larger encounters carry the tracker source, anchor tag and sampling radius in `contact`. The miner skips a group exceeding the requested size and keeps all supported units in an accepted group. Use a fresh output directory for each selection. Group by source game before splitting training and validation. The tracker has rounded positions and incomplete rosters. Drills use new units on local terrain. Reject unmatched openings and report any incomplete spawns separately, including opponents outside starting vision.
 
+### Can the model choose when to attack-move?
+
+Use mined pro formations with a tracker anchor in the contact field, a frozen motion model and the original replay files named by SHA-256. Use a separate output folder for each number of fronts. This runs a local Rust alternative that lets idle defenders acquire targets on the way to a reachable ground enemy. It preserves ongoing orders in that branch. Siege groups, shared blast threats, air targets and observed hazards keep their ordinary handling.
+
+```sh
+for fronts in 1 3
+do
+  python3 -B tools/eval-loop/study_formations.py "$opening" "$fixtures" "$out/point-$fronts" --arena-dir "$arena" --matchup TvZ --seed 789 --caps 540 260 900 --fronts "$fronts" --observe-until 400 --alternative idle-attack-move
+  python3 -B tools/eval-loop/formation_advisor.py "$out/contact/motion.json" "$arena/eval-loop/inputs/pro-packs" "$out/score-$fronts.json" "$out/point-$fronts/summary.json"
+done
+```
+
+Review unpaired trials before interpreting scores. The evaluator excludes exact training replay hashes and checks the original formation against tracker tags and offsets. Check alternate copies of the same game separately. It scores the first movement or combat order in 90 loops and zone arrival at 240 loops where observed. The pro context uses prior positions and orders. The drill starts with unknown history and projects observed offsets onto the source map for base and lane context. No later commands enter the predictor.
+
+Read `pro_windows` for group selections, command destinations relative to nearby enemy types at the snapshot, and confirmed deaths. Distances to a fixed opponent position do not show the path a unit took. Orders count per unit in prediction scores. Missing commands receive no accuracy credit or penalty.
+
+Each trial contributes one trade across its fronts. The offline majority rule chooses the measured attack-move arm only when more than half of the initial control defenders receive that prediction. The remaining trials retain the control result and contribute zero change. Compare the totals against always using the alternative. Keep the one-front and parallel results separate. A positive resource change means more resources traded in our favor including a friendly fire penalty. These trials do not change ladder policy.
+
 ### Does matching shooters to armor help across simultaneous fights?
 
 Use a frozen Rust `opening` binary. Select a small set from the previous export in `$fixtures` before running. Keep the same distinct game sources, horizon, seed and action caps across front counts.

@@ -59,6 +59,7 @@ pub enum Directive {
     Reinforce,
     SplitFire,
     BonusFire,
+    IdleAttackMove,
     SkipDuplicates,
     FocusFire,
     SteadyFire,
@@ -145,7 +146,8 @@ pub(crate) fn plan_orders(
     // This local trial changes target assignment only. Keep the usual Hold
     // movement and queue handling so the comparison isolates that decision.
     let bonus_fire = directive == Directive::BonusFire;
-    let directive = if bonus_fire {
+    let idle_attack_move = directive == Directive::IdleAttackMove;
+    let directive = if bonus_fire || idle_attack_move {
         Directive::Hold
     } else {
         directive
@@ -395,7 +397,28 @@ pub(crate) fn plan_orders(
         if directive == Directive::SkipDuplicates {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
         }
-        if !tags.is_empty() && !already_attacking(world, &tags, enemy.tag) {
+        // Local drill only. Let idle guards acquire their own targets on
+        // the way to contact. Leave ongoing orders and shared hazards alone.
+        if idle_attack_move
+            && !siege
+            && !shared_blasts.contains(&enemy.tag)
+            && !enemy.flying
+            && hazards.is_empty()
+            && map.pathable(enemy.x.floor(), enemy.y.floor())
+        {
+            tags.retain(|tag| world.allies[tag].orders.is_empty());
+            if !tags.is_empty() {
+                proposals.push(Proposal {
+                    tags,
+                    order: Order {
+                        ability: ATTACK,
+                        target: 0,
+                        point: Some((enemy.x, enemy.y)),
+                    },
+                    intent: Intent::ReadyShot,
+                });
+            }
+        } else if !tags.is_empty() && !already_attacking(world, &tags, enemy.tag) {
             proposals.push(Proposal {
                 tags,
                 order: Order {

@@ -170,6 +170,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "split-fire"
             | "focus-fire"
             | "bonus-fire"
+            | "idle-attack-move"
             | "steady-fire"
             | "coordinated-fire"
             | "intercept"
@@ -190,6 +191,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "split-fire"
                         | "focus-fire"
                         | "bonus-fire"
+                        | "idle-attack-move"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -753,6 +755,7 @@ fn run(
                         | "split-fire"
                         | "focus-fire"
                         | "bonus-fire"
+                        | "idle-attack-move"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -762,6 +765,7 @@ fn run(
                 "intercept" => Some((group.id, Directive::Intercept)),
                 "coordinated-fire" => Some((group.id, Directive::CoordinatedFire)),
                 "bonus-fire" => Some((group.id, Directive::BonusFire)),
+                "idle-attack-move" => Some((group.id, Directive::IdleAttackMove)),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "skip-duplicates" => Some((group.id, Directive::SkipDuplicates)),

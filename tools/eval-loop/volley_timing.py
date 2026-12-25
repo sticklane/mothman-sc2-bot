@@ -22,7 +22,7 @@ from replay_commands import COMMAND, expand_commands, record_player
 
 # Empirical candidate for point/unit Attack in the sampled packs. Preserve
 # explicit enemy-target evidence so it can be audited separately.
-LINKS = {91115: 46, 92174: 46, 92440: 46, 93333: 46}
+LINKS = {91115: 46, 92174: 46, 92440: 46, 93333: 46, 94137: 46, 95841: 46}
 # About two seconds per cycle and one second of adjacent kill evidence at Faster.
 CYCLE = 45
 MARGIN = 22

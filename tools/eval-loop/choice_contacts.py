@@ -43,7 +43,15 @@ TECH = [
 
 # Replay ability links, distinct from SC2 API ability IDs. sc2reader 1.9.0
 # LotV data tables 70154/76114 and 89720/96883 bracket these builds.
-BLINK_LINKS = {75689: 218, 91115: 220, 92174: 220, 92440: 220, 93333: 220}
+BLINK_LINKS = {
+    75689: 218,
+    91115: 220,
+    92174: 220,
+    92440: 220,
+    93333: 220,
+    94137: 220,
+    95841: 220,
+}
 BLINK_SIGNALS = {"single_blink_order", "group_blink_order", "attack_after_blink"}
 
 

@@ -168,10 +168,20 @@ def _streams(path: Path):
             archive.header["user_data_header"]["content"]
         )
         build = header["m_version"]["m_baseBuild"]
-        protocol_path = versions / f"protocol{build:05d}.py"
-        if not protocol_path.is_file():
-            raise ReplayCueError(f"No tracker protocol for replay base build {build}")
-        yield archive, header, _protocol(protocol_path)
+        yield archive, header, _protocol(protocol_path(versions, build))
+
+
+def protocol_path(versions: Path, build: int) -> Path:
+    exact = versions / f"protocol{build:05d}.py"
+    if exact.is_file():
+        return exact
+    # Explicit compatibility only. 93333, 95248 and 95299 ship identical
+    # schemas. For 94137 and 95841, 45,464 SCmdEvents from 19 games matched
+    # sc2reader 1.9.0 by loop, user, ability link and index using 95299.
+    compatible = versions / "protocol95299.py"
+    if build in (94137, 95841) and compatible.is_file():
+        return compatible
+    raise ReplayCueError(f"No tracker protocol for replay base build {build}")
 
 
 def _decode(path: Path) -> tuple[int, int, list[_Death]]:
