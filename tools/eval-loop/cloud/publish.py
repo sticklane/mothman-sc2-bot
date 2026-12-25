@@ -64,7 +64,7 @@ def choose(index, state, mode):
         yield row
 
 
-def publish(mode, jobs, limit=LIMIT):
+def publish(mode, jobs, limit=LIMIT, *, pairs=None):
     index = local("/index").json()
     state = local("/state").json()
     s = client()
@@ -72,8 +72,10 @@ def publish(mode, jobs, limit=LIMIT):
         s, MEDIA, "library.json", {"clips": [], "ready": {}, "files": {}, "views": {}}
     )
     rows = list(choose(index, state, mode))
+    if pairs is not None:
+        rows = [r for r in rows if (r.get("job"), r["name"]) in pairs]
     if not rows:
-        return
+        return set()
     files = inventory(s)
     remaining = limit - sum(v[0] for v in files.values())
     written = 0
@@ -138,6 +140,10 @@ def publish(mode, jobs, limit=LIMIT):
             if n % 100 == 0:
                 print(n, len(paths), written, flush=True)
     merged = {g["key"]: g for g in doc["clips"]}
+    # Refresh playlist membership without dropping older recordings and notes.
+    if mode in ("playlist", "all"):
+        for clip in merged.values():
+            clip.pop("position", None)
     merged.update((g["key"], g) for g in rows)
     doc["clips"] = list(merged.values())
     doc["scenarios"] = index["scenarios"]
@@ -145,6 +151,7 @@ def publish(mode, jobs, limit=LIMIT):
     print(
         f"Published {len(merged)} clips, {len(paths)} files checked, {written} bytes uploaded"
     )
+    return {row["key"] for row in rows}
 
 
 if __name__ == "__main__":

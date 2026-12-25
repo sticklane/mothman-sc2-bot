@@ -1,0 +1,17 @@
+[Unit]
+Description=Sync the private film room with the Mothman evaluator
+After=network-online.target mothman-film-room.service
+
+[Service]
+WorkingDirectory=%h/sc2-local-arena/eval-scheduler-ws
+Environment=PATH=%h/.local/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=%h/sc2-local-arena/eval-scheduler-ws/tools/eval-loop:%h/sc2-local-arena/pylibs:%h/sc2-local-arena/eval-scheduler-ws/tools
+Environment=CLOUDSDK_CORE_DISABLE_PROMPTS=1
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/cloud/bridge.py
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

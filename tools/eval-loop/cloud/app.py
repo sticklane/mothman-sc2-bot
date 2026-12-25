@@ -117,7 +117,7 @@ def access():
         request.headers.get("Origin") != ORIGIN or not request.is_json
     ):
         abort(403)
-    if request.path in ("/healthz", "/login", "/logout"):
+    if request.path in ("/health", "/login", "/logout"):
         return None
     g.user = identity(request.cookies.get(COOKIE))
     if not g.user:
@@ -170,7 +170,7 @@ def logout():
     return r
 
 
-@app.get("/healthz")
+@app.get("/health")
 def health():
     return "ok"
 

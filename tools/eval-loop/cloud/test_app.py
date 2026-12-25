@@ -72,6 +72,7 @@ class AccessTests(unittest.TestCase):
         self.client.set_cookie(app.COOKIE, "good")
 
     def test_private_routes_and_no_media_url_bypass(self):
+        self.assertEqual(self.client.get("/health").data, b"ok")
         landing = self.client.get("/")
         self.assertIn(b"accounts.google.com/gsi/client", landing.data)
         self.assertNotIn(b"Queue feedback", landing.data)
@@ -91,6 +92,15 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.client.get("/index").status_code, 401)
         self.claims.update(email="a@example.com", email_verified=False)
         self.assertEqual(self.client.get("/state").status_code, 401)
+
+    def test_revocation_and_expiration_apply_to_every_request(self):
+        self.sign()
+        self.assertEqual(self.client.get("/index").status_code, 200)
+        with patch.object(app, "policy", return_value=("web-id", {"other@example.com"})):
+            self.assertEqual(self.client.get("/state").status_code, 401)
+            self.assertEqual(self.client.get("/media/demo.mp4").status_code, 401)
+        self.claims["exp"] = time.time() - 1
+        self.assertEqual(self.client.get("/comments.json").status_code, 401)
 
     def test_login_challenge_and_logout(self):
         login = lambda: self.client.post(
