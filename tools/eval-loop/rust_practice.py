@@ -35,8 +35,8 @@ def freeze(folder, out, expected, *, entry=False):
             digest = hashlib.sha256(package).hexdigest()
             if digest != pins[side][name]["sha256"]:
                 raise ValueError(f"changed {side} archive for {name}")
-            if entry and name == rust_entry.PROFILE:
-                rust_entry.stage(out, side, package)
+            if entry and name in rust_entry.PROFILES.values():
+                rust_entry.stage(out, name, side, package)
             with zipfile.ZipFile(io.BytesIO(package)) as archive:
                 manifest = json.loads(archive.read("native_manifest.json"))
                 binary = out / manifest["matchplay_sha256"]
@@ -79,7 +79,10 @@ def play(directory, side, frozen, fixture):
 def practice(out, folder, number, expected, jobs):
     if number == ENTRY_BATCH:
         profiles = freeze(folder, out, expected, entry=True)
-        archives = {side: profiles[rust_entry.PROFILE][side][1] for side in ARMS}
+        archives = {
+            name: {side: profiles[name][side][1] for side in ARMS}
+            for name in rust_entry.PROFILES.values()
+        }
         entries = rust_entry.run(out, ARENA, archives)
         save(out / "comparison.json", dict(expected, number=number, entries=entries))
         return

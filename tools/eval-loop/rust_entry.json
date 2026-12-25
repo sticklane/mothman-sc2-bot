@@ -21,6 +21,36 @@
       "p1_units": [["zealot",1,0,0],["zealot",1,-1,1],["zealot",1,0,2],["zealot",1,1,2],["zealot",1,0,3],["zealot",1,-1,3]],
       "p2_units": [["zergling",1,0,-1],["zergling",1,-1,0],["drone",8,0,-18],["queen",1,1,-16]],
       "max_loops": 1008
+    },
+    {
+      "id": "entry-zuli-spine",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "map": "PylonAIE_v4.SC2Map",
+      "terrain": "open",
+      "replay_origin": [158,80],
+      "tier": "regression",
+      "category": "regression",
+      "source": "custom",
+      "description": "Twelve Zerglings on the Pylon slope against a Queen and four Zerglings with a Spine Crawler",
+      "p1_units": [["zergling",1,-5,-1],["zergling",1,-4,-1],["zergling",1,-3,-1],["zergling",1,-5,0],["zergling",1,-4,0],["zergling",1,-3,0],["zergling",1,-5,1],["zergling",1,-4,1],["zergling",1,-3,1],["zergling",1,-5,2],["zergling",1,-4,2],["zergling",1,-3,2]],
+      "p2_units": [["zergling",1,0.44,0.55],["zergling",1,0.2,0.02],["zergling",1,1,1],["zergling",1,1.4,-0.2],["queen",1,4,2],["spine-crawler",1,6.7,1.4]],
+      "max_loops": 1008
+    },
+    {
+      "id": "entry-zuli-mobile",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "map": "PylonAIE_v4.SC2Map",
+      "terrain": "open",
+      "replay_origin": [158,80],
+      "tier": "regression",
+      "category": "regression",
+      "source": "custom",
+      "description": "Twelve Zerglings on the Pylon slope against a Queen and four Zerglings",
+      "p1_units": [["zergling",1,-5,-1],["zergling",1,-4,-1],["zergling",1,-3,-1],["zergling",1,-5,0],["zergling",1,-4,0],["zergling",1,-3,0],["zergling",1,-5,1],["zergling",1,-4,1],["zergling",1,-3,1],["zergling",1,-5,2],["zergling",1,-4,2],["zergling",1,-3,2]],
+      "p2_units": [["zergling",1,0.44,0.55],["zergling",1,0.2,0.02],["zergling",1,1,1],["zergling",1,1.4,-0.2],["queen",1,4,2]],
+      "max_loops": 1008
     }
   ]
 }

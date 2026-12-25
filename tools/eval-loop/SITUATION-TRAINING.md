@@ -91,8 +91,8 @@ and per-profile policies. Run the packaged matchplay executable through
 the local study interface for six game minutes or until the game ends.
 The first three batches cover all eight Rust profiles on Ley Lines
 against Terran, Torches against Zerg and Magannatha against Protoss.
-The [fourth batch](RUST-ENTRY.md) calls the packaged Protoss rush launchers
-on two replay-derived fights. A change to the tactical harness or catalog
+The [fourth batch](RUST-ENTRY.md) calls the packaged Protoss and Zerg rush
+launchers on four replay-derived fights. A change to the tactical harness or catalog
 reruns those fights without repeating the openings.
 
 From the project root, reproduce one opening batch with a fresh output path.

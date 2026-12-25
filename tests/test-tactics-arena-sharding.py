@@ -113,6 +113,31 @@ class TestTacticsArenaShardingAndStreaming(unittest.TestCase):
             cls.all_specs, "all", "", "", "", "", "all", "", "core"
         )
 
+    def test_packaged_challenger_needs_no_racket_installation(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "bots/candidate").mkdir(parents=True)
+            (root / "bots/candidate/Mothman-ZR").touch()
+            (root / "bots/roster.json").write_text(json.dumps([{
+                "name": "candidate", "entrypoint": "Mothman-ZR",
+                "type": "cpplinux", "race": "Z", "continuous_clock": True,
+            }]))
+            (root / "map.SC2Map").touch()
+            args = argparse.Namespace(
+                repo_dir=work, maps_dir=work, arena_dir=work, map="map.SC2Map",
+                challenger="candidate", mode="duel", opponent="dummy", image="sc2",
+                step_size=4,
+            )
+            response = SimpleNamespace(returncode=0, stdout='{"scenarios":[]}')
+            with mock.patch.object(self.arena, "DEFAULT_REPO_DIR", root), mock.patch.object(
+                self.arena.subprocess, "run", return_value=response
+            ) as launch:
+                self.arena.run_single_container(args, "Zerg")
+            command = launch.call_args.args[0]
+            self.assertIn("DRILL_CONTINUOUS_CLOCK=1", command)
+            self.assertIn(f"{root}/bots/candidate:/challenger:ro", command)
+            self.assertFalse(any(":/usr/local/bin/racket" in arg for arg in command))
+
     def test_paired_duels_start_fresh(self):
         batches = self.arena.partition_duel_batches(self.all_specs, max_batch_size=1)
         self.assertEqual(sorted(s.id for s in self.all_specs),

@@ -131,8 +131,9 @@ def _evidence(result, href):
         rows = []
         for entry in result["entries"]:
             prev, new = entry["previous"], entry["candidate"]
+            case = f"{escape(entry['id'])} · " if entry.get("id") else ""
             rows.append(
-                f"<li>{escape(entry['map'])} · {escape(entry['profile'])} · "
+                f"<li>{case}{escape(entry['map'])} · {escape(entry['profile'])} · "
                 f"Survivors {prev['p1_alive_cnt']} → {new['p1_alive_cnt']} · "
                 f"Workers killed {prev['enemy_workers_killed']} → {new['enemy_workers_killed']}</li>"
             )

@@ -13,21 +13,23 @@ from pair import save
 
 CATALOG = Path(__file__).with_suffix(".json")
 HARNESS = CATALOG.parents[1] / "sc2-tactics-arena.py"
-PROFILE = "Mothman-PR"
+PROFILES = {"Protoss": "Mothman-PR", "Zerg": "Mothman-ZR"}
 # Replay number and original town hall. SC2 can swap spawns despite a seed.
 CASES = {
     "entry-tanuki": (5232955, [37.5, 145.5]),
     "entry-lorem": (5234294, [155.5, 133.5]),
+    "entry-zuli-spine": (5234140, [72.5, 171.5]),
+    "entry-zuli-mobile": (5234140, [72.5, 171.5]),
 }
 
 
-def stage(out, side, package):
-    directory = out / "bots" / side
+def stage(out, profile, side, package):
+    directory = out / profile / "bots" / side
     directory.mkdir(parents=True)
     # Only packages that passed native_register.verify_archive reach here.
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
         archive.extractall(directory)
-    for name in (PROFILE, "matchplay"):
+    for name in (profile, "matchplay"):
         (directory / name).chmod(0o500)
 
 
@@ -71,21 +73,20 @@ def check_start(row, case, side):
 
 
 def run(out, arena, archives):
-    save(
-        out / "bots/roster.json",
-        [
-            {
-                "name": side,
-                "entrypoint": PROFILE,
-                "type": "cpplinux",
-                "race": "P",
-                "continuous_clock": True,
-            }
-            for side in archives
-        ],
-    )
-    (out / "cache").mkdir()
-    (out / "cache/racket-etc").symlink_to(arena / "cache/racket-etc")
+    for race, profile in PROFILES.items():
+        save(
+            out / profile / "bots/roster.json",
+            [
+                {
+                    "name": side,
+                    "entrypoint": profile,
+                    "type": "cpplinux",
+                    "race": race[0],
+                    "continuous_clock": True,
+                }
+                for side in archives[profile]
+            ],
+        )
     save(out / "starts.json", {name: xy for name, (_, xy) in CASES.items()})
     catalog = out / "scenarios.json"
     catalog.write_bytes(CATALOG.read_bytes())
@@ -93,19 +94,20 @@ def run(out, arena, archives):
     pairs = []
     for case in json.loads(catalog.read_bytes())["scenarios"]:
         name = case["id"]
+        profile = PROFILES[case["our_race"]]
         seed, _ = CASES[name]
         level = arena / "maps" / case["map"]
         pair = {
             "id": name,
-            "profile": PROFILE,
+            "profile": profile,
             "map": case["map"],
             "map_sha256": sha256(level),
             "seed": seed,
-            "archives": archives,
+            "archives": archives[profile],
             "catalog_sha256": sha256(catalog),
             "harness_sha256": harness,
         }
-        for side in archives:
+        for side in archives[profile]:
             directory = out / name / side
             directory.mkdir(parents=True)
             with (directory / "arena.log").open("w") as log:
@@ -117,7 +119,7 @@ def run(out, arena, archives):
                         "--repo-dir",
                         str(HARNESS.parents[1]),
                         "--arena-dir",
-                        str(out),
+                        str(out / profile),
                         "--maps-dir",
                         str(level.parent),
                         "--mode",

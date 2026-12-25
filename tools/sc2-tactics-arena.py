@@ -5441,7 +5441,7 @@ def run_single_container(
             replay_name = f"arena_{race}.SC2Replay"
         replay_host_path = save_replays_dir.resolve() / replay_name
         mounts.extend(["-v", f"{save_replays_dir.resolve()}:/out-replays:rw"])
-    if args.mode == "duel":
+    if args.mode == "duel" and not getattr(args, "challenger", ""):
         portable_racket = repo_dir / "ladder" / ".cache" / "racket_runtime" / "bin" / "racket"
         if not portable_racket.is_file():
             portable_racket = DEFAULT_REPO_DIR / "ladder" / ".cache" / "racket_runtime" / "bin" / "racket"
@@ -7655,7 +7655,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     challenger = os.environ.get("DRILL_CHALLENGER")
                     if challenger:
                         bname1 = json.loads(challenger)[0]
-                    bot_dir1 = _prepare_bot_dir(bname1, our_race, bpath1)
+                        bot_dir1 = Path(tempfile.mkdtemp(prefix="challenger_"))
+                    else:
+                        bot_dir1 = _prepare_bot_dir(bname1, our_race, bpath1)
                     bot_dir2 = _prepare_bot_dir(bname2, enemy_race, bpath2) if opp_mode == "self" else None
                     playable1 = bot_dir1 / "squad-playable"
                     playable2 = bot_dir2 / "squad-playable" if bot_dir2 else None
@@ -11605,16 +11607,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     else:
                         p2_task = asyncio.create_task(p2_aggressive_micro_loop())
 
-                    bot_cmd1 = build_mothman_bot_cmd(
-                        bot_name=bname1,
-                        proxy_port=PROXY_PORT_1,
-                        start_port=8090,
-                        opponent_id=p2_label,
-                        allow_macro=batch_allow_macro,
-                    )
                     if challenger:
-                        bot_dir1 = Path(tempfile.mkdtemp(prefix="challenger_"))
                         bot_cmd1 = challenger_command(challenger, bot_dir1, PROXY_PORT_1, p2_label)
+                    else:
+                        bot_cmd1 = build_mothman_bot_cmd(
+                            bot_name=bname1,
+                            proxy_port=PROXY_PORT_1,
+                            start_port=8090,
+                            opponent_id=p2_label,
+                            allow_macro=batch_allow_macro,
+                        )
                     bot_log1 = (bot_dir1 / "bot.log").open("wb")
                     bot_proc1 = subprocess.Popen(
                         bot_cmd1, cwd=str(bot_dir1), env=player_env("p1", playable1),

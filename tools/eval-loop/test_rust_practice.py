@@ -11,6 +11,29 @@ import scheduler
 
 
 class PracticeTests(unittest.TestCase):
+    def test_zerg_approach_only_varies_the_static_defense(self):
+        cases = {
+            case["id"]: case
+            for case in json.loads(rust_entry.CATALOG.read_bytes())["scenarios"]
+        }
+        self.assertEqual(cases.keys(), rust_entry.CASES.keys())
+        spine = cases["entry-zuli-spine"]
+        mobile = cases["entry-zuli-mobile"]
+        self.assertEqual(rust_entry.PROFILES[spine["our_race"]], "Mothman-ZR")
+        self.assertEqual(rust_entry.CASES[spine["id"]], rust_entry.CASES[mobile["id"]])
+        self.assertEqual(rust_entry.forces(spine, "p1"), {"zergling": 12})
+        for key in (
+            "our_race",
+            "enemy_race",
+            "map",
+            "replay_origin",
+            "p1_units",
+            "max_loops",
+        ):
+            self.assertEqual(spine[key], mobile[key])
+        self.assertEqual(spine["p2_units"][:-1], mobile["p2_units"])
+        self.assertEqual(spine["p2_units"][-1][:2], ["spine-crawler", 1])
+
     def test_loaded_defense_requires_both_garrisons_and_active_bot(self):
         case = json.loads(rust_entry.CATALOG.read_bytes())["scenarios"][0]
         seed, xy = rust_entry.CASES[case["id"]]

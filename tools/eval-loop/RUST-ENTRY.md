@@ -1,11 +1,13 @@
-# Rust Protoss entry drills
+# Rust entry drills
 
-`rust_entry.json` has two short StarCraft II scenarios for the exact Mothman-PR ladder launcher. Run each frozen archive as player one against the same scripted opponent. A separate arena directory keeps the trial roster independent of the active arena.
+The catalog in `rust_entry.json` exercises the exact Mothman-PR and
+Mothman-ZR ladder launchers. Each race has a separate roster with both
+frozen packages. Each package plays the same scripted opponents.
 
 ## Run one pair of releases
 
 The [scheduled comparison](SITUATION-TRAINING.md#compare-rust-releases) runs
-both scenarios once per plan after the opening checks. To reproduce the
+all four scenarios once per plan after the opening checks. To reproduce the
 tactical batch alone, run this from the repository root with a new output
 directory.
 
@@ -16,7 +18,7 @@ python3 -B tools/eval-loop/rust_practice.py "$out" --refresh ladder/refresh --ba
 ```
 
 Read `comparison.json` for launcher hashes, worker kills, surviving
-Zealots, losses, attack orders and end reasons. Each run retains both
+attackers, losses, attack orders and end reasons. Each run retains both
 replays, the four-loop observations and each side's setup. These trials
 compare the actual ladder launchers with synthetic opponents. The
 defenders did not replay the original players' orders.
@@ -25,6 +27,28 @@ defenders did not replay the original players' orders.
 
 - Game 5232955 versus Tanuki on Persephone. Six Zealots received a point attack toward the enemy main at loop 3525. Two Bunkers at tracker coordinates (64, 35) and (69, 36) completed at 2707 and 2751. At 4560 four tracked Marines coincided with each Bunker and a ninth was nearby. Marine last hits killed all six opening Zealots between loops 4529 and 5522. They killed one enemy and zero workers in the first 45 seconds. The fixture supplies two four-Marine garrisons, one free Marine and four synthetic SCVs.
 - Game 5234294 versus LoremIpsum on Ley Lines. Six Zealots received the same kind of opening attack at loop 3489. The first casualty at 4522 was a Zergling around (45, 58). The wave killed 26 enemies including 18 workers over 45 seconds and all six survived through 6:00. The fixture supplies two local Lings, one Queen and eight synthetic Drones behind them.
+
+### Zerg on the Pylon slope
+
+Game 5234140 versus Zuli used Random rush and drew Zerg. Use the Zerg
+rush launcher to fix the race. All 12 original attackers died on the
+slope at (156 to 158, 78 to 80). Lings killed six, Queens two and a
+relocated Spine four. There was no withdrawal.
+
+Keep the northwest start. Two defending Ling positions come from target
+snapshots at different loops. The attack formation, two more Lings and
+the Queen placement are estimates. The Spine uses the observed root
+command, which the drill snaps to (165, 81). The mobile control removes
+only that structure. No workers are present. Compare surviving units,
+whether the defenders fell and when the Spine became visible.
+
+Across four matched pairs, four of 96 attackers survived with the
+Spine. Across two mobile pairs, 37 of 48 survived. The first observation
+of the Spine occurred at the first casualty or up to 75 loops later
+in the eight defended runs. The actual replay cannot establish that timing.
+The scripted Spine accounted for a larger share of kills than the real
+one. Use these trials to test decisions on new vision. See the local
+`reentry-1622/zerg/` reports for inferred positions and captures.
 
 ## Verify the first decision
 
@@ -74,11 +98,15 @@ defense target through the observation just before the next accepted
 command. Missing observations or an empty defense history leave the
 outcome unknown.
 
-For Rust 13d27d2c48de, the original Bunker drill and two variations
-showed nine such acquisitions on the previous build and zero observed
-on the candidate. The candidate kept 13 of 18 Zealots alive versus
-four, with 12 enemy workers killed on each side of the comparison.
-The open drill kept all six and killed eight workers on both builds.
+For Rust 13d27d2c48de, two runs of the original Bunker drill and two
+variations showed 13 such acquisitions on the previous build and zero
+observed on the candidate. Both builds had 24 unknown rows. The candidate
+kept 16 of 24 Zealots alive versus five but killed 13 workers versus 16.
+In the rerun, two Zealots received a direct attack order at loop 172,
+before the first death at 176. Four of five survivors withdrew. The
+previous build withdrew all five. That earlier divergence limits what
+the pair can tell us about the patrol change. Both runs of the open
+drill kept all six and killed eight workers on both builds.
 These variations share a starting scenario. Of seven professional
 Zealot contacts with Bunkers in 606 replays, only two had sampled exits
 and both were later in the game. Neither showed a sampled return.

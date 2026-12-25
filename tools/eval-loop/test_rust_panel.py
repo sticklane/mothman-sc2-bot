@@ -111,5 +111,50 @@ class RustPanelTests(unittest.TestCase):
             self.assertIn(value, html)
 
 
+    def test_completed_entry_batch_displays_all_four_pairs(self):
+        run = self.root / "runs/entry-rust"
+        run.mkdir(parents=True)
+        cases = (
+            ("entry-tanuki", "Persephone", "Mothman-PR", 1, 3, 4, 4),
+            ("entry-lorem", "Ley Lines", "Mothman-PR", 6, 6, 8, 8),
+            ("entry-zuli-spine", "Ley Lines", "Mothman-ZR", 3, 8, 2, 4),
+            ("entry-zuli-mobile", "Ley Lines", "Mothman-ZR", 5, 6, 5, 7),
+        )
+        entries = [
+            {
+                "id": name,
+                "map": map_name,
+                "profile": profile,
+                "archives": {
+                    "previous": f"{profile}-previous",
+                    "candidate": f"{profile}-candidate",
+                },
+                "previous": {"p1_alive_cnt": old, "enemy_workers_killed": old_workers},
+                "candidate": {"p1_alive_cnt": new, "enemy_workers_killed": new_workers},
+            }
+            for name, map_name, profile, old, new, old_workers, new_workers in cases
+        ]
+        result = {
+            "revision": "plan",
+            "entry_revision": "four-cases",
+            "number": 2,
+            "entries": entries,
+        }
+        (run / "comparison.json").write_text(json.dumps(result))
+        self.state["rust_practice"]["entry_revision"] = "four-cases"
+        self.state["jobs"]["rust"] = {"revision": "plan", "count": 3, "latest": str(run)}
+
+        html = panel(self.state, self.root)
+        self.assertIn("3 of 3 batches complete", html)
+        self.assertIn('href="runs/entry-rust/comparison.json"', html)
+        self.assertEqual(html.count("<li>"), 4)
+        for name, map_name, profile, old, new, old_workers, new_workers in cases:
+            self.assertIn(
+                f"<li>{name} · {map_name} · {profile} · "
+                f"Survivors {old} → {new} · Workers killed {old_workers} → {new_workers}</li>",
+                html,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
