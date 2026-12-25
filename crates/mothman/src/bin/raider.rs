@@ -46,6 +46,9 @@ struct Raid {
     // Each attacker commits to the closest visible nominated hall.
     #[serde(default)]
     additional_bases: Vec<[f32; 2]>,
+    // For simultaneous raids, attack-move once to the nearest point.
+    #[serde(default)]
+    advance_points: Vec<[f32; 2]>,
     // During a front drill, retreat toward the second anchor between shots.
     #[serde(default)]
     kite: bool,
@@ -118,6 +121,8 @@ impl Wave {
                 18 | 35
                     | 59
                     | 84
+                    | 86
+                    | 104
                     | 498
                     | 500
                     | 692
@@ -224,12 +229,23 @@ impl Raid {
         if !self.additional_bases.is_empty() && !self.attack_base {
             return Err("extra bases require a town hall attack");
         }
+        if !self.advance_points.is_empty()
+            && (!self.advance
+                || self.focus
+                || self.front.is_none()
+                || self.attack_base
+                || self.withdraw.is_some()
+                || race != "Zerg")
+        {
+            return Err("extra destinations require an advancing ground front");
+        }
         if self.home == self.natural
             || !self
                 .home
                 .into_iter()
                 .chain(self.natural)
                 .chain(self.additional_bases.iter().flatten().copied())
+                .chain(self.advance_points.iter().flatten().copied())
                 .all(f32::is_finite)
         {
             return Err("invalid raid anchors");
@@ -370,6 +386,7 @@ impl Raid {
             || self.warp.iter().any(|&(_, x, y)| !inside([x, y]))
             || self.withdraw.is_some_and(|point| !inside(point))
             || self.additional_bases.iter().any(|&p| !inside(p))
+            || self.advance_points.iter().any(|&p| !inside(p))
             || self
                 .zone
                 .as_ref()
@@ -459,7 +476,18 @@ impl Raid {
                 return Some(Target::Unit(tag));
             }
         }
-        let [x, y] = self.natural;
+        let distance = |[x, y]: [f32; 2]| (actor.x - x).hypot(actor.y - y);
+        let [x, y] = self
+            .advance_points
+            .iter()
+            .copied()
+            .fold(self.natural, |best, next| {
+                if distance(next) < distance(best) {
+                    next
+                } else {
+                    best
+                }
+            });
         (self.advance || actor.orders.is_empty()).then_some(Target::Point { x, y })
     }
 }
@@ -477,6 +505,8 @@ struct Stats {
     worker_targets: Vec<(u32, u64, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     base_targets: Vec<(u32, u64, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    advance_targets: Vec<(u32, u64, [f32; 2])>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     kite_orders: Vec<(u32, u64, u32)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -776,7 +806,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         for actor in actors {
             if actor.health <= 0.
-                || ((raid.attack_base || raid.withdraw.is_some())
+                || ((raid.attack_base
+                    || raid.withdraw.is_some()
+                    || !raid.advance_points.is_empty())
                     && ordered.contains_key(&actor.tag))
             {
                 continue;
@@ -870,6 +902,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     world.tick, ack.results
                 )
                 .into());
+            }
+            if !raid.advance_points.is_empty() {
+                for &(actor, target) in &commands {
+                    if let Target::Point { x, y } = target {
+                        stats.advance_targets.push((world.tick, actor, [x, y]));
+                    }
+                }
             }
             if raid.attack_base {
                 for &(actor, target) in &commands {
@@ -978,6 +1017,7 @@ mod tests {
             warp: vec![],
             attack_base: false,
             additional_bases: vec![],
+            advance_points: vec![],
             kite: false,
             zone: None,
             front: None,
@@ -1141,7 +1181,24 @@ mod tests {
             raid.target(&actor, &World::default(), 0.),
             Some(Target::Point { x: 23., y: 26. })
         );
+        raid.advance_points.push([4., 6.]);
+        assert!(raid.validate(20, "Zerg").is_ok());
+        assert_eq!(
+            raid.target(&actor, &World::default(), 0.),
+            Some(Target::Point { x: 4., y: 6. })
+        );
+        let far = Unit {
+            x: 23.,
+            y: 25.,
+            ..Default::default()
+        };
+        assert_eq!(
+            raid.target(&far, &World::default(), 0.),
+            Some(Target::Point { x: 23., y: 26. })
+        );
         raid.withdraw = Some([2., 7.]);
+        assert!(raid.validate(20, "Zerg").is_err());
+        raid.advance_points.clear();
         assert_eq!(raid.first_guest_tick(), Some(12));
         assert!(raid.validate(20, "Zerg").is_ok());
         raid.attack_base = true;
@@ -1231,6 +1288,7 @@ mod tests {
             warp: vec![],
             attack_base: false,
             additional_bases: vec![],
+            advance_points: vec![],
             kite: false,
             zone: None,
             front: None,

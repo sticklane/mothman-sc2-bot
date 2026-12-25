@@ -7,6 +7,7 @@ from math import dist
 from pathlib import Path
 
 from clips import _streams
+from construction_contact import FIRST_PRODUCTION
 from duel_advisor import command_pair, history
 from expansion_raid import checked, groups, scenario
 from formation_advisor import NAMES
@@ -85,6 +86,65 @@ def window(tick, frames, sites, commands, miners, away):
         }
 
 
+def built_pool(tag, frames):
+    """Require a matching accepted build and a new pool when the Drone disappears."""
+    ability, structure, worker = FIRST_PRODUCTION["Zerg"]
+    point = None
+    for tick, frame in frames.items():
+        for cmd in frame["commands"]:
+            if tag in cmd["tags"] and cmd["code"] == 1:
+                point = cmd["point"] if cmd["ability"] == ability else None
+        if not point or tick + 4 not in frames:
+            continue
+        before = frame["units"]
+        after = frames[tick + 4]["units"]
+        if not any(
+            u[:3] == [tag, False, worker] and dist(u[3:5], point) < 2 for u in before
+        ):
+            continue
+        if any(u[0] == tag for u in after):
+            continue
+        return any(
+            not u[1]
+            and u[2] == structure
+            and u[3:5] == point
+            and all(v[0] != u[0] for v in before)
+            for u in after
+        )
+    return False
+
+
+def labeled_windows(host, frames, sites, miners, away, start, worker):
+    side = host["player_id"]
+    end = host["end_tick"]
+    final = {u[0] for u in frames[end]["units"] if not u[1]}
+    commands = orders(frames.values())
+    with _streams(Path(host["replay_path"])) as (archive, _, proto):
+        tracker = extract(
+            proto.decode_replay_tracker_events(
+                archive.read_file("replay.tracker.events")
+            ),
+            (),
+        )
+    # The API tag includes high bits absent from the tracker. Keep recycle bits.
+    killed = deaths(tracker["events"])
+    for tag in miners:
+        key = tag & 0xFFFFFFFF
+        unit = tracker["units"].get(key)
+        if not unit or unit[0] != side or unit[2] != worker:
+            raise ValueError("miner identity mismatch")
+        if (tag in final) == (key in killed):
+            if worker == "Drone" and key not in killed and built_pool(tag, frames):
+                continue
+            raise ValueError("worker outcome disagrees with final SC2 observation")
+    rows = []
+    for tick in range(start, end - 89, 92):
+        for row in window(tick, frames, sites, commands, miners, away):
+            row["killed"] = outcome(tick, end, killed.get(row["tag"] & 0xFFFFFFFF))
+            rows.append(row)
+    return rows
+
+
 def sample(path):
     host, game, samples = checked(path)
     miners, away = groups(samples[:43], path.stem)
@@ -102,7 +162,6 @@ def sample(path):
     if dist(sites[1][0][1], game["bases"][str(side)][1:]) > 1:
         raise ValueError("wrong starting hall")
     frames = {s["tick"]: s for s in samples[1:]}
-    commands = orders(frames.values())
     # Anchor both arms at the first visible ground raider near the expansion.
     threats = {w["kind"] for w in scenario(path.stem)["front"] if not w["ally"]}
     start = next(
@@ -123,27 +182,7 @@ def sample(path):
     last = host["checkpoints"][-1]
     if last["tick"] != end:
         raise ValueError("missing final staffing checkpoint")
-    with _streams(Path(host["replay_path"])) as (archive, _, proto):
-        tracker = extract(
-            proto.decode_replay_tracker_events(
-                archive.read_file("replay.tracker.events")
-            ),
-            (),
-        )
-    # The API tag includes high bits absent from the tracker. Keep recycle bits.
-    killed = deaths(tracker["events"])
-    for tag in miners:
-        key = tag & 0xFFFFFFFF
-        unit = tracker["units"].get(key)
-        if not unit or unit[0] != side or unit[2] != "SCV":
-            raise ValueError("miner identity mismatch")
-        if (tag in final) == (key in killed):
-            raise ValueError("worker outcome disagrees with final SC2 observation")
-    rows = []
-    for tick in range(start, end - 89, 92):
-        for row in window(tick, frames, sites, commands, miners, away):
-            row["killed"] = outcome(tick, end, killed.get(row["tag"] & 0xFFFFFFFF))
-            rows.append(row)
+    rows = labeled_windows(host, frames, sites, miners, away, start, "SCV")
     return {
         "case": path.stem,
         "binary": host["binary_sha256"],

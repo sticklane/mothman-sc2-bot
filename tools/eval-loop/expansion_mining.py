@@ -22,7 +22,12 @@ def deliveries(samples, hall, site=SITE):
         returning = set()
         for tag, x, y, ability, target, buffs in frame["workers"]:
             loaded = 271 in buffs or 272 in buffs
-            if nearby and loaded and target == hall and ability in (296, 3667):
+            if (
+                nearby
+                and loaded
+                and target == hall
+                and ability in (296, 299, 1184, 3667)
+            ):
                 returning.add(tag)
             if nearby and tag in previous and not loaded and dist((x, y), site) <= 3.5:
                 events.append((frame["tick"], tag))

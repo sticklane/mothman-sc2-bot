@@ -116,6 +116,27 @@ python3 -B tools/eval-loop/expansion_mining.py report --raid "$vision" "$out"/{c
 
 The report checks the map, replay hash, side, original hall tag and observation times. Count an unload when a loaded miner returning to that hall loses its cargo nearby on the next observation. This can miss fast transitions. Total minerals collected includes other bases. Repeat both binaries since the lobby seed and unit paths can vary.
 
+### Can workers keep mining during simultaneous attacks?
+
+Use a fresh output directory outside the repository and frozen binaries for both arms. Build the scripted raider with support for separate attack destinations. Start with one pair by appending `--cases north-Terran-blast-usual` to each Python invocation. Inspect the first changed order before running the full matrix in a new directory.
+
+```bash
+inputs=("$arena" "$control" "$candidate" "$raider" "$out")
+script=tools/eval-loop/parallel_mining.py
+python3 -B "$script" run "${inputs[@]}" --jobs 4
+python3 -B "$script" stage "${inputs[@]}"
+vision="$out/observations"
+xargs -r -n 2 -P 4 podman run --rm --network none --pull=never \
+  -v "$vision/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$vision/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out < "$vision/jobs.txt"
+python3 -B "$script" report "${inputs[@]}" --motion "$motion" --risk "$risk" > "$out/results.jsonl"
+```
+
+Each case sends five Banelings to each of two mining bases. The screen variant adds four Zerglings on each front. Compare two expansions on Persephone with a main and an expansion on Magannatha. The 36 pairs cover all three races and three command budgets. Check the usual budget separately. Budget omissions count attempts, including retries. Compare enemy-credited worker losses, halls, observed unloads at each site and total minerals. A worker missing at the last observation may have become a structure.
+
+Use frozen weights from the motion and risk training steps above. Omit both model flags for gameplay measurements alone. The model reports in `base-models.json` and `clean-models.json` use the same first sighting loop for both arms. Check the observed inputs because paths can vary. Compare the 240-loop risk forecast with the distance-only model and the arrival forecast with staying in the same numbered base or lane. Compare order accuracy with the most common recorded order on the same eligible windows. The predictions are offline. Matching a bot order does not establish that the order was good.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.
