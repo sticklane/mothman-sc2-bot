@@ -3,8 +3,11 @@ from unittest.mock import patch
 
 from gas_pressure import (
     PRODUCTION,
+    REAPERS,
     compare,
+    first_divergence,
     mine_exchange,
+    opening_wait,
     production_starts,
     production_wait,
     trial,
@@ -12,6 +15,41 @@ from gas_pressure import (
 
 
 class GasPressure(unittest.TestCase):
+    def test_only_interpret_changed_commands_on_matched_states(self):
+        a = {"tick": 0, "digest": "seen", "commands": []}
+        b = dict(a, tick=4)
+        self.assertIsNone(first_divergence([a, b], [a, b]))
+        c = dict(b, commands=[{"ability": 321}])
+        self.assertEqual(first_divergence([a, b], [a, c]), 4)
+        with self.assertRaises(ValueError):
+            first_divergence([a, b], [a, dict(c, digest="different")])
+        with self.assertRaises(ValueError):
+            first_divergence([a, b], [a])
+        with self.assertRaises(ValueError):
+            first_divergence([a, b], [a, dict(b, tick=8)])
+
+    def test_reaper_openings_and_idle_evidence(self):
+        self.assertEqual(len(REAPERS), 6)
+        for key, (seed, _) in REAPERS.items():
+            with self.assertRaisesRegex(ValueError, "Wrong start"):
+                trial(None, None, None, seed + 1, reapers=key)
+
+        def frame(t, source, code):
+            return {"tick": t, "commands": [{"source": source, "code": code}]}
+
+        frames = [
+            frame(0, 1, 1),
+            frame(4, 1, 41),
+            frame(8, None, 1),
+            frame(12, 1, 1),
+            frame(60, 1, 1),
+        ]
+        frames[2].update(bank=105, first_gas="blocked_by_incomplete_production_site")
+        result = opening_wait({"study": {"frames": frames}, "stats": {}}, 60)
+        self.assertEqual(result["first_funded_gas_block"], {"tick": 8, "minerals": 105})
+        self.assertEqual(result["max_gap_between_purchases"], 12)
+        self.assertEqual(result["accepted_purchase_frames"], 2)
+
     def test_pressure_plans_guard_against_wrong_replays(self):
         for name, (seed, count, times) in PRODUCTION.items():
             self.assertTrue(all(t % 4 == 0 and 2800 <= t < 13440 for t in times))

@@ -330,3 +330,35 @@ armyExcessPair phase pending = refl
 armyCasualtyKeepsCompletion : (pending : Bool) → advanceArmy completeArmy (armyObservation pending 1) 2 ≡ armyOk completeArmy
 unfolding advanceArmy armyAdvanceChecked armyAdvanceValid armyObserve armyCount
 armyCasualtyKeepsCompletion pending = refl
+
+-- Two whole-producer purchases in one observation. The first is funded.
+-- The second slot is initially open. A declined order releases its claim.
+secondSlot : Bool → Bool → Bool → Bool
+secondSlot true true funded = false
+secondSlot true false funded = funded
+secondSlot false same funded = funded
+
+independentSlot : (accepted : Bool) → secondSlot accepted false true ≡ true
+unfolding secondSlot
+independentSlot true = refl
+independentSlot false = refl
+
+exclusiveSlot : (funded : Bool) → secondSlot true true funded ≡ false
+unfolding secondSlot
+exclusiveSlot funded = refl
+
+releasedSlot : (same funded : Bool) → secondSlot false same funded ≡ funded
+unfolding secondSlot
+releasedSlot same funded = refl
+
+-- Apply to each resource independently before scheduling a second purchase.
+preserveNext : (bank first next : ℕ) → first + next ≤ bank → next ≤ bank - first
+preserveNext bank first next enough = omega (enough)
+
+afterReceipt : Bool → ℕ → ℕ → ℕ
+afterReceipt true bank first = bank - first
+afterReceipt false bank first = bank
+
+secondPurchase : Bool → Bool → ℕ → ℕ → ℕ → Bool
+secondPurchase accepted same bank first next =
+  secondSlot accepted same (ltb next (afterReceipt accepted bank first + 1))

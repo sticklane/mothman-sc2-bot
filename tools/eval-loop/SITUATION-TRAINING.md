@@ -43,6 +43,41 @@ and all other emitted orders except camera with `charged_events`. Check
 individual rolling windows and every purchase omission. Review travel,
 order changes and nearby allies before calling a repeat wasted.
 
+### Diagnose an opening
+
+Use the verified ZIP run to compare the actual Rust and Racket profiles.
+Each release directory holds the unmodified `runs/verified/replays` and
+`cache/mothman_zip` used for those games. To compare a new Rust change,
+build baseline and trial from the same crate path at the respective revisions.
+Freeze each executable before changing the source. Use a distinct Cargo
+target per worktree, or reuse one target for successive builds in one tree.
+Reusing a target across copied manifests with matching names and timestamps
+can return the previous executable. Verify that a behavioral experiment
+changed the binary and the intended command.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks"
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+python3 -B -m opening_parity "$checks/spend-1331/release" > "$out/parity.json"
+python3 -B -m gas_pressure "$baseline" "$candidate" "$out" --reapers all > "$out/openings.jsonl"
+```
+
+Use the `siege` binary for both arms. For a quick first comparison choose
+`--reapers incorporeal-terran`. The six starts cover Terran, Protoss and
+Zerg on Incorporeal and Persephone. They inject two, three and four Reapers
+at loops 3584, 4480 and 5376 against a developing economy. This tests
+defense during construction. Kosec's real trajectory and targeting are not
+recreated. Both arms must agree on the observation through the first changed
+command. Compare workers and army at the common tracker tick, purchase gaps,
+first army, expansion and losses. Keep the three races separate.
+
+`first_funded_gas_block` requires an observed pending production site,
+an idle purchase decision and a reservation that succeeds on the observed
+ledger. It does not verify eventual SC2 placement. `first_gas_frames` counts
+observations before the first wave. Missing diagnostics in older binaries
+are unknown. Do not treat an empty reason table as a clean bill of health.
+
 ### Which threats draw direct attacks?
 
 ```sh

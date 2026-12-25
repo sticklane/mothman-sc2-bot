@@ -2,7 +2,8 @@
 
 import argparse
 import json
-from itertools import zip_longest
+from collections import Counter
+from itertools import pairwise, zip_longest
 from math import dist
 from pathlib import Path
 from statistics import mean
@@ -114,6 +115,16 @@ PRODUCTION = {
 }
 
 
+# Recreate the growing Reaper pressure from 5232806 and 5232149 on two
+# existing starts. Keep the approach fixed across races, with no camera limit.
+REAPERS = {
+    f"{name}-{race.lower()}": (seed, race)
+    for name, seed in (("incorporeal", 5229465), ("persephone", 5233356))
+    for race in ("Terran", "Protoss", "Zerg")
+}
+REAPER_WAVES = ((3584, 2), (4480, 3), (5376, 4))
+
+
 def trial(
     arena,
     binary,
@@ -123,13 +134,22 @@ def trial(
     transfer=None,
     mines=None,
     production=None,
+    reapers=None,
     caps=None,
 ):
-    if sum(v is not None for v in (transfer, mines, production)) > 1:
+    if sum(v is not None for v in (transfer, mines, production, reapers)) > 1:
         raise ValueError("Choose one drill family")
     if caps is None:
         caps = list(map(int, release_caps()))
-    if production is not None:
+    if reapers is not None:
+        expected, race = REAPERS[reapers]
+        if seed != expected:
+            raise ValueError("Wrong start for Reaper drill")
+        level, _, _, x, y = PRODUCTION_STARTS[seed]
+        opponent, rush, limit, start = "Terran", False, 7616, 4
+        arrivals = [(t, 49, count, x, y) for t, count in REAPER_WAVES]
+        folder = folder / "reapers" / reapers
+    elif production is not None:
         expected, count, times = PRODUCTION[production]
         if seed != expected:
             raise ValueError("Wrong start for production drill")
@@ -331,6 +351,53 @@ def production_wait(frames):
     }
 
 
+def first_divergence(left, right):
+    """Reject different observations before the intervention, including its frame."""
+    if not left or not right:
+        raise ValueError("Missing opening frames")
+    for i, (a, b) in enumerate(zip(left, right)):
+        t = i * 4
+        if (
+            a["tick"] != t
+            or b["tick"] != t
+            or not a.get("digest")
+            or a["digest"] != b["digest"]
+        ):
+            raise ValueError(f"Unmatched opening at loop {t}")
+        if a["commands"] != b["commands"]:
+            return t
+    if len(left) != len(right):
+        raise ValueError("Unexplained opening length difference")
+    return None
+
+
+def opening_wait(match, until):
+    """Measure accepted purchases and funded gas opportunities before contact."""
+    reasons = Counter()
+    first = None
+    times = []
+    for f in match["study"]["frames"]:
+        t = f["tick"]
+        if t >= until:
+            break
+        if reason := f.get("first_gas"):
+            reasons[reason] += 1
+            if first is None and reason == "blocked_by_incomplete_production_site":
+                first = {"tick": t, "minerals": f["bank"]}
+        if any(c.get("source") == 1 and c["code"] == 1 for c in f["commands"]):
+            times.append(t)
+    return {
+        "accepted_purchase_frames": len(times),
+        "max_gap_between_purchases": max(
+            (b - a for a, b in pairwise(times)), default=None
+        ),
+        "first_gas_frames": dict(reasons),
+        "first_funded_gas_block": first,
+        "first_army": match["stats"].get("first_army"),
+        "expansion_order": match["stats"].get("expansion_order"),
+    }
+
+
 def compare(before, after, *, relax_trial=False):
     same = before["binary_sha256"] == after["binary_sha256"]
     if relax_trial and (
@@ -343,6 +410,13 @@ def compare(before, after, *, relax_trial=False):
         if not (relax_trial and k == "caps")
     ):
         raise ValueError("Invalid binary or drill settings for this comparison")
+    opening = {}
+    if any(m["study"].get("start") == 4 for m in (before, after)):
+        if before["study"].get("start") != after["study"].get("start"):
+            raise ValueError("Mismatched opening study windows")
+        opening["first_command_change_loop"] = first_divergence(
+            before["study"]["frames"], after["study"]["frames"]
+        )
     games = [replay(m) for m in (before, after)]
     if any(games[0][k] != games[1][k] for k in ("map", "patch", "bases", "build")):
         raise ValueError("Unmatched replay starts")
@@ -380,6 +454,11 @@ def compare(before, after, *, relax_trial=False):
                 if m.get("race") == "Terran"
                 else {}
             ),
+            **(
+                {"opening": opening_wait(m, attack)}
+                if m["study"].get("start") == 4
+                else {}
+            ),
             "production_wait": production_wait(m["study"]["frames"]),
             "workers_lost_since_wave": since["worker_losses"],
             "structures_lost_since_wave": completed_losses(
@@ -398,6 +477,7 @@ def compare(before, after, *, relax_trial=False):
         }
 
     return {
+        **opening,
         "seed": before["seed"],
         "ticks": [t0, t1],
         "first_changed_commands": changed,
@@ -427,6 +507,11 @@ def main():
         choices=[*PRODUCTION, "all"],
         help="Repeated pressure during production growth",
     )
+    which.add_argument(
+        "--reapers",
+        choices=[*REAPERS, "all"],
+        help="Test all three openings under Reaper pressure",
+    )
     p.add_argument(
         "--relax-trial",
         action="store_true",
@@ -438,6 +523,7 @@ def main():
     caps = list(map(int, release_caps()))
     jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
     for family, cases in (
+        ("reapers", REAPERS),
         ("production", PRODUCTION),
         ("mines", MINES),
         ("transfer", TRANSFERS),

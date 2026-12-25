@@ -958,6 +958,7 @@ pub fn play(
             }
             stats.charged_events += batch.spent.events;
         }
+        let trace_idle = study.is_some() && active && plan.is_none();
         if let Some(order) = plan
             && let Some(receipt) = order.settle(&admitted)?
         {
@@ -1009,6 +1010,9 @@ pub fn play(
                 first_supply_at_expansion.get_or_insert(world.tick);
             }
             stats.record(world.tick, receipt);
+        }
+        if trace_idle && let Some(trace) = &mut study {
+            trace.first_gas(frame.first_gas_status(world.tick, &mut ledger));
         }
         setup(&mut game, &world, &data, &map)?;
         previous = Some(world);

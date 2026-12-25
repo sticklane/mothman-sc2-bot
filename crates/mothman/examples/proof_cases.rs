@@ -2,6 +2,7 @@
 use mothman::arbitration::{Decision, Intent, can_append, decide};
 
 fn main() {
+    ledger_cases();
     let mut index = 0;
     for (kind, term) in [
         (Intent::Routine, "routine"),
@@ -149,4 +150,62 @@ fn army_cases() {
         }
     }
     assert_eq!(index, 176);
+}
+
+// Exercise actual whole-producer ledger claims, including a distinct lane of
+// a busy producer and exact affordability after a declined first command.
+fn ledger_cases() {
+    use mothman::economy::{
+        Claim, ProducerTag, ProductionSlot, Purchase, ResourceLedger, Resources,
+    };
+    let slot = ProductionSlot {
+        producer: ProducerTag(1),
+        index: 0,
+    };
+    let price = |minerals| Resources {
+        minerals,
+        ..Resources::default()
+    };
+    let mut n = 0;
+    for accepted in [false, true] {
+        for same in [false, true] {
+            let other = ProductionSlot {
+                producer: ProducerTag(if same { 1 } else { 2 }),
+                index: 1,
+            };
+            for bank in [75, 124, 125, 126] {
+                let mut ledger = ResourceLedger::new(price(bank), [slot, other], [], []);
+                let reserve = ledger
+                    .reserve(Purchase {
+                        price: price(75),
+                        count: 1,
+                        candidates: &[slot],
+                        claim: Claim::Producer,
+                        upgrade: None,
+                    })
+                    .unwrap();
+                reserve
+                    .commit(if accepted {
+                        std::slice::from_ref(&slot)
+                    } else {
+                        &[]
+                    })
+                    .unwrap();
+                let permitted = !ledger
+                    .preview(Purchase {
+                        price: price(50),
+                        count: 1,
+                        candidates: &[other],
+                        claim: Claim::Producer,
+                        upgrade: None,
+                    })
+                    .is_empty();
+                println!(
+                    "\nledger{n} : secondPurchase {accepted} {same} {bank} 75 50 ≡ {permitted}"
+                );
+                println!("unfolding secondPurchase secondSlot afterReceipt\nledger{n} = refl");
+                n += 1;
+            }
+        }
+    }
 }

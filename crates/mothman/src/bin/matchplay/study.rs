@@ -21,6 +21,8 @@ struct Frame {
     tick: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     production: Option<ProductionSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_gas: Option<&'static str>,
     digest: String,
     neutral_tags: String,
     commands: Vec<Command>,
@@ -197,6 +199,7 @@ impl Study {
             enemy_cells,
             zones,
             production: None,
+            first_gas: None,
             batteries,
             oracles,
             town_halls,
@@ -209,6 +212,12 @@ impl Study {
             omissions: None,
             units,
         });
+    }
+
+    pub fn first_gas(&mut self, status: Option<&'static str>) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.first_gas = status;
+        }
     }
 
     pub fn omissions(&mut self, proposals: &[CommandTrace]) {

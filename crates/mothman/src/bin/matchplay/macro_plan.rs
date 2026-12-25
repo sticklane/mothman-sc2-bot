@@ -162,6 +162,29 @@ fn gas_goal(income: Income) -> u32 {
     }
 }
 
+fn first_gas_status(
+    gas: &GasProduction,
+    awaiting_observation: bool,
+    ledger: &mut ResourceLedger,
+) -> Option<&'static str> {
+    let bank = ledger.available();
+    let price = gas.price();
+    if gas.completed() {
+        None
+    } else if awaiting_observation || gas.observed_pending() {
+        Some("pending")
+    } else if gas.open_slots().next().is_none() {
+        Some("no_observed_worker_geyser_pair")
+    } else if bank.minerals < price.minerals || bank.gas < price.gas {
+        Some("unfunded")
+    } else if gas.reserve(ledger).is_none() {
+        Some("no_ledger_slot")
+    } else {
+        // Releasing this reservation leaves the ledger intact. No placement is queried.
+        Some("blocked_by_incomplete_production_site")
+    }
+}
+
 // Count one future purchase only when the current train order will finish
 // before the provider. A consumed producer or a longer queue has no such slot.
 fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horizon: f32) -> bool {
@@ -192,6 +215,28 @@ fn funds_reinforcement(
 }
 
 impl Frame {
+    pub(super) fn first_gas_status(
+        &self,
+        tick: u32,
+        ledger: &mut ResourceLedger,
+    ) -> Option<&'static str> {
+        if self.sites != 0
+            || !self.building.observed_pending()
+            || self.rush.is_some()
+            || self.opening.is_some()
+            || self.threatened
+            || self.worker_raid
+        {
+            return None;
+        }
+        first_gas_status(
+            self.gas.as_ref()?,
+            self.gas_receipt
+                .is_some_and(|last| tick.saturating_sub(last) <= 4),
+            ledger,
+        )
+    }
+
     pub fn observe(
         world: &World,
         data: &UnitData,
@@ -1011,6 +1056,67 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn first_gas_reports_the_production_gate_only_for_a_funded_reservation() {
+        use mothman::world::UnitType;
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 100.,
+            progress: 1.,
+            ..Unit::default()
+        };
+        let geyser = Unit {
+            vespene_contents: 1500,
+            ..unit(3, 342, 4.)
+        };
+        let mut world = World {
+            allies: [(1, unit(1, 18, 1.)), (2, unit(2, 45, 2.))].into(),
+            neutral: [(3, geyser)].into(),
+            ..World::default()
+        };
+        let data = UnitData {
+            units: [(
+                20,
+                UnitType {
+                    ability: 320,
+                    mineral_cost: 75,
+                    structure: true,
+                    ..UnitType::default()
+                },
+            )]
+            .into(),
+        };
+        for (minerals, occupied, receipt, expected) in [
+            (74, false, false, "unfunded"),
+            (75, true, false, "no_ledger_slot"),
+            (75, false, true, "pending"),
+            (75, false, false, "blocked_by_incomplete_production_site"),
+        ] {
+            let gas = GasProduction::observe(&world, &data, WorkerRace::Terran).unwrap();
+            let bank = Resources {
+                minerals,
+                ..Resources::default()
+            };
+            let mut ledger = ResourceLedger::new(
+                bank,
+                gas.open_slots(),
+                occupied.then_some(ProducerTag(2)),
+                [],
+            );
+            assert_eq!(first_gas_status(&gas, receipt, &mut ledger), Some(expected));
+            assert_eq!(ledger.available(), bank);
+        }
+        world.allies.remove(&2);
+        let gas = GasProduction::observe(&world, &data, WorkerRace::Terran).unwrap();
+        let mut ledger = ResourceLedger::new(gas.price(), gas.open_slots(), [], []);
+        assert_eq!(
+            first_gas_status(&gas, false, &mut ledger),
+            Some("no_observed_worker_geyser_pair")
+        );
+    }
 
     #[test]
     fn forecast_only_credits_a_building_finishing_its_last_train_order() {

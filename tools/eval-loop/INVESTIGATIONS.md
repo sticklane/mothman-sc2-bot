@@ -20,7 +20,38 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-1. **Repeated movement at blocked exits.** Reserved production now runs
+1. **Build orders across all profiles.** Start with the first undeclared
+   wait. In eight six-minute games on Acropolis, every Rust entry had fewer
+   workers at two minutes than its paired Racket entry. Standard Rust got
+   its first army unit earlier in all four games. Gas started later, with
+   order gaps of 44 to 48 seconds before contact. Six controlled starts
+   found 222 to 255 observations with a funded gas reservation available
+   while the first production site was pending. See
+   [opening checks](SITUATION-TRAINING.md#diagnose-an-opening) and
+   `spend-1331/quiet/racket.md`.
+
+   Separate a goal's prerequisites from its resource conflicts. Mark
+   milestones ordered, under construction, ready or failed. When the next
+   goal must wait, protect its producer, cost and earliest feasible start.
+   Let a disjoint worker or building use only the surplus. Show the reason
+   for each wait, including a deliberate save. Preserve the first defender
+   and account for shared Larva, consumed Drones and Orbital morphs.
+
+   Test next against the actual book for each standard matchup. Then
+   exercise Random reveals and rush milestones. Keep safe and attacked
+   controls. Check workers and gas alongside initial defense, lost workers,
+   army trades and completed expansions. A 16-Hatch opening and a Pool
+   opening have different commitments. Use the Racket executor and pro
+   openings with the same intent as references. A command gap alone is
+   insufficient grounds to spend.
+
+   Reject universal early gas, earlier expansion and extra worker targets
+   in isolation. Early gas plus pretraining improved Terran on both starts,
+   but hurt the Zerg and Protoss controls. Keep the observation, discard
+   the blanket change. Test the general planner with fresh starts and an
+   explicit army reservation before promotion. See `spend-1331/report.md`.
+
+2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676
    to zero in four repeated wave drills. Worker survival and army trades
    varied. A trapped tank accounted for 154 repeats in a minute. Reject
@@ -29,14 +60,14 @@ decisions. Historical Racket experiments are outside the active queue.
    unit makes progress, then compare an alternate path with keeping the
    order. Check worker losses, unit trades and time to first shot together.
    See `spend-1331/report.md` and [drills](SITUATION-TRAINING.md#compare-orders-under-the-release-limits).
-2. **Worker response to a lone scout.** The damage-triggered pair prevented
+3. **Worker response to a lone scout.** The damage-triggered pair prevented
    38 worker deaths in eight attacks, with no pulls for three benign scouts.
    All used one map and seed. Compare zero, one and two healthy responders
    in the same attacks on a second map. Keep the smallest response that
    preserves the workers and mining, returns to work and leaves passing
    scouts alone. Check the deployed source independently of the copy on
    main. See `commitments-1027/report.md`.
-3. **Threats covered by other units.** Resolve whether enough weapons can
+4. **Threats covered by other units.** Resolve whether enough weapons can
    reach the dangerous target before the screen kills the attackers.
    The isolated gun improved, the two-gun trial lost up to 50 Marines vs
    40, and early Baneling interception failed with additional attackers.
@@ -45,7 +76,7 @@ decisions. Historical Racket experiments are outside the active queue.
    the live target rule. See `approach-0933`, `intercept-0719` and
    `retarget-0633`. Close the old Blink and interception variants as
    unsuitable for general deployment.
-4. **Production after expansion.** Determine whether the old missing
+5. **Production after expansion.** Determine whether the old missing
    second gas pattern still occurs with current code and actual gas demand.
    Replay 5229465 and 5228800 against the current opening with a quiet
    control and early pressure. Check the first unfulfilled purchase,
@@ -57,7 +88,7 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Decisions already made
 
-* Keep human-like release limits and free camera moves. Current upload
+* Keep human-like release limits. Cameras and reserved production are free. Current upload
   windows showed 260 orders in a minute in seven of 37 Rust player-games.
   Low APM alone does not establish a blocked command. See `line-1303/apm/sc2.md`.
 * Leave the Rust formation comparator disabled. Both revisions lost
@@ -65,9 +96,11 @@ decisions. Historical Racket experiments are outside the active queue.
   pullback improved 7 of 10 new Roach layouts at 120 loops, but across
   all 12 cases it killed six fewer Zerglings and saved no Roaches.
   Reject a general pullback. See `line-1303/report.md`.
-* Retain the time-aware blend as an offline forecast benchmark. It improved
-  log loss on reused development games. Accuracy and the effect on play
-  remain uncertain. Do not replace the live model on that evidence.
+* Use the tempo blend as the next offline benchmark. It gained 126 correct
+  labels on reused development data but lost 39 correct target switches.
+  A switch preference recovered recall at a cost in false positives.
+  Keep both out of the live dispatcher. Train on a new outcome objective
+  only after a matched play test can score the competing actions.
 
 * Selection reconstruction was fixed and the order predictor retrained.
   Professional agreement is diagnostic. It does not justify changing an
@@ -84,6 +117,19 @@ decisions. Historical Racket experiments are outside the active queue.
   Do not treat every explosive unit as the equivalent of a sieged Tank.
   Scoring should account for allied damage and viable alternative victims.
   See `approach-0933`.
+
+## Operational checks
+
+* All 16 accounts were active after release f7390d302880. Use
+  `arena_queue.py` to separate unstarted games from failures. Standard
+  Zerg still had five unstarted matches. Random rush game 5232220 ended
+  at loop four under the previous release. Four local starts passed but
+  did not reproduce the same Random draw. Capture the next failure log.
+* Keep the eight Racket entries frozen for comparison. Compare exact
+  releases and opponent strength. Reset rating windows on verified uploads,
+  retain exposure counts per matchup, and distinguish self-play, forfeits,
+  external games and incomplete draws. The target is 1700 in every Rust
+  profile. No measured release-wide gain yet.
 
 ## Separate access issue
 
