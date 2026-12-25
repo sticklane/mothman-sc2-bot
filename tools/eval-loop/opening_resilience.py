@@ -1,0 +1,379 @@
+"""Interrupt a real opening and verify recovery from SC2 tracker events."""
+
+import argparse
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from assault_study import frames
+from clips import _streams
+from formation_trial import release_caps
+from native_match import resolve_map, run_match, validate_loss_trace
+from native_opening import sha256
+
+RACES = {"T": "Terran", "P": "Protoss", "Z": "Zerg", "X": "Random"}
+# Unit IDs are from the observation. Tracker events carry names.
+UNITS = {
+    "Terran": (21, "Barracks", 45, "SCV", {"Marine", "Reaper", "Marauder"}),
+    "Protoss": (62, "Gateway", 84, "Probe", {"Zealot", "Stalker", "Adept"}),
+    "Zerg": (89, "SpawningPool", 104, "Drone", {"Zergling"}),
+}
+# Tech buildings enable these units but do not train them directly.
+TECH = {
+    "Protoss": (72, "CyberneticsCore", {"Stalker", "Adept"}),
+    "Zerg": (89, "SpawningPool", {"Zergling", "Queen"}),
+}
+PROFILES = [code + suffix for suffix in ("", "R") for code in RACES]
+MINUTE = 1344
+
+
+def fault(race, case, tick):
+    site, _, worker, _, _ = UNITS[race]
+    if case == "tech" and race in TECH:
+        return {"tick": tick, "kind": TECH[race][0], "count": 1}
+    if case == "workers":
+        return {"tick": tick, "kind": worker, "count": 3}
+    if case == "site" or (case == "builder" and race == "Terran"):
+        return {"tick": tick, "kind": site, "count": 1, "builder": case == "builder"}
+    raise ValueError(f"unsupported loss {case} for {race}")
+
+
+def verify_prefix(quiet, disturbed, tick):
+    for key in (
+        "race",
+        "requested",
+        "rush_goal",
+        "seed",
+        "map_sha256",
+        "player_id",
+        "opponent",
+        "difficulty",
+        "caps",
+        "gas",
+        "expand",
+        "wait_for_support",
+        "loop_limit",
+    ):
+        if quiet.get(key) != disturbed.get(key):
+            raise ValueError(f"different {key}")
+    if ("support_tech" in quiet) != ("support_tech" in disturbed):
+        raise ValueError("different support policy")
+    for record in (quiet, disturbed):
+        if record["study"]["start"] != 4 or record["end_tick"] <= tick + 4:
+            raise ValueError("missing opening or loss observation")
+    for a, b in zip(*(frames(d, allow_terminal=True) for d in (quiet, disturbed))):
+        if a["tick"] > tick:
+            break
+        if any(a.get(k) != b.get(k) for k in ("digest", "units", "commands")):
+            raise ValueError(f"divergence before intervention at {a['tick']}")
+
+
+def tracker(path):
+    with _streams(path) as (archive, _, protocol):
+        data = archive.read_file("replay.tracker.events")
+        for event in protocol.decode_replay_tracker_events(data):
+            if "m_unitTagIndex" not in event:
+                continue
+            tag = protocol.unit_tag(event["m_unitTagIndex"], event["m_unitTagRecycle"])
+            yield (
+                event["_gameloop"],
+                event["_event"].split(".")[-1],
+                tag,
+                event.get("m_controlPlayerId"),
+                event.get("m_unitTypeName", b"").decode(),
+                protocol.unit_tag(
+                    event["m_creatorUnitTagIndex"], event["m_creatorUnitTagRecycle"]
+                )
+                if event.get("m_creatorUnitTagIndex") is not None
+                else None,
+            )
+
+
+def milestones(events, player, race, case, receipt):
+    """Count completions and births. A replacement must have a new tag."""
+    _, site, _, worker, army = UNITS[race]
+    if case == "tech":
+        _, site, army = TECH[race]
+    rebuild = case in ("site", "tech")
+    tick = receipt["tick"]
+    # Live tags include a namespace above the tracker index and recycle bits.
+    lost = {u["tag"] & 0xFFFFFFFF for u in receipt["targets"]}
+    foundation = receipt.get("foundation", {}).get("tag", 0) & 0xFFFFFFFF
+    names = {}
+    replacements = set()
+    complete = set()
+    existing = set()
+    new_workers = set()
+    deaths = set()
+    checked = False
+    start = ready = born = None
+    for loop, event, tag, owner, name, creator in events:
+        if loop > tick and not checked:
+            checked = True
+            if (
+                case == "tech"
+                and race == "Zerg"
+                and not any(names.get(t) == "RoachWarren" for t in existing)
+            ):
+                raise ValueError("expected a completed Roach Warren before the loss")
+            expected = site if rebuild else worker
+            if not all(names.get(t) == expected for t in lost) or (
+                case == "builder" and names.get(foundation) != site
+            ):
+                raise ValueError("replay target does not match loss receipt")
+        if event in ("SUnitBornEvent", "SUnitInitEvent") and owner == player:
+            names[tag] = name
+            if event == "SUnitBornEvent" and name == worker and loop > tick:
+                new_workers.add(tag)
+            if (
+                event == "SUnitInitEvent"
+                and name == site
+                and (
+                    (rebuild and loop > tick and tag not in lost)
+                    or (case == "builder" and tag == foundation)
+                )
+            ):
+                replacements.add(tag)
+                if start is None:
+                    start = loop
+            if (
+                loop > tick
+                and event == "SUnitBornEvent"
+                and name in army
+                and born is None
+                and (
+                    case == "workers"
+                    or creator in complete
+                    or ((race == "Zerg" or case == "tech") and complete)
+                )
+            ):
+                # A technology prerequisite is distinct from the unit that trains.
+                born = loop
+        elif event == "SUnitDiedEvent":
+            existing.discard(tag)
+            complete.discard(tag)
+            if tag in lost and tick < loop <= receipt["verified_tick"]:
+                deaths.add(tag)
+        elif event == "SUnitDoneEvent" and loop <= tick:
+            existing.add(tag)
+        elif event == "SUnitDoneEvent" and loop > tick and tag in replacements:
+            complete.add(tag)
+            if ready is None:
+                ready = loop
+        if (
+            case == "workers"
+            and deaths == lost
+            and ready is None
+            and len(new_workers) >= len(lost)
+        ):
+            ready = loop
+    if deaths != lost:
+        raise ValueError("tracker did not confirm the injected deaths")
+    return start, ready, born
+
+
+def worker_recovery(samples, receipt, third_birth):
+    # A Drone disappears from the roster when construction starts, even though
+    # its tracker death can be deferred until the structure finishes.
+    tick = receipt["tick"]
+
+    def live(frame):
+        return {
+            u[0]
+            for u in frame["units"]
+            if not u[1] and u[2] == receipt["kind"] and u[5] > 0
+        }
+
+    before = live(samples[tick // 4])
+    lost = {u["tag"] for u in receipt["targets"]}
+    if not lost <= before or lost & live(samples[receipt["verified_tick"] // 4]):
+        raise ValueError("worker loss differs from observed roster")
+    if third_birth is None:
+        return None
+    return next(
+        (
+            f["tick"]
+            for f in samples
+            if f["tick"] >= third_birth and len(live(f)) >= len(before)
+        ),
+        None,
+    )
+
+
+def evaluate(quiet, game, path, case, tick, timeout):
+    verify_prefix(quiet, game, tick)
+    validate_loss_trace(game, [fault(game["race"], case, tick)])
+    receipt = game["losses"][0]
+    if case == "site" and receipt["targets"][0]["progress"] >= 1:
+        raise ValueError("expected a loss during construction")
+    if case == "tech" and receipt["targets"][0]["progress"] < 1:
+        raise ValueError("expected a completed prerequisite")
+    start, ready, born = milestones(
+        tracker(path), game["player_id"], game["race"], case, receipt
+    )
+
+    births = None
+    if case == "workers":
+        births = ready
+        ready = worker_recovery(game["study"]["frames"], receipt, births)
+
+    def seconds(value):
+        return None if value is None else round(value / 22.4, 2)
+
+    def delta(value):
+        return None if value is None else seconds(value - tick)
+
+    prior = quiet["stats"]["first_army"]
+    return {
+        "case": case,
+        "race": game["race"],
+        "opponent": game["opponent"],
+        "map": game["map"],
+        "seed": game["seed"],
+        "quiet_sha256": quiet["binary_sha256"],
+        "siege_sha256": game["binary_sha256"],
+        "replay_sha256": game["replay_sha256"],
+        "deadline_loops": timeout,
+        "tick": tick,
+        "target_tags": [t["tag"] for t in receipt["targets"]],
+        "foundation_start_seconds": seconds(start),
+        "recovered_after": delta(ready),
+        "third_worker_birth_after": delta(births),
+        "combat_birth_after": delta(born),
+        "first_army_delay": seconds(game["stats"]["first_army"] - prior)
+        if game["stats"]["first_army"] and prior and prior > tick
+        else None,
+        "recovered_by_deadline": ready is not None and ready <= tick + timeout,
+        "follow_on_by_deadline": born is not None and born <= tick + timeout,
+        "passed": all(t is not None and t <= tick + timeout for t in (ready, born)),
+        "expansion_order_seconds": [
+            seconds(m["stats"].get("expansion_order")) for m in (quiet, game)
+        ],
+        "expansion_complete_seconds": [
+            seconds(m["stats"].get("expansion_complete")) for m in (quiet, game)
+        ],
+        "supply": [m["checkpoints"][-1]["used"] for m in (quiet, game)],
+        "workers": [m["checkpoints"][-1]["workers"] for m in (quiet, game)],
+        "end_ticks": [m["end_tick"] for m in (quiet, game)],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "bin", type=Path, help="same-build directory containing matchplay and siege"
+    )
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--arena", type=Path, default=Path.home() / "sc2-local-arena")
+    parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=PROFILES)
+    parser.add_argument(
+        "--cases",
+        nargs="+",
+        choices=("site", "workers", "builder", "tech"),
+        default=["site", "workers", "builder"],
+    )
+    parser.add_argument("--map", default="LeyLinesAIE_v3.SC2Map")
+    parser.add_argument("--opponent", choices=list(UNITS), default="Terran")
+    parser.add_argument("--seed", type=int, default=5232806)
+    parser.add_argument("--tick", type=int, default=MINUTE)
+    parser.add_argument(
+        "--deadline", type=int, default=2 * MINUTE, help="loops after the loss"
+    )
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    end = 6272
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    if (
+        args.tick < 4
+        or args.tick % 4
+        or args.deadline <= 0
+        or args.tick + args.deadline >= end
+    ):
+        parser.error(
+            "loss must follow a study frame and leave the full recovery window"
+        )
+    if len(set(args.profiles)) != len(args.profiles) or len(set(args.cases)) != len(
+        args.cases
+    ):
+        parser.error("duplicate profiles or cases")
+    level = resolve_map(args.arena, args.map)
+    caps = list(map(int, release_caps()))
+
+    def play(profile, case, loss=None):
+        directory = args.output / f"{case}.{profile}"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "game.json"
+        binary = args.bin / ("siege" if loss else "matchplay")
+        race = RACES[profile[0]]
+        rush = profile.endswith("R")
+        support = not rush and race != "Zerg"
+        if not path.exists():
+            row = run_match(
+                binary,
+                level,
+                race,
+                args.seed,
+                caps,
+                args.opponent,
+                3,
+                end,
+                timeout=250,
+                gas=True,
+                expand=True,
+                support_tech=support,
+                wait_for_support=not rush,
+                rush_goal=rush,
+                study_from=4,
+                replay=directory / "game.SC2Replay",
+                losses=[loss] if loss else None,
+            )
+            path.write_text(json.dumps(row))
+        row = json.loads(path.read_bytes())
+        expected = {
+            "requested": race,
+            "seed": args.seed,
+            "opponent": args.opponent,
+            "caps": caps,
+            "difficulty": 3,
+            "loop_limit": end,
+            "binary_sha256": sha256(binary),
+            "map_sha256": sha256(level),
+            "gas": True,
+            "expand": True,
+            "wait_for_support": not rush,
+            "rush_goal": rush,
+        }
+        if (
+            any(row.get(k, False) != v for k, v in expected.items())
+            or ("support_tech" in row) != support
+            or "siege" in row
+            or sha256(directory / "game.SC2Replay") != row["replay_sha256"]
+        ):
+            raise ValueError(f"stale drill settings or binary at {path}")
+        validate_loss_trace(row, [loss] if loss else None)
+        return row, directory / "game.SC2Replay"
+
+    def suite(profile):
+        quiet, _ = play(profile, "quiet")
+        rows = []
+        for case in args.cases:
+            if (case == "builder" and quiet["race"] != "Terran") or (
+                case == "tech" and quiet["race"] not in TECH
+            ):
+                continue
+            game, path = play(profile, case, fault(quiet["race"], case, args.tick))
+            result = evaluate(quiet, game, path, case, args.tick, args.deadline)
+            rows.append({"profile": profile, **result})
+        return rows
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        rows = [item for batch in pool.map(suite, args.profiles) for item in batch]
+    if not rows:
+        parser.error("no applicable cases")
+    print(json.dumps(rows, indent=2))
+    return int(any(not row["passed"] for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

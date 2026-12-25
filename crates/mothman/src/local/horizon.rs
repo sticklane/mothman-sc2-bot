@@ -1,4 +1,10 @@
-//! Expansion escrow horizon for a live neural goal directive.
+//! Spending before the next production or expansion commitment.
+
+/// A forecast can release a hold, but cannot pay for a purchase today.
+/// Apply separately to each resource. The ledger still checks actual slots.
+pub fn can_spend_ahead(bank: u32, income: u32, committed: u32, price: u32) -> bool {
+    price <= bank && u64::from(bank - price) + u64::from(income) >= u64::from(committed)
+}
 
 const EXPANSION_RESERVE_SECONDS: f64 = 12.0;
 
@@ -22,6 +28,16 @@ pub fn expansion_seconds(zerg: bool, activation: f64, flow: &[f64; 6], army_pric
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn future_income_only_releases_the_reserve() {
+        // Current cash, then income by the deadline, obligation and price.
+        assert!(!can_spend_ahead(49, u32::MAX, 400, 50));
+        assert!(!can_spend_ahead(50, 399, 400, 50));
+        assert!(can_spend_ahead(50, 400, 400, 50));
+        assert!(can_spend_ahead(450, 0, 400, 50));
+        assert!(can_spend_ahead(u32::MAX, 1, u32::MAX, 1));
+    }
 
     fn check(zerg: bool, activation: f64, flow: [f64; 6], price: f64, expected: f64) {
         let actual = expansion_seconds(zerg, activation, &flow, price);

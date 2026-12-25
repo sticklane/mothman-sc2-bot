@@ -136,6 +136,13 @@ export PATH="${CARGO_TARGET_DIR:-$ANTT_ROOT/target}/release:$PATH"
 cargo xtask verify
 ```
 
+The spending proof covers one proposed purchase and one future commitment.
+Given at least the forecast income by the deadline, the price is affordable
+now and the remaining bank plus income covers that commitment. Eight Rust
+comparisons exercise the boundary cases. This does not establish the
+accuracy of the forecast, producer availability or the time a defender
+can fight. The live planner does not spend on this forecast.
+
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The
 decision, acknowledgement, release, queue, reload and supply checks cover each

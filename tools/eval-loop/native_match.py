@@ -64,6 +64,53 @@ def publish_replay(capture, replay):
     return {"replay_path": str(replay), "replay_sha256": replay_digest}
 
 
+def validate_loss_trace(report, requested):
+    if requested is None:
+        if "losses" in report:
+            raise ValueError("unexpected siege losses")
+        return
+    rows = report.get("losses")
+    if not isinstance(rows, list) or len(rows) != len(requested):
+        raise ValueError("missing siege loss receipts")
+    for row, loss in zip(rows, sorted(requested, key=lambda loss: loss["tick"])):
+        if (
+            not isinstance(row, dict)
+            or any(row.get(key) != loss[key] for key in ("tick", "kind", "count"))
+            or row.get("builder") is not loss.get("builder", False)
+            or row.get("observed_tick") != loss["tick"]
+            or row.get("verified_tick") != loss["tick"] + 4
+        ):
+            raise ValueError("siege loss receipt differs from request")
+        targets = row.get("targets")
+        builder = loss.get("builder", False)
+        if (
+            not isinstance(targets, list)
+            or len(targets) != loss["count"]
+            or any(
+                not isinstance(target, dict)
+                or type(target.get("tag")) is not int
+                or target["tag"] <= 0
+                or target.get("kind") != (45 if builder else loss["kind"])
+                or type(target.get("progress")) not in (int, float)
+                or not 0 <= target["progress"] <= 1
+                for target in targets
+            )
+            or len({target["tag"] for target in targets}) != len(targets)
+        ):
+            raise ValueError("invalid siege loss targets")
+        site = row.get("foundation")
+        if builder and (
+            not isinstance(site, dict)
+            or site.get("kind") != loss["kind"]
+            or type(site.get("tag")) is not int
+            or site["tag"] <= 0
+            or site["tag"] == targets[0]["tag"]
+            or type(site.get("progress")) not in (int, float)
+            or not 0 < site["progress"] < 1
+        ):
+            raise ValueError("expected the unfinished site of the lost builder")
+
+
 def validate_book_trace(report, requested):
     if requested is None:
         if "book_trace" in report:
@@ -129,6 +176,7 @@ def run_match(
     intercept=False,
     study_from=None,
     waves=None,
+    losses=None,
     shelter=False,
     recall=False,
     reserve=False,
@@ -349,6 +397,27 @@ def run_match(
         type(study_from) is not int or not 0 < study_from < loop_limit or study_from % 4
     ):
         raise ValueError("invalid study start")
+    if losses is not None and (
+        study_from is None
+        or not isinstance(losses, list)
+        or not 1 <= len(losses) <= 64
+        or any(
+            not isinstance(loss, dict)
+            or set(loss) - {"tick", "kind", "count", "builder"}
+            or type(loss.get("tick")) is not int
+            or not study_from <= loss["tick"] < loop_limit - 4
+            or loss["tick"] % 4
+            or type(loss.get("kind")) is not int
+            or not 0 < loss["kind"] < 2**32
+            or type(loss.get("count")) is not int
+            or not 1 <= loss["count"] <= 64
+            or type(loss.get("builder", False)) is not bool
+            or (loss.get("builder", False) and loss["count"] != 1)
+            for loss in losses
+        )
+        or sum(loss["count"] for loss in losses) > 256
+    ):
+        raise ValueError("invalid siege losses or study window")
     map_path = Path(map_path)
     arena = map_path.parent.parent.resolve()
     binary, map_path = Path(binary).resolve(), map_path.resolve()
@@ -436,6 +505,7 @@ def run_match(
         *(["--break-chase"] if break_chase else []),
         *(["--ranged-volley"] if ranged_volley else []),
         *(["--waves", json.dumps(waves, allow_nan=False)] if waves is not None else []),
+        *(["--losses", json.dumps(losses)] if losses is not None else []),
         *(["--shelter"] if shelter else []),
         *(["--recall"] if recall else []),
         *(["--reserve"] if reserve else []),
@@ -482,6 +552,7 @@ def run_match(
                 raise ValueError("siege configuration differs from request")
         elif "siege" in report:
             raise ValueError("unexpected siege setup")
+        validate_loss_trace(report, losses)
         expected = {
             "requested": race,
             "seed": seed,
@@ -800,6 +871,11 @@ def main():
         type=Path,
         help="File containing the JSON array of relative waves for the local siege binary",
     )
+    parser.add_argument(
+        "--losses",
+        type=Path,
+        help="JSON array of allied losses for the local siege binary",
+    )
     args = parser.parse_args()
     try:
         waves = None
@@ -847,6 +923,9 @@ def main():
             pair_budget=args.pair_budget,
             split_fire=args.split_fire,
             waves=waves,
+            losses=json.loads(args.losses.read_text())
+            if args.losses is not None
+            else None,
             at_opponent=args.at_opponent,
             avoid_blocked_sites=args.avoid_blocked_sites,
             wait_for_support=args.wait_for_support,

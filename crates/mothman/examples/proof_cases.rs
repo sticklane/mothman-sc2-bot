@@ -3,6 +3,23 @@ use mothman::arbitration::{Decision, Intent, can_append, decide};
 
 fn main() {
     ledger_cases();
+    for (index, (bank, income, committed, price)) in [
+        (49, 500, 400, 50),
+        (50, 399, 400, 50),
+        (50, 400, 400, 50),
+        (450, 0, 400, 50),
+        (449, 0, 400, 50),
+        (0, 0, 0, 0),
+        (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        (0, u32::MAX, 0, u32::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = mothman::local::horizon::can_spend_ahead(bank, income, committed, price);
+        println!("\nahead{index} : canSpendAhead {bank} {income} {committed} {price} ≡ {result}");
+        println!("unfolding canSpendAhead\nahead{index} = refl");
+    }
     let mut index = 0;
     for (kind, term) in [
         (Intent::Routine, "routine"),

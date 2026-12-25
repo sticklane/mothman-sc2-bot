@@ -123,6 +123,13 @@ REAPERS = {
     for race in ("Terran", "Protoss", "Zerg")
 }
 REAPER_WAVES = ((3584, 2), (4480, 3), (5376, 4))
+# Stress the interval between a first Marine and a first Reaper.
+EARLY_REAPERS = {
+    "incorporeal": (5229465, "Terran"),
+    "persephone": (5233356, "Terran"),
+    "magannatha": (5228800, "Terran"),
+}
+EARLY_WAVES = ((2368, 2), (3264, 2))
 
 
 def trial(
@@ -135,20 +142,32 @@ def trial(
     mines=None,
     production=None,
     reapers=None,
+    early_reapers=None,
     caps=None,
 ):
-    if sum(v is not None for v in (transfer, mines, production, reapers)) > 1:
+    if (
+        sum(
+            v is not None for v in (transfer, mines, production, reapers, early_reapers)
+        )
+        > 1
+    ):
         raise ValueError("Choose one drill family")
     if caps is None:
         caps = list(map(int, release_caps()))
-    if reapers is not None:
-        expected, race = REAPERS[reapers]
+    if reapers is not None or early_reapers is not None:
+        early = early_reapers is not None
+        expected, race = EARLY_REAPERS[early_reapers] if early else REAPERS[reapers]
         if seed != expected:
             raise ValueError("Wrong start for Reaper drill")
         level, _, _, x, y = PRODUCTION_STARTS[seed]
-        opponent, rush, limit, start = "Terran", False, 7616, 4
-        arrivals = [(t, 49, count, x, y) for t, count in REAPER_WAVES]
-        folder = folder / "reapers" / reapers
+        opponent, rush, limit, start = "Terran", False, 5376 if early else 7616, 4
+        waves = EARLY_WAVES if early else REAPER_WAVES
+        arrivals = [(t, 49, count, x, y) for t, count in waves]
+        folder = (
+            folder / "early_reapers" / early_reapers
+            if early
+            else folder / "reapers" / reapers
+        )
     elif production is not None:
         expected, count, times = PRODUCTION[production]
         if seed != expected:
@@ -394,7 +413,10 @@ def opening_wait(match, until):
         "first_gas_frames": dict(reasons),
         "first_funded_gas_block": first,
         "first_army": match["stats"].get("first_army"),
+        "first_advanced": match["stats"].get("first_advanced"),
+        "first_contact": match["stats"].get("first_contact"),
         "expansion_order": match["stats"].get("expansion_order"),
+        "expansion_complete": match["stats"].get("expansion_complete"),
     }
 
 
@@ -508,6 +530,11 @@ def main():
         help="Repeated pressure during production growth",
     )
     which.add_argument(
+        "--early-reapers",
+        choices=[*EARLY_REAPERS, "all"],
+        help="Test the first defender against two earlier attacks on three starts",
+    )
+    which.add_argument(
         "--reapers",
         choices=[*REAPERS, "all"],
         help="Test all three openings under Reaper pressure",
@@ -524,6 +551,7 @@ def main():
     jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
     for family, cases in (
         ("reapers", REAPERS),
+        ("early_reapers", EARLY_REAPERS),
         ("production", PRODUCTION),
         ("mines", MINES),
         ("transfer", TRANSFERS),

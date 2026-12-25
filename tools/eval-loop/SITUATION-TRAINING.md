@@ -78,6 +78,65 @@ ledger. It does not verify eventual SC2 placement. `first_gas_frames` counts
 observations before the first wave. Missing diagnostics in older binaries
 are unknown. Do not treat an empty reason table as a clean bill of health.
 
+### Test build order recovery
+
+The local computer drill can destroy a paid foundation, remove its
+construction SCV or remove three workers at loop 1344. The default run
+covers all eight Rust profiles. The builder case runs on Terran draws.
+Use a new output directory for each build and start. Reusing one with the
+same binaries and settings rechecks the saved evidence without playing
+again. A changed executable, map or seed makes the cache ineligible.
+
+```bash
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+out=$(mktemp -d "$arena/eval-loop/runtime/checks/opening-XXXXXX")
+cargo build --locked --manifest-path crates/mothman/Cargo.toml --target-dir "$out/target" --bin matchplay --bin siege
+bin="$out/target/debug"
+python3 -B -m opening_resilience "$bin" "$out/ley" > "$out/ley.json"
+python3 -B -m opening_resilience "$bin" "$out/torches" --map TorchesAIE_v4.SC2Map --seed 5233450 --opponent Zerg > "$out/torches.json"
+python3 -B -m opening_resilience "$bin" "$out/ley" --profiles P Z ZR --cases tech --tick 4032 --deadline 2200 > "$out/tech.json"
+```
+
+Use `--profiles T --cases builder` for a two-game reproducer. Quiet and
+disturbed games must match on race, observations and commands through the
+intervention. The local `siege` executable selects observed allied tags,
+then checks their deaths four loops later. The replay must confirm them.
+A missing target invalidates the test. The controller receives ordinary SC2
+observations. The multiplayer entry point cannot use these losses.
+
+The default check allows 120 game seconds after the intervention. Compare
+all of the following even on a pass.
+
+* A new foundation must finish. With a lost builder the original tag must
+  finish. Count a unit from that completed producer. Zerglings come from
+  Larva, so count a birth after the Pool completes.
+* After worker losses require three new births and the pre-loss number of
+  live observed workers. A Drone can stop mining long before the tracker
+  records its death. A gas worker can disappear briefly. This is the first
+  observed recovery. Check mining and later checkpoints separately.
+* The later test destroys a completed Core or a Pool with a completed
+  Warren. Record rebuilding and subsequent Stalker or Adept, or Zergling
+  or Queen births separately. A Roach can still be trained from an existing
+  Warren. A missing follow-on birth makes the command exit nonzero even
+  when the replacement finished. Check the intended composition.
+* Recovery and birth times are seconds after the loss. Foundation and
+  expansion times run from game start. First army delay is relative to
+  the control. Supply and workers list the
+  quiet game first. Compare only at equal end ticks. A comparison between
+  different binaries also needs a matched first changed order.
+
+For a change to first production, test attacks **before** the new defender
+arrives. Use the two frozen `siege` binaries. In the early test two Reapers
+arrive at loops 2368 and 3264, on three different maps. Run the later wave
+test above as well. Report worker survival, defender arrival and supply
+separately. These are controlled stress tests, not estimates of the chance
+of meeting that attack on the ladder.
+
+```bash
+python3 -B -m gas_pressure "$baseline" "$candidate" "$out" --early-reapers all > "$out/early.jsonl"
+```
+
 ### Which threats draw direct attacks?
 
 ```sh

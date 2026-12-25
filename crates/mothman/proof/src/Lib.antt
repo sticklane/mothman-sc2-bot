@@ -1,4 +1,4 @@
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, true, ◌&&◌, and-eq-true_iff
 from std.Path use refl, ◌≡◌
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from native.Nat use mul-le-mul_left
@@ -362,3 +362,20 @@ afterReceipt false bank first = bank
 secondPurchase : Bool → Bool → ℕ → ℕ → ℕ → Bool
 secondPurchase accepted same bank first next =
   secondSlot accepted same (ltb next (afterReceipt accepted bank first + 1))
+
+canSpendAhead : (bank income committed price : ℕ) → Bool
+canSpendAhead bank income committed price =
+  ltb price (bank + 1) && ltb (committed + price) (bank + income + 1)
+
+-- Apply independently to resources available now and at the next commitment.
+spendAheadSafe : (bank income committed price actual : ℕ) →
+  canSpendAhead bank income committed price ≡ true → income ≤ actual →
+  (price ≤ bank) × (committed ≤ (bank - price) + actual)
+unfolding canSpendAhead
+spendAheadSafe bank income committed price actual allowed forecast =
+  let now = ltb price (bank + 1) in
+  let later = ltb (committed + price) (bank + income + 1) in
+  let checks = (and-eq-true_iff now later).0 allowed in
+  let affordable = (ltb-eq-true_iff price (bank + 1)).0 checks.0 in
+  let funded = (ltb-eq-true_iff (committed + price) (bank + income + 1)).0 checks.1 in
+  (omega (affordable), omega (affordable, funded, forecast))

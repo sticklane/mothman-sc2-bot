@@ -45,11 +45,27 @@ decisions. Historical Racket experiments are outside the active queue.
    openings with the same intent as references. A command gap alone is
    insufficient grounds to spend.
 
-   Reject universal early gas, earlier expansion and extra worker targets
-   in isolation. Early gas plus pretraining improved Terran on both starts,
-   but hurt the Zerg and Protoss controls. Keep the observation, discard
-   the blanket change. Test the general planner with fresh starts and an
-   explicit army reservation before promotion. See `spend-1331/report.md`.
+   **Dec 25 decision.** Reject early gas plus three future jobs even
+   when limited to a direct gas consumer and a progressing foundation.
+   The trial made the first Reaper earlier but often replaced an earlier
+   Marine. In three matched early raids, Terran finished at 30, 39 and 33
+   supply versus 43, 42 and 38. All 18 initial recovery tests passed on
+   that build. Funding alone missed the deadline for defense. Preserve
+   the intended unit, producer and ready time at the first commitment.
+   Start with 5229465. Both arms ordered the expansion at 89.6 seconds.
+   The trial lost its builder at 165.7. The last Reaper died at 224.9
+   and a replacement SCV received its order at 225.0. The base finished
+   67.1 seconds late. Compare protecting the builder with the current
+   assignment, preserving mining and army coverage elsewhere. Test the
+   same choice against early and late attacks, then quiet maps.
+   See `open-1404/report.md` and the [recovery checks](SITUATION-TRAINING.md#test-build-order-recovery).
+
+   All eight current profiles recovered in 36 of 36 first-minute loss
+   cases combined, on two maps. At 4:40, 28 had less supply than quiet
+   controls. Zerg replaced lost workers quickly. On Ley Lines its natural
+   order moved from loop 1808 to 3748 after a three-Drone loss. Check
+   which tech and defense claims consumed that budget. The Torches
+   control did not reproduce the same delay. Keep rush goals separate.
 
 2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676
@@ -118,11 +134,36 @@ decisions. Historical Racket experiments are outside the active queue.
   Scoring should account for allied damage and viable alternative victims.
   See `approach-0933`.
 
+## How to judge an iteration
+
+* Identify both executables and their profiles before counting practice.
+  The Dec 25 background drill manifest for `1798230168035067039-drill`
+  invokes Racket on snapshot `candidate-b3183eb0c1a1135ffbac`. Its run
+  count does not measure Rust exposure. Keep those controls frozen.
+  The first automation change should route the exact Rust archives and
+  a fixed control into comparable drills, recording hashes, matchup,
+  actual Random draw, opening goal, seed and first affected action.
+* Reproduce one problem and test a plausible counterexample before broad
+  evaluation. Keep the original failing clip, observations and receipt.
+  Vary the situation on a fresh start. Retire a change if it improves a
+  proxy while consistently hurting defense, economy or the team.
+* Use AnTT for order, spending and acknowledgement invariants. A funding
+  proof assumes the income arrives. Replay evidence must establish that
+  the builder, placement and completion actually meet the goal.
+* Keep learning offline until an action changes the right units and
+  improves later team outcomes on fresh formations. Use matched pro
+  play and the trained predictor to choose experiments. Keep movement,
+  abilities, splash and camera control under the same outcome checks.
+* A package smoke test establishes that a bot runs. Pair fixed opponents
+  and starts before promoting behavior. Count completed external matches
+  per uploaded version and profile. The old Racket challenger decision
+  cannot qualify the Rust roster. Keep the 1700 goal per account.
+
 ## Operational checks
 
 * All 16 accounts were active after release f7390d302880. Use
-  `arena_queue.py` to separate unstarted games from failures. Standard
-  Zerg still had five unstarted matches. Random rush game 5232220 ended
+  `arena_queue.py` to separate unstarted games from failures. By 20:26 UTC on Dec 25, standard
+  Zerg had one start since upload and four unstarted matches. Random rush game 5232220 ended
   at loop four under the previous release. Four local starts passed but
   did not reproduce the same Random draw. Capture the next failure log.
 * Keep the eight Racket entries frozen for comparison. Compare exact

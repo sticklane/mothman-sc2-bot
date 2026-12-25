@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from gas_pressure import (
+    EARLY_REAPERS,
     PRODUCTION,
     REAPERS,
     compare,
@@ -27,6 +28,20 @@ class GasPressure(unittest.TestCase):
             first_divergence([a, b], [a])
         with self.assertRaises(ValueError):
             first_divergence([a, b], [a, dict(b, tick=8)])
+
+    def test_early_pressure_cannot_reuse_another_start_or_later_arrivals(self):
+        for key, (seed, _) in EARLY_REAPERS.items():
+            with self.assertRaises(ValueError):
+                trial(None, None, None, seed + 1, early_reapers=key)
+            with self.assertRaises(ValueError):
+                trial(
+                    None,
+                    None,
+                    None,
+                    seed,
+                    early_reapers=key,
+                    reapers="incorporeal-terran",
+                )
 
     def test_reaper_openings_and_idle_evidence(self):
         self.assertEqual(len(REAPERS), 6)

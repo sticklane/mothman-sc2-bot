@@ -137,15 +137,22 @@ struct Debug {
 }
 #[derive(Message)]
 struct DebugCommand {
-    #[prost(oneof = "DebugAction", tags = "3,8")]
+    #[prost(oneof = "DebugAction", tags = "3,4,8")]
     action: Option<DebugAction>,
 }
 #[derive(prost::Oneof)]
 enum DebugAction {
     #[prost(message, tag = "3")]
     Create(DebugCreateUnit),
+    #[prost(message, tag = "4")]
+    Kill(DebugKillUnit),
     #[prost(message, tag = "8")]
     UnitValue(DebugSetUnitValue),
+}
+#[derive(Message)]
+struct DebugKillUnit {
+    #[prost(uint64, repeated, packed = "false", tag = "1")]
+    tags: Vec<u64>,
 }
 #[derive(Message)]
 struct DebugSetUnitValue {
@@ -455,6 +462,7 @@ pub struct LocalGame {
     id: u32,
     owner: u32,
     opponent_requested: Option<Sc2Race>,
+    computer_game: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -494,6 +502,19 @@ fn spawn_call(units: &[Spawn]) -> Result<Call> {
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Call::Debug(Debug { commands }))
+}
+
+fn kill_call(tags: &[u64]) -> Result<Call> {
+    if tags.is_empty() || tags.contains(&0) {
+        return Err("SC2 debug kill requires nonzero unit tags".into());
+    }
+    Ok(Call::Debug(Debug {
+        commands: vec![DebugCommand {
+            action: Some(DebugAction::Kill(DebugKillUnit {
+                tags: tags.to_vec(),
+            })),
+        }],
+    }))
 }
 
 fn vitals_call(values: &[(u64, f32, f32)]) -> Result<Call> {
@@ -767,6 +788,7 @@ impl LocalGame {
         let mut game = Self::connect(port)?;
         game.create(create_game(map, race, seed, opponent_race, difficulty))?;
         game.join(local_join(race))?;
+        game.computer_game = true;
         Ok(game)
     }
 
@@ -798,6 +820,7 @@ impl LocalGame {
             id: 0,
             owner: 0,
             opponent_requested: None,
+            computer_game: false,
         })
     }
 
@@ -972,6 +995,18 @@ impl LocalGame {
     /// Create units in a local debug game and require the debug acknowledgement.
     pub fn spawn(&mut self, units: &[Spawn]) -> Result<()> {
         self.call(spawn_call(units)?)?
+            .1
+            .debug
+            .ok_or("no SC2 debug response")?;
+        Ok(())
+    }
+
+    /// Remove observed units in a local match started against the computer.
+    pub fn kill_units(&mut self, tags: &[u64]) -> Result<()> {
+        if !self.computer_game {
+            return Err("SC2 debug kill requires a local computer game".into());
+        }
+        self.call(kill_call(tags)?)?
             .1
             .debug
             .ok_or("no SC2 debug response")?;
@@ -1205,6 +1240,20 @@ mod tests {
                 .debug
                 .is_none()
         );
+    }
+
+    #[test]
+    fn kill_request_uses_the_sc2_debug_tag_list() {
+        let request = Request {
+            id: 7,
+            call: Some(kill_call(&[7, 42]).unwrap()),
+        };
+        assert_eq!(
+            request.encode_to_vec(),
+            [162, 1, 8, 10, 6, 34, 4, 8, 7, 8, 42, 136, 6, 7]
+        );
+        assert!(kill_call(&[]).is_err());
+        assert!(kill_call(&[42, 0]).is_err());
     }
 
     #[test]
