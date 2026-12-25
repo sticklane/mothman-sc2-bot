@@ -139,6 +139,22 @@ Use frozen weights from the motion and risk training steps above. Omit both mode
 
 Read `follow_up` for cumulative enemy kills among the same miners at 90, 240 and 540 loops from first sighting, including workers who moved away. This group includes workers with no nearby enemy at first sighting. The risk model scores only those with a local contact. Late kills use the killer tag's original unit type when the replay identifies it. Compare both attack variants before crediting an escape.
 
+#### Were the losses already different before the command changed?
+
+In the candidate row, read `comparison.decision_tick` from the live control running in shadow on the candidate observations. Check the actual order in the saved command trace. The two games can develop differently even with the same seed and spawn. The report compares their recorded unit samples at every step and flags the first difference. The comparison covers the recorded fields only. A difference can be as small as a unit position or tag.
+
+`already_lost` counts enemy-credited worker deaths through the decision tick. Those observations precede the command. Compare `lost_after` across both runs and check the workers exposed at that point. These counts help diagnose timing. They cannot isolate the effect of the change if the situations already differ. A null decision tick leaves the split absent. Keep those pairs in the overall results and use them to measure run variation.
+
+#### Do reinforcements arrive in time?
+
+Use `--cases north-Terran-screen-usual north-Terran-relief-usual` on all three Python steps above. Both expansions are under attack and the main is available as a refuge. Repeat with Protoss and Zerg, then replace `usual` with `tight` for half the command budgets. The `main` layout attacks both available bases. This tests whether an escape order could pull workers into a second raid. Keep these cases even if neither bot changes its orders.
+
+The optional `relief` case preserves the Baneling and Zergling attack. At loop 440 the scripted opponent creates friendly ranged defenders to the side of each town hall. Each line gets three Marines, two Stalkers or two Roaches according to race. The report verifies new tags at each site and shows their first accepted command and survivors. The forces are illustrative. Compare builds within each race. Check losses at the receiving base as well as the attacked sites, since a pursuit can cross the map.
+
+Use `--limit 1408` on each step for a longer follow-up. The report retains the 540-loop checkpoint as well as the new endpoint 1,076 loops after sighting. On the three-base layout, `receiving_base` lists first visits by original miners and visible raiders, observed unloads, and worker kill times within 12 map units of the main. A visit does not establish pursuit. Check movements in the replay. Compare `final_workers` with map-wide kills and mineral income since new production and Drone construction can change staffing.
+
+In the model reports, `late_orders` under each attack variant in `follow_up` groups deaths after 240 loops by killer and the victim's order in the last four-loop sample before death. Missing samples stay unknown. Gathering during an attack can be a deliberate mineral walk. Trace the destination and subsequent movement before attributing a failure to the mining controller.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.

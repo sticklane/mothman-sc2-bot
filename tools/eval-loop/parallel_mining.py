@@ -27,12 +27,16 @@ LAYOUTS = {
 }
 ROSTERS = {"Terran": (18, 45), "Protoss": (59, 84), "Zerg": (86, 104)}
 CAPS = {"usual": (540, 260, 900), "tight": (270, 130, 450), "burst": (270, 130, 144)}
+RELIEF = {"Terran": (48, 3), "Protoss": (74, 2), "Zerg": (110, 2)}
 START = 328
+SUPPORT = START + 112
 END = 872
 SEED = 6791
 
 
 def scenario(layout, race, attack):
+    if attack not in ("blast", "screen", "relief"):
+        raise ValueError("unknown attack")
     _, home, sites = LAYOUTS[layout]
     hall, worker = ROSTERS[race]
     waves = []
@@ -59,8 +63,12 @@ def scenario(layout, race, attack):
         dx, dy = {"north": [(7, 4), (-3, 8)], "main": [(-8, 1), (-2, 8)]}[layout][i]
         targets.append([x - dx / 2, y - dy / 2])
         add(START, 9, 5, x + dx, y + dy, False)
-        if attack == "screen":
+        if attack in ("screen", "relief"):
             add(START, 105, 4, x + dx / 2, y + dy / 2, False)
+    if attack == "relief":
+        # Bring ranged cover from the side after the split. Keep both enemy starts fixed.
+        for (x, y), (tx, ty) in zip(sites, targets, strict=True):
+            add(SUPPORT, *RELIEF[race], x + 2 * (y - ty), y - 2 * (x - tx), True)
     return {
         "home": list(home),
         "natural": targets[0],
@@ -72,10 +80,8 @@ def scenario(layout, race, attack):
     }
 
 
-def run(arena, binary, raider, folder, case, shadow=None):
+def run(arena, binary, raider, folder, case, shadow=None, *, limit=END):
     layout, race, attack, budget = case.split("-")
-    if attack not in ("blast", "screen"):
-        raise ValueError("unknown attack")
     folder.mkdir(parents=True, exist_ok=True)
     raid = folder / (case + ".raid")
     with raid.open("x") as stream:
@@ -87,7 +93,7 @@ def run(arena, binary, raider, folder, case, shadow=None):
         guest_race="Zerg",
         seed=SEED,
         caps=CAPS[budget],
-        loop_limit=END,
+        loop_limit=limit,
         gas=True,
         expand=True,
         study_from=4,
@@ -135,6 +141,27 @@ def local(frame, point, kind, enemy=False):
     }
 
 
+def reinforcement(trace, site, race):
+    kind, expected = RELIEF[race]
+    before, after = trace[SUPPORT // 4 : SUPPORT // 4 + 2]
+    tags = local(after, site, kind) - {u[0] for u in before["units"]}
+    if len(tags) != expected:
+        raise ValueError("missing local defenders")
+    return {
+        "tags": sorted(tags),
+        "alive": sum(u[0] in tags for u in trace[-1]["units"]),
+        "first_order": next(
+            (
+                f["tick"]
+                for f in trace[SUPPORT // 4 + 1 :]
+                for c in f["commands"]
+                if c["code"] == 1 and tags.intersection(c["tags"])
+            ),
+            None,
+        ),
+    }
+
+
 def line(trace, site, race):
     initial = trace[START // 4]
     hall, worker = ROSTERS[race]
@@ -158,13 +185,38 @@ def line(trace, site, race):
         "hall": base,
         "site": site,
         "complete": START,
-        "limit": END,
+        "limit": trace[-1]["tick"],
         "workers": len(miners),
         "alive": sum(u[0] in miners for u in trace[-1]["units"]),
         "hall_alive": base in local(trace[-1], site, hall),
         "moves": moves,
         "budget_omissions": refused,
     }, set(times)
+
+
+def receiving_base(trace, home, worker, sites, kills, side):
+    """Separate arrivals, visible pursuit and losses around an unraided main."""
+    original = set().union(*(local(trace[START // 4], p, worker) for p in sites))
+    arrivals, attackers = {}, {}
+    for frame in trace[START // 4 :]:
+        for tag in local(frame, home, worker) & original:
+            arrivals.setdefault(tag, frame["tick"])
+        for tag, u in visible(frame).items():
+            if u[2] in (9, 105) and dist(home, u[3:5]) <= 12:
+                attackers.setdefault(tag, frame["tick"])
+    return {
+        "arrivals": arrivals,
+        "still_local": sorted(local(trace[-1], home, worker) & original),
+        "visible_raiders": attackers,
+        "local_worker_kills": [
+            k[0]
+            for k in kills
+            if k[0] >= START
+            and k[1] == side
+            and k[2] in ("Drone", "SCV", "Probe")
+            and dist(home, k[3:5]) <= 12
+        ],
+    }
 
 
 def model_sample(host, game, trace, layout):
@@ -196,11 +248,12 @@ def model_sample(host, game, trace, layout):
         "binary": host["binary_sha256"],
         "matchup": race[0] + "vZ",
         "start": start,
+        "end": host["end_tick"],
         "samples": labeled_windows(host, frames, sites, miners, set(), start, name),
     }
 
 
-def review(path, arena, binary, raider, shadow, vision=None, score=False):
+def review(path, arena, binary, raider, shadow, vision=None, score=False, *, limit=END):
     layout, race, attack, budget = path.stem.split("-")
     name, _, sites = LAYOUTS[layout]
     spec = scenario(layout, race, attack)
@@ -211,7 +264,7 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False):
         "shadow": sha256(shadow) if shadow else None,
     }
     host, game, trace, evidence = checked_front(
-        path, END, hashes, spec, arena=name, seed=SEED, race=race
+        path, limit, hashes, spec, arena=name, seed=SEED, race=race
     )
     if host["caps"] != list(CAPS[budget]):
         raise ValueError("unexpected event caps")
@@ -220,10 +273,15 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False):
     simultaneous = len(set.intersection(*times))
     if not simultaneous:
         raise ValueError("no overlapping visible attacks")
+    if attack == "relief":
+        for row in reports:
+            row["reinforcement"] = reinforcement(trace, row["site"], race)
+    observations = []
     if vision:
         capture = vision / "out" / (str(task(reports[0], host)["mid"]) + ".json.gz")
         with gzip.open(capture) as stream:
-            before = json.load(stream)["frames"][0]
+            observations = json.load(stream)["frames"]
+            before = observations[0]
         for row in reports:
             working = {
                 u[0]
@@ -245,6 +303,11 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False):
         "first_change": diff and diff["tick"],
         "overlap_frames": simultaneous,
         "sites": reports,
+        "worker_deaths": sorted(
+            k[0]
+            for k in game["kills"]
+            if k[1] == host["player_id"] and k[2] in ("Drone", "Probe", "SCV")
+        ),
         "losses": Counter(k[2] for k in game["kills"] if k[1] == host["player_id"]),
         "charged": host["stats"]["charged_events"],
         "minerals": host["score"]["collected_minerals"],
@@ -255,9 +318,50 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False):
         ),
     }
 
+    if spec["home"] not in [list(p) for p in sites]:
+        result["receiving_base"] = receiving_base(
+            trace,
+            spec["home"],
+            ROSTERS[race][1],
+            sites,
+            game["kills"],
+            host["player_id"],
+        )
+        if vision:
+            (main,) = local(trace[START // 4], spec["home"], ROSTERS[race][0])
+            result["receiving_base"].update(
+                measure(
+                    {
+                        "site": spec["home"],
+                        "hall": main,
+                        "complete": START,
+                        "limit": limit,
+                    },
+                    host,
+                    capture,
+                )
+            )
+    result["final_workers"] = sum(
+        not u[1] and u[2] == ROSTERS[race][1] for u in trace[-1]["units"]
+    )
     if score:
         result["model"] = {"case": path.stem, **model_sample(host, game, trace, layout)}
+        last_orders(result["model"], observations)
     return result
+
+
+def last_orders(game, observations):
+    """Read the actual player order in the final sample before a credited kill."""
+    by_tick = {f["tick"]: {u[0]: u[3] for u in f["workers"]} for f in observations}
+    for row in game["samples"]:
+        if (
+            row["role"] != "miner"
+            or row["tick"] != game["start"]
+            or row["death_tick"] is None
+        ):
+            continue
+        tick = (row["death_tick"] - 1) // 4 * 4
+        row["last_ability"] = by_tick.get(tick, {}).get(row["tag"])
 
 
 def follow_up(games):
@@ -267,19 +371,36 @@ def follow_up(games):
         start = game["start"]
         group = game["case"].split("-")[2]
         totals = result.setdefault(
-            group, {"miners": 0, "deaths": Counter(), "late_killers": Counter()}
+            group,
+            {
+                "miners": 0,
+                "deaths": Counter(),
+                "late_killers": Counter(),
+                "late_orders": {},
+            },
         )
         for row in game["samples"]:
             if row["tick"] != start or row["role"] != "miner":
                 continue
             totals["miners"] += 1
             death = row["death_tick"]
-            for horizon in (90, 240, END - start):
+            for horizon in sorted({90, 240, END - start, game.get("end", END) - start}):
                 totals["deaths"][horizon] += int(
                     death is not None and death <= start + horizon
                 )
             if death is not None and death > start + 240:
-                totals["late_killers"][row["killer_initial_type"]] += 1
+                killer = row["killer_initial_type"]
+                totals["late_killers"][killer] += 1
+                ability = row.get("last_ability")
+                if ability in (295, 298, 1183, 3666):
+                    order = "gather"
+                elif ability in (296, 299, 1184, 3667):
+                    order = "return"
+                elif ability is None:
+                    order = "missing"
+                else:
+                    order = str(ability)
+                totals["late_orders"].setdefault(killer, Counter())[order] += 1
     return result
 
 
@@ -291,6 +412,37 @@ def score_models(motion, risk, games, out):
     save(out, json.dumps(result, indent=2))
 
 
+def decision_window(control, candidate, frames_a, frames_b):
+    """Both runs can diverge before a shadow policy changes a command."""
+    tick = candidate["first_change"]
+    drift = None
+    for a, b in zip(frames_a, frames_b, strict=True):
+        if a["tick"] != b["tick"]:
+            raise ValueError("unaligned drill frames")
+        if drift is None and a.get("units") != b.get("units"):
+            drift = a["tick"]
+    if tick is not None and tick not in {f["tick"] for f in frames_b}:
+        raise ValueError("missing decision frame")
+    result = {"first_unit_difference": drift, "decision_tick": tick}
+    if tick is None:
+        return result
+    result["units_matched_through_decision"] = drift is None or drift > tick
+    for key, arm in (("control", control), ("candidate", candidate)):
+        deaths = arm["worker_deaths"]
+        before = sum(t <= tick for t in deaths)
+        result[key] = {"already_lost": before, "lost_after": len(deaths) - before}
+    return result
+
+
+def paired_window(control, candidate):
+    def frames(row):
+        return json.loads(Path(row["path"]).read_bytes())["host"]["study"]["frames"]
+
+    if control["case"] != candidate["case"] or control["replay"] == candidate["replay"]:
+        raise ValueError("expected distinct recordings of the same case")
+    return decision_window(control, candidate, frames(control), frames(candidate))
+
+
 def stage(folder, paths):
     source = folder / "in"
     source.mkdir(parents=True, exist_ok=False)
@@ -299,7 +451,7 @@ def stage(folder, paths):
     jobs = {}
     for path in paths:
         host = json.loads(path.read_bytes())["host"]
-        job = task({"complete": START, "limit": END}, host)
+        job = task({"complete": START, "limit": host["loop_limit"]}, host)
         key = str(job["mid"])
         if key in jobs or sha256(Path(host["replay_path"])) != job["sha"]:
             raise ValueError("duplicate or mismatched replay")
@@ -326,9 +478,12 @@ def main():
         ],
     )
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--limit", type=int, default=END)
     parser.add_argument("--motion", type=Path)
     parser.add_argument("--risk", type=Path)
     args = parser.parse_args()
+    if args.limit < END or args.limit % 4:
+        parser.error("use a multiple of four at least 872 loops long")
     if (args.motion or args.risk) and not (
         args.motion and args.risk and args.action == "report"
     ):
@@ -342,7 +497,7 @@ def main():
         case, binary, shadow, folder = job
         path = folder / (case + ".json")
         if args.action == "run":
-            run(args.arena, binary, args.raider, folder, case, shadow)
+            run(args.arena, binary, args.raider, folder, case, shadow, limit=args.limit)
         return review(
             path,
             args.arena,
@@ -351,6 +506,7 @@ def main():
             shadow,
             vision if args.action == "report" else None,
             score=bool(args.motion),
+            limit=args.limit,
         )
 
     jobs = [
@@ -362,11 +518,19 @@ def main():
         )
     ]
     samples = {"base": [], "clean": []}
+    controls = {}
     with ThreadPoolExecutor(args.jobs) as pool:
         for result in pool.map(one, jobs):
             paths.append(Path(result["path"]))
             if args.motion:
                 samples[paths[-1].parent.name].append(result.pop("model"))
+            if args.action == "report":
+                if paths[-1].parent.name == "base":
+                    controls[result["case"]] = result
+                else:
+                    result["comparison"] = paired_window(
+                        controls.pop(result["case"]), result
+                    )
             print(json.dumps(result), flush=True)
     if args.motion:
         for arm, games in samples.items():
