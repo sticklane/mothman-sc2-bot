@@ -309,7 +309,28 @@ def attack_move_result(forecasts, delta):
     return majority_result(forecasts, delta, "attack")
 
 
-def withdrawal_report(choices):
+def withdrawal_metadata(fixture, trial, config):
+    arm = config["alternative"]
+    base = trial["defend"]["fronts"]
+    for left, right in zip(base, trial[arm]["fronts"], strict=True):
+        if (
+            any(
+                left[k] != right[k]
+                for k in ("center", "initial", "guards", "attackers")
+            )
+            or left["samples"][0] != right["samples"][0]
+        ):
+            raise ValueError("changed spawn")
+    return {
+        "matchup": fixture.get("matchup", "TvT"),
+        "fronts": len(base),
+        "omission_delta": omitted(trial, arm) - omitted(trial, "defend"),
+        "fixture_hash": hashlib.sha256(identity(fixture).encode()).hexdigest(),
+        "settings": {k: v for k, v in config.items() if k != "fronts"},
+    }
+
+
+def withdrawal_report(choices, selector="majority_move"):
     """Compare with random selection at the same rate in each matchup and size."""
     strata = defaultdict(list)
     for row in choices:
@@ -323,12 +344,24 @@ def withdrawal_report(choices):
     picked = [c for c in choices if c["picked"]]
     return {
         "always": outcomes(choices),
-        "majority_move": outcomes(picked),
+        selector: outcomes(picked),
         "skipped": outcomes([c for c in choices if not c["picked"]]),
         "expected_random_trade": expected,
+        "selected_trade_without_one_game": leave_one_game_out(choices),
         "extra_omitted_unit_orders": sum(c["omission_delta"] for c in picked),
         "trials": choices,
     }
+
+
+def leave_one_game_out(choices):
+    """Range of total changes after dropping each replay, including skipped games."""
+    by_game = Counter()
+    for c in choices:
+        by_game[c["key"]] += c["alternative_trade"] if c["picked"] else 0
+    if len(by_game) < 2:
+        return None
+    total = by_game.total()
+    return [total - max(by_game.values()), total - min(by_game.values())]
 
 
 def compare_fronts(single, parallel):
@@ -427,24 +460,7 @@ def evaluate(weights, root, paths):
                 "anchor": fixture["contact"]["anchor"],
             }
             if arm == "covered-withdrawal":
-                for left, right in zip(
-                    trial["defend"]["fronts"], trial[arm]["fronts"], strict=True
-                ):
-                    if (
-                        any(
-                            left[k] != right[k]
-                            for k in ("center", "initial", "guards", "attackers")
-                        )
-                        or left["samples"][0] != right["samples"][0]
-                    ):
-                        raise ValueError("changed spawn")
-                meta.update(
-                    matchup=fixture.get("matchup", "TvT"),
-                    fronts=len(trial["defend"]["fronts"]),
-                    omission_delta=omitted(trial, arm) - omitted(trial, "defend"),
-                    fixture_hash=hashlib.sha256(identity(fixture).encode()).hexdigest(),
-                    settings={k: v for k, v in config.items() if k != "fronts"},
-                )
+                meta.update(withdrawal_metadata(fixture, trial, config))
             decisions.append((arm, meta, start, len(groups["defend"]), delta))
     choices = []
     withdrawal_choices = []

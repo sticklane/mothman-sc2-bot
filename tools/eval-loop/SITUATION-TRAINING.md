@@ -182,6 +182,25 @@ In `covered_withdrawal`, compare the selected trade with always enabling withdra
 
 Compare `pro` and `pro_no_history` in the summary to measure how much the missing history at drill start matters. Both use the exact same pro positions and labels. The second hides prior orders, travel and destination. Neither contributes votes to the drill choice.
 
+### Do exposed units receive orders away from the threat?
+
+Start with a JSON array of distinct pro replay paths in `$out/games.json`. Include the games behind the trials. Deduplicate alternate recordings before sampling. Reserve every evaluation fixture across patches and front counts in a single training split. Use a separate output directory per experiment.
+
+```sh
+python3 -B tools/eval-loop/withdrawal_advisor.py extract "$out/games.json" "$out/samples.json" --jobs 4
+python3 -B tools/eval-loop/withdrawal_advisor.py train "$out/samples.json" "$out/model.json" "$fixtures"/pro*.json
+for fronts in 1 3
+do
+  python3 -B tools/eval-loop/withdrawal_advisor.py score "$out/samples.json" "$out/model.json" "$out/direction-$fronts.json" "$out/withdraw-$fronts/summary.json"
+done
+```
+
+Each unit with a recorded command contributes its first recognized order in the 90 loops after the tracker sample. A positive label means a move destination over one tile farther from the nearest Baneling, holding threat positions fixed. Sparse positions and selection reconstruction limit this estimate. Units without orders receive no label. Logistic regression uses unit type, distance, threat count and nearby allies. Each replay contributes equal training weight. NumPy is required for fitting.
+
+The order report scores all eligible samples in paired source replays. Compare the mean squared probability error (`brier`, lower is better) with the constant training rate. For the separate drill test the evaluator sees only the initial control observation. It selects the recorded covered withdrawal tactic for the entire trial if any site has two defenders within four tiles of one another and six tiles of the same Baneling, both with predicted probability above half. The `geometry_only` comparison ignores probabilities. The Rust controller chooses the actual movers. The selector cannot mix the two recorded outcomes within one fight.
+
+Check `selected_trade_without_one_game` for reliance on one source. This range drops all windows of each game in turn, keeping skipped trials at zero. A range crossing zero means the sign depends on which games are included. Keep local policy experiments separate from offline selection, particularly when testing a model that reevaluates each unit during play.
+
 ### Does matching shooters to armor help across simultaneous fights?
 
 Use a frozen Rust `opening` binary. Select a small set from the previous export in `$fixtures` before running. Keep the same distinct game sources, horizon, seed and action caps across front counts.

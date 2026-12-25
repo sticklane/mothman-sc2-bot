@@ -122,7 +122,7 @@ def nearby(frame, side, threat):
     return actors, threats
 
 
-def windows(data, commands, deaths, end, threat):
+def encounters(data, commands, deaths, end, threat):
     frames = defaultdict(dict)
     for t, k, x, y in data["positions"]:
         if t + 240 > end:
@@ -156,11 +156,14 @@ def windows(data, commands, deaths, end, threat):
                 for k in actors
                 if k in deaths and t < deaths[k] <= t + 240
             }
-            yield {
-                "tick": t,
-                "side": side,
-                **match(actors, threats, by_side[t, side], lost),
-            }
+            yield t, side, actors, threats, by_side[t, side], lost
+
+
+def windows(data, commands, deaths, end, threat):
+    for t, side, actors, threats, actions, lost in encounters(
+        data, commands, deaths, end, threat
+    ):
+        yield {"tick": t, "side": side, **match(actors, threats, actions, lost)}
 
 
 def replay(job):
@@ -196,11 +199,9 @@ def summary(games):
     }
 
 
-def native(front, threat):
-    """Apply the same cohort to the first complete pre-order drill observation."""
-    start, ours, theirs = front["samples"][0]
-    if front["samples"][-1][0] < start + 240:
-        raise ValueError("short native window")
+def native_start(front, threat):
+    """Use only the first complete pre-order drill observation."""
+    _, ours, theirs = front["samples"][0]
     names = {v: k for k, v in ALL_UNIT_IDS.items()}
     tags = front["guards"] + front["attackers"]
     kinds = {tag: names[u[0]] for tag, u in zip(tags, front["initial"], strict=True)}
@@ -211,7 +212,14 @@ def native(front, threat):
     }
     if set(frame) != set(tags):
         raise ValueError("missing starting tags")
-    actors, threats = nearby(frame, 1, threat)
+    return nearby(frame, 1, threat)
+
+
+def native(front, threat):
+    start = front["samples"][0][0]
+    if front["samples"][-1][0] < start + 240:
+        raise ValueError("short native window")
+    actors, threats = native_start(front, threat)
     if not actors:
         return None
     events = []

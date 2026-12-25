@@ -10,6 +10,7 @@ from formation_advisor import (
     command_window,
     compare_fronts,
     drill,
+    leave_one_game_out,
     majority_result,
     roster,
     withdrawal_report,
@@ -150,6 +151,7 @@ class FormationTest(unittest.TestCase):
             "matchup": "PvZ",
             "fronts": 3,
             "picked": True,
+            "key": "a",
             "alternative_trade": 100,
             "alternative_deaths": -2,
             "omission_delta": 2,
@@ -206,3 +208,11 @@ class FormationTest(unittest.TestCase):
             arrival,
         )
         self.assertEqual(without_history(warm), ("pro", *row[1:]))
+
+    def test_drop_entire_source_including_repeated_windows_and_skips(self):
+        def row(name, value, picked=True):
+            return {"key": name, "alternative_trade": value, "picked": picked}
+
+        rows = [row("a", 100), row("a", -25), row("b", -50), row("c", 300, False)]
+        self.assertEqual(leave_one_game_out(rows), [-50, 75])
+        self.assertIsNone(leave_one_game_out(rows[:2]))
