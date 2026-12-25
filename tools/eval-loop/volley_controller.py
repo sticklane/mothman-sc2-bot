@@ -54,7 +54,7 @@ class ScheduledGuards:
         self.runtime = None
         self.log = []
 
-    def __call__(self, rpc, obs, tags):
+    def __call__(self, rpc, obs, tags, *, orders=()):
         from rust_dispatch import dispatch
         from s2clientprotocol import sc2api_pb2 as sc
 
@@ -65,7 +65,7 @@ class ScheduledGuards:
             )
         tick = obs.game_loop
         commands = self.runtime.plan(
-            tick, tags, [], intercept_banelings=self.intercept_banelings
+            tick, tags, orders, intercept_banelings=self.intercept_banelings
         )
         if commands:
             request = sc.Request.FromString(self.runtime.request_bytes)
@@ -74,6 +74,7 @@ class ScheduledGuards:
             if self.runtime.summary()["rejected"]:
                 raise RuntimeError(f"SC2 rejected a scheduled action at {tick}")
             self.log.append([tick, commands])
+        return commands
 
     def close(self):
         self.stack.close()

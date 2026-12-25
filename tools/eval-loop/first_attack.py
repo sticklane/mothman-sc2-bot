@@ -32,20 +32,35 @@ HORIZON = 160
 
 
 def setup(rpc, matchup, depth, shift, names, weapons, rear_count):
-    from s2clientprotocol import common_pb2 as c
-    from s2clientprotocol import debug_pb2 as d
-    from s2clientprotocol import sc2api_pb2 as sc
-
     observe(rpc, STEP)
     actor, n, front, back = FORCES[matchup]
     if rear_count is not None:
         back = (back[0], rear_count)
     x = 76 + reach(weapons, names[actor], names[front[0]]) + 1.75
     lines = [(1, actor, n, 76, 0), (2, *front, x, 0), (2, *back, x + depth, shift)]
+    obs = spawn(rpc, lines)
+    groups = []
+    for owner, kind, count, _, _ in lines:
+        units = sorted(visible(obs, owner, kind), key=lambda u: u.tag)
+        if len(units) != count or any(
+            u.health < u.health_max or u.weapon_cooldown for u in units
+        ):
+            raise ValueError(
+                f"expected {count} fresh visible {names[kind]}, got {len(units)}"
+            )
+        groups.append(units)
+    return obs, groups
+
+
+def spawn(rpc, lines, *, center_y=90):
+    from s2clientprotocol import common_pb2 as c
+    from s2clientprotocol import debug_pb2 as d
+    from s2clientprotocol import sc2api_pb2 as sc
+
     wave = []
     for owner, kind, count, column, offset in lines:
         for i in range(count):
-            y = 90 + offset + (i - (count - 1) / 2) * 1.3
+            y = center_y + offset + (i - (count - 1) / 2) * 1.3
             wave.append(
                 d.DebugCommand(
                     create_unit=d.DebugCreateUnit(
@@ -58,17 +73,7 @@ def setup(rpc, matchup, depth, shift, names, weapons, rear_count):
             )
     rpc(debug=sc.RequestDebug(debug=wave))
     obs = observe(rpc, STEP * 2)
-    groups = []
-    for owner, kind, count, _, _ in lines:
-        units = sorted(visible(obs, owner, kind), key=lambda u: u.tag)
-        if len(units) != count or any(
-            u.health < u.health_max or u.weapon_cooldown for u in units
-        ):
-            raise ValueError(
-                f"expected {count} fresh visible {names[kind]}, got {len(units)}"
-            )
-        groups.append(units)
-    return obs, groups
+    return obs
 
 
 def decide(matchup, groups, names, weapons, model):

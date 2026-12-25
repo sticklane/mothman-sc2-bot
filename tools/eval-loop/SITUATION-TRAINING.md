@@ -5997,3 +5997,69 @@ Commands count a group once. Reversals can be intentional. Check clears,
 wipes and deaths at the same horizon before interpreting fewer commands
 as an improvement. A clear requires at least one friendly survivor and
 confirmed deaths for the opposing group, including any self-detonations.
+
+### Should defenders fall back to reinforcements?
+
+Use the same frozen lane and Move direction models as in the opening test.
+The following matrix pairs early and late support orders at two enemy
+strengths. Use a fresh output directory and the Rust dispatch executable.
+Choose joined or quiet and score each set separately.
+
+```bash
+rule=quiet
+cases="$out/rally-$rule"
+mkdir "$cases" || exit 1
+catalog=(--save-data "$out/rally-$rule.pb")
+for mu in PvZ TvZ ZvZ; do
+  for rear in 1 4; do
+    for delay in 0 96; do
+      python3 -B tools/eval-loop/rally_drill.py "$home" "$out/trial-dispatch" \
+        "$cases/$mu-$rear-$delay.json" --caps 540 260 900 --matchup "$mu" \
+        --seed 8978 --reserve 2 --rear "$rear" --delay "$delay" \
+        --return-after "$rule" "${catalog[@]}" || exit 1
+      catalog=()
+    done
+  done
+done
+python3 -B tools/eval-loop/rally_results.py "$out/rally-$rule.pb" \
+  "$out/lanes/motion.json" "$out/direction/direction.json" \
+  "$cases"/*.json > "$out/rally-$rule.json"
+```
+
+All four alternatives use the same Rust scheduler and command limits. The
+opposing group receives attack moves toward a passive depot while visible.
+At the specified loop, surviving reserves get one attack move to the line.
+Guards can fire before this order. Arrival records their first observed shot.
+
+* Hold keeps the usual guard policy throughout.
+* Volley orders the defenders halfway back once at least half of the original
+  line have fired. Loss waits for the first confirmed defender death instead.
+  Both require surviving support that has yet to fire.
+* Retake starts like Volley. Once the support order is due and the fallback
+  has happened, it sends surviving defenders back to the line once. Joined
+  requires half the surviving reserves within four tiles of a defender.
+  Quiet requires 32 loops without any observed member of the opposing group.
+
+Each alternative must reproduce in reverse order. The scorer checks the
+observations through each intervention, earlier commands, the issued order,
+and build and visibility consistency. Use --reveal only in a separate
+diagnostic run. Losing sight of an opponent affects scripted pressure.
+
+The scorer applies the two networks offline to the shared observation just
+before the Volley order. It uses the defenders' own recent orders, relative
+positions and local contact features. Reserves contribute to counts. Their
+orders and the scripted delay are absent. A strict majority of defenders must
+each predict Move and back to select Volley. Otherwise keep Hold. The model
+totals use those measured alternatives. The model_retake totals substitute
+Retake for Volley. Return timing and the rally point are scripted. Compare
+inputs_sha256 across cases to identify different situations with identical
+defender features, ignoring tag order.
+
+At loop 640 a clear requires a survivor and confirmed deaths for all opponents.
+Unobserved opponents have neither a confirmed death nor a visible final
+position. Line presence requires an original defender at or beyond one tile
+behind the initial line along the drill axis. This measures position only.
+A quick replacement means a direct attack reached at least one returning
+defender within eight loops. Review the resulting trade before calling that
+a mistake. Report outcomes by matchup and check whether a fixed choice per
+matchup would do just as well.

@@ -27,23 +27,24 @@ def sites(home, away):
     return {1: [(0, home)], 2: [(0, away)]}
 
 
-def observations(matchup, spawns, allies, enemies):
+def observations(matchup, spawns, allies, enemies, *, previous=None):
     bases = sites(*spawns)
     friends = [(tag, p) for tag, _, p in allies]
     rows = []
     for tag, name, point in allies:
         nearby = any(math.dist(point, p) <= 12 for _, p in enemies)
         local = contact(point, tag, friends, enemies)
+        order, dest = (previous or {}).get(tag, ("unknown", None))
         context = (
             matchup,
             name,
-            "unknown",
-            None,
+            order,
+            zone(dest, 1, 0, bases) if dest else None,
             nearby,
             *local,
             zone(point, 1, 0, bases),
         )
-        rows.append(("drill", None, context, motion(point, None, None, 1, bases)))
+        rows.append(("drill", None, context, motion(point, None, dest, 1, bases)))
     return rows
 
 
