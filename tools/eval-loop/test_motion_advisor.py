@@ -2,6 +2,7 @@ import json
 import unittest
 from importlib.util import find_spec
 
+from compare_motion import compare, evaluate
 from duel_advisor import command_pair, displacement, freeze, spatial, spatial_scores
 from map_orders import contact, motion, records
 from motion_advisor import (
@@ -16,10 +17,41 @@ from motion_advisor import (
     metrics,
     predict,
     split_pro,
+    travel_label,
 )
 
 
 class MotionTest(unittest.TestCase):
+    def test_paired_results_count_games_and_observed_labels_separately(self):
+        r = ("drill", "same", ("ZvZ", "roach", "far left"), [], None, "enemy base 1")
+        q = ("drill", "other", ("PvZ", "middle center"), [], "move", None)
+        a = ("move", "far left")
+        b = ("attack", "enemy base 1")
+        training = [
+            ("train", "pro", ("ZvZ", unit, "far left"), [], None, "enemy base 1")
+            for unit in ("roach", "roach", "mutalisk")
+        ]
+        paired = compare([r, r, q], [a, a, a], [b, b, b], training)
+        self.assertEqual(paired["crossings"][0]["training_games"], 1)
+        self.assertEqual(paired["crossings"][0]["training_samples"], 2)
+        self.assertEqual(
+            paired["games"], {"arrival": {"better": 1}, "order": {"worse": 1}}
+        )
+        self.assertEqual(paired["crossings"][0]["after"], 2)
+        self.assertEqual(paired["crossings"][0]["before"], 0)
+        self.assertEqual(paired["change_in_correct_by_replay"]["same"], {"arrival": 2})
+
+    def test_compare_rejects_training_mismatch_and_overlap(self):
+        from unittest.mock import Mock
+
+        model = {"train_games": ["pro"]}
+        with self.assertRaisesRegex(ValueError, "matching pro"):
+            evaluate((model, {"train_games": []}), None, [])
+        batch = Mock()
+        batch.read_bytes.return_value = b'{"duels":[{"replay":"pro","samples":[]}]}'
+        with self.assertRaisesRegex(ValueError, "multiple sets"):
+            evaluate((model, model), None, [batch])
+
     def test_crossings_separate_shared_commands_and_missing_arrivals(self):
         r = {
             "matchup": "TvZ",
@@ -59,6 +91,49 @@ class MotionTest(unittest.TestCase):
         self.assertEqual(
             motion((0, 0), None, None, 1, sites)[2:8], (False, 0, 0, False, 0, 0)
         )
+
+    def test_spawn_frame_relabels_context_order_and_arrival_together(self):
+        data = {
+            "units": {
+                1: [1, 0, "Nexus", 0, 0, None, []],
+                2: [2, 0, "Hatchery", 100, 0, None, []],
+                3: [1, 0, "Stalker", 10, 10, None, []],
+                4: [1, 100, "Nexus", 50, 0, None, []],
+            },
+            "positions": [(240, 3, 46, 1), (480, 3, 54, 1)],
+        }
+        orders = [
+            (200, 1, [3], "move", None, (50, 1)),
+            (260, 1, [3], "attack", None, (52, 1)),
+        ]
+
+        def sample(lanes):
+            return next(
+                records(data, orders, 1, 540, "PvZ", with_motion=True, spawn_only=lanes)
+            )
+
+        (standard, x), (lane, y) = sample(False), sample(True)
+        self.assertEqual(x, y)
+        for key in ("arrival", "location", "destination"):
+            self.assertEqual(standard[-1][key], "own base 2")
+            self.assertEqual(lane[-1][key], "middle center")
+        self.assertEqual((standard[8], lane[8]), ("own base 2", "middle center"))
+        self.assertEqual(travel_label(y, lane[-1]["travel"]), (1, 0))
+        self.assertIsNone(travel_label(y, None))
+        self.assertEqual(travel_label(y, (-1, 1)), (-6, 6))
+
+    @unittest.skipUnless(find_spec("torch"), "optional training dependency")
+    def test_travel_supervision_is_removed_from_frozen_policy(self):
+        row = ("train", "x", ("marine", "middle center"), [0.0] * 9)
+        rows = [
+            (*row, "move", "home center", (-1, 0)),
+            (*row, "attack", "far center", (2, 1)),
+            (*row, "hold", None, None),
+        ]
+        model = json.loads(json.dumps(fit(rows)))
+        self.assertEqual(len(model["labels"]), 2)
+        self.assertEqual(len(model["weights"]["2.bias"]), 5)
+        self.assertEqual(predict(model, rows), predict(model, [r[:6] for r in rows]))
 
     def test_future_orders_and_positions_are_labels_only(self):
         units = {

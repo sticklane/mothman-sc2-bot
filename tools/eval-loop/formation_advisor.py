@@ -123,7 +123,7 @@ def decode_game(path):
     return header, tracker, commands, data
 
 
-def source(path, fixture, contact_model):
+def source(path, fixture, contact_model, *, spawn_only=False):
     digest = sha(path)
     if fixture["key"] != "pro" + digest:
         raise ValueError("replay hash mismatch")
@@ -134,7 +134,13 @@ def source(path, fixture, contact_model):
     mu = fixture.get("matchup", "TvT")
     samples = []
     for row, movement in records(
-        data, commands, side, header["m_elapsedGameLoops"], mu, with_motion=True
+        data,
+        commands,
+        side,
+        header["m_elapsedGameLoops"],
+        mu,
+        with_motion=True,
+        spawn_only=spawn_only,
     ):
         _, name, _, t, _, tag, _, previous, goal, nearby, y = row
         if t == tick and tag in tags:
@@ -165,7 +171,13 @@ def source(path, fixture, contact_model):
     window = command_window(
         fixture, data, commands, tracker, tags, header["m_elapsedGameLoops"]
     )
-    return samples, anchor, landmarks(data["units"]), build, window
+    return (
+        samples,
+        anchor,
+        landmarks(data["units"], spawn_only=spawn_only),
+        build,
+        window,
+    )
 
 
 def without_history(row):
@@ -514,7 +526,12 @@ def evaluate(weights, root, paths):
             continue
         if "anchor" not in fixture.get("contact", {}):
             raise ValueError("expected a mined contact with a tracker anchor")
-        pro, anchor, sites, build, window = source(files[digest], fixture, use_contact)
+        pro, anchor, sites, build, window = source(
+            files[digest],
+            fixture,
+            use_contact,
+            spawn_only=model.get("spawn_only", False),
+        )
         windows.append(window)
         seen_builds[build] += 1
 

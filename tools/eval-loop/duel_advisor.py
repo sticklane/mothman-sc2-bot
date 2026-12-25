@@ -313,14 +313,13 @@ def sample(path, model, step, *, focus=False, after_order=None):
             ),
             (),
         )["units"]
-    sites = landmarks(units)
+    # Later replay construction could reveal hidden information.
+    sites = landmarks(units, spawn_only=True)
     if (
         any(not team or team[0][0] != 0 for team in sites.values())
         or sites[1][0][1] == sites[2][0][1]
     ):
         raise ValueError("missing distinct start locations")
-    # Use spawn locations only. Later replay construction would reveal hidden information.
-    sites = {side: team[:1] for side, team in sites.items()}
     catalog = sc.Response.FromString((wire / "data.pb").read_bytes()).data
     names = {u.unit_id: normalize_unit(u.name) for u in catalog.units}
     matchup = row["race"][0] + "v" + row["enemy_race"][0]

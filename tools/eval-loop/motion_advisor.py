@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from map_orders import read_jobs
+from map_orders import BASE_RADIUS, read_jobs
 from play_review import save
 
 
@@ -23,13 +23,25 @@ def example(split, digest, row, motion, *, contact):
     return split, digest, context, motion, order, y.get("arrival")
 
 
-def examples(runtime, *, contact=False, worker_orders=False):
+def travel_label(vector, delta):
+    """Quantize a training outcome. Both axes use the player's spawn frame."""
+    if delta is None:
+        return None
+    # Eight-tile bins in each direction, with longer trips in the outer bins.
+    scale = (BASE_RADIUS / 8) / vector[8]
+    return tuple(max(-6, min(6, round(v * scale))) for v in delta)
+
+
+def examples(runtime, *, contact=False, worker_orders=False, lanes=False):
     for split, digest, rows in read_jobs(
-        runtime, None, with_motion=True, worker_orders=worker_orders
+        runtime, None, with_motion=True, worker_orders=worker_orders, spawn_only=lanes
     ):
         for row, motion in rows:
             sample = example(split, digest, row, motion, contact=contact)
             if sample[4:] != (None, None):
+                if lanes and split == "train":
+                    # Displacement is a training label only, never an input.
+                    sample = (*sample, travel_label(motion, row[-1].get("travel")))
                 yield sample
 
 
@@ -70,7 +82,7 @@ def attack_counts(rows):
 
     counts = defaultdict(Counter)
     games = defaultdict(set)
-    for _, digest, context, _, order, _ in rows:
+    for _, digest, context, _, order, *_ in rows:
         matchup, actor, previous, _, _, nearest, band, _, _, _ = context
         if nearest is None or order not in ("attack", "target"):
             continue
@@ -133,12 +145,16 @@ def fit(train, *, dropout=0.0):
     torch.manual_seed(42)
     vocab = sorted({(i, v) for r in train for i, v in enumerate(r[2])}, key=str)
     x = encode(train, vocab)
-    labels = [sorted({r[i] for r in train if r[i] is not None}) for i in (4, 5)]
+    labels = [
+        sorted({r[i] for r in train if r[i] is not None})
+        for i in range(4, len(train[0]))
+    ]
+    indices = [{value: i for i, value in enumerate(group)} for group in labels]
     y = torch.tensor(
         [
             [
-                classes.index(v) if v is not None else -100
-                for v, classes in zip(r[4:], labels, strict=True)
+                classes[v] if v is not None else -100
+                for v, classes in zip(r[4:], indices, strict=True)
             ]
             for r in train
         ]
@@ -158,10 +174,15 @@ def fit(train, *, dropout=0.0):
             opt.zero_grad()
             loss.backward()
             opt.step()
+    # The displacement loss shapes the shared layer. Only the order and
+    # destination classifiers are needed at inference time.
+    weights = net.state_dict()
+    for key in ("2.weight", "2.bias"):
+        weights[key] = weights[key][: sum(sizes[:2])]
     return {
         "vocabulary": vocab,
-        "labels": labels,
-        "weights": {k: v.tolist() for k, v in net.state_dict().items()},
+        "labels": labels[:2],
+        "weights": {k: v.tolist() for k, v in weights.items()},
     }
 
 
@@ -366,7 +387,7 @@ def evaluate_drills(model, games, out):
     }
 
 
-def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0):
+def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0, lanes=False):
     import torch
     from native_opening import sha256
 
@@ -376,10 +397,12 @@ def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0):
     if frozen:
         model = json.loads(frozen.read_bytes())
     else:
-        train, valid = split_pro(examples(runtime, contact=contact))
+        train, valid = split_pro(examples(runtime, contact=contact, lanes=lanes))
         model = fit(train, dropout=dropout)
         model["dropout"] = dropout
         model["contact"] = contact
+        if lanes:
+            model["spawn_only"] = True
         if contact:
             model["contact_counts"] = list(attack_counts(train).items())
         model["train_games"] = sorted({r[1] for r in train})
@@ -406,6 +429,11 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--drills", type=Path)
     p.add_argument(
+        "--lanes",
+        action="store_true",
+        help="train with starting bases only and an auxiliary travel loss",
+    )
+    p.add_argument(
         "--contact", action="store_true", help="add local unit context during training"
     )
     p.add_argument(
@@ -419,6 +447,8 @@ if __name__ == "__main__":
         p.error("--dropout must be in [0, 1)")
     if args.frozen and args.dropout:
         p.error("--dropout applies only to training")
+    if args.frozen and args.lanes:
+        p.error("--lanes applies only to training")
     if args.frozen and args.contact:
         p.error("frozen models determine their own contact features")
     if args.frozen and not args.drills:
@@ -430,4 +460,5 @@ if __name__ == "__main__":
         args.frozen,
         contact=args.contact,
         dropout=args.dropout,
+        lanes=args.lanes,
     )

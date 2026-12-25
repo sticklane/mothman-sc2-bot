@@ -184,7 +184,7 @@ def labeled_windows(host, frames, sites, miners, away, start, worker):
     return rows
 
 
-def sample(path):
+def sample(path, *, spawn_only=False):
     host, game, samples = checked(path)
     miners, away = groups(samples[:43], path.stem)
     side = host["player_id"]
@@ -221,6 +221,8 @@ def sample(path):
     last = host["checkpoints"][-1]
     if last["tick"] != end:
         raise ValueError("missing final staffing checkpoint")
+    if spawn_only:
+        sites[1] = sites[1][:1]
     rows = labeled_windows(host, frames, sites, miners, away, start, "SCV")
     return {
         "case": path.stem,
@@ -286,5 +288,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("trials", type=Path, nargs="+")
     args = parser.parse_args()
-    result = evaluate(args.weights, [sample(p) for p in args.trials])
+    spawn_only = json.loads(args.weights.read_bytes()).get("spawn_only", False)
+    result = evaluate(
+        args.weights, [sample(p, spawn_only=spawn_only) for p in args.trials]
+    )
     save(args.output, json.dumps(result, indent=2))

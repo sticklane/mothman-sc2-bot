@@ -148,16 +148,22 @@ def ingest(ladder, replays, out):
         )
 
 
-def landmarks(units):
+def landmarks(units, *, spawn_only=False):
     """Number observed base sites by first start. Rebuilding preserves the ordinal."""
     result = {1: [], 2: []}
     for side, t, name, x, y, *_ in sorted(units.values(), key=lambda r: r[1]):
         if side not in result or name not in ("Hatchery", "Nexus", "CommandCenter"):
             continue
+        if spawn_only and result[side]:
+            continue
         point = x + 0.5, y + 0.5
         if all(dist(point, site) > 5 for _, site in result[side]):
             result[side].append((t, point))
     return result
+
+
+BASE_RADIUS = 12
+LANE_EDGE = 0.12
 
 
 def zone(point, side, t, sites):
@@ -170,7 +176,7 @@ def zone(point, side, t, sites):
         if tick <= t
     )
     distance, team, number = closest
-    if distance <= 12:
+    if distance <= BASE_RADIUS:
         return ("own" if team == side else "enemy") + f" base {number}"
     dx, dy = away[0] - home[0], away[1] - home[1]
     x, y = point[0] - home[0], point[1] - home[1]
@@ -178,7 +184,9 @@ def zone(point, side, t, sites):
     along = (x * dx + y * dy) / norm
     lateral = (y * dx - x * dy) / norm
     band = "home" if along < 1 / 3 else "far" if along > 2 / 3 else "middle"
-    lane = "left" if lateral > 0.12 else "right" if lateral < -0.12 else "center"
+    lane = (
+        "left" if lateral > LANE_EDGE else "right" if lateral < -LANE_EDGE else "center"
+    )
     return f"{band} {lane}"
 
 
@@ -198,7 +206,7 @@ def motion(point, past, goal, side, sites):
         *project(past or point, point),
         goal is not None,
         *project(point, goal or point),
-        12 / norm**0.5,
+        BASE_RADIUS / norm**0.5,
     )
 
 
@@ -216,8 +224,18 @@ def contact(point, tag, allies, enemies):
     )
 
 
-def records(data, orders, side, end, mu, *, with_motion=False, worker_orders=False):
-    sites = landmarks(data["units"])
+def records(
+    data,
+    orders,
+    side,
+    end,
+    mu,
+    *,
+    with_motion=False,
+    worker_orders=False,
+    spawn_only=False,
+):
+    sites = landmarks(data["units"], spawn_only=spawn_only)
     if (
         any(not a or a[0][0] != 0 for a in sites.values())
         or sites[1][0][1] == sites[2][0][1]
@@ -285,6 +303,8 @@ def records(data, orders, side, end, mu, *, with_motion=False, worker_orders=Fal
             if tag in future and future[tag][:2] == (side, name):
                 pos = future[tag][2:]
                 ydata["arrival"] = zone(pos, side, tick, sites)
+                if with_motion and spawn_only:
+                    ydata["travel"] = motion(pos, (x, y), None, side, sites)[3:5]
                 ydata["movement"] = (
                     "cross"
                     if ydata["arrival"] != here
@@ -340,7 +360,7 @@ def pro_games(root):
         yield sha, group, json.loads(pair.read_bytes()), command
 
 
-def read_jobs(root, out, *, with_motion=False, worker_orders=False):
+def read_jobs(root, out, *, with_motion=False, worker_orders=False, spawn_only=False):
     for sha, group, data, command in pro_games(root):
         with gzip.open(command) as stream:
             actions = json.load(stream)
@@ -356,6 +376,7 @@ def read_jobs(root, out, *, with_motion=False, worker_orders=False):
                     mu,
                     with_motion=with_motion,
                     worker_orders=worker_orders,
+                    spawn_only=spawn_only,
                 ),
             )
     if out is None:
@@ -373,7 +394,14 @@ def read_jobs(root, out, *, with_motion=False, worker_orders=False):
         yield (
             "ladder",
             str(mid),
-            records(data, data["actions"], row["side"], data["end"], row["mu"]),
+            records(
+                data,
+                data["actions"],
+                row["side"],
+                data["end"],
+                row["mu"],
+                spawn_only=spawn_only,
+            ),
         )
 
 
@@ -435,7 +463,7 @@ def drill_inputs(path, run, *, observed):
     return data, actions
 
 
-def drill(path, *, with_motion=False, run=None, observed=False):
+def drill(path, *, with_motion=False, run=None, observed=False, spawn_only=False):
     m = run if run is not None else json.loads(path.read_bytes())
     data, actions = drill_inputs(path, m, observed=observed)
     return records(
@@ -445,6 +473,7 @@ def drill(path, *, with_motion=False, run=None, observed=False):
         m["end_tick"],
         m["race"][0] + "v" + m["opponent"][0],
         with_motion=with_motion,
+        spawn_only=spawn_only,
     )
 
 

@@ -50,7 +50,13 @@ def movement(path, run, model, *, observed=False, until=None):
     ):
         raise ValueError(f"Capture the whole trial with --study-from 4 in {path}")
     rows, review = [], []
-    for record, vector in drill(path, with_motion=True, run=run, observed=observed):
+    for record, vector in drill(
+        path,
+        with_motion=True,
+        run=run,
+        observed=observed,
+        spawn_only=model.get("spawn_only", False),
+    ):
         sample = example(
             "drill", digest, record, vector, contact=model.get("contact", False)
         )

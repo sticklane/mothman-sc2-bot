@@ -59,6 +59,20 @@ Read `evaluation.json` for every eligible label, the subset supported by the fre
 
 Use `routes.json` to find missed rotations by matchup, origin and observed destination. It includes only units seen changing zones. Each row counts distinct replay hashes, distinct replay and tick pairs, and individual unit observations. A single group command can generate many observations. Rows with the most misses appear first. The first miss includes the unit tag and both zones for replay review. Check false crossings separately in `evaluation.json`. Predictions for later numbered bases cannot match a short duel scored using only the two starting sites.
 
+### Do lane forecasts transfer from professional games?
+
+For short duels, train a separate model with `--lanes`. It uses the same two starting bases when labeling current positions, previous goals and future positions. The ordinary model still numbers all observed expansions. The lane model also learns forward and sideways travel over 240 loops. It groups each component into eight-tile steps up to six steps in either direction. Missing future observations have no travel label. Training discards the extra classifier before saving, so both models take the same inputs and predict orders and arrivals.
+
+Use a frozen earlier contact model in `$before` and a separate output directory. Capture individual duels with `duel_advisor.py` as above. Use distinct file stems for the batches.
+
+```bash
+python3 -B tools/eval-loop/motion_advisor.py --runtime "$runtime" --lanes --contact --dropout 0.35 --drills "$out/orders.json" "$out/lanes"
+python3 -B tools/eval-loop/motion_advisor.py --frozen "$out/lanes/motion.json" --drills "$out/fresh.json" "$out/transfer"
+python3 -B tools/eval-loop/compare_motion.py "$before" "$out/lanes/motion.json" "$out/paired.json" "$out/orders.json" "$out/fresh.json" --runtime "$runtime"
+```
+
+The comparison gives both networks the two-spawn observations, including on the validation split. Compare both with staying in the same zone. Check order accuracy independently and review routes that regressed even when total accuracy improved. Every crossing includes counts of pro training observations and distinct training games on that route for the unit types in that row. Different types can share a row. These counts describe exposure, not independent examples. The script rejects overlapping replay hashes, changes in training games and incompatible contact inputs. Predictions on drills measure agreement with the recorded bot. A paired gameplay test is still needed to assess the consequence of issuing a different order.
+
 ### Does the model recognize an attack or the choice of a specific target?
 
 Regenerate drill features from captures with the current `duel_advisor.py`. Train on the same pro split, then reuse the frozen weights for other fights. Run with each option separately as well to isolate its effect.
