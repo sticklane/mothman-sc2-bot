@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import health
 from rust_panel import panel
 
 
@@ -20,6 +21,24 @@ class RustPanelTests(unittest.TestCase):
             "jobs": {},
             "active": {},
         }
+
+    def test_dashboard_uses_rust_source_and_hides_retired_schedule(self):
+        self.state.update(
+            revision="obsolete", heartbeat="2026-12-25T22:00:00Z", status="running"
+        )
+        (self.root / "release").mkdir()
+        (self.root / "release/status.json").write_text(
+            json.dumps({"message": "Building legacy packages", "at": "yesterday"})
+        )
+        (self.root / "rating-trends.html").touch()
+        health.render(self.state, {"sc2": ["drill"]}, self.root)
+        page = (self.root / "index.html").read_text()
+        self.assertIn("Rust practice · 0123456789ab", page)
+        self.assertIn('href="#rust-practice"', page)
+        self.assertIn('href="rating-trends.html"', page)
+        self.assertNotIn("obsolete", page)
+        self.assertNotIn("Test schedule", page)
+        self.assertNotIn("Building legacy packages", page)
 
     def test_disabled_and_queued(self):
         self.assertEqual(panel({}, self.root), "")

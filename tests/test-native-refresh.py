@@ -13,6 +13,84 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import native_refresh as refresh
 
 
+class RustSmokeTest(unittest.TestCase):
+    def setUp(self):
+        path = str(refresh.ROOT / "tools/eval-loop")
+        sys.path.insert(0, path)
+        self.addCleanup(sys.path.remove, path)
+        review = patch("native_round_robin.review_match")
+        self.review = review.start()
+        self.addCleanup(review.stop)
+        self.pins = {name: name for name in refresh.RUST}
+        self.rows = []
+        for task in refresh.smoke_pairs():
+            row = {
+                "bot1": task["bot"],
+                "bot2": task["opponent"],
+                "map": task["map"],
+                "random_seed": task["random_seed"],
+                "raw_result": "Tie",
+                "game_steps": 8064,
+                "exit_code": 0,
+                "timed_out": False,
+            }
+            for side, key in enumerate(("our_telemetry", "opp_telemetry"), 1):
+                row[key] = {
+                    "mode": "join",
+                    "player_id": side,
+                    "end_tick": 8064,
+                    "result": "Limit",
+                    "rush_goal": row[f"bot{side}"] in refresh.RUSH,
+                    "stats": {"charged_events": 42, "rejected": 0, "delayed_errors": 0},
+                }
+            self.rows.append(row)
+        self.results = {
+            "archive_sha256": self.pins.copy(),
+            "run_dir": ".",
+            "mothman_mode": "zip",
+            "max_game_time": 8064,
+            "matches": self.rows,
+        }
+
+    def test_both_seats_and_decisive_telemetry(self):
+        first = self.rows[0]
+        first["raw_result"] = "Player2Win"
+        first["our_telemetry"]["result"] = "Defeat"
+        first["opp_telemetry"]["result"] = "Victory"
+        refresh.check_matches(self.results, self.pins)
+        self.assertEqual(self.review.call_count, 8)
+        for seat in ("bot1", "bot2"):
+            self.assertCountEqual([row[seat] for row in self.rows], refresh.RUST.keys())
+        for row in self.rows:
+            self.assertEqual(
+                row["bot1"].removesuffix("R"), row["bot2"].removesuffix("R")
+            )
+            self.assertNotEqual(row["bot1"], row["bot2"])
+
+    def test_missing_mismatched_or_incomplete_evidence(self):
+        row = self.rows[0]
+        for record, change in (
+            (self.results, {"archive_sha256": {}}),
+            (self.results, {"matches": self.rows[:-1]}),
+            (self.results, {"matches": self.rows + [row]}),
+            (row, {"bot2": "Mothman-Z2"}),
+            (row, {"random_seed": 42}),
+            (row, {"opp_telemetry": None}),
+            (row, {"our_telemetry": None}),
+            (row["opp_telemetry"], {"player_id": 1}),
+            (row["opp_telemetry"], {"result": "Victory"}),
+            (row["opp_telemetry"], {"end_tick": 8060}),
+            (row["opp_telemetry"], {"rush_goal": False}),
+            (row["opp_telemetry"]["stats"], {"rejected": 1}),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(record, change),
+                self.assertRaises(ValueError),
+            ):
+                refresh.check_matches(self.results, self.pins)
+
+
 class RefreshTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

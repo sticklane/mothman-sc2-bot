@@ -1,5 +1,7 @@
 # Local evaluation
 
+Configure [Rust practice](SITUATION-TRAINING.md#compare-rust-releases) before starting the service. The default scheduler only runs Rust comparisons. Old Racket jobs remain archived.
+
 From a normal host terminal under the arena account, run
 
     cd ~/sc2-local-arena/eval-loop
@@ -166,11 +168,11 @@ The replay service runs the miner after each archive sweep. To refresh once from
 
 ## AI Arena publication
 
-Run `bash ~/sc2-local-arena/eval-loop/start-releases.sh` once in the arena account's host terminal. It starts the user service now and checks every thirty minutes while the user manager is running. The service builds committed main in its own workspace. It leaves uncommitted experiments out. A change to dashboard or training scripts alone does not trigger a fresh upload after a verified release.
-
-The release checks the gameplay diff, tests the engine including per-unit combat valuation and squad assignments, requires a successful embedded SC2 startup and runs the packages in dry mode. For each changed race package, the push updates v2, cheese and the original in one run without requesting matches. The service only dispatches a separate original upload when resuming an older eight-entry release. It records success only after all twelve active bots in Competition 38 match the uploaded checksums. These checks establish that the packages work and were uploaded. They cannot establish an Elo improvement.
-
-The timer checks one minute after activation, then every thirty minutes after a check finishes. See `runtime/release/status.json` for the current stage and `runtime/release/verified.json` for the last confirmed deployment. A pending release resumes at its saved stage. If the push workflow reported failure, the next check retries all twelve entries without requesting extra matches. When main has advanced, the publisher saves the old receipt under `runtime/release/superseded/` and tests a fresh build. Diverging history stops publication. Inspect failures with `journalctl --user -u mothman-release.service -n 80`. Stop future checks with `systemctl --user disable --now mothman-release.timer`.
+Use the [Rust refresh tool](../native_refresh.py) and the
+[AI Arena workflow](../../.github/workflows/deploy-aiarena.yml) for Rust.
+Local practice never publishes a bot. Leave `mothman-release.timer` disabled.
+That timer builds the retired Racket packages. The files in `runtime/release/`
+record its history.
 
 ## Opponent estimation
 

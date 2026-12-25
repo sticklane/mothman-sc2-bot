@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -49,41 +50,113 @@ def snapshot(ratings):
     return bots
 
 
+def smoke_pairs():
+    for seed, rush in enumerate(RUSH, start=6791):
+        standard = rush[:-1]
+        for bot, opponent in ((standard, rush), (rush, standard)):
+            yield {
+                "bot": bot,
+                "opponent": opponent,
+                "map": "AcropolisAIE",
+                "random_seed": seed,
+            }
+
+
+def smoke(packages, maps, output):
+    """Test both sides of each standard and rush pairing on frozen packages."""
+    output = output.resolve()
+    output.mkdir()
+    ladder = output / "ladder"
+    ladder.mkdir()
+    expected = {}
+    for name in RUST:
+        path = ladder / f"{name}.zip"
+        shutil.copyfile(packages / path.name, path)
+        verify_archive(path, name)
+        expected[name] = fingerprint(path)["sha256"]
+    (output / "maps").mkdir()
+    shutil.copy(maps / "AcropolisAIE.SC2Map", output / "maps")
+    schedule = output / "matches.json"
+    schedule.write_text(json.dumps(list(smoke_pairs()), indent=2) + "\n")
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            ROOT / "tools/run-local-sc2-arena.py",
+            "--arena-dir",
+            output,
+            "--repo-dir",
+            output,
+            "--mothman-mode",
+            "zip",
+            "--record-archives",
+            "--match-file",
+            schedule,
+            "--maps",
+            "AcropolisAIE",
+            "--run-id",
+            "verified",
+            "--schedule-order",
+            "sequential",
+            "--max-game-time",
+            "8064",
+            "--timeout-sec",
+            "800",
+            "-j",
+            "6",
+        ],
+        check=True,
+    )
+    summary = output / "runs/verified/summary.json"
+    check_matches(json.loads(summary.read_bytes()), expected)
+    print(f"Verified all eight Rust profiles on both sides. Evidence in {summary}")
+
+
 def check_matches(results, expected):
     sys.path.insert(0, str(ROOT / "tools/eval-loop"))
     from native_round_robin import review_match
 
     if results["mothman_mode"] != "zip" or results["archive_sha256"] != expected:
         raise ValueError("Match archives differ from the staged packages")
-    seen = set()
+    schedule = {task["bot"]: task for task in smoke_pairs()}
     for row in results["matches"]:
         name = row["bot1"]
-        rush = name in RUSH
-        opponent = name[:-1] + "C" if rush else name + "2"
-        report = row["our_telemetry"]
+        task = schedule.pop(name, None)
         if (
-            name not in RUST
-            or name in seen
-            or row["bot2"] != opponent
+            not task
+            or row["bot2"] != task["opponent"]
+            or row["map"] != task["map"]
+            or row["random_seed"] != task["random_seed"]
             or row["exit_code"] != 0
-            or row["timed_out"]
+            or row["timed_out"] is not False
             or row["raw_result"] not in ("Tie", "Player1Win", "Player2Win")
-            or report.get("rush_goal", False) is not rush
-            or not report["stats"]["charged_events"]
-            or report["stats"]["rejected"]
-            or not 0 <= row["game_steps"] - report["end_tick"] < 4
             or (row["raw_result"] == "Tie" and row["game_steps"] < 8064)
-            or report["result"] not in ("Limit", "Victory", "Defeat", "Tie")
         ):
             raise ValueError(f"Unverified paired match for {name}")
-        task = {"bot": name, "opponent": opponent, "map": row["map"]}
+        for side, key in enumerate(("our_telemetry", "opp_telemetry"), 1):
+            bot = row[f"bot{side}"]
+            report = row.get(key)
+            winner = row["raw_result"] == f"Player{side}Win"
+            terminal = ("Victory" if winner else "Defeat",)
+            if row["raw_result"] == "Tie":
+                terminal = ("Limit", "Tie")
+            if (
+                not report
+                or report["mode"] != "join"
+                or report["player_id"] != side
+                or report.get("rush_goal", False) is not (bot in RUSH)
+                or not report["stats"]["charged_events"]
+                or report["stats"]["rejected"]
+                or not 0 <= row["game_steps"] - report["end_tick"] < 4
+                or report["result"] not in terminal
+            ):
+                raise ValueError(f"Unverified Rust telemetry for {bot}")
+            if report["stats"]["delayed_errors"]:
+                print(bot, "delayed actions", report["stats"]["delayed_errors"])
         review_match(
             Path(results["run_dir"]).resolve(), task, row, results["max_game_time"]
         )
-        if report["stats"]["delayed_errors"]:
-            print(name, "delayed actions", report["stats"]["delayed_errors"])
-        seen.add(name)
-    if seen != RUST.keys():
+    if schedule:
         raise ValueError("Missing matched Rust packages")
 
 
@@ -98,7 +171,7 @@ def stage(source, ratings, before, after, results, destination):
             name in CONTROLS and old[name] != new[name]
         ):
             raise ValueError(f"Unexpected baseline or changed control {name}")
-    check_matches(results, {n: item["sha256"] for n, item in new.items()})
+    check_matches(results, {n: new[n]["sha256"] for n in RUST})
     destination.mkdir()
     for group, directory in (("previous", before), ("candidate", after)):
         (destination / group).mkdir()
@@ -237,6 +310,9 @@ def sync(folder, action, ratings, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    games = commands.add_parser("smoke")
+    for key in ("packages", "maps", "output"):
+        games.add_argument(key, type=Path)
     prep = commands.add_parser("stage")
     prep.add_argument("source")
     for key in ("ratings", "before", "after", "results", "destination"):
@@ -247,7 +323,9 @@ def main():
     record.add_argument("ratings", type=Path)
     record.add_argument("state", type=Path)
     args = parser.parse_args()
-    if args.command == "check":
+    if args.command == "smoke":
+        smoke(args.packages, args.maps, args.output)
+    elif args.command == "check":
         select(DIRECTORY, args.action, smoke=True)
     elif args.command == "stage":
         stage(

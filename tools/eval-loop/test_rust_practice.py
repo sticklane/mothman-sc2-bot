@@ -79,6 +79,37 @@ class PracticeTests(unittest.TestCase):
             )
         )
 
+    @patch("scheduler.freeze")
+    @patch("scheduler.launch")
+    @patch("scheduler.admission", return_value=None)
+    @patch("scheduler.shutil.disk_usage")
+    @patch("scheduler.signal.signal")
+    def test_missing_config_blocks_a_fresh_service_without_loading_racket(
+        self, _signal, space, _admit, launch, freeze
+    ):
+        self.config.unlink()
+        space.return_value.free = 100 * 1024**3
+        with (
+            patch.object(scheduler, "STATUS", self.root / "status.json"),
+            patch.object(scheduler, "publish") as publish,
+            patch.object(scheduler.time, "sleep", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            scheduler.run(None)
+        state = publish.call_args.args[0]
+        self.assertTrue(state["rust_only"])
+        self.assertIn("rust-practice.json", state["intake_error"])
+        launch.assert_not_called()
+        freeze.assert_not_called()
+
+    def test_missing_plan_cannot_switch_an_existing_scheduler_to_legacy(self):
+        plan = self.state["rust_practice"]
+        for file in (self.folder / "plan.json", self.config):
+            file.unlink()
+            with self.assertRaises(FileNotFoundError):
+                scheduler.refresh(self.state, None)
+            self.assertIs(self.state["rust_practice"], plan)
+
     @patch("scheduler.subprocess.Popen")
     def test_only_matched_rust_jobs_advance_the_plan(self, popen):
         s = self.state

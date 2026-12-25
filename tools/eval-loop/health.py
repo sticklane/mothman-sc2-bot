@@ -308,6 +308,8 @@ def diagram(state):
 
 
 def render(state, lanes, root, filename="index.html"):
+    plan = state.get("rust_practice")
+    rust = state.get("rust_only", bool(plan))
     active = {v["lane"]: v for v in state["active"].values()}
 
     def link(path, label):
@@ -315,7 +317,7 @@ def render(state, lanes, root, filename="index.html"):
         return f'<a href="{escape(str(rel))}">{escape(label)}</a>'
 
     rows = []
-    for pool, group in lanes.items():
+    for pool, group in ({} if rust else lanes).items():
         for lane in group:
             job = state["jobs"].get(lane, {})
             label = "waiting"
@@ -457,17 +459,19 @@ button:hover{border-color:#84e5c8}button[aria-pressed=true]{color:#0b2522;backgr
 @media(max-width:420px){nav a{font-size:14px}.updates{gap:4px;font-size:13px}.updates button{padding:6px 10px}}
 @media(max-height:480px){.updates{position:static}}
 </style>"""
-    try:
-        flow = diagram(state)
-    except Exception as error:  # noqa: BLE001 - preserve the status table
-        flow = "<p>Progress unavailable · " + escape(str(error)) + "</p>"
-    try:
-        stages, games = overview(state, root, recent(root))
-    except Exception as error:  # noqa: BLE001 - retain the live monitor
-        stages = ""
-        games = (
-            f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
-        )
+    flow = stages = games = ""
+    if not rust:
+        try:
+            flow = diagram(state)
+        except Exception as error:  # noqa: BLE001 - preserve the status table
+            flow = "<p>Progress unavailable · " + escape(str(error)) + "</p>"
+        try:
+            stages, games = overview(state, root, recent(root))
+        except Exception as error:  # noqa: BLE001 - retain the live monitor
+            stages = ""
+            games = (
+                f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
+            )
     decisions = (
         '<a href="play/decisions/index.html">Compare decisions</a>'
         if (root / "play/decisions/index.html").is_file()
@@ -480,24 +484,26 @@ button:hover{border-color:#84e5c8}button[aria-pressed=true]{color:#0b2522;backgr
         opening_review = f'<a href="{escape(latest.name)}">Opening review</a>'
     release_status = ""
     release_path = root / "release/status.json"
-    if release_path.is_file():
+    if not rust and release_path.is_file():
         try:
             note = read(release_path)
             release_status = f'<p><b>AI Arena</b> · {escape(note["message"])} · {escape(note["at"])}</p>'
         except (OSError, TypeError, ValueError, KeyError):
             release_status = '<p class="warn">AI Arena release status unavailable</p>'
-    page += f"""<div class="mast"><small>Mothman / Local test · {escape(state.get("revision", "pending")[:8])}</small>
-<div><b id="mode">{escape(state["status"].upper())}</b> &nbsp; <time>{escape(state["heartbeat"])}</time></div></div>
-<h1>Road to 1,700</h1>
-<nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}{opening_review}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
-{alerts}
-{rust_panel(state, root)}
-{release_status}
-{stages}
-<div class="updates"><span id="update-message">Auto-refresh every 10s</span>
-<button type="button" id="to-top" hidden>Top</button>
-<button type="button" id="refresh">Refresh</button></div>
-<div id="live">{flow}</div>
+    if rust:
+        source = plan["source"][:12] if plan else "No plan loaded"
+        title = f"Rust practice · {escape(source)}"
+        ratings = (
+            '<a href="rating-trends.html">AI Arena ratings</a>'
+            if (root / "rating-trends.html").is_file()
+            else ""
+        )
+        nav = f'<nav><a href="#rust-practice">Rust practice</a>{ratings}{decisions}{opening_review}<a href="play/index.html">Replay library</a></nav>'
+        content = rust_panel(state, root)
+    else:
+        title = f'Local test · {escape(state.get("revision", "pending")[:8])}'
+        nav = f'<nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}{opening_review}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>'
+        content = f"""<div id="live">{flow}</div>
 {scorecard(root, state.get("revision", ""), NAMES)}
 <div id="ratings">{ladder(root)}</div>
 {gallery(root)}
@@ -512,6 +518,18 @@ button:hover{border-color:#84e5c8}button[aria-pressed=true]{color:#0b2522;backgr
 <p>A better score across a complete first set of matchups unlocks follow-up games.</p>
 <section><table><thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></section>
+"""
+    page += f"""<div class="mast"><small>Mothman / {title}</small>
+<div><b id="mode">{escape(state["status"].upper())}</b> &nbsp; <time>{escape(state["heartbeat"])}</time></div></div>
+<h1>Road to 1,700</h1>
+{nav}
+{alerts}
+{release_status}
+{stages}
+<div class="updates"><span id="update-message">Auto-refresh every 10s</span>
+<button type="button" id="to-top" hidden>Top</button>
+<button type="button" id="refresh">Refresh</button></div>
+{content}
 <details><summary>Download scheduler data</summary><a download href="status.json">Status (JSON)</a> &nbsp; <a download href="events.jsonl">Events (JSONL)</a></details>
 """
     page += """<script>

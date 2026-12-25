@@ -41,7 +41,7 @@ decisions. Historical Racket experiments are outside the active queue.
    exercise Random reveals and rush milestones. Keep safe and attacked
    controls. Check workers and gas alongside initial defense, lost workers,
    army trades and completed expansions. A 16-Hatch opening and a Pool
-   opening have different commitments. Use the Racket executor and pro
+   opening have different commitments. Use the prior Rust release and pro
    openings with the same intent as references. A command gap alone is
    insufficient grounds to spend.
 
@@ -202,7 +202,7 @@ decisions. Historical Racket experiments are outside the active queue.
 | Resilience | Recovery, production delays, income, army counts and combat on matched starts | Compare fighting strength by composition and cover more disruptions. |
 | Proofs | Local funding, first site, release and acknowledgement rules | Prove progress under explicit assumptions about income, placement and acceptance. |
 | Learning | Pro prediction and offline outcome comparisons | Demonstrate better team outcomes on unseen formations. |
-| Promotion | Staging checks eight packaged Rust profiles against frozen Racket controls | Require matched gameplay evidence against the previous Rust version per profile. |
+| Promotion | Staging verifies the eight Rust packages in both seats against the other Rust strategy for their race | Require matched gameplay evidence against the previous Rust version per profile. |
 
 ## How to judge an iteration
 
@@ -212,7 +212,8 @@ decisions. Historical Racket experiments are outside the active queue.
   Replay APM averaged 142 in both. Charged events per minute fell from
   38.0 to 26.8. These starts show an accounting change. They do not
   establish a gameplay improvement. Keep the earlier Racket activity
-  and Rust practice counts separate.
+  and Rust practice counts separate. A missing Rust plan now stops new
+  launches. Leave the retired Racket release timer disabled.
 * Reproduce one problem and test a plausible counterexample before broad
   evaluation. Keep the original failing clip, observations and receipt.
   Vary the situation on a fresh start. Retire a change if it improves a

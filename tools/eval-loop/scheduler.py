@@ -153,7 +153,7 @@ def event(kind, **data):
 
 def refresh(state, base):
     config = STATE / "rust-practice.json"
-    if config.is_file():
+    if base is None:
         settings = read(config)
         project = Path(settings["project"]).resolve(strict=True)
         folder = Path(settings.get("refresh", project / "ladder/refresh"))
@@ -300,13 +300,14 @@ def publish(state):
         traceback.print_exc()
 
 
-def run(lock):
+def run(lock, *, legacy=False):
     state = read(STATUS) if STATUS.exists() else {"jobs": {}, "active": {}}
     for pool in list(state["active"]):
         path = STATE / state["active"][pool]["path"]
         finish(state, pool, 0 if (path / "comparison.json").is_file() else -1)
     live = {}
-    base = freeze(BASE, True)
+    state["rust_only"] = not legacy
+    base = freeze(BASE, True) if legacy else None
     check = probe = 0
     draining = False
 
@@ -329,7 +330,7 @@ def run(lock):
         draining = draining or (STATE / "stop").exists()
         paused = (STATE / "pause").exists()
         state["drills_first"] = (STATE / "drills-first").exists()
-        state["drill_floor_seconds"] = drill_floor(state) if state["drills_first"] else None
+        state["drill_floor_seconds"] = drill_floor(state) if legacy and state["drills_first"] else None
         state.update(
             heartbeat=utc(),
             status="draining" if draining else "paused" if paused else "running",
@@ -346,7 +347,7 @@ def run(lock):
                     event("intake_error", error=state["intake_error"])
                 check = now + 60
             if now >= probe and "sc2" not in live:
-                if state["drills_first"]:
+                if legacy and state["drills_first"]:
                     credit_league(STATE, state, LANES["sc2"], now)
                 state["sc2_blocker"] = admission()
                 probe = now + 120
@@ -367,7 +368,7 @@ def run(lock):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["run", "pause", "resume", "stop", "status", "drills-first", "balanced"])
+    parser.add_argument("action", choices=["run", "run-legacy", "pause", "resume", "stop", "status", "drills-first", "balanced"])
     cmd = parser.parse_args().action
     if HOME != (Path.home() / "sc2-local-arena/eval-loop").resolve():
         sys.exit("Run the installed scheduler under ~/sc2-local-arena/eval-loop")
@@ -402,7 +403,7 @@ def main():
         if held:
             sys.exit("scheduler or worker already active")
         (STATE / "stop").unlink(missing_ok=True)
-        run(lock)
+        run(lock, legacy=cmd == "run-legacy")
 
 
 if __name__ == "__main__":

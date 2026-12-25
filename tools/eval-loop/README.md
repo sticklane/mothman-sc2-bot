@@ -1,10 +1,16 @@
 # Local evaluation scheduler
 
-The scheduler runs paired local matches, tactical drills, and headless simulations against a frozen control and candidate. Install it into the arena and run it there. The paths in the scheduler and user service assume the default arena layout.
+The service runs [paired Rust tests](SITUATION-TRAINING.md#compare-rust-releases)
+across the eight profiles. Create `runtime/rust-practice.json` under the
+installed scheduler with a `project` entry pointing to the absolute path
+of the checkout. A missing file blocks launches. Check the Rust practice
+panel on the [local dashboard](runtime/index.html#rust-practice).
 
 For replay selection, practice coverage and paired two-base drills, see [How to choose and test a situation](SITUATION-TRAINING.md). Run these tools from the checkout.
 
-## Release trials
+## Historical Racket trials
+
+The trial and self-play schedules below apply to `run-legacy` only.
 
 The evaluator can run a separate batch of up to 24 paired games after a screen, external, attack or defense batch. It uses the same SC2 worker slot. Only coverage-v2 trials use the extra attack and defense slots. They select standard v2 entries from the frozen external plan. Parent scores, our cheese profiles, self-play games and reserved confirmations stay out of the release sample.
 
@@ -19,6 +25,8 @@ With two slots, the rotation schedules all 12 entries against all three races in
 Check `runtime/runs/*-defense/fixtures.json` for the `selfplay` cohort. Match the fixture to `comparison.json` to see whether both games were comparable. Check `ladder_worker.baseline_zip_pins` in the two summaries if the opponent failed verification. Never count these practice games toward a release or a ladder rating.
 
 ## Prerequisites
+
+The Racket dependencies below apply only to historical experiments.
 
 - Linux with Python 3.10 or newer, Bash, Racket and `raco`, Git and `tar`. The host service also uses systemd user services and `flock`.
 - The bot checkout at `~/repos/mothman-sc2-bot` and an existing `~/sc2-local-arena` with its bot roster and packages, maps, and Python replay libraries.

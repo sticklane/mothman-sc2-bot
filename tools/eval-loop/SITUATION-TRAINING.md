@@ -54,11 +54,37 @@ upload. Neither an edit to the working tree nor an Elo update constitutes
 a new release plan.
 
 The installed service uses the existing evaluator lock, pause and drain
-controls, SC2 admission and disk guard. With the Rust configuration present
-it leaves the Racket jobs and confirmations alone. Move the configuration
-out of runtime to resume the old schedule after the active batch drains.
+controls, SC2 admission and disk guard. The default command `scheduler.py run`
+only starts Rust jobs. A missing configuration or plan pauses new jobs and
+reports the error until the next successful check. Historical Racket jobs
+remain in the saved state. Only the explicit `run-legacy` command starts
+the retired schedule.
 The installed scheduler needs both `rust_lane.py` and `rust_panel.py`
 from the installer. Keep the worker and scoring dependencies in the project.
+
+#### Verify the eight Rust packages before staging
+
+From the project root, use a fresh arena directory and the candidate ZIPs.
+For a new build, set `packages` to its package directory. This example
+rechecks the current staged files.
+
+```bash
+arena="$HOME/sc2-local-arena"
+out="$arena/eval-loop/runtime/checks/rust-smoke-$(date +%s%N)"
+packages=ladder/refresh/candidate
+export PYTHONPATH="$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python3 -B -m tools.native_refresh smoke "$packages" "$arena/maps" "$out"
+```
+
+Each standard profile plays its Rust rush counterpart in both seats on the
+same seed. Random may draw different races. The eight games check launch,
+commands, action rejections, terminal results and the replay clock against
+both bots' logs. A six-minute limit counts as a successful startup test.
+Use `$out/runs/verified/summary.json` as the results argument to
+`tools.native_refresh stage`. Staging still checks all 16 account hashes
+and requires frozen control packages to stay unchanged.
+
+#### Compare two Rust releases
 
 For each new plan, check the exact packages, launchers, fair play caps
 and per-profile policies. Run the packaged matchplay executable through
