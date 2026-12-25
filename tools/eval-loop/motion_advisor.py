@@ -8,7 +8,7 @@ from map_orders import read_jobs
 from play_review import save
 
 
-def examples(runtime):
+def examples(runtime, *, contact=False):
     for split, digest, rows in read_jobs(runtime, None, with_motion=True):
         for row, motion in rows:
             mu, name, _, _, _, _, _, previous, goal, nearby, y = row
@@ -16,14 +16,22 @@ def examples(runtime):
                 yield (
                     split,
                     digest,
-                    (mu, name, previous, goal, nearby, y["location"]),
+                    (
+                        mu,
+                        name,
+                        previous,
+                        goal,
+                        nearby,
+                        *(y["contact"] if contact else ()),
+                        y["location"],
+                    ),
                     motion,
                     y.get("order"),
                     y.get("arrival"),
                 )
 
 
-def drill_rows(games):
+def drill_rows(games, *, contact=False):
     seen = set()
     for game in games:
         digest = game["replay"]
@@ -31,12 +39,17 @@ def drill_rows(games):
             raise ValueError("duplicate duel replay")
         seen.add(digest)
         for row in game["samples"]:
+            if contact and len(row.get("contact", ())) != 4:
+                raise ValueError(
+                    "recapture drill features with duel_advisor for contact model"
+                )
             context = (
                 game["matchup"],
                 row["unit"],
                 row["previous"],
                 row["prior_goal"],
                 row["nearby"],
+                *(row["contact"] if contact else ()),
                 row["zone"],
             )
             yield (
@@ -47,6 +60,46 @@ def drill_rows(games):
                 row["actual"],
                 row["spatial"].get("arrival", {}).get("actual"),
             )
+
+
+def attack_counts(rows):
+    """Pool attacks with the same local opponent, irrespective of map and group size."""
+    from collections import Counter, defaultdict
+
+    counts = defaultdict(Counter)
+    games = defaultdict(set)
+    for _, digest, context, _, order, _ in rows:
+        matchup, actor, previous, _, _, nearest, band, _, _, _ = context
+        if nearest is None or order not in ("attack", "target"):
+            continue
+        key = (matchup, actor, previous, nearest, band)
+        games[key].add(digest)
+        counts[key][order] += 1
+    return {
+        key: {"games": len(games[key]), "attacks": c.total(), "direct": c["target"]}
+        for key, c in counts.items()
+    }
+
+
+def contact_matches(rows, reference):
+    drills = attack_counts(rows)
+    matches = []
+    for key, pro in reference:
+        if tuple(key) not in drills or pro["games"] < 5:
+            continue
+        matchup, unit, previous, nearest, band = key
+        matches.append(
+            {
+                "matchup": matchup,
+                "unit": unit,
+                "previous": previous,
+                "nearest": nearest,
+                "distance_upper": 2 * (band + 1),
+                "pro": pro,
+                "drill": drills[tuple(key)],
+            }
+        )
+    return sorted(matches, key=lambda m: -m["drill"]["attacks"])
 
 
 def encode(rows, vocabulary):
@@ -71,7 +124,7 @@ def encode(rows, vocabulary):
     return x
 
 
-def fit(train):
+def fit(train, *, dropout=0.0):
     import torch
     from torch import nn
 
@@ -93,7 +146,8 @@ def fit(train):
     opt = torch.optim.AdamW(net.parameters(), lr=0.004)
     for _ in range(10):
         for batch in torch.randperm(len(x)).split(1024):
-            heads = net(x[batch]).split(sizes, dim=1)
+            hidden = net[1](net[0](x[batch]))
+            heads = net[2](nn.functional.dropout(hidden, p=dropout)).split(sizes, dim=1)
             loss = sum(
                 nn.functional.cross_entropy(h, y[batch, i], reduction="sum")
                 / max(1, int((y[batch, i] != -100).sum()))
@@ -109,7 +163,7 @@ def fit(train):
     }
 
 
-def predict(model, rows):
+def infer(model, rows):
     import torch
     from torch.nn.functional import linear
 
@@ -118,7 +172,7 @@ def predict(model, rows):
     h = linear(x, w["0.weight"], w["0.bias"]).relu()
     logits = linear(h, w["2.weight"], w["2.bias"])
     heads = logits.split(list(map(len, model["labels"])), dim=1)
-    return list(
+    predictions = list(
         zip(
             *[
                 [classes[i] for i in head.argmax(1).tolist()]
@@ -128,8 +182,60 @@ def predict(model, rows):
         )
     )
 
+    # Condition on the two attack labels without feeding the true order to the net.
+    labels = model["labels"][0]
+    if not {"target", "attack"}.issubset(labels):
+        return predictions, None
+    direct, point = labels.index("target"), labels.index("attack")
+    attack = heads[0].softmax(1)[:, [direct, point]].sum(1)
+    target = (heads[0][:, direct] - heads[0][:, point]).sigmoid()
+    return predictions, list(zip(attack.tolist(), target.tolist(), strict=True))
 
-def metrics(rows, predictions):
+
+def predict(model, rows):
+    return infer(model, rows)[0]
+
+
+def binary_scores(cases):
+    """Average precision with equal scores grouped, so input order cannot break ties."""
+    from collections import Counter
+
+    total = Counter(p for p, _ in cases)
+    positive = Counter(p for p, yes in cases if yes)
+    hits = n = 0
+    area = 0.0
+    for p in sorted(total, reverse=True):
+        hits += positive[p]
+        n += total[p]
+        area += positive[p] * hits / n
+    return {
+        "samples": n,
+        "positive": hits,
+        "expected": sum(p for p, _ in cases),
+        "predicted": sum(p >= 0.5 for p, _ in cases),
+        "true_positive": sum(p >= 0.5 and yes for p, yes in cases),
+        "average_precision": area / hits if hits else None,
+        "brier": sum((p - yes) ** 2 for p, yes in cases) / n if n else None,
+    }
+
+
+def decisions(rows, probabilities):
+    attacks, targets = [], []
+    for row, (attack, direct) in zip(rows, probabilities, strict=True):
+        order = row[4]
+        if order is None:
+            continue
+        attacking = order in ("attack", "target")
+        attacks.append((attack, attacking))
+        if attacking:
+            targets.append((direct, order == "target"))
+    return {
+        "attack": binary_scores(attacks),
+        "direct_given_attack": binary_scores(targets),
+    }
+
+
+def metrics(rows, predictions, probabilities=None):
     result = {}
     for i, task in enumerate(("order", "arrival")):
         cases = [
@@ -146,6 +252,12 @@ def metrics(rows, predictions):
                 false_crossings=sum(z == y and p != z for z, y, p in cases),
             )
         result[task] = stats
+    if probabilities is not None:
+        result.update(decisions(rows, probabilities))
+        result["direct_top_choice"] = sum(
+            r[4] == "target" and p[0] == "target"
+            for r, p in zip(rows, predictions, strict=True)
+        )
     return result
 
 
@@ -166,10 +278,10 @@ def split_pro(rows):
 
 
 def evaluate_drills(model, games, out):
-    rows = list(drill_rows(games))
+    rows = list(drill_rows(games, contact=model.get("contact", False)))
     if set(model["train_games"]) & {g["replay"] for g in games}:
         raise ValueError("drill overlaps training")
-    predictions = predict(model, rows)
+    predictions, probabilities = infer(model, rows)
     cases = [s for g in games for s in g["samples"]]
     supported = []
     review = []
@@ -191,22 +303,30 @@ def evaluate_drills(model, games, out):
                 "actual_arrival": row[5],
             }
         )
+    if probabilities is not None:
+        for item, (attack, direct) in zip(review, probabilities, strict=True):
+            item.update(p_attack=attack, p_direct_given_attack=direct)
+    if "contact_counts" in model:
+        matches = contact_matches(rows, model["contact_counts"])
+        save(out / "contacts.json", json.dumps(matches, indent=2))
     save(out / "predictions.json", json.dumps(review))
     by_matchup = {}
     for mu in sorted({row[2][0] for row in rows}):
         indices = [i for i, row in enumerate(rows) if row[2][0] == mu]
         by_matchup[mu] = metrics(
-            [rows[i] for i in indices], [predictions[i] for i in indices]
+            [rows[i] for i in indices],
+            [predictions[i] for i in indices],
+            [probabilities[i] for i in indices] if probabilities is not None else None,
         )
     return {
         "games": len(games),
-        "drills": metrics(rows, predictions),
+        "drills": metrics(rows, predictions, probabilities),
         "matched": metrics(supported, predictions),
         "by_matchup": by_matchup,
     }
 
 
-def run(runtime, out, drills, frozen=None):
+def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0):
     import torch
     from native_opening import sha256
 
@@ -216,14 +336,18 @@ def run(runtime, out, drills, frozen=None):
     if frozen:
         model = json.loads(frozen.read_bytes())
     else:
-        train, valid = split_pro(examples(runtime))
-        model = fit(train)
+        train, valid = split_pro(examples(runtime, contact=contact))
+        model = fit(train, dropout=dropout)
+        model["dropout"] = dropout
+        model["contact"] = contact
+        if contact:
+            model["contact_counts"] = list(attack_counts(train).items())
         model["train_games"] = sorted({r[1] for r in train})
         frozen = out / "motion.json"
         save(frozen, json.dumps(model))
         result.update(
             validation_games=len({r[1] for r in valid}),
-            validation=metrics(valid, predict(model, valid)),
+            validation=metrics(valid, *infer(model, valid)),
         )
     result.update(train_games=len(model["train_games"]), weights=sha256(frozen))
     if drills:
@@ -241,7 +365,29 @@ if __name__ == "__main__":
     source.add_argument("--frozen", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--drills", type=Path)
+    p.add_argument(
+        "--contact", action="store_true", help="add local unit context during training"
+    )
+    p.add_argument(
+        "--dropout",
+        type=float,
+        default=0.0,
+        help="drop hidden activations during training",
+    )
     args = p.parse_args()
+    if not 0 <= args.dropout < 1:
+        p.error("--dropout must be in [0, 1)")
+    if args.frozen and args.dropout:
+        p.error("--dropout applies only to training")
+    if args.frozen and args.contact:
+        p.error("frozen models determine their own contact features")
     if args.frozen and not args.drills:
         p.error("--frozen needs --drills")
-    run(args.runtime, args.out, args.drills, args.frozen)
+    run(
+        args.runtime,
+        args.out,
+        args.drills,
+        args.frozen,
+        contact=args.contact,
+        dropout=args.dropout,
+    )

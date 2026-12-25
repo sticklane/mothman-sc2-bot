@@ -128,6 +128,20 @@ def motion(point, past, goal, side, sites):
     )
 
 
+def contact(point, tag, allies, enemies):
+    """Local mobile units at the sample tick. Tracker positions can be sparse."""
+
+    nearby = [(d, name) for name, xy in enemies if (d := dist(point, xy)) <= 12]
+    friends = sum(other != tag and dist(point, xy) <= 12 for other, xy in allies)
+    distance, kind = min(nearby, default=(float("inf"), None))
+    return (
+        kind,
+        sum(distance > r for r in (2, 4, 6, 8, 10, 12)),
+        friends.bit_length(),
+        len(nearby).bit_length(),
+    )
+
+
 def records(data, orders, side, end, mu, *, with_motion=False):
     sites = landmarks(data["units"])
     if (
@@ -165,6 +179,15 @@ def records(data, orders, side, end, mu, *, with_motion=False):
         opponents = [
             v[2:] for v in frame.values() if v[0] == 3 - side and v[1] in MOBILE
         ]
+        if with_motion:
+            friends = [
+                (k, v[2:]) for k, v in frame.items() if v[0] == side and v[1] in MOBILE
+            ]
+            enemies = [
+                (v[1], v[2:])
+                for v in frame.values()
+                if v[0] == 3 - side and v[1] in MOBILE
+            ]
         for tag, (owner, name, x, y) in frame.items():
             if owner != side or name not in MOBILE:
                 continue
@@ -208,6 +231,7 @@ def records(data, orders, side, end, mu, *, with_motion=False):
             )
 
             if with_motion:
+                ydata["contact"] = contact((x, y), tag, friends, enemies)
                 past = frames.get(tick - 240, {}).get(tag)
                 origin = past[2:] if past and past[:2] == (side, name) else None
                 yield row, motion((x, y), origin, dest, side, sites)

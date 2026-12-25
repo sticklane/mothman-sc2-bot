@@ -57,6 +57,21 @@ The network predicts order and arrival separately using inputs available at obse
 
 Read `evaluation.json` for every eligible label, the subset supported by the frequency model (`matched`), and each matchup. Compare correct arrivals against always predicting the current zone. Count correct crossings and false crossings separately. A perfect score in an all-local fight tells us nothing about rotations. Inspect `predictions.json` by replay, tick and unit tag. An order forecast assumes an order will occur and an arrival forecast assumes the unit remains observable. Neither indicates which decision improves survival. Keep decisions offline until verified in paired drills.
 
+### Does the model recognize an attack or the choice of a specific target?
+
+Regenerate drill features from captures with the current `duel_advisor.py`. Train on the same pro split, then reuse the frozen weights for other fights. Run with each option separately as well to isolate its effect.
+
+```bash
+python3 -B tools/eval-loop/motion_advisor.py --runtime "$runtime" --contact --dropout 0.35 --drills "$out/orders.json" "$out/contact"
+python3 -B tools/eval-loop/motion_advisor.py --frozen "$out/contact/motion.json" --drills "$out/fresh.json" "$out/contact-frozen"
+```
+
+`--contact` adds the nearest enemy mobile unit type, distance in two-unit bands through 12, and counts of nearby friendly and enemy mobile units grouped as 0, 1, 2 to 3, 4 to 7 and so on. The friendly count excludes the actor. Pro tracker positions are sparse and can include unseen enemies. Drills use the starting group and visible enemies. Missing contacts can mean missing observations. Dropout randomly masks hidden activations during training only.
+
+In `evaluation.json`, `attack` combines direct and point attack probabilities over observed orders. `direct_given_attack` scores the relative choice of a unit target among actual attack orders. It cannot identify which enemy to shoot. Both report the number above or equal to 50%, true positives at that cutoff, average precision (higher is better) and mean squared probability error (Brier score, lower is better). Compare average precision with the positive fraction in that sample. `direct_top_choice` counts correct direct orders among all order classes. Group commands can contribute many unit samples. Compare pro validation and agreement with drill commands separately. Review the highest disagreements by replay, tag and tick before testing a change to targeting.
+
+For contact models, `contacts.json` compares direct orders among attacks with the same matchup, actor type, previous order, nearest enemy type and two-unit distance band. Only groups with at least five distinct pro training games appear. The nearest enemy may differ from the attack target. Unmatched attacks still count in the overall evaluation.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.

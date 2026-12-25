@@ -31,9 +31,24 @@ fn score_preserves_perspective_and_missing_values() {
             "friendly_fire_minerals": null,
             "friendly_fire_vespene": null,
             "total_damage_dealt": {"life": 32.75, "shields": 4.0, "energy": 0.0},
+            "total_healed": null,
             "total_damage_taken": {"life": 12.0, "shields": null, "energy": 2.5}
         })
     );
+}
+
+#[test]
+fn healing_distinguishes_reported_zero_from_missing() {
+    // Python s2clientprotocol Response with only life and shield healing.
+    let payload = [
+        82, 27, 26, 25, 10, 2, 8, 1, 34, 15, 66, 13, 210, 1, 10, 13, 0, 0, 42, 66, 21, 0, 0, 0, 0,
+        42, 0, 72, 1,
+    ];
+    let score = World::decode(&payload, 1).unwrap().score.unwrap();
+    let healed = score.total_healed.unwrap();
+    assert_eq!(healed.life, Some(42.5));
+    assert_eq!(healed.shields, Some(0.0));
+    assert_eq!(healed.energy, None);
 }
 
 #[test]

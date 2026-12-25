@@ -11,6 +11,7 @@ from drill_orders import observation
 from guard_focus import load_capture
 from map_orders import (
     MOBILE,
+    contact,
     features,
     landmarks,
     motion,
@@ -186,9 +187,14 @@ def sample(path, model, step):
     rows = []
     for tick in range(row["start_loop"], row["end_loop"] - 89, stride):
         enemies = [
-            (u.pos.x, u.pos.y)
+            (names[u.unit_type], (u.pos.x, u.pos.y))
             for u in visible(tick).values()
             if names.get(u.unit_type) in MOBILE
+        ]
+        friends = [
+            (k, (v.pos.x, v.pos.y))
+            for k, v in frames[tick].items()
+            if names[v.unit_type] in MOBILE
         ]
         for tag, actor in frames[tick].items():
             name = names[actor.unit_type]
@@ -196,7 +202,8 @@ def sample(path, model, step):
                 continue
             point = (actor.pos.x, actor.pos.y)
             location = zone(point, 1, tick, sites)
-            nearby = any(dist(point, p) <= 12 for p in enemies)
+            local = contact(point, tag, friends, enemies)
+            nearby = bool(local[3])
             (_, previous, prior), (at, actual, dest) = command_pair(orders[tag], tick)
             context = matchup, name, location, previous, nearby
             prediction = forecast(model, *context)
@@ -221,6 +228,7 @@ def sample(path, model, step):
                     "unit": name,
                     "zone": location,
                     "nearby": nearby,
+                    "contact": local,
                     "previous": previous,
                     "actual": actual,
                     "at": at,

@@ -77,6 +77,8 @@ pub(super) struct ScoreDetails {
     pub total_damage_dealt: Option<VitalScore>,
     #[prost(message, optional, tag = "25")]
     pub total_damage_taken: Option<VitalScore>,
+    #[prost(message, optional, tag = "26")]
+    pub total_healed: Option<VitalScore>,
 }
 
 #[derive(Message)]

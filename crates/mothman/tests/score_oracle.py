@@ -33,7 +33,7 @@ def score(obs):
             for name in (
                 "killed_minerals", "killed_vespene", "lost_minerals", "lost_vespene",
                 "friendly_fire_minerals", "friendly_fire_vespene",
-                "total_damage_dealt", "total_damage_taken",
+                "total_damage_dealt", "total_damage_taken", "total_healed",
             )
         },
     }

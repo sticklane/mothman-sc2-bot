@@ -3,8 +3,19 @@ import unittest
 from importlib.util import find_spec
 
 from duel_advisor import command_pair, displacement, freeze, spatial, spatial_scores
-from map_orders import motion, records
-from motion_advisor import drill_rows, fit, metrics, predict, split_pro
+from map_orders import contact, motion, records
+from motion_advisor import (
+    attack_counts,
+    binary_scores,
+    contact_matches,
+    decisions,
+    drill_rows,
+    fit,
+    infer,
+    metrics,
+    predict,
+    split_pro,
+)
 
 
 class MotionTest(unittest.TestCase):
@@ -50,6 +61,67 @@ class MotionTest(unittest.TestCase):
         )
         self.assertEqual(displacement((0, 0), (1, 0), "a", "a"), "stationary sample")
         self.assertEqual(displacement((0, 0), (1, 0), "a", "b"), "cross")
+
+    def test_local_contact_excludes_actor_and_distant_enemies(self):
+        allies = [(1, (0, 0)), (2, (1, 1)), (3, (12, 0))]
+        enemies = [("marine", (2, 0)), ("reaper", (13, 0))]
+        self.assertEqual(contact((0, 0), 1, allies, enemies), ("marine", 0, 2, 1))
+        self.assertEqual(contact((0, 0), 1, allies, []), (None, 6, 2, 0))
+        self.assertEqual(
+            contact((0, 0), 1, [], [("marine", (12, 0))]), ("marine", 5, 0, 1)
+        )
+        with self.assertRaisesRegex(ValueError, "contact"):
+            list(drill_rows([{"replay": "a", "samples": [{}]}], contact=True))
+
+    def test_contact_support_counts_games_and_excludes_unseen_opponents(self):
+        def row(digest, label, nearest="zealot"):
+            fields = ("TvP", "marine", "unknown", None, True, nearest, 3, 1, 2, "home")
+            return "train", digest, fields, (), label, None
+
+        drills = [row("d", "target"), row("d", "move"), row("d", "target", None)]
+        train = [row(i, "attack") for i in range(4)] * 2
+        self.assertFalse(contact_matches(drills, attack_counts(train).items()))
+        train.append(row(4, "target"))
+        ref = json.loads(json.dumps(list(attack_counts(train).items())))
+        (match,) = contact_matches(drills, ref)
+        self.assertEqual(match["distance_upper"], 8)
+        self.assertEqual(match["pro"], {"games": 5, "attacks": 9, "direct": 1})
+        self.assertEqual(match["drill"], {"games": 1, "attacks": 1, "direct": 1})
+
+    def test_attack_decisions_keep_separate_denominators(self):
+        rows = [
+            (None, None, None, None, order)
+            for order in ("move", None, "attack", "target")
+        ]
+        scores = decisions(rows, [(0.1, 0.9), (0.9, 1), (0.2, 0.5), (0.7, 0.5)])
+        self.assertEqual(scores["attack"]["samples"], 3)
+        self.assertEqual(scores["attack"]["true_positive"], 1)
+        self.assertEqual(scores["attack"]["average_precision"], 1.0)
+        direct = scores["direct_given_attack"]
+        self.assertEqual(direct["samples"], 2)
+        self.assertEqual(direct["positive"], 1)
+        self.assertEqual(direct["average_precision"], 0.5)
+        self.assertEqual(direct["brier"], 0.25)
+        self.assertIsNone(binary_scores([])["brier"])
+        self.assertIsNone(binary_scores([(0.5, False)])["average_precision"])
+
+    @unittest.skipUnless(find_spec("torch"), "optional training dependency")
+    def test_attack_probabilities_condition_on_attack_logits_only(self):
+        model = {
+            "labels": [["target", "move", "attack"], ["home"]],
+            "vocabulary": [],
+            "weights": {
+                "0.weight": [[0.0] * 9],
+                "0.bias": [0.0],
+                "2.weight": [[0.0]] * 4,
+                "2.bias": [0.0, 0.0, 0.0, 0.0],
+            },
+        }
+        rows = [("drill", "x", (), [0.0] * 9, x, None) for x in ("attack", "move")]
+        _, probs = infer(model, rows)
+        self.assertEqual(probs[0], probs[1])
+        self.assertAlmostEqual(probs[0][0], 2 / 3)
+        self.assertAlmostEqual(probs[0][1], 0.5)
 
     def test_point_order_conditions_destination_only(self):
         model = freeze(

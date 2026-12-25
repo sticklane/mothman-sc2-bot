@@ -160,6 +160,7 @@ pub struct PlayerScore {
     pub friendly_fire_vespene: Option<CategoryScore>,
     pub total_damage_dealt: Option<VitalScore>,
     pub total_damage_taken: Option<VitalScore>,
+    pub total_healed: Option<VitalScore>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
@@ -219,6 +220,7 @@ impl PlayerScore {
             friendly_fire_vespene: details.friendly_fire_vespene.map(Into::into),
             total_damage_dealt: details.total_damage_dealt.map(Into::into),
             total_damage_taken: details.total_damage_taken.map(Into::into),
+            total_healed: details.total_healed.map(Into::into),
         }
     }
 }
