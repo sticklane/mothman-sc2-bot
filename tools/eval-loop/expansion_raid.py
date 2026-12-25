@@ -15,6 +15,16 @@ LIMIT = 704
 # Guest waves are (type, count, x, y). The two Zerg approaches put the
 # attackers on opposite sides of the mining route back to the main.
 WAVES = {
+    # Vary the strength and angle of a visible melee approach independently.
+    # The front and split waves have equal numbers. The inside wave arrives
+    # between the miners and home, where a straight escape is dangerous.
+    "swarm": [(105, 24, 88, 26)],
+    "thin": [(105, 4, 88, 26)],
+    "flank": [(105, 24, 99, 34)],
+    "inside": [(105, 16, 103, 23)],
+    "claws": [(105, 12, 88, 26), (105, 12, 101, 32)],
+    "zealots": [(73, 6, 90, 26)],
+    "stalkers": [(74, 10, 96, 30)],
     "line": [(49, 6, 96, 30)],
     "light": [(49, 3, 96, 30)],
     "side": [(49, 6, 89, 26)],

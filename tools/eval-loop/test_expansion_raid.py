@@ -29,6 +29,20 @@ class ExpansionRaidTest(unittest.TestCase):
             )
             self.assertEqual({w["tick"] for w in spec["front"] if not w["ally"]}, {180})
 
+    def test_approach_controls_hold_mining_and_defender_starts_fixed(self):
+        def split(case):
+            rows = scenario(case)["front"]
+            return [w for w in rows if w["ally"]], [w for w in rows if not w["ally"]]
+
+        setup, swarm = split("swarm")
+        for name in ("thin", "flank", "inside", "claws", "zealots", "stalkers"):
+            self.assertEqual(split(name)[0], setup)
+        self.assertEqual(split("thin")[1], [dict(swarm[0], count=4)])
+        for name in ("flank", "claws"):
+            waves = split(name)[1]
+            self.assertEqual(sum(w["count"] for w in waves), swarm[0]["count"])
+            self.assertNotEqual(waves, swarm)
+
     def test_growth_adds_only_a_third_town_hall(self):
         growth = scenario("growth")
         hall = growth["front"].pop(1)
