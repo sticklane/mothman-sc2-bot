@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tactics film room · Mothman</title>
+<title>Mothman film room</title>
 <style>
 :root{color-scheme:dark;--ink:#e9eeef;--sub:#9eafb8;--line:#30404a;--green:#a9efba;--bg:#10171d;--panel:#152028;--red:#ff9686;--blue:#93caff}
 *{box-sizing:border-box}
@@ -85,35 +85,52 @@ select{appearance:none;padding-right:26px!important;background-image:linear-grad
 .waiting{position:absolute;inset:0;display:grid;place-items:center;font-size:14px;color:var(--sub);background:#111d25}
 @media(min-width:1250px){.grid #tiles.five{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:730px){.multiple .controls{padding:8px}.multiple .controls button{min-height:40px}#fronts{gap:5px;padding:6px 0}.grid #tiles{gap:3px}}
+#screen video{width:100%;height:100%;object-fit:contain;display:block}
+#screen.movie{aspect-ratio:4/3}#player.movie{max-width:calc(62vh * 4 / 3)}
+#route{width:100%;text-overflow:ellipsis;margin:5px 0}
+summary{font-size:13px;color:var(--sub);cursor:pointer}
+.note .decision{font-size:13px;color:var(--green);margin:8px 0}
+.note button.dim{padding:4px 9px;font-size:12px}
+#forms .primary{width:100%;padding:10px}
+#forms details{margin-bottom:10px}
+#kind{display:flex;background:var(--bg);border-radius:8px;padding:3px}
+#kind button{flex:1;padding:8px 4px;border-color:transparent;background:none;color:var(--sub);font-weight:600}
+#kind [aria-pressed=true]{background:#27433e;color:var(--green)}
+#message,.decision{overflow-wrap:anywhere}
+#stamp{font-variant-numeric:tabular-nums}
+@media(max-width:730px){#forms textarea{font-size:16px}#screen.movie{max-height:none}#details{font-size:12px}}
 </style>
-<header><div class="row"><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg><strong>Tactics film room</strong></div>
+<header><div class="row"><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg><strong>Mothman film room</strong></div>
 <div class="row"><span id="counter" class="dim">Loading recordings…</span><a href="/comments.json" download="drill-comments.json">Export comments</a></div></header>
 <main>
 <aside id="library"><div class="filters">
-<input id="search" type="search" class="wide" aria-label="Search drills" placeholder="Find a unit, tactic or drill…">
+<div class="wide" id="kind"><button aria-pressed="false" hidden id="curated">Review</button><button aria-pressed="true">All</button><button aria-pressed="false">Games</button><button aria-pressed="false">Drills</button></div>
+<input id="search" type="search" class="wide" aria-label="Search games and drills" placeholder="Unit, player, map or tactic…">
 <select id="race" aria-label="Our race"><option value="">All races</option></select>
 <select id="result" aria-label="Outcome"><option value="">All outcomes</option><option>Loss</option><option>Win</option><option>Draw</option></select>
 <select id="category" class="wide" aria-label="Category"><option value="">All categories</option></select>
-<select id="scope" aria-label="Collection"><option value="">All drills</option><option>Catalog</option><option>Additional</option><option>Concurrent</option></select>
-<select id="show" aria-label="Review status"><option>Ready</option><option>All clips</option><option>Commented</option><option>Unreviewed</option><option>Rendering</option></select>
+<select id="scope" aria-label="Collection"><option value="">All collections</option><option>Featured drills</option><option value="Ladder">Full games</option><option value="Review follow-up">Follow-up</option><option>Catalog</option><option>Additional</option><option>Concurrent</option></select>
+<select id="show" aria-label="Review status"><option>Ready</option><option>All clips</option><option>In queue</option><option>Commented</option><option>Unreviewed</option><option>Rendering</option></select>
 <div class="row space wide"><small id="count"></small><button id="clear">Reset</button></div>
 </div><div id="list"></div></aside>
 <article>
 <div class="row"><span class="eyebrow good" id="group"></span><span class="label" id="match"></span><b id="reason"></b></div>
-<h1 id="title">Choose a drill</h1>
+<h1 id="title">Choose a clip</h1>
 <div id="player"><div id="fronts"></div><div id="screen"><div id="tiles"></div><div id="placeholder">Loading…</div></div>
 <div class="controls"><input id="seek" aria-label="Game time" type="range" min="0" value="0" step="1">
 <div class="row space"><div class="row"><button id="play">Play</button><button id="back" title="Previous frame">−1</button><button id="next" title="Next frame">+1</button><span id="clock"></span></div>
 <select aria-label="Playback speed" id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div></div></div>
 <p id="desc"></p><div id="details" class="dim"></div>
-<div class="row space actions"><div class="row"><a id="webp">WebP</a><a id="replay">SC2 replay</a></div><div class="row"><button id="prevClip">Previous</button><button id="nextClip">Next drill</button></div></div>
+<div class="row space actions"><div class="row"><a id="webp">WebP</a><a id="replay">SC2 replay</a></div><div class="row"><button id="prevClip">Previous</button><button id="nextClip">Next clip</button></div></div>
 </article>
-<section><div class="row space"><h2>Review notes</h2><small id="nCount"></small></div>
-<form id="forms"><label class="dim" for="draft">Comment at <b class="good" id="stamp"></b></label>
-<textarea id="draft" rows="5" maxlength="4000" placeholder="What did you notice?"></textarea>
-<div class="row space"><small>Saved on this machine</small><button class="primary" id="post">Add comment</button></div><p id="message" role="status"></p></form>
-<div id="notes"></div><p id="tip" class="dim">Click a timestamp to revisit the play. Space pauses the clip. Use ← and → to step through frames.</p>
-<a href="#library" id="browse">Browse drills</a>
+<section><div class="row space"><h2>What should change?</h2><small id="nCount"></small></div>
+<form id="forms"><label class="dim" for="draft">Feedback at <b class="good" id="stamp"></b></label>
+<textarea id="draft" rows="4" maxlength="4000" placeholder="The injured Probe should keep mining. Send a healthy one to chase the Drone."></textarea>
+<details><summary>Choose a practice drill (optional)</summary>
+<select id="route" aria-label="Practice drill"><option value="auto">Find a drill automatically</option><option value="">Review only</option></select></details>
+<button class="primary" id="post">Queue feedback</button><p id="message" role="status"></p></form>
+<div id="notes"></div><p id="tip" class="dim">Notes go straight to the next review. Matched drills enter paired testing. Click a timestamp to revisit the play. Space pauses the clip. Use ← and → to step through frames.</p>
+<a href="#library" id="browse">Browse all clips</a>
 </section></main>
 <script>
 const $=id=>document.getElementById(id), text=(id,str)=>$(id).textContent=str;
@@ -146,7 +163,7 @@ function framesFromWebp(data){
 }
 const match=g=>g.race[0]+'v'+g.enemy[0];
 const units=a=>Object.entries(a||{}).map(([k,n])=>n+' '+pretty(k)).join(', ');
-const title=g=>{if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
+const title=g=>{if(g.arm)return (g.arm==="baseline"?"Control":"Candidate")+" · "+pretty(g.name);if(g.format||g.collection==="Featured drills")return g.name;if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
  const prefix=g.fronts.length===1?'Solo':'Fights at '+g.fronts.length+' sites';
  return prefix+' · '+units(g.p1).split(', ').slice(0,3).join(', ');
  }
@@ -154,23 +171,34 @@ const title=g=>{if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
 const url=path=>fetch(path).then(r=>{if(!r.ok)throw Error(r.status);return r.json()});
 let all=[],ready={},notes=[],current,visible=[],decoder,frame=0,lastFrame=0,playing=false,timer,serial=0,shown=0,run=0;
 const drafts=new Map();
+let kind='All',movie=null,scenarios={};
+function chooseKind(k){
+ kind=k;
+ for(const b of $('kind').children)b.setAttribute('aria-pressed',String(b.textContent===k))
+}
+for(const b of $('kind').children)b.onclick=()=>{
+ $('clear').click();chooseKind(b.textContent);list();if(visible.length)select(visible[0])
+};
 function comments(){return notes.filter(n=>n.clip===current?.key)}
 function list(){
  const q=$('search').value.toLowerCase().trim().split(/\s+/), mode=$('show').value, marked=new Set(notes.map(n=>n.clip));
  visible=all.filter(g=>{const ok=ready[g.key],has=marked.has(g.key);
+ if(kind==='Review'&&!g.position)return false;
+ if(kind==='Games'&&!g.format||kind==='Drills'&&g.format)return false;
+ if(mode==='In queue'&&!notes.some(n=>n.clip===g.key&&!n.resolution))return false;
  if(mode==='Ready'&&!ok||mode==='Rendering'&&ok||mode==='Commented'&&!has||mode==='Unreviewed'&&(!ok||has))return false;
  for(const k of ['race','category','result'])if($(k).value && $(k).value!==g[k])return false;
  const f=$('scope').value;if(f && (f==='Concurrent'?g.fronts.length<2:g.collection!==f))return false;
  return q.every(w=>g.terms.includes(w))});
  visible.sort((a,b)=>Number(!!ready[b.key])-Number(!!ready[a.key]));
  const area=$('list'),scroll=area.scrollTop;area.replaceChildren();
- text('count',visible.length+' drills');
+ text('count',visible.length+' clips');
  for(const g of visible){
  const item=el('button','item'+(g===current?' selected':''));item.dataset.key=g.key;
  if(ready[g.key]){
  let im=el('img');im.loading='lazy';im.src='/media/'+g.key+'.jpg';im.alt='';item.append(im)
  }else item.append(el('div','thumb','Queued'));
- const block=el('div');block.append(el('span','label',match(g)+'  '),el('span',g.result,g.result),el('span','dim',marked.has(g.key)?'  • Noted':''),el('b','',title(g)));item.append(block);
+ const block=el('div');block.append(el('span','label',(g.format?'Game':'Drill')+' · '+match(g)+'  '),el('span',g.result,g.result),el('span','dim',marked.has(g.key)?'  • Noted':''),el('b','',title(g)));item.append(block);
  item.onclick=()=>select(g);area.append(item)
  }
  if(!visible.length)area.append(el('p','filters dim','No matches'));
@@ -181,12 +209,38 @@ function showNotes(){
  const ns=comments();text('nCount',ns.length+(ns.length===1?' comment':' comments'));
  for (const n of ns){
  const a=el('div','note'),t=el('button','time',fmt(n.loop));
- t.onclick=()=>{if(!decoder)return;const idx=Number(/^\[Front (\d+)\]/.exec(n.body)?.[1])-1;zoom(tracks.some(t=>t.decoder&&t.site===idx)?idx:null);seek(Math.round((n.loop-clock.first)/clock.step));$('player').scrollIntoView({block:'center'})};
- a.append(t,el('small','','  '+new Date(n.created*1000).toLocaleString()),el('p','',n.body));box.append(a)
+ t.onclick=()=>{if(!decoder)return;const idx=n.context?.front?n.context.front-1:Number(/^\[Front (\d+)\]/.exec(n.body)?.[1])-1;zoom(tracks.some(t=>t.decoder&&t.site===idx)?idx:null);seek(Math.round((n.loop-clock.first)/clock.step));$('player').scrollIntoView({block:'center'})};
+ a.append(t,el('small','','  '+new Date(n.created*1000).toLocaleString()),el('p','',n.body));
+ const label={chosen:'Selected drill',suggested:'Suggested drill',recorded:'Recorded drill'}[n.basis];
+ if(n.context?.front)a.append(el('small','','Front '+n.context.front));
+ const state=n.resolution||(n.scenario?label+' · '+(scenarios[n.scenario]||n.scenario):'Queued for review · No drill selected');
+ a.append(el('p','decision',state));
+ if(n.report){
+  const r=n.report;
+  a.append(el('p','dim','Latest drill · Control '+r.baseline_result+' / Candidate '+r.result));
+  const actions=el('div','row');
+  for(const clip of all.filter(g=>g.job===r.job && g.name===n.scenario)){
+   const button=el('button','time',clip.arm==='baseline'?'View control':'View candidate');
+   button.onclick=()=>select(clip);actions.append(button)
+  }
+  a.append(actions)
  }
- if(!ns.length)box.append(el('p','dim','Pause on a decision and leave a note for the next iteration.'));
+ if(n.basis){
+  const toggle=el('button','dim',n.resolution?'Reopen':'Withdraw');
+  toggle.onclick=async()=>{
+   toggle.disabled=true;
+   try{
+    const result=await fetch('/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:n.id,status:n.resolution?'reopen':'withdraw'})});
+    if(!result.ok)throw Error();
+    await sync();list();text('message','')
+   }catch{toggle.disabled=false;text('message','Could not update. Please retry.')}
+  };a.append(toggle)
+ }
+ box.append(a)
+ }
+ if(!ns.length)box.append(el('p','dim','Typing pauses the clip. Press Ctrl + Enter to save.'));
 }
-function pause(){clearTimeout(timer);if(playing)serial++;playing=false;run++;text('play','Play')}
+function pause(){movie?.pause();clearTimeout(timer);if(playing)serial++;playing=false;run++;text('play','Play')}
 let views={},tracks=[],selected=null,loader,clock,loading=false;
 const multi=()=>current?.fronts.length>1;
 const mediaPath=(key,meta)=>'/media/'+key+'.webp?v='+meta.bytes;
@@ -208,13 +262,34 @@ function zoom(site){
  for(const b of $('fronts').children)b.setAttribute('aria-pressed',String(+b.dataset.index===(site??-1)));
  const active=tracks.find(t=>t.decoder&&t.site===(site??clock.site))||tracks.find(t=>t.decoder);
  if(active){
+  if(movie)return stamp();
   $('webp').href=mediaPath(active.key,active.meta||clock);
   $('webp').download=current.name+(split?'-front-'+(active.site+1):'')+'.webp';
   text('webp',split?'Front '+(active.site+1)+' WebP':'WebP');
  }
  stamp();
 }
+function setRate(){
+ if(movie)movie.playbackRate=Number($('speed').value)*22.4/(current.video_fps*clock.step)
+}
+$('speed').onchange=setRate;
+function loadMovie(g,signal){
+ const v=movie=el('video');v.muted=true;v.playsInline=true;v.preload='auto';
+ v.poster='/media/'+g.key+'.jpg';
+ $('tiles').append(v);text('placeholder','Loading game…');
+ return new Promise(resolve=>{
+  signal.addEventListener('abort',()=>{v.pause();v.removeAttribute('src');v.load();resolve()},{once:true});
+  v.onerror=()=>{if(!signal.aborted)text('placeholder','Could not play this game.');resolve()};
+  v.onloadeddata=()=>{
+   if(signal.aborted)return;
+   tracks.push({decoder:v,last:g.video_frames-1,key:g.key,site:null,tile:v});
+   resolve()
+  };
+  v.src='/media/'+g.key+'.mp4';
+ })
+}
 async function draw(i){
+ if(movie){movie.currentTime=i/current.video_fps;frame=i;stamp();text('placeholder','');return}
  const id=++serial,visible=tracks.filter(t=>t.decoder&&!t.tile.hidden);
  if(!visible.length)return;
  const images=await Promise.all(visible.map(t=>t.decoder.decode({frameIndex:i}).catch(()=>null)));
@@ -231,6 +306,16 @@ function play(){
  if(!decoder||playing)return;
  playing=true;text('play','Pause');
  const order=++run;
+ if(movie){
+  const v=movie;
+  function update(){
+   if(order!==run||movie!==v)return;
+   if(v.ended||v.currentTime*current.video_fps>lastFrame+1){v.currentTime=0;v.play().catch(pause)}
+   frame=Math.min(lastFrame,Math.round(v.currentTime*current.video_fps));stamp();
+   requestAnimationFrame(update)
+  }
+  setRate();v.play().then(update).catch(()=>{if(order===run)pause()});return
+ }
  const interval=()=>1000*clock.step/22.4/Number($('speed').value);
  async function tick(){
   if(!playing||order!==run)return;
@@ -282,18 +367,29 @@ function track(g,i,signal){
 }
 async function select(g,autoplay=true,resumeLoop){
  if(!g)return;
- if(current&&clock)drafts.set(current.key,{body:$('draft').value,loop:loop(),site:selected});
+ if(current&&clock)drafts.set(current.key,{body:$('draft').value,loop:loop(),site:selected,route:$('route').value});
  pause();serial++;loader?.abort();loader=new AbortController();
  const {signal}=loader;
- for(const t of tracks)t.decoder?.close();
+ for(const t of tracks)t.decoder?.close?.();
+ movie=null;
+ for(const id of ['screen','player'])$(id).classList.toggle('movie',!!g.format);
  tracks=[];decoder=null;current=g;frame=0;selected=null;loading=true;
  const key=g.key,r=ready[key],base='/media/'+key;clock=r;
  history.replaceState(null,'','#'+key);
  document.querySelector('.selected')?.classList.remove('selected');
  document.querySelector('[data-key="'+key+'"]')?.classList.add('selected');
- text('title',title(g));text('group',pretty(g.category));text('match',match(g));text('reason',g.result+' · '+pretty(g.reason));$('reason').className=g.result;
- text('desc',g.description+(g.fronts.length?' '+units(g.p1)+' vs '+units(g.p2):''));
- text('details',[g.name,g.map.replace('.SC2Map',''),g.rev,new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
+ text('title',title(g));
+ $('draft').placeholder=g.fronts.length>1?'Which front needs attention? What would you do here?':'What happened here? What would you try instead?';text('group',(g.position?'Review '+g.position+' · ':'')+pretty(g.category));text('match',match(g)+' · Our '+g.race+' · '+(g.player_slot===2?'Right':'Left')+' scoreboard');text('reason',g.result+' · '+pretty(g.reason));$('reason').className=g.result;
+ const parent=g.job&&notes.find(n=>n.report?.job===g.job&&n.scenario===g.name);
+ if(parent){
+  const original=all.find(x=>x.key===parent.clip);
+  if(original){
+   const link=el('button','time','Back to feedback at '+fmt(parent.loop));
+   link.onclick=()=>select(original,false,parent.loop);
+   $('desc').replaceChildren(link,document.createTextNode(' '+parent.body))
+  }
+ }else text('desc',g.description+(g.fronts.length?' '+units(g.p1)+' vs '+units(g.p2):''));
+ text('details',[g.name,g.map.replace('.SC2Map',''),g.match_id?'Match '+g.match_id:'',g.rev?.slice(0,20),new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
  $('fronts').replaceChildren();$('tiles').replaceChildren();
  $('player').classList.toggle('multiple',multi());
  $('screen').classList.toggle('grid',multi());
@@ -302,9 +398,9 @@ async function select(g,autoplay=true,resumeLoop){
   const all=el('button','','All fronts');all.dataset.index=-1;all.onclick=()=>changeView(null);
   $('fronts').append(all)
  }
- $('webp').hidden=!r;$('webp').href=base+'.webp';
+ $('webp').hidden=!r||!!g.format;$('webp').href=base+'.webp';
  $('replay').href=base+'.SC2Replay';$('replay').download=g.name+'.SC2Replay';
- const draft=drafts.get(key);
+ const draft=drafts.get(key);$('route').value=draft?.route??'auto';
  $('draft').value=draft?.body||'';text('message','');showNotes();text('stamp','…');text('clock','');
  text('placeholder',r?'':'Queued for rendering.');
  $('seek').value=0;
@@ -316,7 +412,7 @@ async function select(g,autoplay=true,resumeLoop){
  }
  if(!r){loading=false;return}
  const sites=multi()?g.fronts.map((_,i)=>i):[r.site];
- const requests=sites.map(site=>track(g,site,signal));
+ const requests=g.format?[loadMovie(g,signal)]:sites.map(site=>track(g,site,signal));
  if(multi()&&sites.length%2)$('tiles').append(el('span','viewTip','Tap a front to enlarge it. Tap again to see all fronts.'));
  await Promise.all(requests);
  if(signal.aborted)return;
@@ -334,11 +430,17 @@ async function select(g,autoplay=true,resumeLoop){
  for(const id of controls)$(id).disabled=false;
  if(autoplay&&!draft?.body)play()
 }
+function searchable(g){
+ g.terms=[g.description,g.name,g.rev,g.map,g.match_id,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
+ return g
+}
 async function sync(){
- const state=await url('/state'),previous=ready,oldViews=views;ready=state.ready;views=state.views||{};notes=state.notes;
+ const previous=ready,oldViews=views,state=await url('/state');ready=state.ready;views=state.views||{};notes=state.notes;
+ const known=new Set(all.map(g=>g.key));
+ for(const row of state.followup||[])if(!known.has(row.key))all.push(searchable(row));
  const n=all.filter(g=>ready[g.key]).length;
  text('counter',n+' of '+all.length+' clips ready  ·  '+notes.length+' comments');
- if(shown!==n || $('show').value==='Commented'|| $('show').value==='Unreviewed'){list();shown=n}
+ if(shown!==n || $('show').value==='In queue'|| $('show').value==='Commented'|| $('show').value==='Unreviewed'){list();shown=n}
  if(current && !loading && ready[current.key]){
   const r=ready[current.key];
   if(!previous[current.key])select(current,false);
@@ -349,9 +451,12 @@ async function sync(){
 $('forms').onsubmit=async e=>{
  e.preventDefault();if(!$('draft').value.trim()||!current)return;
  const key=current.key;pause();$('post').disabled=true;
- try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:key,loop:loop(),text:(selected===null?'':'[Front '+(selected+1)+'] ')+$('draft').value})});
+ const route=$('route').value;
+ const payload={clip:key,loop:loop(),front:selected===null?null:selected+1,text:$('draft').value};
+ if(route!=='auto')payload.scenario=route;
+ try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
  if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);
- if(current.key===key){$('draft').value='';text('message','Comment saved');showNotes()}
+ if(current.key===key){$('draft').value='';$('route').value='auto';text('message','Saved at '+fmt(payload.loop)+' · Added to review queue');showNotes()}
  list();text('counter',shown+' of '+all.length+' clips ready  ·  '+notes.length+' comments')
  }catch{if(current.key===key)text('message','Save failed. Your text is still here.')}finally{if(current.key===key)$('post').disabled=false}
 };
@@ -360,23 +465,38 @@ $('play').onclick=()=>playing?pause():play();$('seek').oninput=e=>seek(Number(e.
 $('back').onclick=()=>seek(frame-1);$('next').onclick=()=>seek(frame+1);
 function jump(i){
  if(!visible.length)return;
- select(visible[(Math.max(visible.indexOf(current),0)+visible.length+i)%visible.length]);
+ const index=visible.indexOf(current);
+ select(visible[index<0?(i>0?0:visible.length-1):(index+visible.length+i)%visible.length]);
  if(innerWidth>730)document.querySelector('.selected')?.scrollIntoView({block:'nearest'});
 }
 $('prevClip').onclick=()=>jump(-1);$('nextClip').onclick=()=>jump(1);
 document.onkeydown=e=>{
+ if(e.target===$('draft')&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){
+  e.preventDefault();$('post').click();return
+ }
  if(/INPUT|TEXTAREA|SELECT|BUTTON/.test(e.target.tagName)||!decoder)return;
  if(e.code==='Space'){e.preventDefault();$('play').onclick()}
  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();seek(frame+(e.key==='ArrowLeft'?-1:1))}
 };
-for(const f of document.querySelectorAll('.filters input,.filters select')) f.oninput=list;
-$('clear').onclick=()=>{for(const f of document.querySelectorAll('.filters select'))f.selectedIndex=0;$('search').value='';list()};
+for(const f of document.querySelectorAll('.filters input,.filters select')) f.oninput=()=>{
+ if(kind==='Review'||f.id==='scope')chooseKind('All');
+ list()
+};
+$('clear').onclick=()=>{chooseKind('All');for(const f of document.querySelectorAll('.filters select'))f.selectedIndex=0;$('search').value='';list()};
 $('browse').onclick=e=>{e.preventDefault();$('library').scrollIntoView();$('search').focus()};
 async function init(){
- all=(await url('/index')).clips;
- for(const g of all)g.terms=[g.description,g.name,g.rev,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
+ const data=await url('/index');all=data.clips;scenarios=data.scenarios||{};
+ for(const [id,label] of Object.entries(scenarios))$('route').add(new Option(label,id));
+ all.forEach(searchable);
  for(const id of ['race','category'])for(const opt of [...new Set(all.map(g=>g[id]))].sort())$(id).add(new Option(pretty(opt),opt));
- await sync();select(all.find(g=>g.key===location.hash.slice(1))||visible[0]||all[0]);
+ if(all.some(g=>g.position)){
+  $('curated').hidden=false;
+  if(!location.hash||all.some(g=>g.position&&location.hash.slice(1).split('/')[0]===g.key))chooseKind('Review')
+ }
+ await sync();
+ const [key,at]=location.hash.slice(1).split('/');
+ const g=all.find(g=>g.key===key)||visible[0]||all[0];
+ await select(g,!at,at&&/^\d+$/.test(at)?Number(at):undefined);
  setInterval(()=>!document.hidden&&sync().catch(()=>text('counter','Connection lost · retrying')),18000);
 }
 init().catch(()=>text('placeholder','Could not open the local review library. Reload to retry.'));

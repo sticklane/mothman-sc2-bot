@@ -92,6 +92,7 @@ FILES = (
     "mothman-replay-review.service",
     "test_situations.py",
     "test_scorecard.py",
+    "film_feedback.py",
     "pair.py",
     "policy.json",
     "pro.py",

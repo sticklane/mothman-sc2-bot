@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for completed Mothman review drills
+
+[Timer]
+OnStartupSec=45
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

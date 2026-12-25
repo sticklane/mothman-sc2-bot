@@ -1,0 +1,12 @@
+[Unit]
+Description=Render reviewed SC2 drill comparisons
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sc2-local-arena/eval-scheduler-ws
+Environment=PYTHONPATH=%h/sc2-local-arena/pylibs:%h/sc2-local-arena/eval-scheduler-ws/tools
+ExecCondition=/usr/bin/python3 -B %h/sc2-local-arena/eval-loop/storage_guard.py --condition
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/film_followup.py
+Nice=15
+TimeoutStartSec=15min
+UMask=0077

@@ -22,6 +22,9 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import film_feedback
+import film_media
+
 TOOLS = Path(__file__).resolve().parents[1]
 ARENA = Path.home() / "sc2-local-arena"
 RUNTIME = ARENA / "eval-loop/runtime"
@@ -527,15 +530,16 @@ def connect(root):
     db.execute(
         "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, clip TEXT, name TEXT, loop INTEGER, body TEXT, created INTEGER)"
     )
+    film_feedback.setup(db)
     return db
 
 
 def notes(root):
     with closing(connect(root)) as db:
-        return [dict(r) for r in db.execute("SELECT * FROM notes ORDER BY id DESC")]
+        return film_feedback.read_notes(db)
 
 
-def add_note(root, rows, request):
+def add_note(root, rows, request, scenarios=None):
     key = request["clip"]
     row = rows[key]
     loop = request["loop"]
@@ -545,28 +549,72 @@ def add_note(root, rows, request):
     if type(loop) is not int or not row["start"] <= loop <= row["end"]:
         raise ValueError("Outside the recording")
     with closing(connect(root)) as db, db:
-        db.execute(
+        cursor = db.execute(
             "INSERT INTO notes(clip,name,loop,body,created) VALUES(?,?,?,?,?)",
             (key, row["name"], loop, text.strip(), int(time.time())),
+        )
+        film_feedback.attach(
+            db,
+            cursor.lastrowid,
+            row,
+            text,
+            request,
+            film_feedback.catalog() if scenarios is None else scenarios,
         )
 
 
 def handler(root):
     index = json.loads((root / "index.json").read_text())
-    rows = {g["key"]: g for g in index["clips"]}
-    media = root / "media"
+    rows = film_media.library(root, index)
+    scenarios = film_feedback.catalog()
+    movies = film_media.videos(rows)
+    folders = [
+        root / n
+        for n in (
+            "featured-drills/media",
+            "full-rate",
+            "angles",
+            "media",
+            "followup/media",
+        )
+    ]
 
-    views = {
-        view["key"]: view["view"]
-        for row in rows.values()
-        for view in additional_views(row)
-    }
+    def asset(name):
+        return next((d / name for d in folders if (d / name).is_file()), None)
+
+    def public(row):
+        return {
+            k: v
+            for k, v in row.items()
+            if k not in ("replay", "report", "video", "poster")
+        }
+
+    def cameras(clips):
+        return {
+            view["key"]: view["view"] for g in clips for view in additional_views(g)
+        }
+
+    views = cameras(rows.values())
+    followup = root / "followup/index.json"
+
+    def refresh():
+        # The renderer publishes a complete pair via atomic rename. Swap dicts
+        # so concurrent playback never iterates a partially updated collection.
+        nonlocal rows, views
+        if not followup.is_file():
+            return []
+        clips = json.loads(followup.read_bytes())["clips"]
+        new = {g["key"]: g for g in clips if g["key"] not in rows}
+        if new:
+            views = views | cameras(new.values())
+            rows = rows | new
+        return [public(g) for g in clips]
 
     def available(keys):
         return {
-            f.stem: json.loads(f.read_text())
-            for f in media.glob("*.json")
-            if f.stem in keys
+            key: json.loads(f.read_bytes())
+            for key in keys
+            if key not in movies and (f := asset(key + ".json"))
         }
 
     class Review(BaseHTTPRequestHandler):
@@ -599,23 +647,21 @@ def handler(root):
                     "text/html; charset=utf-8",
                 )
             if url == "/index":
+                refresh()
                 return self.send(
                     {
-                        "clips": [
-                            {
-                                k: v
-                                for k, v in row.items()
-                                if k not in ("replay", "report")
-                            }
-                            for row in rows.values()
-                        ],
-                        "missing": index["missing"],
+                        "clips": [public(row) for row in rows.values()],
+                        "missing": index.get("missing", []),
+                        "scenarios": {
+                            k: v["description"] for k, v in scenarios.items()
+                        },
                     }
                 )
             if url == "/state":
                 return self.send(
                     {
-                        "ready": available(rows),
+                        "followup": refresh(),
+                        "ready": movies | available(rows),
                         "views": available(views),
                         "notes": notes(root),
                     }
@@ -623,16 +669,26 @@ def handler(root):
             if url == "/comments.json":
                 return self.send(notes(root))
             m = re.fullmatch(
-                r"/media/([0-9a-f]{24}(?:-[1-9][0-9]*)?)\.(webp|jpg|SC2Replay)", url
+                r"/media/([0-9a-f]{24}(?:-[1-9][0-9]*)?)\.(webp|jpg|mp4|SC2Replay)", url
             )
             if m and (m[1] in rows or (m[1] in views and m[2] != "SC2Replay")):
                 if m[2] == "SC2Replay":
                     f = Path(rows[m[1]]["replay"])
                     if f.is_file() and digest(f) == rows[m[1]]["sha"]:
                         return self.send(f.read_bytes(), "application/octet-stream")
-                else:
-                    f = media / url.split("/")[-1]
-                    if f.is_file():
+                elif m[1] in movies:
+                    row = rows[m[1]]
+                    if m[2] == "mp4":
+                        return film_media.movie(self, Path(row["video"]))
+                    if m[2] == "jpg":
+                        poster = Path(row["poster"])
+                        return self.send(
+                            poster.read_bytes(),
+                            "image/png" if poster.suffix == ".png" else "image/jpeg",
+                        )
+                elif m[2] in ("webp", "jpg"):
+                    f = asset(url.split("/")[-1])
+                    if f:
                         return self.send(
                             f.read_bytes(),
                             "image/webp" if m[2] == "webp" else "image/jpeg",
@@ -646,7 +702,7 @@ def handler(root):
             ):
                 return self.send_error(403)
             if (
-                self.path != "/comment"
+                self.path not in ("/comment", "/status")
                 or self.headers.get_content_type() != "application/json"
             ):
                 return self.send_error(400)
@@ -654,7 +710,20 @@ def handler(root):
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 32000:
                     raise ValueError("Invalid length")
-                add_note(root, rows, json.loads(self.rfile.read(size)))
+                request = json.loads(self.rfile.read(size))
+                if not isinstance(request, dict):
+                    raise TypeError("Expected a JSON object")
+                if self.path == "/status":
+                    if request["status"] not in ("withdraw", "reopen"):
+                        raise ValueError("Invalid status")
+                    with closing(connect(root)) as db, db:
+                        film_feedback.update(
+                            db,
+                            request["id"],
+                            "Withdrawn" if request["status"] == "withdraw" else None,
+                        )
+                else:
+                    add_note(root, rows, request, scenarios)
             except (ValueError, TypeError, KeyError):
                 return self.send_error(400)
             return self.send(notes(root))

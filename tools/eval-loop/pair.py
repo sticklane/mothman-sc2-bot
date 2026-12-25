@@ -614,7 +614,7 @@ def review_legacy_plan(lane, base, candidate, plan, out, *, batch=None):
     return derived
 
 
-def target_ids(plan, candidate, out):
+def target_ids(plan, candidate, out, batch=0):
     """Freeze both arms' drill list, including at most one ladder diagnostic."""
     original = plan / "drills.json"
     frozen = out / "practice-ids.json"
@@ -627,7 +627,10 @@ def target_ids(plan, candidate, out):
     path = runtime / "play/decisions/practice.json"
     extra = path.with_name("ladder-drills.json")
     legacy = not details.get("practice_rotation") and details.get("replay_evidence")
-    if not (legacy and path.is_file() or extra.is_file()):
+    from film_feedback import pending, practice
+
+    notes = pending(runtime / "drill-gallery")
+    if not (legacy and path.is_file() or extra.is_file() or notes):
         return original
     from situation_exposure import drill_progress
 
@@ -663,15 +666,43 @@ def target_ids(plan, candidate, out):
     if due:
         key = min(due)[-1]
         evidence[key] = dict(fresh[key], practice_history=progress.get(key))
-    if not evidence:
+    coaching = practice(notes, templates, batch)
+    if not evidence and not coaching:
         return original
     save(
         frozen,
         {
-            "scenario_ids": [*ids, *evidence],
+            "scenario_ids": list(dict.fromkeys([*ids, *evidence, *(n["scenario"] for n in coaching)])),
+            **({"review_notes": coaching} if coaching else {}),
             "replay_evidence": evidence,
         },
     )
+    return frozen
+
+
+def reviewed_shard(plan, candidate, out, batch):
+    """Keep the entire original shard. Add untested feedback once, in both arms."""
+    from drill_worker import DEFAULT_IMAGE, prepare
+    from film_feedback import catalog, pending, practice
+
+    frozen = out / "practice-ids.json"
+    if frozen.exists():
+        return frozen
+    notes = [n for n in pending(HOME / "runtime/drill-gallery")
+             if n["scenario"] and not n["report"]]
+    if not notes:
+        return None
+    path = candidate / "tools/arena-scenarios.json"
+    coaching = practice(notes, catalog(path), 0)
+    if not coaching:
+        return None
+    manifest, original, _ = prepare(candidate, ARENA, plan / "shards.json",
+                                    path, batch, DEFAULT_IMAGE)
+    save(frozen, {
+        "scenario_ids": list(dict.fromkeys([*original, *(n["scenario"] for n in coaching)])),
+        "review_notes": coaching, "requested_shard": batch,
+        "original_plan_sha256": manifest["plan_sha256"],
+    })
     return frozen
 
 
@@ -695,7 +726,8 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
     paired = False
     retest = None
     if drill:
-        selected = target_ids(plan, cand, out) if lane == "target" else None
+        selected = (target_ids(plan, cand, out, n) if lane == "target"
+                    else reviewed_shard(plan, cand, out, n))
         args = ["--ids", selected] if selected else ["--shard", n]
         args += [
             "--plan",
@@ -769,6 +801,10 @@ def arena_pair(lane, snaps, out, n, plan, dry=False, *, trial_fixtures=None):
             else:
                 save(out / "retest.json", comparison)
         save(out / "comparison.json", current)
+        if selected and (notes := read(selected).get("review_notes")):
+            from film_feedback import report
+
+            report(HOME / "runtime/drill-gallery", notes, current, out.name)
         return
     x, y = a / "summary.json", b / "summary.json"
     left, right = read(x), read(y)
