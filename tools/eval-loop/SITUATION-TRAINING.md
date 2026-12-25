@@ -6499,3 +6499,59 @@ python3 -B -m recipient_transfer "$out/first/policy.json" "$out/test/examples.js
 On Dec 25 the first and two-step studies reproduced each initial decision and outcome across 32 starts. Four starts lacked complete final durability. On the 25 remaining source groups, choosing by estimated gain averaged +23.95 net health and shields against the controller. Two-step fitted Q averaged +13.88 and the best fixed pair chosen on the training folds averaged +26.45. The second intervention helped three source groups and hurt eleven.
 
 The frozen first-decision model scored -2.65 against the controller on 27 fully measured fresh compositions. The greedy bandit scored -6.12. Both medians were zero. Costs use the catalog prices of confirmed deaths and omit mining and production. Keep both policies advisory. Inspect congested retreats with blocked movement and lost firing range on fresh layouts before another promotion decision.
+
+## When a group steps between attacks
+
+Run these commands from the repository root with a new output folder. Use
+the same decoded command and interaction archives as the selection study.
+The study skips extraction if the output already has orders.gz. Reuse that
+cache only for the same replay set and decoder. Each new study writes its
+own all.jsonl. The native drills require SC2 build 75689 and local sockets.
+
+```bash
+runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+out=$(mktemp -d "$runtime/checks/formation-XXXXXX")
+export PYTHONPATH="$HOME/sc2-local-arena/pylibs:$PWD/tools/eval-loop:$PWD/tools"
+python3 -B -m formation_orders "$runtime" "$out" > "$out/pro.json"
+home="$HOME/sc2-local-arena/sc2-host"
+python3 -B -m formation_drill "$home" "$out/packed"
+python3 -B -m formation_drill "$home" "$out/wide" --wide
+python3 -B -m formation_drill "$home" "$out/kite" --kite
+for d in packed wide kite
+do
+  python3 -B -m formation_results "$out/$d" > "$out/$d.json"
+done
+```
+
+Read the three professional samples separately.
+
+* Direct orders measure how many original living shooters get the next
+  Move command. At least one must share the attack, movement and renewed
+  attack orders. Following a sequence requires each gap to be at most
+  22 loops. Repeated moves do not restart the time limit.
+* The local sample also covers attack-move. At least two sampled shooters
+  must share all three commands. Count at most one sequence per side per
+  tracker sample. Compare the movement destination from the selected
+  shooters' sampled center with the nearest sampled ground opponent
+  between 2 and 10 units away. Forward means within 60 degrees of the
+  enemy axis, back within 60 degrees of its reverse. Across covers the rest.
+  The position snapshot precedes the move by up to 16 loops. Check the
+  eight-loop subset for sensitivity to stale positions.
+* Separate moves require different orders to allies within six units and
+  a common enemy within ten. Compare both directions to the same axis.
+  The trace follows the two tags through later selections. A repeated
+  joint attack can restore a shared objective after a brief split.
+
+These are command patterns. The tracker does not establish player vision,
+exact locations at issue time, path clearance, firing times or the player's
+intent. Do not turn command medians into weapon timers.
+
+Each native case compares seven orders, then repeats them in reverse.
+Reject divergent prefixes or repeats. The rear shooter must move forward,
+the lead shooter back, and their order along the attack axis must reverse
+by the time of the renewed attack command to count an exchange. Check
+again at the lead shooter's next cooldown rise. Count all team cooldown
+rises and compare net health and shield damage with the unchanged attack
+at 48 and 120 loops. Exclude missing outcomes from that horizon only.
+The trials use scripted orders and fresh units. They test the mechanism
+separately from the deployed controller.
