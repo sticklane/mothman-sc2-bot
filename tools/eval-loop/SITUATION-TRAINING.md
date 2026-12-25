@@ -135,6 +135,49 @@ The optional risk model adds exact separation, counts of workers and other mobil
 
 For each held-out map hash, fit a single offset to each frozen model's log odds using only the other maps. Match the worker death rate there with half a positive and half a negative observation added. Include that constant forecast as a baseline. Compare Brier error within each map and across all eligible workers. At least two maps need labeled contacts. The adjusted estimates apply to the scripted drill mix. Similar layouts, command budgets and attacks can recur across folds. Never infer ladder risk or a benefit from a particular command from this check alone.
 
+### Which worker order changes the outcome from the same start?
+
+Use a fresh output directory outside the checkout and a local SC2 installation at build 75689. Run the commands in Bash. Point `risk` at the pro weights trained with `worker_risk.py train --context`. The first command below tests the default case. Review the selected tags, orders and the first sampled queues before running the matrix.
+
+```bash
+home="$arena/sc2-host"
+script=tools/eval-loop/worker_choice.py
+python3 -B "$script" "$home" "$out/pilot.json"
+
+for item in "AcropolisAIE 6791" "PersephoneAIE_v4 8371" "IncorporealAIE_v4 1771"; do
+  read -r map seed <<< "$item"
+  mkdir "$out/$map"
+  for race in Terran Zerg Protoss; do
+    for side in -1 1; do
+      for count in 0 2; do
+        prefix="$out/$map/$race-$side-b$count"
+        options=(--map "$map.SC2Map" --seed "$seed" --race "$race" --side "$side" --banes "$count")
+        python3 -B "$script" "$home" "$prefix-through.json" "${options[@]}"
+        python3 -B "$script" "$home" "$prefix-chase.json" "${options[@]}" --pursue
+      done
+    done
+  done
+done
+python3 -B tools/eval-loop/worker_outcomes.py train "$risk" "$out/choice.json" \
+  --train "$out"/{AcropolisAIE,PersephoneAIE_v4}/*.json \
+  --test "$out"/IncorporealAIE_v4/*.json
+```
+
+The fixture starts 12 workers mining at a standard base. Four Zerglings approach from one flank, with zero or two Banelings behind them. At loop 144 the six workers nearest the front Zergling either target it, attack its position, keep mining, move toward a distant patch or gather there. After 48 more loops the surviving group receives its original mineral assignments. The scripted wave gets one attack order across the mineral line. With `--pursue`, it also attacks the nearest worker's current position every 16 loops while visible. Vanishing from vision does not establish that an enemy died.
+
+Each order runs twice in opposite sequence. The engine restarts between trials. The runner checks the clock, command receipts, setup and sampled observations every four loops. It requires matching visible positions, orders, health, cooldowns, mineral bank and resource patches. Hidden state is unobserved. The scorer also checks the first worker order queues and rejects missing or mismatched attack pairs. Count each verified pair of attacker behaviors as one starting position.
+
+The ridge model predicts how worker losses 240 loops later differ from the average over the five orders at that start. It gives each enemy response equal weight. Both fits use distances, enemy counts and worker type. The second also takes the mean and maximum initial pro risk for the selected workers. Each uses an L2 penalty equal to the number of training positions. Compare the loss totals against the best fixed action chosen on the training maps. Check mineral income, hall health and the number still working independently. Weights in this report only rank the scripted alternatives.
+
+To isolate the next decision, repeat the desired cases with `--defend` into a separate folder. At the recovery tick, surviving workers focus one visible local attacker at a time and return to mining after the threat leaves. Supply the exact same cases in both groups.
+
+```bash
+python3 -B tools/eval-loop/worker_outcomes.py recovery "$out/recovery.json" \
+  --gather "$out"/AcropolisAIE/*-b0-*.json --defend "$out"/counter/*.json
+```
+
+The comparison checks observations through the recovery decision for every opening response. Validate any proposed change in the full controller with the simultaneous attacks below. Use `--cases north-Terran-melee-usual main-Terran-mixed-usual` to exercise four Zerglings per site alone or with two Banelings. Swap the layouts, races and budgets to separate their effects.
+
 ### Can workers keep mining during simultaneous attacks?
 
 Use a fresh output directory outside the repository and frozen binaries for both arms. Build the scripted raider with support for separate attack destinations. Start with one pair by appending `--cases north-Terran-blast-usual` to each Python invocation. Inspect the first changed order before running the full matrix in a new directory.

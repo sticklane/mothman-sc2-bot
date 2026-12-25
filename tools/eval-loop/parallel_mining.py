@@ -35,7 +35,7 @@ SEED = 6791
 
 
 def scenario(layout, race, attack):
-    if attack not in ("blast", "screen", "relief"):
+    if attack not in ("blast", "screen", "relief", "melee", "mixed"):
         raise ValueError("unknown attack")
     _, home, sites = LAYOUTS[layout]
     hall, worker = ROSTERS[race]
@@ -62,8 +62,9 @@ def scenario(layout, race, attack):
         # Send each attack across its hall toward the mineral patches.
         dx, dy = {"north": [(7, 4), (-3, 8)], "main": [(-8, 1), (-2, 8)]}[layout][i]
         targets.append([x - dx / 2, y - dy / 2])
-        add(START, 9, 5, x + dx, y + dy, False)
-        if attack in ("screen", "relief"):
+        if attack != "melee":
+            add(START, 9, 2 if attack == "mixed" else 5, x + dx, y + dy, False)
+        if attack != "blast":
             add(START, 105, 4, x + dx / 2, y + dy / 2, False)
     if attack == "relief":
         # Bring ranged cover from the side after the split. Keep both enemy starts fixed.
@@ -162,7 +163,7 @@ def reinforcement(trace, site, race):
     }
 
 
-def line(trace, site, race):
+def line(trace, site, race, *, threat=9):
     initial = trace[START // 4]
     hall, worker = ROSTERS[race]
     (base,) = local(initial, site, hall)
@@ -173,7 +174,7 @@ def line(trace, site, race):
     for frame in trace[START // 4 :]:
         tick = frame["tick"]
         visible = {tag for tag, cell in frame.get("enemy_cells", []) if cell == 2}
-        if visible & local(frame, site, 9, True):
+        if visible & local(frame, site, threat, True):
             times.append(tick)
         for c in frame["commands"]:
             if c["code"] == 1 and c["ability"] == 16:
@@ -219,7 +220,7 @@ def receiving_base(trace, home, worker, sites, kills, side):
     }
 
 
-def model_sample(host, game, trace, layout):
+def model_sample(host, game, trace, layout, *, threat=9):
     """Use the first simultaneous sighting, before the raiders make contact."""
     race = host["race"]
     hall, worker = ROSTERS[race]
@@ -228,7 +229,7 @@ def model_sample(host, game, trace, layout):
     miners = set().union(*(local(frames[START], p, worker) for p in points))
     start = START + 4
     enemies = set(visible(frames[start]))
-    if not all(enemies & local(frames[start], p, 9, True) for p in points):
+    if not all(enemies & local(frames[start], p, threat, True) for p in points):
         raise ValueError("no simultaneous sighting at model anchor")
     halls = {}
     for tick, frame in frames.items():
@@ -271,7 +272,10 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False, *, lim
     if host["caps"] != list(CAPS[budget]):
         raise ValueError("unexpected event caps")
     check_targets(evidence.get("advance_targets", []), spec, trace[START // 4 + 1])
-    reports, times = zip(*(line(trace, site, race) for site in sites), strict=True)
+    threat = 105 if attack == "melee" else 9
+    reports, times = zip(
+        *(line(trace, site, race, threat=threat) for site in sites), strict=True
+    )
     simultaneous = len(set.intersection(*times))
     if not simultaneous:
         raise ValueError("no overlapping visible attacks")
@@ -347,7 +351,10 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False, *, lim
         not u[1] and u[2] == ROSTERS[race][1] for u in trace[-1]["units"]
     )
     if score:
-        result["model"] = {"case": path.stem, **model_sample(host, game, trace, layout)}
+        result["model"] = {
+            "case": path.stem,
+            **model_sample(host, game, trace, layout, threat=threat),
+        }
         last_orders(result["model"], observations)
     return result
 

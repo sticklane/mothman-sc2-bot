@@ -23,6 +23,25 @@ from parallel_mining import (
 
 
 class ParallelMiningTest(unittest.TestCase):
+    def test_melee_and_mixed_keep_both_zergling_approaches(self):
+        for layout in LAYOUTS:
+
+            def enemies(attack, layout=layout):
+                return [
+                    u
+                    for u in scenario(layout, "Terran", attack)["front"]
+                    if not u["ally"]
+                ]
+
+            standard = enemies("screen")
+            self.assertEqual(
+                enemies("melee"), [u for u in standard if u["kind"] == 105]
+            )
+            self.assertEqual(
+                enemies("mixed"),
+                [u | {"count": 2} if u["kind"] == 9 else u for u in standard],
+            )
+
     def test_distinct_attackers_and_correct_destinations(self):
         for layout in LAYOUTS:
             for race in ROSTERS:
@@ -68,6 +87,10 @@ class ParallelMiningTest(unittest.TestCase):
         trace = [{}] * (START // 4) + [frame, current]
         report, seen = line(trace, site, "Terran")
         self.assertEqual(seen, {START + 4})
+        self.assertEqual(line(trace, site, "Terran", threat=105)[1], set())
+        units[1][2] = 105
+        self.assertEqual(line(trace, site, "Terran", threat=105)[1], {START + 4})
+        units[1][2] = 9
         self.assertEqual(report["moves"], [[START + 4, 3]])
         self.assertEqual(report["budget_omissions"], [[START + 4, 4, 3666]])
         with self.assertRaisesRegex(ValueError, "simultaneous"):
