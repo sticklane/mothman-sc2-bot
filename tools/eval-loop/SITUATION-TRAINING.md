@@ -72,6 +72,28 @@ In `evaluation.json`, `attack` combines direct and point attack probabilities ov
 
 For contact models, `contacts.json` compares direct orders among attacks with the same matchup, actor type, previous order, nearest enemy type and two-unit distance band. Only groups with at least five distinct pro training games appear. The nearest enemy may differ from the attack target. Unmatched attacks still count in the overall evaluation.
 
+### Does recent movement help predict focus fire?
+
+Use the contact model above as a frozen baseline. Train two small networks on the same pro attacks. One sees the existing position and motion inputs. The other also sees nearby unit density, enemy variety and the actor's orders over the preceding 336 game loops. Both estimate the probability of naming a target given that an attack will be issued. Neither chooses the victim or predicts the value of firing. Use a new output directory for training.
+
+```bash
+motion="$out/contact/motion.json"
+python3 -B tools/eval-loop/focus_advisor.py "$runtime" "$motion" "$out/focus"
+python3 -B tools/eval-loop/focus_drills.py "$out/focus" "$motion" "$out/duels.json" \
+  --duels "$runs"/*/*/*/arena.json
+python3 -B tools/eval-loop/focus_drills.py "$out/focus" "$motion" "$out/paired.json" \
+  --blocked-pair "$pairs/7233541-before.json" "$pairs/7233541-after.json" \
+  --blocked-pair "$pairs/7233542-before.json" "$pairs/7233542-after.json"
+```
+
+Use four-loop duel captures with starting rosters and unit data. The paired mode verifies the blocked expansion experiment and scores both arms to the same cutoff. Keep those tests separate. The replay sampling clock and short duel forecast windows differ. Drill observations can contain many more positions than sparse pro tracker events.
+
+Read `focus/validation.json` first. Lower Brier error means better probabilities. Higher average precision means better ranking of direct attacks. Compare `units` with `player_loops`. A single group order can contribute many recipients. The second score averages their probabilities within a player and game loop and skips loops containing both choices. Several separate commands can share a loop. Check the per-replay counts under `brier_vs_motion` before generalizing a gain.
+
+In the drill output, compare the bot's orders with `direct_probability` and the pro counts for the same matchup, actor, prior order, nearest enemy and distance band. Treat a missing match as unknown. Check the actual target and distance at issue time. For short fights, `first_event` follows the weapon through 48 loops or until the next accepted input, whichever comes first. It distinguishes repeat orders, target changes and queued inputs. `exchange` checks for a cooldown rise over 12 loops even if the actor receives a new command. A rise suggests firing. It cannot identify the victim. Losing observation censors the trace. These outcomes never enter training.
+
+When the bot disagrees with pros, start a paired drill with the same positions. Verify the first changed input, then compare shots, survival and trade value across several starts. Keep the model advisory until an intervention improves play.
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.

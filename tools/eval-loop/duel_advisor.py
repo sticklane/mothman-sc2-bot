@@ -80,8 +80,7 @@ def forecast(
     }
 
 
-def history(log, enemies, *, minerals=None):
-    by_actor = defaultdict(list)
+def classified(log, enemies, *, minerals=None):
     for tick, ability, code, tags, target, *_ in sorted(log, key=lambda c: c[0]):
         if code != 1:
             continue
@@ -106,10 +105,25 @@ def history(log, enemies, *, minerals=None):
         else:
             kind = "hold" if ability == 18 else None
         if kind:
-            for tag in tags:
-                by_actor[tag].append(
-                    (tick, kind, target if isinstance(target, list) else None)
-                )
+            yield (
+                tick,
+                1,
+                tags,
+                kind,
+                target if isinstance(target, int) else None,
+                target if isinstance(target, list) else None,
+            )
+
+
+def history(log, enemies, *, minerals=None):
+    return by_unit(classified(log, enemies, minerals=minerals))
+
+
+def by_unit(actions):
+    by_actor = defaultdict(list)
+    for tick, _, tags, kind, _, point in actions:
+        for tag in tags:
+            by_actor[tag].append((tick, kind, point))
     return by_actor
 
 
@@ -239,7 +253,40 @@ def attack_summary(samples):
     return result
 
 
-def sample(path, model, step):
+def before_next_input(frames, commands, tick, tag, step, target=None):
+    """Follow the weapon until another accepted input, lost observation or 48 loops."""
+    actor = frames[tick][tag]
+    previous = actor.weapon_cooldown
+    following = next((c for c in commands if c[0] > tick), None)
+    for dt in range(step, 49, step):
+        at = tick + dt
+        unit = frames.get(at, {}).get(tag)
+        if unit is None or unit.unit_type != actor.unit_type:
+            return {"result": "incomplete", "loops": dt}
+        # The observation precedes any input on this loop.
+        if unit.weapon_cooldown > previous:
+            return {"result": "fired", "loops": dt}
+        if following is not None and following[0] <= at:
+            _, ability, dest, queued = following
+            event = {
+                "result": "new input",
+                "loops": dt,
+                "ability": ability,
+                "queued": queued,
+                "destination": dest,
+            }
+            if (
+                ability in (23, 3674)
+                and isinstance(dest, int)
+                and isinstance(target, int)
+            ):
+                event["selection"] = "repeat" if dest == target else "switch"
+            return event
+        previous = unit.weapon_cooldown
+    return {"result": "no reset", "loops": 48}
+
+
+def sample(path, model, step, *, focus=False):
     from s2clientprotocol import sc2api_pb2 as sc
 
     wire, frames, _ = load_capture(path, step)
@@ -272,14 +319,29 @@ def sample(path, model, step):
             if u.alliance == 4 and u.display_type == 1
         }
 
-    orders = history(row["p1_command_log"], visible)
+    actions = list(classified(row["p1_command_log"], visible))
+    if focus:
+        from focus_features import history as prior_inputs
+        from focus_features import neighborhood, past_orders
+        from guard_focus import follow
+
+        prior_log = prior_inputs(actions, 1)
+    orders = by_unit(actions)
     inputs = attack_log(row["p1_command_log"])
     stride = ((90 + step - 1) // step) * step
     rows = []
     for tick in range(row["start_loop"], row["end_loop"] - 89, stride):
+        observed = visible(tick)
+        if focus:
+            local_units = {
+                tag: (owner, names[u.unit_type], u.pos.x, u.pos.y)
+                for owner, units in ((1, frames[tick]), (2, observed))
+                for tag, u in units.items()
+                if names.get(u.unit_type) in MOBILE
+            }
         enemies = [
             (names[u.unit_type], (u.pos.x, u.pos.y))
-            for u in visible(tick).values()
+            for u in observed.values()
             if names.get(u.unit_type) in MOBILE
         ]
         friends = [
@@ -336,6 +398,23 @@ def sample(path, model, step):
                     ),
                 }
             )
+            if focus and actual in ("target", "attack"):
+                item = rows[-1]
+                # A duel observation precedes commands on its own tick.
+                item["focus"] = (
+                    *neighborhood(local_units, 1, tag),
+                    *past_orders(prior_log[tag], tick - 1),
+                )
+                evidence = item["at_command"]
+                if evidence:
+                    item["first_event"] = before_next_input(
+                        frames, inputs[tag], at, tag, step, evidence["target"]
+                    )
+                    item["exchange"] = follow(
+                        frames,
+                        (at, tag, evidence["target"] if actual == "target" else 0),
+                        step,
+                    )
     return {
         "scenario": row["id"],
         "bot": row["p1_bot"],

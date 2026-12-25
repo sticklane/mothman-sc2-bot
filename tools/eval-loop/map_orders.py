@@ -392,9 +392,9 @@ def observed_positions(frames, units, side):
                 yield tick, key, x, y
 
 
-def drill(path, *, with_motion=False, run=None, observed=False):
+def drill_inputs(path, run, *, observed):
     """Local debug replay commands are missing. Join the actual study log by full tag."""
-    m = run if run is not None else json.loads(path.read_bytes())
+    m = run
     with _streams(path.with_suffix(".SC2Replay")) as (archive, _, proto):
         data = extract(
             proto.decode_replay_tracker_events(
@@ -432,10 +432,16 @@ def drill(path, *, with_motion=False, run=None, observed=False):
                         c.get("point"),
                     )
                 )
+    return data, actions
+
+
+def drill(path, *, with_motion=False, run=None, observed=False):
+    m = run if run is not None else json.loads(path.read_bytes())
+    data, actions = drill_inputs(path, m, observed=observed)
     return records(
         data,
         actions,
-        side,
+        m["player_id"],
         m["end_tick"],
         m["race"][0] + "v" + m["opponent"][0],
         with_motion=with_motion,
