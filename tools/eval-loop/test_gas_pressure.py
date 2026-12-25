@@ -1,16 +1,23 @@
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from gas_pressure import (
     EARLY_REAPERS,
+    FOUNDATION_RAIDS,
     PRODUCTION,
     REAPERS,
     compare,
     first_divergence,
+    main,
     mine_exchange,
     opening_wait,
     production_starts,
     production_wait,
+    raid_outcomes,
     trial,
 )
 
@@ -42,6 +49,130 @@ class GasPressure(unittest.TestCase):
                     early_reapers=key,
                     reapers="incorporeal-terran",
                 )
+
+    def test_foundation_raid_starts_and_families(self):
+        self.assertEqual(len(FOUNDATION_RAIDS), 96)
+        self.assertEqual(
+            {settings[0] for settings in FOUNDATION_RAIDS.values()},
+            {5229465, 5233356, 5228800, 5232149, 5233450, 5232806, 5233444, 5232998},
+        )
+        name = "leylines-blind-zerg"
+        with self.assertRaisesRegex(ValueError, "Wrong start"):
+            trial(None, None, None, 5229465, foundation_raids=name)
+        with self.assertRaisesRegex(ValueError, "one drill family"):
+            trial(
+                None,
+                None,
+                None,
+                5232806,
+                foundation_raids=name,
+                early_reapers="incorporeal",
+            )
+
+    def test_foundation_raid_cli_matches_simultaneous_waves_across_arms(self):
+        def match(binary, level, race, seed, caps, opponent, difficulty, limit, **kw):
+            return {
+                "binary_sha256": str(binary),
+                "map_sha256": str(level),
+                "replay_sha256": "recorded",
+                "race": race,
+                "seed": seed,
+                "caps": caps,
+                "opponent": opponent,
+                "difficulty": difficulty,
+                "loop_limit": limit,
+                "gas": kw["gas"],
+                "expand": kw["expand"],
+                "support_tech": {},
+                "wait_for_support": kw["wait_for_support"],
+                "siege": {"waves": kw["waves"]},
+                "study": {"start": kw["study_from"]},
+            }
+
+        name = "incorporeal-5232998-simultaneous-protoss"
+        waves = [
+            {"tick": 2608, "kind": 49, "count": 2, "dx": 30, "dy": -8, "ally": False},
+            {"tick": 2608, "kind": 49, "count": 1, "dx": 5, "dy": 2, "ally": False},
+        ]
+        with (
+            TemporaryDirectory() as folder,
+            patch(
+                "sys.argv",
+                ["gas_pressure", "old", "new", folder, "--foundation-raids", name],
+            ),
+            patch("gas_pressure.release_caps", return_value=[50]),
+            patch("gas_pressure.resolve_map", side_effect=lambda _, name: Path(name)),
+            patch("gas_pressure.sha256", side_effect=str),
+            patch("gas_pressure.run_match", side_effect=match) as run,
+            patch(
+                "gas_pressure.compare", return_value={"baseline": {}, "candidate": {}}
+            ) as compare_arms,
+            redirect_stdout(StringIO()) as output,
+        ):
+            main()
+            self.assertEqual(run.call_count, 2)
+            for arm, binary, call in zip(
+                ("baseline", "candidate"), ("old", "new"), run.call_args_list
+            ):
+                self.assertEqual(
+                    call.args,
+                    (
+                        Path(binary),
+                        Path("IncorporealAIE_v4.SC2Map"),
+                        "Protoss",
+                        5232998,
+                        [50],
+                        "Terran",
+                        3,
+                        5040,
+                    ),
+                )
+                self.assertEqual(call.kwargs["waves"], waves)
+                self.assertEqual(call.kwargs["study_from"], 4)
+                self.assertEqual(
+                    call.kwargs["replay"],
+                    Path(folder)
+                    / arm
+                    / "foundation_raids"
+                    / name
+                    / "5232998.SC2Replay",
+                )
+            self.assertEqual(compare_arms.call_args.kwargs["raid_ticks"], (5040,))
+            left, right = compare_arms.call_args.args
+            self.assertEqual({**left, "binary_sha256": "new"}, right)
+            self.assertIn(f'"foundation_raids": "{name}"', output.getvalue())
+
+    def test_raid_checkpoints_censor_later_completion_and_kills(self):
+        game = {
+            "end": 12,
+            "kills": [(8, 1, "Marine", 0, 0, 0, False), (12, 2, "SCV", 1, 2, 0, False)],
+        }
+        match = {
+            "end_tick": 12,
+            "loop_limit": 12,
+            "result": "Limit",
+            "player_id": 1,
+            "stats": {"expansion_complete": 12},
+            "study": {
+                "start": 4,
+                "frames": [
+                    {"tick": i, "digest": "a", "units": [], "commands": []}
+                    for i in range(0, 16, 4)
+                ],
+            },
+            "checkpoints": [{"tick": i, "workers": 18, "used": 22} for i in (8, 12)],
+        }
+        first, last = raid_outcomes(match, game, (8, 12))
+        self.assertIsNone(first["expansion_complete"])
+        self.assertEqual(first["enemy"]["worker_losses"], 0)
+        self.assertEqual(first["estimated_net_trade"], -50)
+        self.assertEqual(last["expansion_complete"], 12)
+        self.assertEqual(last["enemy"]["worker_losses"], 1)
+        self.assertEqual(last["estimated_net_trade"], 0)
+        with self.assertRaisesRegex(ValueError, "Missing raid checkpoint"):
+            raid_outcomes(match, game, (4,))
+        with self.assertRaisesRegex(ValueError, "requires a foundation raid"):
+            trial(None, None, None, 5229465, follow_through=True)
 
     def test_reaper_openings_and_idle_evidence(self):
         self.assertEqual(len(REAPERS), 6)

@@ -1,7 +1,13 @@
 import unittest
 
 from native_match import validate_loss_trace
-from opening_resilience import fault, milestones, verify_prefix, worker_recovery
+from opening_resilience import (
+    applicable_cases,
+    fault,
+    milestones,
+    verify_prefix,
+    worker_recovery,
+)
 
 INIT = "SUnitInitEvent"
 BORN = "SUnitBornEvent"
@@ -10,6 +16,21 @@ DIED = "SUnitDiedEvent"
 
 
 class OpeningResilience(unittest.TestCase):
+    def test_pin_random_before_skipping_a_builder_case(self):
+        opening = {"requested": "Random", "race": "Protoss"}
+        cases = ["site", "tech", "builder"]
+        self.assertEqual(applicable_cases(opening, cases), ["site", "tech"])
+        with self.assertRaisesRegex(ValueError, "Expected Random to draw Terran"):
+            applicable_cases(opening, cases, "Terran")
+        self.assertEqual(
+            applicable_cases({**opening, "race": "Terran"}, cases, "Terran"),
+            ["site", "builder"],
+        )
+        self.assertEqual(
+            applicable_cases({**opening, "requested": "Protoss"}, cases, "Terran"),
+            ["site", "tech"],
+        )
+
     def test_only_a_new_completed_producer_and_its_unit_count(self):
         receipt = {"targets": [{"tag": 2**32 + 1}], "tick": 40, "verified_tick": 44}
         events = [

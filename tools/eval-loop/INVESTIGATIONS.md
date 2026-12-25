@@ -55,13 +55,23 @@ decisions. Historical Racket experiments are outside the active queue.
    Start with 5229465. Both arms ordered the expansion at 89.6 seconds.
    The trial lost its builder at 165.7. The last Reaper died at 224.9
    and a replacement SCV received its order at 225.0. The base finished
-   67.1 seconds late. Compare protecting the builder with the current
-   assignment, preserving mining and army coverage elsewhere. Test the
-   same choice against early and late attacks, then quiet maps.
-   See `open-1404/report.md` and the [recovery checks](SITUATION-TRAINING.md#test-build-order-recovery).
+   67.1 seconds late. See `open-1404/report.md` and the
+   [recovery checks](SITUATION-TRAINING.md#test-build-order-recovery).
 
-   All eight current profiles recovered in 36 of 36 first-minute loss
-   cases combined, on two maps. At 4:40, 28 had less supply than quiet
+   **Defense decision.** Reject the damage response at unfinished bases.
+   Against two Reapers at loop 2608 the trial finished five expansions
+   by 3:45 versus three across eight Terran starts. At 5:40 it had more
+   workers on all four extended pairs. Estimated net trades improved in
+   both Magannatha games and fell by 1675 and 650 on Incorporeal.
+   In the delayed Incorporeal raid the trial sent two groups of four.
+   The control sent nine together. Check actual arrivals at the enemy approach
+   and home defense assignments with the
+   [four paired drills](SITUATION-TRAINING.md#check-recovery-through-the-next-attack).
+   Use the current release as control. See `cover-1435/report.md`.
+
+   All eight profiles recovered in 42 of 42 first-minute loss cases,
+   including a confirmed Terran draw for both Random profiles. At 4:40,
+   33 had less supply and 19 had fewer workers than their quiet
    controls. Zerg replaced lost workers quickly. On Ley Lines its natural
    order moved from loop 1808 to 3748 after a three-Drone loss. Check
    which tech and defense claims consumed that budget. The Torches
@@ -72,7 +82,12 @@ decisions. Historical Racket experiments are outside the active queue.
    to zero in four repeated wave drills. Worker survival and army trades
    varied. A trapped tank accounted for 154 repeats in a minute. Reject
    the tested retry delays and blanket depot changes after mixed transfer.
-   Recreate the blocked exit. Check whether the route is passable and the
+   On Incorporeal 5229465 against the early natural raid, a Marine
+   stalled near (117, 27) between two Barracks, a Factory and raised
+   Depots. Delaying retries alone cut repeats from 165 to 15, retained
+   the stall and lost five supply. No departure delay was recorded in
+   the delayed raid on that same start. Compare producer placement and exit clearance.
+   Check whether the route is passable and the
    unit makes progress, then compare an alternate path with keeping the
    order. Check worker losses, unit trades and time to first shot together.
    See `spend-1331/report.md` and [drills](SITUATION-TRAINING.md#compare-orders-under-the-release-limits).
@@ -162,8 +177,9 @@ decisions. Historical Racket experiments are outside the active queue.
 ## Operational checks
 
 * All 16 accounts were active after release f7390d302880. Use
-  `arena_queue.py` to separate unstarted games from failures. By 20:26 UTC on Dec 25, standard
-  Zerg had one start since upload and four unstarted matches. Random rush game 5232220 ended
+  `arena_queue.py` to separate unstarted games from failures. By 21:00 UTC on Dec 25, standard
+  Zerg had three starts since upload and two unstarted matches.
+  Standard Terran and Random still had no new pairings. Random rush game 5232220 ended
   at loop four under the previous release. Four local starts passed but
   did not reproduce the same Random draw. Capture the next failure log.
 * Keep the eight Racket entries frozen for comparison. Compare exact

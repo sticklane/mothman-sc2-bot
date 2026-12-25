@@ -258,6 +258,17 @@ def evaluate(quiet, game, path, case, tick, timeout):
     }
 
 
+def applicable_cases(quiet, cases, expected_draw=None):
+    race = quiet["race"]
+    if quiet["requested"] == "Random" and expected_draw and expected_draw != race:
+        raise ValueError(f"Expected Random to draw {expected_draw}, got {race}")
+    return [
+        case
+        for case in cases
+        if (case != "builder" or race == "Terran") and (case != "tech" or race in TECH)
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -271,6 +282,11 @@ def main():
         nargs="+",
         choices=("site", "workers", "builder", "tech"),
         default=["site", "workers", "builder"],
+    )
+    parser.add_argument(
+        "--expect-draw",
+        choices=list(UNITS),
+        help="Fail if a Random opening draws another race, before skipping inapplicable losses",
     )
     parser.add_argument("--map", default="LeyLinesAIE_v3.SC2Map")
     parser.add_argument("--opponent", choices=list(UNITS), default="Terran")
@@ -293,6 +309,8 @@ def main():
         parser.error(
             "loss must follow a study frame and leave the full recovery window"
         )
+    if args.expect_draw and not any(p.startswith("X") for p in args.profiles):
+        parser.error("--expect-draw requires a Random profile")
     if len(set(args.profiles)) != len(args.profiles) or len(set(args.cases)) != len(
         args.cases
     ):
@@ -357,11 +375,7 @@ def main():
     def suite(profile):
         quiet, _ = play(profile, "quiet")
         rows = []
-        for case in args.cases:
-            if (case == "builder" and quiet["race"] != "Terran") or (
-                case == "tech" and quiet["race"] not in TECH
-            ):
-                continue
+        for case in applicable_cases(quiet, args.cases, args.expect_draw):
             game, path = play(profile, case, fault(quiet["race"], case, args.tick))
             result = evaluate(quiet, game, path, case, args.tick, args.deadline)
             rows.append({"profile": profile, **result})

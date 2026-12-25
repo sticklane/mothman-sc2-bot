@@ -137,6 +137,48 @@ of meeting that attack on the ladder.
 python3 -B -m gas_pressure "$baseline" "$candidate" "$out" --early-reapers all > "$out/early.jsonl"
 ```
 
+### Check recovery through the next attack
+
+Pin the Random draw before counting builder coverage. Ley Lines seed
+5232806 drew Protoss and Torches seed 5233450 drew Zerg. This additional
+start gave both Random profiles Terran. A different draw fails the check.
+
+```bash
+python3 -B -m opening_resilience "$bin" "$out/random-t" --profiles X XR --seed 5228800 --expect-draw Terran > "$out/random-t.json"
+```
+
+For a change to early defense, start with these four paired drills. Use
+two frozen `siege` executables as above. In the Dec 25 trial the same
+damage response improved later trades on Magannatha and hurt them on
+Incorporeal. Include the whole set even if the first game improves.
+
+```bash
+for start in incorporeal-5229465 magannatha; do
+  for wave in wide delayed; do
+    name="$start-$wave-terran"
+    python3 -B -m gas_pressure "$baseline" "$candidate" "$out" --foundation-raids "$name" --follow-through > "$out/$name.json" || exit 1
+  done
+done
+```
+
+Use `python3 -B -m gas_pressure --help` for the eight starts. The default
+short drill ends at 3:45. Two Reapers approach the natural at loop 2608
+in `wide` and 2800 in `delayed`. The `simultaneous` case adds one Reaper
+at the main to the earlier attack. The `blind` case sends two Marauders
+at 3024. Check actual vision and damage. These are injected arrivals.
+The full `all` selector covers 96 cases across three standard races.
+
+With `--follow-through` the game continues to 5:40. Read `raid_outcomes`
+at 3:40 and 5:40 on **the same run**. Each checkpoint reports observed
+supply and workers, base completion so far, casualties on both sides,
+estimated net resource trade, repeated orders, departure delays and
+frames with a budget omission. Costs exclude unpriced deaths, which
+remain in the report. Positive trade means the opponent lost more.
+Check opening agreement through the first changed command. An order
+difference can change reinforcement timing and the next attack even
+when the new base finishes earlier. Keep the executable and replay
+hashes with the result. Count a repeated start only once for exposure.
+
 ### Which threats draw direct attacks?
 
 ```sh

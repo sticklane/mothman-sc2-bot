@@ -1,4 +1,4 @@
-"""Paired late gas and defense drills. Seeds identify the inspiring ladder games."""
+"""Paired gas, opening and defense drills. Seeds identify the inspiring ladder games."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from math import dist
 from pathlib import Path
 from statistics import mean
 
-from assault_study import replay, score
+from assault_study import frames, replay, score
 from breakoff_review import SETTINGS
 from formation_trial import release_caps
 from native_match import resolve_map, run_match
@@ -131,6 +131,32 @@ EARLY_REAPERS = {
 }
 EARLY_WAVES = ((2368, 2), (3264, 2))
 
+# Flank offsets from each spawn's starting town hall. These are synthetic attacks.
+RAID_END = 5040
+FOLLOW_THROUGH = (4928, 7616)
+FOUNDATION_STARTS = {
+    "incorporeal-5229465": (5229465, "IncorporealAIE_v4", -30, 8),
+    "persephone": (5233356, "PersephoneAIE_v4", 31, -3),
+    "magannatha": (5228800, "MagannathaAIE_v2", -28, -3),
+    "ultralove": (5232149, "UltraloveAIE_v2", 31, 2),
+    "torches": (5233450, "TorchesAIE_v4", -33, 9),
+    "leylines": (5232806, "LeyLinesAIE_v3", 4, 34),
+    "acropolis": (5233444, "AcropolisAIE", -3, 31),
+    "incorporeal-5232998": (5232998, "IncorporealAIE_v4", 30, -8),
+}
+FOUNDATION_PATTERNS = {
+    "wide": (2608, 49, 2),
+    "delayed": (2800, 49, 2),
+    "blind": (3024, 51, 2),
+    "simultaneous": (2608, 49, 2),
+}
+FOUNDATION_RAIDS = {
+    f"{name}-{pattern}-{race.lower()}": (seed, race, level, pattern, x, y)
+    for name, (seed, level, x, y) in FOUNDATION_STARTS.items()
+    for pattern in FOUNDATION_PATTERNS
+    for race in ("Terran", "Protoss", "Zerg")
+}
+
 
 def trial(
     arena,
@@ -143,18 +169,30 @@ def trial(
     production=None,
     reapers=None,
     early_reapers=None,
+    foundation_raids=None,
+    follow_through=False,
     caps=None,
 ):
-    if (
-        sum(
-            v is not None for v in (transfer, mines, production, reapers, early_reapers)
-        )
-        > 1
-    ):
+    families = (transfer, mines, production, reapers, early_reapers, foundation_raids)
+    if sum(v is not None for v in families) > 1:
         raise ValueError("Choose one drill family")
+    if follow_through and foundation_raids is None:
+        raise ValueError("Follow-through requires a foundation raid")
     if caps is None:
         caps = list(map(int, release_caps()))
-    if reapers is not None or early_reapers is not None:
+    if foundation_raids is not None:
+        expected, race, level, pattern, x, y = FOUNDATION_RAIDS[foundation_raids]
+        if seed != expected:
+            raise ValueError("Wrong start for foundation raid")
+        opponent, rush, start = "Terran", False, 4
+        limit = FOLLOW_THROUGH[-1] if follow_through else RAID_END
+        tick, kind, count = FOUNDATION_PATTERNS[pattern]
+        arrivals = [(tick, kind, count, x, y)]
+        if pattern == "simultaneous":
+            arrivals.append((tick, 49, 1, 5, 2))
+        family = "follow_through" if follow_through else "foundation_raids"
+        folder = folder / family / foundation_raids
+    elif reapers is not None or early_reapers is not None:
         early = early_reapers is not None
         expected, race = EARLY_REAPERS[early_reapers] if early else REAPERS[reapers]
         if seed != expected:
@@ -420,7 +458,49 @@ def opening_wait(match, until):
     }
 
 
-def compare(before, after, *, relax_trial=False):
+def raid_outcomes(match, game, ticks):
+    """Measure recovery and the following attack at fixed times in one replay."""
+    from route_stalls import routes
+
+    trace = frames(match, allow_terminal=True)
+    checkpoints = {row["tick"]: row for row in match["checkpoints"]}
+    side = match["player_id"]
+    done = match["stats"].get("expansion_complete")
+    results = []
+    for tick in ticks:
+        if tick not in checkpoints or tick > min(game["end"], match["end_tick"]):
+            raise ValueError(f"Missing raid checkpoint at loop {tick}")
+        row = checkpoints[tick]
+        kills = [event for event in game["kills"] if event[0] <= tick]
+        ours, enemy = (score(kills, player) for player in (side, 3 - side))
+        # Do not charge a command at the observation cutoff to the earlier period.
+        observed = trace[1 : tick // 4]
+        movement = routes(observed)
+        results.append(
+            {
+                "tick": tick,
+                "workers": row["workers"],
+                "supply": row["used"],
+                "expansion_complete": done
+                if done is not None and done <= tick
+                else None,
+                "ours": ours,
+                "enemy": enemy,
+                "estimated_net_trade": enemy["known_value"] - ours["known_value"],
+                "repeated_unit_orders": movement["repeated_unit_orders"],
+                "departure_delays": len(movement["departure_delays"]),
+                "budget_frames": sum(
+                    any(
+                        o["reason"].startswith("Budget") for o in f.get("omissions", [])
+                    )
+                    for f in observed
+                ),
+            }
+        )
+    return results
+
+
+def compare(before, after, *, relax_trial=False, raid_ticks=()):
     same = before["binary_sha256"] == after["binary_sha256"]
     if relax_trial and (
         not before.get("caps") or after.get("caps") != [10 * x for x in before["caps"]]
@@ -481,6 +561,16 @@ def compare(before, after, *, relax_trial=False):
                 if m["study"].get("start") == 4
                 else {}
             ),
+            **(
+                {
+                    "raid_outcomes": raid_outcomes(m, g, raid_ticks),
+                    "binary_sha256": m["binary_sha256"],
+                    "replay_sha256": m["replay_sha256"],
+                    "caps": m["caps"],
+                }
+                if raid_ticks
+                else {}
+            ),
             "production_wait": production_wait(m["study"]["frames"]),
             "workers_lost_since_wave": since["worker_losses"],
             "structures_lost_since_wave": completed_losses(
@@ -539,12 +629,29 @@ def main():
         choices=[*REAPERS, "all"],
         help="Test all three openings under Reaper pressure",
     )
+    which.add_argument(
+        "--foundation-raids",
+        choices=[*FOUNDATION_RAIDS, "all"],
+        metavar="CASE",
+        help=(
+            "Raid the natural foundation alone or simultaneously with the main. "
+            "Use START-{wide,delayed,blind,simultaneous}-{terran,protoss,zerg} or all. "
+            f"Starts are {', '.join(FOUNDATION_STARTS)}"
+        ),
+    )
+    p.add_argument(
+        "--follow-through",
+        action="store_true",
+        help="For foundation raids compare both 3:40 and 5:40 in the same game",
+    )
     p.add_argument(
         "--relax-trial",
         action="store_true",
         help="Use tenfold command budgets on the same local binary in the second arm",
     )
     args = p.parse_args()
+    if args.follow_through and not args.foundation_raids:
+        p.error("--follow-through requires --foundation-raids")
     if args.relax_trial and sha256(args.baseline) != sha256(args.candidate):
         p.error("cap comparison requires identical binaries")
     caps = list(map(int, release_caps()))
@@ -552,6 +659,7 @@ def main():
     for family, cases in (
         ("reapers", REAPERS),
         ("early_reapers", EARLY_REAPERS),
+        ("foundation_raids", FOUNDATION_RAIDS),
         ("production", PRODUCTION),
         ("mines", MINES),
         ("transfer", TRANSFERS),
@@ -573,11 +681,17 @@ def main():
                 caps=[10 * x for x in caps]
                 if args.relax_trial and k == "candidate"
                 else caps,
+                follow_through=args.follow_through,
                 **({family: case} if case else {}),
             )
             for k in ("baseline", "candidate")
         ]
-        result = compare(a, b, relax_trial=args.relax_trial)
+        ticks = ()
+        if args.foundation_raids:
+            ticks = FOLLOW_THROUGH if args.follow_through else (RAID_END,)
+        result = compare(a, b, relax_trial=args.relax_trial, raid_ticks=ticks)
+        if ticks:
+            result.update(race=a["race"], map_sha256=a["map_sha256"])
         if case:
             result[family] = case
         print(json.dumps(result), flush=True)
