@@ -123,6 +123,36 @@ Build alternatives before reading the chosen target. For each enemy type within 
 
 In paired reviews, match scenario and seed and inspect the comparability status. Count direct choices between the named types only when both have estimated support. The suggestion considers all supported types. Check `comparison.pro_evidence` for actual pro orders including point attacks under the same matchup, dominant actor and two available types. A recommendation can extrapolate from unrelated fights. Use disagreements to select new drills. Compare outcomes with the same formation and release conditions before changing a controller. No drill labels enter training.
 
+### Does the model's first order survive a change of controller?
+
+Use local SC2 build 75689, the frozen model folder and the same weapon data used in training. The runner verifies both file hashes. Build the Rust tactical adapter into the external runtime directory. Set `out` to a fresh study folder outside the repository. Use the training environment with PyTorch and the SC2 protocol libraries.
+
+```bash
+export CARGO_TARGET_DIR="$runtime/cargo-shared"
+cargo +nightly-2026-08-15 build --locked --offline --manifest-path crates/mothman/Cargo.toml --release --target x86_64-unknown-linux-musl --bin guards
+guards="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/guards"
+home="$HOME/sc2-local-arena/sc2-host"
+mkdir -p "$out/first"
+for shift in -1.5 0 1.5; do
+  for response in advance feint; do
+    extra=()
+    if [ "$response" = feint ]; then extra+=(--feint); fi
+    python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" "$out/first/$shift-$response.json" --matchup TvZ --depth 1.5 --shift "$shift" --seed 6937 --guards "$guards" --adaptive --press "${extra[@]}"
+  done
+done
+python3 -B tools/eval-loop/first_attack_results.py "$out/first/"*.json > "$out/first-summary.json"
+```
+
+Run each mode into a separate directory. All arms restart from identical observed positions and repeat in reverse order. The model sees a visible group without prior commands and ranks types conditional on issuing a direct attack. The choice to force a direct attack, individual target assignments and release rules are experimental interventions. The model never sees the response flag.
+
+* Without Rust, compare attack-move, the largest estimated shooter count with distance breaking ties, and the model's preferred type. Add `--variants` for a withdrawal check and a split by nearest individual of that type. All survivors attack-move at loop 32.
+* With `--guards`, compare Rust Hold from the start, handing split fire back after four loops, and three openings followed by Rust after 32 loops. Inspect the controller log. Its ticks are absolute, eight loops ahead of relative frame times.
+* Add `--adaptive` to compare immediate Rust control and a four-loop handoff with two conditional handoffs. A group returns when its target disappears, dies or moves farther from all assigned shooters beyond estimated reach. The confirmed variant requires two consecutive observations of withdrawal. Both end by loop 32. This experiment withholds units from guard micro while assigned. A live implementation must preserve emergency responses.
+* Use `--guards` with `--compare-types` in place of `--adaptive` to isolate target selection. Both arms split by nearest individual of the chosen type and require two observations before releasing a withdrawing target. One uses weapon support with a distance tie break, the other uses the frozen pro model.
+* With `--retreat`, only visible survivors can receive a return order at loop 32. Check missing units. With `--feint`, the rear line receives a counterattack order at loop four while visible. The built-in AI can change course again. Add `--press` to repeat opposing attack orders on visible units every observation.
+
+Compare losses, health including shields, first cooldown rise and shots by loop 32. A missing enemy is unscored until its death is confirmed. Baneling deaths include detonations. Use PvZ and ZvZ for transfer checks. The guard adapter measures local micro in isolation and lacks the live scheduler.
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.
