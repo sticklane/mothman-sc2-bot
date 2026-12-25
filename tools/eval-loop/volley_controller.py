@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from native_opening import sha256
@@ -28,6 +29,56 @@ def translate(commands, tags):
     return orders
 
 
+def stage(rpc, folder, obs, first):
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    if first:
+        for name, resp in (
+            ("data", rpc(data=sc.RequestData(unit_type_id=True, ability_id=True))),
+            ("info", rpc(game_info=sc.RequestGameInfo())),
+        ):
+            (folder / (name + ".pb")).write_bytes(resp.SerializeToString())
+    response = sc.Response(observation=sc.ResponseObservation(observation=obs))
+    (folder / f"{obs.game_loop}.pb").write_bytes(response.SerializeToString())
+
+
+class ScheduledGuards:
+    """Keep a Rust runtime and its actual SC2 acknowledgements for one trial."""
+
+    def __init__(self, binary, folder, caps):
+        self.binary = binary
+        self.folder = folder
+        self.caps = caps
+        self.intercept_banelings = False
+        self.stack = ExitStack()
+        self.runtime = None
+        self.log = []
+
+    def __call__(self, rpc, obs, tags):
+        from rust_dispatch import dispatch
+        from s2clientprotocol import sc2api_pb2 as sc
+
+        stage(rpc, self.folder, obs, self.runtime is None)
+        if self.runtime is None:
+            self.runtime = self.stack.enter_context(
+                dispatch(self.binary, self.folder, self.caps)
+            )
+        tick = obs.game_loop
+        commands = self.runtime.plan(
+            tick, tags, [], intercept_banelings=self.intercept_banelings
+        )
+        if commands:
+            request = sc.Request.FromString(self.runtime.request_bytes)
+            reply = rpc(id=request.id, action=request.action)
+            self.runtime.acknowledge(reply)
+            if self.runtime.summary()["rejected"]:
+                raise RuntimeError(f"SC2 rejected a scheduled action at {tick}")
+            self.log.append([tick, commands])
+
+    def close(self):
+        self.stack.close()
+
+
 class Guards:
     def __init__(self, binary, folder, ranged_volley):
         self.ranged_volley = ranged_volley
@@ -38,14 +89,8 @@ class Guards:
         self.log = []
 
     def __call__(self, rpc, obs, tags):
-        from s2clientprotocol import sc2api_pb2 as sc
-
+        stage(rpc, self.folder, obs, self.proc is None)
         if self.proc is None:
-            for name, resp in (
-                ("data", rpc(data=sc.RequestData(unit_type_id=True, ability_id=True))),
-                ("info", rpc(game_info=sc.RequestGameInfo())),
-            ):
-                (self.folder / (name + ".pb")).write_bytes(resp.SerializeToString())
             self.proc = subprocess.Popen(
                 [self.binary, self.folder],
                 stdin=subprocess.PIPE,
@@ -53,8 +98,6 @@ class Guards:
                 text=True,
             )
         tick = obs.game_loop
-        response = sc.Response(observation=sc.ResponseObservation(observation=obs))
-        (self.folder / f"{tick}.pb").write_bytes(response.SerializeToString())
         print(
             json.dumps(
                 {

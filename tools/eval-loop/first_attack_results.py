@@ -99,8 +99,10 @@ def summarize(reports):
                     "model_sha256",
                     "data_sha256",
                     "guards_sha256",
+                    "dispatcher_sha256",
                 )
             ),
+            report["case"].get("caps"),
             sorted(report["trials"]),
         )
         if signature and signature != now:

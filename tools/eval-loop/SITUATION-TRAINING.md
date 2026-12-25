@@ -209,6 +209,29 @@ After a nearby unit dies, the last enemy sighting can outlast vision of its tile
 
 For full scheduler checks add `--intercept-banelings` to the experimental matchplay guest only. Compare both guests from the same binary against the same opponent. Check the first accepted commands in each captured game. Report differences in release positions and visible enemy counts even when the arena seed, upgrades and starting forces agree. A drill with all passengers loaded and no accepted inputs gives no targeting evidence.
 
+### Does movement still help under a command budget?
+
+Build `dispatch` in a separate target directory for each source tree. Save a copy of the executable with the results. An adapter built in a shared directory across copied crates can reuse stale dependencies. Check the binary hashes before starting. The following commands use the model, weapon data and host paths from the first attack experiment.
+
+```bash
+mkdir -p "$out/scheduled"
+CARGO_TARGET_DIR="$out/build" cargo +nightly-2026-08-15 build --offline --locked --release --manifest-path crates/mothman/Cargo.toml --target x86_64-unknown-linux-musl --bin dispatch
+cp "$out/build/x86_64-unknown-linux-musl/release/dispatch" "$out/dispatch"
+python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" "$out/scheduled/three.json" --matchup TvZ --rear-count 3 --depth 1.5 --seed 6942 --press --dispatcher "$out/dispatch" --caps 540 260 900 --intercept-banelings
+python3 -B tools/eval-loop/first_attack_results.py "$out/scheduled/"*.json
+```
+
+This mode runs the normal Hold directive and experimental interception under the Rust runtime from the first observation. The frozen neural prediction is for comparison only. The runtime receives the actual SC2 acknowledgements. Caps are APM, effective actions per minute and the five-second burst allowance expressed as a per-minute rate. Both controllers start with an empty budget history. They have no competing macro tasks. The script refuses scripted opening arms in this mode.
+
+For mixed forces set `arena` to one captured Acropolis duel against Zerg, with the full starting forces unloaded and visible. Choose an attack point in the defender's rear. The example is for the central Medivac formation. Use `--offset DX DY` to move the enemy line. Add `--after PATH` to test another dispatcher with interception enabled.
+
+```bash
+python3 -B tools/eval-loop/scheduled_formation.py "$home" "$arena" "$out/dispatch" "$out/formation.json" --press 72 88 --caps 540 260 900
+```
+
+The restart copies requested unit types and positions. SC2 resolves collisions and assigns fresh health, facing, cooldowns and orders. Upgrades are absent. A scripted opponent repeats an attack toward the specified point while grounded defenders remain. Each trial uses a fresh runtime, and each set repeats in reverse. The runner checks the observed starting state including tags, positions, facing, cooldowns and orders. It rejects differing repeats. Keep the recorded full-bot results separate. A matching seed or list of positions alone does not verify equivalent shots. Inspect the first changed command and check actual passenger counts before attributing an outcome to transport use.
+
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.

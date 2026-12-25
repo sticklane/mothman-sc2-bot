@@ -14,7 +14,7 @@ from play_review import save
 from target_advisor import predict, recommend
 from target_context import catalog, example, reach
 from volley_choice import frame, measure
-from volley_controller import Guards
+from volley_controller import Guards, ScheduledGuards
 from worker_choice import observe, send, start, xy
 
 # Actor, group size, opposing front and rear lines.
@@ -299,7 +299,12 @@ def run(rpc, args, names, weapons, model, folder):
             else ("native", "intercept")
         )
     for arm in (*arms, *reversed(arms)):
-        guard = Guards(args.guards.resolve(), folder, False) if args.guards else None
+        if getattr(args, "dispatcher", None):
+            guard = ScheduledGuards(args.dispatcher.resolve(), folder, args.caps)
+        else:
+            guard = (
+                Guards(args.guards.resolve(), folder, False) if args.guards else None
+            )
         if arm == "intercept":
             guard.intercept_banelings = True
         try:
@@ -362,6 +367,12 @@ def main():
         help="repeat opposing attack every observation after the opening",
     )
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dispatcher",
+        type=Path,
+        help="compare Rust controllers with scheduling and real receipts",
+    )
+    p.add_argument("--caps", type=float, nargs=3, metavar=("APM", "EPM", "BURST"))
     mode.add_argument("--guards", type=Path, help="measure transfer to Rust Hold micro")
     mode.add_argument(
         "--variants",
@@ -384,8 +395,21 @@ def main():
         help="compare Rust controllers from release, adding both scripted openings with --compare-types",
     )
     args = p.parse_args()
-    if args.intercept_banelings and (not args.guards or args.adaptive):
-        p.error("--intercept-banelings requires --guards without --adaptive")
+    if args.dispatcher:
+        if not args.caps or not all(
+            math.isfinite(cap) and cap > 0 for cap in args.caps
+        ):
+            p.error("--dispatcher needs three positive finite --caps")
+        if not args.intercept_banelings:
+            p.error("--dispatcher requires --intercept-banelings")
+    elif args.caps:
+        p.error("--caps requires --dispatcher")
+    if args.intercept_banelings and (
+        not (args.guards or args.dispatcher) or args.adaptive
+    ):
+        p.error(
+            "--intercept-banelings requires --guards or --dispatcher without --adaptive"
+        )
     if args.compare_types and (not args.guards or args.adaptive):
         p.error("--compare-types requires --guards without --adaptive")
     if args.press and args.retreat:
@@ -425,6 +449,9 @@ def main():
                 "data_sha256": data_hash,
                 "trials": trials,
                 "reset": RESET,
+                "dispatcher_sha256": sha256(args.dispatcher)
+                if args.dispatcher
+                else None,
                 "guards_sha256": sha256(args.guards) if args.guards else None,
                 "case": {
                     k: v for k, v in vars(args).items() if not isinstance(v, Path)

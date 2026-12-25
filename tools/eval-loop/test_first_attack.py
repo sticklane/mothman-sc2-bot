@@ -107,6 +107,12 @@ class FirstAttackTest(unittest.TestCase):
         with patch("first_attack_results.verify", return_value="same"):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 summarize([report, report])
+            with self.assertRaisesRegex(ValueError, "policies"):
+                summarize([report, dict(report, dispatcher_sha256="changed")])
+            with self.assertRaisesRegex(ValueError, "policies"):
+                summarize(
+                    [report, dict(report, case=dict(report["case"], caps=[10, 10, 10]))]
+                )
             rows = summarize(
                 [report, dict(report, case=dict(report["case"], press=True))]
             )

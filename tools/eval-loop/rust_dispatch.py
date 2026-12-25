@@ -160,7 +160,7 @@ class _Dispatch:
             raise TypeError("Rust dispatcher reply must be an object")
         return reply
 
-    def plan(self, tick, tags, orders):
+    def plan(self, tick, tags, orders, *, intercept_banelings=False):
         if self.pending:
             raise RuntimeError("previous Rust dispatch is awaiting its SC2 acknowledgement")
         if not _integer(tick, 0, 2**32 - 1):
@@ -168,7 +168,12 @@ class _Dispatch:
         tags = _tags(tags)
         orders = list(orders)
         allowed = _authorized(orders, set(tags))
-        reply = self._exchange({"tick": tick, "tags": tags, "orders": orders})
+        message = {"tick": tick, "tags": tags, "orders": orders}
+        if intercept_banelings:
+            message["intercept_banelings"] = True
+        reply = self._exchange(message)
+        if reply.get("intercept_banelings", False) is not intercept_banelings:
+            raise RuntimeError("dispatcher did not confirm the requested policy")
         count, values = reply.get("count"), reply.get("request")
         if not _integer(count, 0, 2**32 - 1) or not isinstance(values, list) or any(
             not _integer(byte, 0, 255) for byte in values

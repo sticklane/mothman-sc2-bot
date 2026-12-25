@@ -2,6 +2,7 @@
 
 use mothman::actions::{Target, encode_request};
 use mothman::arbitration::Intent;
+use mothman::defense::Directive;
 use mothman::runtime::{FrameInput, Group, Runtime};
 use mothman::scheduler::{Candidate, Caps};
 use mothman::world::{MapInfo, UnitData, World};
@@ -18,6 +19,8 @@ struct Step {
     tick: u32,
     tags: Vec<u64>,
     orders: Vec<External>,
+    #[serde(default)]
+    intercept_banelings: bool,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +115,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
     let mut out = io::stdout().lock();
     while let Some(line) = lines.next().transpose()? {
-        let Step { tick, tags, orders } = serde_json::from_str(&line)?;
+        let Step {
+            tick,
+            tags,
+            orders,
+            intercept_banelings,
+        } = serde_json::from_str(&line)?;
         let world = World::decode(&fs::read(dir.join(format!("{tick}.pb")))?, 0)?;
         if world.tick != tick {
             return Err(format!("expected SC2 loop {tick}, got {}", world.tick).into());
@@ -126,7 +134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .into_iter()
             .map(External::candidate)
             .collect::<Result<Vec<_>, _>>()?;
-        let batch = runtime.step(FrameInput {
+        let input = FrameInput {
             world: &world,
             data: &data,
             map: &map,
@@ -134,14 +142,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             external: &external,
             camera: None,
             request_id: tick,
-        })?;
+        };
+        let batch = if intercept_banelings {
+            runtime.step_with_directives(input, &[(1, Directive::InterceptBanelings)])?
+        } else {
+            runtime.step(input)?
+        };
         let count = batch.actions().len();
         let request = if count == 0 {
             Vec::new()
         } else {
             encode_request(batch.actions(), Some(tick))?
         };
-        emit(&mut out, json!({ "request": request, "count": count }))?;
+        let mut reply = json!({ "request": request, "count": count });
+        if intercept_banelings {
+            reply["intercept_banelings"] = json!(true);
+        }
+        emit(&mut out, reply)?;
         if count > 0 {
             let line = lines
                 .next()
