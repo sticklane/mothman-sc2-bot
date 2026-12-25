@@ -148,6 +148,7 @@ impl GasMining {
     pub(super) fn propose(
         &mut self,
         world: &World,
+        data: &crate::world::UnitData,
         race: WorkerRace,
         excluded: &mut HashSet<u64>,
     ) -> Vec<(u64, u64)> {
@@ -208,7 +209,10 @@ impl GasMining {
             };
             for (&field, extractor) in &fields {
                 let distance = f64::from((unit.x - extractor.x).hypot(unit.y - extractor.y));
-                if distance <= LOCAL_WORKER_RADIUS && loads[&field] < GAS_WORKERS {
+                if distance <= LOCAL_WORKER_RADIUS
+                    && loads[&field] < GAS_WORKERS
+                    && !super::exposed(world, data, unit, extractor)
+                {
                     options.push((transfer, distance, tag, field));
                 }
             }

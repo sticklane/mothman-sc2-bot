@@ -42,8 +42,36 @@ CASES = {
 }
 
 
-def trial(arena, binary, folder, seed):
-    level, race, opponent, rush, tick, groups = CASES[seed]
+# One destination receives miners as the second wave reaches it.
+# Vary the timing without changing the map, start or scripted force.
+TWO_BASES = [(105, 24, -64, -7), (105, 10, -19, 35)]
+TRANSFERS = {
+    "both": (5229448, 10752, TWO_BASES),
+    "early": (5229448, 10592, TWO_BASES),
+    "late": (5229448, 10912, TWO_BASES),
+    "incoming": (5229448, 10752, TWO_BASES[1:]),
+    "single": (5229448, 10752, [(105, 32, -64, -7)]),
+    "roaches": (5229448, 10752, [(110, 4, -19, 35)]),
+    "stalkers": (5230276, 10944, [(74, 10, -38, -48)]),
+    "mixed": (5230276, 10944, [(74, 6, -38, -48), (73, 4, 7, -27)]),
+}
+TRANSFER_STARTS = {
+    5229448: ("PylonAIE_v4", "Zerg"),
+    5230276: ("LeyLinesAIE_v3", "Protoss"),
+}
+
+
+def trial(arena, binary, folder, seed, *, transfer=None):
+    if transfer is None:
+        level, race, opponent, rush, tick, groups = CASES[seed]
+        limit, start = 14784, 2600
+    else:
+        expected, tick, groups = TRANSFERS[transfer]
+        if seed != expected:
+            raise ValueError("Wrong start for transfer drill")
+        level, opponent = TRANSFER_STARTS[seed]
+        race, rush, limit, start = "Terran", False, 13440, 8200
+        folder = folder / transfer
     waves = [
         {"tick": tick, "kind": kind, "count": n, "dx": x, "dy": y, "ally": False}
         for kind, n, x, y in groups
@@ -62,7 +90,7 @@ def trial(arena, binary, folder, seed):
             [540, 260, 900],
             opponent,
             3,
-            14784,
+            limit,
             timeout=250,
             gas=True,
             expand=True,
@@ -70,7 +98,7 @@ def trial(arena, binary, folder, seed):
             support_tech=race != "Zerg",
             wait_for_support=not rush,
             waves=waves,
-            study_from=2600,
+            study_from=start,
             replay=path.with_suffix(".SC2Replay"),
         )
         path.write_text(json.dumps(m))
@@ -81,7 +109,7 @@ def trial(arena, binary, folder, seed):
         or m["race"] != race
         or m["opponent"] != opponent
         or m["siege"]["waves"] != waves
-        or m["loop_limit"] != 14784
+        or m["loop_limit"] != limit
         or m["difficulty"] != 3
         or not m["gas"]
         or not m["expand"]
@@ -89,7 +117,7 @@ def trial(arena, binary, folder, seed):
         or bool(m.get("rush_goal")) != rush
         or ("support_tech" in m) != (race != "Zerg")
         or bool(m.get("wait_for_support")) == rush
-        or m["study"]["start"] != 2600
+        or m["study"]["start"] != start
     ):
         raise ValueError(f"Stale settings in {path}")
     return m
@@ -159,7 +187,10 @@ def compare(before, after):
 
     def result(m, g, stats):
         lost = score([k for k in g["kills"] if k[0] <= t1], m["player_id"])
+        since = score([k for k in g["kills"] if attack <= k[0] <= t1], m["player_id"])
         return {
+            "workers_lost_since_wave": since["worker_losses"],
+            "structures_lost_since_wave": since["structures"],
             "spending": spending([stats[t] for t in shared]),
             "before": stats[t0],
             "after": stats[t1],
@@ -186,14 +217,30 @@ def main():
     for name in ("baseline", "candidate", "output"):
         p.add_argument(name, type=Path)
     p.add_argument("--arena", type=Path, default=Path.home() / "sc2-local-arena")
-    p.add_argument("--seed", type=int, choices=CASES)
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--seed", type=int, choices=CASES)
+    which.add_argument(
+        "--transfer",
+        choices=[*TRANSFERS, "all"],
+        help="Run a mining transfer drill or the whole transfer suite",
+    )
     args = p.parse_args()
-    for seed in [args.seed] if args.seed else CASES:
+    if args.transfer:
+        names = TRANSFERS if args.transfer == "all" else [args.transfer]
+        jobs = [(TRANSFERS[n][0], n) for n in names]
+    else:
+        jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
+    for seed, transfer in jobs:
         a, b = [
-            trial(args.arena, getattr(args, k), args.output / k, seed)
+            trial(
+                args.arena, getattr(args, k), args.output / k, seed, transfer=transfer
+            )
             for k in ("baseline", "candidate")
         ]
-        print(json.dumps(compare(a, b)), flush=True)
+        result = compare(a, b)
+        if transfer:
+            result["transfer"] = transfer
+        print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

@@ -669,12 +669,17 @@ pub fn play(
             mining.recover(&world, before, &data, &slots, &mut external);
         }
         if expand {
-            mining.propose_expansion(&world, race, &slots, &mut external, |tag, point| {
-                Ok(game.path_distances(tag, &[point])?[0])
-            })?;
+            mining.propose_expansion(
+                &world,
+                &data,
+                race,
+                &slots,
+                &mut external,
+                |tag, point| Ok(game.path_distances(tag, &[point])?[0]),
+            )?;
         }
         if macro_gas {
-            mining.propose_with_gas(&world, race, &slots, &mut external);
+            mining.propose_with_gas(&world, &data, race, &slots, &mut external);
         } else {
             mining.propose(&world, race, &slots, &mut external);
         }

@@ -4828,6 +4828,15 @@ its seed and wave locations. Saved reports are reused only after checking
 the binaries, maps, settings and replay hashes. An early end before the
 injection or a missing common sample fails the comparison.
 
+Use --transfer both for the simultaneous Zergling raid during an SCV
+transfer. Use --transfer all for eight variants including earlier and
+later waves, single locations, Roaches, Stalkers and mixed Protoss units.
+The starting positions come from seeds 5229448 and 5230276. Each game
+runs for up to ten minutes. Compare worker and structure losses since
+the scripted wave through the last common tracker sample. Check the first
+changed order. If it precedes the wave, inspect ordinary enemy pressure
+and repeat without the injection before interpreting the difference.
+
 Read the bank, army investment and worker count just before the attack and
 at the last common tracker sample. Worker deaths include all losses through
 that sample. Peak gas assignments and game results cover each full run.

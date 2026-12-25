@@ -4,7 +4,7 @@ use crate::{
     arbitration::Intent,
     economy::{ProductionSlot, WorkerRace, idle_mining_orders},
     scheduler::{Batch, Candidate},
-    world::World,
+    world::{Unit, UnitData, World},
 };
 use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU32};
@@ -30,6 +30,17 @@ pub struct Mining {
     gas: Option<gas::GasMining>,
     #[serde(skip)]
     expansion: expansion::Expansion,
+}
+
+// A visible ground threat near either end of the job can catch a miner
+// on the return trip. Ignore harmless spotters and hallucinations.
+fn exposed(world: &World, data: &UnitData, from: &Unit, to: &Unit) -> bool {
+    world.enemies.values().any(|e| {
+        crate::perception::ground_reach(world, data, e).is_some()
+            && [from, to].iter().any(|end| {
+                f64::from((e.x - end.x).hypot(e.y - end.y)) <= crate::perception::MINERAL_RADIUS
+            })
+    })
 }
 
 impl Mining {
@@ -90,6 +101,7 @@ impl Mining {
     pub fn propose_with_gas(
         &mut self,
         world: &World,
+        data: &UnitData,
         race: WorkerRace,
         reserved: &[ProductionSlot],
         orders: &mut Vec<Candidate>,
@@ -100,7 +112,7 @@ impl Mining {
         let mut excluded = self.excluded(reserved, orders);
         self.observe_gas(world, race);
         if let Some(state) = &mut self.gas {
-            for (worker, target) in state.propose(world, race, &mut excluded) {
+            for (worker, target) in state.propose(world, data, race, &mut excluded) {
                 orders.push(Candidate {
                     source: MINING,
                     intent: Intent::Routine,
@@ -118,6 +130,7 @@ impl Mining {
     pub fn propose_expansion(
         &mut self,
         world: &World,
+        data: &UnitData,
         race: WorkerRace,
         reserved: &[ProductionSlot],
         orders: &mut Vec<Candidate>,
@@ -126,17 +139,24 @@ impl Mining {
         if world.tick == 0 {
             return Ok(());
         }
-        let excluded = self.transfer_exclusions(world, reserved, orders);
-        if let Some((worker, patch)) = self.expansion.transfer(world, race, &excluded, path)? {
+        let mut excluded = self.transfer_exclusions(world, reserved, orders);
+        let mut propose = |worker, patch, intent| {
             orders.push(Candidate {
                 source: EXPANSION_MINING,
-                intent: Intent::Routine,
+                intent,
                 ability: gas::GATHER,
                 tags: vec![worker],
                 target: Target::Unit(patch),
                 value: 1,
                 events: NonZeroU32::MIN,
             });
+        };
+        for (worker, patch) in self.expansion.divert(world, data, race, &excluded) {
+            excluded.insert(worker);
+            propose(worker, patch, Intent::Escape);
+        }
+        if let Some((worker, patch)) = self.expansion.transfer(world, race, &excluded, path)? {
+            propose(worker, patch, Intent::Routine);
         }
         Ok(())
     }
@@ -316,6 +336,40 @@ mod gas_tests {
     }
 
     #[test]
+    fn suspend_new_gas_assignments_when_either_end_is_exposed() {
+        let mut world = fixture();
+        let mut state = gas::GasMining::default();
+        let mut data = UnitData::default();
+        let race = WorkerRace::Zerg;
+        data.units.insert(
+            105,
+            crate::world::UnitType {
+                ground_range: 1.,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(1, worker(1, 12., Some(40)));
+        world.allies.insert(2, worker(2, 5., Some(21)));
+        for x in [-4., 21.] {
+            world.enemies.insert(99, unit(99, 105, x));
+            world.tick += 4;
+            state.observe(&world, race);
+            assert!(
+                state
+                    .propose(&world, &data, race, &mut HashSet::new())
+                    .is_empty()
+            );
+        }
+        world.enemies.clear();
+        world.tick += 4;
+        state.observe(&world, race);
+        assert_eq!(
+            state.propose(&world, &data, race, &mut HashSet::new()),
+            [(1, 21)]
+        );
+    }
+
+    #[test]
     fn resume_only_confirmed_idle_gas_carriers_once() {
         let race = WorkerRace::Zerg;
         let mut w = fixture();
@@ -328,20 +382,39 @@ mod gas_tests {
         u.orders[0].target = 30;
         w.tick += 4;
         state.observe(&w, race);
-        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+        assert!(
+            state
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .is_empty()
+        );
         w.allies.get_mut(&1).unwrap().orders.clear();
         w.tick += 4;
         state.observe(&w, race);
-        assert!(state.propose(&w, race, &mut HashSet::from([1])).is_empty());
-        assert_eq!(state.propose(&w, race, &mut HashSet::new()), [(1, 21)]);
+        assert!(
+            state
+                .propose(&w, &UnitData::default(), race, &mut HashSet::from([1]))
+                .is_empty()
+        );
+        assert_eq!(
+            state.propose(&w, &UnitData::default(), race, &mut HashSet::new()),
+            [(1, 21)]
+        );
         state.record(w.tick, 1, 21);
         w.tick += 4;
         state.observe(&w, race);
-        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+        assert!(
+            state
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .is_empty()
+        );
         w.dead_units.push(21);
         w.tick += 8;
         state.observe(&w, race);
-        assert!(state.propose(&w, race, &mut HashSet::new()).is_empty());
+        assert!(
+            state
+                .propose(&w, &UnitData::default(), race, &mut HashSet::new())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -364,7 +437,7 @@ mod gas_tests {
                 world.allies.insert(1, scv);
             }
             let mut orders = vec![];
-            mining.propose_with_gas(&world, race, &[], &mut orders);
+            mining.propose_with_gas(&world, &UnitData::default(), race, &[], &mut orders);
             assert_eq!(
                 orders
                     .iter()
@@ -411,7 +484,12 @@ mod gas_tests {
         );
         let mut excluded = HashSet::new();
         assert_eq!(
-            state.propose(&world, WorkerRace::Zerg, &mut excluded),
+            state.propose(
+                &world,
+                &UnitData::default(),
+                WorkerRace::Zerg,
+                &mut excluded
+            ),
             [(3, 21)]
         );
         assert!(excluded.contains(&2));
@@ -422,7 +500,12 @@ mod gas_tests {
         world.allies.get_mut(&21).unwrap().vespene_contents = 0;
         assert!(
             state
-                .propose(&world, WorkerRace::Zerg, &mut HashSet::new())
+                .propose(
+                    &world,
+                    &UnitData::default(),
+                    WorkerRace::Zerg,
+                    &mut HashSet::new()
+                )
                 .is_empty()
         );
     }
@@ -462,7 +545,13 @@ mod gas_tests {
             value: 1,
             events: NonZeroU32::MIN,
         }];
-        mining.propose_with_gas(&world, WorkerRace::Zerg, &reserved, &mut orders);
+        mining.propose_with_gas(
+            &world,
+            &UnitData::default(),
+            WorkerRace::Zerg,
+            &reserved,
+            &mut orders,
+        );
         let candidates: Vec<_> = orders
             .iter()
             .filter(|o| o.source == MINING)

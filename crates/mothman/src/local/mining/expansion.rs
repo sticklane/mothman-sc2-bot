@@ -3,7 +3,7 @@
 use crate::{
     economy::WorkerRace,
     perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS},
-    world::{Unit, World},
+    world::{Unit, UnitData, World},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +28,8 @@ pub struct BaseOccupancy {
 
 #[derive(Default)]
 pub(super) struct Expansion {
+    // Acknowledged inter-base orders, retained only during the trip.
+    travelling: BTreeMap<u64, u64>,
     pending: HashMap<u64, (u32, u64)>,
     tick: Option<u32>,
     proposed_tick: Option<u32>,
@@ -52,6 +54,7 @@ struct Census<'a> {
 
 impl Expansion {
     pub(super) fn record(&mut self, tick: u32, worker: u64, patch: u64) {
+        self.travelling.insert(worker, patch);
         self.pending.insert(worker, (tick, patch));
     }
 
@@ -149,6 +152,73 @@ impl Expansion {
             jobs,
             occupancy,
         }
+    }
+
+    // Only an unbroken expansion gather is ours to redirect.
+    pub(super) fn divert(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        race: WorkerRace,
+        excluded: &HashSet<u64>,
+    ) -> Vec<(u64, u64)> {
+        if self.tick.is_some_and(|t| world.tick < t) {
+            self.travelling.clear();
+        }
+        self.travelling.retain(|tag, target| {
+            let Some(w) = world.allies.get(tag) else {
+                return false;
+            };
+            let [order] = w.orders.as_slice() else {
+                return false;
+            };
+            ready(w, *tag)
+                && w.kind == worker_kind(race)
+                && !w.lifted()
+                && !carrying(w)
+                && !world.dead_units.contains(tag)
+                && is_gather(order.ability)
+                && order.target == *target
+                && world.neutral.get(target).is_some_and(|p| {
+                    p.mineral_contents > 0 && distance2(w, p) > MINERAL_RADIUS.powi(2)
+                })
+        });
+        if self.travelling.is_empty() || world.enemies.is_empty() {
+            return vec![];
+        }
+        let census = self.census(world, race);
+        let mut out = Vec::new();
+        for (&tag, patch) in &self.travelling {
+            if excluded.contains(&tag) {
+                continue;
+            }
+            let Some(&(job, idx)) = census.patches.get(patch) else {
+                continue;
+            };
+            let worker = &world.allies[&tag];
+            let hall = census.bases[idx];
+            if !super::exposed(world, data, hall, job) {
+                continue;
+            }
+            // A safe oversaturated line is preferable to an open job under fire.
+            let best = census
+                .patches
+                .values()
+                .filter(|&&(p, i)| {
+                    i != idx
+                        && safe_route(world, worker, p)
+                        && safe_route(world, worker, census.bases[i])
+                })
+                .min_by(|(a, _), (b, _)| {
+                    distance2(worker, a)
+                        .total_cmp(&distance2(worker, b))
+                        .then(a.tag.cmp(&b.tag))
+                });
+            if let Some((p, _)) = best {
+                out.push((tag, p.tag));
+            }
+        }
+        out
     }
 
     pub(super) fn transfer(
@@ -467,6 +537,77 @@ mod tests {
     }
 
     #[test]
+    fn divert_only_acknowledged_transfers_to_a_safe_line() {
+        let mut world = fixture();
+        let mut state = Expansion::default();
+        let mut data = UnitData::default();
+        let race = WorkerRace::Zerg;
+        let none = HashSet::new();
+        world.allies.get_mut(&1).unwrap().orders[0].target = 11;
+        world.enemies.insert(99, unit(99, 105, 31., 5.));
+        data.units.insert(
+            105,
+            crate::world::UnitType {
+                ground_range: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(state.divert(&world, &data, race, &none).is_empty());
+        state.record(world.tick, 1, 11);
+        world.tick += 8;
+        assert!(
+            state
+                .divert(&world, &UnitData::default(), race, &none)
+                .is_empty()
+        );
+        world.enemies.get_mut(&99).unwrap().hallucination = true;
+        assert!(state.divert(&world, &data, race, &none).is_empty());
+        world.enemies.get_mut(&99).unwrap().hallucination = false;
+        assert!(
+            state
+                .divert(&world, &data, race, &HashSet::from([1]))
+                .is_empty()
+        );
+        world.enemies.insert(98, unit(98, 105, 5., 5.));
+        assert!(state.divert(&world, &data, race, &none).is_empty());
+        world.enemies.remove(&98);
+        assert_eq!(state.divert(&world, &data, race, &none), [(1, 10)]);
+        world.allies.remove(&100);
+        assert!(state.divert(&world, &data, race, &none).is_empty());
+    }
+
+    #[test]
+    fn arrival_or_superseding_orders_end_transfer_ownership() {
+        for reason in ["arrival", "other target", "queued", "move", "carrying"] {
+            let mut world = fixture();
+            let mut state = Expansion::default();
+            state.record(world.tick, 1, 11);
+            world.tick += 8;
+            let w = world.allies.get_mut(&1).unwrap();
+            w.orders[0].target = 11;
+            match reason {
+                "arrival" => w.x = 30.,
+                "other target" => w.orders[0].target = 10,
+                "queued" => w.orders.push(Order {
+                    ability: 3666,
+                    target: 10,
+                    point: None,
+                }),
+                "move" => w.orders[0].ability = 16,
+                "carrying" => w.buffs.push(271),
+                _ => unreachable!(),
+            }
+            state.divert(
+                &world,
+                &UnitData::default(),
+                WorkerRace::Zerg,
+                &HashSet::new(),
+            );
+            assert!(state.travelling.is_empty(), "{reason}");
+        }
+    }
+
+    #[test]
     fn idle_worker_goes_first_and_accepted_transfers_fill_natural_capacity() {
         let mut world = fixture();
         let mut mining = Mining::default();
@@ -474,6 +615,7 @@ mod tests {
         mining
             .propose_expansion(
                 &world,
+                &UnitData::default(),
                 WorkerRace::Zerg,
                 &[],
                 &mut orders,
@@ -509,6 +651,7 @@ mod tests {
         mining
             .propose_expansion(
                 &world,
+                &UnitData::default(),
                 WorkerRace::Zerg,
                 &[],
                 &mut orders,
@@ -525,6 +668,7 @@ mod tests {
         mining
             .propose_expansion(
                 &world,
+                &UnitData::default(),
                 WorkerRace::Zerg,
                 &[],
                 &mut orders,

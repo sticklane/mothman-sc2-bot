@@ -46,6 +46,24 @@ class GasPressure(unittest.TestCase):
             ),
         ):
             result = compare(a, b)
+            self.assertEqual(result["candidate"]["workers_lost_since_wave"], 0)
+            self.assertFalse(result["candidate"]["structures_lost_since_wave"])
+            game["kills"].extend(
+                [
+                    [240, 1, "Drone", 1, 1, "Marine", False],
+                    [440, 1, "Drone", 1, 1, "Marine", False],
+                ]
+            )
+        with (
+            patch("gas_pressure.replay", return_value=game),
+            patch(
+                "gas_pressure.tracker",
+                return_value={160: sample(100), 480: sample(110)},
+            ),
+        ):
+            clipped = compare(a, b)["candidate"]
+            self.assertEqual(clipped["workers_lost_since_wave"], 1)
+            self.assertEqual(clipped["workers_lost_through_sample"], 2)
         self.assertEqual(result["ticks"], [160, 480])
         self.assertEqual(result["candidate"]["after"], sample(115))
         self.assertEqual(
