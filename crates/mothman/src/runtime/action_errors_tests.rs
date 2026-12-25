@@ -745,9 +745,13 @@ fn failed_placement_can_be_read_before_planning_without_clearing_live_orders() {
     assert!(rt.failed_site(&later, &error).is_none());
     let mut sites = crate::world::PlacementFailures::default();
     assert!(sites.record_deferred(8, order.ability, (20.5, 30.5), error.result.unwrap()));
-    let mut choices = vec![(20.5, 30.5), (24.5, 34.5), (25.5, 30.5), (20.5, 35.5)];
-    sites.exclude_overlapping(1152, &mut choices, 5.);
-    assert_eq!(choices, [(25.5, 30.5), (20.5, 35.5)]);
+    let choices = [(20.5, 30.5), (24.5, 34.5), (25.5, 30.5), (20.5, 35.5)];
+    let mut legal = [true; 4];
+    sites.filter_placements(1152, &choices, &mut legal, 5.);
+    assert_eq!(legal, [false, false, true, true]);
+    let mut visible = [false, true, true, false];
+    sites.filter_placements(1152, &choices, &mut visible, 5.);
+    assert_eq!(visible, [false, true, true, false]);
 }
 
 #[test]

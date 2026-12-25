@@ -114,6 +114,16 @@ struct FailedSite {
     delayed: bool,
 }
 
+/// Apply a recent refusal from this ability to a candidate build center.
+pub fn reject_placement(
+    delayed: bool,
+    center_allowed: bool,
+    same_center: bool,
+    overlaps: bool,
+) -> bool {
+    same_center || (delayed && center_allowed && overlaps)
+}
+
 impl PlacementFailures {
     pub fn advance(&mut self, tick: u32) {
         // A moving blocker can clear. Retry after ten game seconds.
@@ -168,19 +178,39 @@ impl PlacementFailures {
     }
 
     pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
-        self.exclude_overlapping(ability, sites, 0.);
+        sites.retain(|p| !self.0.iter().any(|s| s.ability == ability && s.point == *p));
     }
 
-    pub fn exclude_overlapping(&self, ability: u32, sites: &mut Vec<(f32, f32)>, width: f32) {
-        if !self.0.is_empty() {
-            sites.retain(|&(x, y)| {
-                !self.0.iter().any(|site| {
-                    let (u, v) = site.point;
-                    site.ability == ability
-                        && ((x, y) == (u, v)
-                            || (site.delayed && (x - u).abs() < width && (y - v).abs() < width))
-                })
-            });
+    /// A refusal at arrival can contradict a fresh placement query. Only in
+    /// that case is an overlapping "legal" footprint also unreliable. If
+    /// the query sees the obstacle, keep its legal alternatives on this line.
+    pub fn filter_placements(
+        &self,
+        ability: u32,
+        points: &[(f32, f32)],
+        legal: &mut [bool],
+        width: f32,
+    ) {
+        // Snapshot query answers before applying any refusal. A second
+        // conflicting footprint may overlap the first.
+        let failed: Vec<_> = self
+            .0
+            .iter()
+            .filter(|s| s.ability == ability)
+            .map(|site| {
+                let allowed = points
+                    .iter()
+                    .zip(legal.iter())
+                    .any(|(p, &ok)| ok && *p == site.point);
+                (site, allowed)
+            })
+            .collect();
+        for (site, allowed) in failed {
+            let (x, y) = site.point;
+            for (&(u, v), ok) in points.iter().zip(legal.iter_mut()) {
+                let overlaps = (x - u).abs() < width && (y - v).abs() < width;
+                *ok &= !reject_placement(site.delayed, allowed, (x, y) == (u, v), overlaps);
+            }
         }
     }
 }
@@ -839,12 +869,34 @@ mod tests {
         failures.advance(104);
         failures.exclude(319, &mut sites);
         assert_eq!(sites, original);
-        failures.exclude_overlapping(321, &mut sites, 5.);
-        assert_eq!(sites, [(9.5, 9.5)]);
+        let mut legal = [true, true];
+        failures.filter_placements(321, &sites, &mut legal, 5.);
+        assert_eq!(legal, [false, true]);
         failures.advance(324);
         let mut sites = original.clone();
         failures.exclude(321, &mut sites);
         assert_eq!(sites, original);
+    }
+
+    #[test]
+    fn deferred_placement_uses_original_answers_and_never_blacklists_a_path_error() {
+        let sites = [(0., 0.), (4., 0.), (8., 0.), (9., 0.)];
+        for order in [[0, 1], [1, 0]] {
+            let mut failures = PlacementFailures::default();
+            assert!(!failures.record_deferred(4, 321, sites[3], ActionResult(208)));
+            for i in order {
+                assert!(failures.record_deferred(4, 321, sites[i], ActionResult(44)));
+            }
+            let mut legal = [true; 4];
+            failures.filter_placements(319, &sites, &mut legal, 5.);
+            assert_eq!(legal, [true; 4]);
+            failures.filter_placements(321, &sites, &mut legal, 5.);
+            assert_eq!(legal, [false, false, false, true]);
+            failures.advance(228);
+            let mut refreshed = [true; 4];
+            failures.filter_placements(321, &sites, &mut refreshed, 5.);
+            assert_eq!(refreshed, [true; 4]);
+        }
     }
 
     #[test]

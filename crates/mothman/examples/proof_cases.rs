@@ -75,6 +75,16 @@ fn main() {
         println!("\nraidCase{i} : endRaid {lost} {killed} {defended} {finish} ≡ {result}");
         println!("unfolding endRaid\nraidCase{i} = refl");
     }
+    for i in 0..16 {
+        let (delayed, center_allowed, same_center, overlaps) =
+            (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result =
+            mothman::world::reject_placement(delayed, center_allowed, same_center, overlaps);
+        println!(
+            "\nplacementCase{i} : rejectPlacement {delayed} {center_allowed} {same_center} {overlaps} ≡ {result}"
+        );
+        println!("unfolding rejectPlacement\nplacementCase{i} = refl");
+    }
     use mothman::economy::{SupplyEvent as Event, SupplyPhase as Phase};
     let label = |phase| match phase {
         Phase::Planned => "planned",

@@ -261,6 +261,18 @@ withdrawAfterUnansweredLoss : endRaid true false true false ≡ true
 unfolding endRaid
 withdrawAfterUnansweredLoss = refl
 
+-- Inputs are delayed receipt, eligible remembered center, exact center, and overlap.
+rejectPlacement : Bool → Bool → Bool → Bool → Bool
+rejectPlacement delayed allowed true overlaps = true
+rejectPlacement false allowed false overlaps = false
+rejectPlacement true false false overlaps = false
+rejectPlacement true true false overlaps = overlaps
+
+rejectExactCenter : (delayed allowed overlaps : Bool) →
+  rejectPlacement delayed allowed true overlaps ≡ true
+unfolding rejectPlacement
+rejectExactCenter delayed allowed overlaps = refl
+
 -- Exposure is measured in quarter hits. These facts apply to the
 -- selection decision, conditional on the supplied measurements.
 

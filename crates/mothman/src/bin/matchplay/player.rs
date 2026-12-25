@@ -436,17 +436,34 @@ pub fn play(
                 .delayed_errors
                 .entry(format!("{:?}/{:?}", err.ability, err.result))
                 .or_default() += 1;
-            if avoid_blocked_sites
-                && let Some(order) = runtime.failed_site(&world, err)
-                && order.source == 1
-                && let Some(result) = err.result
-                && let Target::Point { x, y } = order.target
-                && sites.record_deferred(world.tick, order.ability, (x, y), result)
-                && stats.failed_sites.len() < 8
-            {
+            let expansion_error = data
+                .units
+                .get(&OpeningBuilding::expansion(race).kind())
+                .is_some_and(|hall| Some(u64::from(hall.ability)) == err.ability);
+            if !(expansion_error || avoid_blocked_sites) {
+                continue;
+            }
+            // A late error names the actor, not the build point. Never
+            // infer a site from a newer order or an ambiguous dispatch.
+            let failed = runtime
+                .failed_site(&world, err)
+                .filter(|order| order.source == 1);
+            let point = failed.and_then(|order| match order.target {
+                Target::Point { x, y } => Some((x, y)),
+                _ => None,
+            });
+            let recorded = match (failed, point, err.result) {
+                (Some(order), Some(p), Some(result)) => {
+                    sites.record_deferred(world.tick, order.ability, p, result)
+                }
+                _ => false,
+            };
+            if (recorded || expansion_error) && stats.failed_sites.len() < 8 {
                 stats.failed_sites.push(json!({
-                    "tick": world.tick, "last_sent":order.tick, "tag":err.unit_tag,
-                    "ability":order.ability, "point":[x,y], "code":result.0
+                    "tick": world.tick, "last_sent":failed.map(|o|o.tick), "tag":err.unit_tag,
+                    "ability":err.ability, "point":point, "code":err.result.map(|r|r.0),
+                    "worker":err.unit_tag.and_then(|tag|world.allies.get(&tag)).map(|u|[u.x,u.y]),
+                    "recorded":recorded,
                 }));
             }
         }
