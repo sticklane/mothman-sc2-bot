@@ -216,3 +216,24 @@ class ReloadTest(unittest.TestCase):
         (event,) = reload_events(frames, [], set(), {(0, 1, (4, 0))}, 4)
         self.assertEqual(event["evidence"], "incomplete")
         self.assertNotIn("displacement", event)
+
+    @patch("guard_focus.subprocess.run")
+    def test_changed_movement_and_queue_without_changed_attacks(self, run):
+        from guard_focus import proposal_changes, replay_actions
+
+        run.return_value.stdout = (
+            '[{"units":[1],"ability":16,"x":1,"y":3,"queued":false}]'
+        )
+        proposals = {}
+        attacks, moves = replay_actions(
+            Path("guards"), Path("wire"), {0: {1: None}}, proposals=proposals
+        )
+        self.assertFalse(attacks)
+        self.assertEqual(moves, {(0, 1, (1, 3))})
+        self.assertEqual(proposal_changes(proposals, proposals)["changed_frames"], 0)
+        queued = {0: [{**proposals[0][0], "queued": True}]}
+        self.assertEqual(
+            proposal_changes(proposals, queued), {"changed_frames": 1, "first_loop": 0}
+        )
+        with self.assertRaises(ValueError):
+            proposal_changes(proposals, {})

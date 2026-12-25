@@ -62,7 +62,7 @@ def load_capture(path, step):
     return wire, frames, attacks(row["p1_command_log"], roster)
 
 
-def replay_actions(binary, wire, frames):
+def replay_actions(binary, wire, frames, *, proposals=None):
     stream = "".join(
         json.dumps({"tick": t, "tags": sorted(group)}) + "\n"
         for t, group in frames.items()
@@ -77,7 +77,10 @@ def replay_actions(binary, wire, frames):
     assignments = set()
     moves = set()
     for tick, line in zip(frames, output.stdout.splitlines(), strict=True):
-        for cmd in json.loads(line):
+        commands = json.loads(line)
+        if proposals is not None:
+            proposals[tick] = commands
+        for cmd in commands:
             if not set(cmd["units"]) <= frames[tick].keys():
                 raise ValueError("order outside starting group")
             if cmd["ability"] in (23, 3674) and cmd["target"]:
@@ -334,6 +337,17 @@ def reload_events(frames, commands, before, after, step):
     return events
 
 
+def proposal_changes(before, after):
+    """Compare complete ordered batches, including point orders and queues."""
+    if before.keys() != after.keys():
+        raise ValueError("inconsistent observation loops")
+    changed = sorted(tick for tick in before if before[tick] != after[tick])
+    return {
+        "changed_frames": len(changed),
+        "first_loop": changed[0] if changed else None,
+    }
+
+
 def compare(frames, actual, base, trial):
     def describe(item):
         tick, tag, target = item
@@ -374,12 +388,14 @@ def main():
     for path in args.arenas:
         wire, frames, actual = load_capture(path, args.step)
         (row,) = json.loads(path.read_bytes())["scenarios"]
-        base, before = replay_actions(args.before, wire, frames)
-        trial, after = replay_actions(args.after, wire, frames)
+        original, candidate = {}, {}
+        base, before = replay_actions(args.before, wire, frames, proposals=original)
+        trial, after = replay_actions(args.after, wire, frames, proposals=candidate)
         print(
             json.dumps(
                 {
                     "arena": str(path),
+                    "proposals": proposal_changes(original, candidate),
                     **compare(frames, actual, base, trial),
                     "transitions": transitions(frames, actual, base, trial, args.step),
                     "reload_events": reload_events(
