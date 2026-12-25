@@ -72,6 +72,33 @@ In `evaluation.json`, `attack` combines direct and point attack probabilities ov
 
 For contact models, `contacts.json` compares direct orders among attacks with the same matchup, actor type, previous order, nearest enemy type and two-unit distance band. Only groups with at least five distinct pro training games appear. The nearest enemy may differ from the attack target. Unmatched attacks still count in the overall evaluation.
 
+### Does naming a target cause pursuit?
+
+Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.
+
+Use the local SC2 installation at build 75689. The fixture places two lines of four Roaches on Acropolis, lets both fire and sets one opponent's health. At loop 24 it compares leaving the original attack-move in place, attacking the target's position, explicitly targeting it with the closest shooter and targeting it with all four. The opponent either continues fighting or moves the target back for 32 loops before attacking again. The built-in AI can redirect the other units. The counterfire variant repeats the opposing attack every 16 loops from that point.
+
+```bash
+home="$HOME/sc2-local-arena/sc2-host"
+for lane in 0 1 2 3; do
+  for hp in 12 28 115; do
+    for retreat in 0 1; do
+      for counter in 0 1; do
+        extra=()
+        if [ "$retreat" = 1 ]; then extra+=(--retreat); fi
+        if [ "$counter" = 1 ]; then extra+=(--counterfire); fi
+        python3 -B tools/eval-loop/volley_choice.py "$home" \
+          "$out/lane$lane-hp$hp-r$retreat-c$counter.json" \
+          --lane "$lane" --hp "$hp" "${extra[@]}"
+      done
+    done
+  done
+done
+python3 -B tools/eval-loop/volley_results.py "$out"/lane*.json > "$out/summary.json"
+```
+
+Each run restarts the engine game for every alternative, then repeats the four branches in reverse order. The runner checks observed starting states, action receipts and reproducibility of the sampled combat frames. The scorer checks responses share the same starts. Count a starting position once, regardless of repeats. A shot is inferred from a rise in weapon cooldown between observations four loops apart. Net health is the sum of enemy health lost minus friendly health lost including regeneration. An unconfirmed disappearance excludes that case from all four health totals and earns no kill credit. Compare deaths and timing separately. These scripted orders isolate one choice. Test the controller on fresh formations before promoting a change.
+
 ### Can the model recognize danger at a working expansion?
 
 Use the frozen motion weights above. Build immutable copies of the Rust matchplay and raider binaries and point `control`, `candidate` and `raider` at those copies. Use a fresh output directory. Each case starts with seven SCVs ordered to gather at a natural and a separate forward force. The guest advances on the mining line. The attack angles, sizes and reinforcement timing are synthetic.

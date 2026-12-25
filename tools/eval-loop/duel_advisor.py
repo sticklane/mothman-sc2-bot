@@ -156,6 +156,89 @@ def spatial(model, context, goal, order, destination, outcome):
     return results
 
 
+def attack_log(log):
+    """Index accepted inputs, including commands older than the forecast window."""
+    result = defaultdict(list)
+    for tick, ability, code, tags, target, *rest in sorted(log, key=lambda row: row[0]):
+        if code == 1:
+            for tag in tags:
+                result[tag].append((tick, ability, target, bool(rest and rest[0])))
+    return result
+
+
+def attack_evidence(commands, at, actor, enemies, names):
+    """Retrospective only. An acquired target can be part of an attack-move."""
+    if actor is None:
+        return None
+    current = [c for c in commands if c[0] == at]
+    if len(current) != 1:
+        return None
+    _, ability, dest, queued = current[0]
+    if ability not in (1, 23, 3674):
+        return None
+    prior = next((c for c in reversed(commands) if c[0] < at), None)
+    order = actor.orders[0] if actor.orders else None
+    point = (actor.pos.x, actor.pos.y)
+    local = contact(
+        point,
+        actor.tag,
+        [],
+        [
+            (names[u.unit_type], (u.pos.x, u.pos.y))
+            for u in enemies.values()
+            if names.get(u.unit_type) in MOBILE
+        ],
+    )
+    target = enemies.get(dest) if isinstance(dest, int) else None
+    return {
+        "nearest": local[0],
+        "distance_band": local[1],
+        "cooldown": actor.weapon_cooldown,
+        "queued": queued,
+        "active_ability": order.ability_id if order else None,
+        "active_target": order.target_unit_tag if order else None,
+        "previous_input": prior,
+        "target": dest,
+        "target_type": names.get(target.unit_type) if target else None,
+        "target_health": target.health if target else None,
+        "target_distance": dist(point, (target.pos.x, target.pos.y))
+        if target
+        else None,
+    }
+
+
+def attack_summary(samples):
+    result = {}
+    for kind in ("target", "attack"):
+        orders = [s for s in samples if s["actual"] == kind]
+        checked = [(s, s["at_command"]) for s in orders if s.get("at_command")]
+        counts = {
+            "orders": len(orders),
+            "observed": len(checked),
+            "cooling": sum(c["cooldown"] > 0 for _, c in checked),
+            "same_contact_band": sum(
+                c["nearest"] is not None
+                and (c["nearest"], c["distance_band"]) == tuple(s["contact"][:2])
+                for s, c in checked
+            ),
+        }
+        if kind == "target":
+            counts["same_active_target"] = sum(
+                c["active_ability"] in (23, 3674) and c["active_target"] == c["target"]
+                for _, c in checked
+            )
+            counts["same_last_input"] = sum(
+                bool(prior := c["previous_input"])
+                and prior[1] in (1, 23, 3674)
+                and prior[2] == c["target"]
+                and not prior[3]
+                and not c["queued"]
+                for _, c in checked
+            )
+        result[kind] = counts
+    return result
+
+
 def sample(path, model, step):
     from s2clientprotocol import sc2api_pb2 as sc
 
@@ -190,6 +273,7 @@ def sample(path, model, step):
         }
 
     orders = history(row["p1_command_log"], visible)
+    inputs = attack_log(row["p1_command_log"])
     stride = ((90 + step - 1) // step) * step
     rows = []
     for tick in range(row["start_loop"], row["end_loop"] - 89, stride):
@@ -238,6 +322,11 @@ def sample(path, model, step):
                     "contact": local,
                     "previous": previous,
                     "actual": actual,
+                    "at_command": attack_evidence(
+                        inputs[tag], at, frames.get(at, {}).get(tag), visible(at), names
+                    )
+                    if actual in ("target", "attack")
+                    else None,
                     "at": at,
                     "forecast": prediction,
                     "prior_goal": goal,
@@ -296,6 +385,7 @@ def score(games):
         "samples": len(samples),
         "spatial": spatial_scores(samples),
         "known": len(known),
+        "attack_review": attack_summary(known),
         "scored": len(scored),
         "correct": sum(s["actual"] == s["forecast"]["predicted"] for s in scored),
         "baseline": sum(s["actual"] == s["forecast"]["baseline"] for s in scored),
