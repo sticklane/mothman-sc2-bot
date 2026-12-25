@@ -294,6 +294,66 @@ def tank_report(game, side, losses):
     }
 
 
+def first_contact(frames, losses, window=240):
+    """Trace the first reported Tank and accepted orders over a fixed window."""
+    first = None
+    assigned = {}
+    redirected = []
+    orders = Counter()
+    lowest = None
+    for frame in frames:
+        tick = frame["tick"]
+        if first is not None and tick > first + window:
+            break
+        units = {u[0]: u for u in frame.get("units", ())}
+        if first is None:
+            guns = [u for u in units.values() if u[1] and u[2] == 32 and u[5] > 0]
+            if not guns:
+                continue
+            gun = min(guns, key=lambda u: u[0])
+            first, target, initial = tick, gun[0], gun[5]
+            lowest = initial
+        if target in units:
+            lowest = min(lowest, units[target][5])
+        for cmd in frame["commands"]:
+            if cmd["code"] != 1 or cmd.get("queue"):
+                continue
+            victim = units.get(cmd.get("target"))
+            for tag in cmd["tags"]:
+                previous = assigned.pop(tag, None)
+                actor = units.get(tag)
+                if (
+                    not actor
+                    or actor[1]
+                    or actor[2] not in ARMY
+                    or cmd["ability"] not in (23, 3674)
+                    or not victim
+                    or not victim[1]
+                ):
+                    continue
+                orders[TYPES.get(victim[2], str(victim[2]))] += 1
+                if victim[0] == target:
+                    assigned[tag] = tick
+                elif previous is not None and target in units and units[target][5] > 0:
+                    redirected.append([tag, previous, tick, victim[2]])
+    if first is None:
+        return None
+    end = min(first + window, frames[-1]["tick"])
+    return {
+        "start": first,
+        "end": end,
+        "target": target,
+        "initial_health": initial,
+        "lowest_reported_health": lowest,
+        "unit_orders": dict(orders),
+        "retargets": redirected,
+        "army_deaths_to_tanks": sum(
+            first < r["tick"] <= end and r["killer"] == "SiegeTankSieged"
+            for r in losses
+        ),
+    }
+
+
 def march_restarts(frames):
     """Measure accepted attack, stop, same destination sequences per unit."""
     last = {}
@@ -452,6 +512,7 @@ def review(path, limit, hashes, *, front):
     }
     if front in ("zvt", "tvt", "reserve", "column", "magannatha"):
         row["tanks"] = tank_report(game, side, losses)
+        row["first_contact"] = first_contact(frames, losses)
         row["march_restarts"] = list(march_restarts(frames))
     if front in ("reserve", "ley"):
         row["cancelled_halls"] = list(cancelled_halls(frames))

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from duel_advisor import damage
-from map_orders import records
+from map_orders import HISTORY, order_history, records
 from motion_opening import observations
 from rally_drill import MEET, pull_point
 from risk_drills import features, ranking, separate
@@ -58,9 +58,10 @@ class SupportTest(unittest.TestCase):
             "positions": [(240, 3, 40, 10), (240, 4, 45, 10), (240, 5, 30, 10)],
         }
 
-        def sample(future):
+        def sample(future, history=False):
             orders = [
                 (232, 1, [5], "attack", None, (42, 10)),
+                (future, 1, [3], "hold", None, None),
                 (future, 1, [5], "move", None, (12, 10)),
             ]
             return next(
@@ -73,6 +74,7 @@ class SupportTest(unittest.TestCase):
                     with_motion=True,
                     spawn_only=True,
                     with_support=True,
+                    with_history=history,
                 )
             )[1]
 
@@ -83,6 +85,10 @@ class SupportTest(unittest.TestCase):
             [("roach", (45, 10))],
             previous={5: ("attack", (42, 10))},
             ally_history={},
+        )
+        self.assertEqual(sample(241, True)[-len(HISTORY) :], order_history([], 240))
+        self.assertEqual(
+            sample(240, True)[-len(HISTORY) :], order_history([(240, "hold", 1)], 240)
         )
         self.assertEqual(sample(241), rows[0][3])
         self.assertNotEqual(sample(239), rows[0][3])

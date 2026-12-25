@@ -105,7 +105,9 @@ def pull_point(start, limit):
     )
 
 
-def trial(rpc, args, guard, policy, restart, *, pull=None):
+def trial(
+    rpc, args, guard, policy, restart, *, pull=None, micro=None, quiet_enemy=None
+):
     start(rpc, args, restart)
     obs, line, reserve, foes, objective = setup(rpc, args)
     spawns = anchors(rpc, obs, args.race)
@@ -154,6 +156,8 @@ def trial(rpc, args, guard, policy, restart, *, pull=None):
                 raise ValueError("invalid single defender pull")
             point = pull_point(frame[pull[1]][2:4], args.max_step)
             orders.append(point_order([pull[1]], 16, point))
+        if micro is not None:
+            micro(t, frame, orders)
         if t == args.delay and support:
             orders.append(point_order(support, 23, LINE))
         if (
@@ -199,7 +203,7 @@ def trial(rpc, args, guard, policy, restart, *, pull=None):
                 ):
                     raise ValueError(f"scheduled operation did not issue at {t}")
         seen = visible_opponents(obs, frame, foes)
-        if seen:
+        if seen and (quiet_enemy is None or t not in quiet_enemy):
             send(rpc, [(seen, 23, xy(objective))])
     return {
         "spawns": spawns,

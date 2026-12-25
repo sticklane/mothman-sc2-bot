@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from map_orders import BASE_RADIUS, read_jobs
+from map_orders import BASE_RADIUS, HISTORY, read_jobs
 from play_review import save
 from support_features import FIELDS
 
@@ -207,7 +207,10 @@ def head_logits(model, rows):
     fields = tuple(model.get("support", ()))
     if fields and fields != FIELDS:
         raise ValueError("unknown ally features")
-    width = 9 + len(fields)
+    history = tuple(model.get("history", ()))
+    if history and (history != HISTORY or not fields):
+        raise ValueError("unknown order history")
+    width = 9 + len(fields) + len(history)
     if not fields and rows and len(rows[0][3]) == 9 + len(FIELDS):
         # Paired evaluations supply the same rich observation to both models.
         rows = [(*r[:3], r[3][:9]) for r in rows]

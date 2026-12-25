@@ -14,6 +14,8 @@ mod skirmish;
 mod spacing;
 mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
+#[cfg(feature = "screened-assault")]
+mod approach;
 pub(crate) mod blink;
 mod bonus_fire;
 mod contact;
@@ -244,6 +246,18 @@ pub(crate) fn plan_orders(
             remaining.remove(tag);
         }
         proposals.push(cast);
+    }
+    #[cfg(feature = "screened-assault")]
+    if directive == Directive::Hold {
+        intercept::Contact {
+            world,
+            data,
+            map,
+            enemies: &enemies,
+            hazards: &hazards,
+            group: tags,
+        }
+        .close_on_guns(queued, &mut remaining, &mut intercepts);
     }
     for tag in remaining {
         let Some(unit) = world.allies.get(&tag) else {
@@ -1818,7 +1832,7 @@ mod assault_tests {
         assert!(cast(&world, &empty).is_empty());
     }
 
-    fn terrain(passable: bool) -> MapInfo {
+    pub(super) fn terrain(passable: bool) -> MapInfo {
         let mut raw = vec![
             0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
         ];

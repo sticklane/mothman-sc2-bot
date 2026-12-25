@@ -75,6 +75,7 @@ def movement(path, run, model, *, observed=False, until=None):
         observed=observed,
         spawn_only=model.get("spawn_only", False),
         with_support=bool(model.get("support")),
+        with_history=bool(model.get("history")),
     ):
         sample = example(
             "drill", digest, record, vector, contact=model.get("contact", False)

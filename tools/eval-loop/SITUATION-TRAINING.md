@@ -6184,3 +6184,87 @@ health plus shields over the next 90 loops. Increases in cooldown estimate
 shots fired. Four-loop samples can miss changes between observations.
 These measurements cannot identify who targeted the actor. Check fresh
 starts and the final objective before adopting a withdrawal rule.
+
+### Can a small step change enemy targets without missing a shot?
+
+Use a rally capture and its exact dispatcher and catalog. The first test with a
+single enemy march at the start let the computer send units home before contact.
+Instead keep the captured opening. For both arms pause scripted enemy orders from
+the decision through the next 16 loops. The computer can still choose its own
+orders. Compare enemy targets at the decision and every four loops afterward.
+
+```sh
+python3 -B tools/eval-loop/retarget_step.py "$home" "$out/trial-dispatch" \
+  "$out/rally-quiet.pb" "$study/risk/support.json" "$study/calibration.json" \
+  "$capture" "$study/step-01" --distance 0.75
+```
+
+Choose a damaged reloading actor from the original player view. Move away from
+the nearest enemy and attack-move back to the original spot after four or eight
+loops. The distance argument controls the destination, not actual displacement.
+The drill repeats both arms in reverse, saves both replays and checks enemy
+positions against live observations. Use the opposing replay only for scoring.
+Count an attacker once if it targeted the actor at the decision and targeted
+another teammate within 16 loops while the actor was alive. Read `next_shot`
+as the first observed weapon cooldown increase. Compare both shots and team
+casualties. Moving enemy fire to an ally can make the trade worse.
+
+### Does recent command history improve forecasts?
+
+Use the existing support networks trained on the same games as the control.
+The additional inputs cover selection size, recency, frequency, repeated orders
+and order type over the preceding 240 loops. The model still scores next order
+type only when an order label exists. A missing label can mean no command or
+incomplete evidence. Keep order, direction and arrival results separate.
+
+```sh
+python3 -B tools/eval-loop/support_training.py "$runtime" "$study/history" \
+  "$study/movement/motion.json" "$study/movement/direction.json" --history
+python3 -B tools/eval-loop/pro_advisor_drills.py "$runtime/pro-advisor" \
+  "$study/history-drills.json" "$trial/fronts/"*.json \
+  --observed --motion "$study/history/motion.json"
+```
+
+Compare models on identical samples and count wins and losses per replay.
+Use a separate set of maps or tournaments for final transfer checks. For
+arrivals include the fraction that stayed in the original zone. For targeting
+include an estimate of the units that could reach firing range, the rest of
+the squad's orders and likely friendly damage around each candidate.
+
+### How often does a splash weapon kill allies?
+
+```sh
+python3 -B tools/eval-loop/pro_splash.py "$runtime" "$study/pro-splash.json"
+```
+
+This reads indexed professional matches with tracker and command data. Each
+incident groups deaths credited to the same actor on the same loop. The unit
+type identifies the source. It cannot identify a specific spell or prove
+intent. Mixed incidents include deaths on both sides. The denominator excludes
+shots without kills. Compare matchups separately. Recent direct orders use a
+45-loop lookback. A selected group can include a Tank that did not fire.
+
+For direct orders involving deployed Tanks, inspect `alternatives` separately.
+Compare a sampled target with units of the same type within six tiles of it.
+Keep cases where only some candidates have sampled allied ground units within
+1.5 tiles. Use positions at most 45 loops old and count each chosen target
+once per side and sampling interval. This is a proximity proxy. Sparse positions
+cannot establish line of sight, weapon readiness or actual blast radius.
+
+### Can the force reach a protected gun?
+
+Build the trial with `cargo build --release --locked --manifest-path crates/mothman/Cargo.toml --features screened-assault --bin matchplay`.
+Freeze the resulting executable separately. Run the Magannatha cases above
+with `--shadow "$live"` and repeat both overlapping defenses. Normal builds
+omit this experiment. The policy estimates time to reach a firing position and
+time to kill a stationary weapon before redirecting a group off an unarmed
+building. SC2 chooses the actual route. The estimate omits congestion and
+splash. Recheck assumptions when a second gun arrives.
+
+The first contact report tracks 240 loops from the first enemy Tank report.
+The lowest observed health can miss the killing blow. Verify deaths from the
+tracker. A retarget counts a later accepted attack by the same unit against a
+different target while the original gun is still reported alive. It excludes
+queued follow-ups and interrupted sequences. The study can record guns firing
+through fog. Only the player controller's visibility check permits a direct
+target order.

@@ -6,6 +6,7 @@ from reinforcement_drill import (
     cancelled_halls,
     casualties,
     check_spawns,
+    first_contact,
     limits,
     march_restarts,
     raid_sites,
@@ -56,6 +57,36 @@ class ReinforcementTest(unittest.TestCase):
         self.assertEqual(pair[:-1], layout("single"))
         self.assertEqual(layout("forward")[:-3], pair)
         self.assertTrue(all(w[1] == "SiegeTankSieged" for w in layout("forward")[6:]))
+
+    def test_first_contact_tracks_first_gun_and_accepted_replacements(self):
+        def scene(tick, hp, *orders):
+            units = [
+                [1, False, 48, 0, 0, 45],
+                [2, True, 21, 1, 0, 1000],
+                [3, True, 32, 2, 0, hp],
+                [4, True, 32, 3, 0, 15],
+            ]
+            return {"tick": tick, "units": units, "commands": list(orders)}
+
+        gun = {"code": 1, "ability": 23, "tags": [1], "target": 3}
+        structure = gun | {"target": 2}
+        frames = [
+            {"tick": 0, "commands": []},
+            scene(4, 175, gun),
+            scene(8, 160, structure | {"code": 2}, structure | {"queue": True}),
+            scene(12, 165, structure),
+            scene(16, 100, gun),
+            scene(20, 110, {"code": 1, "ability": 16, "tags": [1]}),
+            scene(24, 110, structure),
+            scene(28, 50, gun),
+        ]
+        losses = [{"tick": t, "killer": "SiegeTankSieged"} for t in (4, 12, 28)]
+        report = first_contact(frames, losses, window=20)
+        self.assertEqual(report["lowest_reported_health"], 100)
+        self.assertEqual(report["retargets"], [[1, 4, 12, 21]])
+        self.assertEqual(report["unit_orders"], {"SiegeTankSieged": 2, "Barracks": 2})
+        self.assertEqual(report["army_deaths_to_tanks"], 1)
+        self.assertIsNone(first_contact(frames[:1], losses))
 
     def test_resume_tracks_individual_orders_and_excludes_redirection(self):
         def frame(tick, tags, ability, **fields):

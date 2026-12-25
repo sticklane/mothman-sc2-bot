@@ -241,6 +241,33 @@ def click_direction(origin, goal, opponents):
     return "forward" if dot > 0 else "back"
 
 
+HISTORY = (
+    "recent_orders",
+    "selection",
+    "recency",
+    "repeat",
+    "move",
+    "attack",
+    "target",
+    "hold",
+)
+
+
+def order_history(orders, tick):
+    """Represent the last completed sample interval. No future orders or target outcomes."""
+    if not orders:
+        return (0.0,) * len(HISTORY)
+    recent = sorted(orders)
+    at, kind, n = recent[-1]
+    return (
+        min(1.0, len(recent) / 8),
+        min(1.0, n / 16),
+        1 - (tick - at) / 240,
+        float(len(recent) > 1 and recent[-2][1] == kind),
+        *(float(kind == k) for k in HISTORY[4:]),
+    )
+
+
 def records(
     data,
     orders,
@@ -252,6 +279,7 @@ def records(
     worker_orders=False,
     spawn_only=False,
     with_support=False,
+    with_history=False,
 ):
     sites = landmarks(data["units"], spawn_only=spawn_only)
     if (
@@ -262,11 +290,15 @@ def records(
     frames = positions(data)
     by_tick = defaultdict(list)
     prior = defaultdict(dict)
+    previous_orders = defaultdict(list)
     allowed = {"attack", "target", "move", "hold"}
     allowed.add("mineral" if worker_orders else "blink")
     for t, owner, tags, kind, target, point in orders:
         if owner == side and tags and kind in allowed:
             sampled = (t + 239) // 240 * 240
+            if with_history:
+                for tag in tags:
+                    previous_orders[sampled, tag].append((t, kind, len(tags)))
             if sampled - t <= 90:
                 for tag in tags:
                     if prior[sampled].get(tag, (-1,))[0] < t:
@@ -368,6 +400,8 @@ def records(
                     vector += support(
                         tag, name, (x, y), group, enemies, orders_at_tick, last
                     )
+                if with_history:
+                    vector += order_history(previous_orders.get((tick, tag)), tick)
                 yield row, vector
             else:
                 yield row
@@ -518,6 +552,7 @@ def drill(
     observed=False,
     spawn_only=False,
     with_support=False,
+    with_history=False,
 ):
     m = run if run is not None else json.loads(path.read_bytes())
     data, actions = drill_inputs(path, m, observed=observed)
@@ -530,6 +565,7 @@ def drill(
         with_motion=with_motion,
         spawn_only=spawn_only,
         with_support=with_support,
+        with_history=with_history,
     )
 
 
