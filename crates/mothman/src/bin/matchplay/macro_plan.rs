@@ -26,6 +26,18 @@ pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
     capacity && tech && funded
 }
 
+// Recompute the opening goal after a loss. A battered economy can reach
+// its worker target before it gets back to the book's supply threshold.
+pub fn first_site_due(
+    completed: u32,
+    supply: u32,
+    trigger: u32,
+    workers: u32,
+    target: u32,
+) -> bool {
+    completed == 0 && (supply >= trigger || workers >= target)
+}
+
 // A scripted speed timing may wait for minerals after its gas is ready.
 // Normal macro needs live beneficiaries and ranged cover before spending.
 pub fn prioritize_speed(
@@ -720,9 +732,13 @@ impl Frame {
             },
             |goal| goal.first_production_at,
         );
-        let need_first = self.sites == 0
-            && (world.food_used >= trigger
-                || self.workers.workers_including_orders() >= self.workers_wanted);
+        let need_first = first_site_due(
+            self.sites,
+            world.food_used,
+            trigger,
+            self.workers.workers_including_orders(),
+            self.workers_wanted,
+        );
         // Keep the first defenders affordable while the mineral line fights.
         // The ledger preserves already committed producers and resources.
         if (wave_due || self.worker_raid)
@@ -1056,6 +1072,14 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn losing_the_last_site_reopens_the_goal_at_either_threshold() {
+        assert!(!first_site_due(1, 18, 16, 16, 16));
+        assert!(first_site_due(0, 16, 16, 12, 16));
+        assert!(first_site_due(0, 14, 16, 16, 16));
+        assert!(!first_site_due(0, 14, 16, 15, 16));
+    }
 
     #[test]
     fn first_gas_reports_the_production_gate_only_for_a_funded_reservation() {

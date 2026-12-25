@@ -252,6 +252,11 @@ CONTRACTS = (
         "(builder_dead || matching_error) && not pending && not complete",
     ),
     (
+        "bin/matchplay/macro_plan.rs",
+        "first_site_due",
+        "not (ltb 0 completed || (ltb supply trigger && ltb workers target))",
+    ),
+    (
         "bin/matchplay/natural.rs",
         "allow_natural",
         "staffed && safe && available && approved && not (ltb bank cost)",

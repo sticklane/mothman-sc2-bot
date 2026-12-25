@@ -69,13 +69,44 @@ decisions. Historical Racket experiments are outside the active queue.
    [four paired drills](SITUATION-TRAINING.md#check-recovery-through-the-next-attack).
    Use the current release as control. See `cover-1435/report.md`.
 
-   All eight profiles recovered in 42 of 42 first-minute loss cases,
-   including a confirmed Terran draw for both Random profiles. At 4:40,
-   33 had less supply and 19 had fewer workers than their quiet
-   controls. Zerg replaced lost workers quickly. On Ley Lines its natural
-   order moved from loop 1808 to 3748 after a three-Drone loss. Check
-   which tech and defense claims consumed that budget. The Torches
-   control did not reproduce the same delay. Keep rush goals separate.
+   **Follow-through decision.** The first Reapers reached the enemy
+   without the Marines and died in all six controls. Grouping and pacing
+   changed the arrival order but failed to protect the stronger follow-up.
+   Reject the rally, timing and blind pullback variants. In one case
+   the movement predictor agreed more often as the trade deteriorated.
+   See `waves-1504/trace/live-launch.md` and `waves-1504/pro/motion-report.md`.
+
+   **Chaos decision.** All eight profiles restored production in 42 of 42
+   single losses and 18 of 18 repeated losses, including every Random
+   draw. With a rush launch required, 14 of 18 repeated cases passed.
+   Three Terran draws had eight or nine of ten Marines before timeout.
+   The Protoss rush on Torches had all six Zealots at loop 4520. A
+   Zergling was nearby. Check defense and unit availability before
+   treating that timeout as a production error.
+   At 4:40 the second hit left 16 behind on supply versus one loss.
+   Across nine rush starts, enemy worker kills fell from 78 to two.
+   The second hit removed 23 sites in those nine starts. This measures
+   a production shutdown, with a different cost for each opening.
+   See [repeated losses](SITUATION-TRAINING.md#repeat-a-disruption-and-check-the-next-attack)
+   and `waves-1504/report.md`.
+
+   On Ley Lines the third replacement Drone hatched 28 loops after the
+   funded expansion decision. The bot spent on gas, a Queen and Lings.
+   Gas raised staffing demand. Counting the pending Drone moved the
+   natural from loop 3748 to 1808. By 6:40 supply rose from 65 to 90 but
+   enemy worker kills fell from 29 to zero. Reusing the looser gate for
+   saving also deferred Zealots in a Random rush. Reject that change and
+   the tested purchase during a supply wait. Preserve live staffing.
+
+   **Next decision.** When a rush has lost its production, is the
+   original attack still feasible? Check the first rally and the
+   remaining commitment window against a surviving producer and an
+   actual first wave. Start with Protoss rush on Ley Lines, then Torches.
+   Compare the current launch against using the same production for
+   defense and economic recovery. Bound the decision by visible enemy
+   defenses, travel time and available units. Keep the original rush
+   when enough units can still arrive. Score pressure on both sides
+   at 4:40 and 6:40 and protect the undisturbed attack.
 
 2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676

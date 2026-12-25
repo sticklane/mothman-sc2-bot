@@ -94,6 +94,7 @@ out=$(mktemp -d "$arena/eval-loop/runtime/checks/opening-XXXXXX")
 cargo build --locked --manifest-path crates/mothman/Cargo.toml --target-dir "$out/target" --bin matchplay --bin siege
 bin="$out/target/debug"
 python3 -B -m opening_resilience "$bin" "$out/ley" > "$out/ley.json"
+python3 -B -m opening_resilience "$bin" "$out/ley" --cases repeat > "$out/repeat.json"
 python3 -B -m opening_resilience "$bin" "$out/torches" --map TorchesAIE_v4.SC2Map --seed 5233450 --opponent Zerg > "$out/torches.json"
 python3 -B -m opening_resilience "$bin" "$out/ley" --profiles P Z ZR --cases tech --tick 4032 --deadline 2200 > "$out/tech.json"
 ```
@@ -120,11 +121,58 @@ all of the following even on a pass.
   or Queen births separately. A Roach can still be trained from an existing
   Warren. A missing follow-on birth makes the command exit nonzero even
   when the replacement finished. Check the intended composition.
-* Recovery and birth times are seconds after the loss. Foundation and
-  expansion times run from game start. First army delay is relative to
-  the control. Supply and workers list the
-  quiet game first. Compare only at equal end ticks. A comparison between
-  different binaries also needs a matched first changed order.
+* Recovery and birth times are seconds after the last loss. Foundation,
+  first army and expansion times run from game start. First army delay
+  is relative to the control. For a worker loss the two checks are
+  independent. A combat birth can precede workforce recovery.
+
+#### Repeat a disruption and check the next attack
+
+The old Racket Chaos Monkey campaign could delete several things in one
+game. The Rust `repeat` drill isolates a second hit. At 1:00 it removes
+one Barracks, Gateway or Pool foundation. Thirty seconds later it removes
+**every** observed site of that type. A rush can have several. At least
+one must have started after the first hit. A different or missing target
+invalidates the run. The replay must confirm both sets of deaths.
+
+The three runs in `arms` are the control, first loss only, and both losses.
+Observations and commands must match across the first two through the
+first loss and across the last two through the second. Use the last two
+to measure the extra cost of the second hit. The recovery clock restarts
+at that hit. Production recovery requires one new completed site and a qualifying
+birth. It does not establish restoration of all lost production capacity.
+For a Gateway or Barracks, the construction, completion and birth must
+belong to the same producer. For a Pool, check the later Zergling birth.
+
+For rush profiles also require an accepted attack before the commitment
+expires. A timeout makes `passed` false and the command exits nonzero
+even if `production_recovered` is true. The JSON still contains all
+cases. The `rush` rows show the first observation with the requested
+number of units and the final count at launch or before timeout. A
+unit seen at home can be occupied with defense. A launch can still
+fail to reach the target. Inspect the replay before changing priorities.
+
+Reproduce the three-Drone loss and follow the subsequent attack to 6:40.
+Use a separate output folder per timing, attack and executable.
+
+```bash
+for tick in 1232 1344 1456
+do
+  python3 -B -m opening_resilience "$bin" "$out/drones-$tick" --profiles Z --cases workers --tick "$tick" --end-tick 8960 > "$out/drones-$tick.json"
+done
+python3 -B -m opening_resilience "$bin" "$out/raid" --profiles Z T P XR --cases workers repeat --attack reaper --end-tick 8960 > "$out/raid.json"
+```
+
+The optional attack reaches the main in **every** run, including the
+control labeled `quiet`. Choose `reaper`, `two-reapers`, `lings` or `zealot`.
+The two Reapers arrive together. The attack and the debug deletions are
+synthetic. Use the last shared `comparison_tick` for supply, workers,
+hidden workers, army count and combat. Inspect results and end times if
+a game ended early. The combat rows count opposing kills separately
+from debug removals and flag unpriced casualties. Check enemy workers
+and town halls lost before interpreting a lead in our own supply.
+Across builds, also check the first changed order with
+[`route_stalls`](#compare-orders-under-the-release-limits).
 
 For a change to first production, test attacks **before** the new defender
 arrives. Use the two frozen `siege` binaries. In the early test two Reapers

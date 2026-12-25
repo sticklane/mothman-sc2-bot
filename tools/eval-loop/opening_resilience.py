@@ -5,13 +5,14 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from assault_study import frames
+from assault_study import frames, replay, score
 from clips import _streams
 from formation_trial import release_caps
 from native_match import resolve_map, run_match, validate_loss_trace
 from native_opening import sha256
 
 RACES = {"T": "Terran", "P": "Protoss", "Z": "Zerg", "X": "Random"}
+RUSH_UNITS = {"Terran": 48, "Protoss": 73, "Zerg": 105}
 # Unit IDs are from the observation. Tracker events carry names.
 UNITS = {
     "Terran": (21, "Barracks", 45, "SCV", {"Marine", "Reaper", "Marauder"}),
@@ -25,6 +26,39 @@ TECH = {
 }
 PROFILES = [code + suffix for suffix in ("", "R") for code in RACES]
 MINUTE = 1344
+# Synthetic arrivals at the main, around the opening defender's birth.
+ATTACKS = {
+    "reaper": (2192, 49, 1),
+    "two-reapers": (2368, 49, 2),
+    "lings": (2184, 105, 4),
+    "zealot": (2224, 73, 1),
+}
+
+
+def arrival(attack):
+    if not attack:
+        return None
+    tick, kind, count = ATTACKS[attack]
+    return [
+        {"tick": tick, "kind": kind, "count": count, "dx": 5, "dy": 2, "ally": False}
+    ]
+
+
+def same_attack(game, waves):
+    if not waves:
+        return "siege" not in game
+    setup = game.get("siege", {})
+    return setup.get("waves") == waves and not any(
+        setup.get(k)
+        for k in (
+            "steady",
+            "at_opponent",
+            "avoid_blocked_sites",
+            "reserve",
+            "recall",
+            "shelter",
+        )
+    )
 
 
 def fault(race, case, tick):
@@ -53,6 +87,7 @@ def verify_prefix(quiet, disturbed, tick):
         "expand",
         "wait_for_support",
         "loop_limit",
+        "siege",
     ):
         if quiet.get(key) != disturbed.get(key):
             raise ValueError(f"different {key}")
@@ -100,8 +135,8 @@ def milestones(events, player, race, case, receipt):
     lost = {u["tag"] & 0xFFFFFFFF for u in receipt["targets"]}
     foundation = receipt.get("foundation", {}).get("tag", 0) & 0xFFFFFFFF
     names = {}
-    replacements = set()
-    complete = set()
+    replacements = {}
+    complete = {}
     existing = set()
     new_workers = set()
     deaths = set()
@@ -133,7 +168,7 @@ def milestones(events, player, race, case, receipt):
                     or (case == "builder" and tag == foundation)
                 )
             ):
-                replacements.add(tag)
+                replacements[tag] = loop
                 if start is None:
                     start = loop
             if (
@@ -147,18 +182,26 @@ def milestones(events, player, race, case, receipt):
                     or ((race == "Zerg" or case == "tech") and complete)
                 )
             ):
-                # A technology prerequisite is distinct from the unit that trains.
+                if case != "workers":
+                    # A prerequisite enables the birth but need not be its creator.
+                    source = (
+                        creator
+                        if creator in complete
+                        else min(complete, key=complete.get)
+                    )
+                    start, ready = replacements[source], complete[source]
                 born = loop
         elif event == "SUnitDiedEvent":
             existing.discard(tag)
-            complete.discard(tag)
+            complete.pop(tag, None)
             if tag in lost and tick < loop <= receipt["verified_tick"]:
                 deaths.add(tag)
         elif event == "SUnitDoneEvent" and loop <= tick:
             existing.add(tag)
         elif event == "SUnitDoneEvent" and loop > tick and tag in replacements:
-            complete.add(tag)
+            complete[tag] = loop
             if ready is None:
+                start = replacements[tag]
                 ready = loop
         if (
             case == "workers"
@@ -200,18 +243,138 @@ def worker_recovery(samples, receipt, third_birth):
     )
 
 
-def evaluate(quiet, game, path, case, tick, timeout):
-    verify_prefix(quiet, game, tick)
-    validate_loss_trace(game, [fault(game["race"], case, tick)])
-    receipt = game["losses"][0]
-    if case == "site" and receipt["targets"][0]["progress"] >= 1:
+def sites_at(game, tick):
+    kind = UNITS[game["race"]][0]
+    if tick >= game["end_tick"]:
+        raise ValueError("control ended before second intervention")
+    frame = game["study"]["frames"][tick // 4]
+    return {u[0] for u in frame["units"] if not u[1] and u[2] == kind and u[5] > 0}
+
+
+def repeat_losses(single, tick):
+    # A rush may already have several producers. Remove all observed sites
+    # so that a surviving parallel producer cannot mask a failure to rebuild.
+    second = tick + MINUTE // 2
+    count = len(sites_at(single, second))
+    if not count:
+        raise ValueError("no production site to interrupt a second time")
+    return [
+        fault(single["race"], "site", tick),
+        {**fault(single["race"], "site", second), "count": count},
+    ]
+
+
+def verify_repeat(single, game, events, tick):
+    losses = repeat_losses(single, tick)
+    validate_loss_trace(single, losses[:1])
+    validate_loss_trace(game, losses)
+    first, last = game["losses"]
+    verify_prefix(single, game, last["tick"])
+    if first != single["losses"][0]:
+        raise ValueError("different first intervention")
+    # Require the replay to confirm both sets of deaths, including a new
+    # foundation started after the first loss and hit by the second.
+    race, player = game["race"], game["player_id"]
+    milestones(events, player, race, "site", first)
+    targets = {t["tag"] for t in last["targets"]}
+    if targets != sites_at(single, last["tick"]):
+        raise ValueError("second intervention missed a production site")
+    tracker_tags = {t & 0xFFFFFFFF for t in targets}
+    if not any(
+        tick < loop <= last["tick"]
+        and event == "SUnitInitEvent"
+        and owner == player
+        and name == UNITS[race][1]
+        and tag in tracker_tags
+        for loop, event, tag, owner, name, _ in events
+    ):
+        raise ValueError("second loss did not include a new foundation")
+    return milestones(events, player, race, "site", last)
+
+
+def common_checkpoint(games):
+    checkpoints = [
+        {c["tick"]: c for c in g["checkpoints"] if c["tick"] <= g["end_tick"]}
+        for g in games
+    ]
+    tick = max(set.intersection(*(set(c) for c in checkpoints)))
+    return {
+        "comparison_tick": tick,
+        "supply": [c[tick]["used"] for c in checkpoints],
+        "workers": [c[tick]["workers"] for c in checkpoints],
+        "hidden_workers": [c[tick].get("hidden_workers") for c in checkpoints],
+        "army_units": [c[tick].get("army") for c in checkpoints],
+        "end_ticks": [g["end_tick"] for g in games],
+        "results": [g["result"] for g in games],
+    }
+
+
+def combat_outcome(game, until):
+    # Only deaths attributed to the opponent. Debug removals are separate.
+    kills = [k for k in replay(game)["kills"] if k[0] <= until]
+    side = game["player_id"]
+    return {"ours": score(kills, side), "enemy": score(kills, 3 - side)}
+
+
+def rush_outcome(game):
+    rush = game["rush"]
+    outcome = rush["exit"]
+    stop = "launched" if outcome and "launched" in outcome else "timed_out"
+    tick = outcome[stop]["tick"] if outcome else game["end_tick"]
+    kind = RUSH_UNITS[game["race"]]
+    goal = rush["goal"]["wave_units"]
+    # A timeout takes effect before that loop's orders. Count the final
+    # observation at which a launch could still be accepted.
+    counts = [
+        (
+            f["tick"],
+            sum(1 for u in f["units"] if not u[1] and u[2] == kind and u[5] > 0),
+        )
+        for f in game["study"]["frames"]
+        if f["tick"]
+        and (f["tick"] < tick or (stop == "launched" and f["tick"] == tick))
+    ]
+    return {
+        "exit": outcome,
+        "goal": goal,
+        "first_full_count_tick": next(
+            (t for t, count in counts if count >= goal), None
+        ),
+        "last_count_tick": counts[-1][0] if counts else None,
+        "last_count": counts[-1][1] if counts else None,
+    }
+
+
+def opening_result(games, recovered):
+    # The rush controller records a launch only after SC2 accepts a wave
+    # order. Replacing the facility can still leave too little time for it.
+    result = {"production_recovered": recovered, "passed": recovered}
+    if games[-1].get("rush_goal"):
+        rush = [rush_outcome(g) for g in games]
+        last = rush[-1]["exit"]
+        result.update(rush=rush, passed=recovered and bool(last and "launched" in last))
+    return result
+
+
+def evaluate(quiet, game, path, case, tick, timeout, single=None):
+    events = list(tracker(path))
+    games = [quiet, game]
+    if case == "repeat":
+        verify_prefix(quiet, single, tick)
+        start, ready, born = verify_repeat(single, game, events, tick)
+        games.insert(1, single)
+    else:
+        verify_prefix(quiet, game, tick)
+        validate_loss_trace(game, [fault(game["race"], case, tick)])
+        start, ready, born = milestones(
+            events, game["player_id"], game["race"], case, game["losses"][0]
+        )
+    receipt = game["losses"][-1]
+    tick = receipt["tick"]
+    if case in ("site", "repeat") and game["losses"][0]["targets"][0]["progress"] >= 1:
         raise ValueError("expected a loss during construction")
     if case == "tech" and receipt["targets"][0]["progress"] < 1:
         raise ValueError("expected a completed prerequisite")
-    start, ready, born = milestones(
-        tracker(path), game["player_id"], game["race"], case, receipt
-    )
-
     births = None
     if case == "workers":
         births = ready
@@ -224,6 +387,7 @@ def evaluate(quiet, game, path, case, tick, timeout):
         return None if value is None else seconds(value - tick)
 
     prior = quiet["stats"]["first_army"]
+    checkpoint = common_checkpoint(games)
     return {
         "case": case,
         "race": game["race"],
@@ -235,26 +399,39 @@ def evaluate(quiet, game, path, case, tick, timeout):
         "replay_sha256": game["replay_sha256"],
         "deadline_loops": timeout,
         "tick": tick,
+        "intervention_ticks": [loss["tick"] for loss in game["losses"]],
+        "waves": game.get("siege", {}).get("waves", []),
+        "arms": ["quiet", "site", "repeat"] if case == "repeat" else ["quiet", case],
+        **(
+            {
+                "single_replay_sha256": single["replay_sha256"],
+                "first_target_tags": [t["tag"] for t in game["losses"][0]["targets"]],
+            }
+            if case == "repeat"
+            else {}
+        ),
         "target_tags": [t["tag"] for t in receipt["targets"]],
         "foundation_start_seconds": seconds(start),
         "recovered_after": delta(ready),
         "third_worker_birth_after": delta(births),
         "combat_birth_after": delta(born),
         "first_army_delay": seconds(game["stats"]["first_army"] - prior)
-        if game["stats"]["first_army"] and prior and prior > tick
+        if game["stats"]["first_army"] and prior and prior > game["losses"][0]["tick"]
         else None,
+        "first_army_seconds": [seconds(m["stats"]["first_army"]) for m in games],
         "recovered_by_deadline": ready is not None and ready <= tick + timeout,
         "follow_on_by_deadline": born is not None and born <= tick + timeout,
-        "passed": all(t is not None and t <= tick + timeout for t in (ready, born)),
+        **opening_result(
+            games, all(t is not None and t <= tick + timeout for t in (ready, born))
+        ),
         "expansion_order_seconds": [
-            seconds(m["stats"].get("expansion_order")) for m in (quiet, game)
+            seconds(m["stats"].get("expansion_order")) for m in games
         ],
         "expansion_complete_seconds": [
-            seconds(m["stats"].get("expansion_complete")) for m in (quiet, game)
+            seconds(m["stats"].get("expansion_complete")) for m in games
         ],
-        "supply": [m["checkpoints"][-1]["used"] for m in (quiet, game)],
-        "workers": [m["checkpoints"][-1]["workers"] for m in (quiet, game)],
-        "end_ticks": [m["end_tick"] for m in (quiet, game)],
+        **checkpoint,
+        "combat": [combat_outcome(m, checkpoint["comparison_tick"]) for m in games],
     }
 
 
@@ -280,7 +457,7 @@ def main():
     parser.add_argument(
         "--cases",
         nargs="+",
-        choices=("site", "workers", "builder", "tech"),
+        choices=("site", "workers", "builder", "tech", "repeat"),
         default=["site", "workers", "builder"],
     )
     parser.add_argument(
@@ -293,18 +470,28 @@ def main():
     parser.add_argument("--seed", type=int, default=5232806)
     parser.add_argument("--tick", type=int, default=MINUTE)
     parser.add_argument(
+        "--attack", choices=ATTACKS, help="Add the same attack at the main to every arm"
+    )
+    parser.add_argument(
+        "--end-tick", type=int, default=6272, help="SC2 loop limit, default 4:40"
+    )
+    parser.add_argument(
         "--deadline", type=int, default=2 * MINUTE, help="loops after the loss"
     )
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    end = 6272
+    end = args.end_tick
+    waves = arrival(args.attack)
+    if end % 4 or (waves and waves[0]["tick"] + 4 >= end):
+        parser.error("end tick must align to four loops and follow any attack")
     if args.jobs < 1:
         parser.error("jobs must be positive")
     if (
         args.tick < 4
         or args.tick % 4
         or args.deadline <= 0
-        or args.tick + args.deadline >= end
+        or args.tick + (MINUTE // 2 if "repeat" in args.cases else 0) + args.deadline
+        >= end
     ):
         parser.error(
             "loss must follow a study frame and leave the full recovery window"
@@ -318,11 +505,11 @@ def main():
     level = resolve_map(args.arena, args.map)
     caps = list(map(int, release_caps()))
 
-    def play(profile, case, loss=None):
+    def play(profile, case, losses=None):
         directory = args.output / f"{case}.{profile}"
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "game.json"
-        binary = args.bin / ("siege" if loss else "matchplay")
+        binary = args.bin / ("siege" if losses or waves else "matchplay")
         race = RACES[profile[0]]
         rush = profile.endswith("R")
         support = not rush and race != "Zerg"
@@ -344,7 +531,8 @@ def main():
                 rush_goal=rush,
                 study_from=4,
                 replay=directory / "game.SC2Replay",
-                losses=[loss] if loss else None,
+                waves=waves,
+                losses=losses,
             )
             path.write_text(json.dumps(row))
         row = json.loads(path.read_bytes())
@@ -365,19 +553,29 @@ def main():
         if (
             any(row.get(k, False) != v for k, v in expected.items())
             or ("support_tech" in row) != support
-            or "siege" in row
+            or not same_attack(row, waves)
             or sha256(directory / "game.SC2Replay") != row["replay_sha256"]
         ):
             raise ValueError(f"stale drill settings or binary at {path}")
-        validate_loss_trace(row, [loss] if loss else None)
+        validate_loss_trace(row, losses)
+        row["replay_path"] = str(directory / "game.SC2Replay")
         return row, directory / "game.SC2Replay"
 
     def suite(profile):
         quiet, _ = play(profile, "quiet")
         rows = []
         for case in applicable_cases(quiet, args.cases, args.expect_draw):
-            game, path = play(profile, case, fault(quiet["race"], case, args.tick))
-            result = evaluate(quiet, game, path, case, args.tick, args.deadline)
+            single = None
+            if case == "repeat":
+                single, _ = play(
+                    profile, "site", [fault(quiet["race"], "site", args.tick)]
+                )
+                verify_prefix(quiet, single, args.tick)
+                losses = repeat_losses(single, args.tick)
+            else:
+                losses = [fault(quiet["race"], case, args.tick)]
+            game, path = play(profile, case, losses)
+            result = evaluate(quiet, game, path, case, args.tick, args.deadline, single)
             rows.append({"profile": profile, **result})
         return rows
 

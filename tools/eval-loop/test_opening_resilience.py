@@ -1,11 +1,19 @@
 import unittest
+from unittest.mock import patch
 
 from native_match import validate_loss_trace
 from opening_resilience import (
     applicable_cases,
+    arrival,
+    combat_outcome,
+    common_checkpoint,
     fault,
     milestones,
+    opening_result,
+    repeat_losses,
+    same_attack,
     verify_prefix,
+    verify_repeat,
     worker_recovery,
 )
 
@@ -16,6 +24,153 @@ DIED = "SUnitDiedEvent"
 
 
 class OpeningResilience(unittest.TestCase):
+    def test_rebuilding_cannot_substitute_for_the_rush(self):
+        def arm(exit_record):
+            marine = [1, False, 48, 0, 0, 45]
+            enemy = [2, True, 48, 0, 0, 45]
+            return {
+                "rush_goal": True,
+                "race": "Terran",
+                "end_tick": 4800,
+                "rush": {"exit": exit_record, "goal": {"wave_units": 2}},
+                "study": {
+                    "frames": [
+                        {"tick": 3500, "units": [marine, enemy]},
+                        {"tick": 4700, "units": [marine, enemy]},
+                        {"tick": 4704, "units": [marine, [3, False, 48, 0, 0, 45]]},
+                    ]
+                },
+            }
+
+        early = arm({"launched": {"tick": 3500}})
+        late = arm({"timed_out": {"tick": 4704}})
+        result = opening_result([early, early, late], True)
+        self.assertTrue(result["production_recovered"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["rush"][-1]["last_count"], 1)
+        self.assertEqual(result["rush"][-1]["last_count_tick"], 4700)
+        self.assertIsNone(result["rush"][-1]["first_full_count_tick"])
+        self.assertFalse(opening_result([early, arm(None)], True)["passed"])
+        self.assertFalse(opening_result([early, early], False)["passed"])
+        self.assertTrue(opening_result([early, early], True)["passed"])
+        self.assertTrue(opening_result([{}, {}], True)["passed"])
+
+    def test_combat_counts_both_sides_only_through_the_comparison(self):
+        with patch(
+            "opening_resilience.replay",
+            return_value={
+                "kills": [
+                    [16, 1, "SCV", 0, 0, "Zergling", False],
+                    [20, 2, "Hatchery", 0, 0, "Marine", True],
+                    [24, 1, "SCV", 0, 0, "Zergling", False],
+                ]
+            },
+        ):
+            result = combat_outcome({"player_id": 2}, 20)
+        self.assertEqual(result["enemy"]["worker_losses"], 1)
+        self.assertEqual(result["ours"]["structures"], [[20, "Hatchery"]])
+
+    def test_cache_rejects_different_or_missing_attacks(self):
+        waves = arrival("reaper")
+        game = {"siege": {"waves": waves, "shelter": False}}
+        self.assertTrue(same_attack(game, waves))
+        self.assertFalse(same_attack(game, arrival("two-reapers")))
+        self.assertFalse(same_attack(game, None))
+        self.assertFalse(same_attack({}, waves))
+        game["siege"]["reserve"] = True
+        self.assertFalse(same_attack(game, waves))
+
+    def test_use_the_actual_producers_construction_times(self):
+        receipt = {"targets": [{"tag": 1}], "tick": 40, "verified_tick": 44}
+        events = [
+            (8, INIT, 1, 1, "Barracks", None),
+            (41, DIED, 1, None, "", None),
+            (44, INIT, 2, 1, "Barracks", None),
+            (56, DONE, 2, None, "", None),
+            (60, DIED, 2, None, "", None),
+            (72, INIT, 3, 1, "Barracks", None),
+            (84, DONE, 3, None, "", None),
+            (100, BORN, 4, 1, "Marine", 3),
+        ]
+        self.assertEqual(
+            milestones(events, 1, "Terran", "site", receipt), (72, 84, 100)
+        )
+
+    def test_compare_only_at_shared_checkpoint(self):
+        def match(end):
+            return {
+                "checkpoints": [
+                    {"tick": t, "used": t, "workers": 15} for t in range(0, end + 1, 20)
+                ],
+                "end_tick": end,
+                "result": "Defeat" if end < 100 else "Limit",
+            }
+
+        rows = common_checkpoint([match(100), match(60), match(80)])
+        self.assertEqual(rows["comparison_tick"], 60)
+        self.assertEqual(rows["supply"], [60, 60, 60])
+        self.assertEqual(rows["end_ticks"], [100, 60, 80])
+
+    def test_repeat_checks_the_exact_new_site_and_parallel_producers(self):
+        def receipt(tick, tags):
+            return {
+                "tick": tick,
+                "observed_tick": tick,
+                "verified_tick": tick + 4,
+                "kind": 21,
+                "builder": False,
+                "count": len(tags),
+                "targets": [{"tag": tag, "kind": 21, "progress": 0.6} for tag in tags],
+            }
+
+        first = receipt(40, [1])
+        last = receipt(712, [2, 3])
+        samples = [
+            {"tick": t, "commands": [], "digest": "d", "units": []}
+            for t in range(0, 721, 4)
+        ]
+        samples[178]["units"] = [
+            [tag, enemy, kind, 0, 0, 300]
+            for tag, enemy, kind in [
+                (2, False, 21),
+                (3, False, 21),
+                (5, True, 21),
+                (6, False, 18),
+            ]
+        ]
+        single = {
+            "losses": [first],
+            "study": {"start": 4, "frames": samples},
+            "race": "Terran",
+            "player_id": 1,
+            "loop_limit": 720,
+            "end_tick": 720,
+            "result": "Limit",
+        }
+        game = {**single, "losses": [first, last]}
+        events = [
+            (8, INIT, 1, 1, "Barracks", None),
+            (12, INIT, 2, 1, "Barracks", None),
+            (41, DIED, 1, None, "", None),
+            (80, INIT, 3, 1, "Barracks", None),
+            (713, DIED, 2, None, "", None),
+            (713, DIED, 3, None, "", None),
+        ]
+        self.assertEqual(repeat_losses(single, 40)[1]["count"], 2)
+        verify_repeat(single, game, events, 40)
+        with self.assertRaisesRegex(ValueError, "tracker"):
+            verify_repeat(single, game, events[:-1], 40)
+        with self.assertRaisesRegex(ValueError, "new foundation"):
+            verify_repeat(single, game, events[:3], 40)
+        with self.assertRaisesRegex(ValueError, "tracker"):
+            verify_repeat(single, game, events[:2] + events[3:], 40)
+        game["losses"][1] = receipt(712, [2, 5])
+        with self.assertRaisesRegex(ValueError, "missed"):
+            verify_repeat(single, game, events, 40)
+        samples[178]["units"] = []
+        with self.assertRaisesRegex(ValueError, "no production"):
+            repeat_losses(single, 40)
+
     def test_pin_random_before_skipping_a_builder_case(self):
         opening = {"requested": "Random", "race": "Protoss"}
         cases = ["site", "tech", "builder"]
