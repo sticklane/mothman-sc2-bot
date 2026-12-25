@@ -207,6 +207,8 @@ pub(super) struct Unit {
     pub add_on_tag: u64,
     #[prost(uint32, repeated, packed = "false", tag = "27")]
     pub buffs: Vec<u32>,
+    #[prost(int32, optional, tag = "43")]
+    pub buff_remaining: Option<i32>,
     #[prost(int32, tag = "28")]
     pub assigned_harvesters: i32,
     #[prost(int32, tag = "29")]

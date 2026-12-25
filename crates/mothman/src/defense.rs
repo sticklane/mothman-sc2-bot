@@ -10,6 +10,8 @@ mod recall;
 use mineral_escape::escape_patch;
 pub use mineral_support::MineralSupport;
 pub use recall::recall_miners;
+#[cfg(feature = "formation")]
+mod formation;
 mod skirmish;
 mod spacing;
 mod splash;
@@ -151,11 +153,15 @@ pub fn plan_frame(
 pub struct Memory {
     pub(crate) blink: blink::Casts,
     contacts: contact::Motion,
+    #[cfg(feature = "formation")]
+    movement: formation::Motion,
 }
 
 impl Memory {
     pub fn observe(&mut self, world: &World, track_contacts: bool) {
         self.blink.expire(world.tick);
+        #[cfg(feature = "formation")]
+        self.movement.observe(world);
         if track_contacts {
             self.contacts.observe(world);
         } else {
@@ -185,6 +191,8 @@ pub(crate) fn plan_orders(
     directive: Directive,
 ) -> Vec<Proposal> {
     // A stateless observation cannot establish Blink availability.
+    #[cfg(feature = "formation")]
+    let formation = memory.filter(|_| directive == Directive::Hold);
     let dive = memory
         .filter(|_| directive == Directive::BlinkAssault)
         .map(|m| &m.blink);
@@ -263,6 +271,8 @@ pub(crate) fn plan_orders(
         }
         .close_on_guns(queued, &mut remaining, &mut intercepts);
     }
+    #[cfg(feature = "formation")]
+    let mut line = Vec::new();
     for tag in remaining {
         let Some(unit) = world.allies.get(&tag) else {
             continue;
@@ -349,10 +359,30 @@ pub(crate) fn plan_orders(
             reloaders.push(unit);
         } else if directive == Directive::Hold
             && spacing::available(unit, queued.is_none_or(|tags| tags.contains(&unit.tag)))
-            && let Some(step) = spacing::kite(frame, data, map, unit, &enemies, &hazards)
         {
-            proposals.push(step);
+            let order = spacing::kite(frame, data, map, unit, &enemies, &hazards);
+            #[cfg(feature = "formation")]
+            if formation.is_some() {
+                line.push((unit, order));
+                continue;
+            }
+            proposals.extend(order);
         }
+    }
+
+    #[cfg(feature = "formation")]
+    if let Some(m) = formation {
+        proposals.extend(
+            formation::Line {
+                frame,
+                data,
+                map,
+                enemies: &enemies,
+                hazards: &hazards,
+                motion: &m.movement,
+            }
+            .plan(line),
+        );
     }
 
     for (target, tags) in intercepts {

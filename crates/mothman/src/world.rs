@@ -81,6 +81,10 @@ pub struct Unit {
     pub hallucination: bool,
     pub cloak: u32,
     pub buffs: Vec<u32>,
+    /// SC2 reports at most one timer for the whole unit. Zero can mean unavailable.
+    pub buff_remaining: Option<u32>,
+    /// Per-observation query. A missing response is distinct from no ready abilities.
+    pub ready: Option<Vec<u32>>,
     pub mineral_contents: i32,
     pub vespene_contents: i32,
     pub assigned_harvesters: i32,
@@ -484,6 +488,10 @@ impl Unit {
             add_on_tag: unit.add_on_tag,
             hallucination: unit.hallucination,
             cloak: unit.cloak,
+            buff_remaining: unit
+                .buff_remaining
+                .and_then(|n| (n > 0 && unit.buffs.len() == 1).then_some(n as u32)),
+            ready: None,
             buffs: unit.buffs,
             mineral_contents: unit.mineral_contents,
             vespene_contents: unit.vespene_contents,

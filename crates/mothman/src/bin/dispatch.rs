@@ -125,6 +125,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             skip_duplicates,
         } = serde_json::from_str(&line)?;
         let world = World::decode(&fs::read(dir.join(format!("{tick}.pb")))?, 0)?;
+        #[cfg(feature = "formation")]
+        let world = {
+            let mut w = world;
+            let path = dir.join(format!("{tick}.ready"));
+            if path.exists() {
+                let entries: Vec<(u64, u32, Vec<u32>)> = serde_json::from_slice(&fs::read(path)?)?;
+                for (tag, kind, ids) in entries {
+                    if let Some(u) = w.allies.get_mut(&tag)
+                        && kind == u.kind
+                    {
+                        u.ready = Some(ids);
+                    }
+                }
+            }
+            w
+        };
         if world.tick != tick {
             return Err(format!("expected SC2 loop {tick}, got {}", world.tick).into());
         }

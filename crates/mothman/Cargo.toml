@@ -7,6 +7,7 @@ publish = false
 [features]
 # Paired SC2 trials only while overlapping-fire outcomes are unresolved.
 screened-assault = []
+formation = []
 
 [dependencies]
 prost = "0.14"

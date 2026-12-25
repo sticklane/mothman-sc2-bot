@@ -104,6 +104,8 @@ struct Step {
 }
 #[derive(Message)]
 struct Query {
+    #[prost(message, repeated, tag = "2")]
+    abilities: Vec<AbilityRequest>,
     #[prost(message, repeated, tag = "1")]
     pathing: Vec<Pathing>,
     #[prost(message, repeated, tag = "3")]
@@ -283,7 +285,28 @@ struct WirePlayerResult {
 }
 
 #[derive(Message)]
+struct AbilityRequest {
+    #[prost(uint64, tag = "1")]
+    unit_tag: u64,
+}
+#[derive(Message)]
+struct Available {
+    #[prost(int32, tag = "1")]
+    id: i32,
+}
+#[derive(Message)]
+struct Abilities {
+    #[prost(message, repeated, tag = "1")]
+    entries: Vec<Available>,
+    #[prost(uint64, tag = "2")]
+    tag: u64,
+    #[prost(uint32, tag = "3")]
+    kind: u32,
+}
+#[derive(Message)]
 struct QueryResponse {
+    #[prost(message, repeated, tag = "2")]
+    abilities: Vec<Abilities>,
     #[prost(message, repeated, tag = "1")]
     pathing: Vec<PathingResult>,
     #[prost(message, repeated, tag = "3")]
@@ -512,6 +535,7 @@ fn placement_call(ability: u32, builder: u64, points: &[(f32, f32)]) -> Result<C
         return Err("invalid SC2 placement builder or position".into());
     }
     Ok(Call::Query(Query {
+        abilities: Vec::new(),
         pathing: Vec::new(),
         placements: points
             .iter()
@@ -534,6 +558,7 @@ fn pathing_call(builder: u64, points: &[(f32, f32)]) -> Result<Call> {
         return Err("invalid SC2 pathing builder or destination".into());
     }
     Ok(Call::Query(Query {
+        abilities: Vec::new(),
         pathing: points
             .iter()
             .map(|&(x, y)| Pathing {
@@ -885,6 +910,50 @@ impl LocalGame {
 
     pub fn observe(&mut self) -> Result<World> {
         Ok(World::decode(&self.call(Call::Observe(()))?.0, self.owner)?)
+    }
+
+    /// One resource-aware request for reloading combatants in this observation.
+    #[cfg(feature = "formation")]
+    pub fn ready_abilities(&mut self, world: &mut World, data: &UnitData) -> Result<()> {
+        if world.enemies.is_empty() {
+            return Ok(());
+        }
+        let abilities: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                !u.flying
+                    && u.cooldown > 0.
+                    && data
+                        .units
+                        .get(&u.kind)
+                        .is_some_and(|k| k.movement_speed > 0. && k.ground_range > 0.)
+            })
+            .map(|u| AbilityRequest { unit_tag: u.tag })
+            .collect();
+        if abilities.is_empty() {
+            return Ok(());
+        }
+        let (_, response) = self.call(Call::Query(Query {
+            abilities,
+            ..Default::default()
+        }))?;
+        if let Some(q) = response.query {
+            for reply in q.abilities {
+                if let Some(unit) = world.allies.get_mut(&reply.tag)
+                    && reply.kind == unit.kind
+                {
+                    unit.ready = Some(
+                        reply
+                            .entries
+                            .iter()
+                            .filter_map(|a| u32::try_from(a.id).ok())
+                            .collect(),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn advance(&mut self, count: u32) -> Result<()> {

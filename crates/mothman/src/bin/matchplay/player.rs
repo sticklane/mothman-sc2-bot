@@ -369,6 +369,8 @@ pub fn play(
                 break (format!("{result:?}"), tick, end.results);
             }
         };
+        #[cfg(feature = "formation")]
+        game.ready_abilities(&mut world, &data)?;
         if expected != world.tick {
             return Err("unexpected SC2 clock".into());
         }

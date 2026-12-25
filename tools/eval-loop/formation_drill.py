@@ -37,18 +37,39 @@ def moves(arm, frame, team, lead, relief):
     return commands
 
 
-def play(rpc, args, arm, restart):
+def observe_deaths(rpc, end, tags, dead):
+    """Collect intermediate death events without giving the controller extra ticks."""
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    for i in range(end - STEP + 1, end + 1):
+        rpc(step=sc.RequestStep(count=1))
+        response = rpc(observation=sc.RequestObservation()).observation
+        obs = response.observation
+        if (
+            obs.game_loop != i + 2 * STEP
+            or response.action_errors
+            or response.player_result
+        ):
+            raise ValueError("unexpected SC2 step during death tracking")
+        for tag in tags.intersection(death_events(obs)):
+            dead.setdefault(tag, i)
+    return obs
+
+
+def play(rpc, args, arm, restart, controller=None):
     start(rpc, args, restart)
     observe(rpc, STEP)
     foe, count = OPPONENTS[args.foe]
+    count += getattr(args, "extra_enemies", 0)
     lines = [
         (1, args.kind, 3, 76, 0),
         (1, args.kind, 3, 74.5, args.shift),
         (2, foe, count, 82, 0),
     ]
-    if args.wide:
+    pitch = getattr(args, "pitch", None)
+    if args.wide or pitch:
         lines = [
-            (1, args.kind, 1, x, off + i * 2.6)
+            (1, args.kind, 1, x, off + i * (pitch or 2.6))
             for _, _, _, x, off in lines[:2]
             for i in (-1, 0, 1)
         ] + lines[2:]
@@ -73,7 +94,11 @@ def play(rpc, args, arm, restart):
     at = None
     while at is None or t < at + END:
         t += STEP
-        obs = observe(rpc, t + 2 * STEP)
+        obs = (
+            observe_deaths(rpc, t, tags, dead)
+            if getattr(args, "every_loop", False)
+            else observe(rpc, t + 2 * STEP)
+        )
         for k in tags.intersection(death_events(obs)):
             dead.setdefault(k, t)
         row = frames[t] = capture(obs, tags)
@@ -82,7 +107,7 @@ def play(rpc, args, arm, restart):
                 raise ValueError("incomplete first volley")
             if row[lead][1] > 0:
                 at = t
-                orders = moves(arm, row, team, lead, relief)
+                orders = [] if controller else moves(arm, row, team, lead, relief)
                 send(rpc, orders)
                 if args.kite:
                     send(rpc, [(enemy, 16, (86, 90))])
@@ -90,10 +115,25 @@ def play(rpc, args, arm, restart):
             live = [k for k in enemy if k in row]
             if live:
                 send(rpc, [(live, 23, (70, 90))])
-        elif t == at + args.delay:
+        elif not controller and t == at + args.delay:
             recipients = [k for group, _, _ in orders for k in group if k in row]
             if recipients:
                 send(rpc, [(recipients, 23, push)])
+        if controller and at is not None and t < at + END:
+            live = [tag for tag in team if tag in row]
+            if live:
+                controller(rpc, obs, live)
+        if (
+            getattr(args, "every_loop", False)
+            and at is not None
+            and t == at + END - STEP
+        ):
+            # Reveal the arena only AFTER the last decision, so fleeing units
+            # can still be scored without passing hidden state to the policy.
+            from s2clientprotocol import debug_pb2 as d
+            from s2clientprotocol import sc2api_pb2 as sc
+
+            rpc(debug=sc.RequestDebug(debug=[d.DebugCommand(game_state=d.show_map)]))
     checks = {
         n: measure(
             {s: r for s, r in frames.items() if s <= at + n},
@@ -113,7 +153,7 @@ def play(rpc, args, arm, restart):
         "frames": frames,
         "dead": dead,
         "checks": checks,
-        "orders": orders,
+        "orders": controller.log if controller else orders,
     }
 
 

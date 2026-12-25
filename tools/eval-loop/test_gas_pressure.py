@@ -1,7 +1,14 @@
 import unittest
 from unittest.mock import patch
 
-from gas_pressure import PRODUCTION, compare, mine_exchange, production_starts, trial
+from gas_pressure import (
+    PRODUCTION,
+    compare,
+    mine_exchange,
+    production_starts,
+    production_wait,
+    trial,
+)
 
 
 class GasPressure(unittest.TestCase):
@@ -13,6 +20,34 @@ class GasPressure(unittest.TestCase):
                 trial(None, None, None, seed + 1, production=name)
             with self.assertRaisesRegex(ValueError, "one drill family"):
                 trial(None, None, None, seed, production=name, mines="one")
+
+    def test_measure_wait_only_for_continuous_requests(self):
+        def denied(tick):
+            return {
+                "tick": tick,
+                "commands": [],
+                "omissions": [
+                    {
+                        "tag": 9,
+                        "source": 1,
+                        "ability": 10,
+                        "reason": "Budget { epm: true }",
+                    }
+                ],
+            }
+
+        final = {
+            "tick": 28,
+            "commands": [{"tags": [9], "source": 1, "code": 1, "ability": 10}],
+        }
+        self.assertEqual(
+            production_wait([denied(4), denied(20), denied(24), final]),
+            {"blocked_frames": 3, "longest_completed_wait": (8, 20, 28, 9, 10)},
+        )
+        final["commands"][0]["code"] = 3
+        self.assertIsNone(
+            production_wait([denied(24), final])["longest_completed_wait"]
+        )
 
     def test_construction_cutoff_preserves_pending_sites(self):
         g = {

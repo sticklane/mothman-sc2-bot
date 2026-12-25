@@ -6555,3 +6555,85 @@ rises and compare net health and shield damage with the unchanged attack
 at 48 and 120 loops. Exclude missing outcomes from that horizon only.
 The trials use scripted orders and fresh units. They test the mechanism
 separately from the deployed controller.
+
+## Compare orders under the release limits
+
+Use the replay's own APM for comparisons with other players. It is separate
+from camera movement, orders sent, and the scheduler's accounting. Inspect
+peak orders in sliding five and sixty second windows. A quiet replay cannot
+tell us whether the bot wanted to send another command. For that, pair the
+same start under both limits and inspect omitted proposals.
+
+Run from the repository root with the local Arena archive and SC2 installed.
+The output directory must be new. The relaxed control is for local tests only.
+
+```bash
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks"
+host="$arena/sc2-host"
+out=$(mktemp -d "$checks/formation-fit-XXXXXX")
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+export CARGO_TARGET_DIR="$out/target"
+python3 -B -m replay_apm --root "$arena/replay-review-867078a6" --output "$out/apm.json"
+cargo build --offline --locked --manifest-path crates/mothman/Cargo.toml --bin dispatch
+cp "$out/target/debug/dispatch" "$out/control"
+python3 -B -m formation_trial "$host" "$out/control" "$out/control" "$out/limits" --relax-trial
+cargo build --offline --locked --manifest-path crates/mothman/Cargo.toml --bin dispatch --features formation
+cp "$out/target/debug/dispatch" "$out/trial"
+python3 -B -m formation_trial "$host" "$out/control" "$out/trial" "$out/packed"
+python3 -B -m formation_trial "$host" "$out/control" "$out/trial" "$out/wide" --wide
+```
+
+For simultaneous production and combat, run the same siege executable
+on both sides. Replace the second executable and omit `--relax-trial`
+when comparing two policies at the normal limits.
+
+```bash
+cargo build --offline --locked --manifest-path crates/mothman/Cargo.toml --bin siege
+siege="$out/target/debug/siege"
+for scenario in magannatha-frequent magannatha-late incorporeal-frequent persephone-late
+do
+  python3 -B -m gas_pressure "$siege" "$siege" "$out/shared" --production "$scenario" --relax-trial
+done
+```
+
+The blocked frame count covers the whole instrumented interval. The longest
+completed wait reports elapsed loops, start, acceptance, producer tag and
+ability. It requires uninterrupted budget omissions of that tag and ability
+every four loops up to acceptance. Canceled proposals still contribute to
+blocked frames. The trace cannot distinguish two placements of one ability
+on the same builder. Inspect the first differing order and the casualty
+count after the wave before concluding that a shorter wait helped.
+
+The formation feature is a disabled comparator. It receives the available
+abilities of the actual shooters. A readiness query includes resource and
+cooldown restrictions. A buff can change movement before the next shot.
+An ability can be ready and still have no target in range. The experiment
+covers Blink, Storm, Force Field, Fungal Growth and observed Stim. It
+does not simulate every ability. Test new effects with SC2 observations.
+
+## Learn one movement decision and verify its consequences
+
+Keep the control executable and map fixed. Use only training replay votes.
+The drill replaces routine orders once during reload. It bypasses scheduling
+for the experimental movement, so it cannot establish a fairplay result.
+The Rust comparator above and the Python policy below are independent.
+
+```bash
+python3 -B -m formation_learning "$host" "$out/control" "$out/train"
+python3 -B -m formation_model "$out/train" --fit "$checks/weave-1233/verified/all.jsonl" > "$out/frozen.json"
+python3 -B -m formation_learning "$host" "$out/control" "$out/test" --model "$out/frozen.json" --pitch 1.85 --seed 9123
+python3 -B -m formation_learning "$host" "$out/control" "$out/verify" --model "$out/frozen.json" --pitch 2.2 --extra-enemies 1 --seed 4931 --compare
+python3 -B -m formation_learning "$host" "$out/control" "$out/confirm" --model "$out/frozen.json" --confirm Roach ling --seed 4931 --every-loop
+python3 -B -m formation_model "$out/confirm"
+OPENBLAS_NUM_THREADS=1 python3 -B -m sequence_forecast "$checks/portraits-1154/final.gz" --output "$out/forecast"
+```
+
+The first policy predicts the trade from nearby training starts. The second
+requires both starts to improve and professionals to favor that direction.
+Confirmation includes the two selected layouts. Separate them before making
+any claim about new layouts. The optional every-loop scorer keeps decisions
+four loops apart and reveals survivors only after the last decision. Check
+the final damage, casualties, and cooldown rises together. The separate
+sequence forecast measures follow-up probabilities on reused development
+games. Its accuracy cannot establish that issuing an order improves play.

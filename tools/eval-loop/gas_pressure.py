@@ -9,6 +9,7 @@ from statistics import mean
 
 from assault_study import replay, score
 from breakoff_review import SETTINGS
+from formation_trial import release_caps
 from native_match import resolve_map, run_match
 from native_opening import sha256
 from play_review import parse
@@ -113,9 +114,21 @@ PRODUCTION = {
 }
 
 
-def trial(arena, binary, folder, seed, *, transfer=None, mines=None, production=None):
+def trial(
+    arena,
+    binary,
+    folder,
+    seed,
+    *,
+    transfer=None,
+    mines=None,
+    production=None,
+    caps=None,
+):
     if sum(v is not None for v in (transfer, mines, production)) > 1:
         raise ValueError("Choose one drill family")
+    if caps is None:
+        caps = list(map(int, release_caps()))
     if production is not None:
         expected, count, times = PRODUCTION[production]
         if seed != expected:
@@ -159,7 +172,7 @@ def trial(arena, binary, folder, seed, *, transfer=None, mines=None, production=
             level,
             race,
             seed,
-            [540, 260, 900],
+            caps,
             opponent,
             3,
             limit,
@@ -185,7 +198,7 @@ def trial(arena, binary, folder, seed, *, transfer=None, mines=None, production=
         or m["difficulty"] != 3
         or not m["gas"]
         or not m["expand"]
-        or m["caps"] != [540, 260, 900]
+        or m["caps"] != caps
         or bool(m.get("rush_goal")) != rush
         or ("support_tech" in m) != (race != "Zerg")
         or bool(m.get("wait_for_support")) == rush
@@ -288,12 +301,48 @@ def production_starts(game, side, end):
     ]
 
 
-def compare(before, after):
-    if before["binary_sha256"] == after["binary_sha256"] or any(
-        before.get(k) != after.get(k)
-        for k in (*SETTINGS, "siege", "wait_for_support", "rush_goal")
+def production_wait(frames):
+    """Follow continuously budget-denied purchases to their SC2 acknowledgement."""
+    active = {}
+    waited = []
+    refused = 0
+    previous = None
+    for frame in frames:
+        tick = frame["tick"]
+        if previous is not None and tick != previous + 4:
+            active.clear()
+        previous = tick
+        for cmd in frame["commands"]:
+            if cmd.get("source") == 1 and cmd["code"] == 1:
+                for tag in cmd["tags"]:
+                    key = (tag, cmd["ability"])
+                    if key in active:
+                        waited.append((tick - active[key], active[key], tick, *key))
+        denied = {
+            (o["tag"], o["ability"])
+            for o in frame.get("omissions", ())
+            if o["source"] == 1 and o["reason"].startswith("Budget")
+        }
+        refused += bool(denied)
+        active = {k: active.get(k, tick) for k in denied}
+    return {
+        "blocked_frames": refused,
+        "longest_completed_wait": max(waited, default=None),
+    }
+
+
+def compare(before, after, *, relax_trial=False):
+    same = before["binary_sha256"] == after["binary_sha256"]
+    if relax_trial and (
+        not before.get("caps") or after.get("caps") != [10 * x for x in before["caps"]]
     ):
-        raise ValueError("Expected different binaries under matching conditions")
+        raise ValueError("Expected a tenfold local budget control")
+    if same != relax_trial or any(
+        before.get(k) != after.get(k)
+        for k in (*SETTINGS, "siege", "wait_for_support", "rush_goal", "caps")
+        if not (relax_trial and k == "caps")
+    ):
+        raise ValueError("Invalid binary or drill settings for this comparison")
     games = [replay(m) for m in (before, after)]
     if any(games[0][k] != games[1][k] for k in ("map", "patch", "bases", "build")):
         raise ValueError("Unmatched replay starts")
@@ -331,6 +380,7 @@ def compare(before, after):
                 if m.get("race") == "Terran"
                 else {}
             ),
+            "production_wait": production_wait(m["study"]["frames"]),
             "workers_lost_since_wave": since["worker_losses"],
             "structures_lost_since_wave": completed_losses(
                 g, m["player_id"], attack, t1
@@ -377,7 +427,15 @@ def main():
         choices=[*PRODUCTION, "all"],
         help="Repeated pressure during production growth",
     )
+    p.add_argument(
+        "--relax-trial",
+        action="store_true",
+        help="Use tenfold command budgets on the same local binary in the second arm",
+    )
     args = p.parse_args()
+    if args.relax_trial and sha256(args.baseline) != sha256(args.candidate):
+        p.error("cap comparison requires identical binaries")
+    caps = list(map(int, release_caps()))
     jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
     for family, cases in (
         ("production", PRODUCTION),
@@ -398,11 +456,14 @@ def main():
                 getattr(args, k),
                 args.output / k,
                 seed,
+                caps=[10 * x for x in caps]
+                if args.relax_trial and k == "candidate"
+                else caps,
                 **({family: case} if case else {}),
             )
             for k in ("baseline", "candidate")
         ]
-        result = compare(a, b)
+        result = compare(a, b, relax_trial=args.relax_trial)
         if case:
             result[family] = case
         print(json.dumps(result), flush=True)
