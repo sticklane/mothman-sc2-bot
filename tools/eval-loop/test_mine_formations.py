@@ -22,6 +22,25 @@ def game(positions, **overrides):
 
 
 class MineFormationsTest(unittest.TestCase):
+    def test_enemy_filter_uses_local_opponent_and_keeps_other_units(self):
+        sample = game(
+            [
+                [5760, 1, "Marine", 40, 20, 1],
+                [5760, 1, "Reaper", 39, 20, 2],
+                [5760, 2, "Hellion", 42, 20, 3],
+                [5760, 2, "Reaper", 90, 30, 4],
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for name, count in [("Reaper", 0), ("Hellion", 1)]:
+                result = export(
+                    [("sample", sample)], folder, through_loop=6000, enemy_unit=name
+                )
+                self.assertEqual(result["exported"], count)
+            (path,) = folder.glob("*.json")
+            self.assertEqual(len(json.loads(path.read_bytes())["units"]), 3)
+
     def test_large_contacts_preserve_every_local_unit_and_do_not_change_small_rows(
         self,
     ):

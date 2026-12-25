@@ -244,7 +244,9 @@ def pack_games(folder, key_prefix, matchup="TvT", *, review=OUTPUT):
             raise ValueError(f"cannot read local replay {replay}") from exc
 
 
-def export(games, output, *, through_loop, matchup="TvT", max_side=MAX_SIDE):
+def export(
+    games, output, *, through_loop, matchup="TvT", max_side=MAX_SIDE, enemy_unit=None
+):
     output.mkdir(parents=True, exist_ok=True)
     eligible = "eligible_tvt" if matchup == "TvT" else "eligible_matchup"
     counts = Counter({"games": 0, eligible: 0, "exported": 0})
@@ -260,6 +262,11 @@ def export(games, output, *, through_loop, matchup="TvT", max_side=MAX_SIDE):
         for anchor, row in formations(
             key, game, through_loop=through_loop, matchup=matchup, max_side=max_side
         ):
+            if enemy_unit and not any(
+                owner == 2 and kind == ALL_UNIT_IDS[enemy_unit]
+                for owner, kind, *_ in row["units"]
+            ):
+                continue
             destination = output / f"{key}-{row['tick']}-{row['side']}-{anchor}.json"
             destination.write_text(json.dumps(row, separators=(",", ":")) + "\n")
             counts["exported"] += 1
@@ -298,6 +305,11 @@ def main():
         default=MAX_SIDE,
         help=f"maximum units per side (1 to {CONTACT_LIMIT}, default {MAX_SIDE}), larger groups use the native contact format",
     )
+    cli.add_argument(
+        "--enemy-unit",
+        choices=sorted(ALL_UNIT_IDS),
+        help="require this enemy in the local formation, retaining both complete groups",
+    )
     args = cli.parse_args()
     if not 1 <= args.max_side <= CONTACT_LIMIT:
         cli.error(f"--max-side must be between 1 and {CONTACT_LIMIT}")
@@ -319,6 +331,7 @@ def main():
                 through_loop=args.through_loop,
                 matchup=args.matchup,
                 max_side=args.max_side,
+                enemy_unit=args.enemy_unit,
             ),
             sort_keys=True,
         )

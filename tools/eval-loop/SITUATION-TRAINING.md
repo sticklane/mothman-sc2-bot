@@ -126,6 +126,29 @@ python3 -B tools/eval-loop/mine_formations.py "$out/large" --review "$runtime/pl
 
 The default remains five units per side. Use up to 64 per side for native formation studies. Larger encounters carry the tracker source, anchor tag and sampling radius in `contact`. The miner skips a group exceeding the requested size and keeps all supported units in an accepted group. Use a fresh output directory for each selection. Group by source game before splitting training and validation. The tracker has rounded positions and incomplete rosters. Drills use new units on local terrain. Reject unmatched openings and report any incomplete spawns separately, including opponents outside starting vision.
 
+### Should a subgroup move away while teammates fire?
+
+Start with a JSON array of paths to distinct pro replays. Check player names, map and the opening to catch duplicate copies under different hashes. The report matches the first withdrawal of a mobile ground attacker with a nearby peer of the same type still alive at the order. Both start within 12 tiles of a sampled threat. They must be within four tiles of each other and differ by at most one tile in distance to the nearest threat of that type. A move destination must gain over one tile against the fixed snapshot. The comparison excludes peers already moving away or given a move on that loop. Peers can receive later orders. Each unit can appear once per sample. Review later movement, unequal starting exposure and the number of independent games before drawing conclusions.
+
+```sh
+python3 -B tools/eval-loop/withdrawal_pairs.py "$out/pro.json" --manifest "$out/games.json" --threat Baneling
+python3 -B tools/eval-loop/mine_formations.py "$out/candidates" --review "$review" --matchup TvZ --through-loop 50000 --max-side 30 --enemy-unit Baneling
+```
+
+Choose one contact per source replay before reading drill scores. Copy the chosen formation JSON files into a fresh directory at `$fixtures`. Keep the original full formations. Repeat separately for PvZ and ZvZ. A tracker sample can omit nearby units or include hidden ones. Confirmed deaths within 240 loops measure association only. Unknown player orders stay unknown.
+
+```sh
+for fronts in 1 3
+do
+  python3 -B tools/eval-loop/study_formations.py "$opening" "$fixtures" "$out/withdraw-$fronts" --arena-dir "$arena" --matchup TvZ --seed 789 --caps 540 260 900 --fronts "$fronts" --observe-until 400 --alternative covered-withdrawal
+  python3 -B tools/eval-loop/withdrawal_pairs.py "$out/paired-$fronts.json" --studies "$out/withdraw-$fronts/summary.json"
+done
+```
+
+The local Rust alternative assigns shared blast targets first. Remaining exposed shooters can move together if at least two have a walkable route to one point that clears their footprints and avoids crossing deeper into another hazard. Projection assumes a direct approach to a stationary defender. The destination check does not guarantee arrival before impact. Keep the ladder policy unchanged when regressions or burst omissions remain unexplained.
+
+Compare paired trade, defender deaths and omitted unit orders per trial. Inspect the excluded rows. Windows count per front, so three simultaneous copies contribute three observations but only one paired trade. The replay window starts just after the sampled loop. The drill window includes commands issued on the first observation. Later orders can change survival in both groups.
+
 ### Can the model choose when to attack-move?
 
 Use mined pro formations with a tracker anchor in the contact field, a frozen motion model and the original replay files named by SHA-256. Use a separate output folder for each number of fronts. This runs a local Rust alternative that lets idle defenders acquire targets on the way to a reachable ground enemy. It preserves ongoing orders in that branch. Siege groups, shared blast threats, air targets and observed hazards keep their ordinary handling.

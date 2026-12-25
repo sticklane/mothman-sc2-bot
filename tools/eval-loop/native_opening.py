@@ -27,6 +27,7 @@ STUDY_ALTERNATIVES = (
     "focus-fire",
     "bonus-fire",
     "idle-attack-move",
+    "covered-withdrawal",
     "steady-fire",
     "stop-on-loss",
     "assess-raid",

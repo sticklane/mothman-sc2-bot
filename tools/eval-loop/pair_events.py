@@ -71,6 +71,8 @@ def extract(tracker, commands, *, scenario=False):
     units = {}
     active = {}
     positions = []
+    last_position = {}
+    position_forms = {}
     direct = []
     for e in tracker:
         kind = e["_event"].rsplit(".", 1)[-1]
@@ -84,6 +86,7 @@ def extract(tracker, commands, *, scenario=False):
                 idx += step
                 if idx in active:
                     positions.append((tick, active[idx], x, y))
+                    last_position[active[idx]] = tick
         elif kind in ("SUnitBornEvent", "SUnitInitEvent"):
             i = tag(e)
             active.pop(e["m_unitTagIndex"], None)
@@ -119,6 +122,10 @@ def extract(tracker, commands, *, scenario=False):
                 continue
             u = units[i]
             if kind == "SUnitTypeChangeEvent":
+                # A type change can follow the position event on the same
+                # loop. Preserve the sampled form without retiming the morph.
+                if last_position.get(i) == tick:
+                    position_forms.setdefault(f"{tick}/{i}", u[6][-1][1] if u[6] else u[2])
                 u[6].append((tick, clean(e["m_unitTypeName"])))
                 continue
             killer = e.get("m_killerPlayerId")
@@ -157,6 +164,7 @@ def extract(tracker, commands, *, scenario=False):
     return {
         "units": units,
         "positions": positions,
+        **({"position_forms": position_forms} if position_forms else {}),
         "events": sorted(direct, key=lambda e: e[0]),
     }
 

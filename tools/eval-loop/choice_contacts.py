@@ -229,12 +229,19 @@ def evidence(actors, foes, events, side):
     }
 
 
+def sampled_form(data, unit_record, tag, tick):
+    overrides = data.get("position_forms")
+    if overrides and (name := overrides.get(f"{tick}/{tag}")):
+        return name
+    return form(unit_record, tick)
+
+
 def positions(data):
     pts = defaultdict(dict)
     units = data["units"]
     for t, k, x, y in data["positions"]:
         u = units[k] if k in units else units[str(k)]
-        pts[t][k] = (u[0], unit(form(u, t)), x, y)
+        pts[t][k] = (u[0], unit(sampled_form(data, u, k, t)), x, y)
     return pts
 
 

@@ -347,6 +347,7 @@ class StudyFormations(unittest.TestCase):
             "focus-fire",
             "bonus-fire",
             "idle-attack-move",
+            "covered-withdrawal",
             "steady-fire",
             "stop-on-loss",
             "assess-raid",

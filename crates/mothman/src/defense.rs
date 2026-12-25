@@ -60,6 +60,7 @@ pub enum Directive {
     SplitFire,
     BonusFire,
     IdleAttackMove,
+    CoveredWithdrawal,
     SkipDuplicates,
     FocusFire,
     SteadyFire,
@@ -147,7 +148,8 @@ pub(crate) fn plan_orders(
     // movement and queue handling so the comparison isolates that decision.
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
-    let directive = if bonus_fire || idle_attack_move {
+    let withdraw = directive == Directive::CoveredWithdrawal;
+    let directive = if bonus_fire || idle_attack_move || withdraw {
         Directive::Hold
     } else {
         directive
@@ -308,11 +310,16 @@ pub(crate) fn plan_orders(
     let split_fire = directive == Directive::SplitFire && !siege;
     let collateral = (directive != Directive::FocusFire && siege)
         .then(|| splash::Exposure::new(frame, &enemies));
-    let shared_blasts: BTreeSet<_> = enemies
-        .iter()
-        .filter(|enemy| splash::shared_contact(frame, data, enemy))
-        .map(|enemy| enemy.tag)
-        .collect();
+    let mut impacts = Vec::new();
+    let mut shared_blasts = BTreeSet::new();
+    for enemy in &enemies {
+        if let Some(impact) = splash::shared_contact(frame, data, enemy) {
+            shared_blasts.insert(enemy.tag);
+            if withdraw && !siege {
+                impacts.push(impact);
+            }
+        }
+    }
     let preferred = if bonus_fire && !siege {
         bonus_fire::assignments(data, &shooters, &enemies)
     } else {
@@ -331,6 +338,16 @@ pub(crate) fn plan_orders(
         &preferred,
         |target| directive == Directive::Hold && working_hall(world, data, target, &enemies),
     ) {
+        // Assign shots against shared threats first. Recompute the next
+        // volley if some of the remaining shooters can withdraw together.
+        if !impacts.is_empty() && !shared_blasts.contains(&enemy.tag) {
+            impacts.extend_from_slice(&hazards);
+            let moved = splash::withdraw(world, data, map, &impacts, &mut shooters, &mut proposals);
+            impacts.clear();
+            if moved {
+                continue;
+            }
+        }
         let available = ready.len();
         if split_fire || (!siege && shared_blasts.contains(&enemy.tag)) {
             split_fire::limit_volley(data, enemy, &mut ready, |unit| {
@@ -1679,6 +1696,67 @@ mod assault_tests {
         ];
         raw.extend([if passable { 255 } else { 0 }; 32]);
         MapInfo::decode(&raw).unwrap()
+    }
+
+    #[test]
+    fn withdraw_only_a_group_with_a_clear_exit() {
+        let world = World::default();
+        let data = UnitData::default();
+        let hazard = Hazard {
+            point: (5., 5.),
+            radius: 2.2,
+        };
+        let kind = UnitType {
+            movement_speed: 3.,
+            ..Default::default()
+        };
+        let a = Unit {
+            tag: 1,
+            x: 6.,
+            y: 5.,
+            radius: 0.35,
+            ..Default::default()
+        };
+        let b = Unit {
+            tag: 2,
+            y: 5.5,
+            ..a.clone()
+        };
+        let other = Unit {
+            tag: 3,
+            x: 9.,
+            ..a.clone()
+        };
+        let queued = Unit {
+            tag: 4,
+            orders: vec![Order::default(); 2],
+            ..a.clone()
+        };
+        let mut shooters = vec![(&a, &kind), (&b, &kind), (&other, &kind), (&queued, &kind)];
+        let mut proposals = vec![];
+        let mut attempt = |passable: bool, group: &mut Vec<(&Unit, &UnitType)>| {
+            splash::withdraw(
+                &world,
+                &data,
+                &terrain(passable),
+                std::slice::from_ref(&hazard),
+                group,
+                &mut proposals,
+            )
+        };
+        assert!(!attempt(false, &mut shooters));
+        assert!(!attempt(
+            true,
+            &mut vec![(&a, &kind), (&other, &kind), (&queued, &kind)]
+        ));
+        assert!(attempt(true, &mut shooters));
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].order.ability, MOVE);
+        assert_eq!(proposals[0].tags, [1, 2]);
+        assert_eq!(
+            shooters.iter().map(|(u, _)| u.tag).collect::<Vec<_>>(),
+            [3, 4]
+        );
     }
 
     fn reloading_pair() -> (World, UnitData) {

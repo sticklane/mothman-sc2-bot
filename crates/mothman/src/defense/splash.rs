@@ -6,15 +6,17 @@ use std::collections::BTreeMap;
 /// with the nearest ground unit over one normal second, assuming a direct
 /// path and stationary defenders. Use the blast radius from
 /// lib/plan/multitask-harass-and-proxy.rkt.
-pub(super) fn shared_contact(frame: &FramePerception<'_>, data: &UnitData, enemy: &Unit) -> bool {
+pub(super) fn shared_contact(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    enemy: &Unit,
+) -> Option<Hazard> {
     const BANELING: u32 = 9;
     const BLAST: f32 = 2.2;
     if enemy.kind != BANELING || enemy.flying || enemy.health <= 0. || enemy.hallucination {
-        return false;
+        return None;
     }
-    let Some(kind) = data.units.get(&enemy.kind) else {
-        return false;
-    };
+    let kind = data.units.get(&enemy.kind)?;
     let exposed = |u: &Unit| {
         !u.flying
             && !u.hallucination
@@ -23,12 +25,10 @@ pub(super) fn shared_contact(frame: &FramePerception<'_>, data: &UnitData, enemy
             && data.units.get(&u.kind).is_some_and(|k| !k.structure)
     };
     let reach = kind.movement_speed + enemy.radius + frame.max_ally_radius;
-    let Some(near) = frame.nearest_with(Units::Allies, enemy.x, enemy.y, reach, exposed) else {
-        return false;
-    };
+    let near = frame.nearest_with(Units::Allies, enemy.x, enemy.y, reach, exposed)?;
     let gap = ((near.x - enemy.x).hypot(near.y - enemy.y) - near.radius - enemy.radius).max(0.);
     if gap > kind.movement_speed {
-        return false;
+        return None;
     }
     let impact = step(xy(enemy), direction(xy(enemy), xy(near)), gap.into());
     frame
@@ -41,7 +41,59 @@ pub(super) fn shared_contact(frame: &FramePerception<'_>, data: &UnitData, enemy
         .into_iter()
         .filter(|u| exposed(u) && distance_sq(impact, xy(u)) <= f64::from(BLAST + u.radius).powi(2))
         .nth(1)
-        .is_some()
+        .map(|_| Hazard {
+            point: impact,
+            radius: BLAST.into(),
+        })
+}
+
+/// Only consider shooters left after the shared threats have been assigned.
+/// A common destination must clear every member's footprint. Let isolated
+/// shooters keep firing instead of spending a move command on each one.
+pub(super) fn withdraw(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    danger: &[Hazard],
+    shooters: &mut Vec<(&Unit, &UnitType)>,
+    proposals: &mut Vec<Proposal>,
+) -> bool {
+    let mut away = Vec::new();
+    for &(unit, kind) in shooters.iter() {
+        if unit.flying
+            || kind.movement_speed <= 0.
+            || !overlapping(unit, danger)
+            || unit.orders.len() > 1
+        {
+            continue;
+        }
+        if let Some(point) = escape(world, data, map, unit, danger) {
+            away.push((unit, point));
+        }
+    }
+    let mut withdrawn = BTreeSet::new();
+    for &(_, dest) in &away {
+        let moving: Vec<_> = away
+            .iter()
+            .filter_map(|&(unit, _)| {
+                let start = xy(unit);
+                (!withdrawn.contains(&unit.tag)
+                    && distance_sq(start, dest) <= (STRIDE * 2.).powi(2)
+                    && opens_hazards(start, dest, unit, danger)
+                    && danger.iter().all(|h| {
+                        distance_sq(h.point, dest) >= (h.radius + f64::from(unit.radius)).powi(2)
+                    })
+                    && map.walkable(start, dest))
+                .then_some(unit.tag)
+            })
+            .collect();
+        if moving.len() >= 2 {
+            withdrawn.extend(moving.iter().copied());
+            proposals.push(move_proposal(moving, dest));
+        }
+    }
+    shooters.retain(|(unit, _)| !withdrawn.contains(&unit.tag));
+    !withdrawn.is_empty()
 }
 
 // Tank rings from lib/sc2-unit-tester-lotv.rkt.

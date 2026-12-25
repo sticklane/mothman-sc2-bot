@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from math import dist
 from pathlib import Path
 
-from choice_contacts import decode
+from choice_contacts import decode, sampled_form
 from clips import _streams
 from duel_advisor import history
 from interactions import form
@@ -33,7 +33,7 @@ def roster(data, fixture):
     rows = {}
     for tag, (cx, cy) in frame.items():
         unit = data["units"][tag]
-        kind = ALL_UNIT_IDS.get(form(unit, tick))
+        kind = ALL_UNIT_IDS.get(sampled_form(data, unit, tag, tick))
         if unit[0] in (1, 2) and kind and dist((x, y), (cx, cy)) <= CONTACT_RADIUS:
             rows[tag] = (1 if unit[0] == side else 2, kind, cx - x, cy - y)
     if rows[anchor][0] != 1 or Counter(rows.values()) != Counter(
@@ -50,8 +50,9 @@ def command_window(fixture, data, commands, tracker, actors, end):
     foes = defaultdict(list)
     for k, xy in positions.items():
         unit = data["units"][k]
-        if unit[0] == 3 - fixture["side"] and form(unit, tick) in ALL_UNIT_IDS:
-            foes[form(unit, tick)].append(xy)
+        name = sampled_form(data, unit, k, tick)
+        if unit[0] == 3 - fixture["side"] and name in ALL_UNIT_IDS:
+            foes[name].append(xy)
     deaths = {
         event_tag(e): e["_gameloop"] - tick
         for e in tracker
@@ -102,10 +103,7 @@ def command_window(fixture, data, commands, tracker, actors, end):
     }
 
 
-def source(path, fixture, contact_model):
-    digest = sha(path)
-    if fixture["key"] != "pro" + digest:
-        raise ValueError("replay hash mismatch")
+def decode_game(path):
     with _streams(path) as (archive, header, proto):
         build = header["m_version"]["m_baseBuild"]
         tracker = list(
@@ -121,6 +119,15 @@ def source(path, fixture, contact_model):
         if commands is None:
             raise ValueError(f"unmapped pro commands for build {build}")
         data = extract(tracker, ())
+    return header, tracker, commands, data
+
+
+def source(path, fixture, contact_model):
+    digest = sha(path)
+    if fixture["key"] != "pro" + digest:
+        raise ValueError("replay hash mismatch")
+    header, tracker, commands, data = decode_game(path)
+    build = header["m_version"]["m_baseBuild"]
     anchor, tags = roster(data, fixture)
     side, tick = fixture["side"], fixture["tick"]
     mu = fixture.get("matchup", "TvT")
