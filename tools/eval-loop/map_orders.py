@@ -224,6 +224,22 @@ def contact(point, tag, allies, enemies):
     )
 
 
+def click_direction(origin, goal, opponents):
+    """Project a future move click onto the nearest contact at observation time."""
+    if not opponents or goal == origin:
+        return None
+    distance, enemy = min((dist(origin, p), p) for p in opponents)
+    if not 0 < distance <= 12 or dist(origin, goal) == 0:
+        return None
+    x, y = origin
+    a, b = goal[0] - x, goal[1] - y
+    dx, dy = enemy[0] - x, enemy[1] - y
+    dot = a * dx + b * dy
+    if abs(dot) <= abs(a * dy - b * dx):
+        return "lateral"
+    return "forward" if dot > 0 else "back"
+
+
 def records(
     data,
     orders,
@@ -294,6 +310,10 @@ def records(
                     ydata.update(target_evidence(data, side, target, at, name))
                 if point is not None:
                     ydata["destination"] = zone(point, side, tick, sites)
+                    if with_motion and spawn_only and kind == "move":
+                        ydata["click_direction"] = click_direction(
+                            (x, y), point, opponents
+                        )
                 if (
                     kind == "target"
                     and target in frame

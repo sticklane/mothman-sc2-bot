@@ -5907,3 +5907,53 @@ same corrected examples. Report the number of true direct orders among
 all samples, top choices and correct direct choices separately. Check
 zone changes against the stay-in-zone baseline. A better overall order
 score can still hide poor recall on rare orders.
+
+### Does the predicted opening help in combat?
+
+Use a frozen lane model, the verified target model and the same unit data used
+for target training. Train a separate classifier for the direction of a Move
+click. Each label compares the next move in the 90-loop window with the vector
+to the nearest opposing mobile unit within 12 tiles at observation time.
+Clicks less than 45 degrees from that vector count as forward. Clicks less
+than 45 degrees from the opposite vector count as back. Other clicks count as
+lateral. Omit zero vectors. The click never enters the inputs. Replay tracker
+contacts can include unseen enemies and positions can be stale.
+
+```bash
+python3 -B tools/eval-loop/move_direction.py "$runtime" "$out/direction"
+mkdir -p "$out/follow"
+for mu in PvZ TvZ ZvZ; do
+  for spec in "8274 1.5 0.75" "8275 1.75 -0.75"; do
+    read -r seed depth shift <<< "$spec"
+    for response in advance feint; do
+      extra=()
+      if [[ $response == feint ]]; then extra=(--feint); fi
+      python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" \
+        "$out/follow/$mu-$seed-$response.json" --motion "$out/lanes/motion.json" \
+        --matchup "$mu" --seed "$seed" --depth "$depth" --shift "$shift" \
+        --press --follow "${extra[@]}" || exit 1
+    done
+  done
+done
+python3 -B tools/eval-loop/motion_opening_results.py "$out"/follow/*.json \
+  --data "$wire/data.pb" --direction "$out/direction/direction.json" > "$out/follow.json"
+```
+
+Each start tests attack-move, one shared target chosen by the target model,
+moving toward contact and pulling back. SC2 repeats all four in reverse order.
+At loop 32 all friendly survivors attack-move toward the same objective.
+The lane model sees the starting contact and both spawns. The scorer uses
+the majority next order and, for Move, a majority direction from frame zero.
+It looks up the measured outcome of that opening. It abstains on ties,
+unsupported orders, lateral moves and moves without a direction model.
+Compare model coverage and losses against matched_point. Compare the fixed
+openings separately. The attack_only counts condition on a forced attack.
+
+Check losses, full wipes and confirmed clears at loop 240 and again at loop
+480 with --follow. A clear requires a surviving friendly unit and death
+events for all enemies. A detonation also removes a Baneling. Net health
+totals omit trials with missing enemies. Compare only matched visible pairs.
+Arrival labels require a surviving unit at loop 240. If no unit changes
+zones, use archived rotations to test the lane forecasts. Treat a feint and
+advance from one formation as related trials. This test scripts a single
+opening without the bot scheduler, upgrades or macro.

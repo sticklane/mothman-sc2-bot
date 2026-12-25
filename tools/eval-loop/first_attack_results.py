@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from first_attack import HORIZON, RESET, STEP
+from first_attack import HORIZON, RESET, STEP, checkpoints
 from volley_choice import measure
 
 
@@ -15,6 +15,10 @@ def verify(report):
     control = next(iter(trials.values()))
     if report["reset"] != RESET:
         raise ValueError("different observation window")
+    ticks = checkpoints(
+        report.get("motion_sha256"), report.get("case", {}).get("follow")
+    )
+    horizon = max(ticks)
     for r in trials.values():
         if (
             any(
@@ -29,9 +33,9 @@ def verify(report):
             int(t): {int(k): u for k, u in f.items()} for t, f in r["frames"].items()
         }
         deaths = {int(k): t for k, t in r["deaths"].items()}
-        if set(frames) != set(range(0, HORIZON + STEP, STEP)):
+        if set(frames) != set(range(0, horizon + STEP, STEP)):
             raise ValueError("incomplete frames")
-        for t in (STEP, RESET, 80, HORIZON):
+        for t in ticks:
             cut = {k: v for k, v in frames.items() if k <= t}
             result = measure(
                 cut,
@@ -97,12 +101,14 @@ def summarize(reports):
                     "build",
                     "map_sha256",
                     "model_sha256",
+                    "motion_sha256",
                     "data_sha256",
                     "guards_sha256",
                     "dispatcher_sha256",
                 )
             ),
             report["case"].get("caps"),
+            bool(report["case"].get("follow")),
             sorted(report["trials"]),
         )
         if signature and signature != now:

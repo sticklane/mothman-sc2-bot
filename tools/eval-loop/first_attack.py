@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from branch_drill import MAP, STEP, death_events, state, visible
+from motion_opening import ARRIVAL, anchors, forecast
 from native_opening import sha256
 from observe_workers import BUILD, client
 from play_review import save
@@ -24,6 +25,7 @@ FORCES = {
     "PvZ": (74, 5, (110, 3), (107, 2)),
 }
 POINT = (87, 90)
+BACK = (65, 90)
 ARMS = ("point", "support", "rank")
 RESET = 32
 HORIZON = 160
@@ -170,12 +172,32 @@ def still_attacking(before, after, orders, limits, confirm=None):
     return kept
 
 
+def checkpoints(motion, follow):
+    result = {STEP, RESET, 80, HORIZON}
+    if motion:
+        result.add(ARRIVAL)
+        if follow:
+            result.add(2 * ARRIVAL)
+    return result
+
+
 def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
     start(rpc, args, restart)
     obs, groups = setup(
         rpc, args.matchup, args.depth, args.shift, names, weapons, args.rear_count
     )
     row, choices = decide(args.matchup, groups, names, weapons, model)
+    lane = getattr(args, "motion", None)
+    checks_at = checkpoints(lane, getattr(args, "follow", False))
+    if lane:
+        row["motion"] = forecast(
+            args.lane_model,
+            args.matchup,
+            anchors(rpc, obs, args.race),
+            [(u.tag, names[u.unit_type], xy(u)) for u in groups[0]],
+            [(names[u.unit_type], xy(u)) for group in groups[1:] for u in group],
+        )
+    horizon = max(checks_at)
     prefix = hashlib.sha256(repr(state(obs)).encode()).hexdigest()
     us, front, back = [[u.tag for u in group] for group in groups]
     enemies = front + back
@@ -187,6 +209,8 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
     if arm in ("native", "intercept"):
         initial = []
         guard(rpc, obs, us)
+    elif arm in ("forward", "back"):
+        initial = [(us, 16, POINT if arm == "forward" else BACK)]
     elif arm in ("split", "brief", *CONDITIONAL):
         initial = assignments(groups, issued)
     else:
@@ -209,12 +233,12 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
             else (back, 23, (72, 90)),
         ],
     )
-    for t in range(STEP, HORIZON + STEP, STEP):
+    for t in range(STEP, horizon + STEP, STEP):
         obs = observe(rpc, 2 * STEP + t)
         frames[t] = capture(obs, roster)
         for tag in roster.intersection(death_events(obs)):
             deaths.setdefault(tag, t)
-        if t in (STEP, RESET, 80, HORIZON):
+        if t in checks_at:
             checks[t] = measure(frames, deaths, us, enemies, choices["rank"])
         # The final sighting can still include enemies on the frame where
         # the last defender dies. SC2 then rejects further opponent orders.
@@ -244,7 +268,7 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
             if not all(k in frames[t] for k in back):
                 raise ValueError("lost sight of rear line before counterattack")
             send(rpc, [(back, 23, (72, 90))])
-        if args.press and t < HORIZON:
+        if args.press and t < horizon:
             # The built-in AI can turn around after a successful input.
             # Keep the same attack order active on all observed opponents.
             group = front if t == STEP and args.feint else enemies
@@ -284,6 +308,8 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
 def run(rpc, args, names, weapons, model, folder):
     trials = {}
     arms = (*ARMS, "watch", "split") if args.variants else ARMS
+    if getattr(args, "motion", None):
+        arms = ("point", "rank", "forward", "back")
     if args.guards:
         arms = (
             ("native", "brief", "adaptive", "confirmed")
@@ -394,7 +420,21 @@ def main():
         action="store_true",
         help="compare Rust controllers from release, adding both scripted openings with --compare-types",
     )
+    mode.add_argument(
+        "--motion",
+        type=Path,
+        help="test point attacks, focus fire and both movement directions through loop 240",
+    )
+    p.add_argument(
+        "--follow", action="store_true", help="continue motion trials to loop 480"
+    )
     args = p.parse_args()
+    if args.follow and not args.motion:
+        p.error("--follow requires --motion")
+    motion_hash = None
+    if args.motion:
+        motion_hash = sha256(args.motion)
+        args.lane_model = json.loads(args.motion.read_bytes())
     if args.dispatcher:
         if not args.caps or not all(
             math.isfinite(cap) and cap > 0 for cap in args.caps
@@ -446,6 +486,7 @@ def main():
                 "build": BUILD,
                 "map_sha256": sha256(args.home / "Maps" / MAP),
                 "model_sha256": model_hash,
+                "motion_sha256": motion_hash,
                 "data_sha256": data_hash,
                 "trials": trials,
                 "reset": RESET,
@@ -454,7 +495,9 @@ def main():
                 else None,
                 "guards_sha256": sha256(args.guards) if args.guards else None,
                 "case": {
-                    k: v for k, v in vars(args).items() if not isinstance(v, Path)
+                    k: v
+                    for k, v in vars(args).items()
+                    if not isinstance(v, Path) and k != "lane_model"
                 },
             }
         ),
