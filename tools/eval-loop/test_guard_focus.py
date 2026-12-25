@@ -49,3 +49,70 @@ class GuardFocusTest(unittest.TestCase):
         for text in ("", "[]\n[]", '[{"units":[2],"ability":23,"target":1}]'):
             with self.assertRaises(ValueError):
                 play(text)
+
+
+class TransitionTest(unittest.TestCase):
+    def actor(self, cooldown=0, target=7, kind=48):
+        order = SimpleNamespace(
+            ability_id=23,
+            target_unit_tag=target,
+            HasField=lambda field: field == "target_world_space_pos",
+        )
+        return SimpleNamespace(unit_type=kind, weapon_cooldown=cooldown, orders=[order])
+
+    def test_recorded_changes_separate_reissues_and_interruptions(self):
+        from guard_focus import transitions
+
+        frames = {
+            t: {1: self.actor(3 if t == 4 else 9), 2: self.actor(0, 0)}
+            for t in (4, 8, 12, 16)
+        }
+        frames[4][1].orders.append(self.actor(target=0).orders[0])
+        before = {(4, 1, 7), (4, 2, 9)}
+        rows = transitions(
+            frames, before | {(4, 3, 10)}, before | {(4, 4, 11)}, {(4, 1, 7)}, 4
+        )
+        self.assertEqual(len(rows), 2)
+        same, removed = rows
+        self.assertEqual(
+            (same["prior"], same["reloading"], same["queued"], same["evidence"]),
+            ("same target", True, True, "cooldown rose"),
+        )
+        self.assertEqual(
+            (removed["prior"], removed["removed"], removed["evidence"]),
+            ("attack move", True, "no reset"),
+        )
+
+    def test_incomplete_observation_cannot_imply_missed_shot(self):
+        from guard_focus import follow
+
+        frames = {0: {1: self.actor()}, 8: {1: self.actor(9)}}
+        self.assertEqual(follow(frames, (0, 1, 8), 4)["evidence"], "incomplete")
+        frames[4] = {1: self.actor(12, kind=105)}
+        self.assertEqual(follow(frames, (0, 1, 8), 4)["evidence"], "incomplete")
+        frames[4] = {1: self.actor()}
+        result = follow(frames, (0, 1, 8), 4)
+        self.assertEqual((result["prior"], result["after_loops"]), ("switch target", 8))
+
+    def test_queued_move_can_advance_change_or_disappear(self):
+        from guard_focus import queued_move
+
+        actor = self.actor()
+        move = SimpleNamespace(
+            ability_id=16, HasField=lambda field: True, target_world_space_pos=(1, 2)
+        )
+        actor.orders.append(move)
+        self.assertEqual(queued_move(actor, None), "incomplete")
+        self.assertEqual(queued_move(actor, actor), "queued")
+        following = self.actor()
+        self.assertEqual(queued_move(actor, following), "absent")
+        following.orders = [move]
+        self.assertEqual(queued_move(actor, following), "active")
+        following.orders = [
+            SimpleNamespace(
+                ability_id=16,
+                HasField=lambda field: True,
+                target_world_space_pos=(9, 2),
+            )
+        ]
+        self.assertEqual(queued_move(actor, following), "absent")

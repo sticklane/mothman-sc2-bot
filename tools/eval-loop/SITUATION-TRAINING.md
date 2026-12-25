@@ -29,6 +29,19 @@ python3 -B tools/eval-loop/target_choices.py "$orders" "$out/choices.json"
 
 Use the compressed output of `role_orders.py` as `$orders`. Each row counts orders where the selected group has at least two members and the local sample has multiple enemy ground types. Check the first direct choice per game and nearby point attacks as well as repeated targeting. Examples include game, side, loop and target. A type in the sample may be out of range or obscured. Check player vision and viable approach paths before testing a change.
 
+### Does a pro order prediction transfer to short fights?
+
+Save each duel with `--capture-inputs` and a separate replay directory. Use the weights from `map_orders.py`. Pass one arena file per replay.
+
+```sh
+python3 -B tools/eval-loop/duel_advisor.py "$model/weights.json" "$runs"/*/*/*/arena.json > "$out/orders.json"
+python3 -B tools/eval-loop/guard_focus.py "$before" "$after" "$runs"/*/*/Current-*/arena.json > "$out/focus.jsonl"
+```
+
+Check the coverage counts first. The advisor samples each starting unit still present at the beginning of a complete 90-loop window, using the player's observation before commands. It scores the first accepted move, point attack, visible enemy target, hold or Blink. A group order contributes one sample per unit. The model needs five pro games in the matching context. It pools the matchup prior across game phases because setup time in drills is arbitrary. The lane runs between the two starting bases. Other base sites are ignored here. The pro tracker samples positions sparsely and can miss nearby opponents.
+
+Use `guard_focus.py` with two Rust guard binaries to check which direct assignments change on identical inputs. For a move queued immediately behind the active order, check whether the same destination remains queued, becomes active, or is absent at the next observation. A move could also have completed or changed intentionally. A cooldown increase over three updates is evidence of firing in the recorded run. Overlapping windows can observe the same shot. The evidence cannot identify the victim or say what would happen under a different order. Compare losses in paired live drills from both starting sides before adopting a suggestion.
+
 ### Can a rush still defend its workers?
 
 Build each candidate in a new directory. Cargo can reuse another variant's library when copies of the same crate share a target directory and preserve file timestamps. The trial builder freezes the source and lockfile and records source and binary hashes. Keep all three output directories under the arena checks directory.

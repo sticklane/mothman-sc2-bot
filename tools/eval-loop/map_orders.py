@@ -284,6 +284,14 @@ def features(task, mu, unit, phase, previous, goal, nearby, y):
     return common, common + (unit,) + (() if task == "location" else (y["location"],))
 
 
+def probabilities(ref, base):
+    """Shrink the conditional counts toward ten observations from the prior."""
+    return {
+        k: (ref[k] + 10 * base[k] / base.total()) / (ref.total() + 10)
+        for k in ref.keys() | base.keys()
+    }
+
+
 def evaluate(jobs, accounts=None):
     """Compare conditional distributions with a matchup and time baseline."""
     counts = defaultdict(Counter)
@@ -323,13 +331,9 @@ def evaluate(jobs, accounts=None):
                 n = len(support[task, fine])
                 if n < 5:
                     continue
-                choice = max(
-                    ref.keys() | base.keys(),
-                    key=lambda k: (ref[k] + 10 * base[k] / base.total(), k),
-                )
-                p = (ref[choice] + 10 * base[choice] / base.total()) / (
-                    ref.total() + 10
-                )
+                probs = probabilities(ref, base)
+                choice = max(probs, key=lambda k: (probs[k], k))
+                p = probs[choice]
                 bucket["scored"] += 1
                 bucket["baseline"] += label == base.most_common(1)[0][0]
                 bucket["correct"] += label == choice
@@ -345,9 +349,7 @@ def evaluate(jobs, accounts=None):
                         totals = profile[split, group]
                         totals["sampled"] += 1
                         totals[label] += 1
-                        totals["expected_targets"] += (
-                            ref["target"] + 10 * base["target"] / base.total()
-                        ) / (ref.total() + 10)
+                        totals["expected_targets"] += probs.get("target", 0)
                 if task in ("arrival", "destination", "target_zone"):
                     bucket["same_zone"] += label == y["location"]
                 if (

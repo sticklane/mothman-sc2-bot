@@ -3,6 +3,7 @@
 import argparse
 import json
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 from drill_orders import observation, plan
@@ -82,6 +83,106 @@ def replay_orders(binary, wire, frames):
     return assignments
 
 
+def prior_order(unit, target):
+    """Classify the active order only. A queued move is not a current move."""
+    if not unit.orders:
+        return "idle"
+    active = unit.orders[0]
+    if active.ability_id in (23, 3674):
+        if active.target_unit_tag:
+            return (
+                "same target" if active.target_unit_tag == target else "switch target"
+            )
+        if active.HasField("target_world_space_pos"):
+            return "attack move"
+    return "move" if active.ability_id == 16 else "other"
+
+
+def queued_move(unit, following):
+    """Is the original queued move still present or active at the next update?"""
+    if len(unit.orders) < 2 or unit.orders[1].ability_id != 16:
+        return "none"
+    move = unit.orders[1]
+    if not move.HasField("target_world_space_pos"):
+        return "none"
+    if following is None or following.unit_type != unit.unit_type:
+        return "incomplete"
+    for i, order in enumerate(following.orders):
+        if (
+            order.ability_id == 16
+            and order.HasField("target_world_space_pos")
+            and order.target_world_space_pos == move.target_world_space_pos
+        ):
+            return "queued" if i else "active"
+    # The move could have completed, been replaced or been cancelled.
+    return "absent"
+
+
+def follow(frames, item, step):
+    """Watch three contiguous updates of the original actor.
+
+    A cooldown increase is a firing signal. It cannot establish which
+    enemy was hit or whether withholding the order would have helped.
+    """
+    tick, tag, target = item
+    unit = frames[tick][tag]
+    last = unit.weapon_cooldown
+    result = {
+        "prior": prior_order(unit, target),
+        "reloading": last > 0,
+        "queued": len(unit.orders) > 1,
+        "next_move": queued_move(unit, frames.get(tick + step, {}).get(tag)),
+        "evidence": "no reset",
+    }
+    for dt in range(step, 4 * step, step):
+        following = frames.get(tick + dt, {}).get(tag)
+        if following is None or following.unit_type != unit.unit_type:
+            result["evidence"] = "incomplete"
+            break
+        if following.weapon_cooldown > last:
+            result["evidence"] = "cooldown rose"
+            result["after_loops"] = dt
+            break
+        last = following.weapon_cooldown
+    return result
+
+
+def transitions(frames, actual, base, trial, step):
+    """Count recorded assignments only. Do not score unexecuted trial orders."""
+    if step <= 0:
+        raise ValueError("positive observation interval required")
+    counts = Counter()
+    for item in base & actual:
+        tick, tag, _ = item
+        if tag not in frames.get(tick, {}):
+            raise ValueError("attack actor missing from capture")
+        obs = follow(frames, item, step)
+        counts[
+            frames[tick][tag].unit_type,
+            item not in trial,
+            obs["prior"],
+            obs["reloading"],
+            obs["queued"],
+            obs["next_move"],
+            obs["evidence"],
+        ] += 1
+    return [
+        {
+            "unit_type": kind,
+            "removed": removed,
+            "prior": prior,
+            "reloading": reload,
+            "queued": queued,
+            "next_move": move,
+            "evidence": signal,
+            "assignments": count,
+        }
+        for (kind, removed, prior, reload, queued, move, signal), count in sorted(
+            counts.items()
+        )
+    ]
+
+
 def compare(frames, actual, base, trial):
     def describe(item):
         tick, tag, target = item
@@ -123,7 +224,15 @@ def main():
         wire, frames, actual = load_capture(path, args.step)
         base = replay_orders(args.before, wire, frames)
         trial = replay_orders(args.after, wire, frames)
-        print(json.dumps({"arena": str(path), **compare(frames, actual, base, trial)}))
+        print(
+            json.dumps(
+                {
+                    "arena": str(path),
+                    **compare(frames, actual, base, trial),
+                    "transitions": transitions(frames, actual, base, trial, args.step),
+                }
+            )
+        )
 
 
 if __name__ == "__main__":
