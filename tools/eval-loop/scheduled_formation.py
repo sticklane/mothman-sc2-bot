@@ -20,6 +20,8 @@ from guard_focus import load_capture
 from native_opening import sha256
 from observe_workers import BUILD, client
 from play_review import save
+from recipient_weapons import catalogue
+from recipient_weapons import features as weapon_features
 from volley_choice import measure
 from volley_controller import ScheduledGuards
 from worker_choice import observe, send, start
@@ -91,9 +93,10 @@ def trial(rpc, args, units, guard, restart):
     deaths, frames, checks = {}, {}, {}
     start_tick = obs.game_loop
     warmup = getattr(args, "warmup", 0)
+    previous, weapon_state = None, None
     for n in range(0, END + STEP, STEP):
         if n:
-            obs = observe(rpc, n + 2 * STEP)
+            previous, obs = obs, observe(rpc, n + 2 * STEP)
         frames[n] = capture(obs, tags)
         for tag in tags.intersection(death_events(obs)):
             deaths.setdefault(tag, n)
@@ -105,11 +108,20 @@ def trial(rpc, args, units, guard, restart):
         if not live or n == END:
             continue
         guard.skip_duplicates = n >= warmup and guard.omit_at in ("all", obs.game_loop)
-        guard(rpc, obs, live)
+        commands = guard(rpc, obs, live)
+        if guard.capture_weapons and weapon_state is None and n >= warmup:
+            omitted = repeated_recipients(commands, frames[n])
+            if omitted:
+                static = rpc(
+                    data=sc.RequestData(unit_type_id=True, effect_id=True)
+                ).data
+                weapon_state = weapon_features(
+                    obs, catalogue(static), omitted, previous=previous
+                )
         foe = visible_opponents(obs, frames[n], theirs)
         if foe and any(u.tag in live and not u.is_flying for u in obs.raw_data.units):
             send(rpc, [(foe, 23, tuple(args.press))])
-    return {
+    result = {
         "prefix": prefix,
         "start_tick": start_tick,
         "warmup": warmup,
@@ -120,6 +132,20 @@ def trial(rpc, args, units, guard, restart):
         "ours": ours,
         "theirs": theirs,
     }
+    if weapon_state is not None:
+        result["weapon_state"] = weapon_state
+    return result
+
+
+def repeated_recipients(commands, frame):
+    repeated = {}
+    for c in commands:
+        if c["ability"] not in (23, 3674) or not c["target"] or c["queued"]:
+            continue
+        matched = [tag for tag in c["units"] if frame[tag][4] == c["target"]]
+        if 0 < len(matched) < len(c["units"]):
+            repeated.update((tag, c["target"]) for tag in matched)
+    return repeated
 
 
 def first_repeat(control):
@@ -127,13 +153,10 @@ def first_repeat(control):
     for tick, commands in control["commands"]:
         if tick - control["start_tick"] < control.get("warmup", 0):
             continue
-        frame = control["frames"][tick - control["start_tick"]]
-        for c in commands:
-            if c["ability"] not in (23, 3674) or not c["target"] or c["queued"]:
-                continue
-            matches = [frame[tag][4] == c["target"] for tag in c["units"]]
-            if any(matches) and not all(matches):
-                return tick
+        if repeated_recipients(
+            commands, control["frames"][tick - control["start_tick"]]
+        ):
+            return tick
     return None
 
 
@@ -150,6 +173,7 @@ def run(rpc, args, units, folder):
     trials = {}
     for arm in (*policies, *reversed(policies)):
         guard = ScheduledGuards(policies[arm].resolve(), folder, args.caps)
+        guard.capture_weapons = recipients and arm == "hold"
         guard.intercept_banelings = arm == "intercept" or (
             arm == "candidate" and not hold_only
         )

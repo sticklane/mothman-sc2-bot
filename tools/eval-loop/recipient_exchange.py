@@ -186,7 +186,7 @@ def example(data):
     omitted = check_change(hold, arms["first"], tick)
     if check_change(hold, arms["all"], tick) != omitted:
         raise ValueError("interventions differ at first order")
-    return {
+    result = {
         "scenario": data["scenario"],
         "changed": True,
         "tick": tick,
@@ -201,6 +201,14 @@ def example(data):
             for name, arm in arms.items()
         },
     }
+    if "weapon_state" in hold:
+        state = hold["weapon_state"]
+        if state["tick"] != tick or [
+            (row["actor"], row["target"]) for row in state["actors"]
+        ] != [(tag, hold["frames"][at][tag][4]) for tag in omitted]:
+            raise ValueError("weapon observation does not match the paired decision")
+        result["weapon_state"] = state
+    return result
 
 
 if __name__ == "__main__":
