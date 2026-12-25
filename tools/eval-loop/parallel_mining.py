@@ -244,6 +244,8 @@ def model_sample(host, game, trace, layout):
     sites = {1: own, 2: [(0, (x + 0.5, y + 0.5))]}
     name = {"Terran": "SCV", "Protoss": "Probe", "Zerg": "Drone"}[race]
     return {
+        "map": host["map"],
+        "map_sha256": host["map_sha256"],
         "replay": host["replay_sha256"],
         "binary": host["binary_sha256"],
         "matchup": race[0] + "vZ",

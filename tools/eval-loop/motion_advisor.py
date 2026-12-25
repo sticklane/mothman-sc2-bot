@@ -8,8 +8,10 @@ from map_orders import read_jobs
 from play_review import save
 
 
-def examples(runtime, *, contact=False):
-    for split, digest, rows in read_jobs(runtime, None, with_motion=True):
+def examples(runtime, *, contact=False, worker_orders=False):
+    for split, digest, rows in read_jobs(
+        runtime, None, with_motion=True, worker_orders=worker_orders
+    ):
         for row, motion in rows:
             mu, name, _, _, _, _, _, previous, goal, nearby, y = row
             if "arrival" in y or "order" in y:

@@ -116,6 +116,25 @@ python3 -B tools/eval-loop/expansion_mining.py report --raid "$vision" "$out"/{c
 
 The report checks the map, replay hash, side, original hall tag and observation times. Count an unload when a loaded miner returning to that hall loses its cargo nearby on the next observation. This can miss fast transitions. Total minerals collected includes other bases. Repeat both binaries since the lobby seed and unit paths can vary.
 
+### Do worker forecasts transfer to other maps?
+
+Rebuild the drill reports from the recorded games to include map hashes, visible unit counts and mineral orders. Use the general motion weights for the reports. The worker network has a separate order vocabulary. After the parallel mining report below, run these checks on both arms together. You can append expansion motion reports to the input list. Use each replay once.
+
+```bash
+reports=("$out/base-models.json" "$out/clean-models.json")
+export OMP_NUM_THREADS=2
+python3 -B tools/eval-loop/worker_orders.py train "$runtime" "$out/workers.json"
+python3 -B tools/eval-loop/worker_orders.py score "$out/workers.json" "$out/orders.json" "${reports[@]}"
+python3 -B tools/eval-loop/worker_risk.py train "$runtime" "$out/context.json" --context
+python3 -B tools/eval-loop/worker_transfer.py "$out/context.json" "$out/transfer.json" "${reports[@]}"
+```
+
+The worker network predicts the next observed move, attack on a point, direct enemy target, hold or mineral order and the base or lane occupied 240 loops later. A mineral order means an explicit command targeting a verified mineral field. It can be a mineral walk. Automatic gathering and cargo returns have no label. Keep unobserved commands and missing arrivals out of the respective denominators. Count workers in group commands individually. Pro selections can include units unable to execute an order. Check direct targets and crossings separately. Compare with always moving and staying in the current zone. Agreement with a bot command alone cannot tell us whether it helped.
+
+The optional risk model adds exact separation, counts of workers and other mobile units on each side within 4 and 12, and counts by enemy type within 12. It log transforms these inputs and uses an L2 penalty of 10 selected by five training folds grouped by replay. It preserves the original risk and distance models. Older observations still work with the original weights.
+
+For each held-out map hash, fit a single offset to each frozen model's log odds using only the other maps. Match the worker death rate there with half a positive and half a negative observation added. Include that constant forecast as a baseline. Compare Brier error within each map and across all eligible workers. At least two maps need labeled contacts. The adjusted estimates apply to the scripted drill mix. Similar layouts, command budgets and attacks can recur across folds. Never infer ladder risk or a benefit from a particular command from this check alone.
+
 ### Can workers keep mining during simultaneous attacks?
 
 Use a fresh output directory outside the repository and frozen binaries for both arms. Build the scripted raider with support for separate attack destinations. Start with one pair by appending `--cases north-Terran-blast-usual` to each Python invocation. Inspect the first changed order before running the full matrix in a new directory.

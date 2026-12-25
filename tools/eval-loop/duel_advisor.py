@@ -80,12 +80,19 @@ def forecast(
     }
 
 
-def history(log, enemies):
+def history(log, enemies, *, minerals=None):
     by_actor = defaultdict(list)
     for tick, ability, code, tags, target, *_ in sorted(log, key=lambda c: c[0]):
         if code != 1:
             continue
-        if isinstance(target, int) and ability in (1, 23, 3674):
+        if (
+            minerals is not None
+            and isinstance(target, int)
+            and ability in (1, 3666)
+            and target & 0xFFFFFFFF in minerals
+        ):
+            kind = "mineral"
+        elif isinstance(target, int) and ability in (1, 23, 3674):
             kind = "target" if target in enemies(tick) else None
         elif isinstance(target, list):
             kind = {

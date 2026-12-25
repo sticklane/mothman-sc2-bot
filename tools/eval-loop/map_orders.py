@@ -142,7 +142,7 @@ def contact(point, tag, allies, enemies):
     )
 
 
-def records(data, orders, side, end, mu, *, with_motion=False):
+def records(data, orders, side, end, mu, *, with_motion=False, worker_orders=False):
     sites = landmarks(data["units"])
     if (
         any(not a or a[0][0] != 0 for a in sites.values())
@@ -152,12 +152,10 @@ def records(data, orders, side, end, mu, *, with_motion=False):
     frames = positions(data)
     by_tick = defaultdict(list)
     prior = defaultdict(dict)
+    allowed = {"attack", "target", "move", "hold"}
+    allowed.add("mineral" if worker_orders else "blink")
     for t, owner, tags, kind, target, point in orders:
-        if (
-            owner == side
-            and tags
-            and kind in ("attack", "target", "move", "hold", "blink")
-        ):
+        if owner == side and tags and kind in allowed:
             sampled = (t + 239) // 240 * 240
             if sampled - t <= 90:
                 for tag in tags:
@@ -190,6 +188,8 @@ def records(data, orders, side, end, mu, *, with_motion=False):
             ]
         for tag, (owner, name, x, y) in frame.items():
             if owner != side or name not in MOBILE:
+                continue
+            if worker_orders and name not in ("scv", "probe", "drone"):
                 continue
             here = zone((x, y), side, tick, sites)
             _, previous, dest = prior[tick].get(tag, (0, "unknown", None))
@@ -264,7 +264,7 @@ def pro_games(root):
         yield sha, group, json.loads(pair.read_bytes()), command
 
 
-def read_jobs(root, out, *, with_motion=False):
+def read_jobs(root, out, *, with_motion=False, worker_orders=False):
     for sha, group, data, command in pro_games(root):
         with gzip.open(command) as stream:
             actions = json.load(stream)
@@ -272,7 +272,15 @@ def read_jobs(root, out, *, with_motion=False):
             yield (
                 split,
                 sha,
-                records(data, actions, side, duration, mu, with_motion=with_motion),
+                records(
+                    data,
+                    actions,
+                    side,
+                    duration,
+                    mu,
+                    with_motion=with_motion,
+                    worker_orders=worker_orders,
+                ),
             )
     if out is None:
         return

@@ -54,12 +54,28 @@ class ExpansionAdvisorTest(unittest.TestCase):
 
         hidden = forecast()
         self.assertFalse(hidden["nearby"])
+        self.assertIsNone(hidden["neighborhood"])
         self.assertIsNone(hidden["actual"])
         self.assertEqual(hidden["spatial"], {})
         frame["enemy_cells"] = [[20, 2]]
         seen = forecast()
         self.assertEqual(seen["contact"][0], "baneling")
+        self.assertEqual(seen["neighborhood"]["types"], {"baneling": 1})
         self.assertEqual(seen["previous"], "unknown")
+        minerals = orders(frames.values(), minerals={99})
+        labeled = next(
+            window(
+                184,
+                frames,
+                sites,
+                orders(frames.values()),
+                {10},
+                set(),
+                worker_commands=minerals,
+            )
+        )
+        self.assertEqual(labeled["worker_command"]["actual"], "mineral")
+        self.assertEqual(labeled["actual"], "target")
         self.assertEqual(seen["actual"], "target")
         frames[424] = {"tick": 424, "units": [[10, False, 45, 1, 0]], "commands": []}
         later = forecast()

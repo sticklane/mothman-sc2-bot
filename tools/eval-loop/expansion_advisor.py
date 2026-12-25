@@ -15,8 +15,9 @@ from map_orders import MOBILE, contact, motion, zone
 from motion_advisor import drill_rows, infer, metrics
 from native_opening import sha256
 from pair_events import extract
+from pair_events import tag as tracker_tag
 from play_review import save
-from worker_risk import deaths, outcome
+from worker_risk import deaths, neighborhood, outcome
 
 # The formation catalogue omits workers. The motion model includes them.
 UNITS = NAMES | {45: "scv", 104: "drone", 84: "probe"}
@@ -27,14 +28,14 @@ def visible(frame):
     return {u[0]: u for u in frame["units"] if u[1] and cells.get(u[0]) == 2}
 
 
-def orders(frames):
+def orders(frames, *, minerals=None):
     enemies = {f["tick"]: visible(f) for f in frames}
     log = [
         (f["tick"], c["ability"], c["code"], c["tags"], c.get("point") or c["target"])
         for f in frames
         for c in f["commands"]
     ]
-    return history(log, enemies.get)
+    return history(log, enemies.get, minerals=minerals)
 
 
 def position(actor, frame):
@@ -44,12 +45,15 @@ def position(actor, frame):
     )
 
 
-def window(tick, frames, sites, commands, miners, away):
+def window(tick, frames, sites, commands, miners, away, *, worker_commands=None):
     """Only earlier points and this observation are inputs. Later events label them."""
     frame = frames[tick]
-    friends = [
-        (u[0], u[3:5]) for u in frame["units"] if not u[1] and UNITS.get(u[2]) in MOBILE
+    allies = [
+        (u[0], UNITS[u[2]], u[3:5])
+        for u in frame["units"]
+        if not u[1] and UNITS.get(u[2]) in MOBILE
     ]
+    friends = [(tag, pos) for tag, _, pos in allies]
     opponents = [
         (UNITS[u[2]], u[3:5])
         for u in visible(frame).values()
@@ -67,7 +71,20 @@ def window(tick, frames, sites, commands, miners, away):
         past = position(actor, frames.get(tick - 240, {}).get("units", ()))
         future = position(actor, frames.get(tick + 240, {}).get("units", ()))
         local = contact(point, tag, friends, opponents)
+        extra = {}
+        if tag in miners and worker_commands is not None:
+            (_, last, goal), (when, order, _) = command_pair(
+                worker_commands.get(tag, ()), tick
+            )
+            extra["worker_command"] = {
+                "previous": last,
+                "prior_goal": zone(goal, 1, tick, sites) if goal is not None else None,
+                "motion": motion(point, past, goal, 1, sites),
+                "actual": order,
+                "order_tick": when,
+            }
         yield {
+            **extra,
             "tick": tick,
             "tag": tag,
             "unit": UNITS[kind],
@@ -77,6 +94,11 @@ def window(tick, frames, sites, commands, miners, away):
             "prior_goal": zone(prior, 1, tick, sites) if prior is not None else None,
             "nearby": bool(local[3]),
             "contact": local,
+            **(
+                {"neighborhood": neighborhood(point, tag, allies, opponents)}
+                if tag in miners
+                else {}
+            ),
             "motion": motion(point, past, prior, 1, sites),
             "actual": actual,
             "order_tick": at,
@@ -120,12 +142,18 @@ def labeled_windows(host, frames, sites, miners, away, start, worker):
     final = {u[0] for u in frames[end]["units"] if not u[1]}
     commands = orders(frames.values())
     with _streams(Path(host["replay_path"])) as (archive, _, proto):
-        tracker = extract(
+        events = list(
             proto.decode_replay_tracker_events(
                 archive.read_file("replay.tracker.events")
-            ),
-            (),
+            )
         )
+        tracker = extract(events, ())
+        minerals = {
+            tracker_tag(e)
+            for e in events
+            if "MineralField" in str(e.get("m_unitTypeName", ""))
+        }
+    worker_commands = orders(frames.values(), minerals=minerals)
     # The API tag includes high bits absent from the tracker. Keep recycle bits.
     killed = deaths(tracker["events"])
     killers = {
@@ -144,7 +172,9 @@ def labeled_windows(host, frames, sites, miners, away, start, worker):
             raise ValueError("worker outcome disagrees with final SC2 observation")
     rows = []
     for tick in range(start, end - 89, 92):
-        for row in window(tick, frames, sites, commands, miners, away):
+        for row in window(
+            tick, frames, sites, commands, miners, away, worker_commands=worker_commands
+        ):
             key = row["tag"] & 0xFFFFFFFF
             row["killed"] = outcome(tick, end, killed.get(key))
             if tick == start and row["role"] == "miner":
@@ -194,6 +224,8 @@ def sample(path):
     rows = labeled_windows(host, frames, sites, miners, away, start, "SCV")
     return {
         "case": path.stem,
+        "map": host["map"],
+        "map_sha256": host["map_sha256"],
         "binary": host["binary_sha256"],
         "raider": host["opponent_binary_sha256"],
         "replay": host["replay_sha256"],
@@ -222,6 +254,8 @@ def sample(path):
 
 def evaluate(weights, games):
     model = json.loads(weights.read_bytes())
+    if model.get("worker_orders"):
+        raise ValueError("use worker_orders.py score for mineral orders")
     if set(model["train_games"]) & {g["replay"] for g in games}:
         raise ValueError("drill overlaps training")
     rows = list(drill_rows(games, contact=model.get("contact", False)))
