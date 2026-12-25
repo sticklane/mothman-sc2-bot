@@ -149,6 +149,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_contact_finishes_the_wounded_threat_and_releases_surplus() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            9,
+            UnitType {
+                movement_speed: 2.5,
+                ..Default::default()
+            },
+        );
+        let mut bane = world.enemies[&5].clone();
+        bane.kind = 9;
+        bane.health = 5.;
+        world.enemies.insert(5, bane.clone());
+        bane.tag = 6;
+        bane.health = 15.;
+        world.enemies.insert(6, bane);
+        let result = plan(&world, &data, &map, &[1, 2, 3]);
+        let shots: Vec<_> = result
+            .iter()
+            .map(|p| (p.order.target, p.tags.len()))
+            .collect();
+        assert_eq!(shots, [(5, 1), (6, 2)]);
+        // An aircraft and a hallucination cannot share a ground impact.
+        world.allies.get_mut(&2).unwrap().flying = true;
+        world.allies.get_mut(&3).unwrap().hallucination = true;
+        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+        // Protect an unassigned neighbor, but only during a plausible approach.
+        world.allies.get_mut(&2).unwrap().flying = false;
+        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 5);
+        for tag in [5, 6] {
+            world.enemies.get_mut(&tag).unwrap().x = 9.;
+        }
+        assert_eq!(plan(&world, &data, &map, &[1])[0].order.target, 4);
+    }
+
+    #[test]
     fn caps_each_target_and_leaves_surplus_shooters_in_place() {
         let (world, data, map) = fixture();
         let tags = &[1, 2, 3];
@@ -295,10 +331,16 @@ mod tests {
                 (u, &data.units[&u.kind])
             })
             .collect();
-        super::super::focus(data, world.enemies.values(), &shooters, |_| false)
-            .unwrap()
-            .0
-            .tag
+        super::super::focus(
+            data,
+            world.enemies.values(),
+            &shooters,
+            &Default::default(),
+            |_| false,
+        )
+        .unwrap()
+        .0
+        .tag
     }
 
     fn armored_pair() -> (World, UnitData) {

@@ -48,6 +48,18 @@ Compare `move_events` for the same-target assignments that differ between contro
 
 For `reload_events`, pass the same before and after binaries over both arms' recordings. Read the first new move per actor during a reload. Compare its accepted flag, displacement and health change at the first observation when the initial cooldown should have expired. Subtract `ready_after` from `reset_after` to estimate extra loops until the next cooldown increase. A missing reset is distinct from a missing observation. Changes in cooldown, unit speed, enemy contact and sampling can affect timing. Count the opportunities in each arm separately and check survival in the whole fight.
 
+### Did the unit actually have a choice of ground targets?
+
+For Banelings and Zerglings, run the following on the separate captures for each arm.
+
+```sh
+python3 -B tools/eval-loop/duel_targets.py --threat 9 --alternative 105 --radius 2.2 "$runs"/*/*/*/arena.json > "$out/targets.jsonl"
+```
+
+Count direct assignments only where both types and the chosen ground unit were visible and within the actor's nominal reach. Check `by_target`, the prior order, cooldown, and health of the weakest threat. A point attack makes no explicit choice. The range estimate uses the raw weapon catalog, unit radii and minimum range for deployed Tanks. Terrain, buffs and upgrades can change the actual firing opportunity.
+
+For each interval with a reported enemy death, inspect the nearby allies on the preceding observation. Overlapping areas count each ally once. Missing actors remain unknown unless SC2 confirmed death. The loss is a net health and shield decrease in the same interval. Other enemies and healing can contribute. Separate intervals with different death coverage, compare final survivors, and check for a change in proposed orders before interpreting the trade.
+
 ### Can a rush still defend its workers?
 
 Build each candidate in a new directory. Cargo can reuse another variant's library when copies of the same crate share a target directory and preserve file timestamps. The trial builder freezes the source and lockfile and records source and binary hashes. Keep all three output directories under the arena checks directory.

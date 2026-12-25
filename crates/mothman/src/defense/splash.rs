@@ -1,8 +1,50 @@
-//! Estimate friendly ground exposure at impact using the tank rings from
-//! lib/sc2-unit-tester-lotv.rkt. This is a snapshot, without travel prediction.
+//! Estimate shared ground exposure to contact explosives and friendly tank shots.
 use super::*;
 use std::collections::BTreeMap;
 
+/// Banelings lack an ordinary weapon in ResponseData. Project contact
+/// with the nearest ground unit over one normal second, assuming a direct
+/// path and stationary defenders. Use the blast radius from
+/// lib/plan/multitask-harass-and-proxy.rkt.
+pub(super) fn shared_contact(frame: &FramePerception<'_>, data: &UnitData, enemy: &Unit) -> bool {
+    const BANELING: u32 = 9;
+    const BLAST: f32 = 2.2;
+    if enemy.kind != BANELING || enemy.flying || enemy.health <= 0. || enemy.hallucination {
+        return false;
+    }
+    let Some(kind) = data.units.get(&enemy.kind) else {
+        return false;
+    };
+    let exposed = |u: &Unit| {
+        !u.flying
+            && !u.hallucination
+            && u.health > 0.
+            && !u.lifted()
+            && data.units.get(&u.kind).is_some_and(|k| !k.structure)
+    };
+    let reach = kind.movement_speed + enemy.radius + frame.max_ally_radius;
+    let Some(near) = frame.nearest_with(Units::Allies, enemy.x, enemy.y, reach, exposed) else {
+        return false;
+    };
+    let gap = ((near.x - enemy.x).hypot(near.y - enemy.y) - near.radius - enemy.radius).max(0.);
+    if gap > kind.movement_speed {
+        return false;
+    }
+    let impact = step(xy(enemy), direction(xy(enemy), xy(near)), gap.into());
+    frame
+        .query_radius(
+            Units::Allies,
+            impact.0 as f32,
+            impact.1 as f32,
+            BLAST + frame.max_ally_radius,
+        )
+        .into_iter()
+        .filter(|u| exposed(u) && distance_sq(impact, xy(u)) <= f64::from(BLAST + u.radius).powi(2))
+        .nth(1)
+        .is_some()
+}
+
+// Tank rings from lib/sc2-unit-tester-lotv.rkt.
 const OUTER: f32 = 1.25;
 
 // Count exposure in quarter hits. The impact is at the target's center.

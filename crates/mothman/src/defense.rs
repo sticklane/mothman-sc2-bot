@@ -273,6 +273,11 @@ pub(crate) fn plan_orders(
     let split_fire = directive == Directive::SplitFire && !siege;
     let collateral = (directive != Directive::FocusFire && siege)
         .then(|| splash::Exposure::new(frame, &enemies));
+    let shared_blasts: BTreeSet<_> = enemies
+        .iter()
+        .filter(|enemy| splash::shared_contact(frame, data, enemy))
+        .map(|enemy| enemy.tag)
+        .collect();
     let group_tags = tags;
     let mut assigned_targets = BTreeSet::new();
     while let Some((enemy, mut ready)) = focus(
@@ -282,10 +287,11 @@ pub(crate) fn plan_orders(
             .copied()
             .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
         &shooters,
+        &shared_blasts,
         |target| directive == Directive::Hold && working_hall(world, data, target, &enemies),
     ) {
         let available = ready.len();
-        if split_fire {
+        if split_fire || (!siege && shared_blasts.contains(&enemy.tag)) {
             split_fire::limit_volley(data, enemy, &mut ready, |unit| {
                 enemies.iter().any(|other| {
                     other.tag != enemy.tag
@@ -878,6 +884,7 @@ fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
     shooters: &[(&'a Unit, &UnitType)],
+    shared_blasts: &BTreeSet<u64>,
     working_line: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
     enemies
@@ -925,12 +932,21 @@ fn focus<'a>(
                 && split_fire::volley(data, enemy, &ready)
                     .is_some_and(|v| defer_shot(armed, v.minimum_only, v.lethal.is_some()));
             let hp = enemy.health + enemy.shield;
-            Some((enemy, ready, (armed, !defer), hp, active))
+            let shared = shared_blasts.contains(&enemy.tag);
+            Some((enemy, ready, (shared, armed, !defer), hp, active))
         })
         .max_by(
             |(a, shots_a, rank_a, hp_a, active_a), (b, shots_b, rank_b, hp_b, active_b)| {
                 rank_a
                     .cmp(rank_b)
+                    // Finish a shared threat before switching to one with more shooters.
+                    .then_with(|| {
+                        if rank_a.0 {
+                            hp_b.total_cmp(hp_a)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then(shots_a.len().cmp(&shots_b.len()))
                     .then_with(|| hp_b.total_cmp(hp_a))
                     .then(active_a.cmp(active_b))
@@ -1433,7 +1449,14 @@ mod tests {
         };
         let shooters = [(&tank, &deployed), (&marine, &rifle)];
         let data = UnitData::default();
-        let (_, ready) = focus(&data, [&target].into_iter(), &shooters, |_| false).unwrap();
+        let (_, ready) = focus(
+            &data,
+            [&target].into_iter(),
+            &shooters,
+            &BTreeSet::new(),
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(ready.iter().map(|u| u.tag).collect::<Vec<_>>(), [2]);
         target.x = 3.25;
         assert!(in_reach(&tank, &deployed, &target));
@@ -2464,13 +2487,24 @@ mod raid_tests {
         }
         let squad = [(&ling, &data.units[&105]), (&marine, &data.units[&48])];
         let fire = |hall: &Unit, line: bool| {
-            focus(&data, [hall].into_iter(), &squad, |_| line)
-                .map(|(_, units)| units.into_iter().map(|u| u.tag).collect::<Vec<_>>())
-                .unwrap_or_default()
+            focus(&data, [hall].into_iter(), &squad, &BTreeSet::new(), |_| {
+                line
+            })
+            .map(|(_, units)| units.into_iter().map(|u| u.tag).collect::<Vec<_>>())
+            .unwrap_or_default()
         };
         assert_eq!(fire(&hall, false), [1, 2]);
         assert_eq!(fire(&hall, true), [2]);
-        assert!(focus(&data, [&hall].into_iter(), &squad[..1], |_| true).is_none());
+        assert!(
+            focus(
+                &data,
+                [&hall].into_iter(),
+                &squad[..1],
+                &BTreeSet::new(),
+                |_| true
+            )
+            .is_none()
+        );
         hall.health = 10.;
         assert_eq!(fire(&hall, true), [1, 2]);
         hall.shield = 5.;
