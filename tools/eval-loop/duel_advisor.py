@@ -81,7 +81,7 @@ def forecast(
     }
 
 
-def classified(log, enemies, *, minerals=None):
+def classified(log, enemies, *, minerals=None, include_other=False):
     for tick, ability, code, tags, target, *_ in sorted(log, key=lambda c: c[0]):
         if code != 1:
             continue
@@ -105,6 +105,8 @@ def classified(log, enemies, *, minerals=None):
             }.get(ability)
         else:
             kind = "hold" if ability == 18 else None
+        if include_other and tags and not kind:
+            kind = "other"
         if kind:
             yield (
                 tick,

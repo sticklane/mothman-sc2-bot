@@ -6268,3 +6268,65 @@ different target while the original gun is still reported alive. It excludes
 queued follow-ups and interrupted sequences. The study can record guns firing
 through fog. Only the player controller's visibility check permits a direct
 target order.
+
+## What follows a direct target order?
+
+Use the full pro command streams. A filtered list of attacks can turn an
+intervening spell or an unreadable selection into apparent silence. The
+extractor joins the existing decisions index, tracker pairs and command
+inventory used by map_orders.py to the route-0722 event cache by replay
+digest. The output file must be new. Reuse it until the input games or
+label rules change. Run from tools/eval-loop with the arena Python path.
+
+```bash
+runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+checks="$runtime/checks"
+out="$checks/order-study"
+mkdir -p "$out"
+python3 -B order_sequence.py "$runtime" "$out/pro.gz"
+python3 -B sequence_advisor.py "$runtime" "$out/pro.gz" "$out" \
+  --archive "$checks/medivac-0056/archive.json" \
+  --drills "$checks/step-0916"/{fronts,repeat}/*.json
+```
+
+Each example starts at an explicit enemy target. Count a group once. The
+first subsequent order to any surviving eligible member within 16 loops
+determines the label. A repeat names the same target. A switch names another
+living enemy. Quiet means no such command through the full window. The
+other labels are move, attack-move, hold and Blink. Missing selections,
+unclassified follow-ups, ambiguous same-loop replacements, deaths that end
+the opportunity and truncated silent windows are excluded. Review the
+exclusion counts in the extractor output. They can bias which fights remain.
+Queued orders and compressed target updates can appear in these sequences.
+Neither a command nor silence proves what a weapon did.
+
+The current model sees the matchup, eligible unit type, target type and
+selection features. Mark groups with multiple eligible unit types as mixed.
+Inspect which member actually received the next order before assigning
+individual credit. History adds up to seven preceding orders that share
+recipients within 240 loops. Timing counts recent commands, same-target
+orders and moves over 4, 16 and 48 loops. All three average three training
+seeds. Only pro training games supply weights and vocabulary. Both sides
+of a replay stay together. The map check refits without Alcyone, Oceanborn
+or Site Delta and scores only validation games on those map families.
+
+Read validation.json for per-matchup counts, confusion matrices, probability
+errors and paired game changes. Check the quiet and switch scores separately.
+Archive and drill scores measure agreement with accepted bot commands.
+The coverage rows show the number of training games for the same matchup,
+unit and target. This does not guarantee similar terrain or threats.
+
+The two review files list disagreements with at least one training game,
+sorted by game support then the difference in predicted probabilities.
+Look up the tick in the linked capture. Verify overlap, weapon readiness,
+incoming fire, target visibility and whether the existing order still held.
+Try keeping the current order, changing targets or stepping during reload
+from the same start. Measure shots, survival and damage to the whole group.
+Check a different response and a different map before changing a controller.
+
+For each repeat, compare the full sets of selected tags. The repeats and
+training_repeats tables distinguish identical selections, strict subsets
+and orders that add any recipient, including partial regrouping. These are
+outcomes only. A group can repeat a target to bring more units into focus
+fire. A new recipient might already have that order from another selection.
+Check the observed order on each recipient before calling the input wasted.
