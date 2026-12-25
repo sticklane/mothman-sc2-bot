@@ -79,7 +79,7 @@ def validate(play, exclude_patch=False):
                     closest = Counter(
                         name for peer in result["peers"] for name in peer["starts"]
                     )
-                    starts[result["close"] < 3].append(
+                    starts[result["close"] < 3, bool(result["situational"])].append(
                         (
                             sha,
                             construction_error(
@@ -101,7 +101,12 @@ def validate(play, exclude_patch=False):
                 larger = [label(role, value) for value in result["values"]]
                 pooled = result["estimate"]
                 power = 1 if role == "economy" else 2
-                errors[role, result["basis"], result["close"] < 3].append(
+                errors[
+                    role,
+                    result["basis"],
+                    result["close"] < 3,
+                    bool(result["situational"]),
+                ].append(
                     (
                         sha,
                         abs(actual - broad) ** power,
@@ -116,8 +121,8 @@ def validate(play, exclude_patch=False):
             [r for group in starts.values() for r in group]
         ),
         "construction_by_support": [
-            {"wider": wider, **construction_summary(rows)}
-            for wider, rows in sorted(starts.items())
+            {"wider": wider, "situational": situational, **construction_summary(rows)}
+            for (wider, situational), rows in sorted(starts.items())
         ],
         "train": len(train),
         "validation": len(games) - len(train),
@@ -126,6 +131,7 @@ def validate(play, exclude_patch=False):
                 "role": role,
                 "basis": basis,
                 "wider": wider,
+                "situational": situational,
                 "windows": len(v),
                 "games": len({r[0] for r in v}),
                 "metric": "worker MAE" if role == "economy" else "Brier",
@@ -134,7 +140,7 @@ def validate(play, exclude_patch=False):
                 "larger": mean(r[3] for r in v),
                 "pooled": mean(r[4] for r in v),
             }
-            for (role, basis, wider), v in sorted(errors.items())
+            for (role, basis, wider, situational), v in sorted(errors.items())
         ],
     }
 

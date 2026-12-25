@@ -10,6 +10,7 @@ from local_comparison import (
     inventory,
     key,
     opening_at,
+    worker_intervals,
     worker_killers,
 )
 from situations import WINDOW
@@ -209,9 +210,94 @@ class LocalComparison(unittest.TestCase):
         self.assertEqual([r["build"] for r in result["peers"]], [1, 1, 1])
         self.assertEqual(result["construction"], {"Factory": 1})
 
+    def test_worker_intervals_exclude_contact_and_count_boundary_once(self):
+        y = {
+            "workerHits": [
+                [[t, "Marine"] for t in [0, 1, 224, 225, 448, 449, 672, 673]],
+                [],
+            ]
+        }
+        self.assertEqual(worker_intervals("defend", y), [2, 2, 2])
+        self.assertEqual(worker_intervals("raid", y), [0, 0, 0])
+        self.assertIsNone(worker_intervals("raid", {}))
+        self.assertEqual(worker_intervals("raid", {"worker": [1, 0]}), [0, 0, 0])
+        self.assertIsNone(worker_intervals("defend", {"worker": [1, 0]}))
+
     def test_followup_credit_uses_the_target_side(self):
         y = {"workerHits": [[[1, "Marine"], [2, "Marine"]], [[3, "Roach"]]]}
         self.assertEqual(worker_killers("defend", y), {"Marine": 2})
         self.assertEqual(worker_killers("raid", y), {"Roach": 1})
         self.assertEqual(worker_killers("field", y), {})
         self.assertEqual(worker_killers("defend", {}), {})
+
+    def test_situational_contact_keeps_the_deciding_pair(self):
+        model = Comparisons()
+        t = 14 * WINDOW
+        c = dict(
+            contact(),
+            losses=[[[t, "SCV", 0, 0, "Stalker"]], []],
+            sample=[{"Marine": 4}, {"Stalker": 2}],
+        )
+        for name in ("one", "two"):
+            self.add(model, name, t, c)
+        other = dict(c, sample=[{"Marauder": 3}, {"Stalker": 8}])
+        for name, changes in [
+            ("same hit", {}),
+            ("fort", {"static": ["Bunker"]}),
+            ("opposite", {"losses": c["losses"][::-1]}),
+            ("different", {"losses": [[[t, "SCV", 0, 0, "Zealot"]], []]}),
+            ("overwhelming", {"sample": [{"Marine": 3}, {"Stalker": 13}]}),
+            ("fallen", {"site": "fallen base"}),
+        ]:
+            self.add(model, name, t, dict(other, **changes))
+        found = model.find("self", "TvP", t, c, 2)
+        self.assertEqual(
+            (found["close"], found["situational"], found["available"]), (2, 1, 3)
+        )
+        self.assertEqual(found["peers"][-1]["sha"], "same hit")
+        self.assertTrue(found["peers"][-1]["situational"])
+        self.assertIsNone(model.find("same hit", "TvP", t, c, 2)["estimate"])
+        self.add(model, "three", t, c)
+        self.assertEqual(model.find("self", "TvP", t, c, 2)["situational"], 0)
+
+    def test_situational_economy_allows_a_later_expansion_after_the_opening(self):
+        c = {
+            "role": "economy",
+            "opening": ["Terran expansion", "Gateway first"],
+            "site": "global",
+            "ready": 2,
+            "bases": 2,
+            "stock": {"Barracks": 2, "CommandCenter": 2},
+            "workers": 3,
+            "lost": 0,
+            "parallel": [0, 0, 0],
+        }
+        other = dict(
+            c,
+            bases=3,
+            stock=dict(c["stock"], CommandCenter=3, **{"pending CommandCenter": 1}),
+        )
+        model = Comparisons()
+        t = 16 * WINDOW
+        for n in range(3):
+            self.add(model, str(n), t - 3 * WINDOW, other)
+            self.add(model, str(n), 5 * WINDOW, other)
+        for name, changes in [
+            ("pressure", {"parallel": [1, 0, 0]}),
+            ("died", {"lost": 2}),
+            ("capacity", {"ready": 3}),
+            ("stalled", {"workers": 10}),
+            ("tech", {"stock": {"Factory": 3, "Starport": 3}}),
+        ]:
+            self.add(model, name, t - 3 * WINDOW, dict(other, **changes))
+        self.assertIsNone(model.find("self", "TvP", 5 * WINDOW, c, 2))
+        found = model.find("self", "TvP", t, c, 2)
+        self.assertEqual((found["available"], found["situational"]), (3, 3))
+        self.assertTrue(found["cross_build"])
+        self.assertEqual(found["peers"][0]["stock_difference"], 2)
+        self.assertIsNone(found["construction"])
+        for n in range(3):
+            self.add(model, "same" + str(n), t, c, 2)
+        found = model.find("self", "TvP", t, c, 2)
+        self.assertFalse(found["cross_build"])
+        self.assertEqual(found["construction"], {"Starport": 1})

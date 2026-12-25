@@ -26,6 +26,14 @@ class GasPressure(unittest.TestCase):
             "build": 42,
             "bases": {},
             "end": 800,
+            "buildings": [
+                [0, 1, "CommandCenter", 5, 5, 0, 440],
+                [90, 1, "Barracks", 7, 5, None, 410],
+                [0, 2, "Nexus", 1, 2, 0, 340],
+                [20, 1, "Refinery", 4, 3, 200, 300],
+                [20, 1, "Refinery", 7, 2, 200, 520],
+                [20, 1, "Refinery", 7, 8, 200, None],
+            ],
             "kills": [[520, 1, "Drone", 1, 1, "Marine", False]],
         }
 
@@ -47,7 +55,11 @@ class GasPressure(unittest.TestCase):
         ):
             result = compare(a, b)
             self.assertEqual(result["candidate"]["workers_lost_since_wave"], 0)
-            self.assertFalse(result["candidate"]["structures_lost_since_wave"])
+            self.assertEqual(
+                result["candidate"]["structures_lost_since_wave"],
+                [[440, "CommandCenter"]],
+            )
+            self.assertFalse(result["candidate"]["enemy_structure_kills_since_wave"])
             game["kills"].extend(
                 [
                     [240, 1, "Drone", 1, 1, "Marine", False],

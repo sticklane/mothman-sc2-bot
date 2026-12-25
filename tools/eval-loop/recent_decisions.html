@@ -28,12 +28,13 @@ th,td{border-bottom:1px solid #344553;padding:8px;vertical-align:top}th{white-sp
 <p>We match before looking at outcomes. Contact matching uses matchup, role, site, threat, time, nearby unit samples, static defenses, repeat visits and other activity. Other activity covers the previous 30 seconds and the same tick. Sparse tracker samples can miss defenders. The first unit seen may differ from the units that kill workers. Later kills are shown for review and never used to select examples.</p>
 <p>Local examples use both openings as known at that moment, up to three minutes, or the first recorded attacker and victim at contact. Sightings are matched separately. A main and expansion may share an example. Nearby forces, time, static defense and other fights affect the match. Empty position samples mean missing information.</p>
 <p>If fewer than three games match, we widen the search. For fights the same attacker and victim or sighting still matter. We allow more variation in game time, force size and missing position reports. For economy after three minutes, different openings can lead to similar bases and production. We check pressure, worker losses and buildings before combining them. Early rushes stay separate through minute six. Same-build economy examples take priority when three are available.</p>
+<p>If we still have fewer than three games, the <b>Situational</b> filter shows comparisons that allow different supporting forces around the same hit or sighting. After six minutes it also allows economies with the same number of working bases to differ by one expansion under construction. Compare what pros built next. Exact timing can shift across patches.</p>
 <p>One or two examples are shown for review. With at least three distinct games, the table shows up to eight closest examples and the estimate uses up to 24. Combat estimates include eight observations worth of the broader matchup rate at this site and phase. Worker estimates use similar openings and base states. Building estimates combine those examples with how often that building started at this time in the matchup, accounting for existing and pending copies. Several types may start together. These cross-patch estimates describe pro outcomes. They do not measure the odds of winning or prescribe exact build timings.</p>
 <p>Grades require at least three distinct professional games. For base defense and raids we compare workers lost or killed after contact with the median of up to eight games. Different patches are allowed for these descriptive comparisons. Field and economy grades require the same build. An empty grade is unknown.</p>
 <p>The separate economy comparison matches both three-minute openings, matchup, time, started and ready bases, recent worker losses, home pressure and similar worker production. Gas means completed live structures, including depleted sites. This cross-patch comparison never changes a grade. Windows can repeat within games.</p>
 <p>Large losses mean at least eight workers killed at one base in a complete 30-second window after contact. We use the first per game for the summary. Army and bank use the last tracker sample at or before each cutoff. The spending flag requires at least 1,000 minerals, under 100 gas and at least four supply free in a majority of samples in the preceding minute. It cannot establish why resources went unspent.</p></details>
 <h2>Inspect a decision</h2>
-<div class="grid"><label>Evidence<select id="mode"><option>Large worker losses</option><option>Graded contacts</option><option>Economy comparisons</option><option>All complete windows</option><option>All events</option><option>Local comparisons (3+ games)</option><option>One or two examples</option><option>No local example</option><option>Needed a wider search (3+ games)</option><option>Close comparisons (3+ games)</option><option>Different worker killers after contact</option></select></label>
+<div class="grid"><label>Evidence<select id="mode"><option>Large worker losses</option><option>Graded contacts</option><option>Economy comparisons</option><option>All complete windows</option><option>All events</option><option>Local comparisons (3+ games)</option><option>One or two examples</option><option>No local example</option><option>Needed a wider search (3+ games)</option><option>Close comparisons (3+ games)</option><option>Different worker killers after contact</option><option>Situational comparisons (3+ games)</option><option>More worker losses after 10s than any pro example</option></select></label>
 <label>Threat, opponent or game ID<input id="search" type="search"></label>
 <label>Activity<select id="busy"><option>Any</option><option>Other contact</option><option>Isolated</option></select></label>
 <label>Page<button id="back">Previous</button></label><label><span id="range"></span><button id="next">Next</button></label></div>
@@ -64,8 +65,14 @@ for(const [name,f,initial] of options){
 const large=w=>w.complete&&w.role==='defend'&&w.outcome.worker[0]>=8;
 const constrained=w=>w&&count(w.lead.samples,z=>z[3]>=1000&&z[4]<100&&z[5]>=4)>w.lead.samples.length/2;
 const matched=w=>w.local?.median!=null;
+const situational=w=>matched(w)&&w.local.situational>0;
 const wider=w=>matched(w)&&w.local.close<3;
 const workerKillers=w=>(w.outcome.workerHits?.[w.role==='raid'?1:0]||[]).map(x=>x[1]);
+function delayedLoss(w){
+ if(!matched(w)||w.role!=='defend'||!w.worker_intervals)return false;
+ const later=r=>r.worker_intervals[1]+r.worker_intervals[2];
+ return w.local.peers.every(p=>p.worker_intervals&&later(w)>later(p));
+}
 function differentKillers(w){
  if(!matched(w)||!['defend','raid'].includes(w.role))return false;
  const ours=workerKillers(w).filter(n=>n!=='Unknown');
@@ -84,9 +91,9 @@ function refresh(){
  const windows=games.flatMap(g=>g.windows);
  const cards=[[games.length,'Game perspectives'],[count(games,g=>g.windows.some(large)),'With large worker losses'],[count(windows,matched),'Windows with 3+ pro games'],[count(windows,wider),'Of those, needed a wider search']];
  $('totals').innerHTML=cards.map(([n,v])=>'<div class="card"><b>'+n+'</b>'+v+'</div>').join('');
- $('coverage').innerHTML=table(['Situation','Complete windows','3+ close games','3+ with wider search','1 or 2 games','No local example','Strict grades'],['defend','raid','field','economy'].map(role=>{
+ $('coverage').innerHTML=table(['Situation','Complete windows','3+ close games','3+ wider only','3+ situational','1 or 2 games','No local example','Strict grades'],['defend','raid','field','economy'].map(role=>{
   const a=windows.filter(w=>eligible(w)&&w.role===role);
-  return [role,a.length,count(a,w=>matched(w)&&!wider(w)),count(a,wider),count(a,w=>w.local&&!matched(w)),count(a,w=>!w.local),count(a,graded)]
+  return [role,a.length,count(a,w=>matched(w)&&!wider(w)),count(a,w=>wider(w)&&!situational(w)),count(a,situational),count(a,w=>w.local&&!matched(w)),count(a,w=>!w.local),count(a,graded)]
  }));
  const rows=[];
  for(const result of ['WIN','LOSS','TIE']){
@@ -108,7 +115,7 @@ function refresh(){
  const mode=$('mode').selectedIndex,busy=$('busy').selectedIndex,query=$('search').value.trim().toLowerCase();
  cases=[];
  for(const g of games)for(const w of g.windows){
-  if(![large(w),graded(w),!!w.structural,eligible(w),true,matched(w),w.local&&!matched(w),eligible(w)&&!w.local,wider(w),matched(w)&&!wider(w),differentKillers(w)][mode])continue;
+  if(![large(w),graded(w),!!w.structural,eligible(w),true,matched(w),w.local&&!matched(w),eligible(w)&&!w.local,wider(w),matched(w)&&!wider(w),differentKillers(w),situational(w),delayedLoss(w)][mode])continue;
   if(busy&&other(w)!==(busy===1))continue;
   if(![g.opponent,g.id,w.threat,w.role,w.context.site,...(w.local?.interaction||[]).flat()].join(' ').toLowerCase().includes(query))continue;
   cases.push([g,w]);
@@ -126,11 +133,13 @@ function comparison(w){
  const stat=eco?'workers made':field?'chance of losing more units than killed':w.role==='defend'?'chance of losing at least one worker':'chance of killing at least one worker';
  const base=['defend','raid'].includes(w.role);
  const credit=r=>Object.entries(r.worker_killers||{}).map(([name,n])=>name+' × '+n).join(', ')||(r.value?'Unknown':'None');
- const support=m.close+' close · '+(m.available-m.close)+' wider'+(m.cross_build?' · Includes other game builds':'');
+ const support=m.close+' close · '+(m.available-m.close-(m.situational||0))+' wider'+(m.situational?' · '+m.situational+' situational':'')+(m.cross_build?' · Includes other game builds':'');
  const difference=r=>{
   const changes=[...r.changes];
   const dt=Math.round((r.tick-w.tick)/22.4);
   if(dt)changes.push(Math.abs(dt)+'s '+(dt>0?'later':'earlier'));
+  if(eco&&r.worker_delta)changes.push((r.worker_delta>0?'+':'')+r.worker_delta+' workers trained in prior 30s');
+  if(eco&&r.stock_difference)changes.push('Building count difference score '+r.stock_difference);
   if(!eco&&r.sample.some((army,i)=>!Object.keys(army).length||!Object.keys(w.context.sample[i]).length))changes.push('Incomplete unit samples');
   return changes.join(', ')||'None flagged';
  };
@@ -139,7 +148,8 @@ function comparison(w){
  const starts=eco?'<p>Our next starts · '+esc(w.outcome.starts.map(b=>b[0]).join(', ')||'none')+'<br>Common starts among the closest games · '+esc(m.starts.map(([n,k])=>n+' in '+k+' of '+m.peers.length).join(', ')||'none')+'</p>':'';
  return '<h3>'+esc(what)+' · '+m.available+' pro games</h3><p>'+esc(support)+'</p>'+
    (m.estimate==null?'<p>Examples only. No estimate.</p>':'<p>Pro estimate over the following 30 seconds · '+(eco?m.estimate.toFixed(1):Math.round(m.estimate*100)+'%')+' '+stat+' · '+m.values.length+' local examples</p>')+
-   forecast+starts+table(['Pro replay','Match','Build','Year','Side','Time',units,...(base?['Subsequent worker kills by']:[]),eco?'Openings and next starts':'Sampled units','Differences','Other contacts'],m.peers.map(r=>[r.sha.slice(0,12),r.wider?'Wider':'Close',r.build,r.year,r.side,clock(r.tick),r.value,...(base?[credit(r)]:[]),eco?r.opening.join(' / ')+' → '+(r.starts.join(', ')||'none'):JSON.stringify(r.sample),difference(r),r.parallel.join(' / ')]));
+   (base&&w.worker_intervals?'<p>Worker deaths in each 10s after contact · This game <strong>'+w.worker_intervals.join(' / ')+'</strong>'+(delayedLoss(w)?'<br>More losses in the final 20s than in any displayed pro game.':'')+'</p>':'')+
+   forecast+starts+table(['Pro replay','Match','Build','Year','Side','Time',units,...(base?['Deaths by 10s interval','Subsequent worker kills by']:[]),eco?'Openings and next starts':'Sampled units','Differences','Other contacts'],m.peers.map(r=>[r.sha.slice(0,12),r.situational?'Situational':r.wider?'Wider':'Close',r.build,r.year,r.side,clock(r.tick),r.value,...(base?[r.worker_intervals?.join(' / ')||'Unknown',credit(r)]:[]),eco?r.opening.join(' / ')+' → '+(r.starts.join(', ')||'none'):JSON.stringify(r.sample),difference(r),r.parallel.join(' / ')]));
 }
 function show(){
  const i=page*25;
@@ -152,7 +162,7 @@ function show(){
   const states=[w.prior,...w.states].map((v,k)=>[['1 min earlier','Before','After'][k],...v.flatMap(x=>x?[clock(x[0]),x[1],x[2],x[3],x[4],x[5]]:Array(6).fill('?'))]);
   const killers=workerKillers(w);
   const details=c.sample?'Local samples '+JSON.stringify(c.sample)+' · Static '+(c.static.join(', ')||'none'):'Bases ready '+c.ready+' of '+c.bases+' · Workers made '+y.workers;
-  return '<details><summary>'+esc([g.bot.slice(8),g.matchup,g.result,g.opponent,clock(w.tick),w.role,c.site,w.threat,label,wider(w)?'Wider search · '+desc:desc].join(' · '))+'</summary>'+
+  return '<details><summary>'+esc([g.bot.slice(8),g.matchup,g.result,g.opponent,clock(w.tick),w.role,c.site,w.threat,label,situational(w)?'Situational · '+desc:wider(w)?'Wider search · '+desc:desc].join(' · '))+'</summary>'+
    '<p><a href="'+esc(g.review)+'">Review '+g.id+'</a> · '+esc([g.map,...g.openings,g.started.slice(0,16)+' UTC',g.archive?.slice(0,8)].join(' · '))+'</p>'+
    '<p>'+esc(details)+'<br>Other contacts at home / away / field '+c.parallel.join(' / ')+(killers.length?'<br>Subsequent worker kills by '+esc([...new Set(killers)].map(k=>k+' × '+count(killers,x=>x===k)).join(', ')):'')+'</p>'+
    table(['State','Time','Workers','Army','Minerals','Gas','Free supply','Foe time','Workers','Army','Minerals','Gas','Free supply'],states)+

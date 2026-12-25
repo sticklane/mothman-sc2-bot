@@ -163,6 +163,19 @@ def spending(samples):
     }
 
 
+def completed_losses(game, side, start, end):
+    """A burning building can die without awarding a kill to the opponent."""
+    return sorted(
+        [lost, name]
+        for _, owner, name, _, _, done, lost, *_ in game["buildings"]
+        if owner == side
+        and done is not None
+        and lost is not None
+        and done <= lost
+        and start <= lost <= end
+    )
+
+
 def compare(before, after):
     if before["binary_sha256"] == after["binary_sha256"] or any(
         before.get(k) != after.get(k)
@@ -190,7 +203,10 @@ def compare(before, after):
         since = score([k for k in g["kills"] if attack <= k[0] <= t1], m["player_id"])
         return {
             "workers_lost_since_wave": since["worker_losses"],
-            "structures_lost_since_wave": since["structures"],
+            "structures_lost_since_wave": completed_losses(
+                g, m["player_id"], attack, t1
+            ),
+            "enemy_structure_kills_since_wave": since["structures"],
             "spending": spending([stats[t] for t in shared]),
             "before": stats[t0],
             "after": stats[t1],

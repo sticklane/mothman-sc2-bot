@@ -1,11 +1,18 @@
 """Find comparable decisions from first contact, before looking at later losses."""
 
 from collections import Counter, defaultdict
+from enum import IntEnum
 from statistics import mean, median
 
 from decision_mining import POSITION_INTERVAL, extract
 from play_review import profile
 from situations import SCOUTS, WINDOW
+
+
+class Support(IntEnum):
+    CLOSE = 0
+    WIDER = 1
+    SITUATIONAL = 2
 
 
 def opening_at(game, side, tick):
@@ -223,12 +230,89 @@ def state_distance(t, c, u, other):
     return d
 
 
+def situational_distance(t, c, u, other):
+    """Last resort for sparse groups. The index still fixes the interaction."""
+    age = min(t, u)
+    drift = abs(t - u) / WINDOW
+    if c["role"] == "economy":
+        # Timing and opening commitments dominate early. Later, prioritize
+        # capacity, the mix of buildings and the rate of worker production.
+        if age < 12 * WINDOW or drift > 4 or c["ready"] != other["ready"]:
+            return
+        if bool(c["lost"]) != bool(other["lost"]) or bool(c["parallel"][0]) != bool(
+            other["parallel"][0]
+        ):
+            return
+        pending = abs(c["bases"] - other["bases"])
+        if pending > 1:
+            return
+        stock = stock_distance(c["stock"], other["stock"])
+        size = sum(min(3, v) for row in (c, other) for v in row["stock"].values())
+        if stock > max(4, size * 0.45):
+            return
+        workers = abs(c["workers"] - other["workers"])
+        if workers > 5:
+            return
+        cost = drift / 2 + pending + workers / 2 + 6 * stock / max(1, size)
+        cost += (
+            sum(a != b for a, b in zip(c["opening"], other["opening"], strict=True)) / 2
+        )
+    else:
+        if drift > (2 if age < 8 * WINDOW else 16):
+            return
+        if bool(c["static"]) != bool(other["static"]):
+            return
+        hits = abs(c["hit"] - other["hit"])
+        if hits > 1:
+            return
+        cost = drift / 8 + hits + len(differences(c, other)) / 2
+        cost += min(1, abs(len(c["front"]) - len(other["front"])) / 4)
+        overlap = False
+        missing = 0
+        for left, right in zip(c["sample"], other["sample"], strict=True):
+            small, large = sorted((sum(left.values()), sum(right.values())))
+            if not large:
+                continue
+            if not small:
+                # One missing sample need not rule out a known kill. Still
+                # charge uncertainty according to the size of the other force.
+                missing = max(missing, large)
+                cost += 1 + large / 10
+                continue
+            shared = sum(min(count, right.get(name, 0)) for name, count in left.items())
+            if large > 6 * small:
+                return
+            overlap |= bool(shared)
+            cost += 1 - shared / small + (large / small - 1) / 4
+        if not overlap and missing > 6:
+            return
+    return cost if cost <= 5 else None
+
+
 def worker_killers(role, outcome):
     """Describe the following exchange only after selecting peers."""
     if role not in ("defend", "raid") or not outcome.get("workerHits"):
         return {}
     hits = outcome["workerHits"][int(role == "raid")]
     return dict(Counter(name for _, name in hits).most_common())
+
+
+def worker_intervals(role, outcome):
+    """Local deaths after contact in three successive ten-second intervals."""
+    if role not in ("defend", "raid"):
+        return None
+    side = int(role == "raid")
+    # The miner omits workerHits when neither player lost workers.
+    if not outcome.get("workerHits"):
+        if "worker" in outcome and outcome["worker"][side] == 0:
+            return [0, 0, 0]
+        return None
+    hits = outcome["workerHits"][side]
+    width = WINDOW // 3
+    return [
+        sum(start < t <= start + width for t, _ in hits)
+        for start in range(0, WINDOW, width)
+    ]
 
 
 def measure(role, y):
@@ -305,6 +389,9 @@ class Comparisons:
             for name in {s[0] for s in row[-1]["starts"]}
         )
         baseline = Counter(name for _, _, starts, _ in group for name in starts)
+        # Farther examples are more useful for the sequence of buildings
+        # than for predicting the exact half-minute an order is placed.
+        sparse = any(rank[0] == Support.SITUATIONAL for rank, _ in nearest)
         probabilities = {}
         for name in sorted(baseline.keys() | nearby.keys()):
             # Use all races' own production history. Distinguish, for example,
@@ -318,8 +405,11 @@ class Comparisons:
                 and bool(other.get("pending " + name)) == pending
             ]
             frequency = (sum(same) + 4 * baseline[name] / len(group)) / (len(same) + 4)
-            probabilities[name] = (nearby[name] + 16 * frequency) / (
-                min(24, len(nearest)) + 16
+            conditional = (nearby[name] + 16 * frequency) / (min(24, len(nearest)) + 16)
+            probabilities[name] = (
+                (conditional + baseline[name] / len(group)) / 2
+                if sparse
+                else conditional
             )
         return probabilities
 
@@ -330,22 +420,24 @@ class Comparisons:
         economy = ctx["role"] == "economy"
         choices = {}
 
-        def consider(rows, wider=False):
+        def consider(rows, tier=Support.CLOSE):
             for row in rows:
                 ref, side, u, year, patch, other, _ = row
                 if ref == sha:
                     continue
-                if economy and wider:
+                if tier == Support.SITUATIONAL:
+                    cost = situational_distance(tick, ctx, u, other)
+                elif economy and tier:
                     cost = state_distance(tick, ctx, u, other)
                 else:
-                    cost = distance(tick, ctx, u, other, wider=wider)
+                    cost = distance(tick, ctx, u, other, wider=bool(tier))
                 if cost is None:
                     continue
                 # Keep timing on the same build where possible. Contact identity
                 # matters more than the patch for an individual fight.
                 cross = build is not None and patch != build
                 rank = (
-                    wider,
+                    tier,
                     economy and cross,
                     cost,
                     cross,
@@ -363,9 +455,22 @@ class Comparisons:
             if economy and tick >= 6 * WINDOW:
                 for offset in range(-2, 3):
                     state = state_key(match, tick + offset * WINDOW, ctx)
-                    consider(self.states.get(state, ()), wider=True)
+                    consider(self.states.get(state, ()), tier=Support.WIDER)
             elif not economy:
-                consider(self.rows.get(k, ()), wider=True)
+                consider(self.rows.get(k, ()), tier=Support.WIDER)
+        if len(choices) < 3:
+            if economy and tick >= 12 * WINDOW:
+                for offset in range(-4, 5):
+                    for pending in (-1, 0, 1):
+                        state = (
+                            match,
+                            tick + offset * WINDOW,
+                            ctx["ready"],
+                            ctx["bases"] + pending,
+                        )
+                        consider(self.states.get(state, ()), tier=Support.SITUATIONAL)
+            elif not economy:
+                consider(self.rows.get(k, ()), tier=Support.SITUATIONAL)
         if not choices:
             return
         nearest = sorted(choices.values())
@@ -385,14 +490,22 @@ class Comparisons:
                     "build": patch,
                     "value": measure(ctx["role"], y),
                     "worker_killers": worker_killers(ctx["role"], y),
+                    "worker_intervals": worker_intervals(ctx["role"], y),
                     "changes": differences(ctx, other),
+                    "worker_delta": other["workers"] - ctx["workers"]
+                    if economy
+                    else None,
+                    "stock_difference": stock_distance(ctx["stock"], other["stock"])
+                    if economy
+                    else None,
                     "parallel": other["parallel"],
                     "site": other["site"],
                     "opening": other.get("opening"),
                     "starts": sorted({b[0] for b in y.get("starts", [])}),
                     "sample": other.get("sample"),
                     "distance": round(rank[2], 3),
-                    "wider": rank[0],
+                    "wider": bool(rank[0]),
+                    "situational": rank[0] == Support.SITUATIONAL,
                     "cross_build": build is not None and patch != build,
                 }
             )
@@ -419,6 +532,7 @@ class Comparisons:
             "median": median(r["value"] for r in refs) if len(refs) >= 3 else None,
             "available": len(nearest),
             "close": close,
+            "situational": sum(rank[0] == Support.SITUATIONAL for rank, _ in nearest),
             "cross_build": build is not None
             and any(row[4] != build for _, row in nearest[:24]),
             "values": values,

@@ -4833,7 +4833,10 @@ transfer. Use --transfer all for eight variants including earlier and
 later waves, single locations, Roaches, Stalkers and mixed Protoss units.
 The starting positions come from seeds 5229448 and 5230276. Each game
 runs for up to ten minutes. Compare worker and structure losses since
-the scripted wave through the last common tracker sample. Check the first
+the scripted wave through the last common tracker sample. Count lost
+completed buildings from tracker lifetimes. Enemy kill credit can miss a
+burning Command Center. Report those two measures separately and exclude
+construction cancellations from completed losses. Check the first
 changed order. If it precedes the wave, inspect ordinary enemy pressure
 and repeat without the injection before interpreting the difference.
 
@@ -4905,6 +4908,38 @@ can be both present and pending. Starts count once per type per window.
 The probabilities need not sum to one. They describe what pros started in
 similar conditions and cannot set a patch-independent build deadline.
 
+The worker death columns split the following 30 seconds into three
+ten-second intervals, excluding the contact tick. Filter for losses after
+ten seconds to find defenses where the last two intervals together exceed
+every displayed pro example. This is a review filter. The selection of
+examples never uses these counts.
+
+### When the local situation matters more than the full game
+
+Select Situational comparisons to see windows that still lacked three
+references after the wider search. Stronger examples stay first. Each
+game still contributes at most once. These comparisons can suggest a
+drill. They leave strict grading and training labels unchanged.
+
+For combat, keep the matchup, role, base status, static defense presence
+and first interaction. Treat supporting unit mix, army size, nearby
+buildings and time as differences that can add up. Reject force ratios
+above six to one on either sampled side. When a sample is missing
+opposite more than six units, require overlap on the other side.
+Keep the one minute limit before minute four. Allow up to eight minutes
+later in the game. Check both samples and the actual follow-up.
+
+For economy, both observations must be at least six minutes into play
+and within two minutes of each other. Require matching ready base
+counts, home pressure and recent worker loss flags. Allow one more
+base underway. Compare building inventories and production before
+the decision. The building difference score adds absolute count
+differences capped at three per type per game, counting pending
+structures separately. The forecast gives equal weight to the usual
+conditional estimate and the same-clock matchup frequency. Prefer
+evidence from the same build. Review the sequence across patches
+before setting deadlines.
+
 ### Check whether the comparison transfers
 
 ```bash
@@ -4915,7 +4950,8 @@ python3 -B tools/eval-loop/validate_local_comparison.py \
 The reference pool contains only training games. With the flag, each
 validation game also excludes every reference from its own game build.
 Compare errors on identical windows. Check rows with wider set to true
-and construction_by_support separately. A stronger overall average can
+and construction_by_support separately. Rows with situational set to true
+isolate the final search from the other wider comparisons. A stronger overall average can
 hide weak predictions on newly covered cases. Lower is better. Combat uses Brier
 scores for any subsequent worker damage or a negative net unit count in a
 field fight. Worker production uses mean absolute error. The broad reference

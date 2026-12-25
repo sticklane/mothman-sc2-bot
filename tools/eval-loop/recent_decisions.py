@@ -13,7 +13,7 @@ from statistics import median
 
 from decision_mining import extract
 from decision_pairs import References, contact_history, distance, grade, signature
-from local_comparison import Comparisons, inventory, opening_at
+from local_comparison import Comparisons, inventory, opening_at, worker_intervals
 from play_review import encode, parse, profile, save, standard_start
 from production_review import snapshot
 from replay_archive import load
@@ -256,6 +256,7 @@ def compare(g, refs, builds, local):
             r["local"] = local.find(
                 g["sha"], g["matchup"], r["tick"], ctx, g["baseBuild"]
             )
+            r["worker_intervals"] = worker_intervals(role, r["outcome"])
             peers = refs.choose(r)
             r["grade"] = grade(role, r["threat"], r["outcome"], peers, g["baseBuild"])
             detail = shape(g["matchup"], r["tick"], ctx)
