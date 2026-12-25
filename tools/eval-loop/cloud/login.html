@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in · Mothman film room</title>
+<style>
+*{box-sizing:border-box}body{margin:0;display:grid;place-items:center;min-height:100dvh;background:#0d151b;color:#e9eeef;font:16px/1.5 system-ui}
+main{padding:34px;max-width:410px;width:94%;background:#152028;border:1px solid #30404a;border-radius:16px}
+svg{width:46px;color:#a9efba}h1{font-size:26px;letter-spacing:-1px;margin:14px 0 6px}p{color:#b9c9cf;margin:4px 0 24px}
+#message{font-size:14px;margin:18px 0 0;color:#ffd7a9}#message:empty{display:none}
+</style>
+<main><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg>
+<h1>Mothman film room</h1>
+<p>Review matches, compare drills and leave feedback. Sign in with a Google account on the FoosZone allowlist.</p>
+<div id="sign"></div><p id="message" role="status"></p></main>
+<script nonce="@NONCE@">
+const message=document.getElementById('message');
+function sign(){
+ google.accounts.id.initialize({client_id:'@CLIENT@',nonce:'@CHALLENGE@',callback:async({credential})=>{
+  try{
+   const reply=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({credential})});
+   if(reply.ok){location.reload();return}
+   message.textContent='Access denied. Check your Google account or reload to try again.'
+  }catch{message.textContent='Connection interrupted. Reload to try again.'}
+ }});
+ google.accounts.id.renderButton(document.getElementById('sign'),{theme:'filled_black',size:'large',shape:'pill'})
+}
+window.addEventListener('load',()=>{if(window.google?.accounts)sign();else message.textContent='Google sign-in did not load. Please reload this page.'});
+</script>
+<script nonce="@NONCE@" src="https://accounts.google.com/gsi/client" async defer></script>
+</html>

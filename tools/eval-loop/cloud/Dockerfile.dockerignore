@@ -1,0 +1,10 @@
+**
+!arena-scenarios.json
+!eval-loop/
+!eval-loop/cloud/
+!eval-loop/cloud/requirements.txt
+!eval-loop/cloud/app.py
+!eval-loop/cloud/objects.py
+!eval-loop/cloud/login.html
+!eval-loop/film_feedback.py
+!eval-loop/drill_gallery.html

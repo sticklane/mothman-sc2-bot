@@ -1,0 +1,364 @@
+"""Authenticated film room. No user-provided storage names or redirects."""
+
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+import cachecontrol
+import film_feedback
+import google.auth
+import requests
+from flask import Flask, Response, abort, g, jsonify, make_response, request
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import AuthorizedSession, Request
+from google.oauth2 import id_token
+from objects import MEDIA, NOTES, Conflict, get, put, read
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 32768
+ORIGIN = "https://mothman-film-329000244472.us-central1.run.app"
+SITE = "https://run.googleapis.com/v2/projects/fooszone/locations/us-central1/services/site"
+COOKIE = "__Host-film"
+NONCE = "__Host-challenge"
+HOME = Path(__file__).parent
+LOGIN = (HOME / "login.html").read_text()
+PLAYER = (HOME.parent / "drill_gallery.html").read_text()
+CATALOG = film_feedback.catalog()
+certs = Request(session=cachecontrol.CacheControl(requests.Session()))
+lock = threading.Lock()
+cache = {}
+sessions = threading.local()
+
+
+def api():
+    if not hasattr(sessions, "client"):
+        credentials, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        sessions.client = AuthorizedSession(credentials)
+    return sessions.client
+
+
+def cached(key, seconds, load):
+    with lock:
+        if key not in cache or cache[key][0] < time.monotonic():
+            value = load()
+            cache[key] = (time.monotonic() + seconds, value)
+        return cache[key][1]
+
+
+def policy():
+    def load():
+        r = api().get(SITE, timeout=8)
+        r.raise_for_status()
+        env = {
+            e["name"]: e.get("value", "")
+            for e in r.json()["template"]["containers"][0]["env"]
+        }
+        allowed = {
+            x.strip().lower() for x in env["ALLOWED_EMAILS"].split(",") if x.strip()
+        }
+        client = env["OAUTH_CLIENT_ID"]
+        if not allowed or not re.fullmatch(
+            r"[a-z0-9-]+\.apps\.googleusercontent\.com", client
+        ):
+            abort(503)
+        return client, allowed
+
+    return cached("site", 30, load)
+
+
+def library():
+    return cached("library", 30, lambda: read(api(), MEDIA, "library.json")[0])
+
+
+def identity(token, challenge=None):
+    if not token or not isinstance(token, str) or len(token) > 4096:
+        return None
+    client, allowed = policy()
+    try:
+        claims = id_token.verify_oauth2_token(token, certs, audience=client)
+    except (ValueError, GoogleAuthError):
+        return None
+    if challenge is not None and (not challenge or claims.get("nonce") != challenge):
+        return None
+    email = claims.get("email", "").lower()
+    if claims.get("email_verified") is not True or email not in allowed:
+        return None
+    if not claims.get("sub") or claims.get("exp", 0) <= time.time():
+        return None
+    return claims
+
+
+@app.after_request
+def secure(r):
+    r.headers["Cache-Control"] = "private, no-store"
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    r.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+    r.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    nonce = getattr(g, "nonce", "")
+    r.headers["Content-Security-Policy"] = (
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; "
+        "form-action 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+        f"script-src 'nonce-{nonce}' https://accounts.google.com/gsi/; "
+        "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/; "
+        "frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/"
+    )
+    return r
+
+
+@app.before_request
+def access():
+    g.nonce = secrets.token_urlsafe(24)
+    if request.method == "POST" and (
+        request.headers.get("Origin") != ORIGIN or not request.is_json
+    ):
+        abort(403)
+    if request.path in ("/healthz", "/login", "/logout"):
+        return None
+    g.user = identity(request.cookies.get(COOKIE))
+    if not g.user:
+        if request.path != "/":
+            abort(401)
+        client, _ = policy()
+        challenge = secrets.token_urlsafe(24)
+        response = make_response(
+            LOGIN.replace("@CLIENT@", client)
+            .replace("@CHALLENGE@", challenge)
+            .replace("@NONCE@", g.nonce)
+        )
+        response.set_cookie(
+            NONCE, challenge, secure=True, httponly=True, samesite="Lax", max_age=600
+        )
+        return response
+    return None
+
+
+def body():
+    data = request.get_json()
+    if not isinstance(data, dict):
+        abort(400)
+    return data
+
+
+@app.post("/login")
+def login():
+    token = body().get("credential")
+    user = identity(token, request.cookies.get(NONCE, ""))
+    if not user:
+        abort(403)
+    r = make_response("", 204)
+    r.set_cookie(
+        COOKIE,
+        token,
+        secure=True,
+        httponly=True,
+        samesite="Lax",
+        max_age=int(user["exp"] - time.time()),
+    )
+    r.delete_cookie(NONCE, secure=True, httponly=True, samesite="Lax")
+    return r
+
+
+@app.post("/logout")
+def logout():
+    r = make_response("", 204)
+    r.delete_cookie(COOKIE, secure=True, httponly=True, samesite="Lax")
+    return r
+
+
+@app.get("/healthz")
+def health():
+    return "ok"
+
+
+@app.get("/")
+def player():
+    return (
+        PLAYER.replace("<script>", f'<script nonce="{g.nonce}">')
+        .replace("<body>", '<body data-cloud="true">')
+        .replace("<header>", '<header data-cloud="true">')
+    )
+
+
+@app.get("/index")
+def index():
+    doc = library()
+    return jsonify(clips=doc["clips"], scenarios=doc["scenarios"], missing=[])
+
+
+def public(notes):
+    return [
+        dict(
+            {k: v for k, v in n.items() if k not in ("owner", "request_id")},
+            mine=n["owner"] == g.user["sub"],
+        )
+        for n in notes
+    ]
+
+
+@app.get("/state")
+@app.get("/comments.json")
+def state():
+    notes = public(read(api(), NOTES, "notes.json", [])[0])
+    if request.path == "/comments.json":
+        return jsonify(notes)
+    doc = library()
+    return jsonify(
+        notes=notes,
+        ready=doc["ready"],
+        views=doc["views"],
+        followup=[g for g in doc["clips"] if g.get("job")],
+    )
+
+
+@app.get("/media/<name>")
+def media(name):
+    path = library()["files"].get(name)
+    if not path or not re.fullmatch(r"media/[a-f0-9]{64}\.(jpg|webp|mp4)", path):
+        abort(404)
+    headers = {}
+    if "Range" in request.headers:
+        value = request.headers["Range"]
+        if not re.fullmatch(r"bytes=\d{0,12}-\d{0,12}", value):
+            abort(416)
+        headers["Range"] = value
+    r = get(api(), MEDIA, path, headers=headers, stream=True)
+    if r.status_code not in (200, 206, 416):
+        r.close()
+        abort(502)
+
+    def chunks():
+        try:
+            yield from r.iter_content(128 * 1024)
+        finally:
+            r.close()
+
+    response = Response(
+        chunks(),
+        status=r.status_code,
+        headers={
+            k: r.headers[k]
+            for k in (
+                "Content-Type",
+                "Content-Range",
+                "Accept-Ranges",
+                "Content-Length",
+            )
+            if k in r.headers
+        },
+    )
+    response.call_on_close(r.close)
+    return response
+
+
+def new_note(data):
+    doc = library()
+    row = next((r for r in doc["clips"] if r["key"] == data.get("clip")), None)
+    text, tick, front = data.get("text"), data.get("loop"), data.get("front")
+    if not row or not isinstance(text, str) or not text.strip() or len(text) > 4000:
+        abort(400)
+    meta = doc["ready"][row["key"]]
+    if (
+        type(tick) is not int
+        or not meta["first"] <= tick <= meta["last"]
+        or (tick - meta["first"]) % meta["step"]
+    ):
+        abort(400)
+    if front is not None and (
+        type(front) is not int or not 1 <= front <= len(row["fronts"])
+    ):
+        abort(400)
+    try:
+        sid, basis = film_feedback.route(row, text, CATALOG, data.get("scenario"))
+    except (TypeError, ValueError):
+        abort(400)
+    uid = data.get("request_id")
+    if not isinstance(uid, str) or not re.fullmatch("[a-f0-9-]{36}", uid):
+        abort(400)
+    context = {
+        k: row.get(k)
+        for k in (
+            "sha",
+            "rev",
+            "map",
+            "collection",
+            "category",
+            "race",
+            "enemy",
+            "match_id",
+            "result",
+            "description",
+            "start",
+            "end",
+            "player_slot",
+        )
+    }
+    context.update(
+        front=front,
+        location=row["fronts"][front - 1]["xy"] if front else row.get("center"),
+    )
+    return {
+        "clip": row["key"],
+        "name": row["name"],
+        "body": text.strip(),
+        "loop": tick,
+        "context": context,
+        "scenario": sid,
+        "basis": basis,
+        "created": int(time.time()),
+        "owner": g.user["sub"],
+        "request_id": uid,
+        "resolution": None,
+        "report": None,
+        "version": 1,
+    }
+
+
+@app.post("/comment")
+@app.post("/status")
+def change():
+    data = body()
+    incoming = new_note(data) if request.path == "/comment" else None
+    for _ in range(5):
+        notes, generation = read(api(), NOTES, "notes.json", [])
+        if incoming:
+            if any(
+                n["owner"] == incoming["owner"]
+                and n["request_id"] == incoming["request_id"]
+                for n in notes
+            ):
+                return jsonify(public(notes))
+            if len(notes) >= 3000:
+                abort(429)
+            notes.insert(
+                0, dict(incoming, id=max((n["id"] for n in notes), default=0) + 1)
+            )
+        else:
+            if (
+                data.get("status") not in ("withdraw", "reopen")
+                or type(data.get("id")) is not int
+            ):
+                abort(400)
+            n = next(
+                (
+                    i
+                    for i in notes
+                    if i["id"] == data["id"] and i["owner"] == g.user["sub"]
+                ),
+                None,
+            )
+            if not n:
+                abort(403)
+            n["version"] += 1
+            n["resolution"] = "Withdrawn" if data["status"] == "withdraw" else None
+            n["report"] = None
+        try:
+            put(api(), NOTES, "notes.json", generation, notes)
+            return jsonify(public(notes))
+        except Conflict:
+            continue
+    abort(409)

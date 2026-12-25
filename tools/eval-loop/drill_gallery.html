@@ -168,8 +168,25 @@ const title=g=>{if(g.arm)return (g.arm==="baseline"?"Control":"Candidate")+" · 
  return prefix+' · '+units(g.p1).split(', ').slice(0,3).join(', ');
  }
  const d=g.description.replace(/^Real SC2[^:]*: */,''); return (g.fronts.length ? pretty(g.name) : d.split(':')[0]).replace(/\s*\([PTZ]v[PTZ]\)$/,'')};
-const url=path=>fetch(path).then(r=>{if(!r.ok)throw Error(r.status);return r.json()});
+const url=path=>fetch(path).then(r=>{
+ if(r.status===401&&hosted){
+  if(!$('draft').value)location.reload();
+  else text('message','Sign-in expired. Copy your note before reloading.');
+ }
+ if(!r.ok)throw Error(r.status);
+ return r.json()
+});
 let all=[],ready={},notes=[],current,visible=[],decoder,frame=0,lastFrame=0,playing=false,timer,serial=0,shown=0,run=0;
+const hosted=!!document.querySelector('header[data-cloud]');
+if(hosted){
+ const exit=el('button','','Sign out');
+ exit.onclick=async()=>{
+  const res=await fetch('/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(res.ok)location.reload()
+ };
+ document.querySelector('header .row:last-child').append(exit);
+ $('replay').hidden=true
+}
 const drafts=new Map();
 let kind='All',movie=null,scenarios={};
 function chooseKind(k){
@@ -225,7 +242,7 @@ function showNotes(){
   }
   a.append(actions)
  }
- if(n.basis){
+ if(n.basis&&n.mine!==false){
   const toggle=el('button','dim',n.resolution?'Reopen':'Withdraw');
   toggle.onclick=async()=>{
    toggle.disabled=true;
@@ -454,8 +471,15 @@ $('forms').onsubmit=async e=>{
  const route=$('route').value;
  const payload={clip:key,loop:loop(),front:selected===null?null:selected+1,text:$('draft').value};
  if(route!=='auto')payload.scenario=route;
+ if(hosted){
+  const fingerprint=JSON.stringify(payload);
+  if($('forms').fingerprint!==fingerprint){
+   $('forms').fingerprint=fingerprint;$('forms').submission=crypto.randomUUID()
+  }
+  payload.request_id=$('forms').submission
+ }
  try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
- if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);
+ if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);$('forms').fingerprint=null;
  if(current.key===key){$('draft').value='';$('route').value='auto';text('message','Saved at '+fmt(payload.loop)+' · Added to review queue');showNotes()}
  list();text('counter',shown+' of '+all.length+' clips ready  ·  '+notes.length+' comments')
  }catch{if(current.key===key)text('message','Save failed. Your text is still here.')}finally{if(current.key===key)$('post').disabled=false}

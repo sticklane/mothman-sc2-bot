@@ -1,0 +1,32 @@
+# GitHub main trigger only. Do not ship untested or unscanned revisions.
+substitutions:
+  _IMAGE: us-central1-docker.pkg.dev/fooszone/mothman-film/web
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 900s
+steps:
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: ['build', '--pull', '-f', 'tools/eval-loop/cloud/Dockerfile', '-t', '${_IMAGE}:$COMMIT_SHA', 'tools']
+  - id: authorization-tests
+    name: gcr.io/cloud-builders/docker
+    args: ['run', '--rm', '--network=none', '-v', '/workspace/tools/eval-loop/cloud/test_app.py:/app/eval-loop/cloud/test_app.py:ro', '${_IMAGE}:$COMMIT_SHA', 'python', '-B', '-m', 'unittest', 'test_app']
+  - id: scan
+    name: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+    entrypoint: trivy
+    args: ['image','--image-src','docker','--no-progress','--scanners','vuln','--severity','HIGH,CRITICAL','--ignore-unfixed','--exit-code','1','${_IMAGE}:$COMMIT_SHA']
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ['push','${_IMAGE}:$COMMIT_SHA']
+  - id: release
+    name: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim@sha256:dea5e98bc972a92498e93e60571baeae560f1031d09ef25127c0535c128b07b4
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        test "$BRANCH_NAME" = main
+        gcloud run services update mothman-film --region=us-central1 \
+          --image="${_IMAGE}:$COMMIT_SHA" --min-instances=0 --max-instances=2 \
+          --max=2 --cpu=1 --memory=512Mi --concurrency=12 --timeout=60 \
+          --service-account=mothman-film@fooszone.iam.gserviceaccount.com --quiet
