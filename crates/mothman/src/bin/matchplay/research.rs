@@ -6,12 +6,28 @@ use mothman::{
     world::{UnitData, Upgrade, World},
 };
 
+pub const STIM: u32 = Upgrade::STIM;
 pub const CHARGE: u32 = 86;
 pub const METABOLIC_BOOST: u32 = 66;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Site {
+    Structure(OpeningBuilding),
+    BarracksLab,
+}
+
+impl Site {
+    fn kind(self) -> u32 {
+        match self {
+            Self::Structure(building) => building.kind(),
+            Self::BarracksLab => BARRACKS_TECH_LAB,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Goal {
-    pub facility: OpeningBuilding,
+    pub facility: Site,
     pub upgrade: Upgrade,
 }
 impl Goal {
@@ -27,7 +43,11 @@ impl Goal {
                     && !u.lifted()
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
-                    && (self.facility != OpeningBuilding::TwilightCouncil || u.powered)
+                    && match self.facility {
+                        Site::Structure(OpeningBuilding::TwilightCouncil) => u.powered,
+                        Site::BarracksLab => attached_to_barracks(world, u.tag),
+                        _ => true,
+                    }
             })
             .map(|u| u.tag)
             .min()
@@ -62,6 +82,7 @@ impl Goal {
 pub enum Step {
     Build(OpeningBuilding, ProductionBuilding),
     Study(Goal, ProductionSlot),
+    Attach(CombatProduction),
 }
 
 impl Step {
@@ -69,37 +90,49 @@ impl Step {
         goal: Goal,
         world: &World,
         data: &UnitData,
-        melee: &CombatProduction,
+        beneficiaries: &CombatProduction,
     ) -> Option<Self> {
         let slot = goal.slot(world);
-        if goal.facility == OpeningBuilding::SpawningPool {
+        if goal.facility == Site::Structure(OpeningBuilding::SpawningPool) {
             // The opening owns its own pool timing.
             return slot.map(|s| Self::Study(goal, s));
         }
         // Compare the remaining mineral investment with existing beneficiaries.
-        // A completed Council is a sunk cost. Still require a live Zealot.
-        let investment = melee
+        let investment = beneficiaries
             .completed_units()
-            .saturating_mul(melee.price().minerals);
+            .saturating_mul(beneficiaries.price().minerals);
         if investment < goal.upgrade.minerals {
             return None;
         }
         if let Some(slot) = slot {
             return Some(Self::Study(goal, slot));
         }
-        let lab = ProductionBuilding::observe(world, data, goal.facility)?;
+        let Site::Structure(building) = goal.facility else {
+            let lab = CombatProduction::observe_barracks_lab(world, data)?;
+            return (investment >= lab.price().minerals.saturating_add(goal.upgrade.minerals)
+                && !lab.observed_pending()
+                && !lab
+                    .completed_tags()
+                    .iter()
+                    .any(|&tag| attached_to_barracks(world, tag))
+                && lab.open_slots().next().is_some())
+            .then_some(Self::Attach(lab));
+        };
+        let lab = ProductionBuilding::observe(world, data, building)?;
         (investment >= lab.price().minerals.saturating_add(goal.upgrade.minerals)
             && !lab.goal_already_complete()
             && !lab.observed_pending()
             && lab.prerequisites_ready()
             && lab.open_slots().next().is_some())
-        .then_some(Self::Build(goal.facility, lab))
+        .then_some(Self::Build(building, lab))
     }
 
     pub fn slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
         let (slot, lab) = match self {
             Self::Study(_, slot) => (Some(*slot), None),
             Self::Build(_, lab) => (None, Some(lab)),
+            // Shares the same Barracks slots as Marine production.
+            Self::Attach(_) => (None, None),
         };
         slot.into_iter()
             .chain(lab.into_iter().flat_map(ProductionBuilding::open_slots))
@@ -107,6 +140,7 @@ impl Step {
 
     pub fn funded(&self, bank: Resources) -> bool {
         let (minerals, gas) = match self {
+            Self::Attach(lab) => (lab.price().minerals, lab.price().gas),
             Self::Build(_, lab) => (lab.price().minerals, lab.price().gas),
             Self::Study(goal, _) => (goal.upgrade.minerals, goal.upgrade.gas),
         };
@@ -129,7 +163,7 @@ pub enum Status {
 }
 
 impl Project {
-    pub fn new(facility: OpeningBuilding, upgrade: Upgrade) -> Self {
+    pub fn new(facility: Site, upgrade: Upgrade) -> Self {
         Self {
             goal: Goal { facility, upgrade },
             pending: None,
@@ -143,6 +177,7 @@ impl Project {
     pub fn observe(&mut self, w: &World, stats: &mut Stats) -> Status {
         if w.upgrades.contains(&self.goal.upgrade.id) {
             match self.goal.upgrade.id {
+                STIM => stats.stim_complete.get_or_insert(w.tick),
                 CHARGE => stats.charge_complete.get_or_insert(w.tick),
                 _ => stats.speed_complete.get_or_insert(w.tick),
             };
@@ -183,9 +218,96 @@ mod tests {
     use mothman::world::{Order, Unit};
 
     #[test]
+    fn lab_competes_with_marines_and_only_researches_while_attached() {
+        use mothman::world::UnitType;
+        let mut w = World::default();
+        let mut data = UnitData::default();
+        for (kind, ability, gas, supply, structure) in
+            [(48, 560, 0, 1., false), (37, 421, 25, 0., true)]
+        {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    structure,
+                    mineral_cost: 50,
+                    vespene_cost: gas,
+                    food_required: supply,
+                    ..Default::default()
+                },
+            );
+        }
+        let unit = |tag, kind| Unit {
+            tag,
+            kind,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        w.allies.insert(1, unit(1, 21));
+        let mut project = Project::new(
+            Site::BarracksLab,
+            Upgrade {
+                id: STIM,
+                ability: 730,
+                minerals: 100,
+                gas: 100,
+            },
+        );
+        let observe = |w: &World| CombatProduction::observe(w, &data, WorkerRace::Terran).unwrap();
+        let first = |w: &World| Step::observe(project.goal, w, &data, &observe(w));
+        // Two Marines do not yet cover both the lab and the research.
+        for tag in 2..=3 {
+            w.allies.insert(tag, unit(tag, 48));
+        }
+        assert!(first(&w).is_none());
+        w.allies.insert(4, unit(4, 48));
+        let Some(Step::Attach(lab)) = first(&w) else {
+            panic!("expected a lab")
+        };
+        let marines = observe(&w);
+        let bank = Resources {
+            minerals: 150,
+            gas: 125,
+            supply_halves: 4,
+        };
+        let mut ledger = ResourceLedger::new(bank, marines.open_slots(), [], []);
+        lab.reserve_idle(&mut ledger).unwrap().commit(true);
+        assert_eq!(ledger.available().gas, 100);
+        assert!(marines.reserve_idle(&mut ledger).is_none());
+
+        w.allies.insert(5, unit(5, BARRACKS_TECH_LAB));
+        assert!(project.goal.slot(&w).is_none());
+        w.allies.get_mut(&1).unwrap().add_on_tag = 5;
+        w.allies.get_mut(&5).unwrap().progress = 0.5;
+        assert!(first(&w).is_none());
+        w.allies.get_mut(&5).unwrap().progress = 1.;
+        let Some(Step::Study(_, slot)) = first(&w) else {
+            panic!("expected research")
+        };
+        assert_eq!(slot.producer, ProducerTag(5));
+        w.allies.get_mut(&1).unwrap().flying = true;
+        assert!(first(&w).is_none());
+        w.allies.get_mut(&1).unwrap().flying = false;
+        w.allies.get_mut(&5).unwrap().orders.push(Order {
+            ability: 730,
+            ..Default::default()
+        });
+        assert!(first(&w).is_none());
+        let mut stats = Stats::default();
+        assert_eq!(project.observe(&w, &mut stats), Status::Started);
+        w.allies.remove(&5);
+        assert_eq!(project.observe(&w, &mut stats), Status::Available);
+        w.upgrades.push(STIM);
+        assert_eq!(project.observe(&w, &mut stats), Status::Complete);
+        assert_eq!(stats.stim_complete, Some(w.tick));
+        assert_eq!(stats.speed_complete, None);
+    }
+
+    #[test]
     fn charge_needs_power_and_completes_only_on_the_observed_upgrade() {
         let mut project = Project::new(
-            OpeningBuilding::TwilightCouncil,
+            Site::Structure(OpeningBuilding::TwilightCouncil),
             Upgrade {
                 id: CHARGE,
                 ability: 1592,

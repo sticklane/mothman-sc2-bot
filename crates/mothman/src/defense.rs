@@ -221,7 +221,7 @@ pub(crate) fn plan_orders(
             continue;
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));
-        } else if world.upgrades.contains(&stim::UPGRADE)
+        } else if world.upgrades.contains(&crate::world::Upgrade::STIM)
             && !queued.is_some_and(|q| q.contains(&tag))
             && stim::worthwhile(unit, kind, &enemies, data)
         {
@@ -1599,7 +1599,7 @@ mod assault_tests {
         };
         let empty = HashSet::new();
         assert!(cast(&world, &empty).is_empty());
-        world.upgrades.push(stim::UPGRADE);
+        world.upgrades.push(crate::world::Upgrade::STIM);
         assert_eq!(cast(&world, &empty), [1, 2]);
         assert_eq!(cast(&world, &HashSet::from([1])), [2]);
         world.enemies.get_mut(&4).unwrap().x = 20.;

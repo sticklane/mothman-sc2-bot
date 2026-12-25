@@ -69,6 +69,10 @@ struct Stats {
     speed_complete: Option<u32>,
     charge_order: Option<u32>,
     charge_complete: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stim_order: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stim_complete: Option<u32>,
     first_contact: Option<u32>,
     first_army: Option<u32>,
     peak_army: usize,
@@ -156,13 +160,16 @@ impl Stats {
             Admission::Orbital(_) => {
                 self.orbital_order = Some(tick);
             }
+            Admission::Research(id) if id.0 == research::STIM => {
+                self.stim_order.get_or_insert(tick);
+            }
             Admission::Research(id) if id.0 == research::CHARGE => {
                 self.charge_order.get_or_insert(tick);
             }
             Admission::Research(_) => {
                 self.speed_order.get_or_insert(tick);
             }
-            Admission::Army { kind: 39, .. } => self.buildings_ordered += 1,
+            Admission::Army { kind: 37 | 39, .. } => self.buildings_ordered += 1,
             Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
             Admission::Gas { .. } => {
                 self.gas_orders += 1;
@@ -252,6 +259,7 @@ pub fn play(
         wait_for_support,
         mineral_support,
         support_tech,
+        research_stim,
         book_gas,
         shadow_book,
         shadow_models,
@@ -366,12 +374,17 @@ pub fn play(
             }
             if own == WorkerRace::Zerg && (use_gas || pool.is_some()) {
                 mobility = Some(research::Project::new(
-                    OpeningBuilding::SpawningPool,
+                    research::Site::Structure(OpeningBuilding::SpawningPool),
                     game.upgrade(research::METABOLIC_BOOST)?,
+                ));
+            } else if own == WorkerRace::Terran && research_stim {
+                mobility = Some(research::Project::new(
+                    research::Site::BarracksLab,
+                    game.upgrade(research::STIM)?,
                 ));
             } else if own == WorkerRace::Protoss && support_tech {
                 mobility = Some(research::Project::new(
-                    OpeningBuilding::TwilightCouncil,
+                    research::Site::Structure(OpeningBuilding::TwilightCouncil),
                     game.upgrade(research::CHARGE)?,
                 ));
             }

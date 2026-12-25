@@ -11,6 +11,8 @@ use super::{
 };
 
 const COMPLETE_PROGRESS: f32 = 1.0;
+const BARRACKS: u32 = 21;
+pub const BARRACKS_TECH_LAB: u32 = 37;
 const FACTORY: u32 = 27;
 const SIEGED_TANK: u32 = 32;
 const SIEGE_TANK: u32 = 33;
@@ -18,7 +20,7 @@ const FACTORY_TECH_LAB: u32 = 39;
 const ROBOTICS_FACILITY: u32 = 71;
 const IMMORTAL: u32 = 83;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CombatProduction {
     kind: u32,
     ability: u32,
@@ -61,6 +63,10 @@ impl CombatProduction {
             WorkerRace::Zerg => return None,
         };
         Self::observe_unit(world, data, unit, producer, race)
+    }
+
+    pub fn observe_barracks_lab(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, BARRACKS_TECH_LAB, BARRACKS, WorkerRace::Terran)
     }
 
     /// An idle, grounded Factory can build its own Tech Lab.
@@ -112,7 +118,7 @@ impl CombatProduction {
         race: WorkerRace,
     ) -> Option<Self> {
         let target = data.units.get(&kind)?;
-        let is_addon = kind == FACTORY_TECH_LAB;
+        let is_addon = matches!(kind, FACTORY_TECH_LAB | BARRACKS_TECH_LAB);
         if target.structure != is_addon || target.ability == 0 || target.ability > i32::MAX as u32 {
             return None;
         }
@@ -163,7 +169,7 @@ impl CombatProduction {
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
                 SIEGE_TANK => has_tech_lab(world, unit),
-                FACTORY_TECH_LAB => unit.add_on_tag == 0,
+                FACTORY_TECH_LAB | BARRACKS_TECH_LAB => unit.add_on_tag == 0,
                 _ => true,
             };
             if kind == SIEGE_TANK && ready && has_required_addon {
@@ -232,6 +238,10 @@ impl CombatProduction {
     /// Overlords.
     pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
         self.producers.iter().copied()
+    }
+
+    pub(crate) fn retain_producers(&mut self, allowed: impl Fn(&ProductionSlot) -> bool) {
+        self.producers.retain(allowed);
     }
 
     pub fn occupied_producers(&self) -> impl Iterator<Item = ProducerTag> + '_ {
@@ -342,7 +352,7 @@ fn command_price(kind: u32, target: &UnitType) -> Option<Resources> {
     let supply_halves = f64::from(target.food_required) * 2.0 * f64::from(multiplier);
     let minerals = target.mineral_cost.checked_mul(multiplier)?;
     let gas = target.vespene_cost.checked_mul(multiplier)?;
-    let valid_supply = if kind == FACTORY_TECH_LAB {
+    let valid_supply = if matches!(kind, FACTORY_TECH_LAB | BARRACKS_TECH_LAB) {
         supply_halves == 0.0
     } else {
         (1.0..=f64::from(u32::MAX)).contains(&supply_halves) && supply_halves.fract() == 0.0
@@ -359,6 +369,18 @@ fn command_price(kind: u32, target: &UnitType) -> Option<Resources> {
 
 fn complete(unit: &Unit) -> bool {
     unit.progress >= COMPLETE_PROGRESS && unit.progress.is_finite()
+}
+
+/// An orphaned Tech Lab is visible but cannot research Barracks upgrades.
+pub fn attached_to_barracks(world: &World, lab: u64) -> bool {
+    lab != 0
+        && world.allies.iter().any(|(&tag, u)| {
+            u.kind == BARRACKS
+                && u.add_on_tag == lab
+                && alive(world, tag, u)
+                && complete(u)
+                && !u.flying
+        })
 }
 
 fn has_tech_lab(world: &World, factory: &Unit) -> bool {

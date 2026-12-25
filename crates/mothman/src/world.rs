@@ -464,6 +464,8 @@ pub struct Upgrade {
 }
 
 impl Upgrade {
+    pub const STIM: u32 = 15;
+
     pub fn decode(bytes: &[u8], id: u32) -> Result<Self, DecodeError> {
         let u = wire::Response::decode(bytes)?
             .data

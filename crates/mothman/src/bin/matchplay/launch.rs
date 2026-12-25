@@ -50,6 +50,7 @@ pub(super) struct Launch {
     pub shadow_book: Option<&'static mothman::books::Playbook>,
     pub mineral_support: bool,
     pub support_tech: bool,
+    pub research_stim: bool,
     pub wait_for_support: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -62,6 +63,7 @@ impl Launch {
     pub fn annotate(&self, report: &mut Value) {
         self.mode.annotate(report);
         for (name, enabled) in [
+            ("research_stim", self.research_stim),
             ("mineral_support", self.mineral_support),
             ("rush_goal", self.rush_goal),
             ("wait_for_support", self.wait_for_support),
@@ -200,6 +202,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             shadow_book: None,
             mineral_support: false,
             support_tech: opts.support_tech,
+            research_stim: false,
             wait_for_support: opts.wait_for_support,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -248,6 +251,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         }
     };
     let wait_for_support = flag("--wait-for-support");
+    let research_stim = flag("--research-stim");
     let support_tech = flag("--support-tech");
     let mineral_support = flag("--mineral-support");
     let split_fire = flag("--split-fire");
@@ -311,7 +315,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
@@ -320,6 +324,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     }
     if wait_for_support && (!use_gas || twelve_pool) {
         return Err("coordinated departure requires a standard gas opening".into());
+    }
+    if research_stim && (!support_tech || !matches!(requested.as_str(), "Terran" | "Random")) {
+        return Err("Stim requires Terran or Random with --support-tech".into());
     }
     if support_tech && !use_gas {
         return Err("support tech requires gas".into());
@@ -415,6 +422,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         shadow_book,
         mineral_support,
         support_tech,
+        research_stim,
         wait_for_support,
         guard_expansion,
         early_pair,

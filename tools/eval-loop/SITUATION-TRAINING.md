@@ -57,6 +57,24 @@ The network predicts order and arrival separately using inputs available at obse
 
 Read `evaluation.json` for every eligible label, the subset supported by the frequency model (`matched`), and each matchup. Compare correct arrivals against always predicting the current zone. Count correct crossings and false crossings separately. A perfect score in an all-local fight tells us nothing about rotations. Inspect `predictions.json` by replay, tick and unit tag. An order forecast assumes an order will occur and an arrival forecast assumes the unit remains observable. Neither indicates which decision improves survival. Keep decisions offline until verified in paired drills.
 
+### Does an upgrade pay for the production it delays?
+
+Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.
+
+```bash
+for arm in control research; do
+  extra=()
+  if [ "$arm" = research ]; then extra+=(--research-stim); fi
+  python3 -B tools/eval-loop/native_match.py "$binary" \
+    --race Terran --opponent Protoss --difficulty 3 --map AcropolisAIE.SC2Map \
+    --seed 5233444 --caps 540 260 900 --loop-limit 16128 --timeout 330 \
+    --gas --expand --support-tech --wait-for-support "${extra[@]}" \
+    --study-from 4 --replay "$out/$arm.SC2Replay" > "$out/$arm.json"
+done
+```
+
+Check the first changed command and the preceding frame digests. Look for Barracks Tech Lab construction, then `stats.stim_order` and `stats.stim_complete`. The order records an accepted purchase. Completion requires the observed upgrade. Count successful ability 3675 commands separately. A single cast can cover many units. Compare the next Tank, supply, worker kills and army losses at the same tick, then check each final result. A game reaching the time limit has no verified winner. A drill with the upgrade granted only tests activation.
+
 ### Did the controller act on the suggestion?
 
 Use `guard_focus.py` with two Rust guard binaries to check which direct assignments change on identical inputs. For a move queued immediately behind the active order, check whether the same destination remains queued, becomes active, or is absent at the next observation. A move could also have completed or changed intentionally. A cooldown increase over three updates is evidence of firing in the recorded run. Overlapping windows can observe the same shot. The evidence cannot identify the victim or say what would happen under a different order. Compare losses in paired live drills from both starting sides before adopting a suggestion.

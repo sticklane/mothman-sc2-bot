@@ -220,7 +220,9 @@ mod tests {
 
     fn speed() -> Project {
         Project::new(
-            mothman::economy::OpeningBuilding::SpawningPool,
+            super::super::research::Site::Structure(
+                mothman::economy::OpeningBuilding::SpawningPool,
+            ),
             mothman::world::Upgrade {
                 id: 66,
                 ability: 1253,

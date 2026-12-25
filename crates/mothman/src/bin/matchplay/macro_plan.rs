@@ -785,6 +785,13 @@ impl Frame {
             {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                    Step::Attach(lab) => {
+                        if let Some(lab) =
+                            mothman::local::building::available_lab(game, world, lab.clone())?
+                        {
+                            return Ok(lab.reserve_idle(ledger).map(PurchasePlan::Army));
+                        }
+                    }
                     Step::Build(kind, lab) => {
                         let mut builder = FirstBuilding::default();
                         let site = if self.shelter {
@@ -864,7 +871,7 @@ impl Frame {
             // No safe construction this frame. Keep producing from surviving sites.
         }
         if let Some(Step::Study(goal, slot)) = &self.mobility
-            && goal.facility == OpeningBuilding::SpawningPool
+            && goal.facility == super::research::Site::Structure(OpeningBuilding::SpawningPool)
             && prioritize_speed(
                 self.opening.is_some(),
                 bank.gas >= goal.upgrade.gas,

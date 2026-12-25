@@ -442,6 +442,41 @@ fn first_reachable(worker: &Unit, sites: &[(f32, f32)], paths: &[f32]) -> Option
     })
 }
 
+const BUILD_SUPPLY_DEPOT: u32 = 319;
+
+/// Existing Barracks can be surrounded by other structures. Query all open
+/// pads together so a blocked first Barracks cannot starve another producer.
+pub fn available_lab(
+    game: &mut LocalGame,
+    world: &World,
+    mut lab: CombatProduction,
+) -> Result<Option<CombatProduction>, Box<dyn Error>> {
+    let Some(worker) = world
+        .allies
+        .values()
+        .filter(|u| u.kind == 45 && u.health > 0. && !world.dead_units.contains(&u.tag))
+        .map(|u| u.tag)
+        .min()
+    else {
+        return Ok(None);
+    };
+    let pads: Vec<_> = lab
+        .open_slots()
+        .map(|slot| {
+            let building = &world.allies[&slot.producer.0];
+            addon_pad((building.x, building.y))
+        })
+        .collect();
+    let legal = game.placements(BUILD_SUPPLY_DEPOT, worker, &pads)?;
+    let allowed: Vec<_> = lab
+        .open_slots()
+        .zip(legal)
+        .filter_map(|(slot, ok)| ok.then_some(slot))
+        .collect();
+    lab.retain_producers(|slot| allowed.contains(slot));
+    Ok((!allowed.is_empty()).then_some(lab))
+}
+
 fn addon_pad((x, y): (f32, f32)) -> (f32, f32) {
     (x + 2.5, y - 0.5)
 }
@@ -486,7 +521,6 @@ fn check_placements(
     if needs_addon_space {
         // A depot has the same 2×2 footprint as the add-on. Query its
         // placement at the Factory's fixed southeast pad without building it.
-        const BUILD_SUPPLY_DEPOT: u32 = 319;
         let pads: Vec<_> = points
             .iter()
             .zip(&legal)

@@ -155,6 +155,7 @@ def run_match(
     shadow_book=None,
     book_gas=None,
     support_tech=False,
+    research_stim=False,
     wait_for_support=False,
 ):
     if book_gas is not None and (shadow_book is not None or not gas):
@@ -172,6 +173,10 @@ def run_match(
         raise TypeError("mineral_support must be a boolean")
     if type(support_tech) is not bool:
         raise TypeError("support_tech must be a boolean")
+    if type(research_stim) is not bool:
+        raise TypeError("research_stim must be a boolean")
+    if research_stim and (not support_tech or race not in ("Terran", "Random")):
+        raise ValueError("Stim requires Terran or Random with --support-tech")
     if support_tech and not gas:
         raise ValueError("--support-tech requires --gas")
     model_modes = {
@@ -399,6 +404,7 @@ def run_match(
         *(["--pylon-only"] if pylon_only else []),
         *(["--mineral-support"] if mineral_support else []),
         *(["--support-tech"] if support_tech else []),
+        *(["--research-stim"] if research_stim else []),
         *(["--wait-for-support"] if wait_for_support else []),
         *(["--shadow-book", shadow_book] if shadow_book is not None else []),
         *(["--book-gas", book_gas] if book_gas is not None else []),
@@ -490,6 +496,10 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
+        if research_stim:
+            expected["research_stim"] = True
+        elif "research_stim" in report:
+            raise ValueError("unexpected research_stim report")
         if wait_for_support:
             expected["wait_for_support"] = True
         elif "wait_for_support" in report:
@@ -676,6 +686,11 @@ def main():
     parser.add_argument("--pair-supply", action="store_true")
     parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument("--split-fire", action="store_true")
+    parser.add_argument(
+        "--research-stim",
+        action="store_true",
+        help="Try a Barracks Tech Lab and Stim with --support-tech",
+    )
     parser.add_argument("--mineral-support", action="store_true")
     parser.add_argument(
         "--support-tech", action="store_true", help="Build support tech with --gas"
@@ -791,6 +806,7 @@ def main():
             book_gas=args.book_gas,
             study_from=args.study_from,
             support_tech=args.support_tech,
+            research_stim=args.research_stim,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native match: {error}\n")

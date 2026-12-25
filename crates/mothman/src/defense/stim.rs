@@ -1,7 +1,6 @@
 //! Spend health between shots only against an armed unit already in reach.
 use super::{Unit, UnitData, UnitType, in_reach};
 
-pub(super) const UPGRADE: u32 = 15;
 pub(super) const ACTIVATE: u32 = 3675;
 
 pub(super) fn worthwhile(unit: &Unit, kind: &UnitType, enemies: &[&Unit], data: &UnitData) -> bool {

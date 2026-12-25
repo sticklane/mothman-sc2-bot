@@ -162,6 +162,38 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requested settings"):
                 run_match(*self.arguments(), gas=True, wait_for_support=True)
 
+    def test_stim_needs_support_tech_and_a_matching_local_report(self):
+        with patch("native_match.subprocess.run") as launch:
+            with self.assertRaisesRegex(ValueError, "support-tech"):
+                run_match(*self.arguments(), gas=True, research_stim=True)
+            launch.assert_not_called()
+            launch.return_value = self.response(
+                gas=True, support_tech={}, research_stim=True, wait_for_support=True
+            )
+            run_match(
+                *self.arguments(),
+                gas=True,
+                support_tech=True,
+                research_stim=True,
+                wait_for_support=True,
+            )
+            self.assertEqual(
+                launch.call_args.args[0][-3:],
+                ["--support-tech", "--research-stim", "--wait-for-support"],
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected research_stim"):
+                run_match(
+                    *self.arguments(),
+                    gas=True,
+                    support_tech=True,
+                    wait_for_support=True,
+                )
+            launch.return_value = self.response(gas=True, support_tech={})
+            with self.assertRaisesRegex(ValueError, "requested settings"):
+                run_match(
+                    *self.arguments(), gas=True, support_tech=True, research_stim=True
+                )
+
     def test_support_tech_requires_gas_and_an_opt_in_report_object(self):
         with patch("native_match.subprocess.run") as launch:
             with self.assertRaisesRegex(ValueError, "requires --gas"):
