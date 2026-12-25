@@ -14,6 +14,7 @@ from interactions import form
 from loss_sources import UNITS
 from pair_events import extract
 from play_review import save
+from support_features import support
 
 MOBILE = {normalize_unit(k) for k in UNITS} - {"interceptor", "broodling"}
 
@@ -250,6 +251,7 @@ def records(
     with_motion=False,
     worker_orders=False,
     spawn_only=False,
+    with_support=False,
 ):
     sites = landmarks(data["units"], spawn_only=spawn_only)
     if (
@@ -294,6 +296,17 @@ def records(
                 for v in frame.values()
                 if v[0] == 3 - side and v[1] in MOBILE
             ]
+        if with_motion and with_support:
+            group = [(k, frame[k][1], p) for k, p in friends]
+            history = frames.get(tick - 240, {})
+            last = {
+                k: history[k][2:]
+                for k, _ in friends
+                if k in history and history[k][:2] == frame[k][:2]
+            }
+            orders_at_tick = {
+                k: (action, dest) for k, (_, action, dest) in prior[tick].items()
+            }
         for tag, (owner, name, x, y) in frame.items():
             if owner != side or name not in MOBILE:
                 continue
@@ -350,7 +363,12 @@ def records(
                 ydata["contact"] = contact((x, y), tag, friends, enemies)
                 past = frames.get(tick - 240, {}).get(tag)
                 origin = past[2:] if past and past[:2] == (side, name) else None
-                yield row, motion((x, y), origin, dest, side, sites)
+                vector = motion((x, y), origin, dest, side, sites)
+                if with_support:
+                    vector += support(
+                        tag, name, (x, y), group, enemies, orders_at_tick, last
+                    )
+                yield row, vector
             else:
                 yield row
 
@@ -380,7 +398,15 @@ def pro_games(root):
         yield sha, group, json.loads(pair.read_bytes()), command
 
 
-def read_jobs(root, out, *, with_motion=False, worker_orders=False, spawn_only=False):
+def read_jobs(
+    root,
+    out,
+    *,
+    with_motion=False,
+    worker_orders=False,
+    spawn_only=False,
+    with_support=False,
+):
     for sha, group, data, command in pro_games(root):
         with gzip.open(command) as stream:
             actions = json.load(stream)
@@ -397,6 +423,7 @@ def read_jobs(root, out, *, with_motion=False, worker_orders=False, spawn_only=F
                     with_motion=with_motion,
                     worker_orders=worker_orders,
                     spawn_only=spawn_only,
+                    with_support=with_support,
                 ),
             )
     if out is None:

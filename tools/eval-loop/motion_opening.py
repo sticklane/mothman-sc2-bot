@@ -5,6 +5,7 @@ from statistics import mean
 
 from map_orders import contact, motion, zone
 from motion_advisor import infer
+from support_features import support
 from worker_choice import ROSTER, xy
 
 ARRIVAL = 240
@@ -27,7 +28,7 @@ def sites(home, away):
     return {1: [(0, home)], 2: [(0, away)]}
 
 
-def observations(matchup, spawns, allies, enemies, *, previous=None):
+def observations(matchup, spawns, allies, enemies, *, previous=None, ally_history=None):
     bases = sites(*spawns)
     friends = [(tag, p) for tag, _, p in allies]
     rows = []
@@ -44,7 +45,12 @@ def observations(matchup, spawns, allies, enemies, *, previous=None):
             *local,
             zone(point, 1, 0, bases),
         )
-        rows.append(("drill", None, context, motion(point, None, dest, 1, bases)))
+        vector = motion(point, None, dest, 1, bases)
+        if ally_history is not None:
+            vector += support(
+                tag, name, point, allies, enemies, previous or {}, ally_history
+            )
+        rows.append(("drill", None, context, vector))
     return rows
 
 
@@ -52,7 +58,13 @@ def forecast(model, matchup, spawns, allies, enemies):
     """The drill supplies the engagement decision. Choose how to attack."""
     if not model.get("spawn_only") or not model.get("contact"):
         raise ValueError("need frozen --lanes --contact weights")
-    rows = observations(matchup, spawns, allies, enemies)
+    rows = observations(
+        matchup,
+        spawns,
+        allies,
+        enemies,
+        ally_history={} if model.get("support") else None,
+    )
     labels, probs = infer(model, rows)
     if not probs:
         raise ValueError("missing attack labels")

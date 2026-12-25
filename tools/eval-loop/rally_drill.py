@@ -90,7 +90,7 @@ def joined(defenders, support, frame):
     return near > 0 and 2 * near >= len(support)
 
 
-def trial(rpc, args, guard, policy, restart):
+def trial(rpc, args, guard, policy, restart, *, pull=None):
     start(rpc, args, restart)
     obs, line, reserve, foes, objective = setup(rpc, args)
     spawns = anchors(rpc, obs, args.race)
@@ -134,6 +134,10 @@ def trial(rpc, args, guard, policy, restart):
         defenders = [k for k in line if k in frame]
         support = [k for k in reserve if k in frame]
         orders = []
+        if pull and t == pull[0]:
+            if policy != "hold" or pull[1] not in defenders:
+                raise ValueError("invalid single defender pull")
+            orders.append(point_order([pull[1]], 16, MEET))
         if t == args.delay and support:
             orders.append(point_order(support, 23, LINE))
         if (

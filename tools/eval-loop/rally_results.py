@@ -37,7 +37,7 @@ def prior(commands, tick):
     return orders
 
 
-def inputs(mu, trial, tick, names):
+def inputs(mu, trial, tick, names, *, with_support=False):
     frame = trial["frames"][str(tick)]
     kinds = trial["kinds"]
 
@@ -49,8 +49,17 @@ def inputs(mu, trial, tick, names):
         (k, *unit(k)) for k in trial["line"] + trial["reserve"] if str(k) in frame
     ]
     foes = [unit(k) for k in trial["foes"] if str(k) in frame]
+    history = None
+    if with_support:
+        old = trial["frames"][str(max(0, tick - 240))]
+        history = {k: old[str(k)][2:4] for k, _, _ in allies if str(k) in old and tick}
     rows = observations(
-        mu, trial["spawns"], allies, foes, previous=prior(trial["commands"], tick)
+        mu,
+        trial["spawns"],
+        allies,
+        foes,
+        previous=prior(trial["commands"], tick),
+        ally_history=history,
     )
     return [row for row, a in zip(rows, allies, strict=True) if a[0] in trial["line"]]
 
@@ -208,6 +217,7 @@ def compare(reports, names, lane, direction):
         raise ValueError("expected contact and lane models")
     if set(lane["train_games"]) != set(direction["train_games"]):
         raise ValueError("different training splits")
+    fields = lane.get("support") or direction.get("support")
     totals = defaultdict(lambda: defaultdict(Counter))
     seen = set()
     details = []
@@ -238,7 +248,11 @@ def compare(reports, names, lane, direction):
         seen.add(key)
         mu = case["matchup"]
         tick = trials["volley"]["trigger"]
-        rows = inputs(mu, base, tick, names) if tick is not None else []
+        rows = (
+            inputs(mu, base, tick, names, with_support=bool(fields))
+            if tick is not None
+            else []
+        )
         # Equal inputs cannot yield different advice, even after retraining.
         digest = (
             hashlib.sha256(json.dumps(sorted(rows, key=repr)).encode()).hexdigest()

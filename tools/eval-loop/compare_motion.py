@@ -66,12 +66,13 @@ def compare(rows, before, after, training=None):
     }
 
 
-def evaluate(models, runtime, batches):
+def evaluate(models, runtime, batches, *, orders_only=False):
     a, b = models
     train = set(a["train_games"])
     contact = a.get("contact", False)
     if train != set(b["train_games"]) or contact != b.get("contact", False):
         raise ValueError("expected matching pro training games and contact features")
+    extended = any(m.get("support") for m in models)
     result = {}
     seen = train.copy()
     fit = None
@@ -79,10 +80,15 @@ def evaluate(models, runtime, batches):
     def score(name, rows):
         if name in result:
             raise ValueError("duplicate dataset name")
-        result[name] = compare(rows, predict(a, rows), predict(b, rows), fit)
+        before, after = [predict(m, rows) for m in models]
+        if orders_only:
+            after = [(new[0], old[1]) for old, new in zip(before, after, strict=True)]
+        result[name] = compare(rows, before, after, fit)
 
     if runtime:
-        fit, validation = split_pro(examples(runtime, contact=contact, lanes=True))
+        fit, validation = split_pro(
+            examples(runtime, contact=contact, lanes=True, with_support=extended)
+        )
         if {r[1] for r in fit} != train:
             raise ValueError("pro split changed")
         seen.update(r[1] for r in validation)
@@ -94,7 +100,7 @@ def evaluate(models, runtime, batches):
         if seen & ids:
             raise ValueError("a replay occurs in multiple sets")
         seen.update(ids)
-        rows = list(drill_rows(games, contact=contact))
+        rows = list(drill_rows(games, contact=contact, with_support=extended))
         for r in rows:
             for z in (r[2][3], r[2][-1], r[5]):
                 if z and " base " in z and not z.endswith(" base 1"):
@@ -112,13 +118,25 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("drills", type=Path, nargs="+")
     p.add_argument("--runtime", type=Path, help="also evaluate the held-out pro split")
+    p.add_argument(
+        "--orders-only", action="store_true", help="keep the original arrival forecast"
+    )
     args = p.parse_args()
     torch.set_num_threads(3)
     paths = [args.before, args.after]
     hashes = [sha256(path) for path in paths]
     scores = evaluate(
-        [json.loads(path.read_bytes()) for path in paths], args.runtime, args.drills
+        [json.loads(path.read_bytes()) for path in paths],
+        args.runtime,
+        args.drills,
+        orders_only=args.orders_only,
     )
     if hashes != [sha256(path) for path in paths]:
         raise ValueError("model changed during comparison")
-    save(args.output, json.dumps({"weights": hashes, "scores": scores}, indent=2))
+    save(
+        args.output,
+        json.dumps(
+            {"weights": hashes, "scores": scores, "orders_only": args.orders_only},
+            indent=2,
+        ),
+    )

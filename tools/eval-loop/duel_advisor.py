@@ -21,6 +21,7 @@ from map_orders import (
 )
 from native_opening import sha256
 from pair_events import extract
+from support_features import support
 
 
 def freeze(weights):
@@ -300,6 +301,22 @@ def sample_windows(actions, start, end, step, after_order):
     yield from sorted(selected.items())
 
 
+def damage(actor, past):
+    """Share of current durability missing and lost since the earlier observation."""
+    cap = actor.health_max + actor.shield_max
+    if cap <= 0:
+        return None
+    hp = actor.health + actor.shield
+    recent = None
+    if (
+        past
+        and past.unit_type == actor.unit_type
+        and past.health_max + past.shield_max == cap
+    ):
+        recent = max(0, past.health + past.shield - hp) / cap
+    return [max(0, 1 - hp / cap), recent]
+
+
 def sample(path, model, step, *, focus=False, after_order=None):
     from s2clientprotocol import sc2api_pb2 as sc
 
@@ -307,12 +324,14 @@ def sample(path, model, step, *, focus=False, after_order=None):
     (row,) = json.loads(path.read_bytes())["scenarios"]
     replay = next((path.parent / "replays").glob("*.SC2Replay"))
     with _streams(replay) as (archive, _, proto):
-        units = extract(
+        tracker = extract(
             proto.decode_replay_tracker_events(
                 archive.read_file("replay.tracker.events")
             ),
             (),
-        )["units"]
+        )
+    units = tracker["units"]
+    kills = {e[4]: e[0] for e in tracker["events"] if e[1] == "kill"}
     # Later replay construction could reveal hidden information.
     sites = landmarks(units, spawn_only=True)
     if (
@@ -363,6 +382,14 @@ def sample(path, model, step, *, focus=False, after_order=None):
             for k, v in frames[tick].items()
             if names[v.unit_type] in MOBILE
         ]
+        group = [(k, names[frames[tick][k].unit_type], p) for k, p in friends]
+        history = frames.get(tick - 240, {})
+        origins = {
+            k: (history[k].pos.x, history[k].pos.y)
+            for k, name, _ in group
+            if k in history and names[history[k].unit_type] == name
+        }
+        previous_orders = {k: command_pair(orders[k], tick)[0][1:] for k, _ in friends}
         for tag, actor in frames[tick].items():
             if selected is not None and tag not in selected:
                 continue
@@ -390,8 +417,15 @@ def sample(path, model, step, *, focus=False, after_order=None):
                 end = future.pos.x, future.pos.y
                 there = zone(end, 1, tick, sites)
                 outcome = there, displacement(point, end, location, there)
+            # A replay tag omits the API owner bits. Keep outcome evidence
+            # separate from the features available before the command.
+            key = tag & 0xFFFFFFFF
+            unit = units.get(key)
+            tracked = unit and unit[0] == 1 and unit[1] <= tick
             rows.append(
                 {
+                    "damage": damage(actor, frames.get(tick - 16, {}).get(tag)),
+                    "tracker_end": [unit[5], kills.get(key)] if tracked else None,
                     "tick": tick,
                     "tag": tag,
                     "unit": name,
@@ -409,6 +443,9 @@ def sample(path, model, step, *, focus=False, after_order=None):
                     "forecast": prediction,
                     "prior_goal": goal,
                     "motion": motion(point, origin, prior, 1, sites),
+                    "support": support(
+                        tag, name, point, group, enemies, previous_orders, origins
+                    ),
                     "spatial": spatial(
                         model, context, goal, actual, destination, outcome
                     ),

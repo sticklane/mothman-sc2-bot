@@ -6063,3 +6063,69 @@ A quick replacement means a direct attack reached at least one returning
 defender within eight loops. Review the resulting trade before calling that
 a mistake. Report outcomes by matchup and check whether a fixed choice per
 matchup would do just as well.
+
+### Does support change the right decision?
+
+Use the same pro split and old contact models as above. Rebuild duel JSON with
+duel_advisor.py from the original arena captures to include support, observed
+damage and tracker outcomes. Here archive.json is an older batch of drills
+and transfer.json is a separate batch with different replay hashes.
+
+```bash
+study="$out/support"
+mkdir -p "$study"
+python3 -B tools/eval-loop/support_training.py "$runtime" "$study/movement" \
+  "$out/lanes/motion.json" "$out/direction/direction.json"
+python3 -B tools/eval-loop/compare_motion.py "$out/lanes/motion.json" \
+  "$study/movement/motion.json" "$study/orders.json" \
+  "$out/archive.json" "$out/transfer.json" --orders-only
+python3 -B tools/eval-loop/rally_results.py "$out/rally-quiet.pb" \
+  "$study/movement/motion.json" "$study/movement/direction.json" \
+  "$out"/rally-quiet/*.json > "$study/votes.json"
+```
+
+The added inputs describe local counts, approximate unit value, and the
+orders and travel of allies more than four and at most twelve tiles away.
+That ring includes allies on every side. Approach is relative to the
+actor's current position. An order through the fight counts as approaching
+even if the destination lies beyond the actor. No future arrival time is
+available. Pro tracker positions can be sparse and include unseen enemies.
+The replay and duel movement history uses the preceding 240-loop sample
+when available. The rally fixture can use the initial ally positions at
+shorter intervals. Remove --orders-only to also compare arrival predictions.
+A match to a logged bot command does not establish that it was the right play.
+
+### Would pulling the most endangered defender save the team?
+
+Train a second model to predict an opponent-credited death in the next
+90 loops at contact. Keep the future tracker evidence out of the inputs.
+Exclude ambiguous removals such as ownership changes. The masked control
+uses the same initialization with the additional features zeroed. Separate
+the effects of the pro estimate and current health, shields and damage over
+the past 16 loops. Calibration excludes every scenario ID in the test set.
+The within-type score averages over observations with both deaths and
+survivors of one type. For each observation, measure how often a later
+casualty ranks above a survivor, giving half credit to tied predictions.
+
+```bash
+python3 -B tools/eval-loop/support_risk.py "$runtime" "$study/risk"
+python3 -B tools/eval-loop/risk_drills.py "$study/risk" "$study/calibration.json" \
+  --calibrate-on "$out/archive.json" "$out/transfer.json"
+mkdir "$study/pull" || exit 1
+for capture in "$out"/rally-quiet/*.json; do
+  python3 -B tools/eval-loop/risk_pull.py "$home" "$out/trial-dispatch" \
+    "$out/rally-quiet.pb" "$study/risk/support.json" "$study/calibration.json" \
+    "$capture" "$study/pull/$(basename "$capture")" || exit 1
+done
+python3 -B tools/eval-loop/risk_pull_results.py "$out/rally-quiet" "$study/pull" \
+  > "$study/withdrawals.json"
+```
+
+The branching test reuses the unmodified hold trial until the first
+disagreement with at least two defenders alive, all in contact, and some
+damage. Break equal health ties by stable tag order. Each alternative sends
+one unit to the same meeting point and repeats in reverse order. Count
+unchanged decisions separately. Compare losses of the selected actor and
+the entire group in the next 90 loops, excluding earlier deaths. Also check
+cumulative losses, clears and depot damage at loop 640. Predicting a likely
+death and preventing a bad trade are separate tests.

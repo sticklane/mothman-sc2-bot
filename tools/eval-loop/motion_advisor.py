@@ -6,6 +6,7 @@ from pathlib import Path
 
 from map_orders import BASE_RADIUS, read_jobs
 from play_review import save
+from support_features import FIELDS
 
 
 def example(split, digest, row, motion, *, contact):
@@ -32,9 +33,16 @@ def travel_label(vector, delta):
     return tuple(max(-6, min(6, round(v * scale))) for v in delta)
 
 
-def examples(runtime, *, contact=False, worker_orders=False, lanes=False):
+def examples(
+    runtime, *, contact=False, worker_orders=False, lanes=False, with_support=False
+):
     for split, digest, rows in read_jobs(
-        runtime, None, with_motion=True, worker_orders=worker_orders, spawn_only=lanes
+        runtime,
+        None,
+        with_motion=True,
+        worker_orders=worker_orders,
+        spawn_only=lanes,
+        with_support=with_support,
     ):
         for row, motion in rows:
             sample = example(split, digest, row, motion, contact=contact)
@@ -45,7 +53,7 @@ def examples(runtime, *, contact=False, worker_orders=False, lanes=False):
                 yield sample
 
 
-def drill_rows(games, *, contact=False):
+def drill_rows(games, *, contact=False, with_support=False):
     seen = set()
     for game in games:
         digest = game["replay"]
@@ -57,6 +65,11 @@ def drill_rows(games, *, contact=False):
                 raise ValueError(
                     "recapture drill features with duel_advisor for contact model"
                 )
+            vector = row["motion"]
+            if with_support:
+                if len(row.get("support", ())) != len(FIELDS):
+                    raise ValueError("recapture ally features with duel_advisor")
+                vector = (*vector, *row["support"])
             context = (
                 game["matchup"],
                 row["unit"],
@@ -70,7 +83,7 @@ def drill_rows(games, *, contact=False):
                 "drill",
                 digest,
                 context,
-                row["motion"],
+                vector,
                 row["actual"],
                 row["spatial"].get("arrival", {}).get("actual"),
             )
@@ -122,7 +135,8 @@ def encode(rows, vocabulary):
     # Expand each categorical field independently. Unknown fields have all zeros.
     if not rows:
         raise ValueError("no samples to encode")
-    x = torch.zeros((len(rows), len(vocabulary) + 9))
+    width = len(rows[0][3])
+    x = torch.zeros((len(rows), len(vocabulary) + width))
     columns = {(i, v): k for k, (i, v) in enumerate(vocabulary)}
     ri, ci = [], []
     for j, (_, _, context, *_) in enumerate(rows):
@@ -132,8 +146,8 @@ def encode(rows, vocabulary):
                 ri.append(j)
                 ci.append(col)
     x[ri, ci] = 1
-    x[:, -9:] = torch.tensor([r[3] for r in rows]) * torch.tensor(
-        [2, 4, 1, 4, 4, 1, 2, 2, 10]
+    x[:, -width:] = torch.tensor([r[3] for r in rows]) * torch.tensor(
+        [2, 4, 1, 4, 4, 1, 2, 2, 10] + [1] * (width - 9)
     )
     return x
 
@@ -186,15 +200,28 @@ def fit(train, *, dropout=0.0):
     }
 
 
-def infer(model, rows):
+def head_logits(model, rows):
     import torch
     from torch.nn.functional import linear
 
+    fields = tuple(model.get("support", ()))
+    if fields and fields != FIELDS:
+        raise ValueError("unknown ally features")
+    width = 9 + len(fields)
+    if not fields and rows and len(rows[0][3]) == 9 + len(FIELDS):
+        # Paired evaluations supply the same rich observation to both models.
+        rows = [(*r[:3], r[3][:9]) for r in rows]
+    if any(len(r[3]) != width for r in rows):
+        raise ValueError("missing or incompatible motion features")
     x = encode(rows, model["vocabulary"])
     w = {k: torch.tensor(v) for k, v in model["weights"].items()}
     h = linear(x, w["0.weight"], w["0.bias"]).relu()
     logits = linear(h, w["2.weight"], w["2.bias"])
-    heads = logits.split(list(map(len, model["labels"])), dim=1)
+    return logits.split(list(map(len, model["labels"])), dim=1)
+
+
+def infer(model, rows):
+    heads = head_logits(model, rows)
     predictions = list(
         zip(
             *[
@@ -344,7 +371,13 @@ def crossing_routes(review):
 
 
 def evaluate_drills(model, games, out):
-    rows = list(drill_rows(games, contact=model.get("contact", False)))
+    rows = list(
+        drill_rows(
+            games,
+            contact=model.get("contact", False),
+            with_support=bool(model.get("support")),
+        )
+    )
     if set(model["train_games"]) & {g["replay"] for g in games}:
         raise ValueError("drill overlaps training")
     predictions, probabilities = infer(model, rows)
