@@ -305,6 +305,15 @@ impl MineralSupport {
         let mut out = Vec::new();
         let mut claimed = BTreeSet::new();
         if self.line_only
+            && let Some(map) = map
+        {
+            out = splash::scatter_miners(world, data, map, |u| {
+                let a = self.assignments.get(&u.tag)?;
+                (u.orders.first()?.target == a.target).then_some(a.patch)
+            });
+            claimed.extend(out.iter().flat_map(|p| p.tags.iter().copied()));
+        }
+        if self.line_only
             && world.enemies.values().any(|e| {
                 data.units
                     .get(&e.kind)
@@ -318,7 +327,8 @@ impl MineralSupport {
                 .values()
                 .filter(|u| crate::perception::worker(u))
             {
-                if self.assignments.contains_key(&w.tag)
+                if claimed.contains(&w.tag)
+                    || self.assignments.contains_key(&w.tag)
                     || world.dead_units.contains(&w.tag)
                     || w.lifted()
                 {
@@ -456,7 +466,7 @@ impl MineralSupport {
             {
                 return false;
             }
-            claimed.insert(tag);
+            if !claimed.insert(tag) {return true;}
             if !u.orders.is_empty() && !pressure.affects(&[tag]) && !overlapping(u, &hazards)
                 && sites.iter().any(|site| site.target.tag == target && site.can_leave(u, data))
             {

@@ -1707,6 +1707,96 @@ mod assault_tests {
     }
 
     #[test]
+    fn only_move_miners_caught_in_a_neighbors_blast() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            9,
+            UnitType {
+                movement_speed: 3.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            18,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(45, UnitType::default());
+        let unit = |tag, kind, x, y| Unit {
+            tag,
+            kind,
+            x,
+            y,
+            radius: 0.375,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        world.enemies.insert(1, unit(1, 9, 3., 8.));
+        world.allies.insert(2, unit(2, 18, 9., 12.));
+        world.neutral.insert(
+            3,
+            Unit {
+                mineral_contents: 800,
+                ..unit(3, 341, 9., 6.)
+            },
+        );
+        for (tag, x, y) in [(4, 6., 8.), (5, 6.5, 7.), (6, 6.5, 9.), (7, 11., 8.)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    orders: vec![Order {
+                        ability: 3666,
+                        target: 3,
+                        ..Default::default()
+                    }],
+                    ..unit(tag, 45, x, y)
+                },
+            );
+        }
+        let moves = |w: &World, open| {
+            MineralSupport::line_defense().plan_with_map(
+                w,
+                &data,
+                &[],
+                &Default::default(),
+                Some(&terrain(open)),
+            )
+        };
+        let proposals = moves(&world, true);
+        assert_eq!(
+            proposals.iter().map(|p| p.tags[0]).collect::<Vec<_>>(),
+            [5, 6]
+        );
+        assert!(
+            proposals
+                .iter()
+                .all(|p| p.intent == Intent::Escape && p.order.ability == MOVE)
+        );
+        assert_ne!(proposals[0].order.point, proposals[1].order.point);
+        assert!(moves(&world, false).is_empty());
+        let kept = MineralSupport::available_orders(proposals, |tag| tag == 5);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].tags, [6]);
+
+        // Preserve another controller's attack and a queued follow-up.
+        world.allies.get_mut(&5).unwrap().orders[0].ability = ATTACK;
+        world
+            .allies
+            .get_mut(&6)
+            .unwrap()
+            .orders
+            .push(Order::default());
+        assert!(moves(&world, true).is_empty());
+        world.allies.get_mut(&6).unwrap().orders.pop();
+        world.dead_units.push(1);
+        assert!(moves(&world, true).is_empty());
+    }
+
+    #[test]
     fn withdraw_only_a_group_with_a_clear_exit() {
         let world = World::default();
         let data = UnitData::default();

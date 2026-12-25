@@ -2,17 +2,18 @@
 use super::*;
 use std::collections::BTreeMap;
 
+const BANELING: u32 = 9;
+const BLAST: f32 = 2.2;
+
 /// Banelings lack an ordinary weapon in ResponseData. Project contact
 /// with the nearest ground unit over one normal second, assuming a direct
 /// path and stationary defenders. Use the blast radius from
 /// lib/plan/multitask-harass-and-proxy.rkt.
-pub(super) fn shared_contact(
+fn projected_contact(
     frame: &FramePerception<'_>,
     data: &UnitData,
     enemy: &Unit,
-) -> Option<Hazard> {
-    const BANELING: u32 = 9;
-    const BLAST: f32 = 2.2;
+) -> Option<(u64, Hazard)> {
     if enemy.kind != BANELING || enemy.flying || enemy.health <= 0. || enemy.hallucination {
         return None;
     }
@@ -41,10 +42,131 @@ pub(super) fn shared_contact(
         .into_iter()
         .filter(|u| exposed(u) && distance_sq(impact, xy(u)) <= f64::from(BLAST + u.radius).powi(2))
         .nth(1)
-        .map(|_| Hazard {
-            point: impact,
-            radius: BLAST.into(),
+        .map(|_| {
+            (
+                near.tag,
+                Hazard {
+                    point: impact,
+                    radius: BLAST.into(),
+                },
+            )
         })
+}
+
+pub(super) fn shared_contact(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    enemy: &Unit,
+) -> Option<Hazard> {
+    projected_contact(frame, data, enemy).map(|(_, impact)| impact)
+}
+
+/// Move bystanders away from the projected impact. Pulling the first unit
+/// as well can lead the entire attack straight into arriving reinforcements.
+pub(super) fn scatter_miners(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    assigned: impl Fn(&Unit) -> Option<u64>,
+) -> Vec<Proposal> {
+    let Some(kind) = data.units.get(&BANELING) else {
+        return vec![];
+    };
+    let attackers: Vec<_> = world
+        .enemies
+        .values()
+        .filter(|e| {
+            e.kind == BANELING
+                && !e.flying
+                && !e.lifted()
+                && e.health > 0.
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && crate::perception::enemy_visible(world, e)
+        })
+        .collect();
+    if attackers.is_empty() {
+        return vec![];
+    }
+    let frame = FramePerception::new(world);
+    let mut workers = BTreeSet::new();
+    let mut danger = Vec::new();
+    for enemy in attackers {
+        danger.push(Hazard {
+            point: xy(enemy),
+            radius: f64::from(kind.movement_speed + BLAST),
+        });
+        let Some((first, impact)) = projected_contact(&frame, data, enemy) else {
+            continue;
+        };
+        for u in frame.query_radius(
+            Units::Workers,
+            impact.point.0 as f32,
+            impact.point.1 as f32,
+            BLAST + frame.max_worker_radius,
+        ) {
+            if u.tag != first
+                && distance_sq(xy(u), impact.point) <= (impact.radius + f64::from(u.radius)).powi(2)
+                && mineral_escape::mining_base(world, u, assigned(u)).is_some()
+            {
+                workers.insert(u.tag);
+            }
+        }
+    }
+    let mut moves = Vec::new();
+    if workers.is_empty() {
+        return moves;
+    }
+    danger.extend(hazards(world));
+    let mut planned = Vec::new();
+    for tag in workers {
+        let miner = &world.allies[&tag];
+        if let Some(point) = separate(&frame, data, map, miner, &danger, &planned) {
+            planned.push(point);
+            moves.push(move_proposal(vec![tag], point));
+        }
+    }
+    moves
+}
+
+/// Prefer one blast diameter of separation from other units and proposed
+/// destinations. Beyond that distance favor clearance from the threat.
+fn separate(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    danger: &[Hazard],
+    planned: &[Point],
+) -> Option<Point> {
+    let start = xy(unit);
+    let stride = 2. * f64::from(BLAST);
+    let neighbors: Vec<_> = frame
+        .query_radius(Units::Allies, unit.x, unit.y, 4. * BLAST)
+        .into_iter()
+        .filter(|u| u.tag != unit.tag && !u.flying && u.health > 0.)
+        .map(xy)
+        .collect();
+    let score = |point: Point| {
+        let space = neighbors
+            .iter()
+            .chain(planned)
+            .map(|&p| distance_sq(point, p).sqrt())
+            .fold(stride, f64::min);
+        let gap = danger
+            .iter()
+            .map(|h| distance_sq(point, h.point).sqrt() - h.radius)
+            .fold(f64::INFINITY, f64::min);
+        space + gap
+    };
+    (0..16)
+        .map(|i| step(start, f64::from(i) * FRAC_PI_8, stride))
+        .filter(|&p| {
+            opens_hazards(start, p, unit, danger)
+                && map.walkable(start, p)
+                && clear_footprint(frame.world, data, p)
+        })
+        .max_by(|&a, &b| score(a).total_cmp(&score(b)))
 }
 
 /// Only consider shooters left after the shared threats have been assigned.

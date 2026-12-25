@@ -24,6 +24,16 @@ class ExpansionAdvisorTest(unittest.TestCase):
                 3 if case == "blast-mixed" else 5,
             )
 
+    def test_screen_and_pincer_hold_the_zergling_start_constant(self):
+        screen = scenario("blast-screen")["front"]
+        pincer = scenario("blast-pincer")["front"]
+        self.assertEqual(screen[:-1], pincer[:-1])
+        self.assertEqual(screen[-2]["kind"], 105)
+        self.assertEqual(screen[-1]["kind"], 9)
+        self.assertEqual(screen[-1]["count"], pincer[-1]["count"])
+        self.assertNotEqual(screen[-1]["dx"], pincer[-1]["dx"])
+        self.assertEqual(scenario("blast-escort")["front"][:-1], screen)
+
     def test_visibility_gather_and_later_positions(self):
         sites = {1: [(0, (0, 0)), (12, (30, 0))], 2: [(0, (100, 0))]}
         worker = [10, False, 45, 30, 1]

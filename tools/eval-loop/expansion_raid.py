@@ -21,6 +21,14 @@ WAVES = {
     "blast-inside": [(9, 5, 103, 23)],
     "blast-split": [(9, 3, 88, 26), (9, 2, 101, 32)],
     "blast-mixed": [(9, 3, 90, 26), (105, 6, 88, 26)],
+    # In 5223935, 5229484 and 5230254 miners targeted Zerglings while
+    # Banelings were visible. Send the Zerglings ahead and vary the cover.
+    "blast-screen": [(105, 4, 92, 24), (9, 3, 87, 26)],
+    "blast-pincer": [(105, 4, 92, 24), (9, 3, 99, 34)],
+    "blast-escort": [(105, 4, 92, 24), (9, 3, 87, 26), (110, 2, 89, 26)],
+    "blast-pair": [(9, 2, 88, 26)],
+    "blast-pack": [(9, 8, 88, 26)],
+    "blast-far": [(9, 5, 85, 29)],
     # Vary the strength and angle of a visible melee approach independently.
     # The front and split waves have equal numbers. The inside wave arrives
     # between the miners and home, where a straight escape is dangerous.

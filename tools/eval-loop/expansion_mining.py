@@ -11,20 +11,20 @@ import observe_workers
 from expansion_contact import RECOVERY_LIMIT, SITE, review
 
 
-def deliveries(samples, hall):
+def deliveries(samples, hall, site=SITE):
     """Count cargo disappearing at this hall after a mineral return order."""
     previous = set()
     events = []
     for frame in samples:
         nearby = any(
-            base[0] == hall and dist(base[1:3], SITE) < 1 for base in frame["halls"]
+            base[0] == hall and dist(base[1:3], site) < 1 for base in frame["halls"]
         )
         returning = set()
         for tag, x, y, ability, target, buffs in frame["workers"]:
             loaded = 271 in buffs or 272 in buffs
             if nearby and loaded and target == hall and ability in (296, 3667):
                 returning.add(tag)
-            if nearby and tag in previous and not loaded and dist((x, y), SITE) <= 3.5:
+            if nearby and tag in previous and not loaded and dist((x, y), site) <= 3.5:
                 events.append((frame["tick"], tag))
         previous = returning
     return events
@@ -38,7 +38,9 @@ def task(report, host):
         "mid": int(host["replay_sha256"][:12], 16),
         "side": host["player_id"],
         "sha": host["replay_sha256"],
-        "sample_ticks": list(range((start + 3) // 4 * 4, RECOVERY_LIMIT, 4)),
+        "sample_ticks": list(
+            range((start + 3) // 4 * 4, report.get("limit", RECOVERY_LIMIT), 4)
+        ),
     }
 
 
@@ -60,7 +62,7 @@ def measure(report, host, capture):
             u[0] == report["hall"] for f in frames for u in f["halls"]
         ):
             raise ValueError("original hall missing from worker observations")
-        events = deliveries(frames, report["hall"])
+        events = deliveries(frames, report["hall"], report.get("site", SITE))
     return {
         **report,
         "unloads": len(events),
@@ -69,9 +71,37 @@ def measure(report, host, capture):
     }
 
 
+def raid_site(path):
+    """Follow the original staffed expansion from just before the attack."""
+    from expansion_raid import checked, groups
+
+    host, _, frames = checked(path)
+    miners, _ = groups(frames[:43], path.stem)
+    units = frames[42]["units"]
+    halls = [u for u in units if not u[1] and u[2] == 18]
+    by_worker = {
+        min(halls, key=lambda h: dist(h[3:5], w[3:5]))[0]
+        for w in units
+        if w[0] in miners
+    }
+    if len(by_worker) != 1:
+        raise ValueError("original miners do not share one base")
+    hall = next(h for h in halls if h[0] in by_worker)
+    return {
+        "hall": hall[0],
+        "site": hall[3:5],
+        "complete": 176,
+        "limit": host["end_tick"],
+        "collected": host["score"]["collected_minerals"],
+    }, host
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["stage", "report"])
+    parser.add_argument(
+        "--raid", action="store_true", help="score expansion_raid trials"
+    )
     parser.add_argument("folder", type=Path)
     parser.add_argument("matches", type=Path, nargs="+")
     args = parser.parse_args()
@@ -83,8 +113,11 @@ def main():
         output.mkdir()
         shutil.copyfile(observe_workers.__file__, source / "observe_workers.py")
     for path in args.matches:
-        report = review(path, path.stem, recovery=True)
-        host = json.loads(path.read_bytes())["host"]
+        if args.raid:
+            report, host = raid_site(path)
+        else:
+            report = review(path, path.stem, recovery=True)
+            host = json.loads(path.read_bytes())["host"]
         game = task(report, host)
         name = str(game["mid"]) if game else None
         if args.action == "report":

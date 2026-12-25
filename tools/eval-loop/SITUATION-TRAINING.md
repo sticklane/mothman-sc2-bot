@@ -97,6 +97,25 @@ The risk model fits regularized logistic regression on pro worker observations w
 
 The drill risk score uses the first contact frame only. Include original miners with a visible mobile opponent within 12. Compare identical starting features across arms, then check all worker and army casualties, survival and staffing of the original expansion and total minerals collected. A predicted probability describes risk under observed play. It cannot estimate the benefit of a particular escape route. Keep these weights offline.
 
+#### Does the mineral line recover after splitting?
+
+In games 5223935, 5229484 and 5230254, player observations showed SCVs attacking Zerglings with Banelings nearby. The replay command streams include explicit SCV target orders. Compare `blast-screen`, `blast-pincer` and `blast-escort` to vary the Baneling approach and ground support behind the same leading Zerglings. Use `blast-pair`, `blast-pack` and `blast-far` to vary group size and warning time. Keep the five original attacks as controls.
+
+The Rust line defense projects contact with the closest ground unit. A miner beside that unit can move clear, using separation from friendly positions and pending destinations to choose a path. The first unit keeps its existing behavior for that impact. It may still be exposed to a different blast. Trace the first accepted Move, the next order on each miner, losses among arriving defenders and the cost in charged events. A whole group running toward the main can draw the attack into reinforcements.
+
+To measure recovery, sample the replay every four loops and count workers unloading mineral cargo at the original expansion. Set `vision` to a new directory. Keep the JSON reports outside the input folders.
+
+```bash
+python3 -B tools/eval-loop/expansion_mining.py stage --raid "$vision" "$out"/{control,candidate}/blast*.json
+xargs -r -n 2 -P 3 podman run --rm --network none --pull=never \
+  -v "$vision/in:/input:ro" -v "$arena/maps:/maps:ro" -v "$vision/out:/out:rw" \
+  --entrypoint python3 docker.io/aiarena/arenaclient-combined:v0.8.0 \
+  -B /input/observe_workers.py /input /maps /out < "$vision/jobs.txt"
+python3 -B tools/eval-loop/expansion_mining.py report --raid "$vision" "$out"/{control,candidate}/blast*.json > "$out/returns.jsonl"
+```
+
+The report checks the map, replay hash, side, original hall tag and observation times. Count an unload when a loaded miner returning to that hall loses its cargo nearby on the next observation. This can miss fast transitions. Total minerals collected includes other bases. Repeat both binaries since the lobby seed and unit paths can vary.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.
