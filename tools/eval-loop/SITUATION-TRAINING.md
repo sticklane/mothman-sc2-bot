@@ -57,6 +57,8 @@ The network predicts order and arrival separately using inputs available at obse
 
 Read `evaluation.json` for every eligible label, the subset supported by the frequency model (`matched`), and each matchup. Compare correct arrivals against always predicting the current zone. Count correct crossings and false crossings separately. A perfect score in an all-local fight tells us nothing about rotations. Inspect `predictions.json` by replay, tick and unit tag. An order forecast assumes an order will occur and an arrival forecast assumes the unit remains observable. Neither indicates which decision improves survival. Keep decisions offline until verified in paired drills.
 
+Use `routes.json` to find missed rotations by matchup, origin and observed destination. It includes only units seen changing zones. Each row counts distinct replay hashes, distinct replay and tick pairs, and individual unit observations. A single group command can generate many observations. Rows with the most misses appear first. The first miss includes the unit tag and both zones for replay review. Check false crossings separately in `evaluation.json`. Predictions for later numbered bases cannot match a short duel scored using only the two starting sites.
+
 ### Does the model recognize an attack or the choice of a specific target?
 
 Regenerate drill features from captures with the current `duel_advisor.py`. Train on the same pro split, then reuse the frozen weights for other fights. Run with each option separately as well to isolate its effect.
@@ -170,6 +172,26 @@ python3 -B tools/eval-loop/first_attack_results.py "$out/intercept/"*.json > "$o
 ```
 
 The Rust controller considers the movement of visible contact explosives and the distance to weapon range. It favors a reachable threat or an existing assignment before breaking ties by proximity. Two consecutive samples without further approach end the extra priority outside range. Ordinary targeting resumes. Test a sustained withdrawal separately with `--retreat` without `--press`. Check for retreat costs, blocked routes, lopsided target assignments and losses after the first two volleys. If all defenders die, the harness stops sending inputs and keeps observing until loop 160.
+
+While reloading against a target in range, the experimental shooter can step away by up to one stride at its catalog speed. The route must be walkable and avoid additional hazard exposure. This is routine movement. An imminent impact still takes priority.
+
+For a four-way test, combine both flags. Compare `local` and `confirmed` to isolate the opening target type under the same handoff. Compare `native` and `intercept` to test the entire Rust change. Only `confirmed` uses the model to choose the opening type. It does not choose whether to attack, how to move or how to split fire.
+
+```bash
+mkdir -p "$out/four"
+for count in 2 3 4; do
+  for shift in -0.75 0.75; do
+    for response in advance feint; do
+      extra=()
+      if [ "$response" = feint ]; then extra+=(--feint); fi
+      python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" "$out/four/$count-$shift-$response.json" --matchup TvZ --rear-count "$count" --seed 7003 --depth 1.75 --shift "$shift" --guards "$guards" --compare-types --intercept-banelings --press "${extra[@]}" || exit 1
+    done
+  done
+done
+python3 -B tools/eval-loop/first_attack_results.py "$out/four/"*.json > "$out/four-summary.json"
+```
+
+After a nearby unit dies, the last enemy sighting can outlast vision of its tile. The scripted opponent checks map visibility before repeating pressure or returning from a retreat. The scorer keeps the original observations and requires confirmed death events.
 
 For full scheduler checks add `--intercept-banelings` to the experimental matchplay guest only. Compare both guests from the same binary against the same opponent. Check the first accepted commands in each captured game. Report differences in release positions and visible enemy counts even when the arena seed, upgrades and starting forces agree. A drill with all passengers loaded and no accepted inputs gives no targeting evidence.
 

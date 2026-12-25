@@ -296,6 +296,32 @@ def split_pro(rows):
     return train, valid
 
 
+def crossing_routes(review):
+    """Group observed zone changes separately from staying in the same zone."""
+    groups = {}
+    for r in review:
+        dest = r["actual_arrival"]
+        if dest is not None and dest != r["zone"]:
+            groups.setdefault((r["matchup"], r["zone"], dest), []).append(r)
+    routes = []
+    for (matchup, origin, dest), rows in sorted(groups.items()):
+        misses = [r for r in rows if r["predicted_arrival"] != dest]
+        routes.append(
+            {
+                "matchup": matchup,
+                "from": origin,
+                "to": dest,
+                "games": len({r["replay"] for r in rows}),
+                "windows": len({(r["replay"], r["tick"]) for r in rows}),
+                "samples": len(rows),
+                "correct": len(rows) - len(misses),
+                "predicted_stay": sum(r["predicted_arrival"] == origin for r in misses),
+                "example_miss": misses[0] if misses else None,
+            }
+        )
+    return sorted(routes, key=lambda r: r["correct"] - r["samples"])
+
+
 def evaluate_drills(model, games, out):
     rows = list(drill_rows(games, contact=model.get("contact", False)))
     if set(model["train_games"]) & {g["replay"] for g in games}:
@@ -312,6 +338,7 @@ def evaluate_drills(model, games, out):
         review.append(
             {
                 "replay": row[1],
+                "matchup": row[2][0],
                 "tick": case["tick"],
                 "tag": case["tag"],
                 "unit": case["unit"],
@@ -328,6 +355,7 @@ def evaluate_drills(model, games, out):
     if "contact_counts" in model:
         matches = contact_matches(rows, model["contact_counts"])
         save(out / "contacts.json", json.dumps(matches, indent=2))
+    save(out / "routes.json", json.dumps(crossing_routes(review), indent=2))
     save(out / "predictions.json", json.dumps(review))
     return {
         "games": len(games),

@@ -105,6 +105,21 @@ def capture(obs, roster):
     return result
 
 
+def visible_opponents(obs, positions, tags):
+    # After the last nearby scout dies, display_type can still report a unit
+    # on a fogged tile for one frame. SC2 rejects scripted orders to that tag.
+    grid = obs.raw_data.map_state.visibility
+    if grid.bits_per_pixel != 8 or len(grid.data) != grid.size.x * grid.size.y:
+        raise ValueError("expected SC2 visibility bytes")
+    live = []
+    for tag in tags:
+        if tag in positions:
+            x, y = map(int, positions[tag][2:4])
+            if grid.data[y * grid.size.x + x] == 2:
+                live.append(tag)
+    return live
+
+
 def withdrawing(before, after, group, target, limit):
     """Use only observed displacement. Preserve an available shot."""
     if target not in after:
@@ -232,10 +247,8 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
         if args.press and t < HORIZON:
             # The built-in AI can turn around after a successful input.
             # Keep the same attack order active on all observed opponents.
-            if t == STEP and args.feint:
-                live = [k for k in front if k in frames[t]]
-            else:
-                live = [k for k in enemies if k in frames[t]]
+            group = front if t == STEP and args.feint else enemies
+            live = visible_opponents(obs, frames[t], group)
             if live:
                 send(rpc, [(live, 23, (72, 90))])
         if t == RESET:
@@ -245,7 +258,11 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
                     (args.feint or args.press) and group == enemies
                 ):
                     continue
-                live = [tag for tag in group if tag in frames[t]]
+                live = (
+                    [tag for tag in us if tag in frames[t]]
+                    if group == us
+                    else visible_opponents(obs, frames[t], group)
+                )
                 if live:
                     commands.append((live, 23, dest))
             send(rpc, commands)
@@ -276,7 +293,11 @@ def run(rpc, args, names, weapons, model, folder):
     if args.compare_types:
         arms = ("local", "confirmed")
     if args.intercept_banelings:
-        arms = ("native", "intercept")
+        arms = (
+            ("native", "local", "confirmed", "intercept")
+            if args.compare_types
+            else ("native", "intercept")
+        )
     for arm in (*arms, *reversed(arms)):
         guard = Guards(args.guards.resolve(), folder, False) if args.guards else None
         if arm == "intercept":
@@ -360,13 +381,11 @@ def main():
     p.add_argument(
         "--intercept-banelings",
         action="store_true",
-        help="compare two Rust controllers from the first observation",
+        help="compare Rust controllers from release, adding both scripted openings with --compare-types",
     )
     args = p.parse_args()
-    if args.intercept_banelings and (
-        not args.guards or args.adaptive or args.compare_types
-    ):
-        p.error("--intercept-banelings requires --guards without a scripted opening")
+    if args.intercept_banelings and (not args.guards or args.adaptive):
+        p.error("--intercept-banelings requires --guards without --adaptive")
     if args.compare_types and (not args.guards or args.adaptive):
         p.error("--compare-types requires --guards without --adaptive")
     if args.press and args.retreat:

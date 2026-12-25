@@ -306,8 +306,10 @@ pub(crate) fn plan_orders(
         } else if let Some(target) =
             contact.and_then(|m| m.target(unit, kind, &enemies, data, map, &hazards))
         {
-            if !already_attacking(world, &[tag], target) {
-                intercepts.entry(target).or_default().push(tag);
+            if let Some(order) = contact::reload_step(unit, kind, target, map, &hazards) {
+                proposals.push(order);
+            } else if !already_attacking(world, &[tag], target.tag) {
+                intercepts.entry(target.tag).or_default().push(tag);
             }
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));

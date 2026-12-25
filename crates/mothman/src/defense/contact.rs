@@ -41,15 +41,15 @@ impl Motion {
         })
     }
 
-    pub(super) fn target(
+    pub(super) fn target<'a>(
         &self,
         unit: &Unit,
         kind: &UnitType,
-        enemies: &[&Unit],
+        enemies: &[&'a Unit],
         data: &UnitData,
         map: &MapInfo,
         hazards: &[Hazard],
-    ) -> Option<u64> {
+    ) -> Option<&'a Unit> {
         if unit.flying
             || kind.ground_range <= splash::BLAST
             || kind.movement_speed <= 0.
@@ -92,8 +92,32 @@ impl Motion {
                     .then_with(|| distance_sq(from, xy(a)).total_cmp(&distance_sq(from, xy(b))))
                     .then(a.tag.cmp(&b.tag))
             })
-            .map(|e| e.tag)
     }
+}
+
+// Buy distance only after firing and while the target is already in reach.
+// Keep this a routine move so an actual impact warning can still preempt it.
+pub(super) fn reload_step(
+    unit: &Unit,
+    kind: &UnitType,
+    target: &Unit,
+    map: &MapInfo,
+    hazards: &[Hazard],
+) -> Option<Proposal> {
+    if unit.cooldown <= READY_COOLDOWN || !in_reach(unit, kind, target) {
+        return None;
+    }
+    let from = xy(unit);
+    // Catalog speeds are per normal game second (16 loops).
+    let travel = f64::from(kind.movement_speed * unit.cooldown / 16.).min(STRIDE);
+    let to = step(from, direction(xy(target), from), travel);
+    if !map.walkable(from, to) || !opens_hazards(from, to, unit, hazards) {
+        return None;
+    }
+    Some(Proposal {
+        intent: Intent::Routine,
+        ..move_proposal(vec![unit.tag], to)
+    })
 }
 
 fn visible(world: &World, u: &Unit) -> bool {
@@ -186,6 +210,37 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].intent, Intent::Escape);
         assert_eq!(moves[0].order.ability, MOVE);
+    }
+
+    #[test]
+    fn step_away_during_reload_only_with_a_safe_route() {
+        let (mut world, data, map) = encounter();
+        let mut memory = Memory::default();
+        world.enemies.get_mut(&3).unwrap().x = 7.;
+        world.allies.get_mut(&1).unwrap().cooldown = 8.;
+        let first = |plan: Vec<Proposal>| plan.into_iter().find(|p| p.tags.contains(&1)).unwrap();
+        let retreat = first(orders(&mut memory, &world, &data, &map));
+        assert_eq!(retreat.intent, Intent::Routine);
+        assert_eq!(retreat.order.ability, MOVE);
+        assert_eq!(retreat.order.point, Some((1.5, 6.)));
+
+        world.effects.push(Effect {
+            id: 11,
+            positions: vec![(1., 6.)],
+            ..Default::default()
+        });
+        world.tick += 4;
+        assert_eq!(
+            first(orders(&mut memory, &world, &data, &map)).order.target,
+            3
+        );
+        world.effects.clear();
+        world.tick += 4;
+        world.allies.get_mut(&1).unwrap().cooldown = READY_COOLDOWN;
+        assert_eq!(
+            first(orders(&mut memory, &world, &data, &map)).order.target,
+            3
+        );
     }
 
     #[test]

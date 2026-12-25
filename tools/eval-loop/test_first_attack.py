@@ -12,6 +12,7 @@ from first_attack import (
     run,
     still_attacking,
     trial,
+    visible_opponents,
     withdrawing,
 )
 from first_attack_results import summarize
@@ -151,6 +152,18 @@ class FirstAttackTest(unittest.TestCase):
         self.assertEqual(result["checks"][HORIZON]["lost"], 2)
         self.assertIn(HORIZON, result["frames"])
 
+    def test_last_sighting_on_fogged_tile_is_not_commandable(self):
+        grid = SimpleNamespace(
+            bits_per_pixel=8,
+            size=SimpleNamespace(x=3, y=2),
+            data=bytes([0, 0, 0, 2, 1, 0]),
+        )
+        obs = SimpleNamespace(
+            raw_data=SimpleNamespace(map_state=SimpleNamespace(visibility=grid))
+        )
+        positions = {3: [13, 0, 1.1, 1.4], 4: [22, 0, 0.9, 1.2]}
+        self.assertEqual(visible_opponents(obs, positions, [3, 4, 5]), [4])
+
     def test_capture_includes_shield(self):
         obs = SimpleNamespace(raw_data=SimpleNamespace(units=lines()[0]))
         self.assertEqual(capture(obs, {1}), {1: [60, 0, 0, 0, None]})
@@ -191,3 +204,21 @@ class FirstAttackTest(unittest.TestCase):
             [c.args[2] for c in trial.call_args_list], list(HANDOFF) + ["point"]
         )
         self.assertEqual(adapter.return_value.close.call_count, 6)
+
+        args.compare_types = args.intercept_banelings = True
+        with (
+            patch(
+                "first_attack.Guards",
+                side_effect=lambda *_: SimpleNamespace(
+                    intercept_banelings=False, close=lambda: None
+                ),
+            ),
+            patch("first_attack.trial", return_value=r) as trial,
+            patch("builtins.print"),
+        ):
+            run(None, args, None, None, None, None)
+        expected = ["native", "local", "confirmed", "intercept"]
+        self.assertEqual(
+            [(c.args[2], c.args[-1].intercept_banelings) for c in trial.call_args_list],
+            [(arm, arm == "intercept") for arm in expected + expected[::-1]],
+        )

@@ -8,6 +8,7 @@ from motion_advisor import (
     attack_counts,
     binary_scores,
     contact_matches,
+    crossing_routes,
     decisions,
     drill_rows,
     fit,
@@ -19,6 +20,36 @@ from motion_advisor import (
 
 
 class MotionTest(unittest.TestCase):
+    def test_crossings_separate_shared_commands_and_missing_arrivals(self):
+        r = {
+            "matchup": "TvZ",
+            "replay": "a",
+            "tick": 4,
+            "tag": 1,
+            "zone": "middle center",
+            "actual_arrival": "far left",
+            "predicted_arrival": "middle center",
+        }
+        first, second = crossing_routes(
+            [
+                r,
+                dict(r, tag=2, predicted_arrival="far left"),
+                dict(r, replay="b", predicted_arrival="far center"),
+                dict(r, matchup="PvZ", replay="c", predicted_arrival="far left"),
+                dict(r, actual_arrival=None),
+                dict(r, actual_arrival="middle center"),
+            ]
+        )
+        self.assertEqual(
+            [
+                first[k]
+                for k in ("games", "windows", "samples", "correct", "predicted_stay")
+            ],
+            [2, 2, 3, 1, 1],
+        )
+        self.assertEqual(first["example_miss"], r)
+        self.assertIsNone(second["example_miss"])
+
     def test_rotate_and_translate(self):
         sites = {1: [(0, (0, 0))], 2: [(0, (100, 0))]}
         a = motion((20, 15), (15, 10), (70, 30), 1, sites)
