@@ -48,6 +48,25 @@ class FormationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reproduce"):
                 run(None, args, [], None)
 
+    def test_compare_default_policies_without_intercept(self):
+        args = SimpleNamespace(
+            before=Path("before"),
+            after=Path("after"),
+            caps=[10, 10, 15],
+            hold_only=True,
+        )
+        with (
+            patch("scheduled_formation.ScheduledGuards") as guard,
+            patch("scheduled_formation.trial", return_value={"prefix": "same"}),
+        ):
+            result = run(None, args, [], None)
+            self.assertEqual(set(result), {"hold", "candidate"})
+            self.assertEqual(
+                [c.args[0].name for c in guard.call_args_list],
+                ["before", "after", "after", "before"],
+            )
+            self.assertFalse(guard.return_value.intercept_banelings)
+
     def test_dispatch_requires_policy_confirmation(self):
         try:
             from rust_dispatch import _Dispatch

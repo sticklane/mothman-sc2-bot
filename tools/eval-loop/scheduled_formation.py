@@ -118,13 +118,16 @@ def trial(rpc, args, units, guard, restart):
 
 
 def run(rpc, args, units, folder):
-    policies = {"hold": args.before, "intercept": args.before}
+    hold_only = getattr(args, "hold_only", False)
+    policies = {"hold": args.before}
+    if not hold_only:
+        policies["intercept"] = args.before
     if args.after:
         policies["candidate"] = args.after
     trials = {}
     for arm in (*policies, *reversed(policies)):
         guard = ScheduledGuards(policies[arm].resolve(), folder, args.caps)
-        guard.intercept_banelings = arm != "hold"
+        guard.intercept_banelings = not hold_only and arm != "hold"
         try:
             result = trial(rpc, args, units, guard, bool(trials))
         finally:
@@ -141,6 +144,11 @@ if __name__ == "__main__":
     for name in ("home", "arena", "before", "output"):
         p.add_argument(name, type=Path)
     p.add_argument("--after", type=Path)
+    p.add_argument(
+        "--hold-only",
+        action="store_true",
+        help="compare default scheduling without experimental interception",
+    )
     p.add_argument("--caps", nargs=3, type=float, required=True)
     p.add_argument("--offset", nargs=2, type=float, default=(0, 0))
     p.add_argument("--press", nargs=2, type=float, required=True)
@@ -150,6 +158,8 @@ if __name__ == "__main__":
         or min(args.caps) <= 0
     ):
         p.error("need finite geometry and positive command limits")
+    if args.hold_only and not args.after:
+        p.error("--hold-only requires --after")
     row, units = formation(args.arena)
     args.race, args.map, args.seed = row["race"], MAP, row["duel_seed"]
     files = [args.arena, args.before, args.home / "Maps" / MAP]
@@ -169,6 +179,7 @@ if __name__ == "__main__":
             {
                 "build": BUILD,
                 "scenario": row["id"],
+                "hold_only": args.hold_only,
                 "seed": args.seed,
                 "units": units,
                 "arena_sha256": hashes[0],

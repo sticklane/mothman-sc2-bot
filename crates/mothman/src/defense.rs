@@ -1058,7 +1058,17 @@ fn focus<'a>(
     preferred: &bonus_fire::Assignments,
     working_line: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
-    enemies
+    struct Target<'a> {
+        enemy: &'a Unit,
+        ready: Vec<&'a Unit>,
+        shared: bool,
+        armed: bool,
+        defer: bool,
+        hp: f32,
+        active: usize,
+        remaining: Option<f32>,
+    }
+    let candidates: Vec<_> = enemies
         .filter_map(|enemy| {
             if !targetable(enemy) {
                 return None;
@@ -1110,27 +1120,53 @@ fn focus<'a>(
                     .is_some_and(|v| defer_shot(armed, v.minimum_only, v.lethal.is_some()));
             let hp = enemy.health + enemy.shield;
             let shared = shared_blasts.contains(&enemy.tag);
-            Some((enemy, ready, (shared, armed, !defer), hp, active))
+            let remaining = if armed
+                && !shared
+                && ready.iter().all(|u| {
+                    data.units
+                        .get(&u.kind)
+                        .is_some_and(|kind| weapon_range(kind, enemy) > 1.)
+                }) {
+                split_fire::volley(data, enemy, &ready).map(|v| v.remaining_fraction)
+            } else {
+                None
+            };
+            Some(Target {
+                enemy,
+                ready,
+                shared,
+                armed,
+                defer,
+                hp,
+                active,
+                remaining,
+            })
         })
-        .max_by(
-            |(a, shots_a, rank_a, hp_a, active_a), (b, shots_b, rank_b, hp_b, active_b)| {
-                rank_a
-                    .cmp(rank_b)
-                    // Finish a shared threat before switching to one with more shooters.
-                    .then_with(|| {
-                        if rank_a.0 {
-                            hp_b.total_cmp(hp_a)
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    .then(shots_a.len().cmp(&shots_b.len()))
-                    .then_with(|| hp_b.total_cmp(hp_a))
-                    .then(active_a.cmp(active_b))
-                    .then(b.tag.cmp(&a.tag))
-            },
-        )
-        .map(|(enemy, ready, _, _, _)| (enemy, ready))
+        .collect();
+    // The set of weapons in reach changes between frames. Prefer the volley
+    // that removes a larger fraction of a threat. Keep the original ranking
+    // for the whole comparison if even one ordinary threat is ambiguous.
+    let compare_damage = candidates
+        .iter()
+        .all(|c| c.shared || !c.armed || c.remaining.is_some());
+    candidates
+        .into_iter()
+        .max_by(|a, b| {
+            a.shared
+                .cmp(&b.shared)
+                .then(a.armed.cmp(&b.armed))
+                .then(b.defer.cmp(&a.defer))
+                .then_with(|| match (a.remaining, b.remaining) {
+                    _ if a.shared => b.hp.total_cmp(&a.hp),
+                    (Some(left), Some(right)) if compare_damage => right.total_cmp(&left),
+                    _ => std::cmp::Ordering::Equal,
+                })
+                .then(a.ready.len().cmp(&b.ready.len()))
+                .then_with(|| b.hp.total_cmp(&a.hp))
+                .then(a.active.cmp(&b.active))
+                .then(b.enemy.tag.cmp(&a.enemy.tag))
+        })
+        .map(|target| (target.enemy, target.ready))
 }
 
 pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {

@@ -134,7 +134,8 @@ def summarize(reports):
             grouped[(key[0], response, name)].append(r)
     rows = []
     for (matchup, response, name), rs in sorted(grouped.items()):
-        end = [r["checks"][str(HORIZON)] for r in rs]
+        horizon = max(map(int, rs[0]["checks"]))
+        end = [r["checks"][str(horizon)] for r in rs]
         shots = [e["first_shot"] for e in end if e["first_shot"] is not None]
         missing = sum(
             any(
@@ -150,6 +151,7 @@ def summarize(reports):
                 "response": response,
                 "arm": name,
                 "starts": len(rs),
+                "horizon": horizon,
                 "lost": sum(e["lost"] for e in end),
                 "taken": sum(e["taken"] for e in end),
                 "first_shot_median": median(shots) if shots else None,

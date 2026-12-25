@@ -48,6 +48,7 @@ pub(super) fn lethal_prefix(data: &UnitData, target: &Unit, shooters: &[&Unit]) 
 pub(super) struct Volley {
     pub lethal: Option<usize>,
     pub minimum_only: bool,
+    pub remaining_fraction: f32,
 }
 
 /// Shares armor, shield and multi-hit accounting with split fire. When the
@@ -92,12 +93,14 @@ pub(super) fn volley(data: &UnitData, target: &Unit, shooters: &[&Unit]) -> Opti
                 return Some(Volley {
                     lethal: Some(index + 1),
                     minimum_only,
+                    remaining_fraction: 0.,
                 });
             }
         }
     }
     Some(Volley {
         lethal: None,
+        remaining_fraction: (health + shield) / (target.health + target.shield.max(0.)),
         minimum_only,
     })
 }
@@ -420,6 +423,31 @@ mod tests {
         .unwrap()
         .0
         .tag
+    }
+
+    #[test]
+    fn focus_accounts_for_damage_instead_of_counting_shooters_alone() {
+        let (mut world, mut data, _) = fixture();
+        // Three can fire at the full unit, only two at the wounded one.
+        world.allies.get_mut(&1).unwrap().x = 1.;
+        world.enemies.get_mut(&4).unwrap().health = 100.;
+        let other = world.enemies.get_mut(&5).unwrap();
+        other.x = 9.;
+        other.health = 60.;
+        other.kind = 50;
+        let mut armored = data.units[&49].clone();
+        armored.attributes = vec![1];
+        data.units.insert(50, armored);
+        assert_eq!(choose(&world, &data), 5);
+        data.units.get_mut(&50).unwrap().armor = 4.;
+        assert_eq!(choose(&world, &data), 4);
+        data.units.get_mut(&74).unwrap().weapons[0].bonuses = vec![(1, 4.)];
+        assert_eq!(choose(&world, &data), 5);
+        world.enemies.get_mut(&5).unwrap().shield = 80.;
+        assert_eq!(choose(&world, &data), 4);
+        world.enemies.get_mut(&5).unwrap().shield = 0.;
+        data.units.get_mut(&74).unwrap().weapons.clear();
+        assert_eq!(choose(&world, &data), 4);
     }
 
     fn armored_pair() -> (World, UnitData) {

@@ -5957,3 +5957,43 @@ Arrival labels require a surviving unit at loop 240. If no unit changes
 zones, use archived rotations to test the lane forecasts. Treat a feint and
 advance from one formation as related trials. This test scripts a single
 opening without the bot scheduler, upgrades or macro.
+
+### Does firing at the same target help through the next volley?
+
+Use two frozen Rust dispatchers and the target model and weapon data from
+the opening drills. With --dispatcher alone both runs use the normal Rust
+policy. Set --follow on both sides to continue issuing commands through the
+last decision before loop 480. A final observation scores the outcome.
+Keep cases in separate directories from summaries.
+
+```bash
+mkdir -p "$out/base" "$out/trial"
+for name in base trial; do
+  for mu in PvZ TvZ ZvZ; do
+    for response in advance feint; do
+      extra=()
+      if [[ $response == feint ]]; then extra=(--feint); fi
+      python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" \
+        "$out/$name/$mu-$response.json" --matchup "$mu" --seed 8274 \
+        --shift 0.75 --depth 1.5 --press --follow "${extra[@]}" \
+        --dispatcher "$out/$name-dispatch" --caps 540 260 900 || exit 1
+    done
+  done
+done
+python3 -B tools/eval-loop/compare_volley.py "$out/base" "$out/trial" > "$out/paired.json"
+```
+
+To measure the optional Baneling policy on a single binary, add
+--intercept-banelings to first_attack.py, pass the same directory twice to
+compare_volley.py and add --arm intercept. For a captured formation, pass
+--after and --hold-only to scheduled_formation.py to keep experimental
+interception disabled for both binaries.
+
+The comparison checks identical observations through the first changed
+command. A target switch requires a direct replacement followed by the
+observed order on the actor while both targets stay visible. A reversal
+returns to the first target within eight loops. Counts are per actor.
+Commands count a group once. Reversals can be intentional. Check clears,
+wipes and deaths at the same horizon before interpreting fewer commands
+as an improvement. A clear requires at least one friendly survivor and
+confirmed deaths for the opposing group, including any self-detonations.

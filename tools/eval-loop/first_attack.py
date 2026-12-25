@@ -174,7 +174,7 @@ def still_attacking(before, after, orders, limits, confirm=None):
 
 def checkpoints(motion, follow):
     result = {STEP, RESET, 80, HORIZON}
-    if motion:
+    if motion or follow:
         result.add(ARRIVAL)
         if follow:
             result.add(2 * ARRIVAL)
@@ -252,7 +252,7 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
                 live = [k for k in us if k in frames[t]]
                 send(rpc, [(live, 23, POINT)])
                 release = t
-        if guard and HANDOFF.get(arm, STEP) <= t < HORIZON:
+        if guard and HANDOFF.get(arm, STEP) <= t < horizon:
             pending = (
                 still_attacking(frames[t - STEP], frames[t], pending, limits, confirm)
                 if t < RESET
@@ -316,6 +316,8 @@ def run(rpc, args, names, weapons, model, folder):
             if args.adaptive
             else tuple(HANDOFF)
         )
+    if getattr(args, "dispatcher", None):
+        arms = ("native",)
     if args.compare_types:
         arms = ("local", "confirmed")
     if args.intercept_banelings:
@@ -345,7 +347,7 @@ def run(rpc, args, names, weapons, model, folder):
             raise ValueError("different observation or prediction at release")
         if trials.setdefault(arm, r) != r:
             raise ValueError(f"{arm} did not reproduce")
-        print(arm, r["initial"], r["checks"][HORIZON], flush=True)
+        print(arm, r["initial"], r["checks"][max(r["checks"])], flush=True)
     if args.variants:
         a, b = trials["rank"], trials["watch"]
         for t in a["frames"]:
@@ -396,7 +398,7 @@ def main():
     mode.add_argument(
         "--dispatcher",
         type=Path,
-        help="compare Rust controllers with scheduling and real receipts",
+        help="run Rust with scheduling and real receipts, optionally adding --intercept-banelings",
     )
     p.add_argument("--caps", type=float, nargs=3, metavar=("APM", "EPM", "BURST"))
     mode.add_argument("--guards", type=Path, help="measure transfer to Rust Hold micro")
@@ -426,11 +428,9 @@ def main():
         help="test point attacks, focus fire and both movement directions through loop 240",
     )
     p.add_argument(
-        "--follow", action="store_true", help="continue motion trials to loop 480"
+        "--follow", action="store_true", help="continue the fight to loop 480"
     )
     args = p.parse_args()
-    if args.follow and not args.motion:
-        p.error("--follow requires --motion")
     motion_hash = None
     if args.motion:
         motion_hash = sha256(args.motion)
@@ -440,8 +440,6 @@ def main():
             math.isfinite(cap) and cap > 0 for cap in args.caps
         ):
             p.error("--dispatcher needs three positive finite --caps")
-        if not args.intercept_banelings:
-            p.error("--dispatcher requires --intercept-banelings")
     elif args.caps:
         p.error("--caps requires --dispatcher")
     if args.intercept_banelings and (
