@@ -98,15 +98,24 @@ decisions. Historical Racket experiments are outside the active queue.
    saving also deferred Zealots in a Random rush. Reject that change and
    the tested purchase during a supply wait. Preserve live staffing.
 
-   **Next decision.** When a rush has lost its production, is the
-   original attack still feasible? Check the first rally and the
-   remaining commitment window against a surviving producer and an
-   actual first wave. Start with Protoss rush on Ley Lines, then Torches.
-   Compare the current launch against using the same production for
-   defense and economic recovery. Bound the decision by visible enemy
-   defenses, travel time and available units. Keep the original rush
-   when enough units can still arrive. Score pressure on both sides
-   at 4:40 and 6:40 and protect the undisturbed attack.
+   **Rush decision.** Reject switching back to economic play solely
+   because the production deadline looks unreachable. After two late
+   Protoss shutdowns this gained 16 and 20 supply by 6:40 but reduced
+   enemy worker kills from 27 to nine and 23 to zero. In the earlier
+   Torches timeout one of the six Zealots was handling a Ling at home.
+   Count available attackers separately from completions. In 606 pro
+   replays no qualifying side lost an opening production site to the
+   enemy by 1:30. The repeated shutdown tests recovery under stress.
+   See `window-1534/report.md`.
+
+   **Next decision.** How should the first wave enter a defended base?
+   All 46 recent Rust rush player-games across two upload windows
+   reached the wave size, but only 19 won. Reproduce the six Zealots
+   against Marines in 5232955 and protect the successful attack in
+   5234294. Check the first changed order, enemy worker kills and both
+   armies' losses over the next 45 seconds, then follow through to 6:00.
+   For Zerg, worker kills alone did not distinguish wins from losses.
+   Include 5234140 and verify terrain before diagnosing a blocked route.
 
 2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676
@@ -180,10 +189,21 @@ decisions. Historical Racket experiments are outside the active queue.
   Scoring should account for allied damage and viable alternative victims.
   See `approach-0933`.
 
+## Development changes checked Dec 25
+
+| Area | Working today | Remaining test |
+|---|---|---|
+| Openings | Prerequisites, spending commitments, rush targets and launch deadline | Check each opening's first defender deadline and resumption after interruption. |
+| Continuous drills | Manual Rust runner verifies executable hashes. Scheduled drills still use Racket. | Show a scheduled candidate and control pair with verified Rust hashes. |
+| Resilience | Recovery, production delays, income, army counts and combat on matched starts | Compare fighting strength by composition and cover more disruptions. |
+| Proofs | Local funding, first site, release and acknowledgement rules | Prove progress under explicit assumptions about income, placement and acceptance. |
+| Learning | Pro prediction and offline outcome comparisons | Demonstrate better team outcomes on unseen formations. |
+| Promotion | Staging checks eight packaged Rust profiles against frozen Racket controls | Require matched gameplay evidence against the previous Rust version per profile. |
+
 ## How to judge an iteration
 
 * Identify both executables and their profiles before counting practice.
-  The Dec 25 background drill manifest for `1798230168035067039-drill`
+  The Dec 25 background drill manifest for `1798235199151822901-drill`
   invokes Racket on snapshot `candidate-b3183eb0c1a1135ffbac`. Its run
   count does not measure Rust exposure. Keep those controls frozen.
   The first automation change should route the exact Rust archives and

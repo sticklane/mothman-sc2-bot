@@ -3,6 +3,7 @@
 import argparse
 import json
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 
 from assault_study import frames, replay, score
@@ -292,6 +293,32 @@ def verify_repeat(single, game, events, tick):
     return milestones(events, player, race, "site", last)
 
 
+def mining(games, tick):
+    # The SC2 score is cumulative and saved only at the end. A later
+    # game's final income cannot stand in for an earlier shared checkpoint.
+    def collected(game, resource):
+        score = game.get("score")
+        if (
+            game["end_tick"] == tick
+            and score
+            and score.get("player_id") == game["player_id"]
+        ):
+            return score.get(f"collected_{resource}")
+        return None
+
+    result = {}
+    for resource in ("minerals", "vespene"):
+        totals = [collected(g, resource) for g in games]
+        result[resource] = {
+            "collected": totals,
+            "shortfall_vs_previous": [
+                before - after if before is not None and after is not None else None
+                for before, after in pairwise(totals)
+            ],
+        }
+    return result
+
+
 def common_checkpoint(games):
     checkpoints = [
         {c["tick"]: c for c in g["checkpoints"] if c["tick"] <= g["end_tick"]}
@@ -304,6 +331,7 @@ def common_checkpoint(games):
         "workers": [c[tick]["workers"] for c in checkpoints],
         "hidden_workers": [c[tick].get("hidden_workers") for c in checkpoints],
         "army_units": [c[tick].get("army") for c in checkpoints],
+        "mining": mining(games, tick),
         "end_ticks": [g["end_tick"] for g in games],
         "results": [g["result"] for g in games],
     }

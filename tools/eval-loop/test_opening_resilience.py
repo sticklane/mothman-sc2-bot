@@ -9,6 +9,7 @@ from opening_resilience import (
     common_checkpoint,
     fault,
     milestones,
+    mining,
     opening_result,
     repeat_losses,
     same_attack,
@@ -110,6 +111,30 @@ class OpeningResilience(unittest.TestCase):
         self.assertEqual(rows["comparison_tick"], 60)
         self.assertEqual(rows["supply"], [60, 60, 60])
         self.assertEqual(rows["end_ticks"], [100, 60, 80])
+        self.assertEqual(rows["mining"]["minerals"]["collected"], [None] * 3)
+
+    def test_mining_measures_each_hit_and_keeps_gains(self):
+        def game(minerals, gas):
+            return {
+                "end_tick": 100,
+                "player_id": 1,
+                "score": {
+                    "player_id": 1,
+                    "collected_minerals": minerals,
+                    "collected_vespene": gas,
+                },
+            }
+
+        games = [game(100, 0), game(75, 4), game(80, 0)]
+        rows = mining(games, 100)
+        self.assertEqual(rows["minerals"]["collected"], [100, 75, 80])
+        self.assertEqual(rows["minerals"]["shortfall_vs_previous"], [25, -5])
+        self.assertEqual(rows["vespene"]["shortfall_vs_previous"], [-4, 4])
+        games[0]["end_tick"] = 104
+        games[2]["score"]["player_id"] = 2
+        rows = mining(games, 100)
+        self.assertEqual(rows["minerals"]["collected"], [None, 75, None])
+        self.assertEqual(rows["minerals"]["shortfall_vs_previous"], [None, None])
 
     def test_repeat_checks_the_exact_new_site_and_parallel_producers(self):
         def receipt(tick, tags):

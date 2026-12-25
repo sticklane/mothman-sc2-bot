@@ -125,6 +125,14 @@ all of the following even on a pass.
   first army and expansion times run from game start. First army delay
   is relative to the control. For a worker loss the two checks are
   independent. A combat birth can precede workforce recovery.
+* Check `mining.minerals` and `mining.vespene` separately. Each
+  `collected` list holds cumulative SC2 income in arm order. The first
+  `shortfall_vs_previous` is control income minus income after one hit.
+  In a repeated case the second value is income after one hit minus
+  income after both. A negative value means the later arm mined more.
+  A missing score or a game ending after the shared checkpoint leaves
+  its income and affected comparisons null. This measures the whole
+  economy, including changes to worker allocation and subsequent combat.
 
 #### Repeat a disruption and check the next attack
 
