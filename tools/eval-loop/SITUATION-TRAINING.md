@@ -72,6 +72,31 @@ In `evaluation.json`, `attack` combines direct and point attack probabilities ov
 
 For contact models, `contacts.json` compares direct orders among attacks with the same matchup, actor type, previous order, nearest enemy type and two-unit distance band. Only groups with at least five distinct pro training games appear. The nearest enemy may differ from the attack target. Unmatched attacks still count in the overall evaluation.
 
+### Can the model recognize danger at a working expansion?
+
+Use the frozen motion weights above. Build immutable copies of the Rust matchplay and raider binaries and point `control`, `candidate` and `raider` at those copies. Use a fresh output directory. Each case starts with seven SCVs ordered to gather at a natural and a separate forward force. The guest advances on the mining line. The attack angles, sizes and reinforcement timing are synthetic.
+
+```bash
+arena="$HOME/sc2-local-arena"
+runtime="$arena/eval-loop/runtime"
+python3 -B tools/eval-loop/expansion_raid.py "$arena" "$control" "$candidate" "$raider" "$out" blast
+# Check the first different order before adding cases.
+for case in blast-side blast-inside blast-split blast-mixed; do
+  python3 -B tools/eval-loop/expansion_raid.py "$arena" "$control" "$candidate" "$raider" "$out" "$case"
+done
+python3 -B tools/eval-loop/worker_risk.py train "$runtime" "$out/risk.json"
+for arm in control candidate; do
+  python3 -B tools/eval-loop/expansion_advisor.py "$motion" "$out/$arm-motion.json" "$out/$arm"/*.json
+  python3 -B tools/eval-loop/worker_risk.py score "$out/risk.json" "$out/$arm-motion.json" "$out/$arm-risk.json"
+done
+```
+
+The motion report starts when a visible raider comes within 12 of the expansion. It separates the original miners, forward squad and reinforcing Marines. Each window uses the next accepted combat or movement order within 90 loops. Gather and return commands have no class in the motion network. Count new gather orders separately. Score arrivals 240 loops later only for the same visible tag and form. Report the number of eligible arrivals and compare against always predicting the current zone. A dead worker cannot contribute a correct arrival.
+
+The risk model fits regularized logistic regression on pro worker observations within 12 of an owned base and a mobile opponent. It predicts an enemy-credited kill in the following 240 loops from the matchup, worker, nearest enemy type and distance band, and local friendly and enemy counts. Compare Brier error and average precision against a distance-only fit. The model uses all qualifying tracker samples, including workers without a recorded order or later position. Exclude incomplete follow-up and units already gone on the sample loop. Tracker positions can omit nearby units and include enemies outside vision.
+
+The drill risk score uses the first contact frame only. Include original miners with a visible mobile opponent within 12. Compare identical starting features across arms, then check all worker and army casualties, survival and staffing of the original expansion and total minerals collected. A predicted probability describes risk under observed play. It cannot estimate the benefit of a particular escape route. Keep these weights offline.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.

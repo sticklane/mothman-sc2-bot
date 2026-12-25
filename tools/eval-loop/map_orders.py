@@ -239,7 +239,7 @@ def records(data, orders, side, end, mu, *, with_motion=False):
                 yield row
 
 
-def read_jobs(root, out, *, with_motion=False):
+def pro_games(root):
     import sqlite3
     from collections import defaultdict
     from contextlib import closing
@@ -261,7 +261,11 @@ def read_jobs(root, out, *, with_motion=False):
         command = root / "checks/strike-1613/actions" / (sha + ".gz")
         if not (pair.exists() and command.exists()):
             continue
-        data = json.loads(pair.read_bytes())
+        yield sha, group, json.loads(pair.read_bytes()), command
+
+
+def read_jobs(root, out, *, with_motion=False):
+    for sha, group, data, command in pro_games(root):
         with gzip.open(command) as stream:
             actions = json.load(stream)
         for side, mu, split, duration in group:

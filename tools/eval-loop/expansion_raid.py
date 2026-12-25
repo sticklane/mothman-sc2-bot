@@ -15,6 +15,12 @@ LIMIT = 704
 # Guest waves are (type, count, x, y). The two Zerg approaches put the
 # attackers on opposite sides of the mining route back to the main.
 WAVES = {
+    # Contact explosives approach a working mineral line from different angles.
+    "blast": [(9, 5, 88, 26)],
+    "blast-side": [(9, 5, 99, 34)],
+    "blast-inside": [(9, 5, 103, 23)],
+    "blast-split": [(9, 3, 88, 26), (9, 2, 101, 32)],
+    "blast-mixed": [(9, 3, 90, 26), (105, 6, 88, 26)],
     # Vary the strength and angle of a visible melee approach independently.
     # The front and split waves have equal numbers. The inside wave arrives
     # between the miners and home, where a straight escape is dangerous.
@@ -102,7 +108,7 @@ def groups(samples, case, *, forward=7):
     return miners, distant
 
 
-def review(path):
+def checked(path):
     case = path.stem
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
@@ -129,6 +135,12 @@ def review(path):
         raise ValueError("unexpected expansion drill settings or action errors")
     validate_front_evidence(guest["raid"], spec["front"], advance=True)
     samples, game = frames(host), replay(host)
+    return host, game, samples
+
+
+def review(path):
+    case = path.stem
+    host, game, samples = checked(path)
     miners, away = groups(samples[:43], case)
     final = samples[-1]["units"]
     side = host["player_id"]
@@ -145,7 +157,7 @@ def review(path):
     return {
         "case": case,
         "binary": host["binary_sha256"],
-        "guest": guest["binary_sha256"],
+        "guest": host["opponent_binary_sha256"],
         "lobby_seed": lobby_seed(host["replay_path"]),
         "first_change": diff and diff["tick"],
         "own": score(game["kills"], side),
