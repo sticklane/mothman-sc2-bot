@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import health
-from rust_panel import panel
+from rust_panel import _defenders, panel
 
 
 class RustPanelTests(unittest.TestCase):
@@ -110,6 +110,17 @@ class RustPanelTests(unittest.TestCase):
         ):
             self.assertIn(value, html)
 
+    def test_workerless_objective_visible_after_withdrawal(self):
+        previous = {
+            "p2_start_types": {"spine-crawler": 1, "zergling": 3},
+            "p2_end_types": {},
+            "enemy_workers_killed": 0,
+        }
+        current = dict(previous, p2_end_types={"spine-crawler": 1})
+        result = _defenders(previous, current)
+        self.assertIn("spine crawler 0 → 1", result)
+        self.assertIn("zergling 0 → 0", result)
+        self.assertNotIn("Workers killed", result)
 
     def test_completed_entry_batch_displays_all_four_pairs(self):
         run = self.root / "runs/entry-rust"
@@ -142,7 +153,11 @@ class RustPanelTests(unittest.TestCase):
         }
         (run / "comparison.json").write_text(json.dumps(result))
         self.state["rust_practice"]["entry_revision"] = "four-cases"
-        self.state["jobs"]["rust"] = {"revision": "plan", "count": 3, "latest": str(run)}
+        self.state["jobs"]["rust"] = {
+            "revision": "plan",
+            "count": 3,
+            "latest": str(run),
+        }
 
         html = panel(self.state, self.root)
         self.assertIn("3 of 3 batches complete", html)

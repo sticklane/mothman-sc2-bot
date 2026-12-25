@@ -7,7 +7,7 @@ frozen packages. Each package plays the same scripted opponents.
 ## Run one pair of releases
 
 The [scheduled comparison](SITUATION-TRAINING.md#compare-rust-releases) runs
-all four scenarios once per plan after the opening checks. To reproduce the
+all six scenarios once per plan after the opening checks. To reproduce the
 tactical batch alone, run this from the repository root with a new output
 directory.
 
@@ -43,17 +43,84 @@ only that structure. No workers are present. Compare surviving units,
 whether the defenders fell and when the Spine became visible.
 
 Across four matched pairs, four of 96 attackers survived with the
-Spine. Across two mobile pairs, 37 of 48 survived. The first observation
-of the Spine occurred at the first casualty or up to 75 loops later
-in the eight defended runs. The actual replay cannot establish that timing.
+Spine. Across two mobile pairs, 37 of 48 survived. The center tile of the Spine
+first passed the visibility check at the first casualty or up to 75 loops
+later in the eight defended runs. The raw unit display flag appeared
+earlier in every defended run. The actual replay cannot establish that timing.
 The scripted Spine accounted for a larger share of kills than the real
 one. Use these trials to test decisions on new vision. See the local
 `reentry-1622/zerg/` reports for inferred positions and captures.
 
+### Test whether to finish a defense
+
+The smaller Pylon variant starts six Lings against a single Ling and a
+Spine. The opposing Ling drew the first target order in both comparison pairs. After a casualty,
+check the building target and any point order behind it. SC2 can add a
+return move after acquiring a target. A queued command from the player
+must survive even if the resulting order list looks the same.
+
+The Magannatha control uses the position (55, 116) from Solar against
+Reynor, replay 28313ddaf7e1 at loop 10442. A supporting Roach killed the
+Spine in that game. The drill varies local strength with eight attacking
+Lings and three defending Lings. The force sizes, placement around the
+Spine and orders are synthetic. The seed pins a local map test, separate
+from the pro replay ID. Keep the buried Creep Tumor. Without it the Spine
+lost health at loop 136 before contact. In the corrected trials the Spine
+had 300 HP at first sight and creep covered all four cells by loop 144.
+A surviving Tumor alone can end the drill with `ko_unarmed_only`.
+
+Count surviving attackers and check `p2_end_types` for each objective.
+The first attempt retained 17 of 40 Lings on Magannatha versus eight in the
+control but destroyed one of five Spines versus three. Rust 6000b1e3516a
+allows one full enemy reload when estimating whether a close fight can
+finish. In five runs it cleared five Spines and kept 11 Lings. No Move
+was issued in those five runs. Earlier targeting varied. Neither result
+isolates a causal effect on clearance. In two smaller Pylon trials it
+withdrew and kept four and three Lings versus two each on the control.
+All four Spines survived.
+
+The subsequent scheduled run lost all eight attackers on Magannatha
+without withdrawing. Across the six runs per package, Rust cleared
+five Spines versus four. In the mobile control it kept nine versus 12.
+Neither side saw a structure, and the first different targeting preceded
+any casualty. Two further pairs kept 19 of 24 on each build. All six mobile attacks cleared the defenders. Treat these
+as repeated trials of the same setup. See `contact-1658/report.md` and
+`contact-1658/pro/exact.md` under the local checks directory.
+
+### Export decision windows
+
+From the root with `arena` and `out` set as above, run
+
+```bash
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python python3 -B tools/eval-loop/static_contact_examples.py \
+  "$out"/entry-*/*/arena.json > "$out/contact.jsonl"
+```
+
+Use only `inputs` for decision features. Each local group records health,
+cooldowns, current orders and the last accepted input strictly before the
+sample. A ground route estimates terrain access within 12 cells and
+ignores moving obstructions and unit radii. The first raw sighting,
+tile confirmation, mobile contact and subsequent local casualties can
+overlap. Use `outcome` to score the following 90 loops, including an input
+issued on the decision loop. A complete window with no command may mean
+that an existing order continued. Exclude incomplete windows from rates
+of withheld orders. Hold out entire replay families together when scoring
+a learned policy. Closely related variants share their layout.
+
+The frozen pro movement predictor lacks a static defense input. Across
+eight Pylon captures it favored Move for 67 of 76 Lings at tile confirmation
+but only one Ling had a labeled follow-up. It also favored Move in the
+mobile controls. The model cannot infer the benefit or direction of
+withdrawal from this signal. Keep the exported windows separate from
+the pro command labels.
+
 ## Verify the first decision
 
 SC2 may draw the opposite starting side even with a fixed seed. Reject
-unmatched spawns. In early trials one Zealot entered with eight shields
+unmatched spawns. If the harness exhausts its filtered lobby draws and
+plays the opposite side, the worker keeps it under `rejected/` and runs
+only that arm once more. A second mismatch fails the batch. In early trials one Zealot entered with eight shields
 in one run and 44 in the other. The shared spawn now gives both players
 a first observation before combat. Require matching owner rosters,
 positions, health, energy, weapon readiness and cargo. The harness

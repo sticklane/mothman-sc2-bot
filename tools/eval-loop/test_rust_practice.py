@@ -11,6 +11,33 @@ import scheduler
 
 
 class PracticeTests(unittest.TestCase):
+    def test_retry_only_wrong_spawn_once_keep_failed_capture(self):
+        for draws in ([1], [2, 1], [2, 2]):
+            with self.subTest(draws=draws), tempfile.TemporaryDirectory() as out:
+                root = Path(out)
+                arm = root / "fight" / "candidate"
+                sides = iter(draws)
+
+                def play(*args, arm=arm, sides=sides, **kwargs):
+                    report = {"scenarios": [{"p1_start_xy": [next(sides), 5]}]}
+                    (arm / "arena.json").write_text(json.dumps(report))
+
+                with patch.object(
+                    rust_entry.subprocess, "run", side_effect=play
+                ) as run:
+                    result = rust_entry.play_side(arm, ["duel"], [1, 5])
+                self.assertEqual(run.call_count, len(draws))
+                self.assertEqual(result["scenarios"][0]["p1_start_xy"], [draws[-1], 5])
+                rejected = root / "rejected/fight/candidate/arena.json"
+                self.assertEqual(rejected.is_file(), len(draws) == 2)
+                if rejected.is_file():
+                    self.assertEqual(
+                        json.loads(rejected.read_bytes())["scenarios"][0][
+                            "p1_start_xy"
+                        ],
+                        [2, 5],
+                    )
+
     def test_zerg_approach_only_varies_the_static_defense(self):
         cases = {
             case["id"]: case
@@ -33,6 +60,22 @@ class PracticeTests(unittest.TestCase):
             self.assertEqual(spine[key], mobile[key])
         self.assertEqual(spine["p2_units"][:-1], mobile["p2_units"])
         self.assertEqual(spine["p2_units"][-1][:2], ["spine-crawler", 1])
+
+    def test_withdrawal_and_close_fight_have_distinct_support(self):
+        cases = {
+            c["id"]: c for c in json.loads(rust_entry.CATALOG.read_bytes())["scenarios"]
+        }
+        thin, close = cases["entry-zuli-withdraw"], cases["entry-magannatha"]
+        self.assertEqual(rust_entry.forces(thin, "p1"), {"zergling": 6})
+        self.assertEqual(
+            rust_entry.forces(thin, "p2"), {"zergling": 1, "spine-crawler": 1}
+        )
+        self.assertEqual(rust_entry.forces(close, "p1"), {"zergling": 8})
+        self.assertEqual(
+            rust_entry.forces(close, "p2"),
+            {"zergling": 3, "spine-crawler": 1, "creep-tumor-burrowed": 1},
+        )
+        self.assertNotEqual(thin["map"], close["map"])
 
     def test_loaded_defense_requires_both_garrisons_and_active_bot(self):
         case = json.loads(rust_entry.CATALOG.read_bytes())["scenarios"][0]

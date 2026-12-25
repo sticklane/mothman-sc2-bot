@@ -51,6 +51,36 @@
       "p1_units": [["zergling",1,-5,-1],["zergling",1,-4,-1],["zergling",1,-3,-1],["zergling",1,-5,0],["zergling",1,-4,0],["zergling",1,-3,0],["zergling",1,-5,1],["zergling",1,-4,1],["zergling",1,-3,1],["zergling",1,-5,2],["zergling",1,-4,2],["zergling",1,-3,2]],
       "p2_units": [["zergling",1,0.44,0.55],["zergling",1,0.2,0.02],["zergling",1,1,1],["zergling",1,1.4,-0.2],["queen",1,4,2]],
       "max_loops": 1008
+    },
+    {
+      "id": "entry-zuli-withdraw",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "map": "PylonAIE_v4.SC2Map",
+      "terrain": "open",
+      "replay_origin": [158,80],
+      "tier": "regression",
+      "category": "regression",
+      "source": "custom",
+      "description": "Six Zerglings facing one Zergling and a completed Spine on the Pylon slope",
+      "p1_units": [["zergling",1,1,-1],["zergling",1,2,-1],["zergling",1,3,-1],["zergling",1,1,0],["zergling",1,2,0],["zergling",1,3,0]],
+      "p2_units": [["zergling",1,0.4,1.4],["spine-crawler",1,6.7,1.4]],
+      "max_loops": 1008
+    },
+    {
+      "id": "entry-magannatha",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "map": "MagannathaAIE_v2.SC2Map",
+      "terrain": "open",
+      "replay_origin": [55,116],
+      "tier": "regression",
+      "category": "regression",
+      "source": "custom",
+      "description": "Eight Zerglings attacking three Zerglings and a Spine on creep at the Magannatha replay position",
+      "p1_units": [["zergling",1,9.5,-1.65],["zergling",1,9.5,-0.55],["zergling",1,9.5,0.55],["zergling",1,9.5,1.65],["zergling",1,10.6,-1.65],["zergling",1,10.6,-0.55],["zergling",1,10.6,0.55],["zergling",1,10.6,1.65]],
+      "p2_units": [["zergling",1,5.75,-1],["zergling",1,5,0.15],["zergling",1,5.75,1.3],["spine-crawler",1,0,0],["creep-tumor-burrowed",1,-1.5,-0.5]],
+      "max_loops": 1008
     }
   ]
 }

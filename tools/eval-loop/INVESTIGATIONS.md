@@ -119,14 +119,21 @@ decisions. Historical Racket experiments are outside the active queue.
    prevented useful Zerg patrols on two maps. The final version preserved
    every order in 24 matched openings. See `reentry-1622/report.md`.
 
-   **Next decision.** Can a melee group recognize a bad first approach
-   in time to change it? In 5234140 all 12 opening Zerglings died on
-   a slope to Lings, Queens and a relocated Spine. There was no retreat.
-   In eight scripted runs the Spine became visible at or after the first
-   casualty. Four of 96 attackers survived. Without the Spine, 37 of 48
-   survived. Check whether to stay, reposition or leave when a new
-   defender becomes visible. Keep the mobile control. The true replay
-   visibility is unknown. See `reentry-1622/zerg/5234140.md`.
+   **Decided for isolated defenses.** In 5234140 a Queen, Lings and
+   a relocated Spine killed all 12 attackers. In eight scripted trials
+   the raw Spine display flag preceded confirmation of its center tile.
+   Rust 6000b1e3516a checks a lone ground weapon after a melee casualty
+   and preserves queued inputs. Two small Pylon trials saved seven of
+   twelve versus four on the control. All four Spines survived. The
+   Magannatha counterexample ruled out leaving every close fight.
+   In the original 12-Ling Pylon drill five were ordered out at loop
+   428. Four survived versus zero. Both sides left the Spine alive.
+   On Torches the first changed opening order redirected five Lings
+   instead of four. The additional unit had a return Move behind an
+   acquired target, despite the last accepted attack being unqueued.
+   See the [entry evidence](RUST-ENTRY.md#test-whether-to-finish-a-defense)
+   and `contact-1658/pro/exact.md`. This rule covers a loss while hitting
+   a building. It does not choose the approach before the first casualty.
 
 2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676
@@ -205,9 +212,9 @@ decisions. Historical Racket experiments are outside the active queue.
 | Area | Working today | Remaining test |
 |---|---|---|
 | Openings | Accepted order, producer and observed birth of the first defender in 68 disrupted starts | Compare readiness at the threatened site with enemy arrival. |
-| Continuous drills | Three scheduled Rust openings per profile and four matched Protoss and Zerg entry drills | Extend entry drills to Terran and stress the command limits. |
+| Continuous drills | Three scheduled Rust openings per profile and six matched Protoss and Zerg entry drills | Extend entry drills to Terran and stress the command limits. |
 | Resilience | Recovery, production gaps, income, unit types, health, cost and combat on matched starts | Check which changes in composition matter in the next fight. |
-| Proofs | AnTT checked conditional progress through an accepted first combat order | Link model transitions to the Rust traces and test completion under renewed disruption. |
+| Proofs | AnTT checked conditional first combat progress and all 16 withdrawal decisions | Link model transitions to the Rust traces and test completion under renewed disruption. |
 | Learning | Pro prediction, offline outcomes and player-observed defense history by destination | Compare candidate routes on unseen formations, including a choice to wait. |
 | Promotion | Archive checks in both seats and a required matched opening report covering each Rust profile | Review the first changed order and its consequences. Coverage alone cannot decide promotion. |
 

@@ -92,7 +92,7 @@ the local study interface for six game minutes or until the game ends.
 The first three batches cover all eight Rust profiles on Ley Lines
 against Terran, Torches against Zerg and Magannatha against Protoss.
 The [fourth batch](RUST-ENTRY.md) calls the packaged Protoss and Zerg rush
-launchers on four replay-derived fights. A change to the tactical harness or catalog
+launchers on six replay-derived fights. A change to the tactical harness or catalog
 reruns those fights without repeating the openings.
 
 From the project root, reproduce one opening batch with a fresh output path.
@@ -212,8 +212,13 @@ arrival and travel to the threatened site to decide whether that mattered.
 An alternative unit can satisfy the defense even if the original order
 does not resume. See `reentry-1622/defense/report.md` in the checks folder.
 
-Run `crates/mothman/proof/check.sh` to check the AnTT model. Progress to
-the first accepted combat order requires sufficient net income, a legal
+Set `ANTT_ROOT` to the pinned Rattle checkout's `antt` directory and put
+`antt` and `antt-core` on PATH. Run `bash crates/mothman/proof/check.sh`.
+The proof checks all 16 input combinations for the Rust withdrawal rule. It
+assumes the defense and finishability inputs are correct. Measure those
+in the [entry drills](RUST-ENTRY.md#test-whether-to-finish-a-defense).
+
+Progress to the first accepted combat order requires sufficient net income, a legal
 placement, matching observations of the building, successful receipts
 and finite delays. A unit birth or a successful defense still needs to
 be measured in SC2.

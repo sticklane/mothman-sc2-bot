@@ -126,6 +126,26 @@ def panel(state, root: Path):
     )
 
 
+def _defenders(prev, new):
+    workers = (
+        f"Workers killed {prev['enemy_workers_killed']} → {new['enemy_workers_killed']}"
+    )
+    if (
+        not prev.get("p2_start_types")
+        or "p2_end_types" not in prev
+        or "p2_end_types" not in new
+    ):
+        return workers
+    initial = prev["p2_start_types"]
+    left, right = prev["p2_end_types"], new["p2_end_types"]
+    counts = [
+        f"{escape(kind.replace('-', ' '))} {left.get(kind, 0)} → {right.get(kind, 0)}"
+        for kind in sorted(initial.keys() | left.keys() | right.keys())
+    ]
+    prefix = workers + " · " if {"scv", "drone", "probe"}.intersection(initial) else ""
+    return prefix + "Remaining enemy units · " + ", ".join(counts)
+
+
 def _evidence(result, href):
     if result.get("entries"):
         rows = []
@@ -134,8 +154,7 @@ def _evidence(result, href):
             case = f"{escape(entry['id'])} · " if entry.get("id") else ""
             rows.append(
                 f"<li>{case}{escape(entry['map'])} · {escape(entry['profile'])} · "
-                f"Survivors {prev['p1_alive_cnt']} → {new['p1_alive_cnt']} · "
-                f"Workers killed {prev['enemy_workers_killed']} → {new['enemy_workers_killed']}</li>"
+                f"Survivors {prev['p1_alive_cnt']} → {new['p1_alive_cnt']} · {_defenders(prev, new)}</li>"
             )
         return (
             f"<h3>Attacking defended bases</h3><p>Previous Rust → tested Rust. "

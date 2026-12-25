@@ -20,6 +20,8 @@ CASES = {
     "entry-lorem": (5234294, [155.5, 133.5]),
     "entry-zuli-spine": (5234140, [72.5, 171.5]),
     "entry-zuli-mobile": (5234140, [72.5, 171.5]),
+    "entry-zuli-withdraw": (5234140, [72.5, 171.5]),
+    "entry-magannatha": (5212125, [141.5, 38.5]),
 }
 
 
@@ -72,6 +74,22 @@ def check_start(row, case, side):
     return condition
 
 
+def play_side(directory, command, expected):
+    # The harness always plays its final draw. Keep a mismatched draw for
+    # diagnosis and replay only this arm once. check_start still checks both.
+    for attempt in range(2):
+        directory.mkdir(parents=True)
+        with (directory / "arena.log").open("w") as log:
+            subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
+        report = json.loads((directory / "arena.json").read_bytes())
+        (row,) = report["scenarios"]
+        if attempt or row["p1_start_xy"] == expected:
+            return report
+        rejected = directory.parents[1] / "rejected" / directory.parent.name
+        rejected.mkdir(parents=True, exist_ok=True)
+        directory.rename(rejected / directory.name)
+
+
 def run(out, arena, archives):
     for race, profile in PROFILES.items():
         save(
@@ -109,60 +127,57 @@ def run(out, arena, archives):
         }
         for side in archives[profile]:
             directory = out / name / side
-            directory.mkdir(parents=True)
-            with (directory / "arena.log").open("w") as log:
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        str(HARNESS),
-                        "--repo-dir",
-                        str(HARNESS.parents[1]),
-                        "--arena-dir",
-                        str(out / profile),
-                        "--maps-dir",
-                        str(level.parent),
-                        "--mode",
-                        "duel",
-                        "--opponent",
-                        "dummy",
-                        "--challenger",
-                        side,
-                        "--suite",
-                        "all",
-                        "--race",
-                        case["our_race"],
-                        "--map",
-                        case["map"],
-                        "--step-size",
-                        "4",
-                        "--duel-seed",
-                        str(seed),
-                        "--workers",
-                        "1",
-                        "--start-file",
-                        str(out / "starts.json"),
-                        "--scenarios",
-                        str(catalog),
-                        "--scenario",
-                        name,
-                        "--out",
-                        str(directory / "arena.json"),
-                        "--stream-jsonl",
-                        str(directory / "orders.jsonl"),
-                        "--capture-inputs",
-                        "--save-replays-dir",
-                        str(directory / "replays"),
-                    ],
-                    check=True,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                )
-            report = json.loads((directory / "arena.json").read_bytes())
+            report = play_side(
+                directory,
+                [
+                    sys.executable,
+                    "-B",
+                    str(HARNESS),
+                    "--repo-dir",
+                    str(HARNESS.parents[1]),
+                    "--arena-dir",
+                    str(out / profile),
+                    "--maps-dir",
+                    str(level.parent),
+                    "--mode",
+                    "duel",
+                    "--opponent",
+                    "dummy",
+                    "--challenger",
+                    side,
+                    "--suite",
+                    "all",
+                    "--race",
+                    case["our_race"],
+                    "--map",
+                    case["map"],
+                    "--step-size",
+                    "4",
+                    "--duel-seed",
+                    str(seed),
+                    "--workers",
+                    "1",
+                    "--start-file",
+                    str(out / "starts.json"),
+                    "--scenarios",
+                    str(catalog),
+                    "--scenario",
+                    name,
+                    "--out",
+                    str(directory / "arena.json"),
+                    "--stream-jsonl",
+                    str(directory / "orders.jsonl"),
+                    "--capture-inputs",
+                    "--save-replays-dir",
+                    str(directory / "replays"),
+                ],
+                CASES[name][1],
+            )
             (row,) = report["scenarios"]
             start = check_start(row, case, side)
             if row["end_reason"] not in (
                 "ko_eliminated",
+                "ko_unarmed_only",  # A Creep Tumor can outlive the defenders.
                 "mutual_eliminated",
                 "max_loops",
             ):
@@ -186,6 +201,8 @@ def run(out, arena, archives):
                         "end_reason",
                         "winner",
                         "p1_alive_cnt",
+                        "p2_start_types",
+                        "p2_end_types",
                         "enemy_workers_killed",
                         "p1_lost_val",
                         "p2_lost_val",
