@@ -3,6 +3,7 @@
 import argparse
 import json
 from itertools import zip_longest
+from math import dist
 from pathlib import Path
 from statistics import mean
 
@@ -61,20 +62,59 @@ TRANSFER_STARTS = {
 }
 
 
-def trial(arena, binary, folder, seed, *, transfer=None):
-    if transfer is None:
-        level, race, opponent, rush, tick, groups = CASES[seed]
-        limit, start = 14784, 2600
+# Local reconstructions. The enemy computer plays its usual race, even
+# when the drill injects Terran units to test another map and base layout.
+MINE_STARTS = {
+    5229679: ("PylonAIE_v4", "Protoss", "Terran"),
+    5229448: ("PylonAIE_v4", "Terran", "Zerg"),
+    5230276: ("LeyLinesAIE_v3", "Terran", "Protoss"),
+    5229046: ("UltraloveAIE_v2", "Zerg", "Zerg"),
+    5229483: ("IncorporealAIE_v4", "Protoss", "Zerg"),
+}
+# Game loop, mode, count and displacement from the starting hall.
+MINES = {
+    "one": (5229679, [(10752, 500, 1, 4, 1)]),
+    "pair": (5229679, [(10752, 500, 2, 5, -3), (10976, 500, 2, 3, -5)]),
+    "repeat": (5229679, [(10752, 500, 4, 4, -4), (11424, 500, 3, 3, -5)]),
+    "three": (
+        5229679,
+        [(10752, 500, 3, 4, -4), (11648, 500, 3, 3, -5), (12432, 500, 3, 4, 1)],
+    ),
+    "group": (5229679, [(6720, 500, 7, 4, -3)]),
+    "mobile": (5229679, [(6720, 498, 5, 6, -3), (6944, 498, 3, 2, -5)]),
+    "early": (5229679, [(6720, 500, 4, 5, -3), (6944, 500, 3, 3, -5)]),
+    "spaced": (5229679, [(6720, 500, 4, 5, -3), (7400, 500, 3, 3, -5)]),
+    "pylon": (5229448, [(10304, 500, 3, 4, -3), (10976, 500, 3, 3, -5)]),
+    "ley": (5230276, [(10304, 500, 3, 4, 3), (10976, 500, 3, 3, 5)]),
+    "ultralove": (5229046, [(10304, 500, 3, -4, -3), (10976, 500, 3, -3, -5)]),
+    "incorporeal": (5229483, [(10304, 500, 3, 4, -3), (10976, 500, 3, 3, -5)]),
+}
+
+
+def trial(arena, binary, folder, seed, *, transfer=None, mines=None):
+    if mines is not None:
+        expected, arrivals = MINES[mines]
+        if seed != expected or transfer is not None:
+            raise ValueError("Wrong start for mine drill")
+        level, race, opponent = MINE_STARTS[seed]
+        rush = False
+        limit, start = (14448, 9856) if arrivals[0][0] >= 10080 else (10080, 5952)
+        folder = folder / "mines" / mines
     else:
-        expected, tick, groups = TRANSFERS[transfer]
-        if seed != expected:
-            raise ValueError("Wrong start for transfer drill")
-        level, opponent = TRANSFER_STARTS[seed]
-        race, rush, limit, start = "Terran", False, 13440, 8200
-        folder = folder / transfer
+        if transfer is None:
+            level, race, opponent, rush, tick, groups = CASES[seed]
+            limit, start = 14784, 2600
+        else:
+            expected, tick, groups = TRANSFERS[transfer]
+            if seed != expected:
+                raise ValueError("Wrong start for transfer drill")
+            level, opponent = TRANSFER_STARTS[seed]
+            race, rush, limit, start = "Terran", False, 13440, 8200
+            folder = folder / transfer
+        arrivals = [(tick, *group) for group in groups]
     waves = [
         {"tick": tick, "kind": kind, "count": n, "dx": x, "dy": y, "ally": False}
-        for kind, n, x, y in groups
+        for tick, kind, n, x, y in arrivals
     ]
     level = resolve_map(arena, level + ".SC2Map")
     path = folder / f"{seed}.json"
@@ -176,6 +216,27 @@ def completed_losses(game, side, start, end):
     )
 
 
+def mine_exchange(game, side, home, start, end):
+    """Separate the first ten seconds from continued exposure at this base."""
+    hits, cleared = [], []
+    for tick, owner, name, x, y, killer, *_ in game["kills"]:
+        if not start <= tick <= end or dist(home, (x, y)) > 14.5:
+            continue
+        if (
+            owner == side
+            and name in {"SCV", "Probe", "Drone"}
+            and killer in {"WidowMineBurrowed", "WidowMine"}
+        ):
+            hits.append(tick - start)
+        if owner == 3 - side and name in {"WidowMineBurrowed", "WidowMine"}:
+            cleared.append([tick - start, killer])
+    return {
+        "worker_loss_offsets": hits,
+        "after_ten_seconds": sum(t > 224 for t in hits),
+        "mines_cleared": cleared,
+    }
+
+
 def compare(before, after):
     if before["binary_sha256"] == after["binary_sha256"] or any(
         before.get(k) != after.get(k)
@@ -202,6 +263,15 @@ def compare(before, after):
         lost = score([k for k in g["kills"] if k[0] <= t1], m["player_id"])
         since = score([k for k in g["kills"] if attack <= k[0] <= t1], m["player_id"])
         return {
+            **(
+                {
+                    "mine_exchange": mine_exchange(
+                        g, m["player_id"], m["siege"]["home"], attack, t1
+                    )
+                }
+                if any(w.get("kind") in (498, 500) for w in m["siege"]["waves"])
+                else {}
+            ),
             "workers_lost_since_wave": since["worker_losses"],
             "structures_lost_since_wave": completed_losses(
                 g, m["player_id"], attack, t1
@@ -240,22 +310,33 @@ def main():
         choices=[*TRANSFERS, "all"],
         help="Run a mining transfer drill or the whole transfer suite",
     )
+    which.add_argument(
+        "--mines", choices=[*MINES, "all"], help="Run one or all repeated mine drills"
+    )
     args = p.parse_args()
-    if args.transfer:
+    if args.mines:
+        names = MINES if args.mines == "all" else [args.mines]
+        jobs = [(MINES[n][0], n) for n in names]
+    elif args.transfer:
         names = TRANSFERS if args.transfer == "all" else [args.transfer]
         jobs = [(TRANSFERS[n][0], n) for n in names]
     else:
         jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
-    for seed, transfer in jobs:
+    for seed, case in jobs:
         a, b = [
             trial(
-                args.arena, getattr(args, k), args.output / k, seed, transfer=transfer
+                args.arena,
+                getattr(args, k),
+                args.output / k,
+                seed,
+                transfer=case if args.transfer else None,
+                mines=case if args.mines else None,
             )
             for k in ("baseline", "candidate")
         ]
         result = compare(a, b)
-        if transfer:
-            result["transfer"] = transfer
+        if case:
+            result["mines" if args.mines else "transfer"] = case
         print(json.dumps(result), flush=True)
 
 

@@ -12,8 +12,6 @@ use std::{
     num::NonZeroU32,
 };
 
-#[path = "operations/air_cover.rs"]
-mod air_cover;
 #[path = "operations/artillery.rs"]
 mod artillery;
 #[path = "operations/barrage.rs"]
@@ -28,6 +26,8 @@ pub(super) mod divert;
 mod flank;
 #[path = "operations/guard.rs"]
 mod guard;
+#[path = "operations/intercept.rs"]
+mod intercept;
 #[path = "operations/objective.rs"]
 pub(super) mod objective;
 #[path = "operations/raid.rs"]
@@ -444,7 +444,7 @@ impl Operations {
             .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
             .collect();
 
-        let mut covered = self.air_cover(world, data, map, &visible, &mut force, external);
+        let mut covered = self.intercept(world, data, map, &visible, &mut force, external);
         if force.is_empty() {
             return groups;
         }
@@ -1795,12 +1795,125 @@ mod tests {
     }
 
     #[test]
+    fn revealed_mines_get_a_local_response_even_without_catalog_weapons() {
+        let (mut w, mut d, map) = air_fixture();
+        d.units.insert(
+            500,
+            UnitType {
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(10, unit(10, 500, 1., 5.));
+        let response = |w: &World, d: &UnitData| {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            let visible: Vec<_> = w.enemies.values().collect();
+            Operations::default().intercept(w, d, &map, &visible, &mut force, &mut orders);
+            orders
+        };
+        let orders = response(&w, &d);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, ATTACK);
+        assert_eq!(orders[0].tags.len(), 2);
+        assert_eq!(orders[0].target, Target::Point { x: 1., y: 5. });
+        w.enemies.get_mut(&10).unwrap().cloak = 1;
+        assert!(response(&w, &d).is_empty());
+        w.enemies.get_mut(&10).unwrap().cloak = 2;
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 0;
+        assert!(response(&w, &d).is_empty());
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 10;
+        d.units.get_mut(&74).unwrap().ground_range = 0.;
+        assert!(response(&w, &d).is_empty());
+        d.units.get_mut(&74).unwrap().ground_range = 6.;
+        for tag in 2..=5 {
+            w.allies.get_mut(&tag).unwrap().x = 24.;
+        }
+        let mut other = unit(6, 18, 24., 1.);
+        other.assigned_harvesters = 12;
+        w.allies.insert(6, other);
+        assert_eq!(response(&w, &d).len(), 1);
+        w.enemies.insert(11, unit(11, 48, 24., 12.));
+        assert!(response(&w, &d).is_empty());
+    }
+
+    #[test]
+    fn leave_melee_out_of_a_mine_response_when_ranged_units_can_clear_it() {
+        let (mut w, mut d, map) = air_fixture();
+        d.units.insert(
+            500,
+            UnitType {
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        d.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 3.,
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(10, unit(10, 500, 1., 5.));
+        for tag in 2..=4 {
+            w.allies.get_mut(&tag).unwrap().kind = 73;
+        }
+        let response = |w: &World| {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            Operations::default().intercept(
+                w,
+                &d,
+                &map,
+                &[&w.enemies[&10]],
+                &mut force,
+                &mut orders,
+            );
+            orders
+        };
+        assert_eq!(response(&w)[0].tags, [5]);
+        w.allies.get_mut(&5).unwrap().x = 5.;
+        assert!(response(&w).is_empty());
+        w.allies.get_mut(&5).unwrap().x = 60.;
+        assert_eq!(response(&w)[0].tags.len(), 2);
+    }
+
+    #[test]
+    fn mixed_raid_keeps_distinct_responders_for_each_target() {
+        let (mut w, mut d, map) = air_fixture();
+        d.units.insert(
+            500,
+            UnitType {
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(11, unit(11, 500, 1., 4.));
+        let mut orders = vec![];
+        let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+        let covered = Operations::default().intercept(
+            &w,
+            &d,
+            &map,
+            &[&w.enemies[&11], &w.enemies[&10]],
+            &mut force,
+            &mut orders,
+        );
+        assert_eq!(covered, BTreeSet::from([10, 11]));
+        assert_eq!(orders.len(), 2);
+        assert!(orders[0].tags.iter().all(|t| !orders[1].tags.contains(t)));
+        assert!(force.is_empty());
+    }
+
+    #[test]
     fn raids_require_local_support_an_active_weapon_and_a_working_base() {
         let (mut w, d, map) = air_fixture();
         let check = |w: &World| {
             let mut orders = vec![];
             let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
-            Operations::default().air_cover(
+            Operations::default().intercept(
                 w,
                 &d,
                 &map,

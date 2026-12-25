@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from gas_pressure import compare
+from gas_pressure import compare, mine_exchange
 
 
 class GasPressure(unittest.TestCase):
@@ -86,3 +86,25 @@ class GasPressure(unittest.TestCase):
         self.assertEqual(result["candidate"]["spending"]["capped"], 2)
         self.assertEqual(result["candidate"]["spending"]["mean_army"], 112.5)
         self.assertEqual(result["baseline"]["workers_lost_through_sample"], 0)
+
+    def test_mine_exchange_is_local_and_uses_the_common_end(self):
+        mine = "WidowMineBurrowed"
+        kills = [
+            [99, 1, "Probe", 0, 0, mine],
+            [100, 1, "Probe", 0, 0, mine],
+            [324, 1, "Probe", 0, 1, mine],
+            [325, 1, "Probe", 0, 2, mine],
+            [326, 1, "Probe", 30, 0, mine],
+            [327, 1, "Probe", 0, 0, "Marine"],
+            [328, 2, "SCV", 0, 0, mine],
+            [330, 2, mine, 0, 0, "Stalker"],
+            [331, 2, mine, 0, 0, "Probe"],
+        ]
+        self.assertEqual(
+            mine_exchange({"kills": kills}, 1, (0, 0), 100, 330),
+            {
+                "worker_loss_offsets": [0, 224, 225],
+                "after_ten_seconds": 1,
+                "mines_cleared": [[230, "Stalker"]],
+            },
+        )

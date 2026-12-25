@@ -149,7 +149,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let proxy = !wave.ally && matches!(wave.kind, 60 | 66) && pool_pressure;
                 // Paired approaches can place an Overseer over the defenders.
                 let detector = at_opponent && wave.ally && !wave.home && wave.kind == 129;
+                // Sentinel Missiles are an ability, absent from normal weapon data.
+                let mine = !wave.ally && matches!(wave.kind, 498 | 500);
                 if !proxy
+                    && !mine
                     && !detector
                     && !data
                         .units

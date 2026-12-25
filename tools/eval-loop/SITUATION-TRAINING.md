@@ -4853,6 +4853,29 @@ sample. A capped sample means food used reached food made below the maximum
 of 200. This is a count of samples. It does not measure seconds blocked or
 prove a funded order was waiting.
 
+### Repeated Widow Mine attacks
+
+Use the same command with --mines three for three successive attacks on
+the main mineral line. Run --mines all for twelve paired cases. Both siege
+binaries must accept Widow Mine spawns. When testing older gameplay, carry
+the mine allowance in bin/siege.rs into the baseline drill harness and
+verify its matchplay binary still matches the original.
+
+The PvT cases come from the recurring threat in 5229679. The drill varies
+arrival, placement, count and whether the Mines start burrowed. The other
+four cases use different starts to check mineral line geometry across
+races. SC2 adds Mines to the computer's forces even when its normal race
+is Zerg or Protoss. Treat these as local drills. The first tick is the
+injection time. Check the first visible Mine and the first accepted
+response separately. Hidden enemies are absent from the player's view.
+
+Use mine_exchange to compare deaths from Mines within 14.5 map units
+of the starting hall through the last shared sample. Offsets are in game
+loops after the first wave. Deaths after 224 loops can include another
+drop. Look for repeated losses after the initial hit and check local Mine
+deaths, army trades and worker recovery together. The tracker credits
+a local kill regardless of whether the Mine came from the injected wave.
+
 ## Compare a local interaction across patches
 
 Run recent_decisions.py as above. Its local comparisons are a second view
