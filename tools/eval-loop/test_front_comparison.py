@@ -37,7 +37,8 @@ def trial(active=None):
         "completed": 272,
         "workers": 13,
         "started": 12,
-        "charged_events": 2 if active else 3,
+        "production_orders": 1,
+        "charged_events": 1 if active else 2,
         "caps": [60, 30, 120],
         "binary_sha256": "build",
         "seed": 789,
@@ -63,13 +64,23 @@ class Comparison(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different opening"):
                 compare(trial(), [changed, trial(2)])
 
+    def test_old_worker_charge_is_valid_only_on_legacy_runs(self):
+        live, left, right = trial(), trial(1), trial(2)
+        for report in (live, left, right):
+            del report["production_orders"]
+            report["charged_events"] += 1
+        compare(live, [left, right])
+        with self.assertRaises(ValueError):
+            compare(live, [trial(1), right])
+
     def test_reject_incomplete_or_mixed_runs(self):
         for controls in (
             [trial(1)],
             [trial(2), trial(2)],
             [trial(1), trial()],
             [trial(1), dict(trial(2), binary_sha256="another")],
-            [trial(1), dict(trial(2), charged_events=3)],
+            [trial(1), dict(trial(2), charged_events=2)],
+            [trial(1), dict(trial(2), production_orders=0)],
             [trial(1), dict(trial(), active_site=2)],
         ):
             with self.assertRaises(ValueError):

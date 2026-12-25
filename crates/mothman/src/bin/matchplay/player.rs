@@ -108,6 +108,7 @@ struct Stats {
     combat_actions: u32,
     camera_moves: u32,
     charged_events: u32,
+    production_orders: u32,
     rejected: BTreeMap<String, u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejected_samples: Vec<serde_json::Value>,
@@ -960,6 +961,7 @@ pub fn play(
         if let Some(order) = plan
             && let Some(receipt) = order.settle(&admitted)?
         {
+            stats.production_orders += admitted.len() as u32;
             if let Admission::Gas { builder, geyser } = &receipt
                 && race != WorkerRace::Zerg
             {

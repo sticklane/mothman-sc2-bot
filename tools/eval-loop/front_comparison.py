@@ -6,13 +6,27 @@ from itertools import zip_longest
 from pathlib import Path
 
 
+def charges_match(report):
+    """Single-worker drills charged that worker only in historical reports."""
+    expected = sum(f["commands"] for f in report["fronts"])
+    if "production_orders" in report:
+        if (
+            type(report["production_orders"]) is not int
+            or report["production_orders"] != 1
+        ):
+            return False
+    else:
+        expected += 1
+    return report["charged_events"] == expected
+
+
 def validate(report):
     fronts = report["fronts"]
     if (
         report["status"] != "verified"
         or not 1 <= len(fronts) <= 5
         or report["workers"] != report["started"] + 1
-        or report["charged_events"] != 1 + sum(f["commands"] for f in fronts)
+        or not charges_match(report)
     ):
         raise ValueError("incomplete opening or inconsistent charges")
     guards, attackers = report.get("forces", [2, 3])
@@ -53,6 +67,7 @@ def signature(report):
     )
     return (
         [report[k] for k in trial],
+        report.get("production_orders"),
         report.get("gap", 4),
         report.get("forces", [2, 3]),
         report.get("end_tick", report["completed"]),

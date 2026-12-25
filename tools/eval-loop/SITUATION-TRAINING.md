@@ -21,6 +21,28 @@ Start standard Rust at each account's first Rust upload. Its rating carries forw
 
 Read gain over five or ten rated games and subtract the preceding block's gain to see acceleration. Both require complete blocks. Review the external record and the opponents behind a swing. Self-play moves both ratings and a short streak can track a change in schedule.
 
+### Are the bots playing and where do they spend commands?
+
+```sh
+arena="$HOME/sc2-local-arena"
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+python3 -B -m arena_queue --json
+out=$(mktemp -d "$arena/eval-loop/runtime/checks/pressure-XXXXXX")
+python3 -B -m replay_apm --root "$arena/replay-review-867078a6" --output "$out/apm.json"
+python3 -B -m order_pressure "$arena/replay-review-867078a6" "$out/apm.json"
+```
+
+The queue check reads competition 38. Exit 1 flags profiles for review.
+Exit 2 means incomplete evidence. Separate creation, start and result
+times when checking a release. A queued match can predate a new upload.
+
+The replay scan locates bursts and repeated targets. Its event counts
+include production. Use complete matchplay studies from loop four for
+budget verification. Compare accepted purchases with `production_orders`
+and all other emitted orders except camera with `charged_events`. Check
+individual rolling windows and every purchase omission. Review travel,
+order changes and nearby allies before calling a repeat wasted.
+
 ### Which threats draw direct attacks?
 
 ```sh
@@ -6637,3 +6659,21 @@ four loops apart and reveals survivors only after the last decision. Check
 the final damage, casualties, and cooldown rises together. The separate
 sequence forecast measures follow-up probabilities on reused development
 games. Its accuracy cannot establish that issuing an order improves play.
+
+### Does the player's recent behavior improve the next order forecast?
+
+Run after sequence_forecast with the same training split and a fresh output
+directory. The baseline needs the installed film model.
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 -B -m sequence_tempo \
+  "$checks/portraits-1154/final.gz" "$checks/weave-1233/verified/orders.gz" \
+  "$arena/eval-loop/runtime/pro-advisor/film-orders.json" \
+  "$out/forecast/candidate.pt" "$out/tempo" --jobs 8
+```
+
+Check first-choice accuracy, loss, and individual target switches together.
+Use `--reload "$out/tempo/candidate.pt"` with a second output directory to
+check saved weights. Keep the predictor offline until a paired drill shows
+better decisions. The input includes the current click, so this forecast
+cannot choose that click.

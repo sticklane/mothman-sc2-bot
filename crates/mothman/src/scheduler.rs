@@ -311,7 +311,7 @@ impl Scheduler {
 
         while let Some((rank, mut tags)) = primary.pop() {
             let candidate = &candidates[rank.index];
-            if !room.fits(rank.events) {
+            if candidate.intent.metered() && !room.fits(rank.events) {
                 if TRACE {
                     let reason = self.budget_omission(rank.events, batch.spent, room);
                     for &tag in &tags {
@@ -493,10 +493,12 @@ impl Batch {
             candidate: rank.index,
             source: candidate.source,
         }));
-        room.events -= rank.events;
-        room.effective_events -= 1;
-        self.spent.events += rank.events;
-        self.spent.effective_events += 1;
+        if candidate.intent.metered() {
+            room.events -= rank.events;
+            room.effective_events -= 1;
+            self.spent.events += rank.events;
+            self.spent.effective_events += 1;
+        }
     }
 }
 

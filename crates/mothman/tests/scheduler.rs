@@ -204,3 +204,71 @@ fn minute_effective_cap_and_five_second_rate_are_independent() {
         [0]
     );
 }
+
+#[test]
+fn production_is_free_before_and_after_all_windows_fill() {
+    let controlled = HashSet::from([1, 2, 3, 4]);
+    let production = Candidate {
+        ability: 524,
+        target: Target::None,
+        ..candidate(1, Intent::Production, &[1], 8, 1)
+    };
+    let mut orders = vec![
+        production.clone(),
+        candidate(1, Intent::Routine, &[2], 6, 1),
+        candidate(2, Intent::ReadyShot, &[3], 5, 1),
+        Candidate {
+            tags: vec![4],
+            value: 1,
+            ..production
+        },
+    ];
+    let mut engine = scheduler(1., 1., 12.);
+    let a = engine
+        .schedule(1, &orders, &controlled, &HashSet::new(), Some((1., 2., 0.)))
+        .unwrap();
+    assert_eq!(indices(&a), [0, 1, 3]);
+    assert_eq!(
+        a.spent,
+        Usage {
+            events: 1,
+            effective_events: 1
+        }
+    );
+    for tick in [5, 113, 1344] {
+        let (b, trace) = engine
+            .schedule_traced(tick, &orders, &controlled, &HashSet::new(), None)
+            .unwrap();
+        assert_eq!(indices(&b), [0, 3]);
+        assert_eq!(b.spent, Usage::default());
+        assert_eq!(trace[0].admitted_tags, [1]);
+        assert_eq!(trace[3].admitted_tags, [4]);
+    }
+    orders[2].value = 7;
+    let c = engine
+        .schedule(1345, &orders, &controlled, &HashSet::new(), None)
+        .unwrap();
+    assert_eq!(indices(&c), [0, 2, 3]);
+}
+
+#[test]
+fn production_still_respects_ownership_recovery_and_validity() {
+    let orders = [
+        candidate(2, Intent::Escape, &[1], 8, 1),
+        candidate(1, Intent::Production, &[1, 2, 3, 4], 1, 1),
+        candidate(1, Intent::Queue, &[3], 1, 1),
+    ];
+    let controlled = HashSet::from([1, 2, 3]);
+    let recovering = HashSet::from([2]);
+    let b = scheduler(1., 1., 12.)
+        .schedule(4, &orders, &controlled, &recovering, None)
+        .unwrap();
+    assert_eq!(indices(&b), [0, 1]);
+    assert_eq!(tags(&b, 1), [3]);
+    let c = scheduler(0., 0., 0.)
+        .schedule(4, &orders, &controlled, &recovering, None)
+        .unwrap();
+    assert_eq!(indices(&c), [1]);
+    assert_eq!(tags(&c, 0), [1, 3]);
+    assert_eq!(c.spent, Usage::default());
+}

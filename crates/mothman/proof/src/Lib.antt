@@ -6,9 +6,17 @@ from native.Bool use ltb, ltb-eq-true_iff
 
 data Intent : Type 0 where
   routine : Intent
+  production : Intent
   escape : Intent
   readyShot : Intent
   queue : Intent
+
+metered : Intent → Bool
+metered routine = true
+metered production = false
+metered escape = true
+metered readyShot = true
+metered queue = true
 
 data Decision : Type 0 where
   noBudget : Decision
@@ -22,6 +30,9 @@ decide : Intent → Bool → Bool → Bool → Decision
 decide i false c r = noBudget
 decide queue true c r = append
 decide routine true true r = claimed
+decide production true true r = claimed
+decide production true false true = continueRecovery
+decide production true false false = issue
 decide escape true true r = claimed
 decide readyShot true true r = claimed
 decide routine true false true = continueRecovery
@@ -54,6 +65,7 @@ queued c r true = refl
 exclusive : (i : Intent) (r : Bool) → replaces (decide i true true r) true ≡ false
 unfolding decide replaces
 exclusive routine r = refl
+exclusive production r = refl
 exclusive escape r = refl
 exclusive readyShot r = refl
 exclusive queue r = refl
@@ -61,6 +73,19 @@ exclusive queue r = refl
 protected : replaces (decide routine true false true) true ≡ false
 unfolding decide replaces
 protected = refl
+
+-- An exhausted command window still admits a reserved purchase through
+-- the ordinary ownership and recovery checks.
+funding : Bool → Bool → Bool
+funding false room = true
+funding true room = room
+
+productionIndependent : (room c r : Bool) →
+  decide production (funding (metered production) room) c r ≡ decide routine true c r
+unfolding decide funding metered
+productionIndependent room true r = refl
+productionIndependent room false true = refl
+productionIndependent room false false = refl
 
 escapeWins : (r : Bool) → replaces (decide escape true false r) true ≡ true
 unfolding decide replaces

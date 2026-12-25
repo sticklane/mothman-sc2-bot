@@ -405,7 +405,8 @@ impl BuildOrder {
             && self.queen_ready_for_checkpoint()
     }
 
-    pub fn charged(&self) -> u32 {
+    /// Settled purchases, independent of the command budget and mining orders.
+    pub fn production_orders(&self) -> u32 {
         self.workers_accepted
             + 2 * u32::from(self.checkpoint.is_some())
             + u32::from(self.supply.as_ref().is_some_and(|s| s.accepted.is_some()))
@@ -418,7 +419,6 @@ impl BuildOrder {
                 .iter()
                 .filter(|a| a.accepted.is_some())
                 .count() as u32
-            + self.mining.accepted.len() as u32
     }
 
     pub fn observe(
@@ -818,14 +818,14 @@ mod tests {
             queen: Some(queen),
         };
         let mut ledger = frame.ledger(&world);
-        let prior_charged = build.charged();
+        let prior_orders = build.production_orders();
         let queen = frame.queen.as_ref().unwrap();
         let purchase = queen.reserve(&mut ledger).unwrap();
         assert_eq!(purchase.slot().producer, ProducerTag(1));
         build
             .settle(PurchasePlan::Army(purchase), &[], 100)
             .unwrap();
-        assert_eq!(build.charged(), prior_charged);
+        assert_eq!(build.production_orders(), prior_orders);
 
         let purchase = queen.reserve(&mut ledger).unwrap();
         let slot = purchase.slot();
@@ -833,7 +833,7 @@ mod tests {
             .settle(PurchasePlan::Army(purchase), &[slot], 104)
             .unwrap();
         assert!(build.army.as_ref().unwrap().accepted.is_none());
-        assert_eq!(build.charged(), prior_charged + 1);
+        assert_eq!(build.production_orders(), prior_orders + 1);
         assert_eq!(ledger.available().minerals, 50);
         assert!(!build.queen_ready_for_checkpoint());
 

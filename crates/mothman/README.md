@@ -14,9 +14,12 @@ the Lean models as independent references while migrating each controller.
   cannot interrupt recovery. An escape or ready shot can. The policy is
   responsible for proving readiness to itself before requesting an override.
 * `runtime` combines the groups with external proposals. `scheduler` admits
-  commands under rolling event limits, filters unit membership through
-  `arbitration` and leaves camera actions free. `actions` encodes SC2
-  protobufs and validates replies. An emitted order spends event budget.
+  commands through `arbitration`. Camera moves and reserved purchases
+  (training, morphs, research and construction) bypass every rolling
+  limit. Production still needs resources, a valid actor, permission
+  to interrupt recovery and an SC2 receipt. Movement, mining, combat
+  and support abilities still spend budget when emitted. `actions`
+  encodes SC2 protobufs and validates replies.
   A Phoenix lift removes the affected actor from command selection until
   the buff clears, even if its old orders remain visible. Only an accepted
   primary updates history. A delayed error can clear a

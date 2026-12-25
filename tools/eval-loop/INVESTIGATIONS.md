@@ -20,17 +20,15 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-1. **Shared command budget under sustained pressure.** In four Terran
-   production drills, the current release limits delayed purchases in
-   612 decision frames. On Persephone the longest continuously blocked
-   purchase that eventually succeeded waited 132 loops. A promotion for
-   the oldest denied training order reduced blocked frames overall but
-   cost seven workers on Persephone. Reject it and the blanket rule
-   favoring ready shots. Trace the first avoidable command before
-   saturation. Compare keeping the existing order with sending another
-   order, using the same limits. Protect workers and army together.
-   Repeat a gain on another race and a rush opening before deployment.
-   See `line-1303/report.md` and [drills](SITUATION-TRAINING.md#compare-orders-under-the-release-limits).
+1. **Repeated movement at blocked exits.** Reserved production now runs
+   independently of the APM limits. Denied purchase frames fell from 676
+   to zero in four repeated wave drills. Worker survival and army trades
+   varied. A trapped tank accounted for 154 repeats in a minute. Reject
+   the tested retry delays and blanket depot changes after mixed transfer.
+   Recreate the blocked exit. Check whether the route is passable and the
+   unit makes progress, then compare an alternate path with keeping the
+   order. Check worker losses, unit trades and time to first shot together.
+   See `spend-1331/report.md` and [drills](SITUATION-TRAINING.md#compare-orders-under-the-release-limits).
 2. **Worker response to a lone scout.** The damage-triggered pair prevented
    38 worker deaths in eight attacks, with no pulls for three benign scouts.
    All used one map and seed. Compare zero, one and two healthy responders

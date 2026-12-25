@@ -5,6 +5,8 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Routine,
+    /// Resource-reserved production. Uses ordinary order ownership and no APM.
+    Production,
     /// The tactical controller found a new safe route or an immediate hazard.
     Escape,
     /// The controller confirmed readiness and reach against this target.
@@ -19,6 +21,16 @@ pub enum Decision {
     ContinueRecovery,
     Append,
     Issue,
+}
+
+impl Intent {
+    pub fn protects_recovery(self) -> bool {
+        matches!(self, Self::Routine | Self::Production)
+    }
+
+    pub fn metered(self) -> bool {
+        self != Self::Production
+    }
 }
 
 impl Decision {
@@ -48,7 +60,7 @@ pub fn decide(intent: Intent, funded: bool, claimed: bool, recovering: bool) -> 
         Decision::Append
     } else if claimed {
         Decision::Claimed
-    } else if recovering && intent == Intent::Routine {
+    } else if recovering && intent.protects_recovery() {
         Decision::ContinueRecovery
     } else {
         Decision::Issue

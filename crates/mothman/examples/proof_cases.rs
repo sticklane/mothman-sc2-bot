@@ -5,10 +5,13 @@ fn main() {
     let mut index = 0;
     for (kind, term) in [
         (Intent::Routine, "routine"),
+        (Intent::Production, "production"),
         (Intent::Escape, "escape"),
         (Intent::ReadyShot, "readyShot"),
         (Intent::Queue, "queue"),
     ] {
+        println!("\ncharge{index} : metered {term} ≡ {}", kind.metered());
+        println!("unfolding metered\ncharge{index} = refl");
         for funded in [false, true] {
             for claimed in [false, true] {
                 for recovering in [false, true] {
@@ -35,7 +38,7 @@ fn main() {
             }
         }
     }
-    assert_eq!(index, 32);
+    assert_eq!(index, 40);
     for i in 0..8 {
         let (primary, chain, blocked) = (i & 4 != 0, i & 2 != 0, i & 1 != 0);
         let result = can_append(primary, chain, blocked);

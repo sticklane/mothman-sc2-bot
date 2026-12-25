@@ -455,6 +455,7 @@ fn run(
     let mut completed = None;
     let mut moves = 0;
     let mut charged = 0;
+    let mut production_orders = 0;
     let start_tick = world.tick;
     let initial_score = world.score.clone();
     let mut charged_effective = 0;
@@ -569,8 +570,10 @@ fn run(
             if fronts.len() != n
                 || fronts.iter().any(|f| f.camera_visits == 0)
                 || (raid.is_none() && !build.finished(count(&world)))
+                || production_orders != build.production_orders()
+                || charged != charged_effective
                 || charged
-                    != build.charged()
+                    != build.mining.accepted.len() as u32
                         + fronts.iter().map(|f| f.commands).sum::<u32>()
                         + raid.as_ref().map_or(0, |a| a.commands + a.support_commands)
             {
@@ -592,7 +595,8 @@ fn run(
                 "first_production":build.first,"spawning_pool":build.pool,"first_army":build.army,
                 "consumed_workers":build.consumed(),"mining":(build.supply.is_some() || build.checkpoint.is_some()).then_some(&build.mining),
                 "recover_workers":recover_workers,"first_supply":build.supply,"food_cap":world.food_cap,
-                "worker_orders":build.workers_accepted,"charged_effective":charged_effective,
+                "worker_orders":build.workers_accepted,"production_orders":production_orders,
+                "charged_effective":charged_effective,
                 "fronts":fronts,"active_site":active,"seed":seed,"caps":[apm,epm,burst],
                 "started":start,"workers":count(&world),"minerals":world.minerals,
                 "issued":build.issued,"completed":completed,"camera_moves":moves,"charged_events":charged
@@ -882,6 +886,7 @@ fn run(
                 .iter()
                 .filter(|origin| origin.is_none())
                 .count();
+            production_orders += admitted.len() as u32;
             charged_effective += batch.spent.effective_events;
             charged += batch.spent.events;
         }

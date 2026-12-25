@@ -42,8 +42,9 @@ def trial(policy="defend", gap=4):
         "end_tick": 12,
         "minerals": 50,
         "camera_moves": 3,
-        "charged_events": 1 + active,
-        "charged_effective": 1 + active,
+        "production_orders": 1,
+        "charged_events": int(active),
+        "charged_effective": int(active),
         "initial_score": score(),
         "score": score(6 if active else 0),
         "fronts": [
@@ -91,7 +92,7 @@ def trial(policy="defend", gap=4):
 class EngagementComparison(unittest.TestCase):
     def test_skirmish_report_can_resume_attack_after_withdrawing(self):
         skirmish = trial("skirmish")
-        skirmish.update(charged_events=3, charged_effective=3)
+        skirmish.update(charged_events=2, charged_effective=2)
         front = skirmish["fronts"][0]
         front.update(
             commands=2,
@@ -167,7 +168,7 @@ class EngagementComparison(unittest.TestCase):
     def test_counts_whole_omissions_with_variable_force_sizes(self):
         reports = [trial("assess"), trial("passive")]
         for report in reports:
-            report.update(forces=[1, 2], charged_events=1, charged_effective=1)
+            report.update(forces=[1, 2], charged_events=0, charged_effective=0)
             front = report["fronts"][0]
             front.update(
                 guards=[1],
@@ -212,7 +213,7 @@ class EngagementComparison(unittest.TestCase):
 
     def test_mixed_legacy_and_current_admissions_validate_known_targets(self):
         defend = trial()
-        defend.update(charged_events=3, charged_effective=3)
+        defend.update(charged_events=2, charged_effective=2)
         front = defend["fronts"][0]
         front.update(commands=2)
         front["orders"].append([4, 23, [1], 4, False])
@@ -224,7 +225,7 @@ class EngagementComparison(unittest.TestCase):
 
     def test_denied_attack_followup_requires_target_telemetry(self):
         defend = trial()
-        defend.update(charged_events=1, charged_effective=1)
+        defend.update(charged_events=0, charged_effective=0)
         front = defend["fronts"][0]
         front.update(
             orders=[],
@@ -278,6 +279,11 @@ class EngagementComparison(unittest.TestCase):
         corruptions = (
             (lambda r: r.update(workers=12), "incomplete worker"),
             (lambda r: r.update(charged_effective=3), "charged receipts"),
+            (lambda r: r.update(production_orders=0), "charged receipts"),
+            (
+                lambda r: r.update(charged_events=2, charged_effective=2),
+                "charged receipts",
+            ),
             (lambda r: r.update(binary_sha256="different"), "unmatched setup"),
             (lambda r: r.update(fixture="different"), "unmatched setup"),
             (

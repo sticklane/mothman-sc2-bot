@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from itertools import combinations, pairwise
 from pathlib import Path
 
-from front_comparison import signature
+from front_comparison import charges_match, signature
 
 CATEGORIES = ("none", "army", "economy", "technology", "upgrade")
 VITALS = ("life", "shields", "energy")
@@ -423,9 +423,9 @@ def summarize(report):
         tag for front in fronts for key in ("guards", "attackers") for tag in front[key]
     ]
     check(len(set(roster)) == len(roster), "overlapping front rosters")
-    commands = sum(front["commands"] for front in fronts)
     check(
-        report["charged_events"] == report["charged_effective"] == commands + 1,
+        charges_match(report)
+        and report["charged_events"] == report["charged_effective"],
         "charged receipts disagree with commands and completed worker",
     )
     return {
@@ -454,7 +454,7 @@ def summarize(report):
             ),
             "partial_omissions": sum(row["omissions"]["partial"] for row in sites),
             "whole_omissions": sum(row["omissions"]["whole"] for row in sites),
-            "combat_commands": commands,
+            "combat_commands": sum(front["commands"] for front in fronts),
         },
     }
 

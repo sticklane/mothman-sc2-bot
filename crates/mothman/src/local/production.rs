@@ -229,7 +229,7 @@ pub fn proposals(
         slots.push(slot);
         external.push(Candidate {
             source: 1,
-            intent: Intent::Routine,
+            intent: Intent::Production,
             ability,
             tags,
             target,
@@ -439,6 +439,7 @@ mod tests {
             let plan = PurchasePlan::Research(ledger.reserve(purchase).unwrap(), upgrade);
             let (slots, orders) = proposals(Some(&plan)).unwrap();
             assert_eq!(slots, [pool]);
+            assert_eq!(orders[0].intent, crate::arbitration::Intent::Production);
             assert_eq!(orders[0].ability, 1253);
             assert_eq!(orders[0].tags, [7]);
             let settled = plan.settle(&receipt);

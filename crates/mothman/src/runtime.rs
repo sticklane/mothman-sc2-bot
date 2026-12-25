@@ -237,7 +237,7 @@ impl Runtime {
         );
         let recovering_tags = candidates
             .iter()
-            .filter(|candidate| candidate.intent == Intent::Routine)
+            .filter(|candidate| candidate.intent.protects_recovery())
             .flat_map(|candidate| candidate.tags.iter().copied())
             .collect::<HashSet<_>>()
             .into_iter()
