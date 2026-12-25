@@ -3,7 +3,8 @@
 import argparse
 import json
 import subprocess
-from collections import Counter
+from collections import Counter, defaultdict
+from math import ceil, dist
 from pathlib import Path
 
 from drill_orders import observation, plan
@@ -61,7 +62,7 @@ def load_capture(path, step):
     return wire, frames, attacks(row["p1_command_log"], roster)
 
 
-def replay_orders(binary, wire, frames):
+def replay_actions(binary, wire, frames):
     stream = "".join(
         json.dumps({"tick": t, "tags": sorted(group)}) + "\n"
         for t, group in frames.items()
@@ -74,13 +75,21 @@ def replay_orders(binary, wire, frames):
         check=True,
     )
     assignments = set()
+    moves = set()
     for tick, line in zip(frames, output.stdout.splitlines(), strict=True):
         for cmd in json.loads(line):
             if not set(cmd["units"]) <= frames[tick].keys():
                 raise ValueError("order outside starting group")
             if cmd["ability"] in (23, 3674) and cmd["target"]:
                 assignments.update((tick, tag, cmd["target"]) for tag in cmd["units"])
-    return assignments
+            elif cmd["ability"] == 16 and not cmd.get("queued"):
+                point = round(cmd["x"], 2), round(cmd["y"], 2)
+                moves.update((tick, tag, point) for tag in cmd["units"])
+    return assignments, moves
+
+
+def replay_orders(binary, wire, frames):
+    return replay_actions(binary, wire, frames)[0]
 
 
 def prior_order(unit, target):
@@ -183,6 +192,148 @@ def transitions(frames, actual, base, trial, step):
     ]
 
 
+def move_history(commands):
+    """Accepted move points still consistent with the recorded command log."""
+    active = defaultdict(list)
+    for tick, ability, code, tags, point, *flags in sorted(
+        commands, key=lambda r: r[0]
+    ):
+        if code != 1:
+            continue
+        for tag in tags:
+            # A missing queue flag does not establish primary or appended intent.
+            active[tag].append((tick, ability, point, flags[0] if flags else None))
+    return active
+
+
+def move_source(history, tick, point):
+    # Arena rounds logged targets to two decimal places. Match the same
+    # representation, stopping at the most recent accepted replacement.
+    xy = [round(point.x, 2), round(point.y, 2)]
+    for at, ability, dest, appended in reversed(history):
+        if at >= tick:
+            continue
+        if appended is None:
+            return "unknown"
+        if ability == 16 and xy == dest:
+            return "append" if appended else "primary"
+        if not appended:
+            break
+    return "no match"
+
+
+def move_events(frames, commands, base, trial, step):
+    """Trace same-target reissues that differ on an observed follow-up move.
+
+    Both controllers see the same pre-command state. Report the actual command
+    and subsequent observations only, including where neither controller won
+    dispatch. A second order in SC2 need not be an explicit queued command.
+    """
+    if step <= 0:
+        raise ValueError("positive observation interval required")
+    history = move_history(commands)
+    events = []
+    for tick, tag, target in sorted(base ^ trial):
+        unit = frames[tick][tag]
+        item = tick, tag, target
+        if prior_order(unit, target) != "same target":
+            continue
+        obs = follow(frames, item, step)
+        if obs["next_move"] == "none":
+            continue
+        dest = unit.orders[1].target_world_space_pos
+        start = (unit.pos.x, unit.pos.y)
+        offset = dist(start, (dest.x, dest.y))
+        issued = [
+            (ability, point, append)
+            for at, ability, point, append in history[tag]
+            if at == tick
+        ]
+        reissued = any(
+            ability in (23, 3674) and point == target and append is False
+            for ability, point, append in issued
+        )
+        event = {
+            "loop": tick,
+            "actor": tag,
+            "target": target,
+            "kind": unit.unit_type,
+            "removed": item in base,
+            "dispatch": "reissued" if reissued else "other" if issued else "none",
+            "move_source": move_source(history[tag], tick, dest),
+            "distance": offset,
+            "within_diameter": offset <= 2 * unit.radius,
+            **obs,
+        }
+        # Use a fixed horizon for displacement even if a weapon fires earlier.
+        for dt in range(step, 4 * step, step):
+            later = frames.get(tick + dt, {}).get(tag)
+            if later is None or later.unit_type != unit.unit_type:
+                break
+        else:
+            end = (later.pos.x, later.pos.y)
+            event.update(
+                displacement=dist(start, end),
+                progress=offset - dist(end, (dest.x, dest.y)),
+                health_change=later.health + later.shield - unit.health - unit.shield,
+            )
+        events.append(event)
+    return events
+
+
+def reload_events(frames, commands, before, after, step):
+    """Observe the first proposed new reload step for each actor in a fight.
+
+    Use a common horizon relative to the starting weapon cooldown, even if
+    the move was never dispatched. An increase can lag a shot by one sample.
+    """
+    if step <= 0:
+        raise ValueError("positive observation interval required")
+    accepted = {
+        (at, tag, tuple(point))
+        for at, ability, code, tags, point, *flags in commands
+        if code == 1 and ability == 16 and flags == [False] and isinstance(point, list)
+        for tag in tags
+    }
+    events = []
+    seen = set()
+    for tick, tag, point in sorted(after - before):
+        unit = frames[tick][tag]
+        if tag in seen or unit.weapon_cooldown <= 0:
+            continue
+        seen.add(tag)
+        ready = ceil(unit.weapon_cooldown / step) * step
+        event = {
+            "loop": tick,
+            "actor": tag,
+            "kind": unit.unit_type,
+            "destination": point,
+            "accepted": (tick, tag, point) in accepted,
+            "ready_after": ready,
+            "evidence": "incomplete",
+        }
+        last = unit.weapon_cooldown
+        for dt in range(step, ready + 4 * step, step):
+            u = frames.get(tick + dt, {}).get(tag)
+            if u is None or u.unit_type != unit.unit_type:
+                break
+            if dt == ready:
+                event["displacement"] = dist(
+                    (unit.pos.x, unit.pos.y), (u.pos.x, u.pos.y)
+                )
+                event["health_change"] = u.health + u.shield - unit.health - unit.shield
+            if u.weapon_cooldown > last and "reset_after" not in event:
+                event["reset_after"] = dt
+                event["evidence"] = "cooldown rose"
+            if dt >= ready and "reset_after" in event:
+                break
+            last = u.weapon_cooldown
+        else:
+            event["evidence"] = "no reset"
+        events.append(event)
+    return events
+
+
 def compare(frames, actual, base, trial):
     def describe(item):
         tick, tag, target = item
@@ -222,14 +373,21 @@ def main():
     args = parser.parse_args()
     for path in args.arenas:
         wire, frames, actual = load_capture(path, args.step)
-        base = replay_orders(args.before, wire, frames)
-        trial = replay_orders(args.after, wire, frames)
+        (row,) = json.loads(path.read_bytes())["scenarios"]
+        base, before = replay_actions(args.before, wire, frames)
+        trial, after = replay_actions(args.after, wire, frames)
         print(
             json.dumps(
                 {
                     "arena": str(path),
                     **compare(frames, actual, base, trial),
                     "transitions": transitions(frames, actual, base, trial, args.step),
+                    "reload_events": reload_events(
+                        frames, row["p1_command_log"], before, after, args.step
+                    ),
+                    "move_events": move_events(
+                        frames, row["p1_command_log"], base, trial, args.step
+                    ),
                 }
             )
         )

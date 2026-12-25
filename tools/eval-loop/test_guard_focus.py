@@ -116,3 +116,103 @@ class TransitionTest(unittest.TestCase):
             )
         ]
         self.assertEqual(queued_move(actor, following), "absent")
+
+
+class MoveHistoryTest(unittest.TestCase):
+    def test_latest_accepted_chain_before_observation(self):
+        from guard_focus import move_history, move_source
+
+        point = SimpleNamespace(x=1.123, y=2.681)
+        commands = [
+            (4, 16, 1, [1, 2], [1.12, 2.68], False),
+            (8, 23, 1, [2, 3], 9, False),
+            (8, 16, 1, [3], [1.12, 2.68], True),
+            (8, 16, 1, [3], [5, 8], True),
+            (8, 16, 1, [4], [1.12, 2.68]),
+            (12, 23, 2, [1], 9, False),
+            (16, 23, 1, [1], 9, False),
+        ]
+        history = move_history(commands)
+        self.assertEqual(move_source(history[1], 16, point), "primary")
+        self.assertEqual(move_source(history[1], 20, point), "no match")
+        self.assertEqual(move_source(history[2], 16, point), "no match")
+        self.assertEqual(move_source(history[3], 16, point), "append")
+        self.assertEqual(move_source(history[4], 16, point), "unknown")
+
+    def test_report_actual_motion_when_trial_withholds_attack(self):
+        from guard_focus import move_events
+
+        point = SimpleNamespace(x=2, y=0)
+        move = SimpleNamespace(
+            ability_id=16, target_world_space_pos=point, HasField=lambda f: True
+        )
+        attack = SimpleNamespace(ability_id=23, target_unit_tag=9)
+        frames = {
+            t: {
+                1: SimpleNamespace(
+                    unit_type=48,
+                    weapon_cooldown=10 if t else 0,
+                    orders=[attack, move] if t == 0 else [move],
+                    pos=SimpleNamespace(x=t / 12, y=0),
+                    radius=0.5,
+                    health=45 - t,
+                    shield=0,
+                )
+            }
+            for t in (0, 4, 8, 12)
+        }
+        base = {(0, 1, 9)}
+        (event,) = move_events(frames, [], base, set(), 4)
+        self.assertEqual(
+            (event["dispatch"], event["move_source"], event["next_move"]),
+            ("none", "no match", "active"),
+        )
+        self.assertFalse(event["within_diameter"])
+        self.assertEqual(
+            (event["displacement"], event["progress"], event["health_change"]),
+            (1, 1, -12),
+        )
+        self.assertEqual(move_events(frames, [], base, base, 4), [])
+        self.assertEqual(move_events(frames, [], {(0, 1, 8)}, set(), 4), [])
+        del frames[8]
+        (event,) = move_events(frames, [(0, 23, 1, [1], 9, False)], base, set(), 4)
+        self.assertEqual(event["dispatch"], "reissued")
+        self.assertNotIn("displacement", event)
+        (event,) = move_events(frames, [(0, 23, 1, [1], 9, True)], base, set(), 4)
+        self.assertEqual(event["dispatch"], "other")
+
+
+class ReloadTest(unittest.TestCase):
+    def test_observe_actual_reset_after_first_changed_move(self):
+        from guard_focus import reload_events
+
+        def frame(t):
+            return {
+                1: SimpleNamespace(
+                    unit_type=48,
+                    weapon_cooldown=max(7 - t, 0) if t < 12 else 9,
+                    pos=SimpleNamespace(x=t / 4, y=0),
+                    health=45 - t,
+                    shield=0,
+                )
+            }
+
+        frames = {t: frame(t) for t in range(0, 24, 4)}
+        moves = {(0, 1, (4, 0)), (4, 1, (3, 0))}
+        (event,) = reload_events(
+            frames, [(0, 16, 1, [1], [4, 0], False)], set(), moves, 4
+        )
+        self.assertTrue(event["accepted"])
+        self.assertEqual((event["ready_after"], event["reset_after"]), (8, 12))
+        self.assertEqual((event["displacement"], event["health_change"]), (2, -8))
+        self.assertEqual(reload_events(frames, [], moves, moves, 4), [])
+        frames[12][1].weapon_cooldown = 0
+        frames[16][1].weapon_cooldown = 0
+        frames[20][1].weapon_cooldown = 0
+        (event,) = reload_events(frames, [], set(), moves, 4)
+        self.assertEqual(event["evidence"], "no reset")
+        self.assertFalse(event["accepted"])
+        del frames[4]
+        (event,) = reload_events(frames, [], set(), {(0, 1, (4, 0))}, 4)
+        self.assertEqual(event["evidence"], "incomplete")
+        self.assertNotIn("displacement", event)
