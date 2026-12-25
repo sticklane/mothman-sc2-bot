@@ -47,7 +47,7 @@ use mothman::{
     engagement::Pressure,
     local::{
         mining::Mining,
-        production::{self, Admission},
+        production::{self, Admission, HallMorph},
     },
     runtime::{FrameInput, Runtime},
     scheduler::Candidate,
@@ -67,6 +67,9 @@ struct Stats {
     pool_order: Option<serde_json::Value>,
     speed_order: Option<u32>,
     speed_complete: Option<u32>,
+    lair_order: Option<u32>,
+    glial_order: Option<u32>,
+    glial_complete: Option<u32>,
     charge_order: Option<u32>,
     charge_complete: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,7 +160,10 @@ impl Stats {
 
     fn record(&mut self, tick: u32, receipt: Admission) {
         match receipt {
-            Admission::Orbital(_) => {
+            Admission::Morph(_, HallMorph::Lair) => {
+                self.lair_order = Some(tick);
+            }
+            Admission::Morph(_, HallMorph::Orbital) => {
                 self.orbital_order = Some(tick);
             }
             Admission::Research(id) if id.0 == research::STIM => {
@@ -165,6 +171,9 @@ impl Stats {
             }
             Admission::Research(id) if id.0 == research::CHARGE => {
                 self.charge_order.get_or_insert(tick);
+            }
+            Admission::Research(id) if id.0 == research::GLIAL => {
+                self.glial_order.get_or_insert(tick);
             }
             Admission::Research(_) => {
                 self.speed_order.get_or_insert(tick);
@@ -260,6 +269,7 @@ pub fn play(
         mineral_support,
         support_tech,
         research_stim,
+        research_glial,
         book_gas,
         shadow_book,
         shadow_models,
@@ -282,6 +292,7 @@ pub fn play(
     let mut pool = None;
     let mut rush = None;
     let mut mobility = None;
+    let mut glial = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -377,6 +388,12 @@ pub fn play(
                     research::Site::Structure(OpeningBuilding::SpawningPool),
                     game.upgrade(research::METABOLIC_BOOST)?,
                 ));
+                if research_glial {
+                    glial = Some(research::Project::new(
+                        research::Site::Structure(OpeningBuilding::RoachWarren),
+                        game.upgrade(research::GLIAL)?,
+                    ));
+                }
             } else if own == WorkerRace::Terran && research_stim {
                 mobility = Some(research::Project::new(
                     research::Site::BarracksLab,
@@ -492,6 +509,18 @@ pub fn play(
                 .as_ref()
                 .and_then(|p| research::Step::observe(p.goal, &world, &data, &frame.combat));
         }
+        if let Some(project) = glial.as_mut()
+            && project.observe(&world, &mut stats) == research::Status::Available
+        {
+            frame.roach_tech = macro_plan::roach_tech::Plan::observe(
+                &frame,
+                &world,
+                &data,
+                project.goal,
+                threats::observe(&world, &data, &map),
+                stats.lair_order,
+            );
+        }
         let mut army = mothman::perception::field_army(&world, &data);
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
@@ -551,7 +580,7 @@ pub fn play(
                 "hidden_workers":occupancy.hidden,"advanced":frame.advanced.as_ref().map_or(0,|a|a.completed_units()), "army":army.len(), "enemy":world.enemies.len(),
                 "orders":stats.army_orders,"queens":queens.len(),
                 "workers":world.allies.values().filter(|u|matches!(u.kind,45|84|104) && u.progress>=1.0 && u.health>0.).count(),
-                "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86) && u.health>0.).count()
+                "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86|100|101|130|132) && u.health>0.).count()
             }));
         }
         if world.tick == limit {
@@ -908,8 +937,11 @@ pub fn play(
             {
                 stats.pool_order.get_or_insert_with(||json!({"tick":world.tick,"food_used":world.food_used,"live_drones":world.allies.values().filter(|u|u.kind==104 && u.health>0. && u.progress>=1.).count()}));
             }
-            if let Some(state) = mobility.as_mut()
-                && matches!(&receipt, Admission::Research(_))
+            if let Admission::Research(id) = &receipt
+                && let Some(state) = mobility
+                    .iter_mut()
+                    .chain(glial.iter_mut())
+                    .find(|p| p.goal.upgrade.id == id.0)
             {
                 state.research_accepted(admitted[0].producer.0, world.tick);
             }

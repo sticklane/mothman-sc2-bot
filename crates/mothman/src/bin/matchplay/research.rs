@@ -9,6 +9,7 @@ use mothman::{
 pub const STIM: u32 = Upgrade::STIM;
 pub const CHARGE: u32 = 86;
 pub const METABOLIC_BOOST: u32 = 66;
+pub const GLIAL: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Site {
@@ -179,6 +180,7 @@ impl Project {
             match self.goal.upgrade.id {
                 STIM => stats.stim_complete.get_or_insert(w.tick),
                 CHARGE => stats.charge_complete.get_or_insert(w.tick),
+                GLIAL => stats.glial_complete.get_or_insert(w.tick),
                 _ => stats.speed_complete.get_or_insert(w.tick),
             };
             self.pending = None;

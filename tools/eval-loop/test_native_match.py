@@ -162,6 +162,18 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requested settings"):
                 run_match(*self.arguments(), gas=True, wait_for_support=True)
 
+    def test_glial_requires_a_standard_gas_trial_and_matching_report(self):
+        with patch("native_match.subprocess.run") as launch:
+            for options in ({}, {"gas": True, "twelve_pool": True}):
+                with self.assertRaisesRegex(ValueError, "Glial requires"):
+                    run_match(*self.arguments(), **options, research_glial=True)
+            launch.assert_not_called()
+            launch.return_value = self.response(gas=True, research_glial=True)
+            run_match(*self.arguments(), gas=True, research_glial=True)
+            self.assertEqual(launch.call_args.args[0][-1], "--research-glial")
+            with self.assertRaisesRegex(ValueError, "unexpected research_glial"):
+                run_match(*self.arguments(), gas=True)
+
     def test_stim_needs_support_tech_and_a_matching_local_report(self):
         with patch("native_match.subprocess.run") as launch:
             with self.assertRaisesRegex(ValueError, "support-tech"):

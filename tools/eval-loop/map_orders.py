@@ -301,9 +301,9 @@ def read_jobs(root, out, *, with_motion=False, worker_orders=False):
         )
 
 
-def drill(path):
+def drill(path, *, with_motion=False, run=None):
     """Local debug replay commands are missing. Join the actual study log by full tag."""
-    m = json.loads(path.read_bytes())
+    m = run if run is not None else json.loads(path.read_bytes())
     with _streams(path.with_suffix(".SC2Replay")) as (archive, _, proto):
         data = extract(
             proto.decode_replay_tracker_events(
@@ -336,7 +336,12 @@ def drill(path):
                     )
                 )
     return records(
-        data, actions, side, m["end_tick"], m["race"][0] + "v" + m["opponent"][0]
+        data,
+        actions,
+        side,
+        m["end_tick"],
+        m["race"][0] + "v" + m["opponent"][0],
+        with_motion=with_motion,
     )
 
 

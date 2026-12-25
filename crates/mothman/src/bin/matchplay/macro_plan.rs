@@ -6,7 +6,7 @@ use mothman::{
     local::{
         building::FirstBuilding,
         income::{self, IDEAL_MINERAL_LINE, Income},
-        production::{FirstSupply, PurchasePlan},
+        production::{FirstSupply, HallMorph, PurchasePlan},
     },
     transport::game::LocalGame,
     world::{UnitData, World},
@@ -18,6 +18,8 @@ const ORBITAL: u32 = 132;
 
 #[path = "orbital.rs"]
 mod orbital;
+#[path = "roach_tech.rs"]
+pub(super) mod roach_tech;
 
 // The opening goal changes priority only. The ledger checks every purchase.
 pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
@@ -124,6 +126,7 @@ pub struct Frame {
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
+    pub(super) roach_tech: Option<roach_tech::Plan>,
     pub(super) opening: Option<super::pool::Opening>,
     rush: Option<super::rush::Goal>,
     pub(super) natural: Option<ProductionBuilding>,
@@ -291,6 +294,7 @@ impl Frame {
             opening: None,
             rush: None,
             mobility: None,
+            roach_tech: None,
             natural,
             gas,
             research,
@@ -343,6 +347,11 @@ impl Frame {
             Resources::opening_bank(world, Some(&self.combat)),
             self.workers
                 .open_slots()
+                .chain(
+                    self.roach_tech
+                        .iter()
+                        .filter_map(roach_tech::Plan::research_slot),
+                )
                 .chain(self.mobility.iter().flat_map(Step::slots))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
@@ -562,7 +571,7 @@ impl Frame {
             )
             + self.workers.price().supply_halves;
         let has_home = world.allies.values().any(|u| {
-            matches!(u.kind, COMMAND_CENTER | ORBITAL | 59 | 86)
+            matches!(u.kind, COMMAND_CENTER | ORBITAL | 130 | 59 | 86 | 100 | 101)
                 && u.health > 0.
                 && u.progress >= 1.
                 && !u.flying
@@ -837,7 +846,7 @@ impl Frame {
             if !ledger.preview(purchase).is_empty() {
                 return Ok(ledger
                     .reserve(purchase)
-                    .map(|r| PurchasePlan::Orbital(r, ability)));
+                    .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Orbital)));
             }
         }
         let expand = build_natural != super::natural::Action::Save
@@ -970,6 +979,15 @@ impl Frame {
         // Reassess next observation. No synthetic ledger credit is created.
         if build_natural == super::natural::Action::Save {
             return Ok(None);
+        }
+        if let Some(step) = &self.roach_tech
+            && build_natural == super::natural::Action::Wait
+        {
+            // Buy from the current bank. Never idle a Larva to save for tech.
+            let price = step.price();
+            if bank.gas >= price.gas && bank.minerals >= price.minerals {
+                return Ok(step.reserve(ledger));
+            }
         }
         if let Some(army) = &self.advanced
             && prefer_advanced(

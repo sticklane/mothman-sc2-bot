@@ -217,6 +217,30 @@ Use `--limit 1408` on each step for a longer follow-up. The report retains the 5
 
 In the model reports, `late_orders` under each attack variant in `follow_up` groups deaths after 240 loops by killer and the victim's order in the last four-loop sample before death. Missing samples stay unknown. Gathering during an attack can be a deliberate mineral walk. Trace the destination and subsequent movement before attributing a failure to the mining controller.
 
+### Do pro forecasts transfer from short fights to full openings?
+
+Use the same frozen movement weights on both. The short fight scorer above saves results by matchup and unit type. The opening scorer below combines construction forecasts with unit orders and arrivals in a single report. Keep the study JSON and replay together, with the same stem. For a paired Zerg test, use a single frozen matchplay binary and a fresh output directory.
+
+```bash
+for arm in control research; do
+  extra=()
+  if [ "$arm" = research ]; then extra+=(--research-glial); fi
+  python3 -B tools/eval-loop/native_match.py "$binary" \
+    --race Zerg --opponent Terran --difficulty 3 --map AcropolisAIE.SC2Map \
+    --seed 5232089 --caps 540 260 900 --loop-limit 16128 --timeout 330 \
+    --gas --expand --study-from 4 "${extra[@]}" \
+    --replay "$out/$arm.SC2Replay" > "$out/$arm.json"
+done
+python3 -B tools/eval-loop/pro_advisor_drills.py "$runtime/pro-advisor" \
+  "$out/forecasts.json" "$out/control.json" "$out/research.json" --motion "$motion"
+```
+
+Point `motion` at the trained motion.json. Repeat with another set of weights on exactly the same files. Compare construction Brier scores to matchup and clock frequencies over the same half-minute windows. Lower is better. A missing comparison contributes no windows. Construction labels cover building starts. They do not grade the decision to morph or research.
+
+For movement, compare exact arrival accuracy with staying in the current zone. Check correct crossings and false crossings, then break down orders by unit. A prediction of Move when the controller targeted an enemy is a review candidate. Inspect the sample's previous order, destination, observed movement and subsequent exchange. The contact model also reports pro attack counts from at least five games matching the matchup, actor, previous order, nearest enemy type and distance band. Count each group command once per affected unit. These observations are correlated. Tracker samples can miss enemies or include enemies the controller could not see. Use player vision before changing tactics.
+
+The local Glial experiment buys a Lair when the surviving Roaches cover the combined mineral and gas investment, then researches speed at the Warren. Both steps require funds on hand and yield to immediate threats and core production. Verify the first changed order, common preceding digests and the accepted Lair and Glial orders. Check `stats.glial_complete` against the replay and compare time remaining, army, worker count and losses at shared ticks. The ladder parser excludes this experiment.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.

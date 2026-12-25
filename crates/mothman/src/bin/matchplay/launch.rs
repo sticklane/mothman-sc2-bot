@@ -51,6 +51,7 @@ pub(super) struct Launch {
     pub mineral_support: bool,
     pub support_tech: bool,
     pub research_stim: bool,
+    pub research_glial: bool,
     pub wait_for_support: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
@@ -64,6 +65,7 @@ impl Launch {
         self.mode.annotate(report);
         for (name, enabled) in [
             ("research_stim", self.research_stim),
+            ("research_glial", self.research_glial),
             ("mineral_support", self.mineral_support),
             ("rush_goal", self.rush_goal),
             ("wait_for_support", self.wait_for_support),
@@ -203,6 +205,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             mineral_support: false,
             support_tech: opts.support_tech,
             research_stim: false,
+            research_glial: false,
             wait_for_support: opts.wait_for_support,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
@@ -251,6 +254,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         }
     };
     let wait_for_support = flag("--wait-for-support");
+    let research_glial = flag("--research-glial");
     let research_stim = flag("--research-stim");
     let support_tech = flag("--support-tech");
     let mineral_support = flag("--mineral-support");
@@ -315,7 +319,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase]"
                 .into(),
         );
     };
@@ -324,6 +328,14 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     }
     if wait_for_support && (!use_gas || twelve_pool) {
         return Err("coordinated departure requires a standard gas opening".into());
+    }
+    if research_glial
+        && (!use_gas
+            || twelve_pool
+            || rush_goal
+            || !matches!(requested.as_str(), "Zerg" | "Random"))
+    {
+        return Err("Glial requires standard Zerg or Random with --gas".into());
     }
     if research_stim && (!support_tech || !matches!(requested.as_str(), "Terran" | "Random")) {
         return Err("Stim requires Terran or Random with --support-tech".into());
@@ -423,6 +435,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         mineral_support,
         support_tech,
         research_stim,
+        research_glial,
         wait_for_support,
         guard_expansion,
         early_pair,
@@ -508,6 +521,20 @@ mod tests {
         let mut report = json!({});
         guest.mode.annotate(&mut report);
         assert_eq!(report, json!({"mode":"join"}));
+    }
+
+    #[test]
+    fn roach_speed_is_a_local_experiment() {
+        let local = "5001 Map.SC2Map Zerg 789 540 260 900 Terran 1 6200";
+        assert!(!options(&format!("{local} --gas --support-tech")).research_glial);
+        assert!(options(&format!("{local} --gas --research-glial")).research_glial);
+        for args in [
+            format!("{local} --research-glial"),
+            format!("{local} --gas --twelve-pool --research-glial"),
+            "--GamePort 5002 --StartPort 5100 --race Random --caps 540 260 900 --gas --research-glial".to_string(),
+        ] {
+            assert!(parse(args.split_whitespace().map(str::to_string).collect()).is_err());
+        }
     }
 
     #[test]

@@ -236,7 +236,11 @@ mod tests {
             claim: Claim::Producer,
             upgrade: None,
         };
-        let plan = PurchasePlan::Orbital(ledger.reserve(purchase).unwrap(), ability);
+        let plan = PurchasePlan::Morph(
+            ledger.reserve(purchase).unwrap(),
+            ability,
+            HallMorph::Orbital,
+        );
         let (slot, action) = plan.commands().pop().unwrap();
         assert_eq!(slot.producer, ProducerTag(1));
         assert_eq!(
@@ -250,10 +254,14 @@ mod tests {
         );
         assert_eq!(plan.settle(&[]), Ok(None));
         assert_eq!(ledger.available().minerals, 300);
-        let plan = PurchasePlan::Orbital(ledger.reserve(purchase).unwrap(), ability);
+        let plan = PurchasePlan::Morph(
+            ledger.reserve(purchase).unwrap(),
+            ability,
+            HallMorph::Orbital,
+        );
         assert_eq!(
             plan.settle(&[slot]),
-            Ok(Some(Admission::Orbital(slot.producer)))
+            Ok(Some(Admission::Morph(slot.producer, HallMorph::Orbital)))
         );
         assert_eq!(ledger.available().minerals, 150);
         assert!(

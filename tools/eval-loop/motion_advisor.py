@@ -8,29 +8,27 @@ from map_orders import read_jobs
 from play_review import save
 
 
+def example(split, digest, row, motion, *, contact):
+    mu, name, _, _, _, _, _, previous, goal, nearby, y = row
+    context = (
+        mu,
+        name,
+        previous,
+        goal,
+        nearby,
+        *(y["contact"] if contact else ()),
+        y["location"],
+    )
+    return split, digest, context, motion, y.get("order"), y.get("arrival")
+
+
 def examples(runtime, *, contact=False, worker_orders=False):
     for split, digest, rows in read_jobs(
         runtime, None, with_motion=True, worker_orders=worker_orders
     ):
         for row, motion in rows:
-            mu, name, _, _, _, _, _, previous, goal, nearby, y = row
-            if "arrival" in y or "order" in y:
-                yield (
-                    split,
-                    digest,
-                    (
-                        mu,
-                        name,
-                        previous,
-                        goal,
-                        nearby,
-                        *(y["contact"] if contact else ()),
-                        y["location"],
-                    ),
-                    motion,
-                    y.get("order"),
-                    y.get("arrival"),
-                )
+            if "arrival" in row[-1] or "order" in row[-1]:
+                yield example(split, digest, row, motion, contact=contact)
 
 
 def drill_rows(games, *, contact=False):
@@ -263,6 +261,23 @@ def metrics(rows, predictions, probabilities=None):
     return result
 
 
+def grouped_metrics(rows, predictions, probabilities, *, field):
+    """Split already frozen predictions by matchup or unit type."""
+    groups = {}
+    for i, row in enumerate(rows):
+        groups.setdefault(row[2][field], []).append(i)
+    result = {}
+    for name, indices in sorted(groups.items()):
+        scores = metrics(
+            [rows[i] for i in indices],
+            [predictions[i] for i in indices],
+            [probabilities[i] for i in indices] if probabilities is not None else None,
+        )
+        scores["games"] = len({rows[i][1] for i in indices})
+        result[name] = scores
+    return result
+
+
 def split_pro(rows):
     train, valid = [], []
     for row in rows:
@@ -312,24 +327,18 @@ def evaluate_drills(model, games, out):
         matches = contact_matches(rows, model["contact_counts"])
         save(out / "contacts.json", json.dumps(matches, indent=2))
     save(out / "predictions.json", json.dumps(review))
-    by_matchup = {}
-    for mu in sorted({row[2][0] for row in rows}):
-        indices = [i for i, row in enumerate(rows) if row[2][0] == mu]
-        by_matchup[mu] = metrics(
-            [rows[i] for i in indices],
-            [predictions[i] for i in indices],
-            [probabilities[i] for i in indices] if probabilities is not None else None,
-        )
     return {
         "games": len(games),
         "drills": metrics(rows, predictions, probabilities),
         "matched": metrics(supported, predictions),
-        "by_matchup": by_matchup,
+        "by_matchup": grouped_metrics(rows, predictions, probabilities, field=0),
+        "by_unit": grouped_metrics(rows, predictions, probabilities, field=1),
     }
 
 
 def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0):
     import torch
+
     from native_opening import sha256
 
     out.mkdir(parents=True, exist_ok=True)

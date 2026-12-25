@@ -156,6 +156,7 @@ def run_match(
     book_gas=None,
     support_tech=False,
     research_stim=False,
+    research_glial=False,
     wait_for_support=False,
 ):
     if book_gas is not None and (shadow_book is not None or not gas):
@@ -173,6 +174,12 @@ def run_match(
         raise TypeError("mineral_support must be a boolean")
     if type(support_tech) is not bool:
         raise TypeError("support_tech must be a boolean")
+    if type(research_glial) is not bool:
+        raise TypeError("research_glial must be a boolean")
+    if research_glial and (
+        not gas or twelve_pool or rush_goal or race not in ("Zerg", "Random")
+    ):
+        raise ValueError("Glial requires standard Zerg or Random with --gas")
     if type(research_stim) is not bool:
         raise TypeError("research_stim must be a boolean")
     if research_stim and (not support_tech or race not in ("Terran", "Random")):
@@ -405,6 +412,7 @@ def run_match(
         *(["--mineral-support"] if mineral_support else []),
         *(["--support-tech"] if support_tech else []),
         *(["--research-stim"] if research_stim else []),
+        *(["--research-glial"] if research_glial else []),
         *(["--wait-for-support"] if wait_for_support else []),
         *(["--shadow-book", shadow_book] if shadow_book is not None else []),
         *(["--book-gas", book_gas] if book_gas is not None else []),
@@ -496,6 +504,10 @@ def run_match(
         ):
             if value or key in report:
                 expected[key] = value
+        if research_glial:
+            expected["research_glial"] = True
+        elif "research_glial" in report:
+            raise ValueError("unexpected research_glial report")
         if research_stim:
             expected["research_stim"] = True
         elif "research_stim" in report:
@@ -687,6 +699,11 @@ def main():
     parser.add_argument("--pair-budget", action="store_true")
     parser.add_argument("--split-fire", action="store_true")
     parser.add_argument(
+        "--research-glial",
+        action="store_true",
+        help="Try Lair and Roach speed with --gas",
+    )
+    parser.add_argument(
         "--research-stim",
         action="store_true",
         help="Try a Barracks Tech Lab and Stim with --support-tech",
@@ -807,6 +824,7 @@ def main():
             study_from=args.study_from,
             support_tech=args.support_tech,
             research_stim=args.research_stim,
+            research_glial=args.research_glial,
         )
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"native match: {error}\n")

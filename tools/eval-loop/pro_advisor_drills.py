@@ -1,7 +1,8 @@
-"""Score frozen construction forecasts against a local trial and its controls."""
+"""Score frozen construction, order and arrival forecasts on local SC2 trials."""
 
 import argparse
 import hashlib
+import itertools
 import json
 from pathlib import Path
 
@@ -24,7 +25,62 @@ def predict(model, rows):
     return linear(hidden, w["3.weight"], w["3.bias"]).sigmoid().tolist()
 
 
-def score(folder, paths):
+def movement(path, run, model):
+    """Score the same sparse observations and accepted orders used by the pro model."""
+    from map_orders import drill
+    from motion_advisor import contact_matches, example, grouped_metrics, infer, metrics
+
+    digest = run["replay_sha256"]
+    if digest in model["train_games"]:
+        raise ValueError(f"Training replay in drill set {path}")
+    frames = run.get("study", {}).get("frames", [])
+    if (
+        not frames
+        or frames[0]["tick"] > 4
+        or frames[-1]["tick"] != run["end_tick"]
+        or any(b["tick"] - a["tick"] != 4 for a, b in itertools.pairwise(frames))
+    ):
+        raise ValueError(f"Capture the whole trial with --study-from 4 in {path}")
+    rows, review = [], []
+    for record, vector in drill(path, with_motion=True, run=run):
+        sample = example(
+            "drill", digest, record, vector, contact=model.get("contact", False)
+        )
+        if sample[4:] == (None, None):
+            continue
+        rows.append(sample)
+        review.append(
+            {
+                "tick": record[3],
+                "tag": record[5],
+                "unit": record[1],
+                "zone": record[-1]["location"],
+                "previous": record[7],
+                "prior_goal": record[8],
+                "destination": record[-1].get("destination"),
+                "movement": record[-1].get("movement"),
+                "order_tick": record[6],
+                "order": sample[4],
+                "arrival": sample[5],
+            }
+        )
+    if not rows:
+        return {"samples": [], "scores": None}
+    predicted, probabilities = infer(model, rows)
+    for item, (order, arrival) in zip(review, predicted, strict=True):
+        item.update(predicted_order=order, predicted_arrival=arrival)
+    result = {"samples": review, "scores": metrics(rows, predicted, probabilities)}
+    result["by_unit"] = grouped_metrics(rows, predicted, probabilities, field=1)
+    if "contact_counts" in model:
+        result["contacts"] = contact_matches(rows, model["contact_counts"])
+    return result
+
+
+def score(folder, paths, motion=None):
+    from native_opening import sha256
+
+    network = json.loads(motion.read_bytes()) if motion else None
+    seen = set()
     raw = (folder / "weights.json").read_bytes()
     model = json.loads(raw)
     if model["actions"] != list(ACTIONS):
@@ -43,14 +99,17 @@ def score(folder, paths):
         digest = hashlib.sha256(replay.read_bytes()).hexdigest()
         if run["replay_sha256"] != digest:
             raise ValueError(f"Replay mismatch {path}")
+        if digest in seen:
+            raise ValueError(f"Duplicate replay {path}")
+        seen.add(digest)
         rows = [
             r
             for r in samples(parse(replay), run["player_id"], digest)
             if condition(r) in baseline
         ]
-        if not rows:
+        if not rows and network is None:
             raise ValueError(f"No comparable opening in {path}")
-        pred = predict(model, rows)
+        pred = predict(model, rows) if rows else []
 
         def brier(probs, rows=rows):
             errors = [
@@ -58,11 +117,12 @@ def score(folder, paths):
                 for r, p in zip(rows, probs, strict=True)
                 for a, v in zip(ACTIONS, p, strict=True)
             ]
-            return sum(errors) / len(errors)
+            return sum(errors) / len(errors) if errors else None
 
         games.append(
             {
                 "path": str(path),
+                "matchup": run["race"][0] + "v" + run["opponent"][0],
                 "replay": digest,
                 "windows": len(rows),
                 "model": brier(pred),
@@ -71,7 +131,12 @@ def score(folder, paths):
                 "tick": run["checkpoints"][-1]["tick"],
             }
         )
-    return {"weights": hashlib.sha256(raw).hexdigest(), "games": games}
+        if network is not None:
+            games[-1]["motion"] = movement(path, run, network)
+    report = {"weights": hashlib.sha256(raw).hexdigest(), "games": games}
+    if motion:
+        report["motion_weights"] = sha256(motion)
+    return report
 
 
 if __name__ == "__main__":
@@ -79,5 +144,8 @@ if __name__ == "__main__":
     p.add_argument("folder", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("trials", type=Path, nargs="+")
+    p.add_argument(
+        "--motion", type=Path, help="Frozen pro motion weights for full study captures"
+    )
     args = p.parse_args()
-    save(args.out, json.dumps(score(args.folder, args.trials), indent=2))
+    save(args.out, json.dumps(score(args.folder, args.trials, args.motion), indent=2))

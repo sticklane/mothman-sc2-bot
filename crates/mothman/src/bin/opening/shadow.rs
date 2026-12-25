@@ -198,7 +198,7 @@ impl Shadow {
             Some(PurchasePlan::Supply(_)) => "supply",
             Some(PurchasePlan::Army(_)) => "army",
             Some(PurchasePlan::Research(_, _)) => "research",
-            Some(PurchasePlan::Orbital(_, _)) => "orbital",
+            Some(PurchasePlan::Morph(_, _, _)) => "hall morph",
             Some(PurchasePlan::Gas(_)) => "gas",
             Some(PurchasePlan::Building(_, _)) => "building",
             None => "none",
