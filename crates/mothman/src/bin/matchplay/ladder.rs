@@ -30,6 +30,7 @@ pub struct Options {
     pub pair_budget: bool,
     pub split_fire: bool,
     pub blink_assault: bool,
+    pub intercept_banelings: bool,
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
@@ -85,11 +86,27 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
             }
-            "--gas" | "--wait-for-support" | "--support-tech" | "--expand" | "--cohesion"
-            | "--twelve-pool" | "--batch-waves" | "--guard-expansion" | "--early-pair"
-            | "--boost-pair" | "--guard-step" | "--split-fire" | "--pair-budget"
-            | "--pair-supply" | "--escort-battery" | "--pylon-only" | "--natural-battery"
-            | "--auto-opening" | "--intercept" | "--blink-assault" => {}
+            "--gas"
+            | "--wait-for-support"
+            | "--support-tech"
+            | "--expand"
+            | "--cohesion"
+            | "--twelve-pool"
+            | "--batch-waves"
+            | "--guard-expansion"
+            | "--early-pair"
+            | "--boost-pair"
+            | "--guard-step"
+            | "--split-fire"
+            | "--pair-budget"
+            | "--pair-supply"
+            | "--escort-battery"
+            | "--pylon-only"
+            | "--natural-battery"
+            | "--auto-opening"
+            | "--intercept"
+            | "--blink-assault"
+            | "--intercept-banelings" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -147,7 +164,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let natural_battery = seen.contains("--natural-battery");
     let split_fire = seen.contains("--split-fire");
     let blink_assault = seen.contains("--blink-assault");
-    if blink_assault && (split_fire || seen.contains("--intercept")) {
+    let intercept_banelings = seen.contains("--intercept-banelings");
+    if (blink_assault && (split_fire || seen.contains("--intercept")))
+        || (intercept_banelings && (blink_assault || split_fire || seen.contains("--intercept")))
+    {
         return Err("choose one combat directive".into());
     }
     let pair_budget = seen.contains("--pair-budget");
@@ -230,6 +250,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         pair_budget,
         split_fire,
         blink_assault,
+        intercept_banelings,
         pylon_only,
         twelve_pool,
         batch_waves,
@@ -553,6 +574,19 @@ mod tests {
         }
         let duplicate = [BASE, &["--study-from", "4", "--study-from", "8"]].concat();
         assert!(opts(&duplicate).is_err());
+    }
+
+    #[test]
+    fn baneling_interception_is_opt_in_and_exclusive() {
+        assert!(!opts(BASE).unwrap().intercept_banelings);
+        assert!(
+            opts(&[BASE, &["--intercept-banelings"]].concat())
+                .unwrap()
+                .intercept_banelings
+        );
+        for other in ["--intercept", "--blink-assault", "--split-fire"] {
+            assert!(opts(&[BASE, &["--intercept-banelings", other]].concat()).is_err());
+        }
     }
 
     #[test]

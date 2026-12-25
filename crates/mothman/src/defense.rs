@@ -16,6 +16,7 @@ mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
 pub(crate) mod blink;
 mod bonus_fire;
+mod contact;
 mod split_fire;
 mod stim;
 use crate::arbitration::Intent;
@@ -61,6 +62,7 @@ pub enum Directive {
     SplitFire,
     RangedVolley,
     BlinkAssault,
+    InterceptBanelings,
     BonusFire,
     IdleAttackMove,
     CoveredWithdrawal,
@@ -142,17 +144,52 @@ pub fn plan_frame(
     plan_orders(frame, None, None, data, map, tags, directive)
 }
 
+/// Per-game tactical history shared by the scheduler and drill adapter.
+#[derive(Default)]
+pub struct Memory {
+    pub(crate) blink: blink::Casts,
+    contacts: contact::Motion,
+}
+
+impl Memory {
+    pub fn observe(&mut self, world: &World, track_contacts: bool) {
+        self.blink.expire(world.tick);
+        if track_contacts {
+            self.contacts.observe(world);
+        } else {
+            self.contacts = Default::default();
+        }
+    }
+
+    pub fn plan(
+        &self,
+        frame: &FramePerception<'_>,
+        data: &UnitData,
+        map: &MapInfo,
+        tags: &[u64],
+        directive: Directive,
+    ) -> Vec<Proposal> {
+        plan_orders(frame, None, Some(self), data, map, tags, directive)
+    }
+}
+
 pub(crate) fn plan_orders(
     frame: &FramePerception<'_>,
     queued: Option<&std::collections::HashSet<u64>>,
-    casts: Option<&blink::Casts>,
+    memory: Option<&Memory>,
     data: &UnitData,
     map: &MapInfo,
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
     // A stateless observation cannot establish Blink availability.
-    let dive = casts.filter(|_| directive == Directive::BlinkAssault);
+    let dive = memory
+        .filter(|_| directive == Directive::BlinkAssault)
+        .map(|m| &m.blink);
+    let contact = memory
+        .filter(|_| directive == Directive::InterceptBanelings)
+        .map(|m| &m.contacts);
+    let mut intercepts = std::collections::BTreeMap::<u64, Vec<u64>>::new();
     let cap_ranged = directive == Directive::RangedVolley;
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
@@ -161,8 +198,10 @@ pub(crate) fn plan_orders(
         directive,
         Directive::CoveredWithdrawal | Directive::ExposedVolley { withdraw: true }
     );
-    let directive = if directive == Directive::BlinkAssault
-        || cap_ranged
+    let directive = if matches!(
+        directive,
+        Directive::BlinkAssault | Directive::InterceptBanelings
+    ) || cap_ranged
         || bonus_fire
         || idle_attack_move
         || withdraw
@@ -264,6 +303,12 @@ pub(crate) fn plan_orders(
         {
             // Do not cut a retreat short to pre-aim a weapon that cannot fire yet.
             continue;
+        } else if let Some(target) =
+            contact.and_then(|m| m.target(unit, kind, &enemies, data, map, &hazards))
+        {
+            if !already_attacking(world, &[tag], target) {
+                intercepts.entry(target).or_default().push(tag);
+            }
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));
         } else if world.upgrades.contains(&crate::world::Upgrade::STIM)
@@ -290,6 +335,17 @@ pub(crate) fn plan_orders(
         }
     }
 
+    for (target, tags) in intercepts {
+        proposals.push(Proposal {
+            tags,
+            order: Order {
+                ability: ATTACK,
+                target,
+                point: None,
+            },
+            intent: Intent::Routine,
+        });
+    }
     if !stimulants.is_empty() {
         proposals.push(Proposal {
             tags: stimulants,

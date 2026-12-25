@@ -153,6 +153,26 @@ Run each mode into a separate directory. All arms restart from identical observe
 
 Compare losses, health including shields, first cooldown rise and shots by loop 32. A missing enemy is unscored until its death is confirmed. Baneling deaths include detonations. Use PvZ and ZvZ for transfer checks. The guard adapter measures local micro in isolation and lacks the live scheduler.
 
+### Can Rust intercept Banelings without suppressing emergency orders?
+
+Use the weapon data, model folder and Rust build from the preceding section. The experimental `--intercept-banelings` option selects between two Rust controllers at release. Both receive every observation. The frozen model supplies an independent prediction for review and never issues a command in this mode. The normal Rust policy is unchanged unless explicitly selected.
+
+```bash
+mkdir -p "$out/intercept"
+for count in 1 2 3 4 6 8; do
+  for response in advance feint; do
+    extra=()
+    if [ "$response" = feint ]; then extra+=(--feint); fi
+    python3 -B tools/eval-loop/first_attack.py "$home" "$out/targets" "$wire/data.pb" "$out/intercept/$count-$response.json" --matchup TvZ --rear-count "$count" --seed 6942 --guards "$guards" --intercept-banelings --press "${extra[@]}"
+  done
+done
+python3 -B tools/eval-loop/first_attack_results.py "$out/intercept/"*.json > "$out/intercept-summary.json"
+```
+
+The Rust controller considers the movement of visible contact explosives and the distance to weapon range. It favors a reachable threat or an existing assignment before breaking ties by proximity. Two consecutive samples without further approach end the extra priority outside range. Ordinary targeting resumes. Test a sustained withdrawal separately with `--retreat` without `--press`. Check for retreat costs, blocked routes, lopsided target assignments and losses after the first two volleys. If all defenders die, the harness stops sending inputs and keeps observing until loop 160.
+
+For full scheduler checks add `--intercept-banelings` to the experimental matchplay guest only. Compare both guests from the same binary against the same opponent. Check the first accepted commands in each captured game. Report differences in release positions and visible enemy counts even when the arena seed, upgrades and starting forces agree. A drill with all passengers loaded and no accepted inputs gives no targeting evidence.
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.

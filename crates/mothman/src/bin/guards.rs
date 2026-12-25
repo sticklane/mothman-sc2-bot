@@ -22,6 +22,8 @@ struct Request {
     tags: Vec<u64>,
     #[serde(default)]
     ranged_volley: bool,
+    #[serde(default)]
+    intercept_banelings: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -32,6 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let data = UnitData::decode(&fs::read(path.join("data.pb"))?)?;
     let map = MapInfo::decode(&fs::read(path.join("info.pb"))?)?;
+    let mut memory = defense::Memory::default();
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let req: Request = serde_json::from_str(&line?)?;
@@ -41,12 +44,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let mut frame = Frame::default();
         let mut commands = Vec::new();
-        let policy = if req.ranged_volley {
+        memory.observe(&world, req.intercept_banelings);
+        let policy = if req.intercept_banelings {
+            Directive::InterceptBanelings
+        } else if req.ranged_volley {
             Directive::RangedVolley
         } else {
             Directive::Hold
         };
-        for p in defense::plan_frame(
+        for p in memory.plan(
             &FramePerception::new(&world),
             &data,
             &map,
@@ -73,7 +79,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
-        if req.ranged_volley {
+        if req.intercept_banelings {
+            serde_json::to_writer(
+                &mut out,
+                &json!({"intercept_banelings":true,"commands":commands}),
+            )?;
+        } else if req.ranged_volley {
             serde_json::to_writer(
                 &mut out,
                 &json!({"ranged_volley": true, "commands": commands}),

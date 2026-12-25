@@ -116,6 +116,8 @@ def summarize(reports):
         )
         if case.get("press"):
             response += "_press"
+        if case.get("rear_count"):
+            response += f"_rear_{case['rear_count']}"
         key = (case["matchup"], response, verify(report))
         if key in seen:
             raise ValueError("duplicate start and response")

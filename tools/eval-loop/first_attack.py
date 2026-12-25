@@ -29,13 +29,15 @@ RESET = 32
 HORIZON = 160
 
 
-def setup(rpc, matchup, depth, shift, names, weapons):
+def setup(rpc, matchup, depth, shift, names, weapons, rear_count):
     from s2clientprotocol import common_pb2 as c
     from s2clientprotocol import debug_pb2 as d
     from s2clientprotocol import sc2api_pb2 as sc
 
     observe(rpc, STEP)
     actor, n, front, back = FORCES[matchup]
+    if rear_count is not None:
+        back = (back[0], rear_count)
     x = 76 + reach(weapons, names[actor], names[front[0]]) + 1.75
     lines = [(1, actor, n, 76, 0), (2, *front, x, 0), (2, *back, x + depth, shift)]
     wave = []
@@ -155,7 +157,9 @@ def still_attacking(before, after, orders, limits, confirm=None):
 
 def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
     start(rpc, args, restart)
-    obs, groups = setup(rpc, args.matchup, args.depth, args.shift, names, weapons)
+    obs, groups = setup(
+        rpc, args.matchup, args.depth, args.shift, names, weapons, args.rear_count
+    )
     row, choices = decide(args.matchup, groups, names, weapons, model)
     prefix = hashlib.sha256(repr(state(obs)).encode()).hexdigest()
     us, front, back = [[u.tag for u in group] for group in groups]
@@ -165,7 +169,7 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
     deaths = {}
     checks = {}
     issued = choices["support"] if arm == "local" else choices.get(arm, choices["rank"])
-    if arm == "native":
+    if arm in ("native", "intercept"):
         initial = []
         guard(rpc, obs, us)
     elif arm in ("split", "brief", *CONDITIONAL):
@@ -197,6 +201,11 @@ def trial(rpc, args, arm, restart, names, weapons, model, guard=None):
             deaths.setdefault(tag, t)
         if t in (STEP, RESET, 80, HORIZON):
             checks[t] = measure(frames, deaths, us, enemies, choices["rank"])
+        # The final sighting can still include enemies on the frame where
+        # the last defender dies. SC2 then rejects further opponent orders.
+        # Keep sampling the full horizon and preserve all confirmed losses.
+        if all(k in deaths for k in us):
+            continue
         if t == STEP and arm == "watch":
             target = next(u for u in groups[1] + groups[2] if u.tag == issued)
             limit = reach(weapons, row["actor"], names[target.unit_type]) + 1
@@ -266,8 +275,12 @@ def run(rpc, args, names, weapons, model, folder):
         )
     if args.compare_types:
         arms = ("local", "confirmed")
+    if args.intercept_banelings:
+        arms = ("native", "intercept")
     for arm in (*arms, *reversed(arms)):
         guard = Guards(args.guards.resolve(), folder, False) if args.guards else None
+        if arm == "intercept":
+            guard.intercept_banelings = True
         try:
             r = trial(rpc, args, arm, bool(trials), names, weapons, model, guard)
         finally:
@@ -300,6 +313,12 @@ def main():
     p.add_argument("data", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--matchup", choices=FORCES, required=True)
+    p.add_argument(
+        "--rear-count",
+        type=int,
+        choices=range(1, 9),
+        help="vary the number of rear attackers",
+    )
     p.add_argument("--seed", type=int, default=6891)
     p.add_argument("--depth", type=float, choices=(1.5, 1.75, 2.0), default=1.5)
     p.add_argument(
@@ -338,7 +357,16 @@ def main():
         action="store_true",
         help="hold the confirmed handoff and assignment rule fixed while varying the chosen type",
     )
+    p.add_argument(
+        "--intercept-banelings",
+        action="store_true",
+        help="compare two Rust controllers from the first observation",
+    )
     args = p.parse_args()
+    if args.intercept_banelings and (
+        not args.guards or args.adaptive or args.compare_types
+    ):
+        p.error("--intercept-banelings requires --guards without a scripted opening")
     if args.compare_types and (not args.guards or args.adaptive):
         p.error("--compare-types requires --guards without --adaptive")
     if args.press and args.retreat:

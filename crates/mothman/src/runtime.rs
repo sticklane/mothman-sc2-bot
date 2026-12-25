@@ -92,7 +92,7 @@ impl std::error::Error for RuntimeError {
 }
 
 pub struct Runtime {
-    blink: defense::blink::Casts,
+    tactical: defense::Memory,
     exposure: defense::exposure::Warning,
     recall: recall::Transit,
     targeting: targeting::Restrictions,
@@ -120,7 +120,7 @@ struct Pending {
 impl Runtime {
     pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
         Ok(Self {
-            blink: Default::default(),
+            tactical: Default::default(),
             exposure: Default::default(),
             recall: recall::Transit::default(),
             targeting: Default::default(),
@@ -204,7 +204,12 @@ impl Runtime {
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         self.recall.observe(world, data);
         self.targeting.observe(world);
-        self.blink.expire(world.tick);
+        self.tactical.observe(
+            world,
+            directives
+                .iter()
+                .any(|(_, d)| *d == defense::Directive::InterceptBanelings),
+        );
         let controlled: HashSet<_> = world
             .allies
             .iter()
@@ -367,7 +372,9 @@ impl Runtime {
                 };
                 self.targeting.record(primary, *result);
                 if decision.replaces(result.accepted()) {
-                    self.blink.accepted(primary.ability, primary.tick, &tags);
+                    self.tactical
+                        .blink
+                        .accepted(primary.ability, primary.tick, &tags);
                     self.recall.accepted(primary);
                     for tag in tags {
                         self.queued.remove(&tag);
@@ -487,7 +494,7 @@ fn proposals<const TRACE: bool>(
             defense::plan_orders(
                 &frame,
                 Some(&runtime.queued),
-                Some(&runtime.blink),
+                Some(&runtime.tactical),
                 data,
                 map,
                 &tags,

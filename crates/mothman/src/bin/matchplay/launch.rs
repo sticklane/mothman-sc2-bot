@@ -11,6 +11,7 @@ fn combat_flag(flag: &str) -> Option<Directive> {
         "--pursue-worker" => Some(Directive::PursueWorker),
         "--yield-ground" => Some(Directive::Yield),
         "--break-chase" => Some(Directive::BreakChase),
+        "--intercept-banelings" => Some(Directive::InterceptBanelings),
         "--blink-assault" => Some(Directive::BlinkAssault),
         "--ranged-volley" => Some(Directive::RangedVolley),
         _ => None,
@@ -78,6 +79,10 @@ impl Launch {
             (
                 "blink_assault",
                 self.directive == Some(Directive::BlinkAssault),
+            ),
+            (
+                "intercept_banelings",
+                self.directive == Some(Directive::InterceptBanelings),
             ),
             ("break_chase", self.directive == Some(Directive::BreakChase)),
             (
@@ -222,7 +227,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             route_recovery: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
-            directive: if opts.blink_assault {
+            directive: if opts.intercept_banelings {
+                Some(Directive::InterceptBanelings)
+            } else if opts.blink_assault {
                 Some(Directive::BlinkAssault)
             } else if opts.split_fire {
                 Some(Directive::SplitFire)
@@ -727,6 +734,10 @@ mod tests {
         assert_eq!(trial.directive, Some(Directive::RangedVolley));
         trial.annotate(&mut report);
         assert_eq!(report["ranged_volley"], true);
+        let contact = options(&format!("{base} --intercept-banelings"));
+        assert_eq!(contact.directive, Some(Directive::InterceptBanelings));
+        contact.annotate(&mut report);
+        assert_eq!(report["intercept_banelings"], true);
         let blink = options(&format!("{base} --blink-assault"));
         assert_eq!(blink.directive, Some(Directive::BlinkAssault));
         blink.annotate(&mut report);
@@ -741,6 +752,7 @@ mod tests {
             "--break-chase",
             "--ranged-volley",
             "--blink-assault",
+            "--intercept-banelings",
         ] {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());

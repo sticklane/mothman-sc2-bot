@@ -2,8 +2,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const BANELING: u32 = 9;
-const BLAST: f32 = 2.2;
+pub(super) const BANELING: u32 = 9;
+pub(super) const BLAST: f32 = 2.2;
 
 /// Banelings lack an ordinary weapon in ResponseData. Project contact
 /// with the nearest ground unit over one normal second, assuming a direct

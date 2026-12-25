@@ -4,12 +4,14 @@ from unittest.mock import patch
 
 from first_attack import (
     HANDOFF,
+    HORIZON,
     POINT,
     assignments,
     capture,
     decide,
     run,
     still_attacking,
+    trial,
     withdrawing,
 )
 from first_attack_results import summarize
@@ -110,13 +112,56 @@ class FirstAttackTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["missing_enemy_at_end"], 1)
 
+    def test_last_death_ends_inputs_without_discarding_loss(self):
+        groups = lines()
+        first = SimpleNamespace(
+            raw_data=SimpleNamespace(units=[u for group in groups for u in group])
+        )
+        last = SimpleNamespace(raw_data=SimpleNamespace(units=groups[1] + groups[2]))
+        args = SimpleNamespace(
+            matchup="TvZ",
+            depth=1.5,
+            shift=0,
+            rear_count=None,
+            retreat=False,
+            feint=False,
+            press=True,
+        )
+        with (
+            patch("first_attack.start"),
+            patch("first_attack.setup", return_value=(first, groups)),
+            patch(
+                "first_attack.decide", return_value=({"actor": "marine"}, {"rank": 4})
+            ),
+            patch("first_attack.state", return_value=[]),
+            patch("first_attack.observe", return_value=last),
+            patch("first_attack.death_events", return_value=[1, 2]),
+            patch("first_attack.send") as send,
+        ):
+            result = trial(
+                None,
+                args,
+                "rank",
+                False,
+                {105: "zergling", 9: "baneling"},
+                {"marine": (5, 5)},
+                None,
+            )
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(result["checks"][HORIZON]["lost"], 2)
+        self.assertIn(HORIZON, result["frames"])
+
     def test_capture_includes_shield(self):
         obs = SimpleNamespace(raw_data=SimpleNamespace(units=lines()[0]))
         self.assertEqual(capture(obs, {1}), {1: [60, 0, 0, 0, None]})
 
     def test_guard_runs_in_reverse_order_and_rejects_divergence(self):
         args = SimpleNamespace(
-            variants=False, guards=None, adaptive=False, compare_types=False
+            variants=False,
+            guards=None,
+            adaptive=False,
+            compare_types=False,
+            intercept_banelings=False,
         )
         r = {
             "prefix": "a",

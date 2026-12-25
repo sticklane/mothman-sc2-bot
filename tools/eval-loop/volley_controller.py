@@ -31,6 +31,7 @@ def translate(commands, tags):
 class Guards:
     def __init__(self, binary, folder, ranged_volley):
         self.ranged_volley = ranged_volley
+        self.intercept_banelings = False
         self.binary = binary
         self.folder = folder
         self.proc = None
@@ -56,18 +57,21 @@ class Guards:
         (self.folder / f"{tick}.pb").write_bytes(response.SerializeToString())
         print(
             json.dumps(
-                {"tick": tick, "tags": tags, "ranged_volley": self.ranged_volley}
+                {
+                    "tick": tick,
+                    "tags": tags,
+                    "ranged_volley": self.ranged_volley,
+                    "intercept_banelings": self.intercept_banelings,
+                }
             ),
             file=self.proc.stdin,
             flush=True,
         )
         commands = json.loads(self.proc.stdout.readline())
-        if self.ranged_volley:
-            if (
-                not isinstance(commands, dict)
-                or commands.get("ranged_volley") is not True
-            ):
-                raise RuntimeError("guard binary did not confirm ranged volley policy")
+        if self.ranged_volley or self.intercept_banelings:
+            flag = "ranged_volley" if self.ranged_volley else "intercept_banelings"
+            if not isinstance(commands, dict) or commands.get(flag) is not True:
+                raise RuntimeError(f"guard binary did not confirm {flag} policy")
             commands = commands["commands"]
         if commands:
             send(rpc, translate(commands, tags))
