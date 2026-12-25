@@ -174,9 +174,21 @@ decisions. Historical Racket experiments are outside the active queue.
    is rejected. Site rejection memory and recovery from Contaminate
    already shipped. See `sequence-2001`, `flow-1755`, `ratio-2010`
    and `receipts-0531`.
+   In `hatch-1735` the new site choice restored mining in all six
+   persistent blocks. In third-base seed 7233542 a lone Roach and a
+   teammate 20.4 map units away got the same Move at loop 6916. The
+   lead died at 7021. Keep the reroute fixed and test whether the group
+   can assemble before contact with moving defenders. Compare with
+   7233544 at 7456 where the lead had nearby support. See `stage.txt`.
 
 ## Decisions already made
 
+* Use the Rust town hall refusal rule from `2050f8872306`. The first
+  changed order in each persistent block selected a different site.
+  The other ten pairs kept their orders. All four third-base wins took
+  longer. One extended natural block went from a defeat to the time
+  limit. Worker path errors alone leave the site available. See
+  `hatch-1735` and the [drill commands](SITUATION-TRAINING.md#blocked-third-base).
 * Keep human-like release limits. Cameras and reserved production are free. Current upload
   windows showed 260 orders in a minute in seven of 37 Rust player-games.
   Low APM alone does not establish a blocked command. See `line-1303/apm/sc2.md`.
@@ -214,7 +226,7 @@ decisions. Historical Racket experiments are outside the active queue.
 | Openings | Accepted order, producer and observed birth of the first defender in 68 disrupted starts | Compare readiness at the threatened site with enemy arrival. |
 | Continuous drills | Three scheduled Rust openings per profile and six matched Protoss and Zerg entry drills | Extend entry drills to Terran and stress the command limits. |
 | Resilience | Recovery, production gaps, income, unit types, health, cost and combat on matched starts | Check which changes in composition matter in the next fight. |
-| Proofs | AnTT checked conditional first combat progress and all 16 withdrawal decisions | Link model transitions to the Rust traces and test completion under renewed disruption. |
+| Proofs | AnTT checked conditional first combat progress, 16 withdrawal decisions and 16 placement decisions | Link model transitions to the Rust traces and test completion under renewed disruption. |
 | Learning | Pro prediction, offline outcomes and player-observed defense history by destination | Compare candidate routes on unseen formations, including a choice to wait. |
 | Promotion | Archive checks in both seats and a required matched opening report covering each Rust profile | Review the first changed order and its consequences. Coverage alone cannot decide promotion. |
 

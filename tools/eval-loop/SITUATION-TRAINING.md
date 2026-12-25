@@ -6158,11 +6158,44 @@ losses, rejected actions and the actual game outcome before promoting a change.
 ## Blocked third base
 
 AI Arena game 5232825 had repeated Hatchery attempts on one site.
-The replay leaves the obstacle unknown. Test a hidden Creep Tumor in four
-ZvZ openings on Incorporeal. The local siege executable places the blocker.
-Only the trial uses delayed placement refusals to avoid overlapping sites.
-The planner never gets the debug wave coordinates. Ladder play keeps exact
-site feedback from immediate refusals.
+The replay leaves the obstacle unknown. In Rust, a delayed placement
+refusal must identify one pending town hall order. Avoid its center for
+ten game seconds. Exclude overlapping footprints only if the fresh query
+still calls that center legal. A visible blocker may leave room to shift
+along the same mineral line. A worker failing to reach the site does not
+prove that the site is blocked. Inspect the worker and target in failed_sites.
+
+Compare two frozen Rust siege builds. Use BEFORE and AFTER for their
+paths, ARENA for the local arena root and OUT for a new checks directory.
+Only the drill runner sees the injection locations. For the quickest test
+use the Acropolis rush with a hidden obstacle and its visible Depot control.
+
+```sh
+python3 -B tools/eval-loop/expansion_refusals.py "$OUT/quick" \
+  --run "$ARENA" "$BEFORE" "$AFTER" --case rush-hidden --case rush-depot
+python3 -B tools/eval-loop/expansion_refusals.py "$OUT" \
+  --run "$ARENA" "$BEFORE" "$AFTER" > "$OUT/pairs.json"
+python3 -B tools/eval-loop/expansion_refusals.py "$OUT" --finish \
+  --run "$ARENA" "$BEFORE" "$AFTER" > "$OUT/finish.json"
+```
+
+Omit --run and its three arguments to rescore. The 16 pairs include three
+races, cancellation under pressure, a second obstruction during recovery
+and four Incorporeal third bases. The longer --finish pairs repeat the
+two persistent natural blocks. Count them separately. Check the first
+changed command against the original bank and units. Compare army,
+supply and workers including hidden workers at the last common checkpoint.
+first_staffed requires local workers on two or three distinct mineral
+lines at once. Compare estimated trades through the earlier finish and
+inspect both final results, finish times and full-game refusals. A faster
+expansion can weaken the next attack.
+
+### Historical single-build experiment
+
+Use the following comparison only with the archived siege executable
+from before 2050f8872306. Current Rust builds handle delayed town hall
+feedback in both arms. The old experimental flag now broadens that
+feedback to other buildings.
 
 Run from the repository with ARENA set to the local arena root, SIEGE
 pointing to a frozen musl siege executable, OUT a new directory under the
