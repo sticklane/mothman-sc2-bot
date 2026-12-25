@@ -11,6 +11,7 @@ fn combat_flag(flag: &str) -> Option<Directive> {
         "--pursue-worker" => Some(Directive::PursueWorker),
         "--yield-ground" => Some(Directive::Yield),
         "--break-chase" => Some(Directive::BreakChase),
+        "--blink-assault" => Some(Directive::BlinkAssault),
         "--ranged-volley" => Some(Directive::RangedVolley),
         _ => None,
     }
@@ -74,6 +75,10 @@ impl Launch {
             ("wait_for_support", self.wait_for_support),
             ("shadow_models", self.shadow_models),
             ("reinforce_models", self.reinforce_models),
+            (
+                "blink_assault",
+                self.directive == Some(Directive::BlinkAssault),
+            ),
             ("break_chase", self.directive == Some(Directive::BreakChase)),
             (
                 "ranged_volley",
@@ -217,7 +222,9 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             route_recovery: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
-            directive: if opts.split_fire {
+            directive: if opts.blink_assault {
+                Some(Directive::BlinkAssault)
+            } else if opts.split_fire {
                 Some(Directive::SplitFire)
             } else {
                 opts.intercept.then_some(Directive::Intercept)
@@ -328,7 +335,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--route-recovery] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--route-recovery] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley | --blink-assault]"
                 .into(),
         );
     };
@@ -720,6 +727,10 @@ mod tests {
         assert_eq!(trial.directive, Some(Directive::RangedVolley));
         trial.annotate(&mut report);
         assert_eq!(report["ranged_volley"], true);
+        let blink = options(&format!("{base} --blink-assault"));
+        assert_eq!(blink.directive, Some(Directive::BlinkAssault));
+        blink.annotate(&mut report);
+        assert_eq!(report["blink_assault"], true);
         assert_eq!(report["route_recovery"], true);
         for other in [
             "--counterattack",
@@ -729,6 +740,7 @@ mod tests {
             "--yield-ground",
             "--break-chase",
             "--ranged-volley",
+            "--blink-assault",
         ] {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());

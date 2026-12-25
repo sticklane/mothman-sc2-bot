@@ -94,6 +94,19 @@ In the drill output, compare the bot's orders with `direct_probability` and the 
 
 When the bot disagrees with pros, start a paired drill with the same positions. Verify the first changed input, then compare shots, survival and trade value across several starts. Keep the model advisory until an intervention improves play.
 
+### What did the bot do after Blink?
+
+Use the same Rust matchplay binary for both challengers. Add `--blink-assault` only to the experimental challenger. This opt-in directive uses existing Blink research. It does not change the build order. Use the four-loop duel and capture settings above and run the same map, side and seed. The canonical b06 fight tests three deployed tanks behind Marines. Use b08 as a control with Liberators. Also vary the depth of the screen and the number of guns.
+
+The experiment requires a group under tank fire that could kill a visible gun in one predicted volley after Blink. The landing estimate clips movement to eight tiles and checks player visibility, pathing and known hazards. Blockers can displace the actual landing. Only acknowledged casters prefer tanks on later frames, and only while one is in range. Check accepted tags, actual displacement and subsequent shots in the recording.
+
+```bash
+python3 -B tools/eval-loop/focus_drills.py "$out/focus" "$motion" "$out/after-blink.json" \
+  --after-order blink --duels "$runs"/*/*/*/arena.json
+```
+
+This separate sample starts at the first observation after each accepted Blink and follows just its recipients. The same option accepts move, hold, attack or target. Keep the ordinary score for comparison. A four-second window starting before the cast may see only the cast. Check that the start roster comes from the release observation. The fight snapshot may arrive after a casualty. For older recordings with an incomplete snapshot, the scorer recovers tags only if the launch force can be identified uniquely by its unit counts. Always disclose missing windows, repeat starts and group orders. Use the recipient and player loop scores together. The probability concerns a direct attack, independent of the target's identity.
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.

@@ -773,3 +773,111 @@ fn repeated_attempts_can_identify_a_site_without_revoking_a_new_command() {
         assert_eq!(rt.last_primary(1).unwrap().tick, 12);
     }
 }
+
+#[test]
+fn coordinated_blink_checks_the_landing_and_remembers_only_accepted_casts() {
+    use crate::world::{Unit, UnitType, Weapon};
+    // A 16 by 4 byte visibility image from player one.
+    let mut image = vec![8, 8, 18, 4, 8, 16, 16, 4, 26, 64];
+    image.extend([2; 64]);
+    for field in [1, 3, 5, 3, 10] {
+        image.splice(0..0, [field << 3 | 2, image.len() as u8]);
+    }
+    let mut w = world(4);
+    w.visibility_map = World::decode(&image, 1).unwrap().visibility_map;
+    let mut data = UnitData::default();
+    data.units.insert(
+        74,
+        UnitType {
+            ground_range: 6.,
+            movement_speed: 4.,
+            weapons: vec![Weapon {
+                range: 6.,
+                damage: 15.,
+                target_type: 1,
+                attacks: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    data.units.insert(
+        32,
+        UnitType {
+            ground_range: 13.,
+            ..Default::default()
+        },
+    );
+    for u in w.allies.values_mut() {
+        u.kind = 74;
+        u.x = 2.;
+        u.y = u.tag as f32;
+        u.radius = 0.5;
+    }
+    w.enemies.insert(
+        3,
+        Unit {
+            tag: 3,
+            kind: 32,
+            x: 13.,
+            y: 2.,
+            health: 30.,
+            radius: 0.5,
+            ..Default::default()
+        },
+    );
+    let mut rt = runtime();
+    let run = |rt: &mut Runtime, w: &World, mode: defense::Directive, result: u8| {
+        let batch = rt
+            .step_with_directives(
+                FrameInput {
+                    world: w,
+                    data: &data,
+                    map: &map(),
+                    groups: &[Group {
+                        id: 1,
+                        value: 1,
+                        tags: vec![1, 2],
+                    }],
+                    external: &[],
+                    camera: None,
+                    request_id: w.tick,
+                },
+                &[(1, mode)],
+            )
+            .unwrap();
+        let mut blink = Vec::new();
+        if !batch.actions().is_empty() {
+            for action in batch.actions() {
+                if let Action::UnitCommand {
+                    ability: 3687,
+                    tags,
+                    ..
+                } = action
+                {
+                    blink.extend_from_slice(tags);
+                }
+            }
+            let mut ack = vec![0x5a, (batch.actions().len() * 2) as u8];
+            ack.extend(batch.actions().iter().flat_map(|_| [8, result]));
+            ack.extend([0x88, 6, w.tick as u8]);
+            rt.acknowledge(&ack).unwrap();
+        }
+        blink
+    };
+    let trial = defense::Directive::BlinkAssault;
+    assert!(run(&mut rt, &w, trial, 1).is_empty());
+    w.upgrades.push(87);
+    w.tick = 8;
+    assert!(run(&mut rt, &w, defense::Directive::Hold, 1).is_empty());
+    w.tick = 12;
+    w.enemies.get_mut(&3).unwrap().health = 31.;
+    assert!(run(&mut rt, &w, trial, 1).is_empty());
+    w.enemies.get_mut(&3).unwrap().health = 30.;
+    w.tick = 16;
+    assert_eq!(run(&mut rt, &w, trial, 3), [1, 2]);
+    w.tick = 20;
+    assert_eq!(run(&mut rt, &w, trial, 1), [1, 2]);
+    w.tick = 24;
+    assert!(run(&mut rt, &w, trial, 1).is_empty());
+}

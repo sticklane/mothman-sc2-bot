@@ -9145,6 +9145,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "arena_cy": round(float(dstate["arena_cy"]), 2),
                             "p1_spec": p1_lbl,
                             "p2_spec": p2_lbl,
+                            "p1_start_tags": dstate.get("p1_start_tags", []),
                             "p1_start_cnt": dstate["p1_start_cnt"],
                             "p1_hp_override_tags": dstate["p1_hp_override_tags"],
                             "p2_start_cnt": dstate["p2_start_cnt"],
@@ -10862,6 +10863,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if setup:
                                                 setup.playable.set()
                                             dstate["p2_start_cnt"] = p2_tot_c
+                                            dstate["p1_start_tags"] = sorted(u.tag for u in p1u)
                                             dstate["p1_start_types"] = units_type_counts(p1u)
                                             if scen.source == "pro-tracker":
                                                 dstate["contact_types"] = {UNIT_IDS[n]: n for n, *_ in scen.p2_units}

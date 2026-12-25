@@ -286,7 +286,21 @@ def before_next_input(frames, commands, tick, tag, step, target=None):
     return {"result": "no reset", "loops": 48}
 
 
-def sample(path, model, step, *, focus=False):
+def sample_windows(actions, start, end, step, after_order):
+    """At release and regular intervals, or just after an accepted input."""
+    if after_order is None:
+        stride = ((90 + step - 1) // step) * step
+        for tick in range(start, end - 89, stride):
+            yield tick, None
+        return
+    selected = defaultdict(set)
+    for tick, _, tags, order, _, _ in actions:
+        if order == after_order and start <= tick and tick + step + 90 <= end:
+            selected[tick + step].update(tags)
+    yield from sorted(selected.items())
+
+
+def sample(path, model, step, *, focus=False, after_order=None):
     from s2clientprotocol import sc2api_pb2 as sc
 
     wire, frames, _ = load_capture(path, step)
@@ -328,9 +342,10 @@ def sample(path, model, step, *, focus=False):
         prior_log = prior_inputs(actions, 1)
     orders = by_unit(actions)
     inputs = attack_log(row["p1_command_log"])
-    stride = ((90 + step - 1) // step) * step
     rows = []
-    for tick in range(row["start_loop"], row["end_loop"] - 89, stride):
+    for tick, selected in sample_windows(
+        actions, row["start_loop"], row["end_loop"], step, after_order
+    ):
         observed = visible(tick)
         if focus:
             local_units = {
@@ -350,6 +365,8 @@ def sample(path, model, step, *, focus=False):
             if names[v.unit_type] in MOBILE
         ]
         for tag, actor in frames[tick].items():
+            if selected is not None and tag not in selected:
+                continue
             name = names[actor.unit_type]
             if name not in MOBILE:
                 continue

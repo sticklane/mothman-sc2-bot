@@ -92,6 +92,7 @@ impl std::error::Error for RuntimeError {
 }
 
 pub struct Runtime {
+    blink: defense::blink::Casts,
     exposure: defense::exposure::Warning,
     recall: recall::Transit,
     targeting: targeting::Restrictions,
@@ -119,6 +120,7 @@ struct Pending {
 impl Runtime {
     pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
         Ok(Self {
+            blink: Default::default(),
             exposure: Default::default(),
             recall: recall::Transit::default(),
             targeting: Default::default(),
@@ -202,6 +204,7 @@ impl Runtime {
         let dead: HashSet<_> = world.dead_units.iter().copied().collect();
         self.recall.observe(world, data);
         self.targeting.observe(world);
+        self.blink.expire(world.tick);
         let controlled: HashSet<_> = world
             .allies
             .iter()
@@ -216,14 +219,8 @@ impl Runtime {
             .map(|(&tag, _)| tag)
             .collect();
         let mut prefiltered = Vec::new();
-        let mut candidates = proposals::<TRACE>(
-            &input,
-            &self.queued,
-            &self.targeting,
-            directives,
-            &controlled,
-            &mut prefiltered,
-        )?;
+        let mut candidates =
+            proposals::<TRACE>(&input, self, directives, &controlled, &mut prefiltered)?;
         self.exposure.update(world);
         consequences::apply::<TRACE>(
             &input,
@@ -370,6 +367,7 @@ impl Runtime {
                 };
                 self.targeting.record(primary, *result);
                 if decision.replaces(result.accepted()) {
+                    self.blink.accepted(primary.ability, primary.tick, &tags);
                     self.recall.accepted(primary);
                     for tag in tags {
                         self.queued.remove(&tag);
@@ -447,8 +445,7 @@ impl Runtime {
 
 fn proposals<const TRACE: bool>(
     input: &FrameInput<'_>,
-    queued: &HashSet<u64>,
-    targeting: &targeting::Restrictions,
+    runtime: &Runtime,
     directives: &[(u32, defense::Directive)],
     controlled: &HashSet<u64>,
     prefiltered: &mut Vec<CommandTrace>,
@@ -489,7 +486,8 @@ fn proposals<const TRACE: bool>(
         candidates.extend(
             defense::plan_orders(
                 &frame,
-                Some(queued),
+                Some(&runtime.queued),
+                Some(&runtime.blink),
                 data,
                 map,
                 &tags,
@@ -520,6 +518,7 @@ fn proposals<const TRACE: bool>(
     }
     // Group proposals already have valid owners. Recheck them alongside
     // external orders only while a target restriction is active.
+    let targeting = &runtime.targeting;
     let recheck = if targeting.is_empty() {
         Vec::new()
     } else {

@@ -36,10 +36,10 @@ def duel_cases(game, excluded):
         )
 
 
-def duels(paths, excluded):
+def duels(paths, excluded, after_order=None):
     for path in paths:
         # Only context, motion and orders are needed from the duel scorer.
-        game = sample(path, ({}, {}), 4, focus=True)
+        game = sample(path, ({}, {}), 4, focus=True, after_order=after_order)
         (run,) = json.loads(path.read_bytes())["scenarios"]
         meta = {k: game[k] for k in ("bot", "replay", "scenario", "matchup")}
         meta.update(
@@ -127,6 +127,9 @@ def main():
     parser.add_argument("folder", type=Path)
     parser.add_argument("motion", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--after-order", choices=("blink", "move", "hold", "attack", "target")
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--duels", type=Path, nargs="+")
     group.add_argument(
@@ -137,12 +140,22 @@ def main():
         metavar=("BEFORE", "AFTER"),
     )
     args = parser.parse_args()
+    if args.after_order and not args.duels:
+        parser.error("--after-order requires --duels")
     validation = sha256(args.folder / "validation.json")
     models, motion = frozen(args.folder, args.motion)
     excluded = Counter()
-    games = duels(args.duels, excluded) if args.duels else paired(args.blocked_pair)
+    games = (
+        duels(args.duels, excluded, args.after_order)
+        if args.duels
+        else paired(args.blocked_pair)
+    )
     report = evaluate(games, models, motion)
-    report.update(validation_sha256=validation, duel_exclusions=excluded)
+    report.update(
+        validation_sha256=validation,
+        duel_exclusions=excluded,
+        after_order=args.after_order,
+    )
     save(args.output, json.dumps(report, indent=2))
     print(
         "scored",

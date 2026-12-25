@@ -14,6 +14,7 @@ mod skirmish;
 mod spacing;
 mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
+pub(crate) mod blink;
 mod bonus_fire;
 mod split_fire;
 mod stim;
@@ -59,6 +60,7 @@ pub enum Directive {
     Reinforce,
     SplitFire,
     RangedVolley,
+    BlinkAssault,
     BonusFire,
     IdleAttackMove,
     CoveredWithdrawal,
@@ -137,19 +139,20 @@ pub fn plan_frame(
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
-    plan_orders(frame, None, data, map, tags, directive)
+    plan_orders(frame, None, None, data, map, tags, directive)
 }
 
 pub(crate) fn plan_orders(
     frame: &FramePerception<'_>,
     queued: Option<&std::collections::HashSet<u64>>,
+    casts: Option<&blink::Casts>,
     data: &UnitData,
     map: &MapInfo,
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
-    // This local trial changes target assignment only. Keep the usual Hold
-    // movement and queue handling so the comparison isolates that decision.
+    // A stateless observation cannot establish Blink availability.
+    let dive = casts.filter(|_| directive == Directive::BlinkAssault);
     let cap_ranged = directive == Directive::RangedVolley;
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
@@ -158,7 +161,13 @@ pub(crate) fn plan_orders(
         directive,
         Directive::CoveredWithdrawal | Directive::ExposedVolley { withdraw: true }
     );
-    let directive = if cap_ranged || bonus_fire || idle_attack_move || withdraw || exposed_volley {
+    let directive = if directive == Directive::BlinkAssault
+        || cap_ranged
+        || bonus_fire
+        || idle_attack_move
+        || withdraw
+        || exposed_volley
+    {
         Directive::Hold
     } else {
         directive
@@ -190,7 +199,14 @@ pub(crate) fn plan_orders(
     }
     let enemies: Vec<_> = contacts.into_values().collect();
 
-    for tag in tags.iter().copied().collect::<BTreeSet<_>>() {
+    let mut remaining: BTreeSet<_> = tags.iter().copied().collect();
+    if let Some(cast) = dive.and_then(|b| b.approach(frame, data, map, tags, &enemies, &hazards)) {
+        for tag in &cast.tags {
+            remaining.remove(tag);
+        }
+        proposals.push(cast);
+    }
+    for tag in remaining {
         let Some(unit) = world.allies.get(&tag) else {
             continue;
         };
@@ -329,7 +345,9 @@ pub(crate) fn plan_orders(
             }
         }
     }
-    let preferred = if bonus_fire && !siege {
+    let preferred = if let Some(casts) = dive {
+        casts.targets(&shooters, &enemies)
+    } else if bonus_fire && !siege {
         bonus_fire::assignments(data, &shooters, &enemies)
     } else {
         Default::default()
@@ -1672,6 +1690,7 @@ mod assault_tests {
             plan_orders(
                 &FramePerception::new(w),
                 Some(queue),
+                None,
                 &data,
                 &map,
                 &[1, 2, 3],
@@ -2162,6 +2181,7 @@ mod assault_tests {
             plan_orders(
                 &FramePerception::new(w),
                 Some(&tags),
+                None,
                 &d,
                 &terrain(true),
                 &[1],

@@ -29,6 +29,7 @@ pub struct Options {
     pub pair_supply: bool,
     pub pair_budget: bool,
     pub split_fire: bool,
+    pub blink_assault: bool,
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
@@ -88,7 +89,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             | "--twelve-pool" | "--batch-waves" | "--guard-expansion" | "--early-pair"
             | "--boost-pair" | "--guard-step" | "--split-fire" | "--pair-budget"
             | "--pair-supply" | "--escort-battery" | "--pylon-only" | "--natural-battery"
-            | "--auto-opening" | "--intercept" => {}
+            | "--auto-opening" | "--intercept" | "--blink-assault" => {}
             _ => return Err(format!("unknown ladder argument {flag}")),
         }
     }
@@ -145,6 +146,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let guard_step = seen.contains("--guard-step");
     let natural_battery = seen.contains("--natural-battery");
     let split_fire = seen.contains("--split-fire");
+    let blink_assault = seen.contains("--blink-assault");
+    if blink_assault && (split_fire || seen.contains("--intercept")) {
+        return Err("choose one combat directive".into());
+    }
     let pair_budget = seen.contains("--pair-budget");
     let pair_supply = seen.contains("--pair-supply");
     let escort_battery = seen.contains("--escort-battery");
@@ -224,6 +229,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         pair_supply,
         pair_budget,
         split_fire,
+        blink_assault,
         pylon_only,
         twelve_pool,
         batch_waves,

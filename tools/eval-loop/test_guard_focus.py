@@ -3,10 +3,29 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from guard_focus import attacks, compare, replay_orders
+from guard_focus import attacks, compare, replay_orders, starting_roster
 
 
 class GuardFocusTest(unittest.TestCase):
+    def test_casualty_before_snapshot(self):
+        row = {
+            "fight_snapshots": {"start": {"p1": [{"tag": 1}], "loop": 108}},
+            "start_loop": 104,
+            "p1_start_cnt": 2,
+            "p1_start_types": {"stalker": 2},
+        }
+        names = {74: "Stalker", 59: "Nexus"}
+        actors = [
+            SimpleNamespace(tag=i, unit_type=kind, alliance=side)
+            for i, kind, side in [(1, 74, 1), (2, 74, 1), (3, 74, 4), (4, 59, 1)]
+        ]
+        self.assertEqual(starting_roster(row, actors, names), {1, 2})
+        actors.append(SimpleNamespace(tag=5, unit_type=74, alliance=1))
+        with self.assertRaisesRegex(ValueError, "missing starting"):
+            starting_roster(row, actors, names)
+        row["p1_start_tags"] = [1, 2]
+        self.assertEqual(starting_roster(row, actors, names), {1, 2})
+
     def test_actor_target_tick(self):
         commands = [
             (10, 23, 1, [1, 2, 3], 9),

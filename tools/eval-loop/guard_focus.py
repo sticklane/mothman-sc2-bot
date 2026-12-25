@@ -22,6 +22,38 @@ def attacks(commands, roster):
     }
 
 
+def starting_roster(row, units, names):
+    """The first post-override snapshot may already be missing casualties."""
+    from drill_comparison import unit
+
+    start = row["fight_snapshots"]["start"]
+    snapshot = {u["tag"] for u in start["p1"]}
+    roster = set(row.get("p1_start_tags", snapshot))
+    count = row["p1_start_cnt"]
+    if (
+        "p1_start_tags" not in row
+        and len(snapshot) < count
+        and start["loop"] > row["start_loop"]
+    ):
+        # For older captures only, require a unique release roster with
+        # precisely the recorded type counts. Never guess among extra actors.
+        expected = Counter()
+        for name, n in row["p1_start_types"].items():
+            expected[unit(name)] += n
+        candidates = {
+            u.tag: unit(names[u.unit_type])
+            for u in units
+            if u.alliance == 1
+            and u.unit_type in names
+            and unit(names[u.unit_type]) in expected
+        }
+        if snapshot <= candidates.keys() and Counter(candidates.values()) == expected:
+            roster = set(candidates)
+    if not roster or len(roster) != count:
+        raise ValueError("missing starting group")
+    return roster
+
+
 def load_capture(path, step):
     from s2clientprotocol import sc2api_pb2 as sc
 
@@ -45,14 +77,14 @@ def load_capture(path, step):
     kinds = {u.unit_id for u in catalog.units}
     if not kinds:
         raise ValueError("missing unit data, recapture the duel")
-    roster = {u["tag"] for u in row["fight_snapshots"]["start"]["p1"]}
-    if not roster or len(roster) != row["p1_start_cnt"]:
-        raise ValueError("missing starting group")
+    names = {u.unit_id: u.name for u in catalog.units}
     frames = {}
     for tick in game["ticks"]:
         if tick < game["start"]:
             continue
         units = observation(game, tick).observation.raw_data.units
+        if tick == game["start"]:
+            roster = starting_roster(row, units, names)
         group = {u.tag: u for u in units if u.alliance == 1 and u.tag in roster}
         if tick == game["start"] and group.keys() != roster:
             raise ValueError("starting tags differ from player observation")

@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from duel_advisor import before_next_input, classified
+from duel_advisor import before_next_input, classified, sample_windows
 from focus_advisor import assessments, compare, features, fit, frozen, predict, samples
 from focus_drills import evaluate
 from focus_features import history, past_orders
@@ -53,6 +53,22 @@ class FocusTest(unittest.TestCase):
         self.assertEqual(past_orders(h[1], 103)[:2], ("target", 2))
         self.assertEqual(past_orders(h[1], 104)[0], "move")
         self.assertEqual(past_orders(h[2], 436)[0], "unknown")
+
+    def test_only_actors_selected_before_the_observation(self):
+        log = [
+            [4, 3687, 1, [1, 2], [9, 0]],
+            [4, 1442, 1, [2, 3], [8, 0]],
+            [8, 3687, 3, [5], [5, 0]],
+            [12, 23, 1, [6], [4, 0]],
+            [16, 3687, 1, [1], [3, 0]],
+        ]
+        actions = list(classified(log, lambda tick: {}))
+        self.assertEqual(
+            list(sample_windows(actions, 4, 104, 4, "blink")), [(8, {1, 2, 3})]
+        )
+        self.assertEqual(
+            list(sample_windows(actions, 4, 188, 4, None)), [(4, None), (96, None)]
+        )
 
     def test_grouping(self):
         a = situation()[0]
