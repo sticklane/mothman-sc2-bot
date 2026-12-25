@@ -358,19 +358,14 @@ impl MineralSupport {
         } else {
             Vec::new()
         };
-        let worker_group = self.line_only
-            && world
-                .enemies
-                .values()
-                .filter(|u| crate::perception::worker(u))
-                .nth(1)
-                .is_some();
+        let worker_contact =
+            self.line_only && world.enemies.values().any(crate::perception::worker);
         if self.line_only
             && self.assignments.is_empty()
             && self.escaping.is_empty()
             && sites.is_empty()
             && !world.enemies.values().any(melee)
-            && !worker_group
+            && !worker_contact
         {
             return out;
         }
@@ -399,8 +394,8 @@ impl MineralSupport {
             })
             .collect();
         miners.sort_by_key(|u| u.tag);
-        if worker_group {
-            out.extend(self.worker_defense(world, data, &miners, &mut claimed, &hazards));
+        if worker_contact {
+            out.extend(self.worker_defense(world, data, &miners, &mut claimed, &hazards, pressure));
         }
         let near_line = |enemy: &Unit| {
             miners.iter().any(|w| {

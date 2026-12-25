@@ -163,6 +163,7 @@ fn is_front_defender(kind: u32) -> bool {
             | 79 // Carrier
             | 60 // Pylon
             | 19 | 21 | 24 | 27 | 28 | 38 // Terran building screens
+            | 45 | 104 // Worker harassing miners
             | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
             | 1910 // Shield Battery
@@ -252,12 +253,18 @@ impl Raid {
             return Err("invalid raid anchors");
         }
         let guest = |kind| self.spawn_waves().iter().any(|w| !w.ally && w.kind == kind);
+        let worker_raid = self.advance
+            && self
+                .spawn_waves()
+                .iter()
+                .filter(|w| !w.ally)
+                .all(|w| matches!(w.kind, 45 | 84 | 104));
         if (guest(86) || guest(126))
             && (race != "Zerg" || self.front.is_none() || self.advance || self.kite || self.focus)
         {
             return Err("Hatcheries and Queens require a passive Zerg front");
         }
-        if (!self.warp.is_empty() || guest(63) || guest(84))
+        if (!self.warp.is_empty() || guest(63) || (guest(84) && !worker_raid))
             && (self.front.is_none()
                 || race != "Zerg"
                 || self.advance
@@ -285,7 +292,9 @@ impl Raid {
                 || front
                     .iter()
                     .any(|w| !w.ally && w.kind == ORACLE && w.tick.saturating_add(8) >= limit)
-                || (self.focus && (!air_raid || front.iter().any(|w| !w.ally && w.kind != ORACLE)))
+                || (self.focus
+                    && !worker_raid
+                    && (!air_raid || front.iter().any(|w| !w.ally && w.kind != ORACLE)))
                 || (self.advance
                     && (!front.iter().any(|w| !w.ally)
                         || front.iter().any(|w| {
@@ -409,7 +418,7 @@ impl Raid {
     // Keep a visible worker selected until it dies or leaves vision.
     // This is the local opponent's choice, independent of the host bot.
     fn worker_target(actor: &Unit, world: &World) -> Option<Target> {
-        if !beam_active(actor) {
+        if !worker(actor) && !beam_active(actor) {
             return None;
         }
         let current = actor.orders.first().map(|o| o.target);
@@ -454,7 +463,7 @@ impl Raid {
                 .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.tag.cmp(&b.tag)))
                 .map(|u| Target::Unit(u.tag));
         }
-        if self.focus && actor.kind != ORACLE {
+        if self.focus && actor.kind != ORACLE && !worker(actor) {
             let target = world
                 .enemies
                 .values()
@@ -604,7 +613,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Stats::default()
     };
     let mut seen = BTreeSet::new();
-    let mut initial_hall = None;
+    let mut initial_units = BTreeSet::new();
     let mut dead = BTreeSet::new();
     let mut ordered = BTreeMap::new();
     let mut toggled = BTreeSet::new();
@@ -636,7 +645,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if world.tick == 0 {
             raid.validate_map(&map, &world)?;
-            initial_hall = world.allies.values().find(|u| u.kind == 86).map(|u| u.tag);
+            initial_units.extend(world.allies.keys().copied());
         }
         if !front {
             if world.tick == 0 {
@@ -668,7 +677,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .values()
             .filter(|unit| {
                 if front {
-                    Some(unit.tag) != initial_hall
+                    !initial_units.contains(&unit.tag)
                         && is_front_defender(unit.kind)
                         && (raid.warp.is_empty() || unit.kind != 66)
                 } else {
@@ -872,7 +881,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 stats.beam_confirmed.insert(actor.tag, world.tick);
             }
-            let next = if raid.focus && actor.kind == ORACLE && ordered.contains_key(&actor.tag) {
+            let next = if raid.focus
+                && (actor.kind == ORACLE || worker(actor))
+                && ordered.contains_key(&actor.tag)
+            {
                 Raid::worker_target(actor, &world)
             } else {
                 raid.target(actor, &world, reaper_range.unwrap_or_default())
@@ -881,9 +893,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             };
             // A base assault needs one acknowledged order per attacker.
-            // Auto-acquisition can precede its first observation.
+            // A focused worker raid also records an explicit selected target.
+            // Auto-acquisition can precede that first order.
             if ordered.get(&actor.tag) == Some(&target)
                 || (!raid.attack_base
+                    && !(raid.focus && worker(actor))
                     && matches!(target, Target::Unit(tag) if actor.orders.first().is_some_and(|order| order.target == tag)))
             {
                 continue;
@@ -976,6 +990,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advancing_probe_is_not_a_cannon_construction_drill() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home": [20, 20], "natural": [30, 30], "waves": [],
+            "focus": true, "advance": true,
+            "front": [{"kind": 84, "ally": false, "count": 1, "dx": 5, "dy": 4, "tick": 8}]
+        }))
+        .unwrap();
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.advance = false;
+        raid.focus = false;
+        assert_eq!(
+            raid.validate(100, "Zerg"),
+            Err("invalid Cannon construction drill")
+        );
+    }
 
     #[test]
     fn second_hall_and_queens_require_a_passive_zerg_front() {

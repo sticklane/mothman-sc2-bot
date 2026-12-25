@@ -1,5 +1,5 @@
-//! Defend a mineral line against a group of enemy workers. Attack a
-//! position so the group can hit a different raider when the first kites.
+//! Defend a mineral line against enemy workers. Attack a position so
+//! nearby defenders can switch targets when a raider kites.
 use super::*;
 use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, ground_reach, town_hall, worker};
 
@@ -11,6 +11,7 @@ impl MineralSupport {
         miners: &[&Unit],
         claimed: &mut BTreeSet<u64>,
         hazards: &[Hazard],
+        pressure: &Pressure,
     ) -> Vec<Proposal> {
         let mut out = Vec::new();
         let mut halls: Vec<_> = world
@@ -27,7 +28,7 @@ impl MineralSupport {
                 .filter(|u| near(u) && ground_reach(world, data, u).is_some())
                 .collect();
             // Leave mixed forces to the normal combat and escape estimates.
-            if contacts.len() < 2
+            if contacts.is_empty()
                 || contacts
                     .iter()
                     .any(|u| !worker(u) || u.cloak == 1 || overlapping(u, hazards))
@@ -38,6 +39,17 @@ impl MineralSupport {
                 .iter()
                 .min_by(|a, b| by_distance(xy(hall), a, b))
                 .unwrap();
+            // A lone scout should not interrupt mining. Respond to damage only
+            // where that worker can reach the victim in this observation.
+            if contacts.len() == 1
+                && !miners.iter().any(|w| {
+                    near(w)
+                        && pressure.affects(&[w.tag])
+                        && in_reach(foe, &data.units[&foe.kind], w)
+                })
+            {
+                continue;
+            }
             let mut local: Vec<_> = miners
                 .iter()
                 .copied()
@@ -123,7 +135,7 @@ mod tests {
         }
     }
 
-    fn respond(world: &World) -> Vec<Proposal> {
+    fn respond_under_pressure(world: &World, pressure: &Pressure) -> Vec<Proposal> {
         let mut data = UnitData::default();
         for kind in [45, 84, 48] {
             data.units.insert(
@@ -134,7 +146,31 @@ mod tests {
                 },
             );
         }
-        MineralSupport::line_defense().plan(world, &data, &[], &Pressure::default())
+        MineralSupport::line_defense().plan(world, &data, &[], pressure)
+    }
+
+    fn respond(world: &World) -> Vec<Proposal> {
+        respond_under_pressure(world, &Pressure::default())
+    }
+
+    #[test]
+    fn lone_worker_requires_observed_damage_in_melee_reach() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        world.enemies.remove(&4);
+        world.allies.get_mut(&10).unwrap().x = 7.9;
+        let before = world.clone();
+        world.tick = 4;
+        assert!(respond(&world).is_empty());
+        world.allies.get_mut(&11).unwrap().health -= 5.;
+        assert!(respond_under_pressure(&world, &Pressure::between(&before, &world)).is_empty());
+        world.allies.get_mut(&10).unwrap().health -= 5.;
+        let pressure = Pressure::between(&before, &world);
+        let proposals = respond_under_pressure(&world, &pressure);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].tags, [10, 11]);
+        assert_eq!(proposals[0].order.ability, ATTACK);
+        assert_eq!(proposals[0].order.point, Some((8., 0.)));
     }
 
     #[test]

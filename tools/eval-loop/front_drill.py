@@ -81,6 +81,7 @@ def checked_front(
             kite=spec.get("kite", False),
             withdraw=spec.get("withdraw"),
             advance=spec.get("advance", False),
+            focus=spec.get("focus", False),
             attack_base=spec.get("attack_base", False),
         )
     game = replay(host)

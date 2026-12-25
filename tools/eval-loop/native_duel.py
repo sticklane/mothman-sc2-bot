@@ -318,22 +318,30 @@ def validate_front_evidence(
         )
     ):
         raise ValueError("missing Oracle beam confirmation")
+    worker_raid = bool(
+        advance and defenders and all(w["kind"] in (45, 84, 104) for w in defenders)
+    )
     targets = evidence.get("worker_targets", []) if isinstance(evidence, dict) else []
     if (
         not isinstance(targets, list)
         or bool(targets) != focus
-        or (focus and oracles != planned)
+        or (focus and not worker_raid and oracles != planned)
         or any(
             not isinstance(row, list)
             or len(row) != 3
             or any(type(n) is not int or n <= 0 for n in row)
             or row[0] % 4
-            or str(row[1]) not in beams
-            or row[0] <= beams[str(row[1])]
+            or (
+                not worker_raid
+                and (str(row[1]) not in beams or row[0] <= beams[str(row[1])])
+            )
+            or (worker_raid and row[0] <= min(w["tick"] for w in defenders) + 4)
             for row in targets
         )
     ):
         raise ValueError("missing or unexpected worker attack evidence")
+    if worker_raid and len({row[1] for row in targets}) > planned:
+        raise ValueError("unexpected worker raiders")
     moves = evidence.get("withdrawals", []) if isinstance(evidence, dict) else []
     if withdraw is not None:
         if (
@@ -661,7 +669,6 @@ def run_duel(
                 or type(spec.get("kite", False)) is not bool
                 or "zone" in spec
                 or type(spec.get("focus")) is not bool
-                or (spec["focus"] and not air_raid)
                 or spec.get("waves") != []
                 or not isinstance(front, list)
                 or not front
@@ -675,6 +682,18 @@ def run_duel(
                 )
                 or air_raid != any(w["kind"] == 495 and not w["ally"] for w in front)
                 or (air_raid and not spec.get("advance"))
+                or (
+                    spec["focus"]
+                    and not air_raid
+                    and (
+                        not spec.get("advance")
+                        or any(
+                            w["kind"] not in (45, 84, 104)
+                            for w in front
+                            if not w["ally"]
+                        )
+                    )
+                )
             ):
                 raise ValueError("invalid front drill specification")
         elif (
