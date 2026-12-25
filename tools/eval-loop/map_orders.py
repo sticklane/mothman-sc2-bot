@@ -510,7 +510,15 @@ def drill_inputs(path, run, *, observed):
     return data, actions
 
 
-def drill(path, *, with_motion=False, run=None, observed=False, spawn_only=False):
+def drill(
+    path,
+    *,
+    with_motion=False,
+    run=None,
+    observed=False,
+    spawn_only=False,
+    with_support=False,
+):
     m = run if run is not None else json.loads(path.read_bytes())
     data, actions = drill_inputs(path, m, observed=observed)
     return records(
@@ -521,6 +529,7 @@ def drill(path, *, with_motion=False, run=None, observed=False, spawn_only=False
         m["race"][0] + "v" + m["opponent"][0],
         with_motion=with_motion,
         spawn_only=spawn_only,
+        with_support=with_support,
     )
 
 

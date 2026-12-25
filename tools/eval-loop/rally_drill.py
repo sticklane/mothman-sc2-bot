@@ -90,6 +90,21 @@ def joined(defenders, support, frame):
     return near > 0 and 2 * near >= len(support)
 
 
+def pull_point(start, limit):
+    """Stay on the original path, rounding to a point SC2 can represent."""
+    distance = math.dist(start, MEET)
+    if limit is None:
+        return MEET
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError("invalid step limit")
+    if distance <= limit:
+        return MEET
+    return tuple(
+        round((x + (target - x) * limit / distance) * 256) / 256
+        for x, target in zip(start, MEET, strict=True)
+    )
+
+
 def trial(rpc, args, guard, policy, restart, *, pull=None):
     start(rpc, args, restart)
     obs, line, reserve, foes, objective = setup(rpc, args)
@@ -137,7 +152,8 @@ def trial(rpc, args, guard, policy, restart, *, pull=None):
         if pull and t == pull[0]:
             if policy != "hold" or pull[1] not in defenders:
                 raise ValueError("invalid single defender pull")
-            orders.append(point_order([pull[1]], 16, MEET))
+            point = pull_point(frame[pull[1]][2:4], args.max_step)
+            orders.append(point_order([pull[1]], 16, point))
         if t == args.delay and support:
             orders.append(point_order(support, 23, LINE))
         if (

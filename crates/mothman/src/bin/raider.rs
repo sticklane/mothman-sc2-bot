@@ -162,6 +162,7 @@ fn is_front_defender(kind: u32) -> bool {
         ORACLE
             | 79 // Carrier
             | 60 // Pylon
+            | 19 | 21 | 24 | 27 | 28 | 38 // Terran building screens
             | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
             | 1910 // Shield Battery

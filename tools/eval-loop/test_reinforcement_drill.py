@@ -35,6 +35,28 @@ class ReinforcementTest(unittest.TestCase):
                 )
             self.assertEqual(len(schedules), len(cases))
 
+    def test_magannatha_controls_isolate_screen_and_tank_timing(self):
+        def layout(case):
+            spec = scenario("magannatha", case)
+            x, y = spec["home"]
+            return [
+                (w["tick"], TYPES[w["kind"]], x + w["dx"], y + w["dy"])
+                for w in spec["front"]
+                for _ in range(w["count"])
+            ]
+
+        screen = layout("screen")
+        self.assertIn((3600, "BarracksReactor", 131, 38), screen)
+        self.assertEqual(len(screen), 6)
+        gun = (4900, "SiegeTankSieged", 133.5, 36.125)
+        self.assertEqual(layout("single"), screen + [gun])
+        self.assertEqual(layout("late"), screen + [(5864, *gun[1:])])
+        self.assertEqual(layout("open"), [(3600, "Bunker", 112.5, 32.5), gun])
+        pair = layout("pair")
+        self.assertEqual(pair[:-1], layout("single"))
+        self.assertEqual(layout("forward")[:-3], pair)
+        self.assertTrue(all(w[1] == "SiegeTankSieged" for w in layout("forward")[6:]))
+
     def test_resume_tracks_individual_orders_and_excludes_redirection(self):
         def frame(tick, tags, ability, **fields):
             order = {"tags": tags, "ability": ability, "source": 2, "code": 1} | fields

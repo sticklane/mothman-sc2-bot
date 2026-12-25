@@ -5,9 +5,10 @@ from unittest.mock import patch
 from duel_advisor import damage
 from map_orders import records
 from motion_opening import observations
+from rally_drill import MEET, pull_point
 from risk_drills import features, ranking, separate
-from risk_pull import check, select
-from risk_pull_results import score
+from risk_pull import check, reloading, select
+from risk_pull_results import exchange, score
 from support_features import FIELDS, support
 from support_risk import killed, mask
 from support_training import paired
@@ -132,6 +133,59 @@ class SupportTest(unittest.TestCase):
             (result["better"], result["worse"], result["gained"]), (1, 0, 2)
         )
 
+    def test_step_toward_meet(self):
+        start = (MEET[0] + 3, MEET[1] + 4)
+        self.assertEqual(pull_point(start, None), MEET)
+        self.assertEqual(pull_point(start, 8), MEET)
+        self.assertEqual(pull_point(MEET, 1), MEET)
+        self.assertEqual(pull_point(start, 2.5), (MEET[0] + 1.5, MEET[1] + 2))
+        with self.assertRaises(ValueError):
+            pull_point(start, -1)
+
+    def test_reloading_requires_damage(self):
+        frames = {"1": [50, 5.5], "2": [70, 8], "3": [60, 12]}
+        self.assertEqual(
+            reloading(frames, {1: (0.5, 0.5), 2: (0, 0), 3: (0.4, 0)}), [3]
+        )
+
+    def test_reload_agreement(self):
+        base = {
+            "line": [1, 2],
+            "frames": {
+                "0": {"1": [50, 0], "2": [50, 0]},
+                "16": {"1": [45, 9], "2": [30, 0]},
+            },
+        }
+        with (
+            patch("risk_pull.inputs", return_value=[(0, 0, [0, 0, 0, 0, True])] * 2),
+            patch("risk_pull.risk", return_value=[0.1, 0.9]),
+        ):
+            c = select("PvZ", base, {}, {}, [0, 1, 0, 0, 0], on_reload=True)
+        self.assertEqual((c["tick"], c["wounded"], c["risk"]), (16, 1, 1))
+
+    def test_exchange_separates_fire_and_health(self):
+        row = {
+            "line": [1],
+            "reserve": [2],
+            "deaths": {"2": 8},
+            "frames": {str(t): {"1": [40, 0]} for t in range(0, 92, 4)},
+        }
+        row["frames"]["0"] = {"1": [50, 4], "2": [20, 0]}
+        row["frames"]["4"] = {"1": [39, 5], "2": [15, 1]}
+        stats = exchange(row, 0, 1)
+        self.assertEqual(
+            stats,
+            {
+                "selected_drops": 11,
+                "selected_shots": 1,
+                "teammates_drops": 20,
+                "teammates_shots": 1,
+            },
+        )
+        row["deaths"].clear()
+        with self.assertRaisesRegex(ValueError, "missing defender"):
+            exchange(row, 0, 1)
+
     def test_exchange_excludes_deaths_before_pull(self):
         choice = {"tick": 20, "risk": 2, "wounded": 3}
         row = {
@@ -140,7 +194,10 @@ class SupportTest(unittest.TestCase):
             "foes": [5, 6, 7],
             "deaths": {"1": 20, "2": 110, "3": 111, "5": 8, "6": 50, "7": 125},
         }
-        with patch("risk_pull_results.outcome", return_value={}):
+        with (
+            patch("risk_pull_results.outcome", return_value={}),
+            patch("risk_pull_results.exchange", return_value={}),
+        ):
             stats = score(row, choice)
         self.assertEqual((stats["lost_90"], stats["kills_90"]), (1, 1))
         self.assertEqual((stats["risk_dead_90"], stats["wounded_dead_90"]), (1, 0))

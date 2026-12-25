@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pro_advisor_drills import movement
+from pro_advisor_drills import attack_target, movement, player_run
 
 
 class StudyMotion(unittest.TestCase):
@@ -16,6 +16,48 @@ class StudyMotion(unittest.TestCase):
 
     def score(self):
         return movement(Path("test.json"), self.run, self.model)
+
+    def test_attack_target_uses_accepted_order_and_full_target_tag(self):
+        tag = (1 << 32) + 5
+        cmd = {"ability": 3674, "code": 1, "tags": [tag], "target": tag + 1}
+        frame = {
+            "commands": [cmd | {"code": 2, "target": 6}, cmd],
+            "units": [[6, True, 21], [tag + 1, True, 32]],
+        }
+        self.assertEqual(attack_target(frame, 5), 32)
+        self.assertIsNone(attack_target(frame, 6))
+        frame["units"].pop()
+        self.assertIsNone(attack_target(frame, 5))
+
+    def test_native_duel_scores_only_verified_host(self):
+        host = dict(self.run, player_id=2, opponent="Zerg")
+        guest = dict(self.run, player_id=1, race="Zerg")
+        duel = {"host": host, "guest": guest, "replay_sha256": "abc"}
+        self.assertIs(player_run(host, "abc"), host)
+        self.assertIs(player_run(duel, "abc"), host)
+        for bad in ({"player_id": 2}, {"race": "Terran"}, {"replay_sha256": "xyz"}):
+            with self.assertRaises(ValueError):
+                player_run(dict(duel, guest=guest | bad), "abc")
+        for part in (duel, host):
+            part["replay_sha256"] = "changed"
+            with self.assertRaisesRegex(ValueError, "Replay mismatch"):
+                player_run(duel, "abc")
+            part["replay_sha256"] = "abc"
+
+    @patch("map_orders.drill_inputs", return_value=({}, []))
+    @patch("map_orders.records", return_value=[])
+    def test_player_view_forwards_support_only_when_trained(self, records, inputs):
+        self.run.update(player_id=2, race="Terran", opponent="Zerg")
+        self.score()
+        self.assertFalse(records.call_args.kwargs["with_support"])
+        from support_features import FIELDS
+
+        self.model.update(support=list(FIELDS), spawn_only=True)
+        movement(Path("test.json"), self.run, self.model, observed=True)
+        self.assertTrue(inputs.call_args.kwargs["observed"])
+        self.assertTrue(records.call_args.kwargs["with_support"])
+        self.assertTrue(records.call_args.kwargs["spawn_only"])
+        self.assertEqual(records.call_args.args[-1], "TvZ")
 
     def test_reject_overlap_and_incomplete_logging(self):
         self.model["train_games"] = ["abc"]

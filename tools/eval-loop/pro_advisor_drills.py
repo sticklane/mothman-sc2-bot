@@ -33,6 +33,24 @@ def predict(model, rows):
     return linear(hidden, w["3.weight"], w["3.bias"]).sigmoid().tolist()
 
 
+def attack_target(frame, actor):
+    """Resolve a scored direct attack for review only, at issue time."""
+    target = next(
+        (
+            cmd["target"]
+            for cmd in frame.get("commands", ())
+            if cmd.get("code") == 1
+            and cmd.get("ability") in (23, 3674)
+            and cmd.get("target")
+            and any((tag & 0xFFFFFFFF) == actor for tag in cmd["tags"])
+        ),
+        None,
+    )
+    if target is None:
+        return None
+    return next((u[2] for u in frame.get("units", ()) if u[0] == target), None)
+
+
 def movement(path, run, model, *, observed=False, until=None):
     """Score accepted orders with replay samples or full drill observations."""
     from map_orders import drill
@@ -56,6 +74,7 @@ def movement(path, run, model, *, observed=False, until=None):
         run=run,
         observed=observed,
         spawn_only=model.get("spawn_only", False),
+        with_support=bool(model.get("support")),
     ):
         sample = example(
             "drill", digest, record, vector, contact=model.get("contact", False)
@@ -86,13 +105,34 @@ def movement(path, run, model, *, observed=False, until=None):
     if not rows:
         return {"samples": [], "scores": None}
     predicted, probabilities = infer(model, rows)
+    by_tick = {frame["tick"]: frame for frame in frames}
     for item, (order, arrival) in zip(review, predicted, strict=True):
+        if item["order"] == "target":
+            item["target_type"] = attack_target(
+                by_tick[item["order_tick"]], item["tag"]
+            )
         item.update(predicted_order=order, predicted_arrival=arrival)
     result = {"samples": review, "scores": metrics(rows, predicted, probabilities)}
     result["by_unit"] = grouped_metrics(rows, predicted, probabilities, field=1)
     if "contact_counts" in model:
         result["contacts"] = contact_matches(rows, model["contact_counts"])
     return result
+
+
+def player_run(capture, digest):
+    """Read standalone trials or the host view of a native duel."""
+    host = capture.get("host", capture)
+    if host["replay_sha256"] != digest or capture["replay_sha256"] != digest:
+        raise ValueError("Replay mismatch")
+    if host is not capture:
+        guest = capture["guest"]
+        if (
+            guest["replay_sha256"] != digest
+            or guest["player_id"] != 3 - host["player_id"]
+            or guest["race"] != host["opponent"]
+        ):
+            raise ValueError("Mismatched duel participants")
+    return host
 
 
 def score(folder, paths, motion=None, *, until=None, observed=False):
@@ -116,8 +156,10 @@ def score(folder, paths, motion=None, *, until=None, observed=False):
         run = json.loads(path.read_bytes())
         replay = path.with_suffix(".SC2Replay")
         digest = hashlib.sha256(replay.read_bytes()).hexdigest()
-        if run["replay_sha256"] != digest:
-            raise ValueError(f"Replay mismatch {path}")
+        try:
+            run = player_run(run, digest)
+        except ValueError as e:
+            raise ValueError(f"{e} {path}") from e
         if digest in seen:
             raise ValueError(f"Duplicate replay {path}")
         seen.add(digest)
@@ -156,6 +198,7 @@ def score(folder, paths, motion=None, *, until=None, observed=False):
             )
     report = {"weights": hashlib.sha256(raw).hexdigest(), "games": games}
     if motion:
+        report["observed"] = observed
         report["motion_weights"] = sha256(motion)
     return report
 
@@ -168,5 +211,18 @@ if __name__ == "__main__":
     p.add_argument(
         "--motion", type=Path, help="Frozen pro motion weights for full study captures"
     )
+    p.add_argument(
+        "--observed",
+        action="store_true",
+        help="Use player study positions for motion forecasts",
+    )
     args = p.parse_args()
-    save(args.out, json.dumps(score(args.folder, args.trials, args.motion), indent=2))
+    if args.observed and not args.motion:
+        p.error("--observed requires --motion")
+    save(
+        args.out,
+        json.dumps(
+            score(args.folder, args.trials, args.motion, observed=args.observed),
+            indent=2,
+        ),
+    )

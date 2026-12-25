@@ -995,6 +995,40 @@ done
 
 Use `--cases open single` to check that weak defenses still fall. The open case has Marines only. The single case adds one Tank. The screen case adds a second Marine wave, and nest and deep add two and three forward Tanks respectively. Read the actual spawn cells in `tanks.placements` because SC2 separates units. Each histogram bin in `tanks.losses_by_group_size` counts deaths to sieged Tanks by how many living Marines, Reapers, Zerglings, Roaches or friendly Tanks were within eight tiles just before each loss. The separate command omission counts show when the scheduler withheld orders during the drill. Compare the full distribution with defenders killed and the time to destroy the base. Check the first differing order against the live shadow. A win with no differing order supplies no evidence for the candidate.
 
+### Can the attack reach the Tank behind production buildings?
+
+AI Arena game 5232940 supplied the building layout and Tank sightings on
+Magannatha. Use the same Terran rush and an empty Bunker in every case.
+The guest starts with a Zerg base and scripted Terran defenses. The model
+therefore sees TvZ. Keep these results separate from ladder TvT.
+
+```sh
+python3 -B tools/eval-loop/reinforcement_drill.py "$live" "$raider" "$trial/fronts" \
+  --front magannatha --arena-dir "$arena" --limit 10080 --jobs 3
+python3 -B tools/eval-loop/pro_advisor_drills.py "$runtime/pro-advisor" \
+  "$trial/motion.json" "$trial/fronts/"*.json --motion "$model/motion.json" --observed
+```
+
+The open case removes the buildings behind the Bunker. The screen case
+keeps the buildings and omits the Tank. The single case combines them.
+The first Tank arrives at loop 4900 because the scripted base otherwise
+loses its Barracks before contact. The late case uses loop 5864, the first
+sighting in the ladder replay. The pair adds a second Tank. The forward
+case holds all five observed positions simultaneously, including later
+positions of guns that moved in the original game. Treat it as a stress test.
+
+Run repeats in separate directories. Compare Marine losses and Tank kills
+at the same limit. A limit means the game was still in progress. Score the
+same captures with each set of frozen weights. Use `--observed` to sample
+the host study every 240 loops, including idle units. By default the scorer
+uses sparse replay positions. Both use accepted orders from the study.
+The scorer uses nearby allies when the weights specify those inputs.
+Compare the order and arrival counts separately. Check the same-zone
+baseline and how many orders were issued to groups. With a direct attack,
+`target_type` gives the SC2 unit type ID at the order tick, or null when
+unresolved. This is review evidence only. Inspect the route and weapon
+range before deciding a different target would have been reachable.
+
 ## Can the rush transition to a Factory and still protect the next base?
 
 Use the Terran rush profile. It hands off to regular production when the scheduler accepts the first launch or the rush deadline expires. Inspect the paired first command change and verify that it follows the handoff. Check the actual Factory, Tech Lab and Tank timings in the replay and the support report under `host.rush.support_tech`. Random uses the race assigned by SC2.
@@ -6129,3 +6163,24 @@ unchanged decisions separately. Compare losses of the selected actor and
 the entire group in the next 90 loops, excluding earlier deaths. Also check
 cumulative losses, clears and depot damage at loop 640. Predicting a likely
 death and preventing a bad trade are separate tests.
+
+### Does taking one short step help?
+
+Repeat the branching test above with `--max-step 1.5` on risk_pull.py
+to keep the same decision time but shorten the move toward the reserves.
+SC2 rounds the destination to its coordinate grid. Use a fresh output
+directory for each variant. Score each one with risk_pull_results.py.
+
+For a separate test, add `--on-reload`. At the first eligible observation,
+restrict both policies to damaged defenders with more than 5.5 loops of
+weapon cooldown. Keep starts where both select the same unit. In that
+case the drill executes the identical action twice for reproducibility
+and reports one shared result. Check `agreements` before crediting the
+model. The trigger time can differ from the disagreement test.
+
+Compare the model pick with the rest of the team in every arm, including
+when the health rule moved someone else. Sum positive drops in observed
+health plus shields over the next 90 loops. Increases in cooldown estimate
+shots fired. Four-loop samples can miss changes between observations.
+These measurements cannot identify who targeted the actor. Check fresh
+starts and the final objective before adopting a withdrawal rule.

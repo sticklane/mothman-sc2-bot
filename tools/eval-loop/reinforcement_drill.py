@@ -9,6 +9,7 @@ from math import dist
 from front_drill import checked_front, run_cases
 
 MAPS = {
+    "magannatha": "MagannathaAIE_v2.SC2Map",
     "battery": "TorchesAIE_v4.SC2Map",
     "creep": "PersephoneAIE_v4.SC2Map",
     "zvt": "TorchesAIE_v4.SC2Map",
@@ -19,6 +20,7 @@ MAPS = {
 }
 TANK_CASES = ["single", "screen", "nest", "deep", "open"]
 CASES = {
+    "magannatha": ["open", "screen", "single", "pair", "forward", "late"],
     "zvt": TANK_CASES,
     "tvt": TANK_CASES,
     "reserve": ["natural", "third", "split", "mass"],
@@ -30,6 +32,8 @@ CASES = {
 
 
 def limits(front):
+    if front == "magannatha":
+        return [10080, 8064, 13440, 15120]
     if front in ("reserve", "ley"):
         return [12096, 13440, 15120]
     return [10080, 8064, 6720, 13440, 15120]
@@ -44,6 +48,12 @@ def settings(front):
 
 
 TYPES = {
+    19: "SupplyDepot",
+    21: "Barracks",
+    24: "Bunker",
+    27: "Factory",
+    28: "Starport",
+    38: "BarracksReactor",
     32: "SiegeTankSieged",
     48: "Marine",
     60: "Pylon",
@@ -63,6 +73,7 @@ def scenario(front_name, key):
     if key not in CASES[front_name]:
         raise ValueError("unknown reinforcement case")
     home, target = {
+        "magannatha": ([38.5, 141.5], [117.5, 28.5]),
         "creep": ([37.5, 145.5], [65.5, 30.5]),
         "battery": ([124.5, 48.5], [93, 150]),
         "zvt": ([124.5, 159.5], [115.4, 59.8]),
@@ -85,7 +96,28 @@ def scenario(front_name, key):
             }
         )
 
-    if front_name in ("zvt", "tvt"):
+    if front_name == "magannatha":
+        # AI Arena 5232940. Rebuild the screen before first contact.
+        # The Bunker is empty. Hold each observed gun position fixed so
+        # overlapping fire can be compared with a single gun.
+        add(3600, 24, 112.5, 32.5)
+        if key != "open":
+            add(3600, 21, 128.5, 38.5)
+            add(3600, 19, 126, 39)
+            add(3600, 38, 131, 38)
+            add(3600, 27, 133.5, 38.5)
+            add(3600, 28, 133.5, 41.5)
+        if key != "screen":
+            # With no enemy economy, the rush reaches the screen earlier.
+            # Keep first sighting time as a separate timing control.
+            add(5864 if key == "late" else 4900, 32, 133.5, 36.125)
+        if key in ("pair", "forward"):
+            add(5940, 32, 132.38, 34.81)
+        if key == "forward":
+            add(6412, 32, 117.65, 32.46)
+            add(6740, 32, 117.61, 34.8)
+            add(6740, 32, 117.3, 36.84)
+    elif front_name in ("zvt", "tvt"):
         tank_defense(front_name, key, add)
     elif front_name == "reserve":
         tank_defense("tvt", "deep", add)
@@ -418,7 +450,7 @@ def review(path, limit, hashes, *, front):
         "enemy_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s != side)),
         "own_losses": dict(Counter(k for _, s, k, *_ in game["kills"] if s == side)),
     }
-    if front in ("zvt", "tvt", "reserve", "column"):
+    if front in ("zvt", "tvt", "reserve", "column", "magannatha"):
         row["tanks"] = tank_report(game, side, losses)
         row["march_restarts"] = list(march_restarts(frames))
     if front in ("reserve", "ley"):

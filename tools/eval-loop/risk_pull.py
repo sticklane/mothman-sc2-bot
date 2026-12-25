@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,12 @@ from target_context import catalog
 from volley_controller import ScheduledGuards
 
 
-def select(mu, base, names, model, weights):
+def reloading(frame, damage):
+    # Mirror READY_COOLDOWN in the Rust guard policy.
+    return [k for k, (lost, _) in damage.items() if lost > 0 and frame[str(k)][1] > 5.5]
+
+
+def select(mu, base, names, model, weights, *, on_reload=False):
     frames = base["frames"]
     for t in range(16, END - WINDOW + 1, STEP):
         frame = frames[str(t)]
@@ -33,6 +39,9 @@ def select(mu, base, names, model, weights):
             damage[k] = (max(0, 1 - hp / cap), max(0, prior - hp) / cap)
         if not any(v[0] > 0 for v in damage.values()):
             continue
+        eligible = reloading(frame, damage) if on_reload else live
+        if not eligible:
+            continue
         rows = inputs(mu, base, t, names, with_support=True)
         if not all(r[2][4] for r in rows):
             continue
@@ -41,9 +50,9 @@ def select(mu, base, names, model, weights):
             k: sum(x * w for x, w in zip(features(p, damage[k]), weights, strict=True))
             for k, p in zip(live, probs, strict=True)
         }
-        wounded = max(live, key=lambda k: damage[k][0])
-        danger = max(live, key=ranking.get)
-        if wounded != danger:
+        wounded = max(eligible, key=lambda k: damage[k][0])
+        danger = max(eligible, key=ranking.get)
+        if on_reload or wounded != danger:
             return {
                 "tick": t,
                 "wounded": wounded,
@@ -69,7 +78,8 @@ def check(base, row, t):
 def play(rpc, config, folder, base, choice):
     rows = {}
     t = choice["tick"]
-    for arm in ("wounded", "risk", "risk", "wounded"):
+    arms = ("risk",) if choice["risk"] == choice["wounded"] else ("wounded", "risk")
+    for arm in (*arms, *reversed(arms)):
         guard = ScheduledGuards(config.dispatcher.resolve(), folder, config.caps)
         try:
             new = trial(rpc, config, guard, "hold", bool(rows), pull=(t, choice[arm]))
@@ -79,6 +89,7 @@ def play(rpc, config, folder, base, choice):
         check(base, row, t)
         if rows.setdefault(arm, row) != row:
             raise ValueError("pull did not reproduce")
+    rows.setdefault("wounded", rows["risk"])
     return rows
 
 
@@ -86,7 +97,7 @@ def run(args):
     ref = json.loads(args.capture.read_bytes())
     case = ref["case"]
     validate(ref["trials"], case["delay"], case.get("return_after", "joined"))
-    config = SimpleNamespace(dispatcher=args.dispatcher, **case)
+    config = SimpleNamespace(dispatcher=args.dispatcher, max_step=args.max_step, **case)
     if (
         ref["build"] != BUILD
         or case["map"] != MAP
@@ -101,10 +112,19 @@ def run(args):
         raise ValueError("calibration does not match risk model")
     weights = calibration["calibration"]["weights"]["combined"]
     base = ref["trials"]["hold"]
-    choices = select(case["matchup"], base, catalog(args.data)[0], model, weights)
+    choices = select(
+        case["matchup"],
+        base,
+        catalog(args.data)[0],
+        model,
+        weights,
+        on_reload=args.on_reload,
+    )
     result = {
         "case": case,
         "choice": choices,
+        "max_step": args.max_step,
+        "on_reload": args.on_reload,
         "hashes": {
             k: sha256(getattr(args, k))
             for k in ("model", "calibration", "capture", "dispatcher")
@@ -139,5 +159,18 @@ if __name__ == "__main__":
         "output",
     ):
         p.add_argument(name, type=Path)
+    p.add_argument(
+        "--max-step", type=float, help="limit travel toward the meeting point in tiles"
+    )
+    p.add_argument(
+        "--on-reload",
+        action="store_true",
+        help="act at first observed damage during reload, including agreement",
+    )
+    args = p.parse_args()
+    if args.max_step is not None and (
+        not math.isfinite(args.max_step) or args.max_step <= 0
+    ):
+        p.error("expected a positive finite step limit")
     torch.set_num_threads(1)
-    run(p.parse_args())
+    run(args)
