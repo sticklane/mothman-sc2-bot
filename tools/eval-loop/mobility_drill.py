@@ -81,7 +81,7 @@ def zealot_support(trace, kills, side):
     return counts
 
 
-def departure_delays(trace):
+def departure_delays(trace, kinds=(73, 74, 83)):
     """Flag units still near their initial position 30 seconds after a distant order."""
     origins, ordered, finished = {}, {}, set()
     delays = []
@@ -89,7 +89,7 @@ def departure_delays(trace):
         tick = frame["tick"]
         allies = {u[0]: u for u in frame.get("units", []) if not u[1] and u[5] > 0}
         for tag, unit in allies.items():
-            if unit[2] not in (73, 74, 83) or tag in finished:
+            if unit[2] not in kinds or tag in finished:
                 continue
             origin = origins.setdefault(tag, unit[3:5])
             if math.dist(origin, unit[3:5]) > 4:

@@ -301,7 +301,22 @@ def read_jobs(root, out, *, with_motion=False, worker_orders=False):
         )
 
 
-def drill(path, *, with_motion=False, run=None):
+def observed_positions(frames, units, side):
+    """Keep the pro sampling clock but include idle and noncombat units in drills."""
+    for frame in frames:
+        tick = frame["tick"]
+        if not tick or tick % 240:
+            continue
+        for tag, enemy, _, x, y, hp, *_ in frame["units"]:
+            key = tag & 0xFFFFFFFF
+            u = units.get(key)
+            if not u or hp <= 0 or u[0] != (3 - side if enemy else side):
+                continue
+            if u[1] <= tick and (u[5] is None or tick < u[5]):
+                yield tick, key, x, y
+
+
+def drill(path, *, with_motion=False, run=None, observed=False):
     """Local debug replay commands are missing. Join the actual study log by full tag."""
     m = run if run is not None else json.loads(path.read_bytes())
     with _streams(path.with_suffix(".SC2Replay")) as (archive, _, proto):
@@ -312,6 +327,12 @@ def drill(path, *, with_motion=False, run=None):
             (),
         )
     side = m["player_id"]
+    if observed:
+        data["positions"] = list(
+            observed_positions(m["study"]["frames"], data["units"], side)
+        )
+        # The trace reflects the current form after any same-loop morph.
+        data.pop("position_forms", None)
     actions = []
     for f in m["study"]["frames"]:
         for c in f["commands"]:

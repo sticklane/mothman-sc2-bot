@@ -54,6 +54,7 @@ pub(super) struct Launch {
     pub research_stim: bool,
     pub research_glial: bool,
     pub wait_for_support: bool,
+    pub route_recovery: bool,
     pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub directive: Option<Directive>,
@@ -69,6 +70,7 @@ impl Launch {
             ("research_glial", self.research_glial),
             ("mineral_support", self.mineral_support),
             ("rush_goal", self.rush_goal),
+            ("route_recovery", self.route_recovery),
             ("wait_for_support", self.wait_for_support),
             ("shadow_models", self.shadow_models),
             ("reinforce_models", self.reinforce_models),
@@ -212,6 +214,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             research_stim: false,
             research_glial: false,
             wait_for_support: opts.wait_for_support,
+            route_recovery: false,
             batch_waves: opts.batch_waves,
             study_start: opts.study_start,
             directive: if opts.split_fire {
@@ -258,6 +261,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             false
         }
     };
+    let route_recovery = flag("--route-recovery");
     let wait_for_support = flag("--wait-for-support");
     let research_glial = flag("--research-glial");
     let research_stim = flag("--research-stim");
@@ -324,7 +328,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--route-recovery] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley]"
                 .into(),
         );
     };
@@ -452,6 +456,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         pair_budget,
         pylon_only,
         batch_waves,
+        route_recovery,
         study_start,
         directive: if split_fire {
             Some(Directive::SplitFire)
@@ -708,10 +713,14 @@ mod tests {
             Some(Directive::PursueWorker)
         );
         let mut report = json!({});
-        let trial = options(&format!("{base} --study-from 3320 --ranged-volley"));
+        assert!(!options(base).route_recovery);
+        let trial = options(&format!(
+            "{base} --route-recovery --study-from 3320 --ranged-volley"
+        ));
         assert_eq!(trial.directive, Some(Directive::RangedVolley));
         trial.annotate(&mut report);
         assert_eq!(report["ranged_volley"], true);
+        assert_eq!(report["route_recovery"], true);
         for other in [
             "--counterattack",
             "--detachment",

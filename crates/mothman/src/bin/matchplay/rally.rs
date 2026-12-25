@@ -8,6 +8,7 @@ use mothman::{
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const RALLY: u32 = 3673;
+const FACTORY: u32 = 27;
 const GATEWAY: u32 = 62;
 const ROBOTICS_FACILITY: u32 = 71;
 const FACES: [(f32, f32); 4] = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
@@ -56,13 +57,16 @@ impl Rallies {
         world: &World,
         data: &UnitData,
         map: &MapInfo,
+        routes: Option<&super::operations::routes::Routes>,
         external: &mut Vec<Candidate>,
     ) {
         let mut units: Vec<_> = world
             .allies
             .values()
             .filter(|u| {
-                matches!(u.kind, GATEWAY | ROBOTICS_FACILITY)
+                let crowded_factory =
+                    u.kind == FACTORY && routes.is_some_and(|r| r.near_exit(world, u));
+                (matches!(u.kind, GATEWAY | ROBOTICS_FACILITY) || crowded_factory)
                     && u.health > 0.
                     && !u.hallucination
                     && !u.flying
@@ -180,14 +184,14 @@ mod tests {
         let (mut world, data, map) = fixture();
         let mut rallies = Rallies::default();
         let mut proposals = vec![];
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
         foundation(&mut world, 2, 3., 7.);
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         let target = Target::Point { x: 7.75, y: 7.5 };
         assert_eq!(proposals[0].target, target);
         proposals.clear();
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert_eq!(proposals[0].target, target);
         rallies.record(&Action::UnitCommand {
             ability: RALLY,
@@ -196,16 +200,16 @@ mod tests {
             queue: false,
         });
         proposals.clear();
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
         // The tile next to the producer stays open, but its corridor closes.
         foundation(&mut world, 3, 10., 7.);
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
         foundation(&mut world, 4, 5., 10.);
         foundation(&mut world, 5, 5., 5.);
         proposals.clear();
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
     }
 
@@ -216,16 +220,16 @@ mod tests {
         let rallies = Rallies::default();
         let mut proposals = vec![];
         world.allies.get_mut(&1).unwrap().kind = ROBOTICS_FACILITY;
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         proposals[0].ability = 979;
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert_eq!(proposals.len(), 1);
         proposals.clear();
         world.allies.get_mut(&1).unwrap().kind = 59;
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         world.allies.get_mut(&1).unwrap().kind = GATEWAY;
         world.allies.get_mut(&1).unwrap().orders.clear();
-        rallies.propose(&world, &data, &map, &mut proposals);
+        rallies.propose(&world, &data, &map, None, &mut proposals);
         assert!(proposals.is_empty());
     }
 }

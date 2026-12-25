@@ -5584,3 +5584,48 @@ Run cannon_review.py with an output directory and one or more replay directories
 ## Storage protection
 
 The mothman-storage-guard user timer checks available space every 30 seconds. It records service invocations it froze under XDG_RUNTIME_DIR. Below 40 GiB, selected writers pause and timer jobs using storage_guard.conf skip starts. At 55 GiB the guard thaws the same invocations. It cannot stop unrelated workloads or guarantee space for a separate container. Check the user journal for the guard before restarting services. The guard never removes replays. The native trial builder releases scratch Cargo objects after copying its binaries.
+
+## Check stalled units against the pro motion model
+
+Use a frozen local matchplay binary, a map in the SC2 installation and a
+fresh directory outside the checkout. Set BIN, RUN and MOTION to absolute
+paths. MOTION is the frozen motion_advisor JSON. Run from the checkout root
+with the usual SC2 replay dependencies.
+
+```bash
+mkdir -p "$RUN"
+for arm in control recovery; do
+    extra=()
+    if [ "$arm" = recovery ]; then extra+=(--route-recovery); fi
+    python3 -B tools/eval-loop/native_match.py "$BIN" --race Terran \
+        --opponent Protoss --difficulty 3 --map AcropolisAIE.SC2Map \
+        --seed 5233444 --caps 540 260 900 --loop-limit 16128 --timeout 330 \
+        --gas --expand --support-tech --wait-for-support --study-from 4 \
+        "${extra[@]}" --replay "$RUN/$arm.SC2Replay" > "$RUN/$arm.json" || break
+done
+python3 -B tools/eval-loop/route_stalls.py "$RUN/control.json" \
+    "$RUN/recovery.json" --motion "$MOTION" > "$RUN/paired.json"
+```
+
+The local flag slows repeated idle attack moves, opens nearby depots when no
+visible ground threat is close, and redirects nearby Factory rallies. The
+ladder launch leaves it off. Keep the combat directive identical on both
+sides. Use --until to shorten comparisons to a common loop divisible by four.
+Match results and whole-game errors refer to each complete game.
+
+Review delays before attributing them to blocked paths. The flag means a
+tracked ground unit stayed within four map units of its first position for
+30 seconds after a distant order. Check form changes such as sieging. A
+repeat counts a unit receiving the same attack-move point again with less
+than half a map unit of displacement since its last accepted unqueued order.
+A group command can have both repeated and new recipients. Budget omissions
+count proposals, including repeated ones.
+
+Compare motion (sparse replay positions) with observed_motion (SC2 study
+positions on the same 240-loop grid). Both use the same frozen weights,
+numbered bases, relative lanes and accepted orders. The observation source
+changes unit and contact coverage. Score the next 90 loops of commands
+separately from position after 240 loops. Examine repeat_matches, other_matches
+and crossing_matches with their own denominators. Compare arrivals with
+the same-zone baseline. Agreement measures imitation. Check trade, worker
+losses, rejected actions and the actual game outcome before promoting a change.

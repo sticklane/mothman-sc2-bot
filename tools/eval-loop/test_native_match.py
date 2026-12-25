@@ -906,6 +906,17 @@ class NativeMatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 run_match(*args, **settings)
 
+    def test_route_recovery_is_separate_from_targeting_and_acknowledged(self):
+        with patch("native_match.subprocess.run") as launch:
+            launch.return_value = self.response(route_recovery=True, ranged_volley=True)
+            run_match(*self.arguments(), route_recovery=True, ranged_volley=True)
+            self.assertEqual(
+                launch.call_args.args[0][-2:], ["--route-recovery", "--ranged-volley"]
+            )
+            launch.return_value = self.response()
+            with self.assertRaises(ValueError):
+                run_match(*self.arguments(), route_recovery=True)
+
     def test_ranged_volley_requires_acknowledgement_and_is_exclusive(self):
         with patch("native_match.subprocess.run") as launch:
             launch.return_value = self.response(ranged_volley=True)

@@ -263,6 +263,7 @@ pub fn play(
         pair_budget,
         pylon_only,
         batch_waves,
+        route_recovery,
         expand,
         neural,
         wait_for_support,
@@ -294,6 +295,7 @@ pub fn play(
     let mut mobility = None;
     let mut glial = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
+    let mut routes = route_recovery.then(operations::routes::Routes::default);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
@@ -728,7 +730,7 @@ pub fn play(
         if boost_pair {
             chrono.propose(&world, &mut external);
         }
-        rallies.propose(&world, &data, &map, &mut external);
+        rallies.propose(&world, &data, &map, routes.as_ref(), &mut external);
         if support_tech && race == WorkerRace::Terran {
             if stats
                 .scans
@@ -794,6 +796,10 @@ pub fn play(
         }
         if let Some(last) = previous.as_deref() {
             runtime.observe_transitions(last, &world);
+        }
+        if let Some(routes) = &mut routes {
+            routes.filter(&world, &mut external);
+            routes.exits(&world, &mut external);
         }
         let input = FrameInput {
             world: &world,
@@ -872,7 +878,11 @@ pub fn play(
                 }
                 if result.accepted() {
                     rallies.record(action);
-                    operations.record(action, origin.is_some_and(|o| o.source == operations::ARMY));
+                    let army = origin.is_some_and(|o| o.source == operations::ARMY);
+                    if let Some(routes) = &mut routes {
+                        routes.accepted(&world, action, army);
+                    }
+                    operations.record(action, army);
                 }
                 if !result.accepted() {
                     stats.rejection(&world, action, origin.map(|o| o.source), result.0);

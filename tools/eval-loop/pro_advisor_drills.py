@@ -25,8 +25,8 @@ def predict(model, rows):
     return linear(hidden, w["3.weight"], w["3.bias"]).sigmoid().tolist()
 
 
-def movement(path, run, model):
-    """Score the same sparse observations and accepted orders used by the pro model."""
+def movement(path, run, model, *, observed=False):
+    """Score accepted orders with replay samples or full drill observations."""
     from map_orders import drill
     from motion_advisor import contact_matches, example, grouped_metrics, infer, metrics
 
@@ -42,7 +42,7 @@ def movement(path, run, model):
     ):
         raise ValueError(f"Capture the whole trial with --study-from 4 in {path}")
     rows, review = [], []
-    for record, vector in drill(path, with_motion=True, run=run):
+    for record, vector in drill(path, with_motion=True, run=run, observed=observed):
         sample = example(
             "drill", digest, record, vector, contact=model.get("contact", False)
         )

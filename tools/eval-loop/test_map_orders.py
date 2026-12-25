@@ -1,6 +1,6 @@
 import unittest
 
-from map_orders import evaluate, landmarks, records, zone
+from map_orders import evaluate, landmarks, observed_positions, records, zone
 
 
 class Locations(unittest.TestCase):
@@ -21,6 +21,28 @@ class Locations(unittest.TestCase):
         self.assertEqual(zone((51, 1), 1, 700, self.sites), "own base 3")
         self.assertEqual(zone((50, 30), 1, 300, self.sites), "middle left")
         self.assertEqual(zone((50, 30), 2, 300, self.sites), "middle right")
+
+    def test_study_positions_retain_idle_actors_and_validate_ownership_and_lifetime(
+        self,
+    ):
+        live = [2**32 + 6, False, 73, 8, 5, 100]
+        frames = [
+            {
+                "tick": t,
+                "units": [
+                    live,
+                    [6, True, 73, 0, 0, 1],
+                    [3, False, 59, 25, 0, 1],
+                    [99, False, 73, 0, 0, 1],
+                    [5, False, 59, 50, 0, 0],
+                ],
+            }
+            for t in (4, 240, 480, 720)
+        ]
+        self.assertEqual(
+            list(observed_positions(frames, self.units, 1)),
+            [(240, 6, 8, 5), (480, 6, 8, 5), (480, 3, 25, 0), (720, 6, 8, 5)],
+        )
 
     def test_order_is_not_movement(self):
         data = {"units": self.units, "positions": [(240, 6, 1, 1), (480, 6, 1, 1)]}

@@ -139,6 +139,7 @@ def run_match(
     pursue_worker=False,
     yield_ground=False,
     break_chase=False,
+    route_recovery=False,
     ranged_volley=False,
     finish_site=False,
     guard_expansion=False,
@@ -221,6 +222,8 @@ def run_match(
         )
     if type(finish_site) is not bool:
         raise ValueError("finish_site requires a boolean")
+    if type(route_recovery) is not bool:
+        raise ValueError("route recovery must be a boolean")
     policies = (
         counterattack,
         detachment,
@@ -416,6 +419,7 @@ def run_match(
         *(["--research-stim"] if research_stim else []),
         *(["--research-glial"] if research_glial else []),
         *(["--wait-for-support"] if wait_for_support else []),
+        *(["--route-recovery"] if route_recovery else []),
         *(["--shadow-book", shadow_book] if shadow_book is not None else []),
         *(["--book-gas", book_gas] if book_gas is not None else []),
         *(["--study-from", str(study_from)] if study_from is not None else []),
@@ -493,6 +497,7 @@ def run_match(
             ("pursue_worker", pursue_worker),
             ("yield_ground", yield_ground),
             ("break_chase", break_chase),
+            ("route_recovery", route_recovery),
             ("ranged_volley", ranged_volley),
             ("finish_site", finish_site),
             ("guard_expansion", guard_expansion),
@@ -727,6 +732,11 @@ def main():
         action="store_true",
         help="Keep supported attacks on an exposed town hall during worker contact",
     )
+    parser.add_argument(
+        "--route-recovery",
+        action="store_true",
+        help="Test retries and production exits for stalled ground armies",
+    )
     policy.add_argument(
         "--ranged-volley",
         action="store_true",
@@ -811,6 +821,7 @@ def main():
             pursue_worker=args.pursue_worker,
             yield_ground=args.yield_ground,
             break_chase=args.break_chase,
+            route_recovery=args.route_recovery,
             ranged_volley=args.ranged_volley,
             finish_site=args.finish_site,
             guard_expansion=args.guard_expansion,

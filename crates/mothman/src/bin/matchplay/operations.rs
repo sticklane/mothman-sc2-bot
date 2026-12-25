@@ -36,6 +36,8 @@ mod raid;
 mod regroup;
 #[path = "operations/retreat.rs"]
 mod retreat;
+#[path = "operations/routes.rs"]
+pub(super) mod routes;
 #[path = "operations/watch.rs"]
 mod watch;
 #[path = "operations/zones.rs"]
