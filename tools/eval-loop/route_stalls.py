@@ -133,7 +133,7 @@ def agreement(samples, delays, end, repeated_orders=frozenset()):
     }
 
 
-def compare(before, after, until=None, motion=None):
+def compare(before, after, until=None, motion=None, *, release_pair=False):
     a, b = [json.loads(p.read_bytes()) for p in (before, after)]
     for key in (
         "seed",
@@ -194,11 +194,15 @@ def compare(before, after, until=None, motion=None):
             "require complete trace from loop 4 through the common endpoint"
         )
     traces = [frames(r, allow_terminal=True) for r in (a, b)]
+    # World::Debug is local to one executable. A new sensor field changes
+    # its digest even when the SC2 game and all emitted orders are identical.
+    cross_build = release_pair and a["binary_sha256"] != b["binary_sha256"]
     changed = None
     for left, right in zip(*traces):
-        if left["tick"] >= end:
+        if left["tick"] >= (limit if release_pair else end):
             break
-        if left["digest"] != right["digest"] or left.get("units") != right.get("units"):
+        key = "bank" if cross_build else "digest"
+        if left[key] != right[key] or left.get("units") != right.get("units"):
             raise ValueError(f"state diverged before order at {left['tick']}")
         if left["commands"] != right["commands"]:
             changed = {
@@ -210,8 +214,13 @@ def compare(before, after, until=None, motion=None):
     digest = sha256(motion) if motion else None
     model = json.loads(motion.read_bytes()) if motion else None
     arms = []
+    starting_bases = None
     for path, run, trace in zip((before, after), (a, b), traces, strict=True):
         data = replay(run)
+        if cross_build:
+            if arms and data["bases"] != starting_bases:
+                raise ValueError("different starting bases")
+            starting_bases = data["bases"]
         side = run["player_id"]
         events = [r for r in data["kills"] if r[0] <= end]
         us, them = (score(events, owner) for owner in (side, 3 - side))

@@ -1,0 +1,52 @@
+# Rust Protoss entry drills
+
+`rust_entry.json` has two short StarCraft II scenarios for the exact Mothman-PR ladder launcher. Run each frozen archive as player one against the same scripted opponent. A separate arena directory keeps the trial roster independent of the active arena.
+
+## Run one pair of releases
+
+The [scheduled comparison](SITUATION-TRAINING.md#compare-rust-releases) runs
+both scenarios once per plan after the opening checks. To reproduce the
+tactical batch alone, run this from the repository root with a new output
+directory.
+
+```bash
+arena="$HOME/sc2-local-arena"
+out="$arena/eval-loop/runtime/checks/rust-entry-$(date +%s%N)"
+python3 -B tools/eval-loop/rust_practice.py "$out" --refresh ladder/refresh --batch 3
+```
+
+Read `comparison.json` for launcher hashes, worker kills, surviving
+Zealots, losses, attack orders and end reasons. Each run retains both
+replays, the four-loop observations and each side's setup. These trials
+compare the actual ladder launchers with synthetic opponents. The
+defenders did not replay the original players' orders.
+
+## Replay basis
+
+- Game 5232955 versus Tanuki on Persephone. Six Zealots received a point attack toward the enemy main at loop 3525. Two Bunkers at tracker coordinates (64, 35) and (69, 36) completed at 2707 and 2751. At 4560 four tracked Marines coincided with each Bunker and a ninth was nearby. Marine last hits killed all six opening Zealots between loops 4529 and 5522. They killed one enemy and zero workers in the first 45 seconds. The fixture supplies two four-Marine garrisons, one free Marine and four synthetic SCVs.
+- Game 5234294 versus LoremIpsum on Ley Lines. Six Zealots received the same kind of opening attack at loop 3489. The first casualty at 4522 was a Zergling around (45, 58). The wave killed 26 enemies including 18 workers over 45 seconds and all six survived through 6:00. The fixture supplies two local Lings, one Queen and eight synthetic Drones behind them.
+
+## Verify the first decision
+
+SC2 may draw the opposite starting side even with a fixed seed. Reject
+unmatched spawns. In early trials one Zealot entered with eight shields
+in one run and 44 in the other. The shared spawn now gives both players
+a first observation before combat. Require matching owner rosters,
+positions, health, energy, weapon readiness and cargo. The harness
+retains unit tags for tracing, but tags can differ across games.
+Use `opening_condition` for this comparison. A spell energy adjustment
+can delay `fight_snapshots.start` until the next observation.
+
+Keep the 45-second window open through periods without damage.
+Elimination can end the trial sooner. A withdrawal may be followed by an
+attack along the same route, so a quiet interval alone cannot establish
+that survivors escaped. Compare repeated runs before attributing a
+difference to policy. Identical opening rosters still allow different
+target choices.
+
+The saved pro opening cohort had no five-Zealot starts by 3:30 among
+197 comparable early Gateway sides. The construction model does not
+predict combat orders. Inspect the first melee loss, the destination of
+the next order and whether the group returns to a defended position.
+See the local `schedule-1550/entry/decision.md` for competitive bot
+references and the movement evidence.

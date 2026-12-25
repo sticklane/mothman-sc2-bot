@@ -42,8 +42,39 @@ class CarrierSetupTest(unittest.TestCase):
             self.assertFalse(setup.playable.is_set())
             setup.playable.set()
 
+    def test_replay_entrance_stages_both_sides_before_the_first_hit(self):
+        self.scen.replay_origin = [68.5, 40.5]
+        self.assertFalse(arena.quiet_stalemate(self.scen, 400, 300, False))
+        actors = [create(1, "zealot", 6), create(2, "marine")]
+        for loop in (16, 48, 52, 56):
+            commands = [*actors, self.admin]
+            setup = arena.stage_combat(commands, loop)
+            self.assertEqual(commands, [self.admin])
+            self.assertEqual(setup.deferred, actors)
+            self.assertEqual(setup.dispatch, 60)
+            condition = {side: arena.opening_condition([ship(1)]) for side in ("p1", "p2")}
+            setup.verify(64, 64, True, condition)
+            condition["p1"]["hp_missing"] = 6
+            with self.assertRaises(ValueError):
+                setup.verify(64, 64, True, condition)
+
+    def test_opening_comparison_ignores_new_tags_but_not_cargo_or_position(self):
+        def bunker(tag):
+            return NS(tag=tag, unit_type=24, health=400, shield=0, energy=0,
+                      weapon_cooldown=0, pos=NS(x=68.5, y=7.5),
+                      passengers=[NS(unit_type=48) for _ in range(4)])
+
+        baseline = arena.opening_roster([bunker(10)])
+        other = bunker(100)
+        self.assertEqual(baseline, arena.opening_roster([other]))
+        other.pos.y += 1
+        self.assertNotEqual(baseline, arena.opening_roster([other]))
+        other.pos.y -= 1
+        other.passengers.pop()
+        self.assertNotEqual(baseline, arena.opening_roster([other]))
+
     def test_every_carrier_must_queue_and_finish_on_its_owners_connection(self):
-        setup = arena.CarrierSetup(2, 2, 104, [])
+        setup = arena.CombatSetup(2, 2, 104, [])
         setup.observe(1, [ship(1, True), ship(2, True)])
         setup.observe(2, [ship(1, True), ship(2)])
         setup.observe(2, [ship(1), ship(2)])
@@ -81,7 +112,7 @@ class CarrierSetupTest(unittest.TestCase):
             setup.verify(64, 64, True, condition)
 
     def test_release_time_and_first_observation(self):
-        setup = arena.CarrierSetup(2, 1, 104, [])
+        setup = arena.CombatSetup(2, 1, 104, [])
         for ready in (144, 152, 156, 184):
             setup.schedule(ready)
             self.assertEqual(setup.dispatch, 188)

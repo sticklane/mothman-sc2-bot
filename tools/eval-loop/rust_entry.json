@@ -1,0 +1,26 @@
+{
+  "scenarios": [
+    {
+      "id": "entry-tanuki", "our_race": "Protoss", "enemy_race": "Terran",
+      "map": "PersephoneAIE_v4.SC2Map", "terrain": "open", "replay_origin": [69.5, 39.5],
+      "tier": "regression", "category": "regression", "source": "custom",
+      "description": "Six Zealots near two loaded Bunkers at the Persephone natural",
+      "p1_units": [["zealot",1,-0.5,1.0],["zealot",1,0.5,2.0],["zealot",1,0,3.0],["zealot",1,1.0,3.0],["zealot",1,-1.0,3.0],["zealot",1,-1.0,1.75]],
+      "p2_units": [["marine",1,-2.0,-4.0],["scv",4,-5.0,-11.0]],
+      "p2_loaded_transports": [
+        {"transport":"bunker","dx":-5.5,"dy":-4.5,"cargo":[["marine",4]]},
+        {"transport":"bunker","dx":-0.5,"dy":-3.5,"cargo":[["marine",4]]}
+      ],
+      "max_loops": 1008
+    },
+    {
+      "id": "entry-lorem", "our_race": "Protoss", "enemy_race": "Zerg",
+      "map": "LeyLinesAIE_v3.SC2Map", "terrain": "open", "replay_origin": [46, 59],
+      "tier": "regression", "category": "regression", "source": "custom",
+      "description": "Six Zealots at the Ley Lines entrance with local Lings and exposed Drones behind",
+      "p1_units": [["zealot",1,0,0],["zealot",1,-1,1],["zealot",1,0,2],["zealot",1,1,2],["zealot",1,0,3],["zealot",1,-1,3]],
+      "p2_units": [["zergling",1,0,-1],["zergling",1,-1,0],["drone",8,0,-18],["queen",1,1,-16]],
+      "max_loops": 1008
+    }
+  ]
+}

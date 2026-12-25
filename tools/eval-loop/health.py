@@ -10,6 +10,7 @@ from loop import read
 from progress import progress
 from result_pages import result_page
 from roach_review import panel as roach_panel
+from rust_panel import panel as rust_panel
 from scorecard import gallery, ladder, new_references, order_panel, scorecard
 
 NAMES = {
@@ -273,6 +274,8 @@ def diagram(state):
             panels.append(f"<article><small>{title}</small><h2>{reason}</h2></article>")
             continue
         lane = meta["lane"]
+        if lane == "rust":
+            continue  # The Rust panel tracks each matched profile.
         try:
             items = examples(meta)
         except (
@@ -488,6 +491,7 @@ button:hover{border-color:#84e5c8}button[aria-pressed=true]{color:#0b2522;backgr
 <h1>Road to 1,700</h1>
 <nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}{opening_review}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
 {alerts}
+{rust_panel(state, root)}
 {release_status}
 {stages}
 <div class="updates"><span id="update-message">Auto-refresh every 10s</span>

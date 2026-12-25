@@ -43,6 +43,52 @@ and all other emitted orders except camera with `charged_events`. Check
 individual rolling windows and every purchase omission. Review travel,
 order changes and nearby allies before calling a repeat wasted.
 
+### Compare Rust releases
+
+The local evaluator reads `runtime/rust-practice.json` once a minute.
+Its `project` is the absolute path of the checkout with the Rust worker.
+The optional `refresh` points at an absolute staging directory containing
+`plan.json`, `previous/` and `candidate/`. The default is
+`ladder/refresh` under the project. A staged release can be tested before
+upload. Neither an edit to the working tree nor an Elo update constitutes
+a new release plan.
+
+The installed service uses the existing evaluator lock, pause and drain
+controls, SC2 admission and disk guard. With the Rust configuration present
+it leaves the Racket jobs and confirmations alone. Move the configuration
+out of runtime to resume the old schedule after the active batch drains.
+The installed scheduler needs both `rust_lane.py` and `rust_panel.py`
+from the installer. Keep the worker and scoring dependencies in the project.
+
+For each new plan, check the exact packages, launchers, fair play caps
+and per-profile policies. Run the packaged matchplay executable through
+the local study interface for six game minutes or until the game ends.
+The first three batches cover all eight Rust profiles on Ley Lines
+against Terran, Torches against Zerg and Magannatha against Protoss.
+The [fourth batch](RUST-ENTRY.md) calls the packaged Protoss rush launchers
+on two replay-derived fights. A change to the tactical harness or catalog
+reruns those fights without repeating the openings.
+
+From the project root, reproduce one opening batch with a fresh output path.
+
+```bash
+arena="$HOME/sc2-local-arena"
+out="$arena/eval-loop/runtime/checks/rust-pair-$(date +%s%N)"
+python3 -B tools/eval-loop/rust_practice.py "$out" --refresh ladder/refresh --batch 0
+```
+
+The dashboard shows completed pairs under Rust practice. Each
+`runtime/runs/*-rust` directory holds the release pins, job, replay
+evidence and comparison. Check the actual Random draw, map, seed, first
+changed command and both teams' losses. Within one binary, require a
+matching observation digest up to the decision. Across versions the
+diagnostic Rust representation can change. Compare the recorded units,
+mineral bank and replay starting bases instead. This does not establish
+identity of every sensor field. Replay APM and accepted unit orders
+describe the full game. Charged events use the governor's own accounting.
+Compare supply and trades at the shared checkpoint. A completed batch
+records evidence and cannot promote a release.
+
 ### Diagnose an opening
 
 Use the verified ZIP run to compare the actual Rust and Racket profiles.

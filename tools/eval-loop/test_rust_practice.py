@@ -1,0 +1,142 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import rust_entry
+import rust_lane
+import rust_practice
+import scheduler
+
+
+class PracticeTests(unittest.TestCase):
+    def test_loaded_defense_requires_both_garrisons_and_active_bot(self):
+        case = json.loads(rust_entry.CATALOG.read_bytes())["scenarios"][0]
+        seed, xy = rust_entry.CASES[case["id"]]
+        row = {
+            "id": case["id"],
+            "challenger": "previous",
+            "duel_seed": seed,
+            "p1_start_xy": xy,
+            "start_loop": 64,
+            "p1_ability_accepted": {"23": 3},
+            "formation_check": {"displaced": []},
+            "p1_start_types": {"zealot": 6},
+            "p2_start_types": {"bunker": 2, "marine": 9, "scv": 4},
+            "opening_condition": {
+                "p2_observed_loop": 64,
+                "rosters": [[[73, []]], [[24, [48] * 4], [24, [48] * 4]]],
+            },
+        }
+        self.assertEqual(
+            rust_entry.check_start(row, case, "previous"), row["opening_condition"]
+        )
+        for key, replacement in [
+            ("start_loop", 60),
+            ("p1_ability_accepted", {}),
+            ("p1_start_xy", [0, 0]),
+            (
+                "opening_condition",
+                {"p2_observed_loop": 64, "rosters": [[], [[24, [48] * 4]]]},
+            ),
+            ("p2_start_types", {"bunker": 2, "marine": 8, "scv": 4}),
+        ]:
+            with patch.dict(row, {key: replacement}), self.assertRaises(ValueError):
+                rust_entry.check_start(row, case, "previous")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = {"jobs": {"drill": {"count": 41}}, "active": {}, "revision": "old"}
+        self.folder = self.root / "ladder/refresh"
+        self.folder.mkdir(parents=True)
+        tools = self.root / "tools"
+        (tools / "eval-loop").mkdir(parents=True)
+        for path in (
+            "sc2-tactics-arena.py",
+            "eval-loop/rust_entry.json",
+            "eval-loop/rust_entry.py",
+        ):
+            (tools / path).touch()
+        self.config = self.root / "rust-practice.json"
+        self.config.write_text(json.dumps({"project": str(self.root)}))
+        self.pin("a")
+        use = patch.object(scheduler, "STATE", self.root)
+        use.start()
+        self.addCleanup(use.stop)
+        scheduler.refresh(self.state, None)
+
+    def pin(self, version):
+        (self.folder / "plan.json").write_text(
+            json.dumps(
+                {
+                    "source": "a" * 40,
+                    "previous": {"T": "old"},
+                    "candidate": {"T": version},
+                }
+            )
+        )
+
+    @patch("scheduler.subprocess.Popen")
+    def test_only_matched_rust_jobs_advance_the_plan(self, popen):
+        s = self.state
+        self.assertIsNone(scheduler.choose("cpu", s, 0))
+        for number in range(rust_lane.BATCHES):
+            self.assertEqual(scheduler.choose("sc2", s, 0), "rust")
+            with self.config.open() as lock:
+                scheduler.launch("sc2", "rust", s, lock)
+                self.assertEqual(popen.call_args.kwargs["pass_fds"], (lock.fileno(),))
+            row = s["active"]["sc2"]
+            self.assertEqual(row["number"], number)
+            self.assertIn("rust_practice.py", popen.call_args.args[0][2])
+            (Path(row["path"]) / "comparison.json").write_text("{}")
+            scheduler.finish(s, "sc2", 0)
+        self.assertEqual(s["jobs"]["drill"], {"count": 41})
+        self.assertIsNone(scheduler.choose("sc2", s, 0))
+        (self.root / "tools/eval-loop/rust_entry.json").write_text("updated")
+        scheduler.refresh(s, None)
+        self.assertEqual(scheduler.choose("sc2", s, 0), "rust")
+        self.assertEqual(
+            rust_lane.prepare(s, s["jobs"]["rust"], self.root)[0]["number"],
+            rust_lane.ENTRY_BATCH,
+        )
+        self.pin("new")
+        scheduler.refresh(s, None)
+        self.assertEqual(scheduler.choose("sc2", s, 0), "rust")
+        self.assertEqual(
+            rust_lane.prepare(s, s["jobs"]["rust"], self.root)[0]["number"], 0
+        )
+
+    @patch("scheduler.subprocess.Popen")
+    def test_failure_backs_off_and_a_missing_report_never_counts(self, _proc):
+        s = self.state
+        with self.config.open() as lock:
+            scheduler.launch("sc2", "rust", s, lock)
+        scheduler.finish(s, "sc2", 0)
+        self.assertIsNone(scheduler.choose("sc2", s, 0))
+        job = s["jobs"]["rust"]
+        self.assertNotIn("count", job)
+        self.assertEqual(scheduler.choose("sc2", s, job["retry"]), "rust")
+
+    @patch("rust_practice.run_match")
+    def test_match_uses_the_archive_policy_and_checks_its_receipt(self, run):
+        manifest = {
+            "race": "Random",
+            "policy": {"rush_goal": True, "expand": True, "gas": True},
+            "matchplay_sha256": "abc",
+            "caps": {"apm": 123, "epm": 95, "burst_apm": 300},
+        }
+        args = self.root, "previous", ("binary", "zip", manifest), ("level", "Zerg", 23)
+        run.return_value = {"binary_sha256": "other", "caps": [123, 95, 300]}
+        with self.assertRaisesRegex(ValueError, "executable"):
+            rust_practice.play(*args)
+        run.return_value = {"binary_sha256": "abc", "caps": [123, 95, 300]}
+        game = json.loads(rust_practice.play(*args).read_bytes())
+        self.assertEqual(game["archive_sha256"], "zip")
+        self.assertEqual(
+            run.call_args.args[2:6], ("Random", 23, [123, 95, 300], "Zerg")
+        )
+        self.assertTrue(run.call_args.kwargs["rush_goal"])
+        self.assertNotIn("wait_for_support", run.call_args.kwargs)

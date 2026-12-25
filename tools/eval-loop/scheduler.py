@@ -12,6 +12,7 @@ import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 
+import rust_lane
 from freeze import ARENA, BASE, REPO, ROOT, daemon, freeze
 from league_practice import credit_league
 from loop import HOME, digest, read
@@ -102,6 +103,8 @@ def drill_floor(state):
 
 
 def choose(pool, state, now):
+    if state.get("rust_practice"):
+        return rust_lane.choose(pool, state, now)
     jobs = state["jobs"]
     revision = state["revision"]
 
@@ -149,6 +152,15 @@ def event(kind, **data):
 
 
 def refresh(state, base):
+    config = STATE / "rust-practice.json"
+    if config.is_file():
+        settings = read(config)
+        project = Path(settings["project"]).resolve(strict=True)
+        folder = Path(settings.get("refresh", project / "ladder/refresh"))
+        state["rust_practice"] = dict(rust_lane.plan(folder, project), project=str(project))
+        state["intake_error"] = None
+        return
+    state.pop("rust_practice", None)
     candidate = freeze(REPO)
     revision = digest(
         [
@@ -182,6 +194,12 @@ def refresh(state, base):
 
 def launch(pool, lane, state, lock):
     job = state["jobs"].setdefault(lane, {})
+    if lane == "rust":
+        path = STATE / "runs" / f"{time.time_ns()}-{lane}"
+        path.mkdir(parents=True)
+        details, command = rust_lane.prepare(state, job, path)
+        meta = dict(lane=lane, path=str(path), start=time.time(), **details)
+        return start_worker(pool, state, lock, meta, command)
     n = job.get("count", 0)
     if job.get("target") != state["revision"]:
         job.update(failures=0, retry=0)
@@ -196,20 +214,27 @@ def launch(pool, lane, state, lock):
         start=time.time(),
         **{k: state[k] for k in ["revision", "baseline", "candidate", "plan"]},
     )
+    command = [
+        sys.executable,
+        "-Bu",
+        str(HOME / "pair.py"),
+        lane,
+        ROOT / meta["baseline"],
+        ROOT / meta["candidate"],
+        path,
+        str(n),
+        meta["plan"],
+    ]
+    return start_worker(pool, state, lock, meta, command)
+
+
+def start_worker(pool, state, lock, meta, command):
+    path = Path(meta["path"])
+    job = state["jobs"][meta["lane"]]
     save(path / "job.json", meta)
     with (path / "worker.log").open("w") as log:
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-Bu",
-                str(HOME / "pair.py"),
-                lane,
-                ROOT / meta["baseline"],
-                ROOT / meta["candidate"],
-                path,
-                str(n),
-                meta["plan"],
-            ],
+            command,
             cwd=HOME,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -229,11 +254,11 @@ def finish(state, pool, code):
     out = STATE / meta["path"]
     done = code == 0 and (out / "comparison.json").exists()
     job.update(last=str(out), finished=time.time(), exit_code=code)
-    if pool == "sc2" and lane not in ("target", "drill") and state.get("drills_first"):
+    if pool == "sc2" and lane not in ("target", "drill", "rust") and state.get("drills_first"):
         # A failed match attempt still consumed the occasional match slot.
         state.update(practice_batches=0, practice_seconds=0)
     if done:
-        if pool == "sc2":
+        if pool == "sc2" and lane != "rust":
             elapsed = max(0, job["finished"] - meta.get("start", job["finished"]))
             if lane in ("target", "drill"):
                 state["practice_batches"] = state.get("practice_batches", 0) + 1

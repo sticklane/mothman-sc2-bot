@@ -108,12 +108,16 @@ decisions. Historical Racket experiments are outside the active queue.
    enemy by 1:30. The repeated shutdown tests recovery under stress.
    See `window-1534/report.md`.
 
-   **Next decision.** How should the first wave enter a defended base?
+   **Next decision.** Why do surviving melee units re-enter a defended base?
    All 46 recent Rust rush player-games across two upload windows
-   reached the wave size, but only 19 won. Reproduce the six Zealots
-   against Marines in 5232955 and protect the successful attack in
-   5234294. Check the first changed order, enemy worker kills and both
-   armies' losses over the next 45 seconds, then follow through to 6:00.
+   reached the wave size, but only 19 won. In a synchronized trial based
+   on 5232955 both versions withdrew the five survivors after the first
+   loss. Both lost two more near the Bunkers after returning. Trace the
+   patrol and local attack orders before changing the initial withdrawal.
+   Keep 5234294 as an open-entry control. Check the first changed order,
+   enemy worker kills and both armies' losses over the next 45 seconds,
+   then follow through to 6:00. See [drills](RUST-ENTRY.md) and
+   `schedule-1550/entry/decision.md`.
    For Zerg, worker kills alone did not distinguish wins from losses.
    Include 5234140 and verify terrain before diagnosing a blocked route.
 
@@ -194,7 +198,7 @@ decisions. Historical Racket experiments are outside the active queue.
 | Area | Working today | Remaining test |
 |---|---|---|
 | Openings | Prerequisites, spending commitments, rush targets and launch deadline | Check each opening's first defender deadline and resumption after interruption. |
-| Continuous drills | Manual Rust runner verifies executable hashes. Scheduled drills still use Racket. | Show a scheduled candidate and control pair with verified Rust hashes. |
+| Continuous drills | Scheduled Rust comparisons verified across all eight profiles, plus two Protoss entry drills | Extend tactical coverage to the other profiles and stress the command limits. |
 | Resilience | Recovery, production delays, income, army counts and combat on matched starts | Compare fighting strength by composition and cover more disruptions. |
 | Proofs | Local funding, first site, release and acknowledgement rules | Prove progress under explicit assumptions about income, placement and acceptance. |
 | Learning | Pro prediction and offline outcome comparisons | Demonstrate better team outcomes on unseen formations. |
@@ -203,12 +207,12 @@ decisions. Historical Racket experiments are outside the active queue.
 ## How to judge an iteration
 
 * Identify both executables and their profiles before counting practice.
-  The Dec 25 background drill manifest for `1798235199151822901-drill`
-  invokes Racket on snapshot `candidate-b3183eb0c1a1135ffbac`. Its run
-  count does not measure Rust exposure. Keep those controls frozen.
-  The first automation change should route the exact Rust archives and
-  a fixed control into comparable drills, recording hashes, matchup,
-  actual Random draw, opening goal, seed and first affected action.
+  The [Rust scheduler](SITUATION-TRAINING.md#compare-rust-releases) tested
+  24 paired openings with identical commands for the two Dec 25 releases.
+  Replay APM averaged 142 in both. Charged events per minute fell from
+  38.0 to 26.8. These starts show an accounting change. They do not
+  establish a gameplay improvement. Keep the earlier Racket activity
+  and Rust practice counts separate.
 * Reproduce one problem and test a plausible counterexample before broad
   evaluation. Keep the original failing clip, observations and receipt.
   Vary the situation on a fresh start. Retire a change if it improves a

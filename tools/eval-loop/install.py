@@ -31,6 +31,8 @@ FILES = (
     "test_defense_retests.py",
     "freeze.py",
     "health.py",
+    "rust_lane.py",
+    "rust_panel.py",
     "result_pages.py",
     "test_health.py",
     "mothman-highlights.service",
