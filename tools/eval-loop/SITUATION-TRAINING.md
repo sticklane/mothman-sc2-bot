@@ -6400,3 +6400,48 @@ The two policy scores are average changes relative to Hold. Positive
 values favor the intervention. Compare them at every horizon. Missing
 outcomes are excluded and counted. A favorable average on a few families
 of fights needs more independent formations before use in play.
+
+## Repair and compare replay selections
+
+The pro sequence decoder applies partial removal masks to ascending full
+unit tags. SC2 packs masks in 32-bit words. The header lengths for a
+selection change and a control group recall differ. They require separate
+alignment when reconstructing the byte that crosses each word boundary.
+The recorded follow-up edits also remove stolen tags from their old groups.
+Applying that change twice can silently select the wrong unit.
+
+Run from the checkout root. Use a fresh output directory. These commands
+compare with the original Dec 25 study and load its two decoder files for
+the historical index. Generate future indexes alongside each new extract.
+
+```bash
+runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+checks="$runtime/checks"
+out="$checks/selection-study"
+mkdir -p "$out/before"
+export PYTHONPATH="$HOME/sc2-local-arena/pylibs:$PWD/tools/eval-loop:$PWD/tools"
+jj file show -r 9ed23c0d tools/eval-loop/volley_timing.py > "$out/before/volley_timing.py"
+jj file show -r 9ed23c0d tools/eval-loop/choice_contacts.py > "$out/before/choice_contacts.py"
+PYTHONPATH="$out/before:$PYTHONPATH" python3 -B -m sequence_comparison index "$runtime" "$out/before.gz"
+python3 -B -m sequence_comparison index "$runtime" "$out/after.gz"
+python3 -B -m order_sequence "$runtime" "$out/final.gz"
+python3 -B -m sequence_advisor "$runtime" "$out/final.gz" "$out/final" \
+  --archive "$checks/medivac-0056/archive.json" --drills "$checks/step-0916"/{fronts,repeat}/*.json
+python3 -B -m sequence_comparison compare \
+  --before "$checks/sequence-1000/orders.gz" "$out/before.gz" "$checks/sequence-1000/verified/model.json" \
+  --after "$out/final.gz" "$out/after.gz" "$out/final/model.json" > "$out/comparison.json"
+```
+
+The comparison matches a unique direct command by replay, player, loop,
+victim tag, selected tags, unit types and outcome. The original and
+corrected cohorts share these commands but use each decoder's own history.
+The identical-input subset also requires unchanged history. Compare the old
+weights (`current`) to `retrained` on the same rows. Lower change Brier
+scores indicate better probability estimates.
+
+On Dec 25 all 4,035 original validation examples matched. Correct forecasts
+rose from 2,006 to 2,025 after restoring command histories. Retraining kept
+that count and improved predictions on additional examples from 3,237 to
+3,399 of 7,263. A decoded selection still cannot prove execution. Of
+72,572 direct commands, 453 lacked a living actor in the tracker on that
+loop. Keep eligibility checks and use a fresh tournament before promotion.

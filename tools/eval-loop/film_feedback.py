@@ -91,6 +91,7 @@ def attach(db, note, clip, body, request, scenarios):
             "enemy",
             "result",
             "match_id",
+            "player_slot",
             "start",
             "end",
             "description",

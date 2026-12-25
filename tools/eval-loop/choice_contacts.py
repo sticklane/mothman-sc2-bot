@@ -75,7 +75,9 @@ def decode(tracker, commands, build):
         if uid not in users:
             continue
         if e["_event"].endswith((".SSelectionDeltaEvent", ".SControlGroupUpdateEvent")):
-            change(groups[uid], e)
+            # Replays emit explicit edits for stolen tags on the same loop.
+            # Eagerly stealing here would apply the portrait removals twice.
+            change(groups[uid], e, explicit_steals=True)
             continue
         if e["_event"] != COMMAND:
             continue

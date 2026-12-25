@@ -58,26 +58,83 @@ RANGED_SAMPLE = frozenset(
 )
 
 
-def cleared(members, mask):
-    """Keep only unambiguous membership. Portrait ordering is not reconstructed."""
+def mask_indices(length, bits, alignment):
+    """Undo s2protocol packing across SC2's 32-bit selection mask words.
+
+    The replay serializer writes words separately. s2protocol reads one
+    bitarray, so each byte straddling a word boundary joins two fragments
+    in the opposite order. In these builds the user/event header occupies
+    5+7 bits after whole bytes of loop delta. The slot adds 4 bits, then
+    subgroup (9) or group operation (3), mask choice (2), and length (9).
+    This leaves an offset of 4 for a selection delta and 6 for a hotkey.
+    """
+    for boundary in range(32, length, 32):
+        tail = min(8 - alignment, length - boundary)
+        shift = length - boundary - tail
+        mask = (1 << (alignment + tail)) - 1
+        byte = (bits >> shift) & mask
+        joined = (byte >> alignment) | ((byte << tail) & mask)
+        bits ^= (byte ^ joined) << shift
+    for offset in range(0, length, 8):
+        width = min(8, length - offset)
+        chunk = bits >> (length - offset - width)
+        for i in range(width):
+            if chunk & (1 << i):
+                yield offset + i
+
+
+def cleared(members, mask, *, alignment=4):
+    """Apply SC2's removal mask to the selection in ascending full-tag order.
+
+    Wire additions are grouped by unit type, not removal index. In a packed
+    mask, s2protocol returns a big-endian sequence of chunks. Within each
+    full byte (and the final short chunk), bit zero is the first portrait.
+    The game omits trailing zero bits, so untouched members must survive.
+    """
     if mask == {"ZeroIndices": []}:
         return set()
     if members is None:
         return None
     if mask == {"None": None}:
         return members
-    if "OneIndices" in mask and set(mask["OneIndices"]) == set(range(len(members))):
-        return set()
-    if "Mask" in mask:
-        length, value = mask["Mask"]
-        if value == 0:
+    if len(mask) != 1:
+        return None
+    kind, value = next(iter(mask.items()))
+    if kind == "Mask":
+        if (
+            not isinstance(value, (tuple, list))
+            or len(value) != 2
+            or not all(type(x) is int for x in value)
+        ):
+            return None
+        length, bits = value
+        if not 0 <= length <= len(members) or not 0 <= bits < 1 << length:
+            return None
+        if not bits:
             return members
-        if length == len(members) and value == (1 << length) - 1:
+        if length == len(members) and bits == (1 << length) - 1:
             return set()
+        removed = set(mask_indices(length, bits, alignment))
+        return {tag for i, tag in enumerate(sorted(members)) if i not in removed}
+    if kind in ("ZeroIndices", "OneIndices"):
+        if not isinstance(value, (tuple, list)) or any(
+            type(x) is not int for x in value
+        ):
+            return None
+        positions = set(value)
+        if len(positions) != len(value) or any(
+            i < 0 or i >= len(members) for i in positions
+        ):
+            return None
+        return {
+            tag
+            for i, tag in enumerate(sorted(members))
+            if (i in positions) == (kind == "ZeroIndices")
+        }
     return None
 
 
-def change(groups, event):
+def change(groups, event, *, explicit_steals=False):
     if "m_delta" in event:
         i = event["m_controlGroupId"]
         delta = event["m_delta"]
@@ -87,14 +144,18 @@ def change(groups, event):
     i, op = event["m_controlGroupIndex"], event["m_controlGroupUpdate"]
     cur = groups[10]
     if op == 2:
-        groups[10] = cleared(groups[i], event["m_mask"])
+        groups[10] = cleared(groups[i], event["m_mask"], alignment=6)
     elif op in (0, 1, 4, 5):
-        old = cleared(groups[i], event["m_mask"]) if op in (1, 5) else set()
+        old = (
+            cleared(groups[i], event["m_mask"], alignment=6) if op in (1, 5) else set()
+        )
         groups[i] = old | cur if cur is not None and old is not None else None
-        if op in (4, 5):
+        if op in (4, 5) and not explicit_steals:
             for other in range(10):
                 if other != i and groups[other] is not None:
                     groups[other] = groups[other] - cur if cur is not None else None
+    elif op == 3:
+        groups[i] = set()
     else:
         groups[i] = groups[10] = None
 

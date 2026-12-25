@@ -1,0 +1,17 @@
+[Unit]
+Description=Dispatch new film room reviews to a trusted local agent worker
+After=mothman-cloud-feedback.service mothman-film-room.service
+ConditionFileIsExecutable=%h/sc2-local-arena/eval-scheduler-ws/tools/eval-loop/film_triage.py
+
+[Service]
+WorkingDirectory=%h/sc2-local-arena/eval-scheduler-ws
+Environment=OMP_NUM_THREADS=1
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/film_wake.py --worker %h/sc2-local-arena/eval-scheduler-ws/tools/eval-loop/film_triage.py
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=60
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

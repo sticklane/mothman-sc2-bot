@@ -23,6 +23,12 @@ def connect(root):
         db.execute("""CREATE TABLE IF NOT EXISTS film_claims(
             note INTEGER PRIMARY KEY REFERENCES notes(id), agent TEXT NOT NULL,
             token TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS film_evidence(
+            note INTEGER PRIMARY KEY REFERENCES notes(id), evidence TEXT NOT NULL)""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_film_evidence
+            AFTER UPDATE OF resolution ON feedback BEGIN
+              DELETE FROM film_evidence WHERE note=NEW.note;
+            END""")
         # Covers withdrawal, resolution and reopening, even between polls.
         db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_film_claim
             AFTER UPDATE OF resolution ON feedback BEGIN
@@ -79,7 +85,11 @@ def claim(db, agent, note=None):
             "INSERT INTO film_claims VALUES(?,?,?,?)", (key, agent, token, now + LEASE)
         )
         item = next(n for n in film_feedback.read_notes(db) if n["id"] == key)
+        evidence = db.execute(
+            "SELECT evidence FROM film_evidence WHERE note=?", (key,)
+        ).fetchone()
         return {
+            "model_review": json.loads(evidence[0]) if evidence else None,
             "token": token,
             "expires": now + LEASE,
             "note": item,
