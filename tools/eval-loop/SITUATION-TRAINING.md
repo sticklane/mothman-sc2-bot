@@ -4846,6 +4846,26 @@ python3 -B tools/eval-loop/gas_pressure.py \
   "$BASELINE/siege" "$CANDIDATE/siege" "$OUTPUT"
 ```
 
+Use the following suite to measure production during repeated attacks on
+the natural. The ten pairs use three maps, TvZ Roaches or TvT Marines, and
+different arrival times and group sizes. Each wave is synthetic. Loop limits,
+spawn offsets and the opponent are fixed within a pair.
+
+```bash
+python3 -B tools/eval-loop/gas_pressure.py \
+  "$BASELINE/siege" "$CANDIDATE/siege" "$OUTPUT" --production all
+```
+
+Read first_changed_commands and production_starts together. The first
+records the first different accepted non-camera command. The second lists
+Terran production, gas and base starts through the last shared sample.
+A missing completion may be an interruption or ongoing work. Compare the
+army across the full spending window as well as the endpoint. Check worker
+and building losses and repeat the control when results swing. The
+capacity_frames_full_run counters include the whole run. Compare them
+directly only at matching run lengths. Danger counts observations where
+growth was deferred, which can be the correct action during a defense.
+
 The four tests use ladder map and race combinations with synthetic attacks
 against a computer opponent. Use --seed 5229413 for two simultaneous attacks
 in TvZ, 5230256 for mixed Terran infantry in PvT, 5230724 for two Marine

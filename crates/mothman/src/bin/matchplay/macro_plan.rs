@@ -177,6 +177,17 @@ fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horiz
         && (1. - unit.order_progress) * product.build_loops <= horizon
 }
 
+fn funds_reinforcement(
+    bank: u32,
+    building: u32,
+    base: u32,
+    supply: u32,
+    sites: u32,
+    unit: u32,
+) -> bool {
+    bank >= building + base + supply + sites * unit
+}
+
 impl Frame {
     pub fn observe(
         world: &World,
@@ -467,6 +478,25 @@ impl Frame {
         } else {
             immediate
         }
+    }
+
+    // A remote fight can last through several production cycles. Grow only
+    // at a safe home with enough left for supply, a base and one full round
+    // of defenders. Placement and the ledger still check the actual order.
+    fn can_grow_production(&self, bank: Resources) -> bool {
+        !self.threatened
+            || (!self.shelter
+                && self.rush.is_none()
+                && self.natural.as_ref().is_some_and(|hall| {
+                    funds_reinforcement(
+                        bank.minerals,
+                        self.building.price().minerals,
+                        hall.price().minerals,
+                        self.supply.price().minerals,
+                        self.sites,
+                        self.combat.price().minerals,
+                    )
+                }))
     }
 
     fn needs_more_gas(
@@ -808,7 +838,8 @@ impl Frame {
             && self.race != WorkerRace::Zerg
             && self.sites > 0
             && !self.building.goal_already_complete()
-            && (self.sites < 3 || (self.combat.open_slots().next().is_none() && !self.threatened))
+            && (self.sites < 3
+                || (self.combat.open_slots().next().is_none() && self.can_grow_production(bank)))
             && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
         if has_home
             && (need_first || expand)
@@ -1021,6 +1052,15 @@ mod tests {
             world.allies.insert(tag.0, unit);
             assert!(!ready_next(&world, &data, tag, 73, 300.));
         }
+    }
+
+    #[test]
+    fn growth_during_defense_preserves_one_round_from_every_site() {
+        let cost = 150 + 400 + 100 + 5 * 50;
+        assert!(funds_reinforcement(cost, 150, 400, 100, 5, 50));
+        assert!(!funds_reinforcement(cost - 1, 150, 400, 100, 5, 50));
+        assert!(!funds_reinforcement(cost, 150, 400, 100, 6, 50));
+        assert!(!funds_reinforcement(cost, 150, 400, 100, 5, 100));
     }
 
     #[test]

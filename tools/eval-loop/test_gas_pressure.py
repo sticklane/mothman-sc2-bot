@@ -1,10 +1,34 @@
 import unittest
 from unittest.mock import patch
 
-from gas_pressure import compare, mine_exchange
+from gas_pressure import PRODUCTION, compare, mine_exchange, production_starts, trial
 
 
 class GasPressure(unittest.TestCase):
+    def test_pressure_plans_guard_against_wrong_replays(self):
+        for name, (seed, count, times) in PRODUCTION.items():
+            self.assertTrue(all(t % 4 == 0 and 2800 <= t < 13440 for t in times))
+            self.assertLessEqual(len(times) * count, 256)
+            with self.assertRaisesRegex(ValueError, "Wrong start"):
+                trial(None, None, None, seed + 1, production=name)
+            with self.assertRaisesRegex(ValueError, "one drill family"):
+                trial(None, None, None, seed, production=name, mines="one")
+
+    def test_construction_cutoff_preserves_pending_sites(self):
+        g = {
+            "buildings": [
+                [0, 1, "CommandCenter", 1, 1, 0, None],
+                [60, 1, "Barracks", 1, 1, 150, None],
+                [70, 1, "Refinery", 2, 2, None, 100],
+                [80, 2, "Factory", 1, 1, 90, None],
+                [101, 1, "Starport", 1, 1, 120, None],
+            ]
+        }
+        self.assertEqual(
+            production_starts(g, 1, 100),
+            [[0, "CommandCenter", 0], [60, "Barracks", None], [70, "Refinery", None]],
+        )
+
     def test_match_settings_and_common_tick(self):
         a = {
             "binary_sha256": "a",

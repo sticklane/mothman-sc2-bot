@@ -91,10 +91,42 @@ MINES = {
 }
 
 
-def trial(arena, binary, folder, seed, *, transfer=None, mines=None):
-    if mines is not None:
+# Attack the natural while production grows. Offsets are relative to the main.
+PRODUCTION_STARTS = {
+    5229465: ("IncorporealAIE_v4", "Zerg", 110, -31, 4),
+    5228800: ("MagannathaAIE_v2", "Zerg", 110, -29, -7),
+    5233356: ("PersephoneAIE_v4", "Terran", 48, 31, -5),
+}
+# Seed, units per attack, arrival loops.
+OPENING_WAVES = range(6912, 11904, 672)
+PRODUCTION = {
+    "incorporeal": (5229465, 2, OPENING_WAVES),
+    "incorporeal-heavy": (5229465, 4, OPENING_WAVES),
+    "magannatha": (5228800, 2, OPENING_WAVES),
+    "magannatha-heavy": (5228800, 4, OPENING_WAVES),
+    "persephone": (5233356, 4, OPENING_WAVES),
+    "magannatha-late": (5228800, 3, range(8352, 12800, 448)),
+    "magannatha-frequent": (5228800, 2, range(9120, 12800, 336)),
+    "incorporeal-frequent": (5229465, 2, range(9120, 12800, 336)),
+    "incorporeal-late": (5229465, 3, range(8688, 12800, 672)),
+    "persephone-late": (5233356, 6, range(8352, 12800, 448)),
+}
+
+
+def trial(arena, binary, folder, seed, *, transfer=None, mines=None, production=None):
+    if sum(v is not None for v in (transfer, mines, production)) > 1:
+        raise ValueError("Choose one drill family")
+    if production is not None:
+        expected, count, times = PRODUCTION[production]
+        if seed != expected:
+            raise ValueError("Wrong start for production drill")
+        level, opponent, kind, x, y = PRODUCTION_STARTS[seed]
+        race, rush, limit, start = "Terran", False, 13440, 2800
+        arrivals = [(t, kind, count, x, y) for t in times]
+        folder = folder / "production" / production
+    elif mines is not None:
         expected, arrivals = MINES[mines]
-        if seed != expected or transfer is not None:
+        if seed != expected:
             raise ValueError("Wrong start for mine drill")
         level, race, opponent = MINE_STARTS[seed]
         rush = False
@@ -237,6 +269,25 @@ def mine_exchange(game, side, home, start, end):
     }
 
 
+def production_starts(game, side, end):
+    """Keep the actual sequence and interrupted foundations through the common cutoff."""
+    return [
+        [start, name, done if done is not None and done <= end else None]
+        for start, owner, name, _, _, done, *_ in game["buildings"]
+        if owner == side
+        and start <= end
+        and name
+        in {
+            "CommandCenter",
+            "Refinery",
+            "RefineryRich",
+            "Barracks",
+            "Factory",
+            "Starport",
+        }
+    ]
+
+
 def compare(before, after):
     if before["binary_sha256"] == after["binary_sha256"] or any(
         before.get(k) != after.get(k)
@@ -270,6 +321,14 @@ def compare(before, after):
                     )
                 }
                 if any(w.get("kind") in (498, 500) for w in m["siege"]["waves"])
+                else {}
+            ),
+            **(
+                {
+                    "production_starts": production_starts(g, m["player_id"], t1),
+                    "capacity_frames_full_run": m["stats"].get("capacity_frames"),
+                }
+                if m.get("race") == "Terran"
                 else {}
             ),
             "workers_lost_since_wave": since["worker_losses"],
@@ -313,15 +372,25 @@ def main():
     which.add_argument(
         "--mines", choices=[*MINES, "all"], help="Run one or all repeated mine drills"
     )
+    which.add_argument(
+        "--production",
+        choices=[*PRODUCTION, "all"],
+        help="Repeated pressure during production growth",
+    )
     args = p.parse_args()
-    if args.mines:
-        names = MINES if args.mines == "all" else [args.mines]
-        jobs = [(MINES[n][0], n) for n in names]
-    elif args.transfer:
-        names = TRANSFERS if args.transfer == "all" else [args.transfer]
-        jobs = [(TRANSFERS[n][0], n) for n in names]
-    else:
-        jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
+    jobs = [(seed, None) for seed in ([args.seed] if args.seed else CASES)]
+    for family, cases in (
+        ("production", PRODUCTION),
+        ("mines", MINES),
+        ("transfer", TRANSFERS),
+    ):
+        choice = getattr(args, family)
+        if choice:
+            jobs = [
+                (cases[name][0], name)
+                for name in (cases if choice == "all" else [choice])
+            ]
+            break
     for seed, case in jobs:
         a, b = [
             trial(
@@ -329,14 +398,13 @@ def main():
                 getattr(args, k),
                 args.output / k,
                 seed,
-                transfer=case if args.transfer else None,
-                mines=case if args.mines else None,
+                **({family: case} if case else {}),
             )
             for k in ("baseline", "candidate")
         ]
         result = compare(a, b)
         if case:
-            result["mines" if args.mines else "transfer"] = case
+            result[family] = case
         print(json.dumps(result), flush=True)
 
 
