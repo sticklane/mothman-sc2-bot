@@ -9,6 +9,7 @@ from parallel_mining import (
     ROSTERS,
     START,
     check_targets,
+    follow_up,
     line,
     model_sample,
     scenario,
@@ -65,6 +66,28 @@ class ParallelMiningTest(unittest.TestCase):
         self.assertEqual(report["budget_omissions"], [[START + 4, 4, 3666]])
         with self.assertRaisesRegex(ValueError, "simultaneous"):
             model_sample({"race": "Terran"}, {}, [frame, current], "main")
+
+    def test_follow_up_counts_late_deaths_once(self):
+        sample = {
+            "tick": 332,
+            "role": "miner",
+            "death_tick": 573,
+            "killer_initial_type": "Zergling",
+        }
+        game = {
+            "case": "main-Terran-screen-usual",
+            "start": 332,
+            "samples": [
+                sample,
+                dict(sample, tick=424),
+                dict(sample, death_tick=572),
+                dict(sample, death_tick=None),
+            ],
+        }
+        result = follow_up([game])["screen"]
+        self.assertEqual(result["miners"], 3)
+        self.assertEqual(result["deaths"], {90: 0, 240: 1, 540: 2})
+        self.assertEqual(result["late_killers"], {"Zergling": 1})
 
     def test_drone_only_consumed_at_new_foundation(self):
         build = {"code": 1, "ability": 1155, "tags": [7], "point": [4, 5]}

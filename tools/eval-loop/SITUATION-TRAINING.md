@@ -137,6 +137,8 @@ Each case sends five Banelings to each of two mining bases. The screen variant a
 
 Use frozen weights from the motion and risk training steps above. Omit both model flags for gameplay measurements alone. The model reports in `base-models.json` and `clean-models.json` use the same first sighting loop for both arms. Check the observed inputs because paths can vary. Compare the 240-loop risk forecast with the distance-only model and the arrival forecast with staying in the same numbered base or lane. Compare order accuracy with the most common recorded order on the same eligible windows. The predictions are offline. Matching a bot order does not establish that the order was good.
 
+Read `follow_up` for cumulative enemy kills among the same miners at 90, 240 and 540 loops from first sighting, including workers who moved away. This group includes workers with no nearby enemy at first sighting. The risk model scores only those with a local contact. Late kills use the killer tag's original unit type when the replay identifies it. Compare both attack variants before crediting an escape.
+
 ### Does an upgrade pay for the production it delays?
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.

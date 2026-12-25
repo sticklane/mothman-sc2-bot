@@ -260,9 +260,33 @@ def review(path, arena, binary, raider, shadow, vision=None, score=False):
     return result
 
 
+def follow_up(games):
+    """Track the same original miners even if they leave the attacked site."""
+    result = {}
+    for game in games:
+        start = game["start"]
+        group = game["case"].split("-")[2]
+        totals = result.setdefault(
+            group, {"miners": 0, "deaths": Counter(), "late_killers": Counter()}
+        )
+        for row in game["samples"]:
+            if row["tick"] != start or row["role"] != "miner":
+                continue
+            totals["miners"] += 1
+            death = row["death_tick"]
+            for horizon in (90, 240, END - start):
+                totals["deaths"][horizon] += int(
+                    death is not None and death <= start + horizon
+                )
+            if death is not None and death > start + 240:
+                totals["late_killers"][row["killer_initial_type"]] += 1
+    return result
+
+
 def score_models(motion, risk, games, out):
     result = evaluate(motion, games)
     result["worker_risk"] = on_drills(json.loads(risk.read_bytes()), games)
+    result["follow_up"] = follow_up(games)
     result["risk_weights"] = sha256(risk)
     save(out, json.dumps(result, indent=2))
 

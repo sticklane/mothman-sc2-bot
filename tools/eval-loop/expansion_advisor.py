@@ -128,6 +128,11 @@ def labeled_windows(host, frames, sites, miners, away, start, worker):
         )
     # The API tag includes high bits absent from the tracker. Keep recycle bits.
     killed = deaths(tracker["events"])
+    killers = {
+        victim: tracker["units"].get(killer, [None, None, "unknown"])[2]
+        for _, kind, _, killer, victim, *_ in tracker["events"]
+        if kind == "kill"
+    }
     for tag in miners:
         key = tag & 0xFFFFFFFF
         unit = tracker["units"].get(key)
@@ -140,7 +145,11 @@ def labeled_windows(host, frames, sites, miners, away, start, worker):
     rows = []
     for tick in range(start, end - 89, 92):
         for row in window(tick, frames, sites, commands, miners, away):
-            row["killed"] = outcome(tick, end, killed.get(row["tag"] & 0xFFFFFFFF))
+            key = row["tag"] & 0xFFFFFFFF
+            row["killed"] = outcome(tick, end, killed.get(key))
+            if tick == start and row["role"] == "miner":
+                row["death_tick"] = killed.get(key)
+                row["killer_initial_type"] = killers.get(key)
             rows.append(row)
     return rows
 
