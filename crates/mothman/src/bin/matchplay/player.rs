@@ -344,7 +344,7 @@ pub fn play(
     let mut final_score = None;
     let mut last_buffs = std::collections::HashSet::new();
     let (result, end_tick, results) = loop {
-        let world = match game.observe_match()? {
+        let mut world = match game.observe_match()? {
             MatchObservation::Playing(w) => w,
             MatchObservation::Ended(end) => {
                 let result = end
@@ -365,6 +365,10 @@ pub fn play(
                 break (format!("{result:?}"), tick, end.results);
             }
         };
+        if let Some(last) = previous.as_deref_mut() {
+            world.placement_failures = std::mem::take(&mut last.placement_failures);
+            world.placement_failures.advance(world.tick);
+        }
         if expected != world.tick {
             return Err("unexpected SC2 clock".into());
         }
@@ -889,6 +893,8 @@ pub fn play(
                     if origin.is_some_and(|o| o.source == 1)
                         && let Action::UnitCommand { tags, .. } = action
                     {
+                        let tick = world.tick;
+                        world.placement_failures.record(tick, action, *result);
                         admitted.retain(|s| !tags.contains(&s.producer.0));
                     }
                 } else if origin.is_none() {

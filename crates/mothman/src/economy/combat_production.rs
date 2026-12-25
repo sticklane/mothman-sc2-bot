@@ -176,7 +176,7 @@ impl CombatProduction {
                 prerequisites_ready = true;
             }
             let producer = ProducerTag(tag);
-            if !unit.orders.is_empty() {
+            if unit.contaminated() || !unit.orders.is_empty() {
                 occupied.push(producer);
             } else if ready && has_required_addon {
                 producers.push(ProductionSlot { producer, index: 0 });
@@ -561,6 +561,11 @@ mod tests {
         assert_eq!(labs(&world).open_slots().count(), 0);
         assert_eq!(tanks(&world).open_slots().count(), 0);
         world.allies.get_mut(&3).unwrap().progress = 1.0;
+        world.allies.get_mut(&1).unwrap().buffs.push(36);
+        let paused = tanks(&world);
+        assert!(paused.prerequisites_ready());
+        assert_eq!(paused.open_slots().count(), 0);
+        world.allies.get_mut(&1).unwrap().buffs.clear();
         world.allies.insert(5, unit(5, SIEGED_TANK));
         let tank = tanks(&world);
         assert_eq!(tank.completed_tags(), &[5]);

@@ -165,7 +165,8 @@ impl Support {
         else {
             return Ok(None);
         };
-        let points = self.sites(world, pylon);
+        let mut points = self.sites(world, pylon);
+        world.placement_failures.exclude(ability, &mut points);
         if points.is_empty() {
             return Ok(None);
         }

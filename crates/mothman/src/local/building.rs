@@ -156,7 +156,7 @@ impl FirstBuilding {
             return self.find_repeat_expansion(game, world, data, building, hall);
         }
         let route_expansion = expansion && compare_routes;
-        let site_groups = if expansion {
+        let mut site_groups = if expansion {
             let mut groups = expansion_sites(hall, world, data);
             if compare_routes {
                 for group in &mut groups {
@@ -171,6 +171,9 @@ impl FirstBuilding {
         } else {
             vec![home_sites(hall, world)]
         };
+        for sites in &mut site_groups {
+            world.placement_failures.exclude(building.ability(), sites);
+        }
         let points: Vec<_> = site_groups.iter().flatten().copied().collect();
         let Some(&first) = points.first() else {
             return Ok(None);
@@ -236,6 +239,9 @@ impl FirstBuilding {
             .collect();
         let mut batches = BTreeMap::<u64, Vec<_>>::new();
         for mut group in groups {
+            world
+                .placement_failures
+                .exclude(building.ability(), &mut group);
             group.retain(|p| !self.awaiting_clearance(*p, world, data));
             if let Some((builder, sites)) = repeat_group(world, group, &builders, &threats) {
                 batches.entry(builder.0).or_default().push(sites);
@@ -348,7 +354,8 @@ impl SiteRequest {
         needs_addon_space: bool,
         checked: &mut usize,
     ) -> Result<SiteChoice, Box<dyn Error>> {
-        let sites = self.sites;
+        let mut sites = self.sites;
+        world.placement_failures.exclude(self.ability, &mut sites);
         let Some(&first) = sites.first() else {
             return Ok(SiteChoice::Exposed(None));
         };

@@ -29,6 +29,7 @@ pub fn digest(world: &World) -> String {
         effects,
         dead_units,
         action_errors,
+        placement_failures: _, // Derived from past receipts, outside this SC2 observation.
         score,
         visibility_map,
         upgrades,

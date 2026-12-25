@@ -168,7 +168,7 @@ impl WorkerProduction {
                 unobserved.remove(&tag);
             }
             if is_producer && ready && !unit.flying {
-                if unit.orders.is_empty() && !unobserved.contains(&tag) {
+                if !unit.contaminated() && unit.orders.is_empty() && !unobserved.contains(&tag) {
                     producers.push(WorkerProducer {
                         slot: ProductionSlot {
                             producer: tag,

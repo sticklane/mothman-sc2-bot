@@ -177,7 +177,10 @@ impl FirstSupply {
         else {
             return Ok(None);
         };
-        let points = home_sites(hall, world);
+        let mut points = home_sites(hall, world);
+        world
+            .placement_failures
+            .exclude(supply.ability(), &mut points);
         // Query the original inner ring first, then look farther out when
         // repeated production has filled the starting area. A temporarily
         // blocked base must not terminate a live game.

@@ -432,3 +432,34 @@ fn captured_game_data_prices_all_three_live_worker_commands() {
         assert_eq!(ledger.available(), Resources::default());
     }
 }
+
+#[test]
+fn contamination_preserves_queues_and_releases_a_producer_on_removal() {
+    let data = data(45, 524, 50, 0, 1.);
+    let mut w = world([unit(1, 18), unit(2, 132), unit(3, 18)]);
+    w.allies.get_mut(&1).unwrap().buffs.push(36);
+    w.allies.get_mut(&3).unwrap().buffs.push(36);
+    w.allies.get_mut(&3).unwrap().orders.push(order(524));
+    let observe = |w: &World| {
+        WorkerProduction::observe(
+            w,
+            &data,
+            WorkerRace::Terran,
+            WorkerObservation::default(),
+            |_| 0,
+        )
+        .unwrap()
+    };
+    let production = observe(&w);
+    assert_eq!(production.workers_including_orders(), 1);
+    assert_eq!(
+        production
+            .open_slots()
+            .map(|s| s.producer.0)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    assert_eq!(production.occupied_producers().count(), 2);
+    w.allies.get_mut(&1).unwrap().buffs.clear();
+    assert_eq!(observe(&w).open_slots().count(), 2);
+}

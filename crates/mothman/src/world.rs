@@ -99,6 +99,37 @@ pub struct Effect {
     pub radius: f32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlacementFailures(Vec<(u32, u32, (f32, f32))>);
+
+impl PlacementFailures {
+    pub fn advance(&mut self, tick: u32) {
+        // A moving blocker can clear. Retry after ten game seconds.
+        self.0.retain(|&(at, _, _)| tick.saturating_sub(at) < 224);
+    }
+
+    pub fn record(&mut self, tick: u32, order: &crate::actions::Action, result: ActionResult) {
+        use crate::actions::{Action, Target};
+        // CantFindPlacementLocation, CantBuildOnThat, CantBuildLocationInvalid.
+        // A busy worker or a resource error says nothing about this site.
+        if matches!(result.0, 41 | 42 | 44)
+            && let Action::UnitCommand {
+                ability,
+                target: Target::Point { x, y },
+                ..
+            } = order
+        {
+            self.0.push((tick, *ability, (*x, *y)));
+        }
+    }
+
+    pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
+        if !self.0.is_empty() {
+            sites.retain(|p| !self.0.iter().any(|&(_, a, q)| a == ability && *p == q));
+        }
+    }
+}
+
 impl World {
     pub fn in_defender_zone(&self, unit: &Unit) -> bool {
         !unit.flying
@@ -239,6 +270,8 @@ pub struct World {
     pub upgrades: Vec<u32>,
     pub dead_units: Vec<u64>,
     pub action_errors: Vec<ActionError>,
+    /// Dispatch can reject a location even after a successful placement query.
+    pub placement_failures: PlacementFailures,
     pub score: Option<PlayerScore>,
     pub visibility_map: Option<VisibilityMap>,
 }
@@ -366,6 +399,13 @@ impl VisibilityMap {
 }
 
 impl Unit {
+    /// Contaminate pauses production and research until the buff disappears.
+    /// Existing orders and completed prerequisites still count.
+    pub fn contaminated(&self) -> bool {
+        const CONTAMINATED: u32 = 36;
+        self.buffs.contains(&CONTAMINATED)
+    }
+
     /// Phoenix lifts can leave stale attack orders and a ground movement flag.
     /// The observed buff, including its removal, determines command availability.
     pub fn lifted(&self) -> bool {
@@ -718,6 +758,35 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_feedback_is_specific_to_the_site_and_ability_and_expires() {
+        use crate::actions::{Action, Target};
+        let mut failures = PlacementFailures::default();
+        let action = Action::UnitCommand {
+            tags: vec![7],
+            ability: 321,
+            queue: false,
+            target: Target::Point { x: 8.5, y: 9.5 },
+        };
+        let original = vec![(8.5, 9.5), (9.5, 9.5)];
+        let mut sites = original.clone();
+        for result in [1, 2, 9, 45] {
+            failures.record(100, &action, ActionResult(result));
+        }
+        failures.exclude(321, &mut sites);
+        assert_eq!(sites, original);
+        failures.record(100, &action, ActionResult(41));
+        failures.advance(104);
+        failures.exclude(319, &mut sites);
+        assert_eq!(sites, original);
+        failures.exclude(321, &mut sites);
+        assert_eq!(sites, [(9.5, 9.5)]);
+        failures.advance(324);
+        let mut sites = original.clone();
+        failures.exclude(321, &mut sites);
+        assert_eq!(sites, original);
+    }
 
     #[test]
     fn first_order_progress_is_separate_from_building_progress() {

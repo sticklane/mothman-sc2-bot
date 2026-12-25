@@ -42,6 +42,7 @@ impl Goal {
                     && u.progress >= 1.
                     && u.orders.is_empty()
                     && !u.lifted()
+                    && !u.contaminated()
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
                     && match self.facility {
@@ -284,6 +285,9 @@ mod tests {
         w.allies.get_mut(&5).unwrap().progress = 0.5;
         assert!(first(&w).is_none());
         w.allies.get_mut(&5).unwrap().progress = 1.;
+        w.allies.get_mut(&5).unwrap().buffs.push(36);
+        assert!(first(&w).is_none());
+        w.allies.get_mut(&5).unwrap().buffs.clear();
         let Some(Step::Study(_, slot)) = first(&w) else {
             panic!("expected research")
         };
