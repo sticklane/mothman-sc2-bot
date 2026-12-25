@@ -112,6 +112,35 @@ Count direct assignments only where both types and the chosen ground unit were v
 
 For each interval with a reported enemy death, inspect the nearby allies on the preceding observation. Overlapping areas count each ally once. Missing actors remain unknown unless SC2 confirmed death. The loss is a net health and shield decrease in the same interval. Other enemies and healing can contribute. Separate intervals with different death coverage, compare final survivors, and check for a change in proposed orders before interpreting the trade.
 
+### Did a target die before the next shot?
+
+Add `--trace-orders` to the previous command. The extra `orders` array follows every accepted direct assignment to a starting actor with a captured observation. It includes other target types and out-of-range orders. Compare its length with `direct` for coverage. Group commands contribute one assignment per actor, target and loop. `first` marks the actor's first recorded direct assignment. Inspect `prior`, `prior_in_ground_range`, `in_ground_range`, `cooldown` and `other_ground_targets` before the command. Ground range uses catalog weapons and collision radii. Upgrades, terrain, weapon modes and legal target restrictions can change actual reach.
+
+Compare `death_after_loops` with `after_loops`, the first observed cooldown increase within three updates. A tie leaves the event order unknown. A cooldown increase cannot identify the victim. A missing death means no confirmed death through `death_watch_loops`. Under fog, a previously visible target may simply disappear. Use paired gameplay trials to test the cost of changing the order.
+
+### Do small formation results transfer to crowded engagements?
+
+```sh
+python3 -B tools/eval-loop/mine_formations.py "$out/large" --review "$runtime/play" --key pro --matchup TvZ --through-loop 22000 --max-side 18
+```
+
+The default remains five units per side. Use up to 64 per side for native formation studies. Larger encounters carry the tracker source, anchor tag and sampling radius in `contact`. The miner skips a group exceeding the requested size and keeps all supported units in an accepted group. Use a fresh output directory for each selection. Group by source game before splitting training and validation. The tracker has rounded positions and incomplete rosters. Drills use new units on local terrain. Reject unmatched openings and report any incomplete spawns separately, including opponents outside starting vision.
+
+### Does matching shooters to armor help across simultaneous fights?
+
+Use a frozen Rust `opening` binary. Select a small set from the previous export in `$fixtures` before running. Keep the same distinct game sources, horizon, seed and action caps across front counts.
+
+```sh
+for fronts in 1 3
+do
+  python3 -B tools/eval-loop/study_formations.py "$opening" "$fixtures" "$out/bonus-$fronts" --arena-dir "$arena" --matchup TvZ --seed 789 --caps 540 260 900 --fronts "$fronts" --observe-until 400 --alternative bonus-fire
+done
+```
+
+The local `bonus-fire` alternative gives a ground shooter a preference only when a reachable armed ground unit takes more damage after base armor than the weapon normally deals before armor. It requires one unambiguous ground weapon. It leaves shared blast threats first and skips this preference in siege groups. The trial uses catalog damage and omits upgrade differences. A deployed Liberator relies on its Defender Zone for automatic fire. Spawning a deployed aircraft without a zone cannot reproduce its original damage.
+
+Read `summary.json` for verified pairs, changed orders and omissions. Compare per-site losses in the raw batch if an extra command changes another fight. Each multi-front trial repeats the same engagement in multiple locations. Count it once. Check the same pro formation at one and three fronts separately and use different source games to test transfer.
+
 ### Can a rush still defend its workers?
 
 Build each candidate in a new directory. Cargo can reuse another variant's library when copies of the same crate share a target directory and preserve file timestamps. The trial builder freezes the source and lockfile and records source and binary hashes. Keep all three output directories under the arena checks directory.

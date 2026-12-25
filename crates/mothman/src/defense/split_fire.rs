@@ -336,6 +336,7 @@ mod tests {
             world.enemies.values(),
             &shooters,
             &Default::default(),
+            &Default::default(),
             |_| false,
         )
         .unwrap()

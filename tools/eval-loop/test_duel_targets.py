@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from duel_targets import choices, impacts, in_range
+from duel_targets import choices, impacts, in_range, trace_orders
 
 
 def unit(kind, x, hp=40, flying=False):
@@ -20,6 +20,51 @@ def unit(kind, x, hp=40, flying=False):
 
 
 class TargetChoicesTest(unittest.TestCase):
+    def test_split_prior_and_target_deaths_from_firing_signal(self):
+        actor = unit(48, 0)
+        actor.weapon_cooldown = 5
+        actor.orders = [SimpleNamespace(ability_id=23, target_unit_tag=2)]
+        fired = unit(48, 0)
+        fired.weapon_cooldown = 11
+        frames = {4: {1: actor}, 8: {1: unit(48, 0)}, 12: {1: fired}}
+        contacts = {4: {2: unit(105, 3), 3: unit(105, 4)}, 8: {2: unit(105, 3)}}
+        first, second = trace_orders(
+            frames,
+            contacts,
+            {4: set(), 8: {3}, 12: {2}},
+            {(4, 1, 3), (8, 1, 2)},
+            {48: 5},
+            4,
+        )
+        self.assertEqual(first["prior"], "switch target")
+        self.assertEqual(first["prior_target"], 2)
+        self.assertTrue(first["prior_in_ground_range"])
+        self.assertEqual(first["other_ground_targets"], 1)
+        self.assertTrue(first["first"])
+        self.assertFalse(second["first"])
+        self.assertEqual(first["death_after_loops"], 4)
+        self.assertEqual(first["after_loops"], 8)
+        self.assertEqual(second["after_loops"], second["death_after_loops"])
+
+    def test_order_visibility_and_incomplete_death_watch(self):
+        actor = unit(48, 0)
+        hidden = unit(105, 3)
+        hidden.display_type = 2
+        (row,) = trace_orders(
+            {4: {1: actor}},
+            {4: {2: hidden}},
+            {4: set(), 12: {2}},
+            {(4, 1, 2)},
+            {48: 5},
+            4,
+        )
+        self.assertIsNone(row["in_ground_range"])
+        self.assertIsNone(row["chosen"])
+        self.assertIsNone(row["health"])
+        self.assertEqual(row["evidence"], "incomplete")
+        self.assertIsNone(row["death_after_loops"])
+        self.assertEqual(row["death_watch_loops"], 0)
+
     def test_options_are_local_to_actor_and_precede_assignment(self):
         actors = {1: unit(48, 0), 2: unit(48, -2)}
         enemies = {3: unit(9, 6), 4: unit(105, 3), 5: unit(9, 5, 7)}

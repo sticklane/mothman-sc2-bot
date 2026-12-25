@@ -14,6 +14,7 @@ mod skirmish;
 mod spacing;
 mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
+mod bonus_fire;
 mod split_fire;
 mod stim;
 use crate::arbitration::Intent;
@@ -28,6 +29,7 @@ const BEAM_ON: u32 = 2375;
 const BEAM_OFF: u32 = 2376;
 pub(crate) const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
+const LIBERATOR_AG: u32 = 734;
 const SHIELD_BATTERY: u32 = 1910;
 const NEXUS: u32 = 59;
 const STRIDE: f64 = 2.2;
@@ -56,6 +58,7 @@ pub enum Directive {
     BreakChase,
     Reinforce,
     SplitFire,
+    BonusFire,
     SkipDuplicates,
     FocusFire,
     SteadyFire,
@@ -139,6 +142,14 @@ pub(crate) fn plan_orders(
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
+    // This local trial changes target assignment only. Keep the usual Hold
+    // movement and queue handling so the comparison isolates that decision.
+    let bonus_fire = directive == Directive::BonusFire;
+    let directive = if bonus_fire {
+        Directive::Hold
+    } else {
+        directive
+    };
     let world = frame.world;
     let mut proposals = Vec::new();
     let mut stimulants = Vec::new();
@@ -174,6 +185,11 @@ pub(crate) fn plan_orders(
             continue;
         };
         if unit.health <= 0.0 || unit.hallucination || kind.structure || unit.lifted() {
+            continue;
+        }
+        // A deployed Liberator fires inside its assigned Defender Zone.
+        // Its catalog range cannot authorize a target relative to the aircraft.
+        if unit.kind == LIBERATOR_AG {
             continue;
         }
         if unit.kind == ORACLE && oracle_needs_toggle(unit, &enemies, &mut proposals) {
@@ -295,6 +311,11 @@ pub(crate) fn plan_orders(
         .filter(|enemy| splash::shared_contact(frame, data, enemy))
         .map(|enemy| enemy.tag)
         .collect();
+    let preferred = if bonus_fire && !siege {
+        bonus_fire::assignments(data, &shooters, &enemies)
+    } else {
+        Default::default()
+    };
     let group_tags = tags;
     let mut assigned_targets = BTreeSet::new();
     while let Some((enemy, mut ready)) = focus(
@@ -305,6 +326,7 @@ pub(crate) fn plan_orders(
             .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
         &shooters,
         &shared_blasts,
+        &preferred,
         |target| directive == Directive::Hold && working_hall(world, data, target, &enemies),
     ) {
         let available = ready.len();
@@ -902,6 +924,7 @@ fn focus<'a>(
     enemies: impl Iterator<Item = &'a Unit>,
     shooters: &[(&'a Unit, &UnitType)],
     shared_blasts: &BTreeSet<u64>,
+    preferred: &bonus_fire::Assignments,
     working_line: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
     enemies
@@ -911,7 +934,13 @@ fn focus<'a>(
             }
             let mut ready: Vec<_> = shooters
                 .iter()
-                .filter(|(unit, kind)| in_reach(unit, kind, enemy))
+                .filter(|(unit, kind)| {
+                    in_reach(unit, kind, enemy)
+                        && (shared_blasts.contains(&enemy.tag)
+                            || preferred
+                                .get(&unit.tag)
+                                .is_none_or(|targets| targets.contains(&enemy.tag)))
+                })
                 .map(|&(unit, _)| unit)
                 .collect();
             if ready.is_empty() {
@@ -1471,6 +1500,7 @@ mod tests {
             [&target].into_iter(),
             &shooters,
             &BTreeSet::new(),
+            &Default::default(),
             |_| false,
         )
         .unwrap();
@@ -1673,6 +1703,27 @@ mod assault_tests {
             );
         }
         (world, data)
+    }
+
+    #[test]
+    fn deployed_liberator_leaves_direct_fire_to_eligible_teammates() {
+        let (mut world, mut data) = reloading_pair();
+        let plane = world.allies.get_mut(&1).unwrap();
+        plane.kind = LIBERATOR_AG;
+        plane.flying = true;
+        plane.cooldown = 0.;
+        plane.orders.clear();
+        data.units.insert(
+            LIBERATOR_AG,
+            UnitType {
+                ground_range: 10.,
+                ..Default::default()
+            },
+        );
+        let shots = plan(&world, &data, &terrain(true), &[1, 2]);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].tags, [2]);
+        assert_eq!(shots[0].order.target, 4);
     }
 
     #[test]
@@ -2580,9 +2631,14 @@ mod raid_tests {
         }
         let squad = [(&ling, &data.units[&105]), (&marine, &data.units[&48])];
         let fire = |hall: &Unit, line: bool| {
-            focus(&data, [hall].into_iter(), &squad, &BTreeSet::new(), |_| {
-                line
-            })
+            focus(
+                &data,
+                [hall].into_iter(),
+                &squad,
+                &BTreeSet::new(),
+                &Default::default(),
+                |_| line,
+            )
             .map(|(_, units)| units.into_iter().map(|u| u.tag).collect::<Vec<_>>())
             .unwrap_or_default()
         };
@@ -2594,6 +2650,7 @@ mod raid_tests {
                 [&hall].into_iter(),
                 &squad[..1],
                 &BTreeSet::new(),
+                &Default::default(),
                 |_| true
             )
             .is_none()

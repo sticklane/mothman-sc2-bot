@@ -25,6 +25,7 @@ STUDY_ALTERNATIVES = (
     "split-fire",
     "skip-duplicates",
     "focus-fire",
+    "bonus-fire",
     "steady-fire",
     "stop-on-loss",
     "assess-raid",

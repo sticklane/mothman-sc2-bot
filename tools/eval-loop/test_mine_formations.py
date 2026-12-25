@@ -22,6 +22,27 @@ def game(positions, **overrides):
 
 
 class MineFormationsTest(unittest.TestCase):
+    def test_large_contacts_preserve_every_local_unit_and_do_not_change_small_rows(
+        self,
+    ):
+        allies = [[5760, 2, "Marine", 48 + i, 27, 50 + i] for i in range(6)]
+        foe = [5760, 1, "Hellion", 49, 28, 70]
+        sample = game(allies + [foe])
+        self.assertEqual(list(formations("review", sample)), [])
+        ((tag, large),) = formations("review", sample, max_side=6)
+        self.assertEqual(len(large["units"]), 7)
+        self.assertEqual(
+            large["contact"], {"source": "tracker", "radius": 11, "anchor": tag}
+        )
+        small = game(allies[:4] + [foe])
+        self.assertEqual(
+            list(formations("review", small, max_side=64)),
+            list(formations("review", small)),
+        )
+        for limit in (0, 65):
+            with self.assertRaises(ValueError):
+                list(formations("review", sample, max_side=limit))
+
     def test_relative_owners_offsets_and_retained_support(self):
         sample = game(
             [

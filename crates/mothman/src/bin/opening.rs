@@ -169,6 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "skip-duplicates"
             | "split-fire"
             | "focus-fire"
+            | "bonus-fire"
             | "steady-fire"
             | "coordinated-fire"
             | "intercept"
@@ -188,6 +189,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "skip-duplicates"
                         | "split-fire"
                         | "focus-fire"
+                        | "bonus-fire"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -750,6 +752,7 @@ fn run(
                     "skip-duplicates"
                         | "split-fire"
                         | "focus-fire"
+                        | "bonus-fire"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -758,6 +761,7 @@ fn run(
             .filter_map(|group| match policy {
                 "intercept" => Some((group.id, Directive::Intercept)),
                 "coordinated-fire" => Some((group.id, Directive::CoordinatedFire)),
+                "bonus-fire" => Some((group.id, Directive::BonusFire)),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "skip-duplicates" => Some((group.id, Directive::SkipDuplicates)),

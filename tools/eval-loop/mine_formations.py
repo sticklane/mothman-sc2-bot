@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 from clips import WORKERS
+from mine_contact_formations import MAX_SIDE as CONTACT_LIMIT
 from mine_fights import CONTACT_RADIUS, position_samples
 from play_review import NonDuel, exclusion, parse
 from replay_archive import OUTPUT, digest, load, paths
@@ -114,8 +115,10 @@ ANCHORS = {
 MATCHUPS = tuple(f"{ours}v{theirs}" for ours in ANCHORS for theirs in ANCHORS)
 
 
-def formations(key, game, *, through_loop=EARLY_END, matchup="TvT"):
+def formations(key, game, *, through_loop=EARLY_END, matchup="TvT", max_side=MAX_SIDE):
     """Yield anchor tag and formation. Identical rosters share one anchor per tick."""
+    if not 1 <= max_side <= CONTACT_LIMIT:
+        raise ValueError(f"max_side must be between 1 and {CONTACT_LIMIT}")
     default = matchup == "TvT"
     unit_ids = UNIT_IDS if default else ALL_UNIT_IDS
     defenses = ARMED_STRUCTURES if default else ALL_DEFENSES
@@ -179,7 +182,7 @@ def formations(key, game, *, through_loop=EARLY_END, matchup="TvT"):
                 continue
             friendly = sum(owner == side for _, owner, *_ in local)
             if not (
-                1 <= friendly <= MAX_SIDE and 1 <= len(local) - friendly <= MAX_SIDE
+                1 <= friendly <= max_side and 1 <= len(local) - friendly <= max_side
             ):
                 continue
             roster = side, tuple(tag for tag, *_ in local)
@@ -197,6 +200,12 @@ def formations(key, game, *, through_loop=EARLY_END, matchup="TvT"):
                     for _, owner, name, dx, dy in local
                 ],
             }
+            if max(friendly, len(local) - friendly) > MAX_SIDE:
+                row["contact"] = {
+                    "source": "tracker",
+                    "radius": CONTACT_RADIUS,
+                    "anchor": anchor,
+                }
             if not default:
                 row["matchup"] = matchup
             yield anchor, row
@@ -235,7 +244,7 @@ def pack_games(folder, key_prefix, matchup="TvT", *, review=OUTPUT):
             raise ValueError(f"cannot read local replay {replay}") from exc
 
 
-def export(games, output, *, through_loop, matchup="TvT"):
+def export(games, output, *, through_loop, matchup="TvT", max_side=MAX_SIDE):
     output.mkdir(parents=True, exist_ok=True)
     eligible = "eligible_tvt" if matchup == "TvT" else "eligible_matchup"
     counts = Counter({"games": 0, eligible: 0, "exported": 0})
@@ -249,7 +258,7 @@ def export(games, output, *, through_loop, matchup="TvT"):
             continue
         counts[eligible] += 1
         for anchor, row in formations(
-            key, game, through_loop=through_loop, matchup=matchup
+            key, game, through_loop=through_loop, matchup=matchup, max_side=max_side
         ):
             destination = output / f"{key}-{row['tick']}-{row['side']}-{anchor}.json"
             destination.write_text(json.dumps(row, separators=(",", ":")) + "\n")
@@ -283,7 +292,15 @@ def main():
         default=EARLY_END,
         help="last tracker loop, inclusive",
     )
+    cli.add_argument(
+        "--max-side",
+        type=int,
+        default=MAX_SIDE,
+        help=f"maximum units per side (1 to {CONTACT_LIMIT}, default {MAX_SIDE}), larger groups use the native contact format",
+    )
     args = cli.parse_args()
+    if not 1 <= args.max_side <= CONTACT_LIMIT:
+        cli.error(f"--max-side must be between 1 and {CONTACT_LIMIT}")
     if args.through_loop < 0:
         cli.error("--through-loop must be nonnegative")
     folder = args.pack if args.pack is not None else args.review
@@ -297,7 +314,11 @@ def main():
     print(
         json.dumps(
             export(
-                games, args.output, through_loop=args.through_loop, matchup=args.matchup
+                games,
+                args.output,
+                through_loop=args.through_loop,
+                matchup=args.matchup,
+                max_side=args.max_side,
             ),
             sort_keys=True,
         )
