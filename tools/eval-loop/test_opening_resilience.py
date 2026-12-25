@@ -112,6 +112,62 @@ class OpeningResilience(unittest.TestCase):
         self.assertEqual(rows["supply"], [60, 60, 60])
         self.assertEqual(rows["end_ticks"], [100, 60, 80])
         self.assertEqual(rows["mining"]["minerals"]["collected"], [None] * 3)
+        self.assertEqual(rows["army_composition"]["arms"], [None] * 3)
+
+    def test_composition_detects_different_armies_with_equal_unit_counts(self):
+        def game(units, end):
+            study = [{"tick": 0}, {"tick": 4, "units": units}]
+            if end == 8:
+                study.append({"tick": 8, "units": [[1, False, 48, 0, 0, 45]]})
+            return {
+                "checkpoints": [
+                    {"tick": tick, "used": 12, "workers": 10, "army": 1}
+                    for tick in range(4, end + 1, 4)
+                ],
+                "study": {"frames": study},
+                "end_tick": end,
+                "result": "Limit",
+            }
+
+        before = game([[1, False, 51, 0, 0, 95]], 8)
+        after = game(
+            [
+                [1, False, 48, 0, 0, 12],
+                [2, False, 45, 0, 0, 45],  # SCV
+                [3, False, 21, 0, 0, 300],  # Barracks
+                [4, True, 105, 0, 0, 35],  # Zergling
+                [5, False, 51, 0, 0, 0],  # Dead Marauder
+                [6, True, 99999, 0, 0, 10],  # Unknown type
+            ],
+            4,
+        )
+        result = common_checkpoint([before, after])
+        self.assertEqual(result["comparison_tick"], 4)
+        self.assertEqual(result["army_units"], [1, 1])
+        comparison = result["army_composition"]
+        self.assertEqual(
+            comparison["ours_change_vs_previous"],
+            [
+                {
+                    "unit_counts": {"Marauder": -1, "Marine": 1},
+                    "known_replacement_value": -75,
+                }
+            ],
+        )
+        ours = comparison["arms"][1]["ours"]
+        self.assertEqual(
+            ours["by_type"],
+            {
+                "Marine": {
+                    "count": 1,
+                    "observed_health_and_shields": 12,
+                    "known_replacement_value": 50,
+                }
+            },
+        )
+        enemy = comparison["arms"][1]["observed_enemy"]
+        self.assertEqual(enemy["by_type"]["Zergling"]["known_replacement_value"], 25)
+        self.assertEqual(enemy["unclassified_type_ids"], {99999: 1})
 
     def test_mining_measures_each_hit_and_keeps_gains(self):
         def game(minerals, gas):

@@ -108,18 +108,23 @@ decisions. Historical Racket experiments are outside the active queue.
    enemy by 1:30. The repeated shutdown tests recovery under stress.
    See `window-1534/report.md`.
 
-   **Next decision.** Why do surviving melee units re-enter a defended base?
-   All 46 recent Rust rush player-games across two upload windows
-   reached the wave size, but only 19 won. In a synchronized trial based
-   on 5232955 both versions withdrew the five survivors after the first
-   loss. Both lost two more near the Bunkers after returning. Trace the
-   patrol and local attack orders before changing the initial withdrawal.
-   Keep 5234294 as an open-entry control. Check the first changed order,
-   enemy worker kills and both armies' losses over the next 45 seconds,
-   then follow through to 6:00. See [drills](RUST-ENTRY.md) and
-   `schedule-1550/entry/decision.md`.
-   For Zerg, worker kills alone did not distinguish wins from losses.
-   Include 5234140 and verify terrain before diagnosing a blocked route.
+   **Resolved for patrols.** In game 5232955 the first loss was near a
+   defended entrance. In the [drills](RUST-ENTRY.md) the retreat worked,
+   then an attack between two mineral lines took the survivors back
+   through the same fight. Rust 13d27d2c48de checks the connecting route.
+   Across three versions of the defended drill, 13 of 18 Zealots survived
+   versus four on the previous build. Both killed 12 workers. Both also
+   cleared the open control with all six Zealots alive. The first fix
+   prevented useful Zerg patrols on two maps. The final version preserved
+   every order in 24 matched openings. See `reentry-1622/report.md`.
+
+   **Next decision.** Can a melee group recognize a bad first approach
+   in time to change it? In 5234140 all 12 opening Zerglings died on
+   a slope to Lings, Queens and a relocated Spine. There was no retreat.
+   Terrain alone cannot establish a blocked route. Reproduce the approach,
+   record what the player sees before the first loss, then vary the
+   defending force on the same terrain. Check both armies and worker
+   losses against an open route. See `reentry-1622/zerg/5234140.md`.
 
 2. **Repeated movement at blocked exits.** Reserved production now runs
    independently of the APM limits. Denied purchase frames fell from 676
@@ -197,12 +202,12 @@ decisions. Historical Racket experiments are outside the active queue.
 
 | Area | Working today | Remaining test |
 |---|---|---|
-| Openings | Prerequisites, spending commitments, rush targets and launch deadline | Check each opening's first defender deadline and resumption after interruption. |
-| Continuous drills | Scheduled Rust comparisons verified across all eight profiles, plus two Protoss entry drills | Extend tactical coverage to the other profiles and stress the command limits. |
-| Resilience | Recovery, production delays, income, army counts and combat on matched starts | Compare fighting strength by composition and cover more disruptions. |
-| Proofs | Local funding, first site, release and acknowledgement rules | Prove progress under explicit assumptions about income, placement and acceptance. |
-| Learning | Pro prediction and offline outcome comparisons | Demonstrate better team outcomes on unseen formations. |
-| Promotion | Staging verifies the eight Rust packages in both seats against the other Rust strategy for their race | Require matched gameplay evidence against the previous Rust version per profile. |
+| Openings | Accepted order, producer and observed birth of the first defender in 68 disrupted starts | Compare readiness at the threatened site with enemy arrival. |
+| Continuous drills | Three scheduled Rust openings per profile and two matched Protoss entry drills | Extend entry drills to Zerg and stress the command limits. |
+| Resilience | Recovery, production gaps, income, unit types, health, cost and combat on matched starts | Check which changes in composition matter in the next fight. |
+| Proofs | AnTT checked conditional progress through an accepted first combat order | Link model transitions to the Rust traces and test completion under renewed disruption. |
+| Learning | Pro prediction, offline outcomes and player-observed defense history by destination | Compare candidate routes on unseen formations, including a choice to wait. |
+| Promotion | Archive checks in both seats and a required matched opening report covering each Rust profile | Review the first changed order and its consequences. Coverage alone cannot decide promotion. |
 
 ## How to judge an iteration
 

@@ -115,9 +115,30 @@ describe the full game. Charged events use the governor's own accounting.
 Compare supply and trades at the shared checkpoint. A completed batch
 records evidence and cannot promote a release.
 
+#### Check the evidence for publication
+
+After the three opening batches complete, run this from the project root.
+Use the actual run directories under the arena. The release plan can
+also live in a staging directory outside the repository.
+
+```bash
+python3 -B -m tools.native_refresh certify "$plan" "$batch0" "$batch1" "$batch2"
+```
+
+The local check reopens 48 game reports and their replays. It checks the
+opponent, seed, map and both executable and archive hashes, then scores
+again at the shared checkpoints. Read `openings.json` in the plan folder.
+Look at the first changed order and the effect on both players for each
+profile. Keep the raw evidence in the arena. Include the summary with the
+release plan. Publication checks its link to the exact plan and all eight
+profiles before upload. This verifies coverage. Review changed outcomes
+and tactical drills before deciding to publish. Restoring the prior
+packages remains possible without the new comparison.
+
 ### Diagnose an opening
 
-Use the verified ZIP run to compare the actual Rust and Racket profiles.
+Use the previous and candidate Rust packages for each profile. Older
+cross-engine runs below are historical references. Keep controls frozen.
 Each release directory holds the unmodified `runs/verified/replays` and
 `cache/mothman_zip` used for those games. To compare a new Rust change,
 build baseline and trial from the same crate path at the respective revisions.
@@ -177,6 +198,25 @@ intervention. The local `siege` executable selects observed allied tags,
 then checks their deaths four loops later. The replay must confirm them.
 A missing target invalidates the test. The controller receives ordinary SC2
 observations. The multiplayer entry point cannot use these losses.
+
+The common checkpoint includes unit counts by type, current health and
+shields, and the resource value of known units. Enemy counts reflect vision
+at that moment. Missing observations and unclassified types are explicit.
+Use the composition alongside timed combat evidence. A replacement cost
+alone cannot establish which army wins.
+
+Check the first combat unit's accepted order, producer and birth, then
+the next order after each interruption. In 68 archived Rust comparisons,
+47 first defenders arrived later than in the quiet control. Use enemy
+arrival and travel to the threatened site to decide whether that mattered.
+An alternative unit can satisfy the defense even if the original order
+does not resume. See `reentry-1622/defense/report.md` in the checks folder.
+
+Run `crates/mothman/proof/check.sh` to check the AnTT model. Progress to
+the first accepted combat order requires sufficient net income, a legal
+placement, matching observations of the building, successful receipts
+and finite delays. A unit birth or a successful defense still needs to
+be measured in SC2.
 
 The default check allows 120 game seconds after the intervention. Compare
 all of the following even on a pass.

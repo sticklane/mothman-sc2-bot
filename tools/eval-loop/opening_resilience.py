@@ -8,9 +8,11 @@ from pathlib import Path
 
 from assault_study import frames, replay, score
 from clips import _streams
+from defender_timing import compare_timing
 from formation_trial import release_caps
 from native_match import resolve_map, run_match, validate_loss_trace
 from native_opening import sha256
+from recovery_composition import compare_composition
 
 RACES = {"T": "Terran", "P": "Protoss", "Z": "Zerg", "X": "Random"}
 RUSH_UNITS = {"Terran": 48, "Protoss": 73, "Zerg": 105}
@@ -331,6 +333,7 @@ def common_checkpoint(games):
         "workers": [c[tick]["workers"] for c in checkpoints],
         "hidden_workers": [c[tick].get("hidden_workers") for c in checkpoints],
         "army_units": [c[tick].get("army") for c in checkpoints],
+        "army_composition": compare_composition(games, tick),
         "mining": mining(games, tick),
         "end_ticks": [g["end_tick"] for g in games],
         "results": [g["result"] for g in games],
@@ -460,6 +463,10 @@ def evaluate(quiet, game, path, case, tick, timeout, single=None):
         ],
         **checkpoint,
         "combat": [combat_outcome(m, checkpoint["comparison_tick"]) for m in games],
+        "defender_timing": compare_timing(
+            games,
+            [list(tracker(Path(m["replay_path"]))) for m in games[:-1]] + [events],
+        ),
     }
 
 

@@ -464,11 +464,13 @@ class CombatSetup:
                       and all(u.tag in self.building for u in ships))
 
 
-def stage_combat(commands, loop):
+def stage_combat(commands, loop, *, replay=False):
     """Spawn both sides in the same observation, before auto-attacks."""
     setup = CombatSetup(0, 0, loop, [c for c in commands if c.HasField("create_unit")])
     commands[:] = [c for c in commands if not c.HasField("create_unit")]
-    setup.schedule(loop)
+    # The seeded replay setup can finish on either side of the first
+    # dispatch boundary. Reserve that window for setup in both arms.
+    setup.schedule(max(64, loop) if replay else loop)
     return setup
 
 
@@ -10639,7 +10641,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if (scen.replay_origin is not None and not has_carriers
                                                 and opp_mode == "dummy" and args.step_size == 4
                                                 and args.duel_seed is not None):
-                                            setup = stage_combat(dbg, gl)
+                                            setup = stage_combat(dbg, gl, replay=True)
                                         dstate["combat_setup"] = setup
                                         if dbg:
                                             await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg)))

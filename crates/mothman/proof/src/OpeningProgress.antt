@@ -1,0 +1,184 @@
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff
+
+-- An abstract observation of the scripted opening's selected first structure,
+-- followed by its first combat train order. Costs and banks use exact units.
+-- Selection includes food_used reaching the building trigger and earlier
+-- supply or building steps yielding the purchase. Ready includes needs_site,
+-- prerequisites_ready and no same-kind ledger claim. Placement means an
+-- actual legal finite point with a builder in both the candidate list and
+-- usable ledger slots. Match the receipt to that particular reservation.
+data Build : Type 0 where
+  build : Bool → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ → Build
+
+-- The mineral and gas inputs are the smaller of the world and available
+-- ledger balances for that resource. Buildings consume zero half-supply.
+short : ℕ → ℕ → Bool
+short price bank = ltb bank price
+
+covered : (price bank : ℕ) → price ≤ bank → short price bank ≡ false
+unfolding short
+covered price bank funds = (ltb-eq-false_iff bank price).1 funds
+
+data Site : Type 0 where
+  missing : Site
+  workerOrder : Site
+  foundation : Site
+  structure : Site
+  changedIdentity : Site
+
+data Phase : Type 0 where
+  planned : Phase
+  accepted : Phase
+  started : Phase
+  complete : Phase
+  armyAccepted : Phase
+  failed : Phase
+
+data Observation : Type 0 where
+  purchase : Build → Observation
+  inspect : Site → Observation
+  train : Bool → Bool → Bool → Bool → Observation
+
+-- The train inputs are selection, CombatProduction readiness, an affordable
+-- open slot, and matching acceptance. The readiness input includes the
+-- first-unit, pending and same-kind gates in reserve_batch.
+admit : Bool → Bool → Bool → Bool → Bool → Bool → Phase
+admit false ready placed receipt mineralShort gasShort = planned
+admit true false placed receipt mineralShort gasShort = planned
+admit true true false receipt mineralShort gasShort = planned
+admit true true true false mineralShort gasShort = planned
+admit true true true true true gasShort = planned
+admit true true true true false true = planned
+admit true true true true false false = accepted
+
+firstArmy : Bool → Bool → Bool → Bool → Phase
+firstArmy false ready slot receipt = complete
+firstArmy true false slot receipt = complete
+firstArmy true true false receipt = complete
+firstArmy true true true false = complete
+firstArmy true true true true = armyAccepted
+
+-- Site observations represent the matching site and one continuous
+-- structure identity. A completed structure can be the first observation.
+-- Loss or changed identity after a recorded foundation can stop progress.
+step : Phase → Observation → Phase
+step planned (purchase (build sel ready placed receipt mc gc minerals gas)) =
+  admit sel ready placed receipt (short mc minerals) (short gc gas)
+step planned (inspect site) = planned
+step planned (train sel ready slot receipt) = planned
+step accepted (inspect foundation) = started
+step accepted (inspect structure) = complete
+step accepted (inspect missing) = accepted
+step accepted (inspect workerOrder) = accepted
+step accepted (inspect changedIdentity) = failed
+step accepted (purchase order) = accepted
+step accepted (train sel ready slot receipt) = accepted
+step started (inspect structure) = complete
+step started (inspect missing) = failed
+step started (inspect changedIdentity) = failed
+step started (inspect workerOrder) = started
+step started (inspect foundation) = started
+step started (purchase order) = started
+step started (train sel ready slot receipt) = started
+step complete (train sel ready slot receipt) = firstArmy sel ready slot receipt
+step complete (inspect missing) = failed
+step complete (inspect changedIdentity) = failed
+step complete (inspect workerOrder) = complete
+step complete (inspect foundation) = complete
+step complete (inspect structure) = complete
+step complete (purchase order) = complete
+step armyAccepted o = armyAccepted
+step failed o = failed
+
+buildingAdmitted : (mc gc minerals gas : ℕ) → mc ≤ minerals → gc ≤ gas →
+  step planned (purchase (build true true true true mc gc minerals gas)) ≡ accepted
+unfolding step admit
+buildingAdmitted mc gc minerals gas m g =
+  ap (λ x. admit true true true true x (short gc gas)) (covered mc minerals m) ∙
+  ap (admit true true true true false) (covered gc gas g)
+
+buildingRejected : (mc gc minerals gas : ℕ) →
+  step planned (purchase (build true true true false mc gc minerals gas)) ≡ planned
+unfolding step admit
+buildingRejected mc gc minerals gas = refl
+
+orderOnly : step accepted (inspect workerOrder) ≡ accepted
+unfolding step
+orderOnly = refl
+
+completedInOneObservation : step accepted (inspect structure) ≡ complete
+unfolding step
+completedInOneObservation = refl
+
+lostFoundation : step started (inspect missing) ≡ failed
+unfolding step
+lostFoundation = refl
+
+-- A gap may be arbitrarily long. Each actual observation in it must leave
+-- the milestone unchanged. The assumptions supply opportunities in order,
+-- so a legal placement in an earlier unfunded frame alone is insufficient.
+data Gap (p : Phase) : Type 0 where
+  empty : Gap p
+  delay : (o : Observation) → step p o ≡ p → Gap p → Gap p
+
+gapSize : (p : Phase) → Gap p → ℕ
+gapSize p empty = 0
+gapSize p (delay o same gap) = gapSize p gap + 1
+
+data Run : Phase → Phase → ℕ → Type 0 where
+  end : (p : Phase) → Run p p 0
+  tick : (p q r : Phase) (n : ℕ) (o : Observation) →
+    step p o ≡ q → Run q r n → Run p r (n + 1)
+
+gapZero : (m : ℕ) → m ≡ 0 + m
+gapZero m = omega
+
+gapNext : (n m : ℕ) → (n + m) + 1 ≡ (n + 1) + m
+gapNext n m = omega
+
+afterGap : (p q : Phase) (m : ℕ) (gap : Gap p) → Run p q m → Run p q (gapSize p gap + m)
+unfolding gapSize
+afterGap p q m empty rest =
+  subst (Run p q) (gapZero m) rest
+afterGap p q m (delay o same gap) rest =
+  subst (Run p q) (gapNext (gapSize p gap) m)
+    (tick p p q (gapSize p gap + m) o same (afterGap p q m gap rest))
+
+opportunityCount : (b s f a : ℕ) →
+  b + ((s + ((f + ((a + (0 + 1)) + 1)) + 1)) + 1) ≡ b + s + f + a + 4
+opportunityCount b s f a = omega
+
+-- Compose four finite opportunity windows. At the building opportunity
+-- both net income bounds, all dispatch gates and acceptance coincide.
+-- Net additions must still be available after competing spending.
+-- Later observations show the matching foundation and its completion.
+-- The final window has a selected, funded, accepted first train order.
+openingProgress : (mc gc minerals gas mg gg mt gt : ℕ) →
+  mc ≤ minerals + mt → gc ≤ gas + gt → mt ≤ mg → gt ≤ gg →
+  (buy seeFoundation seeCompletion trainArmy : Observation) →
+  buy ≡ purchase (build true true true true mc gc (minerals + mg) (gas + gg)) →
+  seeFoundation ≡ inspect foundation →
+  seeCompletion ≡ inspect structure →
+  trainArmy ≡ train true true true true →
+  (b : Gap planned) (s : Gap accepted) (f : Gap started) (a : Gap complete) →
+  Run planned armyAccepted
+    (gapSize planned b + gapSize accepted s + gapSize started f + gapSize complete a + 4)
+unfolding step firstArmy
+openingProgress mc gc minerals gas mg gg mt gt m g gotM gotG buy seeFoundation seeCompletion trainArmy
+  purchased founded completed trained b s f a =
+  subst (Run planned armyAccepted)
+    (opportunityCount (gapSize planned b) (gapSize accepted s) (gapSize started f) (gapSize complete a))
+    (afterGap planned armyAccepted _ b
+      (tick planned accepted armyAccepted _ buy
+        (ap (step planned) purchased ∙ buildingAdmitted mc gc (minerals + mg) (gas + gg)
+          (omega (m, gotM)) (omega (g, gotG)))
+        (afterGap accepted armyAccepted _ s
+          (tick accepted started armyAccepted _ seeFoundation (ap (step accepted) founded)
+            (afterGap started armyAccepted _ f
+              (tick started complete armyAccepted _ seeCompletion (ap (step started) completed)
+                (afterGap complete armyAccepted _ a
+                  (tick complete armyAccepted armyAccepted _ trainArmy (ap (step complete) trained)
+                    (end armyAccepted)))))))))

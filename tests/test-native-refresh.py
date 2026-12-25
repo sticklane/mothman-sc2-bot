@@ -134,6 +134,30 @@ class RefreshTest(unittest.TestCase):
             refresh.DIRECTORY, action or self.action, self.get, upload or self.upload
         )
 
+    def test_missing_or_wrong_profile_evidence_cannot_trigger_an_upload(self):
+        evidence = json.loads((refresh.DIRECTORY / "openings.json").read_bytes())
+        pair = evidence["profiles"]["Mothman-P"]["pairs"][0]
+        for obj, change in (
+            (evidence, {"plan_sha256": "0" * 64}),
+            (evidence, {"profiles": {}}),
+            (evidence["profiles"]["Mothman-TR"], {"pairs": []}),
+            (pair, {"seed": pair["seed"] + 1}),
+            (pair["candidate"], {"archive_sha256": "0" * 64}),
+            (pair["previous"], {"replay_sha256": ""}),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(obj, change),
+                self.assertRaises(ValueError),
+            ):
+                refresh.check_openings(refresh.DIRECTORY, evidence)
+        with patch.object(refresh, "check_openings", side_effect=ValueError("missing")):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.publish()
+            self.assertFalse(self.calls)
+            self.publish(self.revert)
+            self.assertFalse(self.calls)
+
     def test_resume_and_rollback_only_update_the_eight_rust_slots(self):
         def interrupted(number, path):
             self.upload(number, path)

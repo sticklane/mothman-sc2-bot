@@ -50,3 +50,37 @@ predict combat orders. Inspect the first melee loss, the destination of
 the next order and whether the group returns to a defended position.
 See the local `schedule-1550/entry/decision.md` for competitive bot
 references and the movement evidence.
+
+## Track the route after withdrawal
+
+Allow both sides through setup before releasing control at loop 128 in
+the seeded entry scenarios. Discard a pair if one side starts at 64 and
+the other at 128. Check the opening conditions as well as the clock.
+
+With the observations retained, export one row per recipient of an
+accepted point order. Use the output directory from the run above.
+
+```bash
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python python3 -B tools/eval-loop/route_exposure.py \
+  "$out"/entry-*/*/arena.json > "$out/routes.jsonl"
+```
+
+Each row records completed defenses known to the player at the decision.
+The distances use the straight line to the ordered point. The actual path
+can bend around terrain and units. Enemy Bunker occupancy stays unknown.
+Keep `later_outcome` out of model inputs. It records a newly acquired
+defense target through the observation just before the next accepted
+command. Missing observations or an empty defense history leave the
+outcome unknown.
+
+For Rust 13d27d2c48de, the original Bunker drill and two variations
+showed nine such acquisitions on the previous build and zero observed
+on the candidate. The candidate kept 13 of 18 Zealots alive versus
+four, with 12 enemy workers killed on each side of the comparison.
+The open drill kept all six and killed eight workers on both builds.
+These variations share a starting scenario. Of seven professional
+Zealot contacts with Bunkers in 606 replays, only two had sampled exits
+and both were later in the game. Neither showed a sampled return.
+The current movement model cannot score a decision to withhold an order.
+See `reentry-1622/pro/findings.md` and `reentry-1622/pro/hazard_learning.md`.

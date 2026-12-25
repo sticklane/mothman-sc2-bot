@@ -1,3 +1,4 @@
+pub mod OpeningProgress
 from std.Bool use Bool, false, true, ◌&&◌, and-eq-true_iff
 from std.Path use refl, ◌≡◌
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌

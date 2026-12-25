@@ -256,8 +256,65 @@ def live(get, *, participation):
     return rows
 
 
+def check_openings(folder, report):
+    """Check the portable summary at publication, without local replay access."""
+    sys.path.insert(0, str(ROOT / "tools/eval-loop"))
+    from rust_lane import STARTS
+
+    path = folder / "plan.json"
+    plan = json.loads(path.read_bytes())
+    if (
+        report["plan_sha256"] != fingerprint(path)["sha256"]
+        or report["source"] != plan["source"]
+        or report["profiles"].keys() != RUST.keys()
+        or report["pair_count"] != len(STARTS) * len(RUST)
+    ):
+        raise ValueError("Expected matched openings for this exact Rust plan")
+    for name, profile in report["profiles"].items():
+        pairs = profile["pairs"]
+        if tuple((p["map"], p["opponent"], p["seed"]) for p in pairs) != STARTS:
+            raise ValueError(f"Missing matched openings for {name}")
+        for pair in pairs:
+            for arm in ("previous", "candidate"):
+                record = pair[arm]
+                if (
+                    record["archive_sha256"] != plan[arm][name]["sha256"]
+                    or not re.fullmatch("[0-9a-f]{64}", record["replay_sha256"])
+                    or not re.fullmatch("[0-9a-f]{64}", record["game_sha256"])
+                    or not 0 < pair["comparison_tick"] <= record["end_tick"]
+                    or not pair["metrics"]["accepted_unit_orders_per_minute"][arm] > 0
+                ):
+                    raise ValueError(f"Unverified {arm} opening for {name}")
+
+
+def certify(folder, runs):
+    """Only local verification has access to the raw replays and telemetry."""
+    sys.path.insert(0, str(ROOT / "tools/eval-loop"))
+    from rust_evidence import verify
+
+    report = verify(folder, runs)
+    for profile in report["profiles"].values():
+        for pair in profile["pairs"]:
+            pair.pop("run")
+    check_openings(folder, report)
+    output = folder / "openings.json"
+    tmp = output.with_suffix(".new")
+    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    tmp.replace(output)
+    print(
+        f"Verified {report['pair_count']} opening pairs, {report['changed_order_pairs']} with changed orders"
+    )
+
+
+def release_inputs(folder, action, *, smoke=False):
+    selected = select(folder, action, smoke=smoke)
+    if action.startswith("refresh-"):
+        check_openings(folder, json.loads((folder / "openings.json").read_bytes()))
+    return selected
+
+
 def publish(folder, action, get, upload):
-    old, new, paths = select(folder, action)
+    old, new, paths = release_inputs(folder, action)
     current = live(get, participation=True)
     # An interrupted release can leave either pinned version in each Rust slot.
     for name, (digest, _) in current.items():
@@ -317,6 +374,9 @@ def main():
     prep.add_argument("source")
     for key in ("ratings", "before", "after", "results", "destination"):
         prep.add_argument(key, type=Path)
+    evidence = commands.add_parser("certify")
+    evidence.add_argument("folder", type=Path)
+    evidence.add_argument("runs", type=Path, nargs="+")
     commands.add_parser("check").add_argument("action")
     record = commands.add_parser("sync")
     record.add_argument("action")
@@ -325,8 +385,10 @@ def main():
     args = parser.parse_args()
     if args.command == "smoke":
         smoke(args.packages, args.maps, args.output)
+    elif args.command == "certify":
+        certify(args.folder, args.runs)
     elif args.command == "check":
-        select(DIRECTORY, args.action, smoke=True)
+        release_inputs(DIRECTORY, args.action, smoke=True)
     elif args.command == "stage":
         stage(
             args.source,

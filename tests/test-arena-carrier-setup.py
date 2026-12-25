@@ -46,17 +46,17 @@ class CarrierSetupTest(unittest.TestCase):
         self.scen.replay_origin = [68.5, 40.5]
         self.assertFalse(arena.quiet_stalemate(self.scen, 400, 300, False))
         actors = [create(1, "zealot", 6), create(2, "marine")]
-        for loop in (16, 48, 52, 56):
+        for loop in (16, 48, 52, 56, 60, 64, 68, 120):
             commands = [*actors, self.admin]
-            setup = arena.stage_combat(commands, loop)
+            setup = arena.stage_combat(commands, loop, replay=True)
             self.assertEqual(commands, [self.admin])
             self.assertEqual(setup.deferred, actors)
-            self.assertEqual(setup.dispatch, 60)
+            self.assertEqual(setup.dispatch, 124)
             condition = {side: arena.opening_condition([ship(1)]) for side in ("p1", "p2")}
-            setup.verify(64, 64, True, condition)
+            setup.verify(128, 128, True, condition)
             condition["p1"]["hp_missing"] = 6
             with self.assertRaises(ValueError):
-                setup.verify(64, 64, True, condition)
+                setup.verify(128, 128, True, condition)
 
     def test_opening_comparison_ignores_new_tags_but_not_cargo_or_position(self):
         def bunker(tag):
