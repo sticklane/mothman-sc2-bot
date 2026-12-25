@@ -83,6 +83,7 @@ pub struct TagOmission {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OmissionReason {
+    PredictedExposure,
     EmptySelection,
     InvalidAbility,
     InvalidTarget,

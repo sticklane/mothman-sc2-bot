@@ -5035,3 +5035,38 @@ combines up to 24 local examples with the same-clock rate adjusted for how
 many copies already exist and whether a copy is underway. Compare actual
 starts on the ladder before proposing changes. A pro holdout does not
 establish a ladder gain.
+
+### Can workers leave a threatened mineral line without stopping a distant attack?
+
+A worker can reach a safe patch and then die carrying minerals back. Check both legs
+of the trip. In the Rust runtime an observed hazard can exclude a single worker from
+a proposal. Look for `PredictedExposure` in the schedule trace. A replacement move
+still needs event budget. Its value estimates replacement cost divided by one plus
+the remaining escape margin in game loops. A shot, spell, construction reservation
+or mine order elsewhere can still proceed. This estimate ranks rescues and is not a
+calibrated prediction of death.
+
+Use two frozen matchplay binaries and the same raider. Each case changes only the
+angle of a Liberator at the starting mineral line. Three friendly Tanks engage away
+from home. The Liberator deploys at loop 44 and receives its release order at 464.
+
+```sh
+for case in minerals minerals-north minerals-west
+do
+    python3 -B tools/eval-loop/liberator_drill.py "$case" "$before" "$after" "$raider" "$out/$case" --limit 1344
+done
+```
+
+Inspect `comparison.json` for the first changed command, state drift, the confirmed
+active zone, worker deaths, final hall assignments, minerals collected and Tank
+losses. Use a fresh directory for repeats. Compare at 704 loops too. A short window
+can reward leaving workers in danger because the survivors have yet to resume mining.
+Check the two trial files for repeated Move and Gather on one worker. A scheduled
+command or a successful acknowledgement alone cannot establish survival.
+
+For pro comparisons use the same player's expansion contact and remote fight in
+one game, similar clocks and facility counts, the same openings and hall stage.
+Check new foundations separately from unit completions. A unit that finishes now
+may have been ordered before contact. Separate targeted shots from point attacks
+when evaluating a proposed dive on a splash unit. Use nearby losses, returned
+value and structure damage together to decide whether another wave should follow.

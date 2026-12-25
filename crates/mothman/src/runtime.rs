@@ -1,5 +1,6 @@
 //! Connect assigned defenses and external proposals to the SC2 command scheduler.
 
+mod consequences;
 mod recall;
 mod targeting;
 use crate::actions::{Action, ActionAck, ActionCodecError, ActionResult, Target};
@@ -91,6 +92,7 @@ impl std::error::Error for RuntimeError {
 }
 
 pub struct Runtime {
+    exposure: defense::exposure::Warning,
     recall: recall::Transit,
     targeting: targeting::Restrictions,
     scheduler: Scheduler,
@@ -112,6 +114,7 @@ struct Pending {
 impl Runtime {
     pub fn new(caps: Caps) -> Result<Self, RuntimeError> {
         Ok(Self {
+            exposure: Default::default(),
             recall: recall::Transit::default(),
             targeting: Default::default(),
             scheduler: Scheduler::new(caps).map_err(RuntimeError::Schedule)?,
@@ -208,7 +211,7 @@ impl Runtime {
             .map(|(&tag, _)| tag)
             .collect();
         let mut prefiltered = Vec::new();
-        let candidates = proposals::<TRACE>(
+        let mut candidates = proposals::<TRACE>(
             &input,
             &self.queued,
             &self.targeting,
@@ -216,6 +219,15 @@ impl Runtime {
             &controlled,
             &mut prefiltered,
         )?;
+        self.exposure.update(world);
+        consequences::apply::<TRACE>(
+            &input,
+            &controlled,
+            &self.exposure,
+            &self.primary,
+            &mut candidates,
+            &mut prefiltered,
+        );
         let recovering_tags = candidates
             .iter()
             .filter(|candidate| candidate.intent == Intent::Routine)
@@ -248,6 +260,11 @@ impl Runtime {
             for mut row in prefiltered {
                 if let Some(index) = row.candidate {
                     let trace = &mut traces[index];
+                    if !row.proposed_tags.is_empty() {
+                        trace
+                            .omissions
+                            .retain(|o| o.reason != OmissionReason::EmptySelection);
+                    }
                     trace.proposed_tags = row.proposed_tags;
                     row.omissions.append(&mut trace.omissions);
                     trace.omissions = row.omissions;

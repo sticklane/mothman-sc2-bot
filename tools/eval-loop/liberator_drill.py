@@ -20,6 +20,10 @@ CASES = {
     "center": ([104, 40], [108, 51], [105, 48]),
     "close": ([136, 64], [141, 54], [138, 51]),
     "moving": ([136, 64], [141, 54], [138, 51]),
+    # Threaten the starting mineral line during the same distant Tank push.
+    "minerals": ([104, 40], [33, 145], [30, 142]),
+    "minerals-north": ([104, 40], [36, 146], [33, 143]),
+    "minerals-west": ([104, 40], [31, 141], [28, 138]),
     "reverse": ([40, 108], [35, 124], [38, 121]),
 }
 
@@ -184,7 +188,12 @@ def review(folder):
         (u[5] for f in trace for u in f.get("units", []) if u[1] and u[2] == 18),
         default=None,
     )
+    end = host["checkpoints"][-1]
+    if end["tick"] != host["end_tick"]:
+        raise ValueError("missing final economy checkpoint")
     result.update(
+        surviving_workers=end["workers"],
+        assigned_at_halls=sum(base["assigned"] for base in end["bases"]),
         liberator_kills=sum(
             r[2] in ("SiegeTank", "SiegeTankSieged")
             and r[5] in ("LiberatorAG", "Liberator")

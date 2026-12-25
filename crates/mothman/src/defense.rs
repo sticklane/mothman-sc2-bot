@@ -3,6 +3,7 @@
 pub mod fort;
 mod intercept;
 pub use intercept::defended_structure;
+pub(crate) mod exposure;
 mod mineral_escape;
 mod mineral_support;
 mod recall;
@@ -24,7 +25,7 @@ use std::f64::consts::FRAC_PI_8;
 use crate::perception::{ORACLE, PULSAR_RANGE, beam_active, ground_range};
 const BEAM_ON: u32 = 2375;
 const BEAM_OFF: u32 = 2376;
-const MOVE: u32 = 16;
+pub(crate) const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
 const SHIELD_BATTERY: u32 = 1910;
 const NEXUS: u32 = 59;
@@ -1189,6 +1190,18 @@ fn escape(
     unit: &Unit,
     hazards: &[Hazard],
 ) -> Option<Point> {
+    escape_with_strides(world, data, map, unit, hazards, &[STRIDE], true)
+}
+
+fn escape_with_strides(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    hazards: &[Hazard],
+    strides: &[f64],
+    keep_move: bool,
+) -> Option<Point> {
     let start = xy(unit);
     let clearance = |point| {
         hazards
@@ -1197,7 +1210,8 @@ fn escape(
             .fold(f64::INFINITY, f64::min)
     };
     let initial = clearance(start);
-    if let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
+    if keep_move
+        && let Some(order) = unit.orders.first().filter(|order| order.ability == MOVE)
         && let Some((x, y)) = order.point
     {
         let point = (f64::from(x), f64::from(y));
@@ -1208,8 +1222,11 @@ fn escape(
             return None;
         }
     }
-    (0..16)
-        .map(|index| step(start, f64::from(index) * FRAC_PI_8, STRIDE))
+    strides
+        .iter()
+        .flat_map(|&stride| {
+            (0..16).map(move |index| step(start, f64::from(index) * FRAC_PI_8, stride))
+        })
         .filter(|&point| {
             clearance(point) > initial
                 && clear_footprint(world, data, point)

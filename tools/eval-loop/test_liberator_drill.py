@@ -4,6 +4,16 @@ from liberator_drill import scenario, sighting_metrics, tank_metrics
 
 
 class ZoneDrill(unittest.TestCase):
+    def test_different_mineral_line_angles_keep_the_same_distant_push(self):
+        targets = set()
+        for case in ("minerals", "minerals-north", "minerals-west"):
+            zone = scenario(case)["zone"]
+            self.assertEqual(zone["tanks"], scenario("first")["zone"]["tanks"])
+            x, y = zone["target"]
+            self.assertLess((x - 33.5) ** 2 + (y - 138.5) ** 2, 7 ** 2)
+            targets.add((x, y))
+        self.assertEqual(len(targets), 3)
+
     def test_effect_owner_footprint_and_tag_continuity(self):
         zone = scenario("path")["zone"]
         tanks = [[tag, False, 33, 104, 40, 175] for tag in (1, 2, 3)]

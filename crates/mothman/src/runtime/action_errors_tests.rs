@@ -551,3 +551,157 @@ fn only_matched_weapon_failures_restrict_direct_attacks_on_that_target() {
         assert!(rt.targeting.is_empty());
     }
 }
+
+fn exposed_miner() -> World {
+    let mut obs = world(4);
+    let miner = obs.allies.get_mut(&1).unwrap();
+    miner.kind = 104;
+    miner.x = 11.;
+    miner.y = 8.;
+    miner.radius = 0.375;
+    obs.effects.push(crate::world::Effect {
+        id: 7,
+        positions: vec![(5., 8.)],
+        ..Default::default()
+    });
+    obs
+}
+
+#[test]
+fn evacuation_keeps_production_and_retries_failed_moves_without_spamming() {
+    let mut state = runtime();
+    let mut obs = exposed_miner();
+    let mut task = candidate(3666, 2, &[1], Intent::Routine);
+    task.value = u64::MAX;
+    let train = Candidate {
+        target: Target::None,
+        ..candidate(1342, 0, &[2], Intent::Routine)
+    };
+    step(&mut state, &obs, &[task.clone(), train]).unwrap();
+    assert_eq!(state.last_primary(1).unwrap().ability, 16);
+    assert_eq!(state.last_primary(2).unwrap().ability, 1342);
+    obs.tick = 8;
+    obs.effects.clear();
+    assert!(
+        step(&mut state, &obs, &[task.clone()])
+            .unwrap()
+            .actions()
+            .is_empty()
+    );
+    obs.tick = 12;
+    obs.action_errors.push(failure(1, 16));
+    step(&mut state, &obs, &[task.clone()]).unwrap();
+    assert_eq!(state.last_primary(1).unwrap().tick, 12);
+    obs.tick = 24;
+    obs.action_errors.clear();
+    assert!(
+        step(&mut state, &obs, &[task.clone()])
+            .unwrap()
+            .actions()
+            .is_empty()
+    );
+    obs.tick = 28;
+    step(&mut state, &obs, &[task]).unwrap();
+    assert_eq!(state.last_primary(1).unwrap().ability, 3666);
+}
+
+#[test]
+fn a_queued_return_cannot_undo_a_safe_route() {
+    let mut state = runtime();
+    let mut obs = exposed_miner();
+    obs.allies.get_mut(&1).unwrap().x = 14.;
+    let safe = Candidate {
+        target: Target::Point { x: 15., y: 8. },
+        ..candidate(16, 0, &[1], Intent::Routine)
+    };
+    let back = Candidate {
+        target: Target::Point { x: 5., y: 8. },
+        ..candidate(16, 0, &[1], Intent::Queue)
+    };
+    let next = Candidate {
+        intent: Intent::Queue,
+        ..safe.clone()
+    };
+    let (batch, rows) = state
+        .step_traced(FrameInput {
+            world: &obs,
+            data: &UnitData::default(),
+            map: &map(),
+            groups: &[],
+            external: &[safe, back, next],
+            camera: None,
+            request_id: 4,
+        })
+        .unwrap();
+    assert_eq!(batch.actions().len(), 1);
+    for row in &rows[1..] {
+        assert_eq!(row.proposed_tags, [1]);
+        assert_eq!(
+            row.omissions,
+            [TagOmission {
+                tag: Some(1),
+                reason: OmissionReason::PredictedExposure
+            }]
+        );
+    }
+}
+
+#[test]
+fn the_last_event_goes_to_the_more_urgent_exit_across_worker_types() {
+    let mut obs = exposed_miner();
+    let mut data = UnitData::default();
+    for kind in [45, 84, 104] {
+        data.units.insert(
+            kind,
+            crate::world::UnitType {
+                movement_speed: 4.,
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+    }
+    obs.effects.push(crate::world::Effect {
+        id: 1,
+        positions: vec![(14., 14.)],
+        ..Default::default()
+    });
+    // Keep the two exits disjoint so one move cannot save both groups.
+    obs.effects[0].radius = 2.;
+    obs.effects[0].positions = vec![(2., 2.)];
+    obs.allies.get_mut(&1).unwrap().x = 2.;
+    obs.allies.get_mut(&1).unwrap().y = 2.;
+    let mut other = obs.allies[&1].clone();
+    other.tag = 2;
+    other.x = 14.;
+    other.y = 14.;
+    for kind in [45, 84, 104] {
+        other.kind = kind;
+        obs.allies.insert(2, other.clone());
+        let mut state = Runtime::new(Caps {
+            apm: 1.,
+            epm: 1.,
+            burst_apm: 12.,
+        })
+        .unwrap();
+        let batch = state
+            .step(FrameInput {
+                world: &obs,
+                data: &data,
+                map: &map(),
+                groups: &[],
+                external: &[],
+                camera: None,
+                request_id: 4,
+            })
+            .unwrap();
+        let [
+            Action::UnitCommand {
+                tags, ability: 16, ..
+            },
+        ] = batch.actions()
+        else {
+            panic!("expected one evacuation")
+        };
+        assert_eq!(tags, &[2]);
+    }
+}
