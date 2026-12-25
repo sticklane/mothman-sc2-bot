@@ -167,6 +167,21 @@ Read `pro_windows` for group selections, command destinations relative to nearby
 
 Each trial contributes one trade across its fronts. The offline majority rule chooses the measured attack-move arm only when more than half of the initial control defenders receive that prediction. The remaining trials retain the control result and contribute zero change. Compare the totals against always using the alternative. Keep the one-front and parallel results separate. A positive resource change means more resources traded in our favor including a friendly fire penalty. These trials do not change ladder policy.
 
+### Does the same withdrawal choice work in simultaneous fights?
+
+Run the covered withdrawal study above with one and three fronts. Score both with the same frozen weights. For multiple matchups, pass all the corresponding summary files for each front count together.
+
+```sh
+python3 -B tools/eval-loop/formation_advisor.py "$out/contact/motion.json" "$arena/eval-loop/inputs/pro-packs" "$out/choice-1.json" "$out/withdraw-1/summary.json"
+python3 -B tools/eval-loop/formation_advisor.py "$out/contact/motion.json" "$arena/eval-loop/inputs/pro-packs" "$out/choice-3.json" "$out/withdraw-3/summary.json" --single-front "$out/choice-1.json"
+```
+
+The model predicts the next order. A move can go in any direction. To test how useful that signal is, the evaluator chooses the measured withdrawal arm only when a strict majority of starting defenders across all sites have a move forecast. The other trials keep ordinary defense. The model never sees the trade or omitted orders. The Rust controller decides which exposed units can withdraw together.
+
+In `covered_withdrawal`, compare the selected trade with always enabling withdrawal and the expected trade from choosing the same number of trials uniformly within each matchup and front count. All three totals are changes from ordinary defense. Omitted unit orders include retries. Read `front_comparison` for the intersection of identical formations under the same settings. A reversal requires opposite nonzero signs. Check the histories before attributing reversals to command limits. Spawn geometry can also change across sites.
+
+Compare `pro` and `pro_no_history` in the summary to measure how much the missing history at drill start matters. Both use the exact same pro positions and labels. The second hides prior orders, travel and destination. Neither contributes votes to the drill choice.
+
 ### Does matching shooters to armor help across simultaneous fights?
 
 Use a frozen Rust `opening` binary. Select a small set from the previous export in `$fixtures` before running. Keep the same distinct game sources, horizon, seed and action caps across front counts.

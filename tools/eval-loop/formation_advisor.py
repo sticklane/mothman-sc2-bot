@@ -5,6 +5,7 @@ to the replay anchor. Never assume SC2 spawned identical units in tag order.
 """
 
 import argparse
+import hashlib
 import json
 from collections import Counter, defaultdict
 from math import dist
@@ -167,6 +168,21 @@ def source(path, fixture, contact_model):
     return samples, anchor, landmarks(data["units"]), build, window
 
 
+def without_history(row):
+    """Keep the pro snapshot and labels, hide order and movement history as at spawn."""
+    split, digest, context, movement, order, arrival = row
+    matchup, name, _, _, *local = context
+    x, y, _, _, _, _, _, _, scale = movement
+    return (
+        split,
+        digest,
+        (matchup, name, "unknown", None, *local),
+        (x, y, False, 0, 0, False, 0, 0, scale),
+        order,
+        arrival,
+    )
+
+
 def drill(front, fixture, anchor, sites, contact_model):
     side, tick = fixture["side"], fixture["tick"]
     guards, attackers = front["guards"], front["attackers"]
@@ -235,6 +251,11 @@ def drill(front, fixture, anchor, sites, contact_model):
 
 
 def trials(paths, failures):
+    for fixture, trial, config, delta in verified_trials(paths, failures):
+        yield fixture, trial, config["alternative"], delta
+
+
+def verified_trials(paths, failures):
     seen = set()
     for path in paths:
         study = json.loads(path.read_bytes())
@@ -263,14 +284,14 @@ def trials(paths, failures):
             yield (
                 fixture,
                 trial,
-                config["alternative"],
+                config,
                 entry["comparison"]["paired_deltas"][0],
             )
 
 
-def attack_move_result(forecasts, delta):
+def majority_result(forecasts, delta, order):
     """Choose one measured arm per trial from pre-command predictions only."""
-    votes = sum(order == "attack" for order in forecasts)
+    votes = forecasts.count(order)
     picked = 2 * votes > len(forecasts)
     trade = net_trade(delta["score"], include_friendly_fire=True)
     if trade is None or not forecasts:
@@ -282,6 +303,78 @@ def attack_move_result(forecasts, delta):
         "alternative_trade": trade,
         "alternative_deaths": delta["totals"]["guard_deaths"],
     }
+
+
+def attack_move_result(forecasts, delta):
+    return majority_result(forecasts, delta, "attack")
+
+
+def withdrawal_report(choices):
+    """Compare with random selection at the same rate in each matchup and size."""
+    strata = defaultdict(list)
+    for row in choices:
+        strata[row["matchup"], row["fronts"]].append(row)
+    expected = sum(
+        sum(c["picked"] for c in group)
+        * sum(c["alternative_trade"] for c in group)
+        / len(group)
+        for group in strata.values()
+    )
+    picked = [c for c in choices if c["picked"]]
+    return {
+        "always": outcomes(choices),
+        "majority_move": outcomes(picked),
+        "skipped": outcomes([c for c in choices if not c["picked"]]),
+        "expected_random_trade": expected,
+        "extra_omitted_unit_orders": sum(c["omission_delta"] for c in picked),
+        "trials": choices,
+    }
+
+
+def compare_fronts(single, parallel):
+    """Keep the same model, formation, binary, seed, map and limits."""
+    if single["weights"] != parallel["weights"]:
+        raise ValueError("different model weights")
+
+    def index(report, isolated):
+        rows = report["covered_withdrawal"]["trials"]
+        if not rows or any((r["fronts"] == 1) != isolated for r in rows):
+            raise ValueError("expected isolated and simultaneous withdrawal studies")
+        found = {c["fixture_hash"]: c for c in rows}
+        if len(found) != len(rows):
+            raise ValueError("duplicate formation")
+        return found
+
+    left, right = index(single, True), index(parallel, False)
+    common = sorted(left.keys() & right.keys())
+    if not common:
+        raise ValueError("no common formations")
+    changed, reversals = [], []
+    for k in common:
+        a, b = left[k], right[k]
+        if a["settings"] != b["settings"]:
+            raise ValueError("different study settings")
+        if a["picked"] != b["picked"]:
+            changed.append(k)
+        if a["alternative_trade"] * b["alternative_trade"] < 0:
+            reversals.append(k)
+    return {
+        "paired": len(common),
+        "single_only": sorted(left.keys() - right.keys()),
+        "parallel_only": sorted(right.keys() - left.keys()),
+        "changed_choices": changed,
+        "trade_reversals": reversals,
+        "picked_single": outcomes([left[k] for k in common if left[k]["picked"]]),
+        "picked_parallel": outcomes([right[k] for k in common if right[k]["picked"]]),
+    }
+
+
+def omitted(trial, arm):
+    return sum(
+        len(admission["omissions"])
+        for front in trial[arm]["fronts"]
+        for admission in front["admissions"]
+    )
 
 
 def outcomes(choices):
@@ -305,7 +398,8 @@ def evaluate(weights, root, paths):
     decisions = []
     failures = []
     windows = []
-    for fixture, trial, arm, delta in trials(paths, failures):
+    for fixture, trial, config, delta in verified_trials(paths, failures):
+        arm = config["alternative"]
         digest = fixture["key"][3:]
         if digest in model["train_games"]:
             excluded.append(digest)
@@ -321,31 +415,53 @@ def evaluate(weights, root, paths):
                 groups[group].append((tick, index, tag, row))
 
         add("pro", None, pro)
+        add("pro_no_history", None, ((tag, without_history(row)) for tag, row in pro))
         start = len(groups["defend"])
         for group in ("defend", arm):
             for index, front in enumerate(trial[group]["fronts"], 1):
                 add(group, index, drill(front, fixture, anchor, sites, use_contact))
-        if arm == "idle-attack-move":
-            decisions.append((fixture, start, len(groups["defend"]), delta))
+        if arm in ("idle-attack-move", "covered-withdrawal"):
+            meta = {
+                "key": fixture["key"],
+                "tick": fixture["tick"],
+                "anchor": fixture["contact"]["anchor"],
+            }
+            if arm == "covered-withdrawal":
+                for left, right in zip(
+                    trial["defend"]["fronts"], trial[arm]["fronts"], strict=True
+                ):
+                    if (
+                        any(
+                            left[k] != right[k]
+                            for k in ("center", "initial", "guards", "attackers")
+                        )
+                        or left["samples"][0] != right["samples"][0]
+                    ):
+                        raise ValueError("changed spawn")
+                meta.update(
+                    matchup=fixture.get("matchup", "TvT"),
+                    fronts=len(trial["defend"]["fronts"]),
+                    omission_delta=omitted(trial, arm) - omitted(trial, "defend"),
+                    fixture_hash=hashlib.sha256(identity(fixture).encode()).hexdigest(),
+                    settings={k: v for k, v in config.items() if k != "fronts"},
+                )
+            decisions.append((arm, meta, start, len(groups["defend"]), delta))
     choices = []
+    withdrawal_choices = []
     summary = {}
     details = []
     for group, entries in groups.items():
         rows = [e[-1] for e in entries]
         predictions, probs = infer(model, rows)
         if group == "defend":
-            for fixture, start, stop, delta in decisions:
-                result = attack_move_result(
-                    [p[0] for p in predictions[start:stop]], delta
-                )
-                choices.append(
-                    {
-                        "key": fixture["key"],
-                        "tick": fixture["tick"],
-                        "anchor": fixture["contact"]["anchor"],
-                        **result,
-                    }
-                )
+            for arm, meta, start, stop, delta in decisions:
+                forecasts = [p[0] for p in predictions[start:stop]]
+                if arm == "covered-withdrawal":
+                    withdrawal_choices.append(
+                        {**meta, **majority_result(forecasts, delta, "move")}
+                    )
+                else:
+                    choices.append({**meta, **attack_move_result(forecasts, delta)})
         summary[group] = dict(
             metrics(rows, predictions, probs),
             units=len(rows),
@@ -381,6 +497,7 @@ def evaluate(weights, root, paths):
         "samples": details,
         "pro_windows": windows,
         "attack_move_trials": choices,
+        "covered_withdrawal": withdrawal_report(withdrawal_choices),
     }
 
 
@@ -390,9 +507,24 @@ if __name__ == "__main__":
     parser.add_argument("replays", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("studies", type=Path, nargs="+")
+    parser.add_argument(
+        "--single-front",
+        type=Path,
+        help="previous formation advisor report for the same withdrawal trials on one front",
+    )
     args = parser.parse_args()
     result = evaluate(args.weights, args.replays, args.studies)
+    if args.single_front:
+        result["front_comparison"] = compare_fronts(
+            json.loads(args.single_front.read_bytes()), result
+        )
     write_json(args.out, result)
+    if result["covered_withdrawal"]["trials"]:
+        print(
+            json.dumps(
+                {k: v for k, v in result["covered_withdrawal"].items() if k != "trials"}
+            )
+        )
     print(
         json.dumps(
             {

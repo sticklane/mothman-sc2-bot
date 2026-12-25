@@ -5,7 +5,16 @@ from unittest.mock import patch
 
 from choice_contacts import decode
 from clips import ReplayCueError, protocol_path
-from formation_advisor import attack_move_result, command_window, drill, roster
+from formation_advisor import (
+    attack_move_result,
+    command_window,
+    compare_fronts,
+    drill,
+    majority_result,
+    roster,
+    withdrawal_report,
+    without_history,
+)
 from test_volley_timing import point, select, tracking
 
 
@@ -127,3 +136,73 @@ class FormationTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "missing"):
             attack_move_result([], delta)
+
+    @patch("formation_advisor.net_trade", return_value=-25)
+    def test_move_vote_independent_of_outcomes_and_blink(self, _):
+        delta = {"score": {}, "totals": {"guard_deaths": 1}}
+        result = majority_result(["move", "move", "target"], delta, "move")
+        self.assertTrue(result["picked"])
+        self.assertEqual(result["alternative_trade"], -25)
+        self.assertFalse(majority_result(["move", "blink"], delta, "move")["picked"])
+
+    def test_random_trade_preserves_matchup_and_front_count(self):
+        row = {
+            "matchup": "PvZ",
+            "fronts": 3,
+            "picked": True,
+            "alternative_trade": 100,
+            "alternative_deaths": -2,
+            "omission_delta": 2,
+        }
+        skip = {**row, "picked": False, "alternative_trade": -50}
+        report = withdrawal_report(
+            [row, skip, {**skip, "matchup": "TvZ"}, {**skip, "fronts": 1}]
+        )
+        self.assertEqual(report["expected_random_trade"], 25)
+        self.assertEqual(report["majority_move"]["defenders_saved"], 2)
+        self.assertEqual(report["skipped"]["trials"], 3)
+        self.assertEqual(report["always"]["net_trade"], -50)
+        self.assertEqual(report["extra_omitted_unit_orders"], 2)
+
+    def test_comparison_keeps_missing_trials_and_matching_settings(self):
+        row = {
+            "fixture_hash": "a",
+            "fronts": 1,
+            "picked": True,
+            "alternative_trade": 100,
+            "alternative_deaths": -1,
+            "settings": {"seed": 4},
+        }
+
+        def report(*rows):
+            return {"weights": "frozen", "covered_withdrawal": {"trials": rows}}
+
+        single = report(row, {**row, "fixture_hash": "b"})
+        parallel = {**row, "fronts": 3, "alternative_trade": -50}
+        pair = compare_fronts(single, report(parallel))
+        self.assertEqual(pair["single_only"], ["b"])
+        self.assertEqual(pair["trade_reversals"], ["a"])
+        self.assertEqual(pair["changed_choices"], [])
+        self.assertEqual(pair["picked_single"]["net_trade"], 100)
+        self.assertEqual(pair["picked_parallel"]["net_trade"], -50)
+        with self.assertRaisesRegex(ValueError, "settings"):
+            compare_fronts(single, report({**parallel, "settings": {"seed": 7}}))
+        with self.assertRaisesRegex(ValueError, "weights"):
+            compare_fronts(single, {**report(parallel), "weights": "new"})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            compare_fronts(single, report(parallel, parallel))
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            compare_fronts(single, single)
+
+    def test_hidden_history_keeps_geometry_contact_and_labels(self):
+        row = self.sample()
+        _, digest, context, movement, order, arrival = row
+        warm = (
+            "pro",
+            digest,
+            (*context[:2], "attack", "own base 1", *context[4:]),
+            (movement[0], movement[1], True, 1, 2, True, 3, 4, movement[8]),
+            order,
+            arrival,
+        )
+        self.assertEqual(without_history(warm), ("pro", *row[1:]))
