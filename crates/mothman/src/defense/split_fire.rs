@@ -1,5 +1,5 @@
 //! Cap immediate volleys when the observed target and weapon data support it.
-use super::{distance_sq, xy};
+use super::{Hazard, distance_sq, overlapping, xy};
 use crate::{
     engagement::damage_per_hit,
     world::{Unit, UnitData},
@@ -9,6 +9,7 @@ pub(super) fn limit_volley(
     data: &UnitData,
     target: &Unit,
     shooters: &mut Vec<&Unit>,
+    exposure: &[Hazard],
     has_alternative: impl Fn(&Unit) -> bool,
 ) {
     if shooters.len() < 2 {
@@ -22,7 +23,17 @@ pub(super) fn limit_volley(
             .orders
             .first()
             .is_some_and(|order| matches!(order.ability, 23 | 3674) && order.target == target.tag);
-        (!attacking, has_alternative(unit), unit.tag)
+        // Against imminent splash, use a ready weapon before one still
+        // reloading. Prefer a threatened shooter while it can still fire.
+        let reloading = !exposure.is_empty() && unit.cooldown > 0.;
+        let outside = !exposure.is_empty() && !overlapping(unit, exposure);
+        (
+            !attacking,
+            reloading,
+            outside,
+            has_alternative(unit),
+            unit.tag,
+        )
     });
 
     if let Some(count) = lethal_prefix(data, target, shooters) {
@@ -185,6 +196,50 @@ mod tests {
     }
 
     #[test]
+    fn exposed_volley_only_changes_surplus_assignment_at_shared_contact() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            9,
+            UnitType {
+                movement_speed: 2.5,
+                ..Default::default()
+            },
+        );
+        world.enemies.get_mut(&5).unwrap().kind = 9;
+        world.allies.get_mut(&1).unwrap().x = 1.;
+        world.allies.get_mut(&2).unwrap().cooldown = 2.;
+        let first = |policy| {
+            let orders = plan_frame(
+                &FramePerception::new(&world),
+                &data,
+                &map,
+                &[3, 2, 1],
+                policy,
+            );
+            assert_eq!(orders[0].order.target, 5);
+            orders[0].tags.clone()
+        };
+        assert_eq!(first(Directive::Hold), [1]);
+        assert_eq!(first(Directive::CoveredWithdrawal), [1]);
+        for withdraw in [false, true] {
+            assert_eq!(first(Directive::ExposedVolley { withdraw }), [3]);
+        }
+        // With no shared blast, keep the original behavior.
+        world.enemies.get_mut(&5).unwrap().kind = 49;
+        let tags = &[1, 2, 3];
+        assert_eq!(
+            plan_frame(
+                &FramePerception::new(&world),
+                &data,
+                &map,
+                tags,
+                Directive::ExposedVolley { withdraw: true }
+            ),
+            plan(&world, &data, &map, tags)
+        );
+    }
+
+    #[test]
     fn caps_each_target_and_leaves_surplus_shooters_in_place() {
         let (world, data, map) = fixture();
         let tags = &[1, 2, 3];
@@ -316,11 +371,11 @@ mod tests {
         weapon.damage = 8.0;
         weapon.attacks = 2;
         let mut shooters: Vec<_> = [1, 2, 3].iter().map(|tag| &world.allies[tag]).collect();
-        limit_volley(&data, target, &mut shooters, |_| false);
+        limit_volley(&data, target, &mut shooters, &[], |_| false);
         assert_eq!(shooters.len(), 2);
 
         data.units.get_mut(&74).unwrap().weapons[0].bonuses = vec![(1, 3.0)];
-        limit_volley(&data, target, &mut shooters, |_| false);
+        limit_volley(&data, target, &mut shooters, &[], |_| false);
         assert_eq!(shooters.len(), 1);
     }
 

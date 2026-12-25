@@ -149,6 +149,22 @@ The local Rust alternative assigns shared blast targets first. Remaining exposed
 
 Compare paired trade, defender deaths and omitted unit orders per trial. Inspect the excluded rows. Windows count per front, so three simultaneous copies contribute three observations but only one paired trade. The replay window starts just after the sampled loop. The drill window includes commands issued on the first observation. Later orders can change survival in both groups.
 
+### What happened to the units whose orders changed first?
+
+Run the same fixtures with ordinary defense as the control. Compare the original covered withdrawal, a change to firing assignments alone and the two changes together. These modes are local experiments. The new assignment rule applies only to shots against threats with a projected shared impact. After preserving existing attacks, it prefers weapons ready to fire and then defenders inside the projected blast. The withdrawal mode offers a shared escape to remaining shooters.
+
+```sh
+for policy in covered-withdrawal exposed-volley exposed-withdrawal
+do
+  python3 -B tools/eval-loop/study_formations.py "$opening" "$fixtures" "$out/$policy" --arena-dir "$arena" --matchup TvZ --seed 789 --caps 540 260 900 --fronts 3 --observe-until 400 --alternative "$policy"
+  python3 -B tools/eval-loop/formation_exchange.py "$out/$policy/summary.json" "$out/$policy-exchange.json" --loops 24
+done
+```
+
+The exchange starts at the earliest changed command anywhere. It follows only the units whose own order, destination or queue changed at that loop. Grouping changes are reported separately. Compare cooldown rises, confirmed deaths and health plus shields across the same units on both arms. A cooldown rise suggests a shot. It cannot identify the target or confirm damage. Health includes healing. A gap in observations or a short follow-up excludes that site's early measures.
+
+Whole-drill trade and omitted unit orders include all paired trials. Check `sources` for results that reverse sign across windows or rotations of the same replay. Keep the source key identical when varying geometry. Compare matching fixture hashes and settings, and retain failed starts in the report.
+
 ### Can the model choose when to attack-move?
 
 Use mined pro formations with a tracker anchor in the contact field, a frozen motion model and the original replay files named by SHA-256. Use a separate output folder for each number of fronts. This runs a local Rust alternative that lets idle defenders acquire targets on the way to a reachable ground enemy. It preserves ongoing orders in that branch. Siege groups, shared blast threats, air targets and observed hazards keep their ordinary handling.

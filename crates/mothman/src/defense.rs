@@ -61,6 +61,9 @@ pub enum Directive {
     BonusFire,
     IdleAttackMove,
     CoveredWithdrawal,
+    ExposedVolley {
+        withdraw: bool,
+    },
     SkipDuplicates,
     FocusFire,
     SteadyFire,
@@ -148,8 +151,12 @@ pub(crate) fn plan_orders(
     // movement and queue handling so the comparison isolates that decision.
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
-    let withdraw = directive == Directive::CoveredWithdrawal;
-    let directive = if bonus_fire || idle_attack_move || withdraw {
+    let exposed_volley = matches!(directive, Directive::ExposedVolley { .. });
+    let withdraw = matches!(
+        directive,
+        Directive::CoveredWithdrawal | Directive::ExposedVolley { withdraw: true }
+    );
+    let directive = if bonus_fire || idle_attack_move || withdraw || exposed_volley {
         Directive::Hold
     } else {
         directive
@@ -315,7 +322,7 @@ pub(crate) fn plan_orders(
     for enemy in &enemies {
         if let Some(impact) = splash::shared_contact(frame, data, enemy) {
             shared_blasts.insert(enemy.tag);
-            if withdraw && !siege {
+            if (withdraw || exposed_volley) && !siege {
                 impacts.push(impact);
             }
         }
@@ -340,7 +347,7 @@ pub(crate) fn plan_orders(
     ) {
         // Assign shots against shared threats first. Recompute the next
         // volley if some of the remaining shooters can withdraw together.
-        if !impacts.is_empty() && !shared_blasts.contains(&enemy.tag) {
+        if withdraw && !impacts.is_empty() && !shared_blasts.contains(&enemy.tag) {
             impacts.extend_from_slice(&hazards);
             let moved = splash::withdraw(world, data, map, &impacts, &mut shooters, &mut proposals);
             impacts.clear();
@@ -350,7 +357,8 @@ pub(crate) fn plan_orders(
         }
         let available = ready.len();
         if split_fire || (!siege && shared_blasts.contains(&enemy.tag)) {
-            split_fire::limit_volley(data, enemy, &mut ready, |unit| {
+            let exposure: &[Hazard] = if exposed_volley { &impacts } else { &[] };
+            split_fire::limit_volley(data, enemy, &mut ready, exposure, |unit| {
                 enemies.iter().any(|other| {
                     other.tag != enemy.tag
                         && !assigned_targets.contains(&other.tag)

@@ -172,6 +172,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "bonus-fire"
             | "idle-attack-move"
             | "covered-withdrawal"
+            | "exposed-volley"
+            | "exposed-withdrawal"
             | "steady-fire"
             | "coordinated-fire"
             | "intercept"
@@ -194,6 +196,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "bonus-fire"
                         | "idle-attack-move"
                         | "covered-withdrawal"
+                        | "exposed-volley"
+                        | "exposed-withdrawal"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -759,6 +763,8 @@ fn run(
                         | "bonus-fire"
                         | "idle-attack-move"
                         | "covered-withdrawal"
+                        | "exposed-volley"
+                        | "exposed-withdrawal"
                         | "steady-fire"
                         | "coordinated-fire"
                         | "intercept"
@@ -770,6 +776,12 @@ fn run(
                 "bonus-fire" => Some((group.id, Directive::BonusFire)),
                 "idle-attack-move" => Some((group.id, Directive::IdleAttackMove)),
                 "covered-withdrawal" => Some((group.id, Directive::CoveredWithdrawal)),
+                "exposed-volley" | "exposed-withdrawal" => Some((
+                    group.id,
+                    Directive::ExposedVolley {
+                        withdraw: policy == "exposed-withdrawal",
+                    },
+                )),
                 "steady-fire" => Some((group.id, Directive::SteadyFire)),
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "skip-duplicates" => Some((group.id, Directive::SkipDuplicates)),

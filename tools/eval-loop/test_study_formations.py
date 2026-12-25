@@ -348,6 +348,8 @@ class StudyFormations(unittest.TestCase):
             "bonus-fire",
             "idle-attack-move",
             "covered-withdrawal",
+            "exposed-volley",
+            "exposed-withdrawal",
             "steady-fire",
             "stop-on-loss",
             "assess-raid",
