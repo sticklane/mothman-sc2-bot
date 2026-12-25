@@ -40,6 +40,25 @@ python3 -B tools/eval-loop/guard_focus.py "$before" "$after" "$runs"/*/*/Current
 
 Check the coverage counts first. The advisor samples each starting unit still present at the beginning of a complete 90-loop window, using the player's observation before commands. It scores the first accepted move, point attack, visible enemy target, hold or Blink. A group order contributes one sample per unit. The model needs five pro games in the matching context. It pools the matchup prior across game phases because setup time in drills is arbitrary. The lane runs between the two starting bases. Other base sites are ignored here. The pro tracker samples positions sparsely and can miss nearby opponents.
 
+### Can the model predict a change of lane?
+
+Run the order scorer above first. Its output includes the last point order, movement over the previous 240 loops when observed, and three separate labels. Destination is the point ordered, conditional on the next order type. Arrival is the observed zone 240 loops later. Movement distinguishes crossing a zone boundary, local travel over one tile and a stationary sample. Only count arrival and movement for a tag still observed in the same unit form. If the capture step does not divide 240, those observations may be absent.
+
+Train once using the existing pro split and evaluate the saved weights on fresh duels.
+
+```sh
+runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+python3 -B tools/eval-loop/motion_advisor.py --runtime "$runtime" --drills "$out/orders.json" "$out/model"
+python3 -B tools/eval-loop/duel_advisor.py "$model/weights.json" "$fresh"/*/*/*/arena.json > "$out/fresh.json"
+python3 -B tools/eval-loop/motion_advisor.py --frozen "$out/model/motion.json" --drills "$out/fresh.json" "$out/frozen"
+```
+
+The network predicts order and arrival separately using inputs available at observation time. Coordinates run along and across the line between spawns. A missing earlier position has its own flag. Pro replays number bases by first construction. Short duels use the two starts. Pro tracker samples can include enemies outside player vision. The model has no route or pathing grid.
+
+Read `evaluation.json` for every eligible label, the subset supported by the frequency model (`matched`), and each matchup. Compare correct arrivals against always predicting the current zone. Count correct crossings and false crossings separately. A perfect score in an all-local fight tells us nothing about rotations. Inspect `predictions.json` by replay, tick and unit tag. An order forecast assumes an order will occur and an arrival forecast assumes the unit remains observable. Neither indicates which decision improves survival. Keep decisions offline until verified in paired drills.
+
+### Did the controller act on the suggestion?
+
 Use `guard_focus.py` with two Rust guard binaries to check which direct assignments change on identical inputs. For a move queued immediately behind the active order, check whether the same destination remains queued, becomes active, or is absent at the next observation. A move could also have completed or changed intentionally. A cooldown increase over three updates is evidence of firing in the recorded run. Overlapping windows can observe the same shot. The evidence cannot identify the victim or say what would happen under a different order. Compare losses in paired live drills from both starting sides before adopting a suggestion.
 
 Check `proposals.changed_frames` on captures from both controllers. Zero means the complete ordered guard proposals were identical on the supplied observations. Record the trade and mark the comparison uninformative about this controller change. Spawn positions, tag ordering and game timing can vary even across nominally paired starts.

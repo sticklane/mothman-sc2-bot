@@ -9,7 +9,15 @@ from pathlib import Path
 from clips import _streams
 from drill_orders import observation
 from guard_focus import load_capture
-from map_orders import MOBILE, features, landmarks, normalize_unit, probabilities, zone
+from map_orders import (
+    MOBILE,
+    features,
+    landmarks,
+    motion,
+    normalize_unit,
+    probabilities,
+    zone,
+)
 from native_opening import sha256
 from pair_events import extract
 
@@ -19,26 +27,47 @@ def freeze(weights):
     prior = defaultdict(Counter)
     table = {}
     for task, key, counts, games in weights:
-        if task != "order":
+        if task not in ("order", "arrival", "movement", "destination"):
             continue
-        if len(key) == 2:
-            prior[key[0]].update(counts)
-        elif len(key) == 5:
-            table[tuple(key)] = Counter(counts), games
+        conditional = int(task == "destination")
+        if len(key) == 2 + conditional:
+            prior[task, key[0], *key[2:]].update(counts)
+        elif len(key) == 5 + conditional:
+            table[task, tuple(key)] = Counter(counts), games
         else:
-            raise ValueError("unexpected order features")
-    if not prior or not table:
+            raise ValueError("unexpected duel features")
+    if not any(t[0] == "order" for t in prior) or not any(
+        t[0] == "order" for t in table
+    ):
         raise ValueError("missing order weights")
     return prior, table
 
 
-def forecast(model, matchup, name, location, previous, nearby):
+def forecast(
+    model,
+    matchup,
+    name,
+    location,
+    previous,
+    nearby,
+    *,
+    task="order",
+    goal=None,
+    order=None,
+):
     prior, table = model
-    _, key = features(
-        "order", matchup, name, None, previous, None, nearby, {"location": location}
+    coarse, key = features(
+        task,
+        matchup,
+        name,
+        None,
+        previous,
+        goal,
+        nearby,
+        {"location": location, "order": order},
     )
-    ref, games = table.get(key, (None, 0))
-    base = prior.get(matchup)
+    ref, games = table.get((task, key), (None, 0))
+    base = prior.get((task, matchup, *coarse[2:]))
     if not base or not ref or games < 5:
         return None
     probs = probabilities(ref, base)
@@ -70,19 +99,53 @@ def history(log, enemies):
             kind = "hold" if ability == 18 else None
         if kind:
             for tag in tags:
-                by_actor[tag].append((tick, kind))
+                by_actor[tag].append(
+                    (tick, kind, target if isinstance(target, list) else None)
+                )
     return by_actor
 
 
-def window(commands, tick):
+def command_pair(commands, tick):
     """SC2 observations precede commands on the same loop."""
-    previous = "unknown"
-    for at, kind in commands:
+    previous = (None, "unknown", None)
+    for command in commands:
+        at = command[0]
         if tick - 90 <= at < tick:
-            previous = kind
+            previous = command
         if tick <= at < tick + 90:
-            return previous, kind, at
-    return previous, None, None
+            return previous, command
+    return previous, (None, None, None)
+
+
+def window(commands, tick):
+    previous, following = command_pair(commands, tick)
+    return previous[1], following[1], following[0]
+
+
+def displacement(start, end, here, there):
+    if here != there:
+        return "cross"
+    return "local" if dist(start, end) > 1 else "stationary sample"
+
+
+def spatial(model, context, goal, order, destination, outcome):
+    """Only the conditional destination forecast knows the next order type."""
+    results = {}
+    labels = {}
+    if destination is not None:
+        labels["destination"] = destination
+    if outcome is not None:
+        labels["arrival"], labels["movement"] = outcome
+    for task, label in labels.items():
+        prediction = forecast(
+            model,
+            *context,
+            task=task,
+            goal=goal,
+            order=order if task == "destination" else None,
+        )
+        results[task] = {"actual": label, "forecast": prediction}
+    return results
 
 
 def sample(path, model, step):
@@ -134,8 +197,23 @@ def sample(path, model, step):
             point = (actor.pos.x, actor.pos.y)
             location = zone(point, 1, tick, sites)
             nearby = any(dist(point, p) <= 12 for p in enemies)
-            previous, actual, at = window(orders[tag], tick)
-            prediction = forecast(model, matchup, name, location, previous, nearby)
+            (_, previous, prior), (at, actual, dest) = command_pair(orders[tag], tick)
+            context = matchup, name, location, previous, nearby
+            prediction = forecast(model, *context)
+            goal = zone(prior, 1, tick, sites) if prior is not None else None
+            destination = zone(dest, 1, tick, sites) if dest is not None else None
+            past = frames.get(tick - 240, {}).get(tag)
+            origin = (
+                (past.pos.x, past.pos.y)
+                if past is not None and names[past.unit_type] == name
+                else None
+            )
+            outcome = None
+            future = frames.get(tick + 240, {}).get(tag)
+            if future is not None and names[future.unit_type] == name:
+                end = future.pos.x, future.pos.y
+                there = zone(end, 1, tick, sites)
+                outcome = there, displacement(point, end, location, there)
             rows.append(
                 {
                     "tick": tick,
@@ -147,6 +225,11 @@ def sample(path, model, step):
                     "actual": actual,
                     "at": at,
                     "forecast": prediction,
+                    "prior_goal": goal,
+                    "motion": motion(point, origin, prior, 1, sites),
+                    "spatial": spatial(
+                        model, context, goal, actual, destination, outcome
+                    ),
                 }
             )
     return {
@@ -158,6 +241,35 @@ def sample(path, model, step):
     }
 
 
+def spatial_scores(samples):
+    results = {}
+    for task in ("arrival", "movement", "destination"):
+        rows = [
+            (s["zone"], s["spatial"][task])
+            for s in samples
+            if task in s.get("spatial", {})
+        ]
+        scored = [
+            (zone, r["actual"], r["forecast"]) for zone, r in rows if r["forecast"]
+        ]
+        results[task] = {
+            "observed": len(rows),
+            "scored": len(scored),
+            "correct": sum(y == f["predicted"] for _, y, f in scored),
+            "baseline": sum(y == f["baseline"] for _, y, f in scored),
+        }
+        if task != "movement":
+            results[task]["same_zone"] = sum(y == z for z, y, _ in scored)
+            results[task]["crossed"] = sum(y != z for z, y, _ in scored)
+            results[task]["crossed_correct"] = sum(
+                y != z and f["predicted"] == y for z, y, f in scored
+            )
+            results[task]["false_crossings"] = sum(
+                y == z and f["predicted"] != z for z, y, f in scored
+            )
+    return results
+
+
 def score(games):
     if len({g["replay"] for g in games}) != len(games):
         raise ValueError("duplicate duel replay")
@@ -167,6 +279,7 @@ def score(games):
     return {
         "games": len(games),
         "samples": len(samples),
+        "spatial": spatial_scores(samples),
         "known": len(known),
         "scored": len(scored),
         "correct": sum(s["actual"] == s["forecast"]["predicted"] for s in scored),

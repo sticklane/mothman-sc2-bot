@@ -108,7 +108,27 @@ def zone(point, side, t, sites):
     return f"{band} {lane}"
 
 
-def records(data, orders, side, end, mu):
+def motion(point, past, goal, side, sites):
+    """Express position, travel and remaining order offset in spawn-distance units."""
+    home, away = sites[side][0][1], sites[3 - side][0][1]
+    dx, dy = away[0] - home[0], away[1] - home[1]
+    norm = dx * dx + dy * dy
+
+    def project(start, end):
+        x, y = end[0] - start[0], end[1] - start[1]
+        return (x * dx + y * dy) / norm, (y * dx - x * dy) / norm
+
+    return (
+        *project(home, point),
+        past is not None,
+        *project(past or point, point),
+        goal is not None,
+        *project(point, goal or point),
+        12 / norm**0.5,
+    )
+
+
+def records(data, orders, side, end, mu, *, with_motion=False):
     sites = landmarks(data["units"])
     if (
         any(not a or a[0][0] != 0 for a in sites.values())
@@ -173,7 +193,7 @@ def records(data, orders, side, end, mu):
                     if dist(pos, (x, y)) > 1
                     else "stationary sample"
                 )
-            yield (
+            row = (
                 mu,
                 name,
                 min(6, tick // 2688),
@@ -187,8 +207,15 @@ def records(data, orders, side, end, mu):
                 ydata,
             )
 
+            if with_motion:
+                past = frames.get(tick - 240, {}).get(tag)
+                origin = past[2:] if past and past[:2] == (side, name) else None
+                yield row, motion((x, y), origin, dest, side, sites)
+            else:
+                yield row
 
-def read_jobs(root, out):
+
+def read_jobs(root, out, *, with_motion=False):
     import sqlite3
     from collections import defaultdict
     from contextlib import closing
@@ -214,7 +241,13 @@ def read_jobs(root, out):
         with gzip.open(command) as stream:
             actions = json.load(stream)
         for side, mu, split, duration in group:
-            yield split, sha, records(data, actions, side, duration, mu)
+            yield (
+                split,
+                sha,
+                records(data, actions, side, duration, mu, with_motion=with_motion),
+            )
+    if out is None:
+        return
     ladder = {
         r["replay"]: r
         for r in json.loads((root / "pro-advisor/ladder.json").read_bytes())
