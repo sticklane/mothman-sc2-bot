@@ -1,11 +1,56 @@
 import unittest
 
+from map_orders import records
 from melee_contact import change, coverage
 from mine_formations import formations
+from motion_advisor import example
 from order_formations import attacks
 
 
 class OrderFormationsTest(unittest.TestCase):
+    def test_mixed_selection_keeps_raw_click_and_masks_only_impossible_shot(self):
+        data = {
+            "units": {
+                "1": [1, 0, "Hatchery", 0, 0, None, []],
+                "2": [2, 0, "Hatchery", 100, 0, None, []],
+                "3": [1, 0, "Zergling", 10, 10, None, []],
+                "4": [1, 0, "Hydralisk", 10, 10, None, []],
+                "5": [2, 0, "Overlord", 15, 10, None, []],
+            },
+            "positions": [(tick, tag, 10, 10) for tick in (240, 480) for tag in (3, 4)],
+        }
+
+        def first():
+            return [
+                row
+                for row in records(
+                    data,
+                    [(252, 1, [3, 4], "target", 5, None)],
+                    1,
+                    600,
+                    "ZvZ",
+                    with_motion=True,
+                )
+                if row[0][3] == 240
+            ]
+
+        ling, hydra = first()
+        self.assertEqual(ling[0][-1]["order"], "target")
+        self.assertEqual(ling[0][-1]["target_kind"], "overlord")
+
+        def sample(pair):
+            return example("train", "example", *pair, contact=True)
+
+        self.assertIsNone(sample(ling)[4])
+        self.assertIsNotNone(sample(ling)[5])
+        self.assertEqual(sample(hydra)[4], "target")
+        # Use the form at command time. Target metadata cannot enter features.
+        data["units"]["5"][2] = "VikingFighter"
+        data["units"]["5"][6] = [(252, "VikingAssault"), (260, "VikingFighter")]
+        landed = sample(first()[0])
+        self.assertEqual(landed[4], "target")
+        self.assertEqual(landed[:4], sample(ling)[:4])
+
     def test_group_orders_count_recipients_and_track_the_issued_loop(self):
         def event(tag, order, previous="unknown", band=0):
             labels = {"contact": ("zergling", band, 1, 2), "order": order}
@@ -35,7 +80,10 @@ class OrderFormationsTest(unittest.TestCase):
         ]
         self.assertEqual(
             list(attacks(rows, "zergling", "zergling", 0, "unknown")),
-            [(480, 15, 516, "attack"), (480, 29, 516, "target")],
+            [
+                (480, 15, 516, "attack", None, False),
+                (480, 29, 516, "target", None, False),
+            ],
         )
 
     def test_observed_actor_wins_before_identical_roster_is_removed(self):

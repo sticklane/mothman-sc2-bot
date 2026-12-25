@@ -10,11 +10,85 @@ from pathlib import Path
 from choice_contacts import decode, positions
 from clips import _streams
 from drill_comparison import unit as normalize_unit
+from interactions import form
 from loss_sources import UNITS
 from pair_events import extract
 from play_review import save
 
 MOBILE = {normalize_unit(k) for k in UNITS} - {"interceptor", "broodling"}
+
+
+# A replay reports a command to the selection. A right click can mean
+# follow for actors whose weapon cannot hit that plane. Only rule out
+# known mismatches, leaving ambiguous forms and temporary effects alone.
+GROUND_WEAPONS = frozenset(
+    [
+        "zergling",
+        "roach",
+        "ravager",
+        "ultralisk",
+        "baneling",
+        "broodlord",
+        "lurkermpburrowed",
+        "zealot",
+        "darktemplar",
+        "adept",
+        "immortal",
+        "colossus",
+        "oracle",
+        "marauder",
+        "reaper",
+        "hellion",
+        "hellbat",
+        "siegetank",
+        "siegetanksieged",
+        "banshee",
+        "scv",
+        "drone",
+        "probe",
+    ]
+)
+AIRBORNE = frozenset(
+    [
+        "overlord",
+        "overlordtransport",
+        "overseer",
+        "overseersiegemode",
+        "mutalisk",
+        "corruptor",
+        "broodlord",
+        "viper",
+        "oracle",
+        "voidray",
+        "phoenix",
+        "carrier",
+        "tempest",
+        "mothership",
+        "observer",
+        "observersiegemode",
+        "warpprism",
+        "warpprismphasing",
+        "medivac",
+        "banshee",
+        "liberator",
+        "liberatorag",
+        "raven",
+        "battlecruiser",
+        "vikingfighter",
+    ]
+)
+
+
+def target_evidence(data, side, tag, tick, actor):
+    units = data["units"]
+    victim = units.get(tag) or units.get(str(tag))
+    if not victim or victim[0] != 3 - side or victim[1] > tick:
+        return {}
+    name = normalize_unit(form(victim, tick))
+    labels = {"target_kind": name}
+    if actor in GROUND_WEAPONS and name in AIRBORNE:
+        labels["incompatible_target"] = True
+    return labels
 
 
 def read_replay(job):
@@ -198,6 +272,8 @@ def records(data, orders, side, end, mu, *, with_motion=False, worker_orders=Fal
             ydata = {"location": here}
             if at is not None:
                 ydata["order"] = kind
+                if kind == "target":
+                    ydata.update(target_evidence(data, side, target, at, name))
                 if point is not None:
                     ydata["destination"] = zone(point, side, tick, sites)
                 if (

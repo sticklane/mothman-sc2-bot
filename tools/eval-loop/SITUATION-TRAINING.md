@@ -5720,3 +5720,30 @@ game was still running. Also check recordings without the local site
 avoidance experiment. No replay-specific positions enter the
 search rule. The operation uses the same neutral resources available to
 the expansion planner and current player vision.
+
+### Which selected units can hit a clicked target?
+
+A click on an enemy can apply to a mixed selection. For example, a
+Hydralisk can shoot an Overlord and a Zergling cannot. Keep the raw
+target order in the event log. Check the target's form at the issue
+loop. For known ground-only weapons against airborne targets, mask the
+order label in the motion model and retain any independently observed
+arrival. The target kind is evidence for scoring and never an input
+feature. The check covers known weapon mismatches only. It cannot
+establish actual hits, detection, temporary lifts or changes of intent.
+
+Rebuild examples from the replay archive when changing label rules.
+Previously frozen examples have already discarded the target tag.
+
+```sh
+python3 -B tools/eval-loop/motion_advisor.py --runtime "$runtime" \
+  --contact --dropout 0.35 "$out/clean"
+python3 -B tools/eval-loop/blocked_expansion.py "$pairs" \
+  --models "$runtime/pro-advisor" "$out/clean/motion.json"
+```
+
+For held-out comparisons, rescore the previous frozen weights on the
+same corrected examples. Report the number of true direct orders among
+all samples, top choices and correct direct choices separately. Check
+zone changes against the stay-in-zone baseline. A better overall order
+score can still hide poor recall on rare orders.

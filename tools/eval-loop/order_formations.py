@@ -27,7 +27,14 @@ def attacks(rows, actor, opponent, band, prior):
             and distance == band
             and order in ("attack", "target")
         ):
-            yield tick, tracker_index(tag), at, order
+            yield (
+                tick,
+                tracker_index(tag),
+                at,
+                order,
+                labels.get("target_kind"),
+                labels.get("incompatible_target", False),
+            )
 
 
 def mine(runtime, output, matchup, actor, opponent, band, prior=None):
@@ -45,7 +52,7 @@ def mine(runtime, output, matchup, actor, opponent, band, prior=None):
         actors = defaultdict(dict)
         for side, mu, split, duration in selected:
             rows = records(data, orders, side, duration, mu, with_motion=True)
-            for tick, index, at, order in attacks(
+            for tick, index, at, order, victim, incompatible in attacks(
                 rows, unit(actor), unit(opponent), band, prior
             ):
                 totals[split, order] += 1
@@ -57,8 +64,11 @@ def mine(runtime, output, matchup, actor, opponent, band, prior=None):
                     "index": index,
                     "issued": at,
                     "order": order,
+                    "target_kind": victim,
+                    "incompatible_target": incompatible,
                 }
-                actors[tick][side, index] = event
+                if not incompatible:
+                    actors[tick][side, index] = event
                 evidence.append(event)
         if not actors:
             continue
@@ -93,7 +103,9 @@ def mine(runtime, output, matchup, actor, opponent, band, prior=None):
             totals[split, "attack"],
             "point",
             totals[split, "target"],
-            "direct",
+            "direct clicks",
+            sum(e["incompatible_target"] for e in cases),
+            "incompatible",
             sum("fixture" in e for e in cases),
             "formations",
         )

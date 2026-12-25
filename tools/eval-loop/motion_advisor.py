@@ -19,7 +19,8 @@ def example(split, digest, row, motion, *, contact):
         *(y["contact"] if contact else ()),
         y["location"],
     )
-    return split, digest, context, motion, y.get("order"), y.get("arrival")
+    order = None if y.get("incompatible_target") else y.get("order")
+    return split, digest, context, motion, order, y.get("arrival")
 
 
 def examples(runtime, *, contact=False, worker_orders=False):
@@ -27,8 +28,9 @@ def examples(runtime, *, contact=False, worker_orders=False):
         runtime, None, with_motion=True, worker_orders=worker_orders
     ):
         for row, motion in rows:
-            if "arrival" in row[-1] or "order" in row[-1]:
-                yield example(split, digest, row, motion, contact=contact)
+            sample = example(split, digest, row, motion, contact=contact)
+            if sample[4:] != (None, None):
+                yield sample
 
 
 def drill_rows(games, *, contact=False):
@@ -338,7 +340,6 @@ def evaluate_drills(model, games, out):
 
 def run(runtime, out, drills, frozen=None, *, contact=False, dropout=0.0):
     import torch
-
     from native_opening import sha256
 
     out.mkdir(parents=True, exist_ok=True)
