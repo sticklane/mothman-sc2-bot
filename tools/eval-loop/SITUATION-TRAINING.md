@@ -5629,3 +5629,37 @@ separately from position after 240 loops. Examine repeat_matches, other_matches
 and crossing_matches with their own denominators. Compare arrivals with
 the same-zone baseline. Agreement measures imitation. Check trade, worker
 losses, rejected actions and the actual game outcome before promoting a change.
+
+## Blocked third base
+
+AI Arena game 5232825 had repeated Hatchery attempts on one site.
+The replay leaves the obstacle unknown. Test a hidden Creep Tumor in four
+ZvZ openings on Incorporeal. The local siege executable places the blocker.
+Only the trial uses delayed placement refusals to avoid overlapping sites.
+The planner never gets the debug wave coordinates. Ladder play keeps exact
+site feedback from immediate refusals.
+
+Run from the repository with ARENA set to the local arena root, SIEGE
+pointing to a frozen musl siege executable, OUT a new directory under the
+arena, and MOTION pointing to frozen pro motion weights.
+
+```sh
+python3 -B tools/eval-loop/blocked_expansion.py "$OUT" --run "$ARENA" "$SIEGE" \
+  --models "$ARENA/eval-loop/runtime/pro-advisor" "$MOTION"
+```
+
+Omit --run and its two paths to score existing captures. Keep overview.json
+for each model before rescoring. The comparison checks the seed, map,
+binary, waves, replay hashes and observations up to the first command change.
+It counts all accepted Hatchery orders, including ordinary expansions.
+Check the third Hatchery's completion and first reported non-transit worker.
+Compare supply and army at the last shared checkpoint through eight minutes
+or the earlier finish. Results and delayed errors cover each full game.
+
+Use the same time limit for each pair's forecasts. Only complete 30-second
+construction, 90-loop order and 240-loop arrival windows qualify. Lower
+construction Brier score means better prediction. Inspect by_order for
+each unit, compare arrivals with staying in the same zone and check actual
+zone crossings separately. Contact models also report matched pro attack
+choices. Sparse replay tracking and SC2 study observations differ in
+coverage. Model agreement alone cannot establish the better decision.

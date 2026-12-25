@@ -716,3 +716,60 @@ fn the_last_event_goes_to_the_more_urgent_exit_across_worker_types() {
         assert_eq!(tags, &[2]);
     }
 }
+
+#[test]
+fn failed_placement_can_be_read_before_planning_without_clearing_live_orders() {
+    let mut rt = runtime();
+    let mut build = candidate(1152, 0, &[1], Intent::Routine);
+    build.target = Target::Point { x: 20.5, y: 30.5 };
+    step(&mut rt, &world(4), &[build]).unwrap();
+    let mut error = failure(1, 1152);
+    error.result = Some(ActionResult(44));
+    let mut later = world(8);
+    assert!(rt.failed_site(&world(4), &error).is_none());
+    assert!(rt.failed_site(&later, &failure(2, 1152)).is_none());
+    let order = rt.failed_site(&later, &error).unwrap();
+    assert_eq!(order.tick, 4);
+    assert_eq!(order.target, Target::Point { x: 20.5, y: 30.5 });
+    assert_eq!(rt.last_primary(1), Some(&order));
+    later
+        .allies
+        .get_mut(&1)
+        .unwrap()
+        .orders
+        .push(crate::world::Order {
+            ability: 1152,
+            point: Some((20.5, 30.5)),
+            target: 0,
+        });
+    assert!(rt.failed_site(&later, &error).is_none());
+    let mut sites = crate::world::PlacementFailures::default();
+    assert!(sites.record_deferred(8, order.ability, (20.5, 30.5), error.result.unwrap()));
+    let mut choices = vec![(20.5, 30.5), (24.5, 34.5), (25.5, 30.5), (20.5, 35.5)];
+    sites.exclude_overlapping(1152, &mut choices, 5.);
+    assert_eq!(choices, [(25.5, 30.5), (20.5, 35.5)]);
+}
+
+#[test]
+fn repeated_attempts_can_identify_a_site_without_revoking_a_new_command() {
+    for (x, same_site) in [(20.5, true), (21.5, false)] {
+        let mut rt = runtime();
+        let build = |x| Candidate {
+            target: Target::Point { x, y: 30.5 },
+            ..candidate(1152, 0, &[1], Intent::Routine)
+        };
+        let mut error = failure(1, 1152);
+        error.result = Some(ActionResult(44));
+        step(&mut rt, &world(4), &[build(20.5)]).unwrap();
+        let mut failed = world(8);
+        failed.action_errors.push(error.clone());
+        step(&mut rt, &failed, &[]).unwrap();
+        assert!(rt.last_primary(1).is_none());
+        step(&mut rt, &world(12), &[build(x)]).unwrap();
+        let mut later = world(16);
+        assert_eq!(rt.failed_site(&later, &error).is_some(), same_site);
+        later.action_errors.push(error);
+        step(&mut rt, &later, &[]).unwrap();
+        assert_eq!(rt.last_primary(1).unwrap().tick, 12);
+    }
+}

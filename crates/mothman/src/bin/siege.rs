@@ -28,10 +28,18 @@ struct Setup {
     reserve: bool,
     steady: bool,
     at_opponent: bool,
+    avoid_blocked_sites: bool,
 }
 fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|s| s.starts_with('-')) || args.len() < 14 {
         return Err("siege requires a computer match and a study window".into());
+    }
+    let avoid_blocked_sites = args.last().is_some_and(|v| v == "--avoid-blocked-sites");
+    if avoid_blocked_sites {
+        args.pop();
+        if !args.iter().any(|s| s == "--expand") {
+            return Err("site avoidance requires --expand".into());
+        }
     }
     let at_opponent = args.last().is_some_and(|v| v == "--at-opponent");
     if at_opponent {
@@ -56,7 +64,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
     let encoded = args.pop().ok_or("missing waves")?;
     if args.pop().as_deref() != Some("--waves") || encoded.len() > 16384 {
         return Err(
-            "expected --waves JSON [--shelter] [--recall] [--reserve] [--steady] [--at-opponent]"
+            "expected --waves JSON [--shelter] [--recall] [--reserve] [--steady] [--at-opponent] [--avoid-blocked-sites]"
                 .into(),
         );
     }
@@ -90,6 +98,7 @@ fn parse(args: &mut Vec<String>) -> Result<Setup, Box<dyn std::error::Error>> {
         reserve,
         steady,
         at_opponent,
+        avoid_blocked_sites,
     })
 }
 
@@ -116,9 +125,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reserve,
         steady,
         at_opponent,
+        avoid_blocked_sites,
     } = parse(&mut args)?;
     let mut home = None;
     let mut anchor = None;
+    let expansion = args.iter().any(|s| s == "--expand");
     let pool_pressure = args.iter().any(|s| s == "--twelve-pool");
     let mut count = 0;
     let mut report = player::play(
@@ -128,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recall,
             reserve,
             steady,
+            avoid_blocked_sites,
         },
         |game, world, data, map| {
             if world.tick == 0 {
@@ -145,13 +157,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut spawns = vec![];
             for wave in waves.iter().filter(|w| w.tick == world.tick) {
-                // Only the local 12 Pool drill can place an opposing proxy.
+                // Expansion drills can obstruct a site before a builder arrives.
+                // Depot, burrowed Zergling or burrowed Creep Tumor.
+                let blocker = expansion
+                    && !wave.ally
+                    && !at_opponent
+                    && wave.count == 1
+                    && matches!(wave.kind, 19 | 119 | 137);
                 let proxy = !wave.ally && matches!(wave.kind, 60 | 66) && pool_pressure;
                 // Paired approaches can place an Overseer over the defenders.
                 let detector = at_opponent && wave.ally && !wave.home && wave.kind == 129;
                 // Sentinel Missiles are an ability, absent from normal weapon data.
                 let mine = !wave.ally && matches!(wave.kind, 498 | 500);
-                if !proxy
+                if !blocker
+                    && !proxy
                     && !mine
                     && !detector
                     && !data
@@ -159,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .get(&wave.kind)
                         .is_some_and(|k| !k.structure && k.ground_range > 0.)
                 {
-                    return Err("expected a ground attacker or an allied forward detector".into());
+                    return Err("unexpected unit for this local siege scenario".into());
                 }
                 let owner = if wave.ally {
                     game.player_id()
@@ -186,6 +205,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("game ended before last wave".into());
     }
     report["siege"] = serde_json::json!({"waves":waves,"shelter":shelter,"recall":recall,"reserve":reserve,"steady":steady,"home":home});
+    if avoid_blocked_sites {
+        report["siege"]["avoid_blocked_sites"] = serde_json::json!(true);
+    }
     if at_opponent {
         report["siege"]["at_opponent"] = serde_json::json!(true);
         report["siege"]["anchor"] = serde_json::json!(anchor);
@@ -216,10 +238,16 @@ mod tests {
             !setup.steady
                 && !setup.reserve
                 && !setup.at_opponent
+                && !setup.avoid_blocked_sites
                 && setup.shelter
                 && setup.recall
                 && setup.waves.len() == 1
         );
+        let mut blocked = args(row);
+        blocked.push("--avoid-blocked-sites".into());
+        assert!(parse(&mut blocked.clone()).is_err());
+        blocked.insert(10, "--expand".into());
+        assert!(parse(&mut blocked).unwrap().avoid_blocked_sites);
         let mut opponent = args(row);
         opponent.extend(["--steady".to_owned(), "--at-opponent".to_owned()]);
         let setup = parse(&mut opponent).unwrap();

@@ -10,6 +10,9 @@ use std::{
     error::Error,
 };
 
+// The placement error does not identify the blocked tile. Avoid overlapping
+// five-tile town hall footprints while the failure is recent.
+const HALL_WIDTH: f32 = 5.;
 const SEPARATE_BASE_DISTANCE: f32 = 12.0;
 
 #[derive(Debug, Serialize, Default)]
@@ -172,7 +175,11 @@ impl FirstBuilding {
             vec![home_sites(hall, world)]
         };
         for sites in &mut site_groups {
-            world.placement_failures.exclude(building.ability(), sites);
+            world.placement_failures.exclude_overlapping(
+                building.ability(),
+                sites,
+                if expansion { HALL_WIDTH } else { 0. },
+            );
         }
         let points: Vec<_> = site_groups.iter().flatten().copied().collect();
         let Some(&first) = points.first() else {
@@ -239,9 +246,11 @@ impl FirstBuilding {
             .collect();
         let mut batches = BTreeMap::<u64, Vec<_>>::new();
         for mut group in groups {
-            world
-                .placement_failures
-                .exclude(building.ability(), &mut group);
+            world.placement_failures.exclude_overlapping(
+                building.ability(),
+                &mut group,
+                HALL_WIDTH,
+            );
             group.retain(|p| !self.awaiting_clearance(*p, world, data));
             if let Some((builder, sites)) = repeat_group(world, group, &builders, &threats) {
                 batches.entry(builder.0).or_default().push(sites);

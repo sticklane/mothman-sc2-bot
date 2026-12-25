@@ -112,6 +112,8 @@ struct Stats {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejected_samples: Vec<serde_json::Value>,
     delayed_errors: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed_sites: Vec<serde_json::Value>,
 }
 
 impl Stats {
@@ -229,6 +231,7 @@ pub struct Experiment {
     pub recall: bool,
     pub reserve: bool,
     pub steady: bool,
+    pub avoid_blocked_sites: bool,
 }
 
 pub fn play(
@@ -238,6 +241,7 @@ pub fn play(
         recall,
         reserve,
         steady,
+        avoid_blocked_sites,
     }: Experiment,
     mut setup: impl FnMut(&mut LocalGame, &World, &UnitData, &MapInfo) -> Result<(), Box<dyn Error>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -365,10 +369,6 @@ pub fn play(
                 break (format!("{result:?}"), tick, end.results);
             }
         };
-        if let Some(last) = previous.as_deref_mut() {
-            world.placement_failures = std::mem::take(&mut last.placement_failures);
-            world.placement_failures.advance(world.tick);
-        }
         if expected != world.tick {
             return Err("unexpected SC2 clock".into());
         }
@@ -423,12 +423,31 @@ pub fn play(
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
         }
+        let mut sites = previous
+            .as_deref_mut()
+            .map(|w| std::mem::take(&mut w.placement_failures))
+            .unwrap_or_default();
+        sites.advance(world.tick);
         for err in &world.action_errors {
             *stats
                 .delayed_errors
                 .entry(format!("{:?}/{:?}", err.ability, err.result))
                 .or_default() += 1;
+            if avoid_blocked_sites
+                && let Some(order) = runtime.failed_site(&world, err)
+                && order.source == 1
+                && let Some(result) = err.result
+                && let Target::Point { x, y } = order.target
+                && sites.record_deferred(world.tick, order.ability, (x, y), result)
+                && stats.failed_sites.len() < 8
+            {
+                stats.failed_sites.push(json!({
+                    "tick": world.tick, "last_sent":order.tick, "tag":err.unit_tag,
+                    "ability":order.ability, "point":[x,y], "code":result.0
+                }));
+            }
         }
+        world.placement_failures = sites;
         final_score = world.score.clone();
         if macro_gas {
             mining.observe_gas(&world, race);

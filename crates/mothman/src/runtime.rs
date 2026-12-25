@@ -102,8 +102,13 @@ pub struct Runtime {
     // SC2 may insert an attack before the original point order. Track actual
     // accepted appends separately so an acquisition never looks like our queue.
     queued: HashSet<u64>,
-    // An absent loop means the same ability was dispatched more than once for this tag.
-    attempts: HashMap<u64, HashMap<u32, Option<u32>>>,
+    attempts: HashMap<u64, HashMap<u32, Attempts>>,
+}
+
+// Multiple dispatches can identify a site without identifying a command.
+struct Attempts {
+    only_tick: Option<u32>,
+    common_point: Option<(f32, f32)>,
 }
 
 struct Pending {
@@ -280,14 +285,32 @@ impl Runtime {
             self.queued.remove(&tag);
         }
         for action in batch.actions() {
-            if let Action::UnitCommand { ability, tags, .. } = action {
+            if let Action::UnitCommand {
+                ability,
+                tags,
+                target,
+                ..
+            } = action
+            {
+                let point = match *target {
+                    Target::Point { x, y } => Some((x, y)),
+                    _ => None,
+                };
                 for &tag in tags {
                     self.attempts
                         .entry(tag)
                         .or_default()
                         .entry(*ability)
-                        .and_modify(|first| *first = None)
-                        .or_insert(Some(world.tick));
+                        .and_modify(|history| {
+                            history.only_tick = None;
+                            if history.common_point != point {
+                                history.common_point = None;
+                            }
+                        })
+                        .or_insert(Attempts {
+                            only_tick: Some(world.tick),
+                            common_point: point,
+                        });
                 }
             }
         }
@@ -369,44 +392,53 @@ impl Runtime {
         self.primary.get(&tag)
     }
 
+    /// A delayed error carries no coordinates. Use a point only if every
+    /// dispatch for this actor and ability targeted that same point.
+    pub fn failed_site(
+        &self,
+        world: &World,
+        error: &crate::actions::ActionError,
+    ) -> Option<Primary> {
+        let (primary, history) = self.failed_attempt(world, error)?;
+        history.common_point.map(|_| primary)
+    }
+
+    fn failed_attempt(
+        &self,
+        world: &World,
+        error: &crate::actions::ActionError,
+    ) -> Option<(Primary, &Attempts)> {
+        let tag = error.unit_tag?;
+        let primary = self.primary.get(&tag)?;
+        if error.result?.0 <= ActionResult::SUCCESS.0
+            || error.ability? != u64::from(primary.ability)
+            || world.tick <= primary.tick
+        {
+            return None;
+        }
+        let history = self.attempts.get(&tag)?.get(&primary.ability)?;
+        let still_observed = world
+            .allies
+            .get(&tag)
+            .and_then(|unit| unit.orders.first())
+            .is_some_and(|order| {
+                let target = match (order.point, order.target) {
+                    (Some((x, y)), _) => Target::Point { x, y },
+                    (None, 0) => Target::None,
+                    (None, tag) => Target::Unit(tag),
+                };
+                order.ability == primary.ability && target == primary.target
+            });
+        (!still_observed).then_some((*primary, history))
+    }
+
     fn reconcile(&mut self, world: &World) {
         for error in &world.action_errors {
-            let (Some(tag), Some(ability), Some(result)) =
-                (error.unit_tag, error.ability, error.result)
-            else {
-                continue;
-            };
-            if result.0 <= ActionResult::SUCCESS.0 {
-                continue;
-            }
-            let Some(primary) = self.primary.get(&tag) else {
-                continue;
-            };
-            if ability != u64::from(primary.ability) || world.tick <= primary.tick {
-                continue;
-            }
-            // Deferred errors identify only a tag and ability. A prior attempt
-            // or an append with the same signature makes attribution ambiguous.
-            let unique_loop = self
-                .attempts
-                .get(&tag)
-                .and_then(|abilities| abilities.get(&primary.ability).copied().flatten());
-            if unique_loop != Some(primary.tick) {
-                continue;
-            }
-            let still_observed = world
-                .allies
-                .get(&tag)
-                .and_then(|unit| unit.orders.first())
-                .is_some_and(|order| {
-                    let target = match (order.point, order.target) {
-                        (Some((x, y)), _) => Target::Point { x, y },
-                        (None, 0) => Target::None,
-                        (None, tag) => Target::Unit(tag),
-                    };
-                    order.ability == primary.ability && target == primary.target
-                });
-            if !still_observed {
+            if let Some(tag) = error.unit_tag
+                && let Some((primary,history))=self.failed_attempt(world,error)
+                // Only a unique command can safely be removed.
+                && history.only_tick==Some(primary.tick)
+            {
                 self.primary.remove(&tag);
             }
         }

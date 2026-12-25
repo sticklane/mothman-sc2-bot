@@ -144,6 +144,7 @@ def run_match(
     finish_site=False,
     guard_expansion=False,
     at_opponent=False,
+    avoid_blocked_sites=False,
     early_pair=False,
     boost_pair=False,
     guard_step=False,
@@ -303,6 +304,10 @@ def run_match(
         wait_for_support and (not gas or twelve_pool)
     ):
         raise ValueError("wait_for_support requires a standard gas opening")
+    if type(avoid_blocked_sites) is not bool or (
+        avoid_blocked_sites and (waves is None or not expand)
+    ):
+        raise ValueError("site avoidance requires expansion and siege waves")
     if type(at_opponent) is not bool or (at_opponent and waves is None):
         raise ValueError("at_opponent requires siege waves")
     if steady and waves is None:
@@ -436,6 +441,7 @@ def run_match(
         *(["--reserve"] if reserve else []),
         *(["--steady"] if steady else []),
         *(["--at-opponent"] if at_opponent else []),
+        *(["--avoid-blocked-sites"] if avoid_blocked_sites else []),
     ]
     with replay_capture(command, replay, arena) as capture:
         try:
@@ -467,6 +473,7 @@ def run_match(
             if (
                 setup.get("steady", False) is not steady
                 or setup.get("at_opponent", False) is not at_opponent
+                or setup.get("avoid_blocked_sites", False) is not avoid_blocked_sites
                 or setup.get("reserve", False) is not reserve
                 or setup.get("recall", False) is not recall
                 or setup.get("shelter") is not shelter
@@ -774,6 +781,11 @@ def main():
         "--reserve", action="store_true", help="Keep defenders home in siege drills"
     )
     parser.add_argument(
+        "--avoid-blocked-sites",
+        action="store_true",
+        help="Test alternate expansion sites after delayed placement failures in siege drills",
+    )
+    parser.add_argument(
         "--at-opponent",
         action="store_true",
         help="Place drill waves relative to the opposing start",
@@ -836,6 +848,7 @@ def main():
             split_fire=args.split_fire,
             waves=waves,
             at_opponent=args.at_opponent,
+            avoid_blocked_sites=args.avoid_blocked_sites,
             wait_for_support=args.wait_for_support,
             recall=args.recall,
             reserve=args.reserve,

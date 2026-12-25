@@ -100,32 +100,83 @@ pub struct Effect {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct PlacementFailures(Vec<(u32, u32, (f32, f32))>);
+pub struct PlacementFailures(Vec<FailedSite>);
+
+#[derive(Debug, Clone)]
+struct FailedSite {
+    tick: u32,
+    ability: u32,
+    point: (f32, f32),
+    delayed: bool,
+}
 
 impl PlacementFailures {
     pub fn advance(&mut self, tick: u32) {
         // A moving blocker can clear. Retry after ten game seconds.
-        self.0.retain(|&(at, _, _)| tick.saturating_sub(at) < 224);
+        self.0.retain(|site| tick.saturating_sub(site.tick) < 224);
     }
 
     pub fn record(&mut self, tick: u32, order: &crate::actions::Action, result: ActionResult) {
-        use crate::actions::{Action, Target};
-        // CantFindPlacementLocation, CantBuildOnThat, CantBuildLocationInvalid.
-        // A busy worker or a resource error says nothing about this site.
-        if matches!(result.0, 41 | 42 | 44)
-            && let Action::UnitCommand {
-                ability,
-                target: Target::Point { x, y },
-                ..
-            } = order
+        if let crate::actions::Action::UnitCommand {
+            ability,
+            target: crate::actions::Target::Point { x, y },
+            ..
+        } = order
         {
-            self.0.push((tick, *ability, (*x, *y)));
+            self.remember(
+                FailedSite {
+                    tick,
+                    ability: *ability,
+                    point: (*x, *y),
+                    delayed: false,
+                },
+                result,
+            );
         }
     }
 
+    pub fn record_deferred(
+        &mut self,
+        tick: u32,
+        ability: u32,
+        point: (f32, f32),
+        result: ActionResult,
+    ) -> bool {
+        self.remember(
+            FailedSite {
+                tick,
+                ability,
+                point,
+                delayed: true,
+            },
+            result,
+        )
+    }
+
+    fn remember(&mut self, site: FailedSite, result: ActionResult) -> bool {
+        // CantFindPlacementLocation, CantBuildOnThat, CantBuildLocationInvalid.
+        // A busy worker or a resource error says nothing about this site.
+        if matches!(result.0, 41 | 42 | 44) {
+            self.0.push(site);
+            return true;
+        }
+        false
+    }
+
     pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
+        self.exclude_overlapping(ability, sites, 0.);
+    }
+
+    pub fn exclude_overlapping(&self, ability: u32, sites: &mut Vec<(f32, f32)>, width: f32) {
         if !self.0.is_empty() {
-            sites.retain(|p| !self.0.iter().any(|&(_, a, q)| a == ability && *p == q));
+            sites.retain(|&(x, y)| {
+                !self.0.iter().any(|site| {
+                    let (u, v) = site.point;
+                    site.ability == ability
+                        && ((x, y) == (u, v)
+                            || (site.delayed && (x - u).abs() < width && (y - v).abs() < width))
+                })
+            });
         }
     }
 }
@@ -780,7 +831,7 @@ mod tests {
         failures.advance(104);
         failures.exclude(319, &mut sites);
         assert_eq!(sites, original);
-        failures.exclude(321, &mut sites);
+        failures.exclude_overlapping(321, &mut sites, 5.);
         assert_eq!(sites, [(9.5, 9.5)]);
         failures.advance(324);
         let mut sites = original.clone();

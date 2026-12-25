@@ -57,3 +57,24 @@ class StudyMotion(unittest.TestCase):
         self.assertIsNone(report["samples"][0]["arrival"])
         self.assertEqual(report["by_unit"]["roach"]["games"], 1)
         self.assertEqual(report["by_unit"]["roach"]["order"]["samples"], 1)
+
+    @patch("motion_advisor.infer", return_value=([("move", "home left")], None))
+    @patch("map_orders.drill")
+    def test_cutoff_masks_only_the_incomplete_forecast(self, drill, infer):
+        labels = {
+            "location": "home left",
+            "order": "target",
+            "arrival": "own base 2",
+            "contact": ("roach", 2, 0, 1),
+        }
+        drill.return_value = [
+            (("ZvZ", "roach", 0, 240, 1, 6, 260, "move", None, True, labels), [0] * 9)
+        ]
+
+        def forecast(at):
+            return movement(Path("test.json"), self.run, self.model, until=at)
+
+        self.assertIsNone(forecast(329)["scores"])
+        self.assertEqual(forecast(330)["scores"]["order"]["samples"], 1)
+        self.assertEqual(forecast(479)["scores"]["arrival"]["samples"], 0)
+        self.assertEqual(forecast(480)["scores"]["arrival"]["samples"], 1)

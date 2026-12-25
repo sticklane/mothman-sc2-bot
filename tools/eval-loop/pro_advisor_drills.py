@@ -7,7 +7,15 @@ import json
 from pathlib import Path
 
 from play_review import parse, save
-from pro_advisor import ACTIONS, condition, deduplicate, label, reference_rates, samples
+from pro_advisor import (
+    ACTIONS,
+    STEP,
+    condition,
+    deduplicate,
+    label,
+    reference_rates,
+    samples,
+)
 
 
 def predict(model, rows):
@@ -25,7 +33,7 @@ def predict(model, rows):
     return linear(hidden, w["3.weight"], w["3.bias"]).sigmoid().tolist()
 
 
-def movement(path, run, model, *, observed=False):
+def movement(path, run, model, *, observed=False, until=None):
     """Score accepted orders with replay samples or full drill observations."""
     from map_orders import drill
     from motion_advisor import contact_matches, example, grouped_metrics, infer, metrics
@@ -46,6 +54,11 @@ def movement(path, run, model, *, observed=False):
         sample = example(
             "drill", digest, record, vector, contact=model.get("contact", False)
         )
+        if until is not None:
+            # The two heads require different amounts of future observation.
+            order = sample[4] if record[3] + 90 <= until else None
+            arrival = sample[5] if record[3] + 240 <= until else None
+            sample = (*sample[:4], order, arrival)
         if sample[4:] == (None, None):
             continue
         rows.append(sample)
@@ -76,7 +89,7 @@ def movement(path, run, model, *, observed=False):
     return result
 
 
-def score(folder, paths, motion=None):
+def score(folder, paths, motion=None, *, until=None, observed=False):
     from native_opening import sha256
 
     network = json.loads(motion.read_bytes()) if motion else None
@@ -105,7 +118,7 @@ def score(folder, paths, motion=None):
         rows = [
             r
             for r in samples(parse(replay), run["player_id"], digest)
-            if condition(r) in baseline
+            if condition(r) in baseline and (until is None or r["tick"] + STEP <= until)
         ]
         if not rows and network is None:
             raise ValueError(f"No comparable opening in {path}")
@@ -132,7 +145,9 @@ def score(folder, paths, motion=None):
             }
         )
         if network is not None:
-            games[-1]["motion"] = movement(path, run, network)
+            games[-1]["motion"] = movement(
+                path, run, network, observed=observed, until=until
+            )
     report = {"weights": hashlib.sha256(raw).hexdigest(), "games": games}
     if motion:
         report["motion_weights"] = sha256(motion)
