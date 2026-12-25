@@ -400,14 +400,15 @@ impl Frame {
     // A second provider is useful only if production before it finishes can
     // consume more than the first adds. Each producer gets one purchase.
     fn supply_goal(&self, world: &World, data: &UnitData, bank: Resources, demand: u32) -> u32 {
-        if bank.supply_halves > demand {
-            return 0;
-        }
+        let immediate = u32::from(bank.supply_halves <= demand);
         let Some(base) = &self.natural else {
-            return 1;
+            return immediate;
         };
-        let capacity = self.supply.capacity();
-        if !self.supply.observed_pending()
+        // An imminent purchase has priority. Otherwise give the first provider
+        // the same production lead time as a second one.
+        let pending = u32::from(self.supply.observed_pending());
+        let capacity = self.supply.capacity() * pending;
+        if (pending == 0 && immediate == 1)
             || !self.supply.can_start(2)
             || world.food_cap + capacity >= 200
             || self.opening.is_some()
@@ -421,13 +422,13 @@ impl Frame {
                     + self.supply.price().minerals
                     + self.combat.price().minerals
         {
-            return 1;
+            return immediate;
         }
         let Some(provider) = self.supply.open_slots().next() else {
-            return 1;
+            return immediate;
         };
         let Some(provider_data) = data.units.get(&self.supply.kind()) else {
-            return 1;
+            return immediate;
         };
         let horizon = provider_data.build_loops;
         let mut claimed = std::collections::HashSet::from([provider.producer]);
@@ -461,7 +462,11 @@ impl Frame {
             .count() as u32;
         needed += workers.min(available) * self.workers.price().supply_halves;
         let missing = needed.saturating_sub(bank.supply_halves + 2 * capacity);
-        1 + u32::from(missing > 0 && !covers_shortfall(world, data, base.kind(), horizon, missing))
+        if missing > 0 && !covers_shortfall(world, data, base.kind(), horizon, missing) {
+            pending + 1
+        } else {
+            immediate
+        }
     }
 
     fn needs_more_gas(

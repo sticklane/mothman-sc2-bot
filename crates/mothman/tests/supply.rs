@@ -337,3 +337,72 @@ fn count_only_eggs_morphing_into_supply() {
     let full = SupplyProduction::observe(&seen, &data, WorkerRace::Zerg).unwrap();
     assert!(!full.can_start(2));
 }
+
+#[test]
+fn builder_and_foundation_are_one_commitment_only_at_the_same_site() {
+    let data = UnitData {
+        units: [(19, provider(319, 100))].into(),
+    };
+    let foundation = Unit {
+        x: 148.,
+        y: 129.,
+        progress: 0.25,
+        ..unit(1, 19)
+    };
+    let building = Order {
+        point: Some((148., 129.)),
+        ..order(319)
+    };
+    let walking = Order {
+        point: Some((148., 131.)),
+        ..order(319)
+    };
+    let observe = |orders, site: Unit| {
+        let scv = Unit {
+            orders,
+            ..unit(2, 45)
+        };
+        let w = world([scv, unit(3, 45), site]);
+        SupplyProduction::observe(&w, &data, WorkerRace::Terran).unwrap()
+    };
+    for active in [
+        building.clone(),
+        Order {
+            target: 1,
+            ..order(319)
+        },
+    ] {
+        let supply = observe(vec![active], foundation.clone());
+        assert!(supply.observed_pending());
+        assert!(!supply.can_start(1));
+        assert!(supply.can_start(2));
+        assert_eq!(supply.producer_tags().collect::<Vec<_>>(), [ProducerTag(3)]);
+    }
+    for orders in [
+        vec![walking.clone()],
+        vec![building.clone(), walking],
+        vec![order(319)],
+        vec![Order {
+            target: 4,
+            ..order(319)
+        }],
+    ] {
+        assert!(!observe(orders, foundation.clone()).can_start(2));
+    }
+    for invalid in [
+        Unit {
+            health: 0.,
+            ..foundation.clone()
+        },
+        Unit {
+            progress: 1.,
+            ..foundation.clone()
+        },
+        Unit {
+            kind: 21,
+            ..foundation
+        },
+    ] {
+        assert!(!observe(vec![building.clone()], invalid).can_start(2));
+    }
+}

@@ -54,7 +54,8 @@ impl SupplyProduction {
         };
         let mut producers = Vec::new();
         let mut started = 0;
-        let mut ordered = false;
+        let mut foundations = Vec::new();
+        let mut orders = Vec::new();
         for (&tag, unit) in &world.allies {
             if tag == 0
                 || unit.tag != tag
@@ -65,19 +66,17 @@ impl SupplyProduction {
             {
                 continue;
             }
-            // An Overlord in progress is an Egg. A worker order also counts
-            // during the walk to a validated site, before its foundation.
-            let has_provider_order = || {
-                unit.orders
-                    .iter()
-                    .any(|order| order.ability == provider.ability)
-            };
-            if (unit.kind == kind && unit.progress < 0.999)
-                || (race == WorkerRace::Zerg && unit.kind == 103 && has_provider_order())
+            let mut supply_orders = unit.orders.iter().filter(|o| o.ability == provider.ability);
+            if unit.kind == kind && unit.progress < 0.999 {
+                started += 1;
+                if race != WorkerRace::Zerg {
+                    foundations.push(unit);
+                }
+            } else if race == WorkerRace::Zerg && unit.kind == 103 && supply_orders.next().is_some()
             {
                 started += 1;
-            } else if unit.kind == producer_kind && has_provider_order() {
-                ordered = true;
+            } else if unit.kind == producer_kind {
+                orders.extend(supply_orders);
             }
             if unit.kind != producer_kind
                 || unit.flying
@@ -98,6 +97,17 @@ impl SupplyProduction {
                 });
             }
         }
+        // SCVs retain the build order until completion. Only a destination
+        // without a matching foundation indicates a builder still in transit.
+        let ordered = orders.iter().any(|order| {
+            !foundations.iter().any(|site| {
+                if order.target != 0 {
+                    order.target == site.tag
+                } else {
+                    order.point == Some((site.x, site.y))
+                }
+            })
+        });
         producers.sort_unstable_by_key(|slot| slot.producer.0);
         Some(Self {
             race,
