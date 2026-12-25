@@ -15,6 +15,7 @@ mod spacing;
 mod splash;
 pub use splash::{quarters as splash_quarters, safer_shot};
 mod split_fire;
+mod stim;
 use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units};
 use crate::tactics::{already_attacking, recovering};
@@ -140,6 +141,7 @@ pub(crate) fn plan_orders(
 ) -> Vec<Proposal> {
     let world = frame.world;
     let mut proposals = Vec::new();
+    let mut stimulants = Vec::new();
     let mut shooters = Vec::new();
     let mut reloaders = Vec::new();
     let mut support = std::collections::BTreeMap::<u64, u32>::new();
@@ -219,6 +221,11 @@ pub(crate) fn plan_orders(
             continue;
         } else if unit.cooldown <= READY_COOLDOWN {
             shooters.push((unit, kind));
+        } else if world.upgrades.contains(&stim::UPGRADE)
+            && !queued.is_some_and(|q| q.contains(&tag))
+            && stim::worthwhile(unit, kind, &enemies, data)
+        {
+            stimulants.push(tag);
         } else if matches!(unit.kind, 74 | 83 | 311)
             && !recovering(world, data, map, unit)
             && enemies.iter().any(|enemy| {
@@ -238,6 +245,16 @@ pub(crate) fn plan_orders(
         }
     }
 
+    if !stimulants.is_empty() {
+        proposals.push(Proposal {
+            tags: stimulants,
+            order: Order {
+                ability: stim::ACTIVATE,
+                ..Default::default()
+            },
+            intent: Intent::Routine,
+        });
+    }
     if matches!(directive, Directive::Assault | Directive::Hold) {
         // Do not keep hitting an unarmed structure while a nearby defender
         // has a free volley. Leave ready shots to the usual focus assignment.
@@ -1525,6 +1542,82 @@ mod assault_tests {
         assert_eq!(target(&w), Some(5));
         w.allies.remove(&1);
         assert_eq!(target(&w), Some(4));
+    }
+
+    #[test]
+    fn only_healthy_reloading_bio_with_an_uncommitted_order_can_stim() {
+        use std::collections::HashSet;
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        for (tag, kind, hp) in [(1, 48, 55.), (2, 51, 125.), (3, 49, 60.)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ground_range: 5.,
+                    ..Default::default()
+                },
+            );
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x: 4.,
+                    y: 4.,
+                    health: hp,
+                    health_max: hp,
+                    cooldown: 10.,
+                    ..Default::default()
+                },
+            );
+        }
+        world.enemies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 48,
+                x: 7.,
+                y: 4.,
+                health: 45.,
+                ..Default::default()
+            },
+        );
+        let map = terrain(true);
+        let cast = |w: &World, queue: &HashSet<u64>| {
+            plan_orders(
+                &FramePerception::new(w),
+                Some(queue),
+                &data,
+                &map,
+                &[1, 2, 3],
+                Directive::Hold,
+            )
+            .into_iter()
+            .filter(|p| p.order.ability == stim::ACTIVATE)
+            .flat_map(|p| p.tags)
+            .collect::<Vec<_>>()
+        };
+        let empty = HashSet::new();
+        assert!(cast(&world, &empty).is_empty());
+        world.upgrades.push(stim::UPGRADE);
+        assert_eq!(cast(&world, &empty), [1, 2]);
+        assert_eq!(cast(&world, &HashSet::from([1])), [2]);
+        world.enemies.get_mut(&4).unwrap().x = 20.;
+        assert!(cast(&world, &empty).is_empty());
+        world.enemies.get_mut(&4).unwrap().x = 7.;
+        world.allies.get_mut(&1).unwrap().buffs.push(27);
+        world.allies.get_mut(&2).unwrap().buffs.push(24);
+        assert!(cast(&world, &empty).is_empty());
+        for u in world.allies.values_mut() {
+            u.buffs.clear();
+            u.health = u.health_max / 2.;
+        }
+        assert!(cast(&world, &empty).is_empty());
+        for u in world.allies.values_mut() {
+            u.health = u.health_max;
+            u.cooldown = 0.;
+        }
+        assert!(cast(&world, &empty).is_empty());
     }
 
     fn terrain(passable: bool) -> MapInfo {
