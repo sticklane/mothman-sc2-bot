@@ -5070,3 +5070,30 @@ Check new foundations separately from unit completions. A unit that finishes now
 may have been ordered before contact. Separate targeted shots from point attacks
 when evaluating a proposed dive on a splash unit. Use nearby losses, returned
 value and structure damage together to decide whether another wave should follow.
+
+## Replay predictions and drill checks
+
+Run from the checkout with PyTorch and the local SC2 replay libraries on the Python path. The six-hour mothman-pro-advisor timer reads from the arena checkout, updates ratings and rewrites the construction, spell and map reports. Its storage condition skips work during disk pressure. The roster changes as games arrive. Freeze the output folder before an intervention.
+
+```sh
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$HOME/sc2-local-arena/pylibs"
+root="$HOME/sc2-local-arena/eval-loop/runtime"
+review="$HOME/sc2-local-arena/replay-review-867078a6"
+out="$root/pro-advisor"
+python3 -B tools/eval-loop/pro_advisor.py "$out" --refresh "$root/play" "$root/rating-trends.json" "$review"
+python3 -B tools/eval-loop/map_orders.py "$root" "$out/map-orders" --refresh "$review"
+python3 -B tools/eval-loop/spell_advisor.py "$review/situations/index.json" "$out/spells"
+python3 -B tools/eval-loop/tactical_advisor.py "$root/play/decisions/decisions.sqlite" "$root/checks/archive-2028/pairs" "$root/checks/strike-1613/actions" "$out/tactics"
+python3 -B tools/eval-loop/tactical_advisor_drills.py "$root/drill-gallery/index.json" "$out/tactics/weights.json" "$out/tactics/drills"
+python3 -B tools/eval-loop/spell_advisor_drills.py "$root/runs" "$out/spells/weights.json" "$out/spells/drills"
+```
+
+Use report.html for the construction comparison and map-orders/report.md for numbered base sites, lanes and first orders. The map and ground contact estimates require the pair and command archives above. Each replay supplies both sides to only one pro split. Tracker positions do not prove player vision. One order can select several units. A selected unit can fail to move, fail to fire or be redirected before attacking.
+
+For a matched opening, pass the weights folder, output JSON and one or more trial.json paths to pro_advisor_drills.py. Each trial needs its matching trial.SC2Replay. The map script accepts the same paths after --drills. Compare outcomes across controls with identical map, seed and pressure. A lower probability error means closer imitation. It can coincide with a worse supply count or more losses. Keep a drill separate from training, including copies and repeated runs. Measure the first changed order, actual damage, position and worker survival before using a proposed change in the live bot.
+
+Run cannon_review.py with an output directory and one or more replay directories for a step-through view of a designated attacker. The default name is printf. Classify self-credited removal of an unfinished structure as a likely cancel. Check the Probe trajectory before inferring a squeeze. For new layouts, run cannon_pockets.py on directories containing info.pb and 0.pb and save the output to a JSON lines file. Pass that file to cannon_pocket_drill.py with --enemy terran or --enemy zerg. Test both with and without --seal. A grid candidate needs actual foundations, a blocked outside Probe with the wall intact and an exit after cancellation. A successful query or accepted order is insufficient.
+
+## Storage protection
+
+The mothman-storage-guard user timer checks available space every 30 seconds. It records service invocations it froze under XDG_RUNTIME_DIR. Below 40 GiB, selected writers pause and timer jobs using storage_guard.conf skip starts. At 55 GiB the guard thaws the same invocations. It cannot stop unrelated workloads or guarantee space for a separate container. Check the user journal for the guard before restarting services. The guard never removes replays. The native trial builder releases scratch Cargo objects after copying its binaries.

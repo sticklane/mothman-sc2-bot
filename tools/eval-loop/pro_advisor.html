@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mothman | Pro build review</title>
+<style>
+body{background:#f6f5ef;color:#172d32;font:16px/1.45 system-ui;margin:auto;padding:4vw;max-width:1120px}
+header{border-top:6px solid #126556;padding-top:18px}h1{font-size:clamp(28px,5vw,48px);margin:10px 0;line-height:1.1}
+p{max-width:78ch}a,b{color:#126556}small{font-weight:650;letter-spacing:.08em}
+nav{display:flex;flex-wrap:wrap;gap:10px;margin:24px 0}label{display:grid;gap:4px;font-size:13px}select{font:inherit;font-size:16px;background:white;border:1px solid #b2bdb8;border-radius:5px;padding:8px}
+article{border-top:1px solid #afc1ba;padding:16px 0}h3{margin:6px 0}article p{margin:6px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}.grid div{padding:12px;background:white;border-left:3px solid #889c98}.grid div+div{border-color:#126556;background:#e3f1e9}
+button{padding:10px 18px;cursor:pointer;font:inherit}summary{cursor:pointer} @media(max-width:580px){.grid{grid-template-columns:1fr}}
+</style>
+<header><small>MOTHMAN / BUILD REVIEW</small>
+<h1>What should we try next?</h1><p id="coverage"></p>
+<details><summary>How these comparisons work</summary>
+<p>The network predicts six types of building starts in the next 30 seconds. It uses matchup, clock, own opening, buildings, pending construction, recent births and losses. Results and enemy build orders are excluded. The baseline uses only matchup and clock. Lower Brier scores mean smaller squared probability errors.</p>
+<p>Each example has at least eight distinct pro games with the same matchup, opening label, clock and hall count. At least half started the proposed building with the same number already present. We ignore starts up to ten seconds past the window when a complete next window is available. Opponent pressure, resources and tile availability still need review. The pro and ladder patches differ. A rare choice can be intentional, especially in a rush.</p>
+<p>The forecast compares all starts shown on each side. Both sequences must occur in at least three training games with the same clock, matchup, opening and base count. We show only measures where including construction improved held-out mean squared error. These associations cover games lasting another minute after the decision window. They cannot tell us whether changing a build caused a gain.</p>
+<p id="scores"></p></details></header>
+<nav id="filters"></nav><h2 id="count"></h2><div id="results"></div><button id="more">Show more</button>
+<script>
+const data=__REPORT__;
+const by=id=>document.getElementById(id), rows=data.rows;
+const c=data.coverage;
+by('coverage').textContent='Trained on '+c.train.games+' pro games and evaluated on '+c.validation.games+' other pro games. Reviewed '+c.ladder.windows.toLocaleString()+' windows in '+c.ladder.games+' external ladder games across '+data.accounts+' accounts. Skipped '+data.skipped+' games. Treat each suggestion as a paired drill to run.';
+by('scores').textContent='Held-out model vs baseline. '+Object.entries(data.scores.all).map(([k,s])=>k+' '+s.brier.toFixed(3)+' vs '+s.baseline.toFixed(3)).join(' · ');
+let limit=25;
+const filters=[];
+for (const [key,name] of Object.entries({bot:'Account',profile:'Profile',mu:'Matchup',opening:'Opening',alternative:'Try building',result:'Outcome',current:'Since upload'})){
+ const label=document.createElement('label'),select=document.createElement('select');
+ label.textContent=name;select.add(new Option('All',''));
+ for (const v of [...new Set(rows.map(r=>String(r[key])))].sort()) select.add(new Option(v,v));
+ label.append(select);by('filters').append(label);filters.push([key,select]);
+ select.onchange=()=>{limit=25;render()};
+}
+const clock=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0');
+function show(events){return events.map(([t,n])=>clock(t)+' '+n).join(' · ')||'No tracked building starts'}
+function add(parent,tag,txt){const node=document.createElement(tag);node.textContent=txt;parent.append(node);return node}
+function render(){
+ const subset=rows.filter(r=>filters.every(([k,f])=>!f.value||String(r[k])===f.value));
+ by('count').textContent=subset.length+' suggestions in '+new Set(subset.map(x=>x.replay)).size+' games';
+ const out=by('results');out.replaceChildren();
+ for(const r of subset.slice(0,limit)){
+  const card=add(out,'article','');
+  add(card,'small',r.bot+' / '+r.mu+' / '+r.opening+' / '+r.result+' / '+clock(r.tick));
+  add(card,'h3','Test '+r.alternative+(r.proposal==='delay'?' before '+r.building:' earlier'));
+  add(card,'p',r.votes+' of '+r.peers+' nearby pro examples started '+r.alternative+'. Model estimate for '+r.action+' starts in this window was '+(100*r.probability).toFixed(1)+'%.');
+  const grid=add(card,'section','');grid.className='grid';
+  const a=add(grid,'div',''),b=add(grid,'div','');
+  add(a,'a','Our game '+r.replay).href='https://aiarena.net/matches/'+r.replay+'/';add(a,'p',show(r.starts));
+  add(b,'b','Pro example '+r.pro.slice(0,12)+' / side '+r.pro_side);add(b,'p',show(r.pro_starts));
+  if (r.forecast) {
+    add(card,'p','Following minute, predicted averages for our sequence vs the pro sequence · '+Object.entries(r.forecast).map(([k,v])=>k+' '+v.join(' vs ')).join(' · '));
+  } else add(card,'p','Too little evidence for a forecast of both sequences.');
+  if(r.later) add(card,'p','Observed in our game the following minute · '+r.later[0]+' workers born · '+r.later[1]+' workers lost · '+r.later[2]+' other losses');
+  add(card,'p','Already started · '+Object.entries(r.stock).map(([k,v])=>v+' '+k).join(', '));
+ }
+ by('more').hidden=subset.length<=limit;
+}
+by('more').onclick=()=>{limit+=25;render()};render();
+</script></html>

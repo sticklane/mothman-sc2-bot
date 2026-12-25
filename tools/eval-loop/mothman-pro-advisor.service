@@ -1,0 +1,14 @@
+[Unit]
+Description=Review external ladder games against pro construction decisions
+
+[Service]
+Type=oneshot
+Nice=15
+TimeoutStartSec=45min
+WorkingDirectory=%h/sc2-local-arena/eval-scheduler-ws
+Environment=PYTHONPATH=%h/sc2-local-arena/pylibs:%h/sc2-local-arena/eval-scheduler-ws/tools
+ExecCondition=/usr/bin/python3 -B %h/sc2-local-arena/eval-loop/storage_guard.py --condition
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/rating_trends.py %h/sc2-local-arena/eval-loop/runtime
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/pro_advisor.py %h/sc2-local-arena/eval-loop/runtime/pro-advisor --refresh %h/sc2-local-arena/eval-loop/runtime/play %h/sc2-local-arena/eval-loop/runtime/rating-trends.json %h/sc2-local-arena/replay-review-867078a6
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/spell_advisor.py %h/sc2-local-arena/replay-review-867078a6/situations/index.json %h/sc2-local-arena/eval-loop/runtime/pro-advisor/spells
+ExecStart=/usr/bin/python3 -Bu tools/eval-loop/map_orders.py %h/sc2-local-arena/eval-loop/runtime %h/sc2-local-arena/eval-loop/runtime/pro-advisor/map-orders --refresh %h/sc2-local-arena/replay-review-867078a6

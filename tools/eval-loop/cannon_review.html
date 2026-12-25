@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Forward construction review</title>
+<style>
+body{max-width:1060px;background:#101d26;color:#e9f1ed;margin:auto;padding:16px;font:16px/1.45 system-ui}
+h1{font-size:clamp(25px,4vw,38px);margin:8px 0}small{color:#55dfc7;letter-spacing:2px}
+select,button{max-width:100%;background:#203747;color:inherit;border:1px solid #415d6a;padding:9px;font:inherit;border-radius:5px;cursor:pointer}
+main{display:grid;grid-template-columns:1.45fr 1fr;gap:18px;margin-top:14px}canvas{width:100%;background:#172b38;border-radius:6px;display:block}
+aside{display:flex;flex-direction:column;min-height:0}#rows{overflow:auto;height:55vh}#rows button{font-size:14px;text-align:left;width:100%;margin:2px 0}
+#rows .now{background:#26655e;border-color:#54cead}#rows .ended{color:#ffbd96}
+nav{display:flex;flex-wrap:wrap;gap:6px;align-items:center}input{flex:1;min-width:100px;accent-color:#63debf}
+p{margin:9px 0;color:#c2d5de}#title{color:#fff}strong{color:#67e6ca}em{color:#ffae87;font-style:normal}
+@media(max-width:700px){main{grid-template-columns:1fr}#rows{height:34vh}}
+</style>
+<small>TACTICS / PROTOSS</small><h1>How the position took shape</h1>
+<select id="game" aria-label="Game"></select><p id="title"></p>
+<main><div><canvas id="grid" width="850" height="850"></canvas>
+<nav><button id="prev" aria-label="Previous event">←</button><b id="clock"></b><input id="time" type="range" min="0" aria-label="Game loop"><button id="next" aria-label="Next event">→</button></nav>
+<p><strong>Attacker</strong> · <em>Defender</em> · Dashed outlines are under construction. A cross marks removal on this loop. Dots mark worker samples on this exact loop.</p>
+</div><aside><nav><button id="withdraw">Largest likely cancel</button><button id="home">Enemy base</button></nav>
+<p id="status"></p><div id="rows"></div></aside></main>
+<p>Click any event to center its location. Each grid square is one tile. Footprints are approximate, using integer tracker coordinates. Terrain, vision, worker paths, mineral depletion and power are not reconstructed. Self-credited disappearance before completion suggests a cancel. The tracker cannot establish a squeeze-out. Patch 5.0.16 is shown only for technique.</p>
+<script>
+const games=__SCENES__, $=id=>document.getElementById(id),ctx=$('grid').getContext('2d');
+const clock=t=>Math.floor(t/1344)+':'+String(Math.floor(t*5/112)%60).padStart(2,'0');
+let g,list,center;
+function render(){
+ const t=+$('time').value;$('clock').textContent=clock(t)+' · '+t;
+ const X=x=>425+(x-center[0])*25,Y=y=>425-(y-center[1])*25;
+ ctx.clearRect(0,0,850,850);ctx.lineWidth=1;ctx.strokeStyle='#2a4252';
+ for(let i=0;i<=850;i+=25){ctx.beginPath();ctx.moveTo(i,0);ctx.lineTo(i,850);ctx.moveTo(0,i);ctx.lineTo(850,i);ctx.stroke()}
+ for(const [x,y,gas] of g.resources){ctx.fillStyle=gas?'#386858':'#3b6188';const w=gas?3:2;ctx.fillRect(X(x-1),Y(y+(gas?2:1)),w*25,gas?75:25)}
+ ctx.textAlign='center';ctx.font='bold 15px system-ui';
+ for(const b of g.events){
+  if(b.t>t||b.dead!=null&&b.dead<t)continue;
+  const n=b.name,w=({Pylon:2,PhotonCannon:2,ShieldBattery:2,SupplyDepot:2,Nexus:5,Hatchery:5,CommandCenter:5})[n]||3;
+  const x=X(b.x+(w%2)/2),y=Y(b.y+(w%2)/2),a=w*12.5-2;
+  ctx.strokeStyle=b.ours?'#67e6ca':'#ffae87';ctx.fillStyle=b.ours?'#1c514e':'#623f35';ctx.lineWidth=3;
+  ctx.setLineDash(b.done==null||b.done>t?[6,4]:[]);ctx.fillRect(x-a,y-a,a*2,a*2);ctx.strokeRect(x-a,y-a,a*2,a*2);ctx.setLineDash([]);
+  ctx.fillStyle='white';ctx.fillText(({PhotonCannon:'Can',ShieldBattery:'Bat',CyberneticsCore:'Core'})[n]||n.slice(0,3),x,y+5);
+  if(b.dead===t){ctx.strokeStyle='#ff5265';ctx.beginPath();ctx.moveTo(x-a,y-a);ctx.lineTo(x+a,y+a);ctx.moveTo(x+a,y-a);ctx.lineTo(x-a,y+a);ctx.stroke()}
+ }
+ for(const [at,ours,n,x,y] of g.workers)if(at===t){ctx.fillStyle=ours?'#67e6ca':'#ffae87';ctx.beginPath();ctx.arc(X(x),Y(y),8,0,Math.PI*2);ctx.fill()}
+ for(const e of list)e.el.classList.toggle('now',t===e.t);
+}
+function go(e){if(!e)return;center=[e.b.x,e.b.y];$('time').value=e.t;render();$('rows').scrollTop=e.el.offsetTop-$('rows').firstChild.offsetTop-70}
+function load(){
+ g=games[+$('game').value];$('time').max=g.end;
+ $('title').textContent=g.mu+' · '+g.map+' · Patch '+g.patch+' · '+g.id;
+ list=[];$('rows').replaceChildren();
+ for(const b of g.events.filter(b=>b.ours)){
+  for(const [t,name] of [[b.t,'start'],[b.done,'ready'],[b.dead,b.cause]]){
+   if(t==null||t===0)continue;
+   list.push({t,b,name});
+  }
+ }
+ list.sort((a,b)=>a.t-b.t);
+ for(const e of list){
+  const b=e.b,el=e.el=document.createElement('button');el.textContent=clock(e.t)+' '+b.name+' · '+e.name+' ('+b.x+', '+b.y+')'+(b.forward?'':' · home');
+  if(e.t===b.dead)el.className='ended';el.onclick=()=>go(e);$('rows').append(el)
+ }
+ const group=g.episodes.slice().sort((a,b)=>b.count-a.count)[0];
+ $('status').textContent=group?'Largest simultaneous withdrawal · '+group.count+' at '+clock(group.tick):'No likely forward cancellations';
+ $('withdraw').disabled=!group;
+ $('withdraw').onclick=()=>go(list.find(e=>e.t===group.tick&&e.name==='likely cancel'));
+ if(group)$('withdraw').click();else go(list.find(e=>e.b.forward)||list[0]);
+}
+games.forEach((g,i)=>$('game').add(new Option(g.year+' · '+g.mu+' vs '+g.opponent+' · '+g.map,i)));
+$('home').onclick=()=>{center=g.enemy;render()};$('time').oninput=render;$('game').onchange=load;
+$('prev').onclick=()=>go(list.slice().reverse().find(e=>e.t<+$('time').value));$('next').onclick=()=>go(list.find(e=>e.t>+$('time').value));load()
+</script></html>

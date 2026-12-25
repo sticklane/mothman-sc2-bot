@@ -7,6 +7,13 @@ from pathlib import Path
 
 DEFAULT_DEST = Path.home() / "sc2-local-arena" / "eval-loop"
 FILES = (
+    "storage_guard.py",
+    "test_storage_guard.py",
+    "storage_guard.conf",
+    "mothman-storage-guard.service",
+    "mothman-storage-guard.timer",
+    "mothman-pro-advisor.timer",
+    "mothman-pro-advisor.service",
     "README.md",
     "RUNBOOK.md",
     "archetypes.py",
