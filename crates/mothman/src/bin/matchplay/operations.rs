@@ -91,6 +91,7 @@ pub struct Operations {
     structures: BTreeMap<u64, Structure>,
     objective: Option<Point>,
     visited: Vec<Point>,
+    resource_lines: Vec<Point>,
     retreat: retreat::Retreat,
     pub(super) diversion: divert::Diversion,
     zones: zones::Zones,
@@ -374,7 +375,10 @@ impl Operations {
         self.escort_goals.clear();
         self.assembled.clear();
         self.wave_routes.clear();
-        self.home = self.home.or_else(|| home(world));
+        if self.home.is_none() {
+            self.home = home(world);
+            self.resource_lines = mothman::local::building::starting_resource_lines(world, data);
+        }
         self.observe_structures(world, data);
         let mut force: Vec<_> = army
             .iter()
@@ -686,11 +690,16 @@ impl Operations {
         ground: bool,
     ) -> Option<Point> {
         let mut starts = map.start_locations.iter().copied();
-        let mut sweep = (8..map.height).step_by(16).flat_map(|y| {
-            (8..map.width)
-                .step_by(16)
-                .map(move |x| (x as f32, y as f32))
-        });
+        // A ground sweep should not keep aiming at an inaccessible tile
+        // when the nearest walkable approach cannot see over the cliff.
+        let mut sweep = (8..map.height)
+            .step_by(16)
+            .flat_map(|y| {
+                (8..map.width)
+                    .step_by(16)
+                    .map(move |x| (x as f32, y as f32))
+            })
+            .filter(|&(x, y)| !ground || map.pathable(x, y));
         if let Some(point) = self.objective
             && let Some(entry) = approach(map, point, ground)
             && force
@@ -700,6 +709,10 @@ impl Operations {
         {
             self.visited.push(point);
         }
+        // A cleared objective is a better search origin than our own main.
+        // Check plausible expansions before sweeping empty terrain. A line
+        // is only a destination for scouting, never evidence of occupation.
+        let origin = self.objective.unwrap_or(home);
         let choose = |points: &mut dyn Iterator<Item = Point>| {
             points
                 .filter(|&point| {
@@ -710,12 +723,19 @@ impl Operations {
                 .min_by(|&a, &b| {
                     (self.objective == Some(b))
                         .cmp(&(self.objective == Some(a)))
-                        .then_with(|| distance(home, a).total_cmp(&distance(home, b)))
+                        .then_with(|| distance(origin, a).total_cmp(&distance(origin, b)))
                         .then_with(|| a.0.total_cmp(&b.0))
                         .then_with(|| a.1.total_cmp(&b.1))
                 })
         };
-        choose(&mut starts).or_else(|| choose(&mut sweep))
+        // A scout can see a site before reaching its center. Keep it
+        // cleared when it returns to fog during this sweep.
+        self.resource_lines
+            .retain(|&(x, y)| world.visibility(x, y) != Some(2));
+        let mut lines = self.resource_lines.iter().copied();
+        choose(&mut starts)
+            .or_else(|| choose(&mut lines))
+            .or_else(|| choose(&mut sweep))
     }
 }
 
@@ -2409,6 +2429,29 @@ mod tests {
         assert_eq!(orders[0].source, groups[0].id);
         assert_eq!(orders[0].tags, [2, 3, 4, 5]);
         assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
+    }
+
+    #[test]
+    fn clear_the_start_then_search_nearby_resource_lines_before_empty_terrain() {
+        let (mut world, _, map) = fixture();
+        let mut ops = Operations {
+            resource_lines: vec![(2., 11.), (14., 9.)],
+            ..Default::default()
+        };
+        let home = (1., 1.);
+        let next = |ops: &mut Operations, w: &World| {
+            ops.scout_target(w, &map, &[&w.allies[&2]], home, true)
+        };
+        let start = next(&mut ops, &world);
+        assert_eq!(start, Some((14., 14.)));
+        ops.objective = start;
+        let scout = world.allies.get_mut(&2).unwrap();
+        (scout.x, scout.y) = (14., 14.);
+        assert_eq!(next(&mut ops, &world), Some((14., 9.)));
+        ops.objective = Some((14., 9.));
+        assert_eq!(next(&mut ops, &world), ops.objective);
+        world.allies.get_mut(&2).unwrap().y = 9.;
+        assert_eq!(next(&mut ops, &world), Some((2., 11.)));
     }
 
     #[test]

@@ -5663,3 +5663,60 @@ each unit, compare arrivals with staying in the same zone and check actual
 zone crossings separately. Contact models also report matched pro attack
 choices. Sparse replay tracking and SC2 study observations differ in
 coverage. Model agreement alone cannot establish the better decision.
+
+## Turn an order discrepancy into a fight
+
+Use order_formations.py to select both point attacks and direct attacks
+from the same pro situation. The example selects Zerglings whose nearest
+sampled mobile opponent was a Zergling within two map units. Unknown means
+no qualifying order in the previous 90 loops. The nearest enemy at the
+sample can differ from the target at command time.
+
+```sh
+arena="$HOME/sc2-local-arena"
+runtime="$arena/eval-loop/runtime"
+python3 -B tools/eval-loop/order_formations.py "$runtime" "$out/ling" \
+  ZvZ Zergling Zergling --prior unknown
+python3 -B tools/eval-loop/melee_contact.py "$arena/sc2-host" \
+  "$out/ling/train" "$guards" "$out/pressure.json" --repeat
+python3 -B tools/eval-loop/melee_contact.py "$arena/sc2-host" \
+  "$out/ling/train" "$guards" "$out/faster.json" --counter 8
+```
+
+Use a fresh output directory outside the repository and the frozen Rust
+guards executable. The miner uses cached tracker and command records from
+the motion model. Each entry in events.json represents one unit receiving
+an order. Count distinct replay, player and issue loop combinations as
+well. A single group command can account for many samples. Training and
+validation fixtures stay separate. The existing formation filters exclude
+unsafe reconstructions and collapse identical local rosters before spawning.
+
+The short pressure test selects pure Zergling fights and reports the mixed
+formations it skips. Use study_formations.py for mixed forces and simultaneous
+sites. The pressure test restores relative positions on Acropolis with fresh
+units. Original health, upgrades, terrain and prior orders are unknown.
+Both groups start with an attack-move toward the opposing center. The
+opponent receives that order again every 16 loops by default. Set --counter
+to zero to omit repeats. SC2's computer can also redirect the enemy.
+
+The guard runs every four loops without a global action budget. The trial
+leaves the initial order in place unless --trial supplies a second frozen
+guard binary. Compare exact player observations through the first changed
+input and use --repeat to require identical results in reverse run order.
+Frame times are relative to the initial attack-move at game loop eight.
+Guard order logs retain absolute game loops. Compare deaths, health,
+cooldown rises and how many distinct units on each side came within two
+map units. Nearby units can still be blocked. Keep multiple views of the
+same professional battle together when interpreting outcomes.
+
+## Search after an enemy base falls
+
+Use the blocked expansion drill with the same flag on both recordings.
+Compare the old and new after captures for seed 7233542 with route_stalls.py.
+The first change in the search experiment came at loop 11372, after the
+main Hatchery fell. Check the next destination, the first observation of
+the remaining expansion and its destruction in the replay. Limit means the
+game was still running. Also check recordings without the local site
+avoidance experiment. No replay-specific positions enter the
+search rule. The operation uses the same neutral resources available to
+the expansion planner and current player vision.

@@ -115,7 +115,9 @@ ANCHORS = {
 MATCHUPS = tuple(f"{ours}v{theirs}" for ours in ANCHORS for theirs in ANCHORS)
 
 
-def formations(key, game, *, through_loop=EARLY_END, matchup="TvT", max_side=MAX_SIDE):
+def formations(
+    key, game, *, through_loop=EARLY_END, matchup="TvT", max_side=MAX_SIDE, actors=None
+):
     """Yield anchor tag and formation. Identical rosters share one anchor per tick."""
     if not 1 <= max_side <= CONTACT_LIMIT:
         raise ValueError(f"max_side must be between 1 and {CONTACT_LIMIT}")
@@ -144,6 +146,8 @@ def formations(key, game, *, through_loop=EARLY_END, matchup="TvT", max_side=MAX
     for tick, raw in sorted(position_samples(game).items()):
         if tick > through_loop:
             break
+        if actors is not None and tick not in actors:
+            continue
         sample = sorted((tag, unit) for tag, unit in raw.items() if unit[1] in unit_ids)
         unsupported = [
             (x, y)
@@ -160,6 +164,9 @@ def formations(key, game, *, through_loop=EARLY_END, matchup="TvT", max_side=MAX
         )
         seen = set()
         for anchor, (side, kind, x, y) in sample:
+            # Filter before roster deduplication so the observed actor anchors the drill.
+            if actors is not None and (side, anchor) not in actors[tick]:
+                continue
             if (
                 side not in own_sides
                 or kind not in anchors
