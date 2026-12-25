@@ -675,6 +675,17 @@ fn the_last_event_goes_to_the_more_urgent_exit_across_worker_types() {
     other.x = 14.;
     other.y = 14.;
     for kind in [45, 84, 104] {
+        if kind == 104 {
+            // A miner approaching a delayed strike cannot claim immediate
+            // priority just because the route starts outside the blast.
+            let approaching = obs.allies.get_mut(&1).unwrap();
+            approaching.x = 5.;
+            approaching.orders.push(crate::world::Order {
+                ability: 16,
+                point: Some((2., 2.)),
+                ..Default::default()
+            });
+        }
         other.kind = kind;
         obs.allies.insert(2, other.clone());
         let mut state = Runtime::new(Caps {

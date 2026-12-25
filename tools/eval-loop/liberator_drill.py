@@ -22,6 +22,7 @@ CASES = {
     "moving": ([136, 64], [141, 54], [138, 51]),
     # Threaten the starting mineral line during the same distant Tank push.
     "minerals": ([104, 40], [33, 145], [30, 142]),
+    "minerals-reinforced": ([104, 40], [33, 145], [30, 142]),
     "minerals-north": ([104, 40], [36, 146], [33, 143]),
     "minerals-west": ([104, 40], [31, 141], [28, 138]),
     "reverse": ([40, 108], [35, 124], [38, 121]),
@@ -44,6 +45,11 @@ def scenario(case, raid=False, release=464, *, sentries=3, orbital=False):
     if case == "moving":
         waves.append(
             {"tick": 40, "dx": 103, "dy": -84, "count": 2, "kind": 49, "ally": False}
+        )
+    if case == "minerals-reinforced":
+        # Intercept the Tank approach while the Liberator still covers the workers.
+        waves.append(
+            {"tick": 360, "dx": 103, "dy": -84, "count": 2, "kind": 49, "ally": False}
         )
     if raid:
         waves.append(

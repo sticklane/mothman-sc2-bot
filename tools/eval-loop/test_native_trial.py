@@ -44,6 +44,9 @@ class NativeTrialTest(unittest.TestCase):
             dest = self.root / arm
             manifest = build(self.crate, dest, ["matchplay"], "stable")
             self.assertEqual((dest / "matchplay").read_text(), arm)
+            self.assertEqual(
+                {f.name for f in dest.iterdir()}, {"matchplay", "crate", "trial.json"}
+            )
             self.assertEqual(manifest, json.loads((dest / "trial.json").read_bytes()))
             self.assertEqual(
                 manifest["files"]["src/lib.rs"], sha256(dest / "matchplay")
@@ -65,3 +68,4 @@ class NativeTrialTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed during build"):
             build(self.crate, dest, ["guards"], "stable")
         self.assertFalse((dest / "trial.json").exists())
+        self.assertEqual(list(dest.iterdir()), [dest / "crate"])

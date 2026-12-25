@@ -1,0 +1,7 @@
+[Unit]
+Description=Pause Mothman writers when arena disk space runs low
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -Bu %h/sc2-local-arena/eval-loop/storage_guard.py
+UMask=0077

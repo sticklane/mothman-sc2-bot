@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from native_opening import sha256
@@ -39,7 +40,11 @@ def build(crate, output, bins, toolchain):
         raise ValueError("crate changed during capture")
     # Alternate paths can have identical Cargo fingerprints and older mtimes.
     # Keep both the dependency artifacts and the final executable private.
-    target = output / "target"
+    with tempfile.TemporaryDirectory(prefix="cargo-", dir=output) as scratch:
+        return compile_snapshot(source, before, output, Path(scratch), bins, toolchain)
+
+
+def compile_snapshot(source, before, output, target, bins, toolchain):
     env = os.environ.copy()
     for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
         env.pop(key, None)

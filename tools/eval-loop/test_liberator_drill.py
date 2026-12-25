@@ -4,13 +4,21 @@ from liberator_drill import scenario, sighting_metrics, tank_metrics
 
 
 class ZoneDrill(unittest.TestCase):
+    def test_reinforcement_keeps_the_same_zone_and_precedes_release(self):
+        case = scenario("minerals-reinforced")
+        self.assertEqual(case["zone"], scenario("minerals")["zone"])
+        (wave,) = case["waves"]
+        self.assertLess(wave["tick"], case["zone"]["release"])
+        self.assertFalse(wave["ally"])
+        self.assertGreater(wave["dx"], 90)
+
     def test_different_mineral_line_angles_keep_the_same_distant_push(self):
         targets = set()
         for case in ("minerals", "minerals-north", "minerals-west"):
             zone = scenario(case)["zone"]
             self.assertEqual(zone["tanks"], scenario("first")["zone"]["tanks"])
             x, y = zone["target"]
-            self.assertLess((x - 33.5) ** 2 + (y - 138.5) ** 2, 7 ** 2)
+            self.assertLess((x - 33.5) ** 2 + (y - 138.5) ** 2, 7**2)
             targets.add((x, y))
         self.assertEqual(len(targets), 3)
 

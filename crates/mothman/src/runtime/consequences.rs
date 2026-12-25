@@ -98,7 +98,7 @@ pub(super) fn apply<const TRACE: bool>(
                 && order.ability == MOVE
                 && world.tick.saturating_sub(order.tick)
                     < (warning.slack(world, &world.allies[tag], data) / 2).clamp(16, 48)
-                && !warning.unsafe_target(world, &world.allies[tag], order.target)
+                && warning.advancing(&world.allies[tag], order.target)
                 && !world.action_errors.iter().any(|err| {
                     err.unit_tag == Some(*tag)
                         && err.ability == Some(u64::from(MOVE))
