@@ -29,14 +29,16 @@ from worker_choice import observe, send, start
 END = 240
 
 
-def formation(path):
+def formation(path, *, enemy_race="Zerg"):
     from s2clientprotocol import sc2api_pb2 as sc
 
     wire, frames, _ = load_capture(path, STEP)
     info = sc.Response.FromString((wire / "info.pb").read_bytes()).game_info
     (row,) = json.loads(path.read_bytes())["scenarios"]
-    if info.local_map_path != MAP or row["enemy_race"] != "Zerg":
-        raise ValueError("expected a captured duel against Zerg on the restart map")
+    if info.local_map_path != MAP or (
+        enemy_race and row["enemy_race"] != enemy_race
+    ):
+        raise ValueError("expected the selected enemy race on the restart map")
     tick = min(frames)
     obs = observation({"path": wire, "side": 1}, tick).observation
     enemies = [u for u in obs.raw_data.units if u.alliance == 4 and u.display_type == 1]

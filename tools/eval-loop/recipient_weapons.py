@@ -1,6 +1,8 @@
 """Describe pre-command weapon geometry and visible hazards in a player observation."""
 
-from math import dist, isfinite
+from math import ceil, dist, hypot, isfinite, sqrt
+
+from drill_orders import blocked_cell
 
 # The tank falloff and nova radius match the existing defense geometry.
 # Catalogue weapons do not supply splash shapes or travel times.
@@ -57,7 +59,7 @@ def visible(obs):
     return units
 
 
-def weapons(units, source, target):
+def weapons(units, source, target, *, origin=None, destination=None):
     """Report base catalogue values against a target with observed hulls."""
     kind, victim = units.get(source.unit_type), units.get(target.unit_type)
     if kind is None or victim is None:
@@ -66,7 +68,10 @@ def weapons(units, source, target):
     if victim.name == "Colossus":
         domain = {1, 2}
     edge = max(
-        0.0, dist(xy(source.pos), xy(target.pos)) - source.radius - target.radius
+        0.0,
+        dist(origin or xy(source.pos), destination or xy(target.pos))
+        - source.radius
+        - target.radius,
     )
     return [
         {
@@ -152,7 +157,74 @@ def attack_on(unit, target):
     return order.ability_id in DIRECT_ATTACK and order.target_unit_tag == target
 
 
-def features(obs, data, omitted, *, previous=None):
+def escape_steps(source, target, current, types, pathing):
+    """Probe one body length directly back and at +/-45 degrees.
+
+    This is a static estimate from visible hulls and initial terrain. Cooldown,
+    line of sight, future moves and actual pathfinding can change the outcome.
+    """
+    kind = types.get(source.unit_type)
+    if (
+        target is None
+        or source.radius <= 0
+        or (kind and kind.HasField("movement_speed") and not kind.movement_speed)
+    ):
+        return []
+    x, y = xy(source.pos)
+    dx, dy = x - target.pos.x, y - target.pos.y
+    length = hypot(dx, dy)
+    if not length:
+        return []
+    distance = source.radius * 2
+    count = ceil(distance * 4)
+    rows = []
+    for side in (-1, 0, 1):
+        scale = distance / (length * sqrt(1 + side * side))
+        a, b = (dx - side * dy) * scale, (dy + side * dx) * scale
+        end = (x + a, y + b)
+        blockers = 0
+        threats = 0
+        for other in current.values():
+            if other.tag == source.tag or other.health <= 0:
+                continue
+            if other.alliance == 4 and not other.is_hallucination:
+                options = weapons(types, other, source, destination=end)
+                threats += any(o["range_margin"] >= 0 for o in options or ())
+            if other.is_flying != source.is_flying:
+                continue
+            # Closest approach along the segment, excluding units we move away from.
+            ox, oy = other.pos.x - x, other.pos.y - y
+            t = min(1, (ox * a + oy * b) / (distance * distance))
+            if t > 0 and hypot(ox - t * a, oy - t * b) < source.radius + other.radius:
+                blockers += 1
+        samples = [
+            blocked_cell(pathing, x + a * n / count, y + b * n / count)
+            for n in range(1, count + 1)
+        ]
+        terrain = None
+        if source.is_flying:
+            terrain = False
+        elif True in samples:
+            terrain = True
+        elif None not in samples:
+            terrain = False
+        options = weapons(types, source, target, origin=end)
+        rows.append(
+            {
+                "side": side,
+                "distance": distance,
+                "visible_blockers": blockers,
+                "terrain_blocked": terrain,
+                "enemies_in_base_reach": threats,
+                "target_in_base_reach": any(o["range_margin"] >= 0 for o in options)
+                if options is not None
+                else None,
+            }
+        )
+    return rows
+
+
+def features(obs, data, omitted, *, previous=None, pathing=None):
     """Use raw observations from one player, plus an observed {actor: target} map.
 
     Tags identify recipient evidence for validation before feature pooling.
@@ -191,6 +263,7 @@ def features(obs, data, omitted, *, previous=None):
                 "actor_type": kind.name if kind else None,
                 "target_visible": target is not None,
                 "attack": weapons(types, source, target) if target else None,
+                "steps": escape_steps(source, target, current, types, pathing),
                 "return_weapon": weapons(types, target, source) if target else None,
                 "visible_enemies_in_base_reach": sum(
                     any(w["range_margin"] >= 0 for w in arsenal or ())

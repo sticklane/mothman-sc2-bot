@@ -84,7 +84,8 @@ def start(rpc, args, restart):
             local_map=sc.LocalMap(map_path=args.map), random_seed=args.seed
         )
         create.player_setup.add(type=sc.Participant, race=race)
-        create.player_setup.add(type=sc.Computer, race=c.Zerg, difficulty=sc.VeryEasy)
+        opponent = getattr(c, getattr(args, "opponent_race", "Zerg"))
+        create.player_setup.add(type=sc.Computer, race=opponent, difficulty=sc.VeryEasy)
         result = rpc(create_game=create).create_game
         if result.HasField("error"):
             raise RuntimeError(result.error_details)

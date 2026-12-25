@@ -6445,3 +6445,57 @@ that count and improved predictions on additional examples from 3,237 to
 3,399 of 7,263. A decoded selection still cannot prove execution. Of
 72,572 direct commands, 453 lacked a living actor in the tracker on that
 loop. Keep eligibility checks and use a fresh tournament before promotion.
+
+## Learn reload decisions from paired SC2 fights
+
+The training question is whether a reloading attacker should continue its order, step back one body diameter or switch to a different enemy already within nominal weapon reach. Choose the eligible actor with the lowest fraction of health and shields remaining. Preserve queues. Only the selected actor leaves group planning for that observation. The Rust scheduler still arbitrates the order. Compare the original controller separately because it may also redirect that actor.
+
+Run from the repository root with an unused output path. The archive points to captured duels on this host. Preserve the binaries, test IDs, model digest, receipts and excluded runs outside the checkout.
+
+```bash
+arena="$HOME/sc2-local-arena"
+runtime="$arena/eval-loop/runtime"
+archive="$runtime/checks/medivac-0056/archive.json"
+out="$runtime/checks/reload-study"
+mkdir -p "$out"
+export PYTHONPATH="$PWD/tools/eval-loop:$PWD/tools:$arena/pylibs"
+export OPENBLAS_NUM_THREADS=1
+export CARGO_TARGET_DIR="$runtime/cargo-shared"
+cargo build --release --locked --manifest-path crates/mothman/Cargo.toml --bin dispatch
+cp "$CARGO_TARGET_DIR/release/dispatch" "$out/dispatch"
+python3 -B -m action_study "$out/sources.json" --archive "$archive"
+python3 -B -m action_batch "$arena/sc2-host" "$out/dispatch" "$out/sources.json" "$out/train" --two-step --jobs 4
+python3 -B -m recipient_policy "$out/train/examples.json" "$out/first" --context --weapons
+python3 -B -m recipient_q "$out/train/examples.json" "$out/q"
+sha256sum "$out/first/policy.json" > "$out/frozen.sha256"
+```
+
+The first fully observed capture per scenario supplies positions and unit types. SC2 supplies the new game's health, upgrades and orders. The enemy follows a scripted approach. All branches restart on Acropolis and replay in reverse order. The study rejects mismatched prefixes, suppressed interventions, changes to unrelated actors at the intervention or disagreements between repeats. See receipts.json for exclusions. A command receipt proves acceptance. Inspect the trace to see whether the actor traveled, fired or took damage.
+
+Features include target-relative positions, angular coverage, wing depth, nearby threats, attack range margins and 32 loops of history. Three candidate escape directions use the static pathing grid and observed hulls. Only the straight backstep is tested here. A static opening cannot predict moving blockers. Use the pre-command view for inference. A death, cooldown rise or later target choice is an outcome.
+
+The first model estimates action effects and trains a contextual bandit from the measured alternatives. The two-step model backs up the estimated value of another eligible decision at least 12 loops later. A second decision can concern a different actor. An absent opportunity follows the default controller. Only the terminal gain counts. Leave whole source groups out, including alternate windows from a shared replay. Discard horizons with incomplete durability evidence in any required branch.
+
+### Transfer to different compositions
+
+Use a unit data response from the same SC2 build. For this archive, select the first available captured duel to supply it. Check the recorded digest before scoring. The new fixtures use mirrored ranks on common ground, without the catalog's upgrades or spell setup. They test transfer across army compositions. They cannot establish the original scenario's result.
+
+```bash
+python3 -B - "$out" <<'PY'
+import json, sys
+from pathlib import Path
+from guard_focus import load_capture
+out = Path(sys.argv[1])
+first = next(iter(json.loads((out / "sources.json").read_bytes()).values()))
+wire, _, _ = load_capture(Path(first), 4)
+(out / "data.pb").write_bytes((wire / "data.pb").read_bytes())
+PY
+python3 -B -m action_catalog "$archive" tools/arena-scenarios.json "$out/data.pb" "$out/new.json"
+python3 -B -m action_batch "$arena/sc2-host" "$out/dispatch" "$out/new.json" "$out/test" --controller --jobs 4
+read -r digest rest < "$out/frozen.sha256"
+python3 -B -m recipient_transfer "$out/first/policy.json" "$out/test/examples.json" "$out/transfer.json" --sha256 "$digest"
+```
+
+On Dec 25 the first and two-step studies reproduced each initial decision and outcome across 32 starts. Four starts lacked complete final durability. On the 25 remaining source groups, choosing by estimated gain averaged +23.95 net health and shields against the controller. Two-step fitted Q averaged +13.88 and the best fixed pair chosen on the training folds averaged +26.45. The second intervention helped three source groups and hurt eleven.
+
+The frozen first-decision model scored -2.65 against the controller on 27 fully measured fresh compositions. The greedy bandit scored -6.12. Both medians were zero. Costs use the catalog prices of confirmed deaths and omit mining and production. Keep both policies advisory. Inspect congested retreats with blocked movement and lost firing range on fresh layouts before another promotion decision.

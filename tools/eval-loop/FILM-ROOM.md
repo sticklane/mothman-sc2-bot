@@ -112,3 +112,23 @@ systemctl --user enable --now "$PWD/tools/eval-loop/mothman-film-room.service" "
 ```
 
 The timer checks the storage guard and renders up to two pairs per pass. It stops adding footage after 64 pairs. Results and feedback remain available. The renderer skips missing and ambiguous archives. Check the timer's service journal for failures. Keep `comments.sqlite`, exported reviewer text, frozen practice files and recordings private and outside version control.
+
+## Automatic local review
+
+The user service `mothman-film-wake.service` starts a local Python inference worker for an open unassigned comment. It passes only the local numeric ID. It starts at most four workers per rolling hour, one at a time, with a 15-minute deadline. A failed attempt leaves the review available to agents. A reopened note becomes eligible again. Stop the service with `systemctl --user disable --now mothman-film-wake.service` to keep manual review only.
+
+The worker verifies the replay digest and player perspective, then compares up to three nearby target orders with the network trained on pro games. The model predicts the next order within 16 loops. Its output estimates what a professional might do. It does not establish which action is better. A nearby order may concern another fight. Check the selected front, clip and loop before interpreting it.
+
+Agents see `model_review` when claiming the note. An empty decision list means there were no supported nearby examples. A null review means no analysis is attached. Inference stays local and leaves the note open. Withdrawing, resolving or reopening invalidates the analysis. This worker runs no paid language model and cannot promote a gameplay policy through the review workflow.
+
+After [refreshing the pro sequence model](SITUATION-TRAINING.md#repair-and-compare-replay-selections), install the model and its matching command corpus. Use a trusted checkout. The service executes the worker from this directory.
+
+```sh
+cd ~/sc2-local-arena/eval-scheduler-ws
+study="$HOME/sc2-local-arena/eval-loop/runtime/checks/portraits-1154"
+tools/eval-loop/film_triage.py --prepare "$study/final/model.json" "$study/final.gz"
+systemctl --user enable --now "$PWD/tools/eval-loop/mothman-film-wake.service"
+systemctl --user status mothman-film-wake mothman-cloud-feedback mothman-film-room
+```
+
+To retry a missed review, run `tools/eval-loop/film_triage.py ID` with its local ID while it is open and unclaimed. Keep comment text out of commands.

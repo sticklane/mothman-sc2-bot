@@ -6,6 +6,7 @@ from math import dist
 from pathlib import Path
 
 from play_review import save
+from recipient_context import context
 from scheduled_formation import STEP, first_repeat
 from volley_choice import measure
 
@@ -16,6 +17,10 @@ def normalize(trial):
         for t, frame in trial["frames"].items()
     }
     trial["deaths"] = {int(k): t for k, t in trial["deaths"].items()}
+    if "visible_foes" in trial:
+        trial["visible_foes"] = {
+            int(t): tags for t, tags in trial["visible_foes"].items()
+        }
     return trial
 
 
@@ -145,6 +150,22 @@ def neighborhood(hold, at, actor, target):
 
 def features(hold, at, omitted):
     """Actor-relative geometry from the decision frame. Keep IDs out of learning inputs."""
+    if "visible_foes" in hold:
+        # Some captures retain an enemy over a fogged tile for one sample.
+        # Filter every pre-decision frame, including samples in the history.
+        friendly = set(hold["ours"])
+        hold = dict(
+            hold,
+            frames={
+                t: {
+                    k: u
+                    for k, u in frame.items()
+                    if k in friendly or k in hold["visible_foes"].get(t, ())
+                }
+                for t, frame in hold["frames"].items()
+                if t <= at
+            },
+        )
     frame = hold["frames"][at]
     ours = [frame[k] for k in hold["ours"] if k in frame]
     foes = [frame[k] for k in hold["theirs"] if k in frame]
@@ -154,6 +175,7 @@ def features(hold, at, omitted):
         if target not in frame or target not in hold["theirs"]:
             raise ValueError("missing enemy target at decision")
         victim = frame[target]
+        neighbors = neighborhood(hold, at, k, target)
         result.append(
             {
                 "hp": hp,
@@ -164,7 +186,8 @@ def features(hold, at, omitted):
                 "others_on_target": sum(u[4] == target for u in ours) - 1,
                 "allies": len(ours),
                 "enemies": len(foes),
-                "neighbors": neighborhood(hold, at, k, target),
+                "neighbors": neighbors,
+                "context": context(hold, at, k, target, neighbors, STEP),
             }
         )
     return result
