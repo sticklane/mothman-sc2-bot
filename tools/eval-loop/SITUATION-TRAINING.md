@@ -99,6 +99,62 @@ python3 -B tools/eval-loop/volley_results.py "$out"/lane*.json > "$out/summary.j
 
 Each run restarts the engine game for every alternative, then repeats the four branches in reverse order. The runner checks observed starting states, action receipts and reproducibility of the sampled combat frames. The scorer checks responses share the same starts. Count a starting position once, regardless of repeats. A shot is inferred from a rise in weapon cooldown between observations four loops apart. Net health is the sum of enemy health lost minus friendly health lost including regeneration. An unconfirmed disappearance excludes that case from all four health totals and earns no kill credit. Compare deaths and timing separately. These scripted orders isolate one choice. Test the controller on fresh formations before promoting a change.
 
+### Does limiting a volley improve the whole exchange?
+
+For a longer scripted test, add `--commitment --horizon 240` to the preceding command. The target has eight loops to move before our decision. All friendly orders use the observed position at that point. Two extra branches focus the nearest two shooters or send all four and resume the original point attack 32 loops later. Times in the result are relative to the start of the observation window. Use separate outputs for each timing.
+
+For a closed-loop test, build the Rust `guards` executable. The first controller uses Hold and the second enables `--ranged-volley` in the same binary. This uses the existing damage calculation to release surplus shooters only when the entire firing group is ranged. The trial preserves movement during reloads and the normal handling of melee and siege units. The adapter requires the binary to acknowledge the experimental setting. No ladder profile enables it.
+
+```bash
+home="$HOME/sc2-local-arena/sc2-host"
+for unit in Roach Hydralisk Marine; do
+  mkdir -p "$out/$unit"
+  hp_values=(12 28)
+  options=()
+  if [ "$unit" = Roach ]; then hp_values+=(115); options+=(--commitment); fi
+  for lane in 0 1 2 3; do
+    for hp in "${hp_values[@]}"; do
+      for retreat in 0 1; do
+        extra=()
+        if [ "$retreat" = 1 ]; then extra+=(--retreat); fi
+        python3 -B tools/eval-loop/volley_controller.py "$home" "$guards" "$guards" \
+          "$out/$unit/lane$lane-hp$hp-r$retreat.json" --unit "$unit" --lane "$lane" --hp "$hp" \
+          --counterfire --horizon 240 --ranged-volley "${options[@]}" "${extra[@]}"
+      done
+    done
+  done
+  python3 -B tools/eval-loop/volley_results.py "$out/$unit"/lane*.json > "$out/$unit/summary.json"
+done
+```
+
+The fixture waits for visible first impacts before setting health. The controller receives current observations every four loops, with no opponent script or future movement. Each run includes both orders of execution. Verify the first changed order before adding cases. The scorer checks for earlier differences in observed combat, verifies recorded health totals and rejects mixed controller hashes. Look at group commands as well as kills, losses and net health. The guard adapter has no shared action budget. Follow a promising result with simultaneous fights under the full scheduler. A single unit formation cannot establish ladder strength.
+
+### Does the result hold when other fights compete for orders?
+
+Set `opening` to the frozen Rust opening study binary, `formations` to a directory of mined contact fixtures grouped by matchup, `weights` to a frozen motion model and `out` to a fresh directory. Reuse the same command limits for both tests. The three-front test recreates a formation at three separate sites in one game.
+
+```bash
+arena="$HOME/sc2-local-arena"
+for fronts in 1 3; do
+  studies=()
+  for matchup in TvZ PvZ ZvZ; do
+    study="$out/$matchup-$fronts"
+    python3 -B tools/eval-loop/study_formations.py "$opening" "$formations/$matchup" "$study" \
+      --matchup "$matchup" --seed 789 --caps 540 260 900 --fronts "$fronts" \
+      --observe-until 400 --alternative ranged-volley --jobs 3 --timeout 300
+    studies+=("$study/summary.json")
+  done
+  extra=()
+  if [ "$fronts" = 3 ]; then extra+=(--single-front "$out/score-1.json"); fi
+  python3 -B tools/eval-loop/formation_advisor.py "$weights" "$arena/eval-loop/inputs/pro-packs" \
+    "$out/score-$fronts.json" "${studies[@]}" "${extra[@]}"
+done
+```
+
+Review every study error before interpreting the scores. The advisor excludes training games. It reports next orders and destination zones by matchup and unit for the pro, the same pro snapshot without history, and each controller. A forecast that matches the bot measures agreement. Compare with the source pro commands and measured outcomes before suggesting an action. A predicted direct attack does not specify how many shooters to assign.
+
+Read `front_comparison` for identical fixtures under the same map, seed, limits and binaries. The result lists missing fixtures and changes in the sign of the trade. Each total covers the entire trial, so divide by the number of sites before comparing magnitudes. Positive trade means the experimental policy gained estimated army value relative to control. First-order timing counts each guard once. A missing first order means only the control issued one. Omission counts can include repeated proposals for the same unit. An order can arrive later because the policy chose to wait even with spare budget.
+
 ### Can the model recognize danger at a working expansion?
 
 Use the frozen motion weights above. Build immutable copies of the Rust matchplay and raider binaries and point `control`, `candidate` and `raider` at those copies. Use a fresh output directory. Each case starts with seven SCVs ordered to gather at a natural and a separate forward force. The guest advances on the mining line. The attack angles, sizes and reinforcement timing are synthetic.

@@ -2,7 +2,8 @@
 //! provides the assigned guard tags, frozen map data and full observations.
 use mothman::{
     arbitration::{Frame, Intent},
-    defense,
+    defense::{self, Directive},
+    perception::FramePerception,
     world::{MapInfo, UnitData, World},
 };
 use serde::Deserialize;
@@ -19,6 +20,8 @@ use std::{
 struct Request {
     tick: u32,
     tags: Vec<u64>,
+    #[serde(default)]
+    ranged_volley: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -38,7 +41,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let mut frame = Frame::default();
         let mut commands = Vec::new();
-        for p in defense::plan(&world, &data, &map, &req.tags) {
+        let policy = if req.ranged_volley {
+            Directive::RangedVolley
+        } else {
+            Directive::Hold
+        };
+        for p in defense::plan_frame(
+            &FramePerception::new(&world),
+            &data,
+            &map,
+            &req.tags,
+            policy,
+        ) {
             let mut units = Vec::new();
             for tag in p.tags {
                 if !req.tags.contains(&tag) {
@@ -59,7 +73,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
-        serde_json::to_writer(&mut out, &commands)?;
+        if req.ranged_volley {
+            serde_json::to_writer(
+                &mut out,
+                &json!({"ranged_volley": true, "commands": commands}),
+            )?;
+        } else {
+            serde_json::to_writer(&mut out, &commands)?;
+        }
         writeln!(out)?;
         out.flush()?;
     }

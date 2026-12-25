@@ -17,7 +17,7 @@ from duel_advisor import history
 from interactions import form
 from map_orders import contact, landmarks, motion, normalize_unit, records, zone
 from mine_formations import ALL_UNIT_IDS, CONTACT_RADIUS
-from motion_advisor import infer, metrics
+from motion_advisor import grouped_metrics, infer, metrics
 from pair_events import extract
 from pair_events import tag as event_tag
 from study_formations import identity, net_trade, sha, summarize_trial, write_json
@@ -330,6 +330,53 @@ def withdrawal_metadata(fixture, trial, config):
     }
 
 
+def order_timing(trial, arm):
+    """Compare issued orders for the same guard on the same front."""
+
+    def first(front):
+        times = {}
+        for at, _, actors, *_ in front["orders"]:
+            for tag in actors:
+                times[tag] = min(at, times.get(tag, at))
+        return times
+
+    timing = Counter()
+    for a, b in zip(trial["defend"]["fronts"], trial[arm]["fronts"], strict=True):
+        ltimes, rtimes = first(a), first(b)
+        for tag in a["guards"]:
+            left, right = ltimes.get(tag), rtimes.get(tag)
+            if left == right:
+                timing["neither" if left is None else "same"] += 1
+            elif left is None:
+                timing["new"] += 1
+            elif right is None:
+                timing["missing"] += 1
+            else:
+                timing["later" if right > left else "earlier"] += 1
+                timing["net_delay_loops"] += right - left
+    return dict(timing)
+
+
+def volley_trial(fixture, trial, config, delta):
+    arm = config["alternative"]
+    meta = withdrawal_metadata(fixture, trial, config)
+    trade = net_trade(delta["score"], include_friendly_fire=True)
+    if trade is None:
+        raise ValueError("missing paired volley trade")
+    return {
+        **meta,
+        "key": fixture["key"],
+        "tick": fixture["tick"],
+        "alternative_trade": trade,
+        "alternative_deaths": delta["totals"]["guard_deaths"],
+        "first_order": order_timing(trial, arm),
+        "issued": {
+            k: sum(len(f["orders"]) for f in trial[k]["fronts"])
+            for k in ("defend", arm)
+        },
+    }
+
+
 def withdrawal_report(choices, selector="majority_move"):
     """Compare with random selection at the same rate in each matchup and size."""
     strata = defaultdict(list)
@@ -364,15 +411,33 @@ def leave_one_game_out(choices):
     return [total - max(by_game.values()), total - min(by_game.values())]
 
 
+def volley_totals(rows):
+    timing, orders = Counter(), Counter()
+    for row in rows:
+        timing.update(row["first_order"])
+        orders.update(row["issued"])
+    return {
+        **outcomes(rows),
+        "first_order": dict(timing),
+        "issued": dict(orders),
+        "extra_omitted_unit_orders": sum(r["omission_delta"] for r in rows),
+    }
+
+
 def compare_fronts(single, parallel):
     """Keep the same model, formation, binary, seed, map and limits."""
     if single["weights"] != parallel["weights"]:
         raise ValueError("different model weights")
 
+    volley = bool(parallel.get("ranged_volley", {}).get("trials"))
+    key = "ranged_volley" if volley else "covered_withdrawal"
+
     def index(report, isolated):
-        rows = report["covered_withdrawal"]["trials"]
+        rows = report.get(key, {}).get("trials", [])
         if not rows or any((r["fronts"] == 1) != isolated for r in rows):
-            raise ValueError("expected isolated and simultaneous withdrawal studies")
+            raise ValueError(
+                "expected isolated and simultaneous studies for the same policy"
+            )
         found = {c["fixture_hash"]: c for c in rows}
         if len(found) != len(rows):
             raise ValueError("duplicate formation")
@@ -387,16 +452,25 @@ def compare_fronts(single, parallel):
         a, b = left[k], right[k]
         if a["settings"] != b["settings"]:
             raise ValueError("different study settings")
-        if a["picked"] != b["picked"]:
+        if not volley and a["picked"] != b["picked"]:
             changed.append(k)
         if a["alternative_trade"] * b["alternative_trade"] < 0:
             reversals.append(k)
-    return {
+    paired = {
         "paired": len(common),
         "single_only": sorted(left.keys() - right.keys()),
         "parallel_only": sorted(right.keys() - left.keys()),
-        "changed_choices": changed,
         "trade_reversals": reversals,
+    }
+    if volley:
+        return {
+            **paired,
+            "single": volley_totals([left[k] for k in common]),
+            "parallel": volley_totals([right[k] for k in common]),
+        }
+    return {
+        **paired,
+        "changed_choices": changed,
         "picked_single": outcomes([left[k] for k in common if left[k]["picked"]]),
         "picked_parallel": outcomes([right[k] for k in common if right[k]["picked"]]),
     }
@@ -429,6 +503,7 @@ def evaluate(weights, root, paths):
     seen_builds = Counter()
     excluded = []
     decisions = []
+    volleys = []
     failures = []
     windows = []
     for fixture, trial, config, delta in verified_trials(paths, failures):
@@ -453,6 +528,8 @@ def evaluate(weights, root, paths):
         for group in ("defend", arm):
             for index, front in enumerate(trial[group]["fronts"], 1):
                 add(group, index, drill(front, fixture, anchor, sites, use_contact))
+        if arm == "ranged-volley":
+            volleys.append(volley_trial(fixture, trial, config, delta))
         if arm in ("idle-attack-move", "covered-withdrawal"):
             meta = {
                 "key": fixture["key"],
@@ -481,6 +558,8 @@ def evaluate(weights, root, paths):
         summary[group] = dict(
             metrics(rows, predictions, probs),
             units=len(rows),
+            by_matchup=grouped_metrics(rows, predictions, probs, field=0),
+            by_unit=grouped_metrics(rows, predictions, probs, field=1),
             observed=Counter(r[4] for r in rows if r[4]),
             forecast=Counter(p[0] for p in predictions),
         )
@@ -492,6 +571,7 @@ def evaluate(weights, root, paths):
                     "policy": group,
                     "front": index,
                     "tag": tag,
+                    "matchup": r[2][0],
                     "unit": r[2][1],
                     "zone": r[2][-1],
                     "previous": r[2][2],
@@ -514,6 +594,7 @@ def evaluate(weights, root, paths):
         "pro_windows": windows,
         "attack_move_trials": choices,
         "covered_withdrawal": withdrawal_report(withdrawal_choices),
+        "ranged_volley": {"outcomes": volley_totals(volleys), "trials": volleys},
     }
 
 
@@ -526,7 +607,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--single-front",
         type=Path,
-        help="previous formation advisor report for the same withdrawal trials on one front",
+        help="previous formation advisor report for the same withdrawal or volley trials on one front",
     )
     args = parser.parse_args()
     result = evaluate(args.weights, args.replays, args.studies)
@@ -550,8 +631,14 @@ if __name__ == "__main__":
                     "unpaired",
                     "always_attack_move",
                     "majority_attack_move",
-                    "summary",
                 )
+            }
+            | {
+                "summary": {
+                    arm: {k: v for k, v in scores.items() if not k.startswith("by_")}
+                    for arm, scores in result["summary"].items()
+                },
+                "ranged_volley": result["ranged_volley"]["outcomes"],
             }
         )
     )

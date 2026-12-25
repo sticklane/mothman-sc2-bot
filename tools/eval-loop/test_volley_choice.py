@@ -89,7 +89,8 @@ class ComparisonTest(unittest.TestCase):
                 summarize([report(True), report(True)])
 
     def test_drop_incomplete_health_from_each_arm_only(self):
-        from volley_results import ACTIONS, compare
+        from volley_choice import ACTIONS
+        from volley_results import compare
 
         trials = {
             k: {
@@ -109,3 +110,39 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(result["complete_health"], 0)
         self.assertIsNone(result["results"]["keep"]["net_health"])
         self.assertEqual(result["results"]["keep"]["shots"], 1)
+
+
+class ControllerTest(unittest.TestCase):
+    def test_guard_order_boundary_and_units(self):
+        from volley_controller import translate
+
+        direct = {"units": [1, 2], "queued": False, "target": 3, "ability": 23}
+        self.assertEqual(translate([direct], [1, 2]), [([1, 2], 23, 3)])
+        point = dict(direct, x=4, y=5, target=0)
+        self.assertEqual(translate([point], [1, 2]), [([1, 2], 23, (4, 5))])
+        for invalid in (
+            dict(direct, units=[3]),
+            dict(direct, queued=True),
+            dict(direct, ability=0),
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                translate([invalid], [1, 2])
+
+    def test_changed_frame_must_follow_the_order(self):
+        from volley_results import first_change
+
+        before = {
+            "start_tick": 16,
+            "orders": [],
+            "frames": {"0": [1], "4": [1], "8": [1]},
+        }
+        after = {
+            "start_tick": 16,
+            "orders": [[20, [{"ability": 23}]]],
+            "frames": {"0": [1], "4": [1], "8": [2]},
+        }
+        trials = {"before": before, "after": after}
+        self.assertEqual(first_change(trials), 20)
+        after["frames"]["4"] = [2]
+        with self.assertRaisesRegex(ValueError, "divergence"):
+            first_change(trials)

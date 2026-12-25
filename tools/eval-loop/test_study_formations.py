@@ -343,6 +343,7 @@ class StudyFormations(unittest.TestCase):
         for mode in (
             "passive",
             "split-fire",
+            "ranged-volley",
             "skip-duplicates",
             "focus-fire",
             "bonus-fire",

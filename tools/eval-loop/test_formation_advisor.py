@@ -12,6 +12,7 @@ from formation_advisor import (
     drill,
     leave_one_game_out,
     majority_result,
+    order_timing,
     roster,
     withdrawal_report,
     without_history,
@@ -59,6 +60,34 @@ class FormationTest(unittest.TestCase):
     def sample(self):
         (item,) = drill(self.front, self.fixture, (5, 0), self.sites, True)
         return item[1]
+
+    def test_first_command_matches_guards_and_preserves_unordered_units(self):
+        def policy(orders):
+            return {
+                "fronts": [
+                    {
+                        "guards": [1, 2, 3, 4, 5, 6],
+                        "orders": [[t, 23, tags, 7, False] for t, tags in orders],
+                    }
+                ]
+            }
+
+        trial = {
+            "defend": policy([(4, [1, 2, 3]), (8, [4])]),
+            "candidate": policy([(4, [2, 4, 5]), (12, [1, 2])]),
+        }
+        self.assertEqual(
+            order_timing(trial, "candidate"),
+            {
+                "later": 1,
+                "same": 1,
+                "missing": 1,
+                "earlier": 1,
+                "new": 1,
+                "neither": 1,
+                "net_delay_loops": 4,
+            },
+        )
 
     def test_translate_before_comparing_and_keep_first_order(self):
         row = self.sample()
@@ -195,6 +224,29 @@ class FormationTest(unittest.TestCase):
             compare_fronts(single, report(parallel, parallel))
         with self.assertRaisesRegex(ValueError, "isolated"):
             compare_fronts(single, single)
+
+    def test_volley_transfer_uses_only_shared_formations(self):
+        def report(n, *keys):
+            rows = [
+                {
+                    "fixture_hash": k,
+                    "settings": {"seed": 1},
+                    "fronts": n,
+                    "first_order": {"later": n},
+                    "issued": {"defend": n},
+                    "alternative_trade": 2 - n,
+                    "alternative_deaths": 0,
+                    "omission_delta": n - 1,
+                }
+                for k in keys
+            ]
+            return {"weights": "frozen", "ranged_volley": {"trials": rows}}
+
+        result = compare_fronts(report(1, "a", "b"), report(3, "a"))
+        self.assertEqual(result["trade_reversals"], ["a"])
+        self.assertEqual(result["single"]["issued"], {"defend": 1})
+        self.assertEqual(result["parallel"]["first_order"], {"later": 3})
+        self.assertEqual(result["parallel"]["extra_omitted_unit_orders"], 2)
 
     def test_hidden_history_keeps_geometry_contact_and_labels(self):
         row = self.sample()

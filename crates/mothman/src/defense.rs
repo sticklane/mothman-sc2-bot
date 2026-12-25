@@ -58,6 +58,7 @@ pub enum Directive {
     BreakChase,
     Reinforce,
     SplitFire,
+    RangedVolley,
     BonusFire,
     IdleAttackMove,
     CoveredWithdrawal,
@@ -129,7 +130,7 @@ pub fn plan(world: &World, data: &UnitData, map: &MapInfo, tags: &[u64]) -> Vec<
     )
 }
 
-pub(crate) fn plan_frame(
+pub fn plan_frame(
     frame: &FramePerception<'_>,
     data: &UnitData,
     map: &MapInfo,
@@ -149,6 +150,7 @@ pub(crate) fn plan_orders(
 ) -> Vec<Proposal> {
     // This local trial changes target assignment only. Keep the usual Hold
     // movement and queue handling so the comparison isolates that decision.
+    let cap_ranged = directive == Directive::RangedVolley;
     let bonus_fire = directive == Directive::BonusFire;
     let idle_attack_move = directive == Directive::IdleAttackMove;
     let exposed_volley = matches!(directive, Directive::ExposedVolley { .. });
@@ -156,7 +158,7 @@ pub(crate) fn plan_orders(
         directive,
         Directive::CoveredWithdrawal | Directive::ExposedVolley { withdraw: true }
     );
-    let directive = if bonus_fire || idle_attack_move || withdraw || exposed_volley {
+    let directive = if cap_ranged || bonus_fire || idle_attack_move || withdraw || exposed_volley {
         Directive::Hold
     } else {
         directive
@@ -356,7 +358,12 @@ pub(crate) fn plan_orders(
             }
         }
         let available = ready.len();
-        if split_fire || (!siege && shared_blasts.contains(&enemy.tag)) {
+        // The ranged trial keeps Hold movement and existing melee assignments.
+        let ranged = cap_ranged
+            && ready
+                .iter()
+                .all(|u| weapon_range(&data.units[&u.kind], enemy) > 1.);
+        if split_fire || (!siege && (ranged || shared_blasts.contains(&enemy.tag))) {
             let exposure: &[Hazard] = if exposed_volley { &impacts } else { &[] };
             split_fire::limit_volley(data, enemy, &mut ready, exposure, |unit| {
                 enemies.iter().any(|other| {

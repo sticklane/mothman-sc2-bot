@@ -1,0 +1,134 @@
+"""Run the Rust guard policy on every observation of the matched volley fixture."""
+
+import argparse
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from native_opening import sha256
+from observe_workers import BUILD, client
+from play_review import save
+from volley_choice import options, play
+from worker_choice import send
+
+
+def translate(commands, tags):
+    orders = []
+    for c in commands:
+        if (
+            c["queued"]
+            or c["ability"] not in (16, 23, 3674)
+            or not c["units"]
+            or not set(c["units"]) <= set(tags)
+        ):
+            raise ValueError("unsupported guard action")
+        destination = c["target"] or (c["x"], c["y"])
+        orders.append((c["units"], c["ability"], destination))
+    return orders
+
+
+class Guards:
+    def __init__(self, binary, folder, ranged_volley):
+        self.ranged_volley = ranged_volley
+        self.binary = binary
+        self.folder = folder
+        self.proc = None
+        self.log = []
+
+    def __call__(self, rpc, obs, tags):
+        from s2clientprotocol import sc2api_pb2 as sc
+
+        if self.proc is None:
+            for name, resp in (
+                ("data", rpc(data=sc.RequestData(unit_type_id=True, ability_id=True))),
+                ("info", rpc(game_info=sc.RequestGameInfo())),
+            ):
+                (self.folder / (name + ".pb")).write_bytes(resp.SerializeToString())
+            self.proc = subprocess.Popen(
+                [self.binary, self.folder],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        tick = obs.game_loop
+        response = sc.Response(observation=sc.ResponseObservation(observation=obs))
+        (self.folder / f"{tick}.pb").write_bytes(response.SerializeToString())
+        print(
+            json.dumps(
+                {"tick": tick, "tags": tags, "ranged_volley": self.ranged_volley}
+            ),
+            file=self.proc.stdin,
+            flush=True,
+        )
+        commands = json.loads(self.proc.stdout.readline())
+        if self.ranged_volley:
+            if (
+                not isinstance(commands, dict)
+                or commands.get("ranged_volley") is not True
+            ):
+                raise RuntimeError("guard binary did not confirm ranged volley policy")
+            commands = commands["commands"]
+        if commands:
+            send(rpc, translate(commands, tags))
+            self.log.append([tick, commands])
+
+    def close(self):
+        if self.proc:
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            if self.proc.wait(timeout=10):
+                raise RuntimeError("guard process failed")
+
+
+def run(rpc, args, folder):
+    trials = {}
+    for name in ("before", "after", "after", "before"):
+        guards = Guards(
+            getattr(args, name).resolve(),
+            folder,
+            args.ranged_volley and name == "after",
+        )
+        try:
+            result = play(rpc, args, "controller", bool(trials), guards)
+        finally:
+            guards.close()
+        result["orders"] = guards.log
+        if trials and any(
+            result[k] != trials["before"][k] for k in ("prefix", "decision")
+        ):
+            raise ValueError("different states before first command")
+        if trials.setdefault(name, result) != result:
+            raise ValueError(f"{name} did not reproduce")
+    return trials
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for field in ("home", "before", "after", "output"):
+        p.add_argument(field, type=Path)
+    options(p)
+    p.add_argument(
+        "--ranged-volley",
+        action="store_true",
+        help="enable ranged volley limits only in the after controller",
+    )
+    args = p.parse_args()
+    hashes = {k: sha256(getattr(args, k)) for k in ("before", "after")}
+    with (
+        tempfile.TemporaryDirectory(dir=args.output.parent) as tmp,
+        client(args.home.resolve(), tmp) as rpc,
+    ):
+        trials = run(rpc, args, Path(tmp))
+    if hashes != {k: sha256(getattr(args, k)) for k in hashes}:
+        raise ValueError("controller changed during trial")
+    report = {
+        "build": BUILD,
+        "binaries": hashes,
+        "map_sha256": sha256(args.home / "Maps" / args.map),
+        "case": {k: v for k, v in vars(args).items() if not isinstance(v, Path)},
+        "trials": trials,
+    }
+    save(args.output, json.dumps(report))
+    for name, trial in trials.items():
+        print(name, len(trial["orders"]), trial["result"])

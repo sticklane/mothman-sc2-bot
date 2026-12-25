@@ -168,6 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             | "reinforce"
             | "skip-duplicates"
             | "split-fire"
+            | "ranged-volley"
             | "focus-fire"
             | "bonus-fire"
             | "idle-attack-move"
@@ -192,6 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         | "passive"
                         | "skip-duplicates"
                         | "split-fire"
+                        | "ranged-volley"
                         | "focus-fire"
                         | "bonus-fire"
                         | "idle-attack-move"
@@ -759,6 +761,7 @@ fn run(
                     policy,
                     "skip-duplicates"
                         | "split-fire"
+                        | "ranged-volley"
                         | "focus-fire"
                         | "bonus-fire"
                         | "idle-attack-move"
@@ -786,6 +789,7 @@ fn run(
                 "focus-fire" => Some((group.id, Directive::FocusFire)),
                 "skip-duplicates" => Some((group.id, Directive::SkipDuplicates)),
                 "split-fire" => Some((group.id, Directive::SplitFire)),
+                "ranged-volley" => Some((group.id, Directive::RangedVolley)),
                 "skirmish" | "assist-skirmish" => Some((group.id, Directive::Yield)),
                 "reinforce" => Some((group.id, Directive::Reinforce)),
                 _ => None,

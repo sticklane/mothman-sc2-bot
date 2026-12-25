@@ -23,6 +23,7 @@ STUDY_ALTERNATIVES = (
     "reinforce",
     "passive",
     "split-fire",
+    "ranged-volley",
     "skip-duplicates",
     "focus-fire",
     "bonus-fire",

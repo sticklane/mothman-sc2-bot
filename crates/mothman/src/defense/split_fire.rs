@@ -260,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn ranged_trial_preserves_melee_groups() {
+        let (mut world, mut data, map) = fixture();
+        let tags = &[1, 2, 3];
+        let trial = |w: &World, d: &UnitData| {
+            plan_frame(
+                &FramePerception::new(w),
+                d,
+                &map,
+                tags,
+                Directive::RangedVolley,
+            )
+        };
+        assert_eq!(trial(&world, &data).len(), 2);
+        for u in world.allies.values_mut() {
+            u.x = 5.5;
+        }
+        let shooter = data.units.get_mut(&74).unwrap();
+        shooter.ground_range = 0.5;
+        shooter.weapons[0].range = 0.5;
+        assert_eq!(trial(&world, &data), plan(&world, &data, &map, tags));
+    }
+
+    #[test]
     fn keeps_the_only_available_shot_for_the_unit_at_the_edge() {
         let (mut world, data, map) = fixture();
         world.allies.get_mut(&2).unwrap().x = 1.;
