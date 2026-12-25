@@ -15,7 +15,7 @@ fn center((x, y): Cell) -> Point {
 impl MapInfo {
     /// A* with octile distance. Stop near the destination because a base
     /// can occupy an unwalkable start pad. Never cut a blocked corner.
-    pub(crate) fn approach_path(&self, from: Point, to: Point, radius: f64) -> Option<Vec<Point>> {
+    pub fn approach_path(&self, from: Point, to: Point, radius: f64) -> Option<Vec<Point>> {
         if !radius.is_finite()
             || radius < 0.
             || ![from.0, from.1, to.0, to.1].iter().all(|v| v.is_finite())
@@ -77,6 +77,22 @@ impl MapInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_straight_leg_can_still_have_a_safe_detour() {
+        // A four by four grid with just the second cell of row zero blocked.
+        let raw = [
+            0x4a, 16, 0x22, 14, 0x12, 12, 0x08, 1, 0x12, 4, 0x08, 4, 0x10, 4, 0x1a, 2, 0xbf, 0xff,
+        ];
+        let map = MapInfo::decode(&raw).unwrap();
+        let start = (0.5, 0.5);
+        let end = (3.5, 0.5);
+        assert!(!map.walkable(start, end));
+        let path = map.approach_path(start, end, 0.).unwrap();
+        assert_eq!(path.last(), Some(&end));
+        assert!(path.contains(&(1.5, 1.5)));
+        assert!(!path.contains(&(1.5, 0.5)));
+    }
 
     #[test]
     fn cannot_cross_a_diagonal_crack_or_leave_the_grid() {

@@ -101,7 +101,13 @@ fn stalled(world: &World, before: &World, data: &UnitData, army: &[u64], site: P
 // A walkable cell can be sealed behind mineral fields or a wall.
 // Rank patrol sites by the actual route from this pack. Keep both
 // legs on the same reachable ground as the departing unit.
-fn patrol(wall: Point, tick: u32, sites: &[Point], paths: &[f32]) -> Option<Route> {
+fn patrol(
+    wall: Point,
+    tick: u32,
+    sites: &[Point],
+    paths: &[f32],
+    clear_leg: impl Fn(Point, Point) -> bool,
+) -> Option<Route> {
     let reachable = sites
         .iter()
         .copied()
@@ -116,6 +122,9 @@ fn patrol(wall: Point, tick: u32, sites: &[Point], paths: &[f32]) -> Option<Rout
     let alternate = reachable
         .map(|(p, _)| p)
         .filter(|p| distance(*p, post) > ASSEMBLY_RADIUS)
+        // The initial path lengths start at the fight. Check the leg between
+        // patrol sites separately, before ordering an attack-move either way.
+        .filter(|p| flank::clearance(post, *p, wall) > ASSEMBLY_RADIUS && clear_leg(post, *p))
         .min_by(|a, b| distance(post, *a).total_cmp(&distance(post, *b)));
     Some(Route {
         wall,
@@ -231,7 +240,17 @@ impl Diversion {
                 continue;
             }
             let paths = path_lengths(tags[0], &self.lines)?;
-            let Some(route) = patrol(wall, world.tick, &self.lines, &paths) else {
+            let Some(route) = patrol(wall, world.tick, &self.lines, &paths, |a, b| {
+                let start = (a.0.into(), a.1.into());
+                let end = (b.0.into(), b.1.into());
+                // A ridge can block a straight line while leaving a safe
+                // path around it. Check the estimated ground route too.
+                map.walkable(start, end)
+                    || map.approach_path(start, end, 0.).is_some_and(|path| {
+                        path.into_iter()
+                            .all(|(x, y)| distance((x as f32, y as f32), wall) > ASSEMBLY_RADIUS)
+                    })
+            }) else {
                 continue;
             };
             let post = route.post;
@@ -379,6 +398,9 @@ mod tests {
 
     #[test]
     fn patrol_skips_sealed_sites_on_both_legs_and_ranks_by_path() {
+        let patrol = |wall, tick, sites: &[Point], paths: &[f32]| {
+            super::patrol(wall, tick, sites, paths, |_, _| true)
+        };
         let sites = [POST, (24., 4.), (30., 4.), (20., 4.)];
         let route = patrol(WALL, 200, &sites, &[0., 29., 47., 0.]).unwrap();
         assert_eq!(route.post, sites[1]);
@@ -388,6 +410,57 @@ mod tests {
         assert_eq!(detour.alternate, Some(sites[3]));
         assert!(patrol(WALL, 200, &sites, &[0.; 4]).is_none());
         assert!(patrol(WALL, 200, &[(49., 4.), (100., 4.)], &[1., 51.]).is_none());
+    }
+
+    #[test]
+    fn patrol_does_not_cross_the_fight_to_reach_another_safe_site() {
+        // The shortest other leg runs back through the engagement.
+        let across = (66., 4.);
+        let around = (26., 36.);
+        let sites = [POST, across, around];
+        let paths = [16., 17., 40.];
+        let open = patrol(WALL, 200, &sites, &paths, |_, _| true).unwrap();
+        assert_eq!(open.post, POST);
+        assert_eq!(open.alternate, Some(around));
+        let sealed = patrol(WALL, 200, &sites, &paths, |from, to| {
+            assert_eq!(from, POST);
+            to != around
+        })
+        .unwrap();
+        assert_eq!(sealed.post, POST);
+        assert_eq!(sealed.alternate, None);
+    }
+
+    #[test]
+    fn a_blocked_patrol_holds_without_overwriting_local_fighting() {
+        let (w, data) = fight();
+        let mut plan = Diversion::default();
+        let waiting = unit(1, 105, POST.0);
+        let mut fighting = unit(2, 105, POST.0);
+        fighting.orders.push(Order {
+            ability: ATTACK,
+            target: 90,
+            ..Default::default()
+        });
+        let reinforcements = unit(3, 105, POST.0);
+        for tag in [1, 2] {
+            plan.patrolling.insert(
+                tag,
+                Route {
+                    wall: WALL,
+                    post: POST,
+                    alternate: None,
+                    started: 0,
+                },
+            );
+        }
+        let mut force = vec![&waiting, &fighting, &reinforcements];
+        let mut proposals = Vec::new();
+        plan.redirect(&w, &data, &mut force, WALL, &mut proposals);
+        assert!(proposals.is_empty());
+        assert_eq!(force.iter().map(|u| u.tag).collect::<Vec<_>>(), [2, 3]);
+        plan.redirect(&w, &data, &mut vec![&waiting], (15., 40.), &mut proposals);
+        assert!(plan.patrolling.is_empty());
     }
 
     #[test]
