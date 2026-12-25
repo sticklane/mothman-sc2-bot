@@ -107,6 +107,22 @@ python3 -B tools/eval-loop/focus_drills.py "$out/focus" "$motion" "$out/after-bl
 
 This separate sample starts at the first observation after each accepted Blink and follows just its recipients. The same option accepts move, hold, attack or target. Keep the ordinary score for comparison. A four-second window starting before the cast may see only the cast. Check that the start roster comes from the release observation. The fight snapshot may arrive after a casualty. For older recordings with an incomplete snapshot, the scorer recovers tags only if the launch force can be identified uniquely by its unit counts. Always disclose missing windows, repeat starts and group orders. Use the recipient and player loop scores together. The probability concerns a direct attack, independent of the target's identity.
 
+### Which target would a professional choose?
+
+Train on the replay split used by `map_orders.pro_games`. Use a new output directory and a captured SC2 Response with weapon data. Keep the generated source alongside the weights. Review runs with a single scenario, player one command log, wire observations and one replay per arena file.
+
+```bash
+python3 -B tools/eval-loop/target_advisor.py train "$runtime" "$wire/data.pb" "$out/targets"
+python3 -B tools/eval-loop/target_advisor.py review "$out/targets" "$out/rank.json" "$runs"/*/*/*/arena.json
+python3 -B tools/eval-loop/target_advisor.py review "$out/targets" "$out/pairs.json" "$runs"/*/*/*/arena.json --compare Current-T Candidate-T zergling baneling
+```
+
+Count one example per selected group attack. Check `coverage.json` for missing positions and `validation.json` for unrepresented choices. The first prediction distinguishes a direct attack from a point attack. The second ranks enemy types given a direct order. Score it only when the target type appears among at least two alternatives. Compare the type model with geometry and then with recent target history. Check first choices per game and cases without a known previous target against the simple repeat or support rule.
+
+Build alternatives before reading the chosen target. For each enemy type within 12 tiles, keep the individual with the most potential shooters, breaking ties by distance. Estimate support using the weapon plane and range plus one tile for radii. Tracker locations can be up to 240 loops old. Use fixed building locations and approximate recent Blink destinations. Professional visibility, line of fire, upgrades, patch differences and cooldowns remain uncertain. Drill observations use visible enemies at command time.
+
+In paired reviews, match scenario and seed and inspect the comparability status. Count direct choices between the named types only when both have estimated support. The suggestion considers all supported types. Check `comparison.pro_evidence` for actual pro orders including point attacks under the same matchup, dominant actor and two available types. A recommendation can extrapolate from unrelated fights. Use disagreements to select new drills. Compare outcomes with the same formation and release conditions before changing a controller. No drill labels enter training.
+
 ### Does naming a target cause pursuit?
 
 Before using the matched attack counts, inspect `summary.attack_review` in the short fight scorer and the individual `at_command` records. A sample describes what the unit saw at the start of a forecast window. The actual command can arrive nearly four seconds later. Check the nearest enemy type and distance band again at that point. An attack-move can acquire a unit without a direct input. The current SC2 order and last accepted input are separate observations. A missing recent command can mean an older order is still active. The later observations are for review only. Exclude them from model inputs.
