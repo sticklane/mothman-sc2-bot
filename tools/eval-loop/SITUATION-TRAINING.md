@@ -218,6 +218,11 @@ The one-slot column covers a gap in the capped timer. For example, a
 Gateway cannot spend 187/188 supply on a Zealot. Inspect the raw bank,
 pending supply, available production and the next accepted order. The
 one-slot timer excludes 199/200 and cannot prove a purchase was due.
+The 199 column counts the whole-supply readings at 199/200. The Half
+free column counts game loops within that time when the opening ledger
+had exactly half a supply point free. An older trace may lack that field.
+The report counts those intervals as unknown. The zero-block check still
+uses the observed cap below 200 and requires finishing at 200/200.
 
 ### Reproduce the first changed opening order
 
@@ -249,6 +254,15 @@ placement and the full cost in the ledger. Once starting capacity rises,
 the production forecast takes over. Verify the full unchallenged run and
 active opponents separately. A pre-contact result cannot pass the
 200/200 or zero-block checks.
+
+Pass `--through-contact` to compare a later decision against the same
+active computer. The contested drill records both first-contact loops and
+keeps the four-loop trace until 200/200 or the loop limit. Pick a limit
+past the decision and its expected effect. Before testing a change, run
+the unchanged binary twice and require the same replay starting base,
+recorded state and commands through the decision. Use the first changed
+command and its following checkpoints to track the outcome. Use the idle
+opponent matrix for the unchallenged zero-block check.
 
 ### Check which defenders an opening actually produces
 

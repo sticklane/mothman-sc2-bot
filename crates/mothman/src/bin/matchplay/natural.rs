@@ -362,17 +362,25 @@ impl Planner {
             && !frame.threatened
             && !frame.worker_raid
             && frame.opening.is_none()
-            && can_defer_basic(
+            && mothman::local::income::observe(world, frame.race).mineral_workers > 0
+        {
+            // Continuous Larva spending can drain a fully staffed line
+            // before the next Hatchery is affordable. Recheck safety and
+            // staffing every frame. The ledger still buys urgent supply.
+            if frame.race == mothman::economy::WorkerRace::Zerg
+                && c.bases > 1
+                && c.workers >= demand
+                && c.friendly_value >= f64::from(cost)
+            {
+                action = Action::Save;
+            } else if can_defer_basic(
                 c,
                 frame.sites,
                 cost,
                 frame.support.as_ref().is_none_or(|p| p.committed()),
-            )
-            && mothman::local::income::observe(world, frame.race).mineral_workers > 0
-        {
-            // Reassess every observation. The normal ledger still buys
-            // supply, workers, tech and gas units, including replacements.
-            action = Action::DeferBasic;
+            ) {
+                action = Action::DeferBasic;
+            }
         }
         Ok(action)
     }

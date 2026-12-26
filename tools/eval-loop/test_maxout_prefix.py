@@ -100,6 +100,7 @@ class PrefixTests(TestCase):
         report = compare(baseline, candidate, matching_start=True)
         self.assertEqual(report["cutoff_reason"], "first_contact")
         self.assertEqual(report["cutoff"], 8)
+        self.assertEqual(report["first_contacts"], {"baseline": 8, "candidate": None})
         self.assertIsNone(report["first_state_difference"])
         self.assertIsNone(report["first_receipt_difference"])
         self.assertEqual(report["last_common_state"]["tick"], 4)
@@ -191,3 +192,60 @@ class PrefixTests(TestCase):
         report["checkpoints"][1]["enemy"] = 1
         with self.assertRaisesRegex(ValueError, "contact-free"):
             verify(report, CASE, 789, 16)
+
+    def test_continued_comparison_includes_commands_after_contact(self):
+        left, right = host(), host()
+        for arm in (left, right):
+            arm["through_contact"] = True
+            arm["stats"]["first_contact"] = 8
+            arm["checkpoints"][2]["enemy"] = 1
+        right["unit_commands"] = [receipt(0), receipt(4), receipt(12, 16)]
+
+        for arm in (left, right):
+            verify(arm, CASE, 789, 16, through_contact=True)
+        report = compare(left, right, matching_start=True)
+        self.assertEqual(report["cutoff"], 16)
+        self.assertEqual(report["cutoff_reason"], "shorter_finish")
+        self.assertEqual(report["first_contacts"], {"baseline": 8, "candidate": 8})
+        self.assertEqual(report["first_command_difference"]["tick"], 12)
+
+    def test_continued_verification_requires_mode_and_matching_contact(self):
+        report = host() | {"through_contact": True}
+        verify(report, CASE, 789, 16, through_contact=True)
+        with self.assertRaisesRegex(ValueError, "settings"):
+            verify(report, CASE, 789, 16)
+        for marker in (False, 1, None):
+            with (
+                self.subTest(marker=marker),
+                self.assertRaisesRegex(ValueError, "settings"),
+            ):
+                verify(
+                    report | {"through_contact": marker},
+                    CASE,
+                    789,
+                    16,
+                    through_contact=True,
+                )
+        with self.assertRaisesRegex(ValueError, "terminal"):
+            verify(
+                host(8, 8) | {"through_contact": True},
+                CASE,
+                789,
+                16,
+                through_contact=True,
+            )
+
+        report["checkpoints"][-1]["enemy"] = 2
+        for claimed in (None, 12, 20, "16"):
+            with (
+                self.subTest(claimed=claimed),
+                self.assertRaisesRegex(ValueError, "first contact"),
+            ):
+                report["stats"]["first_contact"] = claimed
+                verify(report, CASE, 789, 16, through_contact=True)
+
+        report["stats"]["first_contact"] = 16
+        verify(report, CASE, 789, 16, through_contact=True)
+        report["checkpoints"][-1]["enemy"] = -1
+        with self.assertRaisesRegex(ValueError, "enemy count"):
+            verify(report, CASE, 789, 16, through_contact=True)

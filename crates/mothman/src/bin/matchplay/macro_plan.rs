@@ -630,6 +630,33 @@ impl Frame {
             && world.enemies.is_empty()
     }
 
+    // Spend one Larva on the Overlord. Forecast the remaining slots
+    // once, with Drones first and gas limiting the switch to Roaches.
+    fn larva_demand(&self, world: &World, halls: u32, horizon: f32, gas: u32) -> u32 {
+        // A natural spawn can be due now and another before the
+        // Overlord finishes. Count only Injects with a visible timer.
+        let open = self.supply.open_slots().skip(1).count() as u32;
+        let slots = open + 2 * halls + super::inject::arriving(world, horizon);
+        let drones = slots.min(
+            self.workers_wanted
+                .saturating_sub(self.workers.workers_including_orders()),
+        );
+        let basic = self.combat.price();
+        let advanced = self
+            .advanced
+            .as_ref()
+            .filter(|a| a.prerequisites_ready())
+            .map_or(basic, CombatProduction::price);
+        drones * self.workers.price().supply_halves
+            + shared_demand(
+                slots - drones,
+                basic.supply_halves,
+                advanced.supply_halves,
+                gas,
+                advanced.gas,
+            )
+    }
+
     // Compare production through the next delivery with the room already
     // available or on order. The ledger only spends actual supply.
     fn supply_goal(
@@ -671,6 +698,34 @@ impl Frame {
         // Hatcheries replenish Larva. A Nexus or Command Center adds
         // worker capacity but does not create another army producer.
         let producers = if sharing { halls } else { self.sites };
+        let free = bank.supply_halves + 2 * capacity;
+        // Buying the next provider also consumes a production slot.
+        // Keep a provider in reserve for the wait until the next Larva.
+        // A committed expansion, defense or opening retains priority.
+        // While the natural is building, only a live second production
+        // option justifies moving supply ahead of the first defenders.
+        let growing = halls > 1
+            || (halls == 1
+                && base.observed_pending()
+                && self
+                    .advanced
+                    .as_ref()
+                    .is_some_and(|p| p.prerequisites_ready()));
+        if sharing
+            && growing
+            && horizon > 0.
+            && self.rush.is_none()
+            && !self.prefer_army
+            && expansion == super::natural::Action::Wait
+            && income::observe(world, self.race).mineral_workers > 0
+        {
+            let target =
+                self.larva_demand(world, halls, horizon, bank.gas) + 2 * self.supply.capacity();
+            if free < target && !covers_shortfall(world, data, base.kind(), horizon, target - free)
+            {
+                return pending + 1;
+            }
+        }
         // Once production is parallel, cover the training cycles that
         // can start during construction. Count an additional site in
         // progress and the next worker per hall. Never spend this credit.
@@ -704,7 +759,6 @@ impl Frame {
             } else {
                 slots * basic + self.independent_demand(world, data, bank, horizon, halls)
             };
-            let free = bank.supply_halves + 2 * capacity;
             // Keep the next expansion affordable between construction
             // cycles. An expansion in progress has already been paid for.
             let reserve = if halls > 1 && !base.observed_pending() {

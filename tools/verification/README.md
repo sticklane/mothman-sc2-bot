@@ -39,6 +39,8 @@ receipts and how well the bot chooses its goals are separate checks.
 
 From `tools/verification`, run `lean Supply.lean`. The proof covers the
 gas and slot limits for substituting advanced units in a predicted round.
+The Larva partition also checks that one Overlord, the missing Drones
+that fit, and both types of army order use each forecast slot once.
 It assumes the arithmetic fits in a Rust `u32`. It does not predict the
 arrival of Larva, minerals or supply.
 

@@ -262,14 +262,22 @@ def markdown(rows):
         "",
         "Select a case for the replay. A clean case reaches 200/200 and spends zero observed loops at or above the current capacity below 200. The first capped interval and total capped time are shown in game loops. The 199 column counts time at 199/200. Bank is peak minerals. The flat column shows the longest unchanged supply interval with at least 400 minerals.",
         "",
-        "| Case | 60 | 100 | 160 | Cap 200 | Used 200 | End | Clean | Time capped (loops) | First capped interval | 199 | Bank | Flat | Errors |",
-        "|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|",
+        "Half free counts game loops at 199/200 with half a supply point free in the opening ledger. Older traces can have unknown time at 199/200.",
+        "",
+        "| Case | 60 | 100 | 160 | Cap 200 | Used 200 | End | Clean | Time capped (loops) | First capped interval | 199 | Half free (loops) | Bank | Flat | Errors |",
+        "|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for row in rows:
         milestones = {m["supply"]: elapsed(m["tick"]) for m in row["supply_milestones"]}
         flat = row["longest_banked_flat_supply"]
         stats = row["stats"]
         errors = sum(stats["rejected"].values()) + sum(stats["delayed_errors"].values())
+        supply = row["last_slot_supply"]
+        half = supply["half_free_loops"]
+        unknown = supply["unknown_loops"]
+        half_cell = f"{unknown} unknown" if half is None else str(half)
+        if half is not None and unknown:
+            half_cell += f" (+{unknown} unknown)"
         line = [
             f"[{row['id']}]({row['id']}.SC2Replay)",
             milestones[60],
@@ -282,6 +290,7 @@ def markdown(rows):
             f"{elapsed(row['supply_at_cap']['total_loops'])} ({row['supply_at_cap']['total_loops']})",
             capped_interval(row["supply_at_cap"]["first"]),
             elapsed(row["last_slot_wait"]["total_loops"]),
+            half_cell,
             str(row["largest_bank"]["minerals"]),
             f"{elapsed(flat['loops'])} at {flat['used']}" if flat else "-",
             str(errors),

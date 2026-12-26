@@ -228,7 +228,9 @@ def analyze(host):
     Neither test establishes the intended unit or its affordability.
     `worker_goal_met_wait` and `worker_below_goal_wait` count potential worker
     slots with no order receipt, split by the planner's committed worker
-    count and its current target. `last_slot_wait` separately counts 199/200.
+    count and its current target. `last_slot_wait` counts 199/200 from whole
+    supply. `last_slot_supply` counts intervals with exactly half a supply
+    point free in the opening ledger and tracks intervals without that field.
     Banked supply plateaus use the observed supply and mineral bank at the
     start of each interval, including the interval before supply changes.
     """
@@ -324,6 +326,19 @@ def analyze(host):
         lambda first, _: first["used"] == 199 and first["cap"] == 200,
         lambda _: None,
     )
+    last_slot_summary = _summary(last_slot)
+    last_slot_supply = Counter(
+        frame.get("free_supply_halves")
+        for span in last_slot
+        for frame in frames[span["start"] // STEP : span["end"] // STEP]
+    )
+    unknown_supply_loops = STEP * last_slot_supply[None]
+    half_free_loops = (
+        None
+        if unknown_supply_loops
+        and unknown_supply_loops == last_slot_summary["total_loops"]
+        else STEP * last_slot_supply[1]
+    )
     flat = _intervals(
         frames,
         lambda first, _: first["minerals"] >= FLAT_SUPPLY_MINERALS,
@@ -415,7 +430,11 @@ def analyze(host):
             ),
         },
         "army_order_wait": army_summary,
-        "last_slot_wait": _summary(last_slot),
+        "last_slot_wait": last_slot_summary,
+        "last_slot_supply": {
+            "half_free_loops": half_free_loops,
+            "unknown_loops": unknown_supply_loops,
+        },
         "worker_goal_met_wait": _summary(worker_goal_met),
         "worker_below_goal_wait": _summary(worker_below_goal),
         "opening_idle_at_goal": opening_idle,

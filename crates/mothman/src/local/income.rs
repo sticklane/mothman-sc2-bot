@@ -7,7 +7,7 @@ const MINERALS_PER_WORKER: f64 = 58.0 / 60.0;
 const OVERSATURATION_FACTOR: f64 = 0.35;
 const MINERALS_PER_MULE: f64 = 210.0 / 60.0;
 const GAS_PER_WORKER: f64 = 54.0 / 60.0;
-const BASE_RESOURCE_RADIUS: f32 = 12.0;
+pub const BASE_RESOURCE_RADIUS: f32 = 12.0;
 const BUILD_COMPLETE_PROGRESS: f32 = 0.999;
 
 #[derive(Clone, Copy, Debug, Serialize)]

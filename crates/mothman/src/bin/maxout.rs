@@ -1,4 +1,4 @@
-//! Full macro drill with an idle guest, or a seeded opening until contact.
+//! Full macro drill with an idle guest, or a seeded computer comparison.
 #[path = "matchplay/player.rs"]
 mod player;
 
@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|arg| arg == "--maxout")
         .ok_or("expected --maxout")?;
     args.remove(marker);
+    let through_contact = args.iter().position(|arg| arg == "--through-contact");
+    if let Some(index) = through_contact {
+        args.remove(index);
+    }
     if args.iter().any(|arg| arg == "--GamePort") && !args.iter().any(|arg| arg == "--host") {
         // RUN_DUEL passes the host's opening flags to both processes.
         args.retain(|arg| {
@@ -26,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args,
         player::Experiment {
             maxout: true,
+            through_contact: through_contact.is_some(),
             ..Default::default()
         },
         |_, _, _, _| Ok(()),

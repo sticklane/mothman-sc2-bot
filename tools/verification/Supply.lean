@@ -51,6 +51,25 @@ theorem demand_bounds (slots basic advanced gas cost : Nat) :
         Nat.add_le_add (Nat.mul_le_mul_left _ (Nat.le_max_left _ _)) (Nat.le_refl _)
       _ = slots * max basic advanced := by rw [← Nat.add_mul, slot_partition]
 
+-- A provider occupies one open Larva. Even if every projected arrival
+-- is spent, no Larva can also count toward another production goal.
+theorem larva_partition (available arrivals missing gas cost : Nat)
+    (canStart : 0 < available) :
+    let slots := available - 1 + arrivals
+    let drones := min missing slots
+    let fighters := slots - drones
+    let advanced := funded fighters gas cost
+    1 + drones + (fighters - advanced) + advanced = available + arrivals ∧
+      advanced * cost ≤ gas := by
+  intro slots drones fighters advanced
+  have enough : drones ≤ slots := Nat.min_le_right _ _
+  have paid : advanced ≤ fighters ∧ advanced * cost ≤ gas :=
+    funded_fits fighters gas cost
+  constructor
+  · dsimp [fighters, slots] at *
+    omega
+  · exact paid.2
+
 -- Emit tab-separated inputs and demand for a Rust parity check.
 def printCases : IO Unit := do
   for slots in [:5] do

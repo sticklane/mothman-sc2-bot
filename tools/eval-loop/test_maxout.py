@@ -124,6 +124,23 @@ class DrillTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.streams.call_count, 2)
 
+    def test_reports_half_supply_loops_and_unknown_legacy_time(self):
+        legacy = markdown([self.review()])
+        self.assertIn("| Half free (loops) |", legacy)
+        self.assertIn("| 4 unknown |", legacy)
+
+        frame = self.game["host"]["checkpoints"][1]
+        for halves, expected in ((1, 4), (2, 0)):
+            with self.subTest(halves=halves):
+                frame["free_supply_halves"] = halves
+                row = self.review()
+                self.assertEqual(
+                    row["last_slot_supply"],
+                    {"half_free_loops": expected, "unknown_loops": 0},
+                )
+                self.assertIn(f"| 0:00 | {expected} | 50 |", markdown([row]))
+                self.assertTrue(row["clean"])
+
     @patch("maxout.maxout_duel.run")
     def test_cli_reports_blocked_maxout_before_failing_gate(self, launch):
         case, binary, map_path, out, seed, _, _ = self.args

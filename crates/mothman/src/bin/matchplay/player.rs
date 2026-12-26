@@ -239,6 +239,7 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 #[derive(Default)]
 pub struct Experiment {
     pub maxout: bool,
+    pub through_contact: bool,
     pub shelter: bool,
     pub recall: bool,
     pub reserve: bool,
@@ -250,6 +251,7 @@ pub fn play(
     args: Vec<String>,
     Experiment {
         maxout,
+        through_contact,
         shelter,
         recall,
         reserve,
@@ -303,6 +305,10 @@ pub fn play(
     let mut study = study_start
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
+    let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
+    if through_contact && !prefix {
+        return Err("--through-contact requires a seeded computer drill".into());
+    }
     let mut runtime = Runtime::new(caps)?;
     let mut game = mode.connect(port, requested)?;
     if maxout && matches!(mode, launch::Mode::Join { .. }) {
@@ -372,7 +378,6 @@ pub fn play(
     let mut race = None;
     let mut checkpoints = vec![];
     let mut purchases = vec![];
-    let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
     let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
@@ -454,10 +459,8 @@ pub fn play(
             support_tech || rush.as_ref().is_some_and(|s| s.plan_factory(race, use_gas));
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
-            // A computer game has repeatable openings, but its opponent
-            // is active. End the comparison before observing a purchase
-            // or commanding a unit on the first contested tick.
-            if prefix {
+            // Default comparisons end before the first contested decision.
+            if prefix && !through_contact {
                 break ("Contact".to_owned(), world.tick, vec![]);
             }
         }
@@ -678,6 +681,7 @@ pub fn play(
             }
             checkpoints.push(json!({
                 "tick":world.tick, "used":world.food_used, "cap":world.food_cap,
+                "free_supply_halves":mothman::economy::Resources::opening_bank(&world, Some(&frame.combat)).supply_halves,
                 "minerals":world.minerals, "gas":world.vespene, "gas_workers":occupancy.assigned,
                 "hidden_workers":occupancy.hidden,"advanced":frame.advanced.as_ref().map_or(0,|a|a.completed_units()),
                 "army":army.len(),"enemy":world.enemies.len(),
@@ -1213,6 +1217,7 @@ pub fn play(
     launch.annotate(&mut report);
     if maxout {
         if prefix {
+            report["through_contact"] = json!(through_contact);
             report["unit_commands"] = unit_commands.into();
         }
         report["maxout"] = json!(true);

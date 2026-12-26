@@ -338,9 +338,7 @@ fn advanced_orders_replace_exactly_one_funded_slot_each() {
     }
 }
 
-#[test]
-fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
-    use super::super::natural::Action;
+fn larva_line() -> (World, UnitData) {
     let mut data = UnitData::default();
     for (kind, ability, mineral_cost, food_required) in [
         (86, 1152, 350, 0.),
@@ -379,6 +377,13 @@ fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
         let tag = 1 + i as u64;
         world.allies.insert(tag, unit(tag, kind, 1.));
     }
+    (world, data)
+}
+
+#[test]
+fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
+    use super::super::natural::Action;
+    let (mut world, data) = larva_line();
     for tag in [11, 12] {
         let mut egg = unit(tag, 103, 1.);
         egg.orders.push(Order {
@@ -448,6 +453,121 @@ fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
     assert_eq!(next(49, 0), 0);
     assert_eq!(next(50, 0), 1);
     assert_eq!(next(50, 2), 0);
+}
+
+#[test]
+fn forecast_keeps_a_larva_for_supply_and_respects_active_commitments() {
+    use super::super::natural::Action;
+    let (mut world, data) = larva_line();
+    let main = world.allies.get_mut(&1).unwrap();
+    main.assigned_harvesters = 14;
+    main.buffs.push(11);
+    main.buff_remaining = Some(400);
+    world.food_used = 110;
+    let mut frame = Frame::observe(
+        &world,
+        &data,
+        WorkerRace::Zerg,
+        true,
+        true,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    frame.workers_wanted = 3;
+    // Six Larva, one for the Overlord, up to four from two bases
+    // and three from the Inject. Three Drones, two Roaches, seven pairs.
+    assert_eq!(frame.larva_demand(&world, 2, 400., 50), 28);
+    assert_eq!(frame.larva_demand(&world, 2, 399., 50), 22);
+    assert_eq!(frame.larva_demand(&world, 2, 400., 49), 26);
+    let cash = Resources {
+        gas: 50,
+        ..bank(100, 20)
+    };
+    let goal = |frame: &Frame, action| frame.supply_goal(&world, &data, cash, 6, action);
+    assert_eq!(goal(&frame, Action::Wait), 1);
+    for action in [Action::Build, Action::Save] {
+        assert_eq!(goal(&frame, action), 0);
+    }
+    frame.prefer_army = true;
+    assert_eq!(goal(&frame, Action::Wait), 0);
+    frame.prefer_army = false;
+    frame.threatened = true;
+    assert_eq!(goal(&frame, Action::Wait), 0);
+    frame.threatened = false;
+    world.food_cap = 200;
+    assert_eq!(frame.supply_goal(&world, &data, cash, 6, Action::Wait), 0);
+}
+
+#[test]
+fn a_pending_natural_alone_does_not_reorder_the_first_defenders() {
+    use super::super::natural::Action;
+    let (mut world, data) = larva_line();
+    world.food_used = 110;
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 14;
+    let forecast = |world: &World| {
+        let frame = Frame::observe(
+            world,
+            &data,
+            WorkerRace::Zerg,
+            true,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        frame.supply_goal(world, &data, bank(100, 20), 6, Action::Wait)
+    };
+    world.allies.get_mut(&2).unwrap().progress = 0.1;
+    world.allies.get_mut(&4).unwrap().progress = 0.5;
+    assert_eq!(forecast(&world), 0);
+    world.allies.get_mut(&4).unwrap().progress = 1.;
+    assert_eq!(forecast(&world), 1);
+    world.allies.remove(&2);
+    assert_eq!(forecast(&world), 0);
+}
+
+#[test]
+fn a_staffed_line_can_save_for_a_hatchery_until_threatened() {
+    use super::super::natural::{Action, Planner};
+    use mothman::local::goals::Census;
+    let (mut world, data) = larva_line();
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 14;
+    world.allies.insert(20, unit(20, 104, 1.));
+    let mut frame = Frame::observe(
+        &world,
+        &data,
+        WorkerRace::Zerg,
+        true,
+        true,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    frame.workers_wanted = 34;
+    let mut census = Census {
+        workers: 34,
+        bases: 2,
+        friendly_value: 350.,
+        friendly_supply: 10.,
+        ..Default::default()
+    };
+    let mut planner = Planner::default();
+    let mut decide = |frame: &Frame, census: Census, minerals| {
+        planner
+            .observe(&world, census, frame, bank(minerals, 40), 0, None)
+            .unwrap()
+    };
+    assert_eq!(decide(&frame, census, 250), Action::Save);
+    assert_eq!(decide(&frame, census, 300), Action::Build);
+    frame.threatened = true;
+    assert_eq!(decide(&frame, census, 250), Action::Wait);
+    frame.threatened = false;
+    census.workers = 33;
+    assert_eq!(decide(&frame, census, 250), Action::Wait);
+    census.workers = 34;
+    census.friendly_value = 200.;
+    assert_eq!(decide(&frame, census, 250), Action::Wait);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 use mothman::{
     actions::Target,
     arbitration::Intent,
+    local::income::BASE_RESOURCE_RADIUS,
     scheduler::Candidate,
     world::{Unit, World},
 };
@@ -13,6 +14,35 @@ const TIMER: u32 = 11; // Queen Spawn Larva Timer, lib/sc2-protobuf-ws.rkt.
 const ENERGY: f32 = 25.0;
 const LOCAL_RADIUS: f32 = 4.0;
 const SOURCE: u32 = 3;
+
+// An idle Queen can be displaced from the town hall by combat or
+// friendly traffic. Resume at her own base only when the area is quiet.
+fn local_return(world: &World, queen: &Unit, hall: &Unit, distance: f32) -> bool {
+    distance <= BASE_RESOURCE_RADIUS
+        && !world.enemies.values().any(|u| {
+            (u.x - queen.x).hypot(u.y - queen.y) <= BASE_RESOURCE_RADIUS
+                || (u.x - hall.x).hypot(u.y - hall.y) <= BASE_RESOURCE_RADIUS
+        })
+        && !world.allies.values().any(|other| {
+            matches!(other.kind, 86 | 100 | 101)
+                && ready(world, other)
+                && (other.x - queen.x).hypot(other.y - queen.y) < distance
+        })
+}
+
+// Only a single active buff identifies the duration as an Inject timer.
+pub(super) fn arriving(world: &World, horizon: f32) -> u32 {
+    const LARVA_PER_INJECT: u32 = 3;
+    let timers = world.allies.values().filter(|hall| {
+        matches!(hall.kind, 86 | 100 | 101)
+            && ready(world, hall)
+            && hall.buffs.as_slice() == [TIMER]
+            && hall
+                .buff_remaining
+                .is_some_and(|loops| loops > 0 && loops as f32 <= horizon)
+    });
+    timers.count() as u32 * LARVA_PER_INJECT
+}
 
 pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
     let claimed: BTreeSet<_> = external
@@ -61,7 +91,8 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
                 .iter()
                 .filter_map(|hall| {
                     let distance = (hall.x - queen.x).hypot(hall.y - queen.y);
-                    (distance <= LOCAL_RADIUS).then_some((distance, hall.tag))
+                    (distance <= LOCAL_RADIUS || local_return(world, queen, hall, distance))
+                        .then_some((distance, hall.tag))
                 })
                 .collect();
             sites.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -112,6 +143,54 @@ mod tests {
             energy: 25.0,
             ..Unit::default()
         }
+    }
+
+    #[test]
+    fn a_displaced_queen_returns_only_to_her_own_quiet_base() {
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, QUEEN, 20.1));
+        world.allies.insert(2, unit(2, 86, 10.));
+        let orders = |world: &World| {
+            let mut candidates = vec![];
+            propose(world, &[1], &mut candidates);
+            propose(world, &[1], &mut candidates);
+            candidates
+        };
+        let recovered = orders(&world);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].target, Target::Unit(2));
+        assert_eq!(recovered[0].ability, INJECT);
+
+        // A threat near either end of the return path vetoes the walk.
+        for x in [1., 28.] {
+            world.enemies.insert(3, unit(3, 48, x));
+            assert!(orders(&world).is_empty());
+        }
+        world.enemies.clear();
+        let mut home = unit(4, 100, 22.);
+        home.buffs.push(TIMER);
+        world.allies.insert(4, home);
+        assert!(orders(&world).is_empty());
+        world.allies.remove(&4);
+        world.allies.get_mut(&1).unwrap().x = 23.;
+        assert!(orders(&world).is_empty());
+    }
+
+    #[test]
+    fn counts_only_known_injects_due_by_delivery() {
+        let mut world = World::default();
+        for (tag, duration) in [(1, Some(400)), (2, Some(401)), (3, None), (4, Some(0))] {
+            let mut hall = unit(tag, 86, 1.);
+            hall.buffs.push(TIMER);
+            hall.buff_remaining = duration;
+            world.allies.insert(tag, hall);
+        }
+        assert_eq!(arriving(&world, 399.), 0);
+        assert_eq!(arriving(&world, 400.), 3);
+        assert_eq!(arriving(&world, 401.), 6);
+        world.allies.get_mut(&1).unwrap().buffs.push(7);
+        world.dead_units.push(2);
+        assert_eq!(arriving(&world, 401.), 0);
     }
 
     #[test]

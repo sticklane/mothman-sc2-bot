@@ -111,6 +111,32 @@ class MaxoutReviewTest(unittest.TestCase):
         self.assertEqual(result["one_slot_army_wait"]["pending_provider_loops"], 8)
         self.assertEqual(result["army_order_wait"]["total_loops"], 4)
         self.assertEqual(result["last_slot_wait"]["total_loops"], 4)
+        self.assertEqual(
+            result["last_slot_supply"], {"half_free_loops": None, "unknown_loops": 4}
+        )
+
+    def test_half_supply_wait_counts_only_measured_199_intervals(self):
+        last = {"used": 199, "cap": 200}
+        half = {"free_supply_halves": 1}
+        result = analyze(
+            host(
+                {"used": 191, "cap": 192} | half,
+                last | half,
+                last | {"free_supply_halves": 2},
+                last,
+                last | half,
+                {"used": 200, "cap": 200},
+            )
+        )
+        self.assertEqual(result["last_slot_wait"]["total_loops"], 16)
+        self.assertEqual(
+            result["last_slot_supply"], {"half_free_loops": 8, "unknown_loops": 4}
+        )
+        self.assertTrue(result["clean"])
+        result = analyze(host(last | {"free_supply_halves": 2}, last | half))
+        self.assertEqual(
+            result["last_slot_supply"], {"half_free_loops": 0, "unknown_loops": 0}
+        )
 
     def test_opening_wait_tracks_actual_staffing_and_prerequisites(self):
         waiting = {

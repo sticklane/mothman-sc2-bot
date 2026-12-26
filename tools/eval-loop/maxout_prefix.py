@@ -1,4 +1,4 @@
-"""Compare two Rust openings before first contact with a difficulty-1 computer."""
+"""Compare two Rust macro runs against a seeded difficulty-1 computer."""
 
 import argparse
 import json
@@ -34,7 +34,7 @@ def policy_args(policy):
     ]
 
 
-def verify(host, case, seed, limit):
+def verify(host, case, seed, limit, *, through_contact=False):
     expected = {
         "requested": case["race"],
         "race": case["race"],
@@ -45,8 +45,13 @@ def verify(host, case, seed, limit):
         "caps": list(CAPS),
         "maxout": True,
     }
-    if any(host.get(key) != value for key, value in expected.items()) or any(
-        bool(host.get(flag)) != case["policy"].get(flag, False) for flag in POLICY_FLAGS
+    if (
+        any(host.get(key) != value for key, value in expected.items())
+        or host.get("through_contact", False) is not through_contact
+        or any(
+            bool(host.get(flag)) != case["policy"].get(flag, False)
+            for flag in POLICY_FLAGS
+        )
     ):
         raise ValueError("prefix run settings differ from the requested case")
 
@@ -59,17 +64,28 @@ def verify(host, case, seed, limit):
         or end % STEP
         or result not in ("Contact", "Limit", "Maxed")
         or (result == "Limit" and end != limit)
-        or (result == "Contact" and (type(contact) is not int or contact != end))
-        or (result != "Contact" and contact is not None)
+        or (
+            result == "Contact"
+            and (through_contact or type(contact) is not int or contact != end)
+        )
+        or (not through_contact and result != "Contact" and contact is not None)
     ):
         raise ValueError("invalid prefix terminal result")
 
     frames = host["checkpoints"]
     stop = end if result == "Contact" else end + STEP
-    if [frame["tick"] for frame in frames] != list(range(0, stop, STEP)) or any(
-        frame["enemy"] != 0 for frame in frames
-    ):
-        raise ValueError("expected complete contact-free four-loop checkpoints")
+    if [frame["tick"] for frame in frames] != list(range(0, stop, STEP)):
+        raise ValueError("expected complete four-loop checkpoints")
+    if through_contact:
+        if any(
+            type(frame["enemy"]) is not int or frame["enemy"] < 0 for frame in frames
+        ):
+            raise ValueError("invalid enemy count in continued checkpoints")
+        observed = next((frame["tick"] for frame in frames if frame["enemy"]), None)
+        if (contact is not None and type(contact) is not int) or observed != contact:
+            raise ValueError("first contact differs from the continued checkpoints")
+    elif any(frame["enemy"] != 0 for frame in frames):
+        raise ValueError("expected contact-free four-loop checkpoints")
     if result == "Maxed" and (frames[-1]["used"], frames[-1]["cap"]) != (200, 200):
         raise ValueError("Maxed requires a terminal 200/200 checkpoint")
     for key in ("unit_commands", "purchases"):
@@ -172,6 +188,10 @@ def compare(left, right, *, matching_start):
     return {
         "cutoff": cutoff,
         "cutoff_reason": "first_contact" if contact else "shorter_finish",
+        "first_contacts": {
+            "baseline": left["stats"].get("first_contact"),
+            "candidate": right["stats"].get("first_contact"),
+        },
         "matching_start": matching_start,
         "first_state_difference": state,
         "first_command_difference": command,
@@ -205,7 +225,18 @@ def compare(left, right, *, matching_start):
     }
 
 
-def run(binary, map_path, replay, case, seed, limit, hashes, timeout=480):
+def run(
+    binary,
+    map_path,
+    replay,
+    case,
+    seed,
+    limit,
+    hashes,
+    timeout=480,
+    *,
+    through_contact=False,
+):
     arena = map_path.parent.parent
     name = f"mothman-prefix-{uuid.uuid4().hex}"
     command = [
@@ -241,6 +272,8 @@ def run(binary, map_path, replay, case, seed, limit, hashes, timeout=480):
         "--maxout",
         *policy_args(case["policy"]),
     ]
+    if through_contact:
+        command.append("--through-contact")
     with replay_capture(command, replay, arena) as capture:
         try:
             process = subprocess.run(
@@ -250,7 +283,7 @@ def run(binary, map_path, replay, case, seed, limit, hashes, timeout=480):
             subprocess.run(["podman", "rm", "--force", name], check=False, timeout=15)
             raise
         host = json.loads(process.stdout)
-        verify(host, case, seed, limit)
+        verify(host, case, seed, limit, through_contact=through_contact)
         if (sha256(binary), sha256(map_path)) != hashes:
             raise ValueError("executable or map changed during the prefix run")
         start = start_position(capture[0], host)
@@ -273,6 +306,11 @@ def main():
     cli.add_argument("--case", required=True)
     cli.add_argument("--seed", type=int, default=789)
     cli.add_argument("--limit", type=int, default=26880, help="SC2 game loops")
+    cli.add_argument(
+        "--through-contact",
+        action="store_true",
+        help="continue against the active computer until maxout or the loop limit",
+    )
     args = cli.parse_args()
     if not 0 < args.seed < 2**32 or not 0 < args.limit < 2**32 or args.limit % STEP:
         cli.error(
@@ -317,12 +355,17 @@ def main():
             args.seed,
             args.limit,
             (digest, map_hash),
+            through_contact=args.through_contact,
         )
         (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
         results.append(result)
     baseline, candidate = results
     report = {
-        "experiment": "difficulty-1 computer pre-contact diagnostic",
+        "experiment": (
+            "difficulty-1 computer contested diagnostic"
+            if args.through_contact
+            else "difficulty-1 computer pre-contact diagnostic"
+        ),
         "case": case,
         "seed": args.seed,
         "map": map_path.name,
