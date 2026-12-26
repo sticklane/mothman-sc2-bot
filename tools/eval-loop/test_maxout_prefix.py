@@ -1,6 +1,10 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from maxout_prefix import compare, policy_args, verify
+from maxout_prefix import compare, policy_args, reuse_baseline, sha256, verify
 
 CASE = {
     "id": "P-v-T",
@@ -57,6 +61,38 @@ def host(end=16, contact=None):
 
 
 class PrefixTests(TestCase):
+    def test_reuse_checks_inputs_before_publishing_the_control(self):
+        with TemporaryDirectory() as root, patch(
+            "maxout_prefix.start_position", return_value=(33, 138)
+        ):
+            path = Path(root) / "baseline.json"
+            replay = path.with_suffix(".SC2Replay")
+            replay.write_bytes(b"MPQ replay")
+            output = Path(root) / "copied.SC2Replay"
+            row = dict(
+                host=host(), binary_sha256="build", map_sha256="map", start=[33, 138],
+                replay_path=str(replay), replay_sha256=sha256(replay),
+            )
+
+            def reuse(**updates):
+                path.write_text(json.dumps(dict(row, **updates)))
+                return reuse_baseline(
+                    path, output, CASE, 789, 16, ("build", "map"), through_contact=False
+                )
+
+            for change in (
+                dict(binary_sha256="other"), dict(map_sha256="other"),
+                dict(host=dict(host(), seed=12)), dict(start=[138, 33]),
+                dict(replay_path="other"), dict(replay_sha256="other"),
+                dict(host=dict(host(), through_contact=True)),
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    reuse(**change)
+                self.assertFalse(output.exists())
+            result = reuse()
+            self.assertEqual(result, dict(row, replay_path=str(output)))
+            self.assertEqual(sha256(output), row["replay_sha256"])
+
     def test_computer_flags_follow_parser_order_for_each_opening(self):
         common = {"expand": True, "gas": True, "support_tech": True}
         for opening, departure, expected in (
@@ -103,10 +139,33 @@ class PrefixTests(TestCase):
         self.assertEqual(report["first_contacts"], {"baseline": 8, "candidate": None})
         self.assertIsNone(report["first_state_difference"])
         self.assertIsNone(report["first_receipt_difference"])
+        self.assertIsNone(report["purchase_window"])
         self.assertEqual(report["last_common_state"]["tick"], 4)
         for side in report["sides"].values():
             self.assertEqual(side["accepted_workers"], 2)
             self.assertEqual(side["capped_loops"], 8)
+
+    def test_purchase_window_retains_each_producer_and_stops_at_shared_cutoff(self):
+        baseline, candidate = host(12, 12), host()
+        candidate["purchases"][1] = dict(receipt(4), actors=[42, 43])
+        candidate["purchases"].extend(
+            [receipt(8, 881, result=2), receipt(8), receipt(12, 881)]
+        )
+        window = compare(baseline, candidate, matching_start=True)["purchase_window"]
+        self.assertEqual(window, {
+            "start": 4,
+            "stop_exclusive": 12,
+            "baseline": {"NEXUSTRAIN_PROBE": {"42": [4]}},
+            "candidate": {"NEXUSTRAIN_PROBE": {"42": [4, 8], "43": [4]}},
+        })
+
+    def test_purchase_window_is_limited_to_one_model_interval(self):
+        baseline, candidate = host(700), host(700)
+        candidate["purchases"].extend([receipt(8, 881), receipt(676), receipt(680)])
+        window = compare(baseline, candidate, matching_start=True)["purchase_window"]
+        self.assertEqual(window["stop_exclusive"], 680)
+        self.assertEqual(window["candidate"]["NEXUSTRAIN_PROBE"], {"42": [676]})
+        self.assertEqual(window["baseline"], {})
 
     def test_receipt_evidence_requires_state_match_through_decision(self):
         baseline, candidate = host(), host()

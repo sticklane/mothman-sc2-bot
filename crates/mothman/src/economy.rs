@@ -173,6 +173,12 @@ impl ResourceLedger {
         self.escrow.surplus(self.bank)
     }
 
+    /// Drill accounting after settlement. A hold can exceed the cash left.
+    /// Purchase decisions must use available() and reserve().
+    pub fn mineral_audit(&self) -> (u32, u32) {
+        (self.bank.minerals, self.escrow.required().minerals)
+    }
+
     /// Return the largest affordable, compatible prefix of eligible candidates
     /// in caller preference order, skipping unavailable and duplicate slots.
     pub fn preview(&self, purchase: Purchase<'_>) -> Vec<ProductionSlot> {

@@ -9,11 +9,12 @@ import uuid
 from itertools import pairwise, zip_longest
 from pathlib import Path
 
-from maxout import cases
+from maxout import LOOPS_PER_MINUTE, cases
 from maxout_compare import start_position
 from maxout_duel import CAPS, POLICY_FLAGS
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
+from data.proto.ability_id import AbilityId
 
 STEP = 4
 
@@ -127,6 +128,22 @@ def first_workers(frames, total, cutoff):
     return ticks[:4]
 
 
+def purchase_window(host, start, stop):
+    """Keep simultaneous starts and their producers separate in a shared time window."""
+    orders = {}
+    for row in host["purchases"]:
+        if row["result"] != 1 or not start <= row["tick"] < stop:
+            continue
+        try:
+            ability = AbilityId(row["ability"]).name
+        except ValueError:
+            ability = str(row["ability"])
+        actors = orders.setdefault(ability, {})
+        for tag in row["actors"]:
+            actors.setdefault(str(tag), []).append(row["tick"])
+    return orders
+
+
 def compare(left, right, *, matching_start):
     cutoff = min(left["end_tick"], right["end_tick"])
     contact = any(
@@ -158,6 +175,18 @@ def compare(left, right, *, matching_start):
 
     receipt = first_difference(left, right, "purchases", cutoff)
     command = first_difference(left, right, "unit_commands", cutoff)
+    # Match the construction model's 30-second horizon. An accepted
+    # purchase is a start, not evidence that a unit finished training.
+    followup = None
+    if receipt:
+        start = receipt["tick"]
+        stop = min(start + LOOPS_PER_MINUTE // 2, cutoff)
+        followup = {
+            "start": start,
+            "stop_exclusive": stop,
+            "baseline": purchase_window(left, start, stop),
+            "candidate": purchase_window(right, start, stop),
+        }
     changed_command = False
     if command:
         a, b = command["baseline"], command["candidate"]
@@ -196,6 +225,7 @@ def compare(left, right, *, matching_start):
         "first_state_difference": state,
         "first_command_difference": command,
         "first_receipt_difference": receipt,
+        "purchase_window": followup,
         "policy_evidence": evidence,
         "policy_evidence_basis": (
             "Different command on matching pre-command checkpoints"
@@ -296,6 +326,21 @@ def run(
         }
 
 
+def reuse_baseline(path, replay, case, seed, limit, hashes, *, through_contact):
+    """Reuse an unchanged control after checking its inputs and starting position."""
+    row = json.loads(path.read_bytes())
+    verify(row["host"], case, seed, limit, through_contact=through_contact)
+    source = path.with_suffix(".SC2Replay")
+    if (
+        (row["binary_sha256"], row["map_sha256"]) != hashes
+        or Path(row["replay_path"]) != source
+        or row["replay_sha256"] != sha256(source)
+        or tuple(row["start"]) != start_position(source, row["host"])
+    ):
+        raise ValueError("saved control differs from the requested inputs or replay")
+    return {**row, **publish_replay(source, replay)}
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("baseline", type=Path)
@@ -306,6 +351,10 @@ def main():
     cli.add_argument("--case", required=True)
     cli.add_argument("--seed", type=int, default=789)
     cli.add_argument("--limit", type=int, default=26880, help="SC2 game loops")
+    cli.add_argument(
+        "--reuse-baseline", type=Path,
+        help="reuse a verified baseline.json and its adjacent replay for another candidate",
+    )
     cli.add_argument(
         "--through-contact",
         action="store_true",
@@ -347,16 +396,27 @@ def main():
     binary_hashes = [sha256(binary) for binary in binaries]
     results = []
     for label, binary, digest in zip(labels, binaries, binary_hashes, strict=True):
-        result = run(
-            binary,
-            map_path,
-            out / f"{label}.SC2Replay",
-            case,
-            args.seed,
-            args.limit,
-            (digest, map_hash),
-            through_contact=args.through_contact,
-        )
+        if label == "baseline" and args.reuse_baseline:
+            result = reuse_baseline(
+                args.reuse_baseline.resolve(),
+                out / "baseline.SC2Replay",
+                case,
+                args.seed,
+                args.limit,
+                (digest, map_hash),
+                through_contact=args.through_contact,
+            )
+        else:
+            result = run(
+                binary,
+                map_path,
+                out / f"{label}.SC2Replay",
+                case,
+                args.seed,
+                args.limit,
+                (digest, map_hash),
+                through_contact=args.through_contact,
+            )
         (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
         results.append(result)
     baseline, candidate = results

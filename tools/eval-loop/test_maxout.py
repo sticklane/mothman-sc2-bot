@@ -141,6 +141,12 @@ class DrillTests(unittest.TestCase):
         row = self.review()
         self.assertEqual(row["later_supply"][0]["deadline"], 0)
         self.assertIn("| SupplyDepot | 4 | 5 | 7 | 0 | 50 |", markdown([row]))
+        self.assertNotIn("had enough cash", markdown([row]))
+        row["later_supply"][0]["funding"] = {"cost": 50, "margin": -25, "defer_site": 0}
+        report = markdown([row])
+        self.assertIn("1 had enough cash at the deadline. 0 could still pay", report)
+        self.assertIn("raise that count to 1.", report)
+        self.assertIn("| 50 | -25 | 0 |", report)
 
     def test_first_supply_timing_keeps_loop_zero_and_missing_receipts_distinct(self):
         game = self.game["host"]

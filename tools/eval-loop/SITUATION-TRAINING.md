@@ -209,6 +209,27 @@ Two completions in one observation or an ambiguous receipt leave the
 corresponding fields unknown. Read `later_supply` in `matrix.json` for
 every later block, including those that could not be attributed.
 
+In a new trace, `mineral_ledger` records the loop, remaining minerals
+after accepted purchases and the explicit mineral hold for that decision.
+Local affordability checks and purchases deferred by the build order
+can leave no hold. The ledger resets at the next observation.
+
+For a uniquely priced provider, `later_supply[].funding` moves its
+settled debit to the estimated deadline. The margin is the lowest cash
+left after all other accepted purchases and explicit holds through the
+observation before the original order. A negative value shows how much
+was missing. `tightest_tick` locates the smallest balance. If deferring
+one extra Barracks or Gateway until the original order covers every
+shortfall, `defer_site` identifies that facility order. The search looks
+back one observed delivery duration before the deadline and also checks
+later orders. Savings only count from the tick of the deferred purchase.
+
+These estimates assume the same income and builder travel. Test the
+order change in a paired drill. Check which workers, Larva, placement
+sites and subsequent army starts it actually displaced. Overlapping
+windows can share the same money. Never sum them as recovered time.
+Older traces without a ledger still show deadlines and gross balances.
+
 For Zerg, open **Last Larva before a supply block**. The report uses
 the first Overlord's accepted order and the observed capacity increase
 to measure delivery time. An overlapping Hatchery or second Overlord
@@ -270,6 +291,14 @@ worker orders expose delays that can make time at cap look better.
 Check each receipt's result and follow the builder to the foundation.
 Matching checkpoints only cover the recorded fields.
 
+When purchases differ, `purchase_window` groups accepted order ticks by
+ability and actor from the first changed purchase to the earlier of the
+shared cutoff or 30 seconds later. Check the next start on each existing
+worker and army producer alongside the supply and expansion orders.
+A multi-unit receipt lists each actor. Check the replays for completions.
+A change to `capacity` on the same loop can reflect a placement search
+made during planning. It still fails the strict checkpoint match.
+
 The opening sets the first provider at 14 for standard Terran and
 Protoss and 13 for standard Zerg. Rush and Pool orders use their own
 triggers. A worker can move ahead while funding catches up. Movement
@@ -287,6 +316,14 @@ the unchanged binary twice and require the same replay starting base,
 recorded state and commands through the decision. Use the first changed
 command and its following checkpoints to track the outcome. Use the idle
 opponent matrix for the unchallenged zero-block check.
+
+For another candidate on the same start, use a fresh output directory
+and add `--reuse-baseline "$previous/baseline.json"`. This reuses the
+saved control after checking the executable and map hashes, requested
+policy, seed, cutoff, contact mode, replay hash and starting town hall.
+The control replay stays available alongside the new result by hard link.
+Use the same filesystem for both runs. Omit this option when measuring
+repeatability or after changing the game environment.
 
 ### Check which defenders an opening actually produces
 

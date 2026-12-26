@@ -55,6 +55,48 @@ class LaterSupplyTest(unittest.TestCase):
         self.assertIsNone(row["order"])
         self.assertNotIn("deadline", row)
 
+    def test_price_and_remaining_money_come_from_the_settled_ledger(self):
+        game = self.game
+        for f in game["checkpoints"]:
+            f["minerals"] = 225
+        for o in game["purchases"]:
+            o["actors"] = [7]
+        # A later Barracks leaves 75. Moving a 100-mineral Depot to
+        # loop 4 requires delaying it, even without the 25-mineral hold.
+        game["purchases"][1]["ability"] = 321
+        game["checkpoints"][2]["capacity"] = "site_found"
+        game["mineral_ledger"] = [
+            [0, 225, 0], [4, 225, 0], [8, 75, 25], [12, 125, 0], [16, 225, 0]
+        ]
+
+        def funding():
+            row, = later_supply(game, [self.start, self.done])
+            return row.get("funding")
+
+        self.assertEqual(funding(), {
+            "cost": 100, "tightest_tick": 8, "margin": -50, "defer_site": 8,
+        })
+        # A later saving cannot cover a shortage before the site order.
+        game["mineral_ledger"][1][2] = 130
+        self.assertNotIn("defer_site", funding())
+        game["mineral_ledger"][1][2] = 0
+        game["checkpoints"][2]["capacity"] = None
+        self.assertNotIn("defer_site", funding())
+        # Zero margin is enough. An ambiguous debit has no inferred price.
+        game["mineral_ledger"][3][1] = 175
+        self.assertEqual(funding(), {"cost": 50, "tightest_tick": 8, "margin": 0})
+        game["purchases"].append(dict(game["purchases"][1], tick=12))
+        self.assertIsNone(funding())
+
+    def test_invalid_ledger_is_not_treated_as_unspent_cash(self):
+        for first in ([4, 50, 0], [0, 51, 0], [0, 50, -1], [0, True, 0]):
+            self.game["mineral_ledger"] = [first] + [[t, 0, 0] for t in range(4, 20, 4)]
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                later_supply(self.game, [self.start, self.done])
+        self.game["mineral_ledger"] = []
+        with self.assertRaises(ValueError):
+            later_supply(self.game, [self.start, self.done])
+
     def test_keeps_blocks_without_unique_supply_increase(self):
         hall = self.start | {"m_unitTagIndex": 8, "m_unitTypeName": b"CommandCenter"}
         completed = self.done | {"m_unitTagIndex": 8}

@@ -378,6 +378,7 @@ pub fn play(
     let mut race = None;
     let mut checkpoints = vec![];
     let mut purchases = vec![];
+    let mut mineral_ledger = Vec::new();
     let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
@@ -1183,6 +1184,12 @@ pub fn play(
             }
             stats.record(world.tick, receipt);
         }
+        // Keep post-decision balances separate from the observations used
+        // to compare two builds before their first different command.
+        if maxout {
+            let (remaining, held) = ledger.mineral_audit();
+            mineral_ledger.push((world.tick, remaining, held));
+        }
         if trace_idle && let Some(trace) = &mut study {
             trace.first_gas(frame.first_gas_status(world.tick, &mut ledger));
         }
@@ -1222,6 +1229,7 @@ pub fn play(
         }
         report["maxout"] = json!(true);
         report["purchases"] = purchases.into();
+        report["mineral_ledger"] = json!(mineral_ledger);
         report["deferred"] = deferred.into();
     }
     if let Some(state) = rush {

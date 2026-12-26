@@ -259,13 +259,26 @@ decisions. Historical Racket experiments are outside the active queue.
    checks kept the same orders through loop 11000. See
    `wave-0127/verify/quiet.md` and `wave-0127/eligible.txt`.
 
-   **Next check.** Use `later_supply` in each maxout matrix to check
-   when a production building competes with a provider and expansion.
-   In `wave-0127/release/all/T-v-T.json` a Barracks at 7080 left 235
-   minerals at the estimated Depot deadline of 7096. The expansion
-   at 7408 preceded the Depot at 7528. Construction began at 7661.
-   Check which workers actually needed immediate funding and whether
-   swapping the Barracks and Depot preserves the expansion and army.
+   **Decision.** Keep the first supply books. All 18 rush starts were
+   uncapped through first delivery. Moving the standard Depot or Pylon
+   purchase earlier delayed worker two. In `queue-0147/audit/all` all 36
+   reached 200, six passed strict zero. The Rust ledger priced 156 later
+   provider deadlines. 90 had cash at dispatch, 40 covered all subsequent
+   purchases and holds, and delaying one optional site covered 32 more.
+   The windows overlap. See `queue-0147/report.md` for the evidence.
+
+   Keep the current live spending policy. In the five changed Terran
+   comparisons the paired provider and site rule started two more SCVs
+   and three more Marines in the next 30 seconds. All three games on
+   LeyLines reached 180 sooner and 200 later. A broader rule delayed an
+   Immortal by 1560 loops. The pro construction model cannot resolve
+   simultaneous orders inside its 30-second interval.
+
+   **Next check.** Start with the 40 directly funded windows. In
+   `queue-0147/audit/all/T-v-T.json` the Depot lifting the 93 cap could
+   move to 7092 with five minerals left at the tightest observation.
+   Check the builder, travel time, and first worker, Marine and Tank on
+   each producer in `purchase_window`. Compare 180 to 200 separately.
    Also check T-v-T at loop 8684 in
    `staff-0100/protect/T-v-T-789`. The earlier Depot preserved the next
    SCV and Marine receipts but the pair added 120 capped loops by 11000.

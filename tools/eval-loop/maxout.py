@@ -343,6 +343,23 @@ def markdown(rows):
             lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
     blocked = [r for r in rows if r.get("later_supply")]
     if blocked:
+        spans = [s for r in blocked for s in r["later_supply"]]
+        priced = [s for s in spans if "funding" in s]
+        if priced:
+            cash = sum(s["bank"] >= s["funding"]["cost"] for s in priced)
+            funded = sum(s["funding"]["margin"] >= 0 for s in priced)
+            swaps = sum("defer_site" in s["funding"] for s in priced)
+            lines += [
+                "",
+                "## Could supply have started sooner?",
+                "",
+                f"Of {len(spans)} later blocks, {len(priced)} had an identifiable "
+                f"provider cost and deadline. {cash} had enough cash at the deadline. "
+                f"{funded} could still pay every recorded order and hold. "
+                f"Delaying one extra production building would raise that count "
+                f"to {funded + swaps}. These windows can overlap. Verify "
+                "builder availability and displaced training orders in paired drills.",
+            ]
         lines += [
             "",
             "## Longest supply block after the opening",
@@ -352,19 +369,25 @@ def markdown(rows):
             "the length of the block, holding demand and delivery time fixed. The bank "
             "shows gross minerals at that deadline. A drop in used supply can also "
             "end a block without a delivery. Missing or ambiguous evidence and "
-            "Overlord foundations are shown as a dash. See later_supply in matrix.json "
-            "for every interval.",
+            "Overlord foundations are shown as a dash. Margin is the lowest "
+            "mineral balance after moving the provider to its deadline, paying "
+            "accepted orders and retaining recorded holds. Defer site gives the "
+            "order tick of an extra Barracks or Gateway that could cover a "
+            "shortfall by waiting until the original provider order. These "
+            "estimates hold mining and travel fixed. See later_supply in "
+            "matrix.json for every interval.",
             "",
-            "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank |",
-            "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|",
+            "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank | Margin | Defer site |",
+            "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for row in blocked:
             span = max(row["later_supply"], key=lambda s: s["loops"])
+            span = {**span, **span.get("funding", {})}
             if "supply_freed" in span:
                 span = dict(span, source=f"{span['supply_freed']} supply freed")
             keys = (
                 "cap", "start", "loops", "source", "order", "foundation",
-                "completed", "deadline", "bank",
+                "completed", "deadline", "bank", "margin", "defer_site",
             )
             cells = [str(span[k]) if span.get(k) is not None else "-" for k in keys]
             lines.append(f"| [{row['id']}]({row['id']}.SC2Replay) | " + " | ".join(cells) + " |")

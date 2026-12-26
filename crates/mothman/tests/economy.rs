@@ -83,13 +83,16 @@ fn escrow_applies_to_previews_pairs_and_partial_receipts() {
     assert_eq!(ledger.preview_pairs(pair), pairs[..1]);
     assert!(!ledger.ready_except_minerals(purchase(resources(20, 51, 0), 1, &slots)));
     ledger.reserve(unit).unwrap().commit(&[]).unwrap();
+    assert_eq!(ledger.mineral_audit(), (200, 100));
     assert_eq!(ledger.available(), resources(100, 50, 4));
     ledger.reserve(unit).unwrap().commit(&[slots[1]]).unwrap();
+    assert_eq!(ledger.mineral_audit(), (150, 100));
     assert_eq!(ledger.available(), resources(50, 25, 2));
     assert!(ledger.reserve_pairs(pair).is_none());
     assert_eq!(ledger.preview(unit), slots[..1]);
     // Re-observing the bank after the goals disappear releases both holds.
     let fresh = ResourceLedger::new(resources(150, 100, 8), slots, [], []);
+    assert_eq!(fresh.mineral_audit(), (150, 0));
     assert_eq!(fresh.preview(unit), slots[..3]);
 }
 

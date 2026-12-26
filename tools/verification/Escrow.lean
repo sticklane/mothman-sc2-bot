@@ -41,9 +41,26 @@ theorem optional_no_borrow (bank cost : Nat) (queue : List Commitment)
     (safe : cost + floor queue ≤ bank) : cost ≤ bank :=
   (optional_purchase bank cost queue).mp safe |>.1
 
+-- Switching to cheaper supply leaves every already funded deadline
+-- covered. The deferred production site must qualify again when retried.
+theorem replace_optional (bank site supply : Nat) (queue : List Commitment)
+    (cheaper : supply ≤ site) (funded : site + floor queue ≤ bank) :
+    supply ≤ bank ∧ MeetsDeadlines (bank - supply) 0 queue := by
+  apply (optional_purchase bank supply queue).mp
+  omega
+
 -- An underfunded hold leaves zero available for optional spending.
 theorem saturating_admission (bank cost : Nat) (queue : List Commitment) :
     cost ≤ bank - floor queue ↔ cost = 0 ∨ cost + floor queue ≤ bank := by
+  omega
+
+-- A retry after a supply order uses the new observed balance. Admission
+-- for a positive site cost covers every commitment in the current plan.
+theorem retry_after_supply (cash site : Nat) (queue : List Commitment)
+    (positive : 0 < site) :
+    site ≤ cash - floor queue ↔
+      site ≤ cash ∧ MeetsDeadlines (cash - site) 0 queue := by
+  rw [saturating_admission, ← optional_purchase]
   omega
 
 theorem saturating_preserves_shortfall (bank cost : Nat) (queue : List Commitment)

@@ -178,6 +178,50 @@ def _deliveries(host, events):
         yield tick, name.decode(), start, matches[0]["tick"] if len(matches) == 1 else None
 
 
+def _mineral_ledger(host, frames):
+    """Reconcile settled spending and holds without a second unit price list."""
+    if "mineral_ledger" not in host:
+        return None
+    ledger = {}
+    for frame, row in zip(frames[:-1], host["mineral_ledger"], strict=True):
+        tick, remaining, held = row
+        if (any(type(v) is not int or v < 0 for v in row)
+                or tick != frame["tick"] or remaining > frame["minerals"]):
+            raise ValueError("invalid post-decision mineral ledger")
+        ledger[tick] = (frame["minerals"] - remaining, remaining - held)
+    return ledger
+
+
+def _funding(span, frames, ledger, orders):
+    """Advance one provider, keeping observed income, other orders and holds fixed."""
+    start, stop = span["deadline"], span["order"]
+    price = ledger[stop][0]
+    if not price or len(orders[stop]) != 1 or len(orders[stop][0]["actors"]) != 1:
+        return None
+    # Total spend converges at the original receipt. Check every earlier
+    # balance, including the deadline.
+    ticks = range(start, stop, STEP)
+    tightest = min(ticks, key=lambda t: ledger[t][1])
+    margin = ledger[tightest][1] - price
+    result = {"cost": price, "tightest_tick": tightest, "margin": margin}
+    if margin >= 0:
+        return result
+    # Test one recent extra Barracks or Gateway at a time. A facility
+    # bought after the deadline cannot fund the earlier part of the wait.
+    lead = span["end"] - stop
+    for tick in reversed(range(max(0, start - lead), tightest + STEP, STEP)):
+        if (frames[tick // STEP].get("capacity") != "site_found"
+                or len(orders.get(tick, [])) != 1
+                or len(orders[tick][0]["actors"]) != 1
+                or orders[tick][0]["ability"] not in (321, 883)):
+            continue
+        credit = ledger[tick][0]
+        if credit and all(ledger[t][1] + (credit if t >= tick else 0) >= price for t in ticks):
+            result["defer_site"] = tick
+            break
+    return result
+
+
 def later_supply(host, events):
     """Keep every later cap, including waits with no unique delivery or order."""
     frames = _checkpoints(host)
@@ -188,6 +232,11 @@ def later_supply(host, events):
         frames, lambda f, _: f["tick"] >= first and _at_cap(f), lambda f: f["cap"]
     )
     deliveries = list(_deliveries(host, events))
+    ledger = _mineral_ledger(host, frames)
+    orders = {}
+    for row in host.get("purchases", []):
+        if row["result"] == 1:
+            orders.setdefault(row["tick"], []).append(row)
     for span in spans:
         span["cap"] = span.pop("group")
         end = span["end"]
@@ -208,6 +257,10 @@ def later_supply(host, events):
         span["deadline"] = deadline
         if deadline >= 0 and deadline % STEP == 0:
             span["bank"] = frames[deadline // STEP]["minerals"]
+            if ledger is not None and source == SUPPLY[host["race"]][3].decode():
+                funding = _funding(span, frames, ledger, orders)
+                if funding is not None:
+                    span["funding"] = funding
     return spans
 
 
