@@ -69,6 +69,9 @@ WORKER_PRODUCERS = {
     "Hive",
 }
 NON_ARMY = {"Overlord", "OverlordTransport", "Overseer"}
+DAMAGE_GROUPS = ("workers", "bases", "units")
+MIN_EXPANSION_GAMES = 5
+MIN_PREFIX_EXPANSIONS = 3
 BANK_FIELDS = {
     "minerals": ("m_scoreValueMineralsCurrent", 1),
     "gas": ("m_scoreValueVespeneCurrent", 1),
@@ -109,6 +112,8 @@ def tracker_windows(events, through):
             if side not in facts or illusion or not tick:
                 continue
             group = category(name)
+            if group == "production" or name == "SpawningPool":
+                facts[side]["production_started"].append(tick)
             if group == "bases" and (
                 not complete or name in {"CommandCenter", "Nexus", "Hatchery"}
             ):
@@ -119,13 +124,16 @@ def tracker_windows(events, through):
             side, name, complete, illusion = entities[unit]
             if kind == "SUnitDiedEvent":
                 if (
-                    complete
-                    and not illusion
+                    not illusion
                     and side in facts
                     and event.get("m_killerPlayerId") == 3 - side
                 ):
                     group = category(name)
-                    if group in {"workers", "units"} and name not in NON_ARMY:
+                    if (
+                        group in DAMAGE_GROUPS
+                        and (complete or group == "bases")
+                        and name not in NON_ARMY
+                    ):
                         facts[side]["lost:" + group].append(tick)
                 del entities[unit]
             elif kind == "SUnitTypeChangeEvent":
@@ -159,7 +167,9 @@ def observed(series, tick, before):
     return bisect_right(series, tick) - bisect_right(series, before)
 
 
-def sample_rows(record, snapshots, facts, capacity=None, *, through=THROUGH):
+def sample_rows(
+    record, snapshots, facts, capacity=None, *, opponent=None, through=THROUGH
+):
     horizon = min(record["through"], record.get("end", record["through"]), through)
     series = defaultdict(list, facts)
     known = (
@@ -239,6 +249,30 @@ def sample_rows(record, snapshots, facts, capacity=None, *, through=THROUGH):
             "facilities": facilities,
             "expansions_started": starts,
         }
+        context = None
+        if opponent is not None:
+            economic_damage = {}
+            for direction, source in (("lost", facts), ("dealt", opponent)):
+                economic_damage[direction] = 0
+                for group in DAMAGE_GROUPS:
+                    ticks = source.get(f"lost:{group}", ())
+                    recent = observed(ticks, tick, tick - STEP)
+                    features[f"recent:{direction}:{group}"] = recent
+                    features[f"total:{direction}:{group}"] = bisect_right(ticks, tick)
+                    if group in ("workers", "bases"):
+                        economic_damage[direction] += recent
+            production = bisect_right(series["production_started"], tick)
+            features["production_started"] = production
+            context = {
+                "expansions_started": starts,
+                "production_started": production,
+                "economic_damage": economic_damage,
+                "recent_damage": {
+                    f"{direction}:{group}": features[f"recent:{direction}:{group}"]
+                    for direction in ("lost", "dealt")
+                    for group in DAMAGE_GROUPS
+                },
+            }
         if capacity is not None:
             features.update(capacity[tick])
             if record.get("build") is not None:
@@ -276,6 +310,7 @@ def sample_rows(record, snapshots, facts, capacity=None, *, through=THROUGH):
             },
             "cohort": record.get("cohort"),
             "patch": record.get("build"),
+            **({"expansion_context": context} if context is not None else {}),
             **{
                 k: record[k]
                 for k in (
@@ -365,6 +400,7 @@ def replay_rows(records, *, capacity_context=False, through=THROUGH):
             snapshots[row["side"]],
             facts[row["side"]],
             capacities[row["side"]] if capacity_context else None,
+            opponent=facts[3 - row["side"]],
             through=through,
         )
     ]
@@ -569,8 +605,11 @@ def evaluate(rows, probabilities, rates):
 def score_slices(rows, probabilities, rates):
     by_match = defaultdict(list)
     by_opening = defaultdict(list)
+    by_pressure = defaultdict(list)
     for row, scores in zip(rows, probabilities, strict=True):
         by_match[row["matchup"]].append((row, scores))
+        if context := row.get("expansion_context"):
+            by_pressure[pressure(context)].append((row, scores))
         if row.get("opening_matched") is not None:
             by_opening["matched" if row["opening_matched"] else "other"].append(
                 (row, scores)
@@ -585,10 +624,100 @@ def score_slices(rows, probabilities, rates):
             key: evaluate(*zip(*group), rates)
             for key, group in sorted(by_opening.items())
         },
+        "pressure": {
+            key: evaluate(*zip(*group), rates)["expansion"]
+            for key, group in sorted(by_pressure.items())
+            if any("expansion" in scores for _, scores in group)
+        },
     }
 
 
-def quiet_scores(rows, probabilities, rates):
+def pressure(context):
+    damage = context["economic_damage"]
+    directions = "+".join(
+        direction for direction in ("lost", "dealt") if damage[direction]
+    )
+    if directions:
+        return directions
+    return (
+        "combat"
+        if context["recent_damage"]["lost:units"]
+        or context["recent_damage"]["dealt:units"]
+        else "quiet"
+    )
+
+
+def expansion_key(row):
+    """Match a pre-decision opening milestone and evidence of recent contact."""
+    context = row["expansion_context"]
+    starts = min(2, context["expansions_started"])
+    early_production = int(starts == 0 and context["production_started"] > 0)
+    return row["matchup"], row["tick"], starts, early_production, pressure(context)
+
+
+def expansion_coverage(train):
+    """Count training replays, with the retained professional prefix as evidence."""
+    exact = defaultdict(dict)
+    adjacent = defaultdict(dict)
+    for row in train:
+        if "expansion_context" not in row:
+            continue
+        key = expansion_key(row)
+        matchup, tick, *context = key
+        matched = row.get("opening_matched") is True
+        positive = row["labels"]["expansion"]
+        for bucket in (
+            exact[key],
+            *(adjacent[matchup, tick + delta, *context] for delta in (-STEP, 0, STEP)),
+        ):
+            had_prefix, had_expansion = bucket.get(row["sha"], (False, False))
+            bucket[row["sha"]] = (
+                had_prefix or matched,
+                had_expansion or (matched and positive),
+            )
+    summary = {}
+    for key in exact.keys() | adjacent.keys():
+        for scope, buckets in (("same_clock", exact), ("adjacent_clock", adjacent)):
+            games = buckets.get(key, {})
+            matched = sum(prefix for prefix, _ in games.values())
+            expansions = sum(label for _, label in games.values())
+            if scope == "adjacent_clock" or (
+                matched >= MIN_EXPANSION_GAMES and expansions >= MIN_PREFIX_EXPANSIONS
+            ):
+                summary[key] = {
+                    "scope": scope,
+                    "games": len(games),
+                    "prefix_games": matched,
+                    "prefix_expansion_games": expansions,
+                }
+                break
+    return summary
+
+
+def expansion_evidence(row, coverage):
+    context = row.get("expansion_context")
+    counts = coverage.get(expansion_key(row), {}) if context and coverage else {}
+    matched = counts.get("prefix_games", 0)
+    positives = counts.get("prefix_expansion_games", 0)
+    if matched < MIN_EXPANSION_GAMES:
+        reason = "limited_prefix_support"
+    elif positives < MIN_PREFIX_EXPANSIONS:
+        reason = "few_prefix_expansions"
+    else:
+        reason = "supported"
+    return (
+        {
+            "scope": None,
+            "games": 0,
+            "prefix_games": 0,
+            "prefix_expansion_games": 0,
+        }
+        | counts
+        | {"status": reason}
+    )
+
+
+def quiet_scores(rows, probabilities, rates, coverage=None):
     for row, scores in zip(rows, probabilities, strict=True):
         prior = baseline(rates, row)
         outcomes = row["labels"]
@@ -600,6 +729,11 @@ def quiet_scores(rows, probabilities, rates):
                     "reference_rate": round(prior[name], 4),
                     "observed": outcomes[name],
                     "error": round(score - outcomes[name], 4),
+                    **(
+                        {"context_evidence": expansion_evidence(row, coverage)}
+                        if name == "expansion" and "expansion_context" in row
+                        else {}
+                    ),
                 }
                 for name, score in scores.items()
                 if name in prior and name in outcomes
@@ -666,10 +800,63 @@ def read_jsonl(paths):
     ]
 
 
-def write_quiet(out, rows, forecasts, rates, validation):
-    forecasts = list(quiet_scores(rows, forecasts, rates))
+def write_quiet(out, rows, forecasts, rates, validation, coverage=None):
+    forecasts = list(quiet_scores(rows, forecasts, rates, coverage))
     if validation and forecasts:
-        (out / "review.md").write_text(review(forecasts, validation))
+        eligible = []
+        extrapolations = {}
+        reasons = Counter()
+        for row in forecasts:
+            score = row["forecast"].get("expansion", {})
+            evidence = score.get("context_evidence", {})
+            if evidence and evidence["status"] != "supported":
+                eligible.append(
+                    row
+                    | {
+                        "forecast": {
+                            k: v for k, v in row["forecast"].items() if k != "expansion"
+                        }
+                    }
+                )
+                if score["model"] > 0.5 and not score["observed"]:
+                    reasons[evidence["status"]] += 1
+                    key = row["sha"], row["side"]
+                    if key not in extrapolations or (
+                        score["model"]
+                        > extrapolations[key]["forecast"]["expansion"]["model"]
+                    ):
+                        extrapolations[key] = row
+            else:
+                eligible.append(row)
+        text = review(eligible, validation)
+        if extrapolations:
+            limited = reasons["limited_prefix_support"]
+            few = reasons["few_prefix_expansions"]
+            text += (
+                "\n## Expansion extrapolations\n\n"
+                f"Of the {limited + few} unfulfilled expansion forecasts above 50% "
+                f"listed for audit, {limited} windows had insufficient comparable prefix "
+                f"games and {few} had fewer than {MIN_PREFIX_EXPANSIONS} games with an expansion. "
+                "The table shows the largest disagreement per replay side. "
+                "Economic losses count credited worker and town hall losses in the prior "
+                "30 seconds.\n\n"
+                "| Group | Drill | From | Model score | Economic losses, own / opposing | Prefix evidence |\n"
+                "|---|---|---:|---:|---:|---|\n"
+            )
+            for row in extrapolations.values():
+                score = row["forecast"]["expansion"]
+                evidence = score["context_evidence"]
+                damage = row["expansion_context"]["economic_damage"]
+                m, s = divmod(round(row["tick"] / FPS), 60)
+                text += (
+                    f"| {row['cohort']} | [{row['id']}]({row['path']}) | {m}:{s:02} | "
+                    f"{score['model']:.1%} | {damage['lost']} / {damage['dealt']} | "
+                    f"{evidence['prefix_expansion_games']} expansion / "
+                    f"{evidence['prefix_games']} prefix / "
+                    f"{evidence['games']} games "
+                    f"({evidence['status'].replace('_', ' ')}) |\n"
+                )
+        (out / "review.md").write_text(text)
     for label, entries in (
         ("quiet", forecasts),
         ("quiet_diffs", quiet_diffs(forecasts)),
@@ -705,7 +892,10 @@ def apply_saved(weights, records, out, jobs):
         if evidence.exists()
         else None
     )
-    write_quiet(out, rows, forecasts, rates, validation)
+    coverage = {
+        tuple(key): counts for key, counts in stored.get("expansion_coverage", ())
+    }
+    write_quiet(out, rows, forecasts, rates, validation, coverage)
 
 
 def main():
@@ -752,6 +942,7 @@ def main():
     model["capacity_context"] = args.capacity_context
     model["through_loop"] = through
     rates = reference_rates(rows["train"])
+    coverage = expansion_coverage(rows["train"])
     valid = predict(model, rows["validation"])
     quiet = predict(model, rows["quiet"])
     ablated = fit(rows["train"], without_mechanics=True)
@@ -784,6 +975,7 @@ def main():
         "conditions": [
             [key[0], key[1], value] for key, value in rates.items() if key is not None
         ],
+        "expansion_coverage": sorted(coverage.items()),
     }
     for name, item in (
         ("evaluation", result),
@@ -791,7 +983,9 @@ def main():
         ("reference_rates", rates_file),
     ):
         (args.out / f"{name}.json").write_text(json.dumps(item, indent=2) + "\n")
-    write_quiet(args.out, rows["quiet"], quiet, rates, result["validation"]["all"])
+    write_quiet(
+        args.out, rows["quiet"], quiet, rates, result["validation"]["all"], coverage
+    )
     print(json.dumps(result["coverage"]), flush=True)
 
 

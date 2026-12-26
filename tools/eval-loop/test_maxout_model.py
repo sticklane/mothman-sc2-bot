@@ -1,17 +1,23 @@
 import unittest
 from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from maxout_advice import priorities
 from maxout_model import (
     STEP,
     capacity_features,
     evaluate,
+    expansion_coverage,
+    expansion_evidence,
     mechanics_feature,
     quiet_diffs,
+    quiet_scores,
     reference_rates,
     sample_rows,
     split_rows,
     tracker_windows,
+    write_quiet,
 )
 
 
@@ -27,6 +33,116 @@ def record(events=(), through=3 * STEP):
 
 
 class MacroModelTest(unittest.TestCase):
+    def test_pressure_uses_only_credited_losses_through_the_decision(self):
+        def unit(tick, verb, index, side, name, killer=None):
+            return {
+                "_gameloop": tick,
+                "_event": f"SUnit{verb}Event",
+                "m_unitTagIndex": index,
+                "m_unitTagRecycle": 1,
+                "m_controlPlayerId": side,
+                "m_unitTypeName": name,
+                "m_killerPlayerId": killer,
+            }
+
+        events = [
+            unit(0, "Born", 1, 2, "Probe"),
+            unit(0, "Born", 2, 2, "Probe"),
+            unit(0, "Born", 3, 1, "Drone"),
+            unit(3, "Init", 4, 2, "Nexus"),
+            unit(5, "Init", 5, 1, "SpawningPool"),
+            unit(STEP - 1, "Died", 2, 2, "Probe", 2),
+            unit(STEP, "Died", 1, 2, "Probe", 1),
+            unit(STEP, "Died", 4, 2, "Nexus", 1),
+            unit(STEP + 1, "Died", 3, 1, "Drone", 2),
+        ]
+        facts = tracker_windows(events, 3 * STEP)
+        snapshots = [(0, Counter(Hatchery=1, Drone=12))]
+        first, second = sample_rows(record(), snapshots, facts[1], opponent=facts[2])
+        self.assertEqual(first["features"]["recent:dealt:workers"], 1)
+        self.assertEqual(first["features"]["recent:dealt:bases"], 1)
+        self.assertEqual(first["features"]["production_started"], 1)
+        self.assertEqual(
+            first["expansion_context"]["economic_damage"], {"lost": 0, "dealt": 2}
+        )
+        self.assertEqual(
+            second["expansion_context"]["economic_damage"], {"lost": 1, "dealt": 0}
+        )
+        self.assertEqual(second["features"]["total:dealt:workers"], 1)
+
+    def test_expansion_evidence_backs_off_in_time_without_pooling_quiet_and_pressure(
+        self,
+    ):
+        row = {
+            "sha": "new",
+            "matchup": "ZvP",
+            "tick": 2 * STEP,
+            "labels": {"expansion": False},
+            "expansion_context": {
+                "expansions_started": 0,
+                "production_started": 1,
+                "economic_damage": {"lost": 0, "dealt": 0},
+                "recent_damage": {"lost:units": 0, "dealt:units": 0},
+            },
+        }
+        train = [
+            dict(
+                row,
+                sha=str(index),
+                opening_matched=True,
+                tick=STEP,
+                labels={"expansion": True},
+            )
+            for index in range(5)
+        ]
+        coverage = expansion_coverage(train)
+        self.assertEqual(expansion_evidence(row, coverage)["scope"], "adjacent_clock")
+        self.assertEqual(expansion_evidence(row, coverage)["status"], "supported")
+        rushed = dict(
+            row,
+            expansion_context=row["expansion_context"]
+            | {"economic_damage": {"lost": 0, "dealt": 3}},
+        )
+        unsupported = [
+            dict(rushed, sha=str(index), opening_matched=False) for index in range(10)
+        ]
+        coverage = expansion_coverage(train + unsupported)
+        score = next(
+            quiet_scores(
+                [rushed], [{"expansion": 0.99}], reference_rates(train), coverage
+            )
+        )
+        forecast = score["forecast"]["expansion"]
+        self.assertEqual(forecast["model"], 0.99)
+        self.assertEqual(
+            forecast["context_evidence"]["status"], "limited_prefix_support"
+        )
+        self.assertEqual(forecast["context_evidence"]["games"], 10)
+        rushed.update(cohort="rush", id="case", side=1, path="case.SC2Replay")
+        evidence = {
+            "expansion": {
+                "positives": 1,
+                "windows": 2,
+                "brier": 0.1,
+                "baseline_brier": 0.2,
+            }
+        }
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            write_quiet(
+                out,
+                [rushed],
+                [{"expansion": 0.99}],
+                reference_rates(train),
+                evidence,
+                coverage,
+            )
+            review = (out / "review.md").read_text()
+        prompts, audit = review.split("## Expansion extrapolations")
+        self.assertNotIn("No new town hall foundation", prompts)
+        self.assertIn("99.0% | 0 / 3", audit)
+        self.assertIn("0 expansion / 0 prefix / 10 games", audit)
+
     def test_review_filters_unvalidated_heads_and_picks_worst_window_per_replay(self):
         evidence = {
             "worker_gap": {

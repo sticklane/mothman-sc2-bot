@@ -716,6 +716,21 @@ python3 -B tools/eval-loop/maxout_model.py --weights "$review/capacity/weights.j
 Read `review.md` for specific discrepancies and suggested replay checks.
 The report only ranks heads that beat the matchup and clock baseline
 in the saved held-out evaluation. It requires that evaluation file.
+Expansion prompts also require evidence from the training games. Match
+the matchup, previous expansion starts, production before the first
+expansion and credited damage in the preceding 30 seconds. If the exact
+decision time is sparse, allow one adjacent window on either side. Count
+each game once. A prompt needs five games with the retained professional
+opening and at least three that expanded. These thresholds screen replay
+reviews. They do not control the bot or establish that expanding was right.
+
+The expansion forecast includes damage dealt and taken before the
+decision. The opening label is only used to count reference games.
+Check the extrapolations in `review.md` and the full `context_evidence`
+in `quiet.jsonl`. Older reference files with no coverage counts cannot
+support prompts. Retrain before comparing expansion recommendations.
+Tracker deaths establish contact, but miss pressure without kills.
+
 Inspect individual outcomes in `quiet.jsonl`. In `quiet_diffs.jsonl`,
 check the map, patch, case, requested seed and actual spawn. A matching
 requested seed need not reproduce the same lobby. Use forecast differences
