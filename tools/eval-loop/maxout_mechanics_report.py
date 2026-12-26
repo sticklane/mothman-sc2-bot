@@ -43,7 +43,7 @@ def exposure_at(row, name, through):
     return frame["loops"][name] + frame["count"][name] * (through - frame["tick"])
 
 
-def summarize(rows, mechanic, status, through):
+def summarize(rows, mechanic, status, through, *, phase_start=None):
     """Report observed-side medians and pooled exposure without imputing missing casts."""
     if status == "confirmed" and mechanic in NO_CONFIRMATION:
         return None
@@ -51,20 +51,31 @@ def summarize(rows, mechanic, status, through):
     caster_ticks = 0
     for row in rows:
         if (
-            row["through"] < through
+            (phase_start is None and row["through"] < through)
             or mechanic not in row["mechanics_available"]
             or (status == "attempt" and not row["commands_available"])
         ):
             continue
+        # Quiet comparisons require the full opening. Ladder phases pool
+        # only the time a caster was present, including games ending mid-phase.
+        stop = min(row["through"], through)
+        start = -1 if phase_start is None else phase_start
+        if stop <= start:
+            continue
+        exposure = exposure_at(row, EXPOSURE[mechanic], stop)
+        if phase_start is not None:
+            exposure -= exposure_at(row, EXPOSURE[mechanic], start)
+            if exposure <= 0:
+                continue
         counts.append(
             sum(
-                e["tick"] <= through
+                start < e["tick"] <= stop
                 and e["mechanic"] == mechanic
                 and e["status"] == status
                 for e in row["events"]
             )
         )
-        caster_ticks += exposure_at(row, EXPOSURE[mechanic], through)
+        caster_ticks += exposure
     if not counts:
         return None
     minutes = caster_ticks / FPS / 60
@@ -72,6 +83,7 @@ def summarize(rows, mechanic, status, through):
         "n": len(counts),
         "median": median(counts),
         "total": sum(counts),
+        "users": sum(value > 0 for value in counts),
         "minutes": minutes,
         "rate": sum(counts) / minutes if minutes > 0 else None,
     }

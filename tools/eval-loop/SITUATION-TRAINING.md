@@ -690,6 +690,21 @@ forecast window up to game end. Production features stop at the decision
 loop. The weights store the last trained horizon in `through_loop`.
 Saved models without this field retain the five-minute cutoff.
 
+For a ladder comparison, give one JSONL record per external Rust game.
+Pin the replay `path`, `sha`, one-based `side`, account name in `cohort`
+and resolved `matchup` (for example, TvZ). Keep separate lists by release
+to check transfer. The command verifies each replay digest, re-reads both
+phases and writes `profiles.md` and a model input file. The reference
+includes all recent held-out openings. Use the prefix comparison above
+to investigate build differences.
+
+```sh
+python3 -B tools/eval-loop/maxout_ladder.py --pro "$review/pro-ten.jsonl" \
+  --ladder "$ladder_pins" --out "$review/ladder"
+python3 -B tools/eval-loop/maxout_model.py --weights "$review/ten/weights.json" \
+  --quiet "$review/ladder/ladder.jsonl" --out "$review/ladder/forecast"
+```
+
 To replay a change, export new quiet observations, keep the old weights
 beside `reference_rates.json` and `evaluation.json`. Score new runs without refitting.
 
