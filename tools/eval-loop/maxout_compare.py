@@ -117,6 +117,10 @@ def production_tempo(host):
     }
 
 
+def first_changed_rows(left, right):
+    return next(((a, b) for a, b in zip_longest(left, right) if a != b), None)
+
+
 def first_difference(left, right):
     """Compare only the shared runtime, including rejected purchase receipts."""
     if "purchases" not in left or "purchases" not in right:
@@ -124,13 +128,35 @@ def first_difference(left, right):
     end = min(left["end_tick"], right["end_tick"])
 
     def changed_tick(key):
-        for a, b in zip_longest(left[key], right[key]):
-            if a != b:
-                tick = min(item["tick"] for item in (a, b) if item is not None)
-                return tick if tick <= end else None
-        return None
+        rows = first_changed_rows(left[key], right[key])
+        if rows is None:
+            return None
+        tick = min(row["tick"] for row in rows if row is not None)
+        return tick if tick <= end else None
 
     return changed_tick("checkpoints"), changed_tick("purchases")
+
+
+def command_changed(a, b):
+    """Ignore receipt results and fields missing in older traces."""
+    if a is None or b is None or a["tick"] != b["tick"]:
+        return True
+    return any(
+        a[key] != b[key]
+        for key in ("ability", "actors", "target", "queue")
+        if key in a and key in b
+    )
+
+
+def purchase_command_before_state(left, right, difference):
+    """Apply the prefix evidence rule to the recorded purchase stream."""
+    if difference is None:
+        return False
+    state, receipt = difference
+    cutoff = min(left["end_tick"], right["end_tick"])
+    if receipt is None or receipt >= cutoff or (state is not None and receipt >= state):
+        return False
+    return command_changed(*first_changed_rows(left["purchases"], right["purchases"]))
 
 
 def measure(folder, row):
@@ -206,6 +232,7 @@ def compare(baseline, candidate):
             raise ValueError(f"{name}: inputs differ in {', '.join(mismatch)}")
         left, before = measure(baseline.parent, old)
         right, after = measure(candidate.parent, new)
+        difference = first_difference(left, right)
         pairs.append(
             {
                 "id": name,
@@ -213,7 +240,11 @@ def compare(baseline, candidate):
                 "rush": old["policy"].get("rush_goal", False),
                 "baseline": before,
                 "candidate": after,
-                "difference": first_difference(left, right),
+                "difference": difference,
+                "purchase_evidence": (
+                    before["spawn"] == after["spawn"]
+                    and purchase_command_before_state(left, right, difference)
+                ),
             }
         )
     return pairs
@@ -245,6 +276,8 @@ def milestone_time(group, key):
 
 def markdown(pairs):
     matched = [p for p in pairs if p["baseline"]["spawn"] == p["candidate"]["spawn"]]
+    purchase_first = [p for p in matched if p.get("purchase_evidence")]
+    purchase_label = "Same start, purchase command first"
     changes = [p["difference"] for p in matched if p.get("difference") is not None]
     earlier = sum(
         state is not None and state < order
@@ -261,6 +294,8 @@ def markdown(pairs):
         "",
         f"Both purchase logs were available for {len(changes)} same-start pairs. Receipts differed in {changed}. In {earlier} of those, the recorded game state already differed before the first receipt change. Check the first difference before attributing a timing change to spending policy.",
         "",
+        "The purchase command first row counts matching starts where the first differing receipt shows a changed command or timing before any recorded state change and before either game ends. Other unit orders can still differ.",
+        "",
         "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait | Clean cases |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -272,9 +307,16 @@ def markdown(pairs):
         for race in RACES
         for rush in (False, True)
     ]
-    summary_groups = [*groups, ("All", pairs), ("Same start", matched)]
+    summary_groups = [
+        *groups,
+        ("All", pairs),
+        ("Same start", matched),
+        (purchase_label, purchase_first),
+    ]
     for label, group in summary_groups:
         if not group:
+            if label == purchase_label:
+                lines.append(f"| {label} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
             continue
         size = len(group)
         totals = {

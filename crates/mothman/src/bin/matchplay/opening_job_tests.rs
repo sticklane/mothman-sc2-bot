@@ -329,6 +329,8 @@ fn independent_buffer_protects_workers_defense_and_the_expansion() {
     frame.prefer_army = false;
     world.allies.get_mut(&6).unwrap().assigned_harvesters = 0;
     assert_eq!(goal(&frame, &world, 300, Action::Wait), 0);
+    // Let idle halls fill their slots before spending the surplus.
+    assert_eq!(goal(&frame, &world, 413, Action::Wait), 0);
     world.allies.get_mut(&6).unwrap().assigned_harvesters = 13;
     // One queued SCV puts expansion staffing within reach.
     world.allies.get_mut(&1).unwrap().orders.push(Order {
@@ -338,11 +340,27 @@ fn independent_buffer_protects_workers_defense_and_the_expansion() {
     let mut staffed = observed(&world, &data);
     staffed.workers_wanted = 48;
     assert_eq!(goal(&staffed, &world, 300, Action::Wait), 0);
+    for tag in [5, 6] {
+        world.allies.get_mut(&tag).unwrap().orders.push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+    }
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 0;
+    let mut busy = observed(&world, &data);
+    busy.workers_wanted = 51;
+    // With only 26 miners the next cycle projects 287 minerals. Keep
+    // the other 113 for the Command Center, on top of today's 300.
+    assert_eq!(goal(&busy, &world, 412, Action::Wait), 0);
+    assert_eq!(goal(&busy, &world, 413, Action::Wait), 1);
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 13;
     // Once construction starts there is no second expansion to fund.
     world.allies.insert(7, unit(7, 18, 0.1));
     let mut pending = observed(&world, &data);
     pending.workers_wanted = 48;
     assert_eq!(goal(&pending, &world, 300, Action::Wait), 1);
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 0;
+    assert_eq!(goal(&pending, &world, 413, Action::Wait), 0);
 }
 
 #[test]

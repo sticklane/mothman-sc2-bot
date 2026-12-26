@@ -657,9 +657,8 @@ impl Frame {
             )
     }
 
-    // Independent buildings can start a round together. Only advance
-    // supply if one worker cycle of estimated mining covers a new base.
-    // Keep cash for one worker per hall and the next basic defender.
+    // Protect the next worker per hall and a defender now. Within a
+    // worker cycle, only the unpaid share of a new base needs cash today.
     fn funded_burst(
         &self,
         world: &World,
@@ -675,15 +674,20 @@ impl Frame {
         {
             return None;
         }
-        let hold =
-            Escrow::minerals(halls * self.workers.price().minerals).then(self.combat.price(), 0, 0);
-        if !hold.permits(bank, self.supply.price()) {
-            return None;
-        }
         let cycle = data.units.get(&self.race.worker_type())?.build_loops;
         let income =
             income::observe(world, self.race).minerals * f64::from(cycle.min(horizon)) / 22.4;
-        (income >= f64::from(base.price().minerals)).then(|| {
+        // Before using spare cash, give open worker slots and the jobs at
+        // a new base their turn. Mining alone can still fund the buffer.
+        if income < f64::from(base.price().minerals)
+            && (base.observed_pending() || self.workers.open_slots().next().is_some())
+        {
+            return None;
+        }
+        let hold = Escrow::minerals(halls * self.workers.price().minerals)
+            .then(self.combat.price(), 0, 0)
+            .then(base.price(), income as u32, 0);
+        hold.permits(bank, self.supply.price()).then(|| {
             self.sites * self.combat.price().supply_halves
                 + self.independent_demand(world, data, bank, horizon, halls)
         })

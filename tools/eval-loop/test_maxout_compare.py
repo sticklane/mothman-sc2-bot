@@ -9,6 +9,7 @@ from maxout_compare import (
     first_difference,
     markdown,
     production_tempo,
+    purchase_command_before_state,
     start_position,
 )
 from native_opening import sha256
@@ -115,6 +116,58 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(first_difference(base, later), (4, 8))
         self.assertEqual(first_difference(base, base), (None, None))
 
+    def test_purchase_evidence_checks_command_and_timing_before_state(self):
+        command = {
+            "tick": 4, "ability": 319, "actors": [1], "target": [2, 3],
+            "queue": False, "result": 1,
+        }
+        base = host({}, {}, {}, {})
+        base["purchases"] = [command]
+        for field, value, expected in (
+            ("ability", 321, True),
+            ("actors", [2], True),
+            ("target", [3, 2], True),
+            ("queue", True, True),
+            ("tick", 8, True),
+            ("result", 2, False),
+        ):
+            with self.subTest(field=field):
+                trial = host({}, {}, {"minerals": 55}, {})
+                trial["purchases"] = [command | {field: value}]
+                difference = first_difference(base, trial)
+                self.assertEqual(
+                    purchase_command_before_state(base, trial, difference), expected
+                )
+        for state_tick in (0, 4):
+            trial = host({}, {}, {}, {})
+            trial["checkpoints"][state_tick // 4]["minerals"] = 55
+            trial["purchases"] = [command | {"ability": 321}]
+            self.assertFalse(
+                purchase_command_before_state(base, trial, first_difference(base, trial))
+            )
+        base["purchases"] = []
+        trial = host({}, {}, {}, {})
+        trial["purchases"] = [command | {"tick": 12}]
+        self.assertFalse(
+            purchase_command_before_state(base, trial, first_difference(base, trial))
+        )
+
+    def test_purchase_first_subgroup_includes_only_matching_spawns(self):
+        selected = [("T-v-T", "T", "Terran"), ("T-v-Z", "T", "Terran")]
+        self.spawn.side_effect = [(33, 138), (142, 33), (33, 138), (33, 138)]
+        for path, ability in ((self.baseline, 319), (self.candidate, 321)):
+            self.fixture(path, selected, faster=(path == self.candidate))
+            for name, _, _ in selected:
+                trace = path.parent / f"{name}.json"
+                report = json.loads(trace.read_bytes())
+                report["host"]["purchases"] = [
+                    {"tick": 0, "ability": ability, "actors": [1], "result": 1}
+                ]
+                trace.write_text(json.dumps(report))
+        pairs = compare(self.baseline, self.candidate)
+        self.assertEqual([pair["purchase_evidence"] for pair in pairs], [False, True])
+        self.assertIn("| Same start, purchase command first | 1 |", markdown(pairs))
+
     def test_recomputes_older_matrices_and_groups_pinned_random_races(self):
         self.spawn.side_effect = [(33, 138), (142, 33), (33, 138), (33, 138)]
         selected = [("X-T-v-Z", "X", "Terran"), ("XR-P-v-Z", "XR", "Protoss")]
@@ -135,6 +188,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("| Opening | Opening ready | Later | Later ready |", rendered)
         self.assertIn("| Terran standard | 0.36 → 0.18 (-0.18s) |", rendered)
         self.assertIn("| Same start | 1 |", rendered)
+        self.assertIn("| Same start, purchase command first | 0 |", rendered)
         self.assertIn("(33, 138) → (142, 33)", rendered)
         self.assertIn("| 60 supply | 100 supply | 160 supply | 200 supply |", rendered)
         self.assertIn("| Terran standard | 1 |", rendered)

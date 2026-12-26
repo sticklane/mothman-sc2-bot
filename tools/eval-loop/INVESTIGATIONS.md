@@ -274,11 +274,32 @@ decisions. Historical Racket experiments are outside the active queue.
    Immortal by 1560 loops. The pro construction model cannot resolve
    simultaneous orders inside its 30-second interval.
 
-   **Next check.** Start with the 40 directly funded windows. In
-   `queue-0147/audit/all/T-v-T.json` the Depot lifting the 93 cap could
-   move to 7092 with five minerals left at the tightest observation.
-   Check the builder, travel time, and first worker, Marine and Tank on
-   each producer in `purchase_window`. Compare 180 to 200 separately.
+   **Dec 26 spending.** Keep the scripted first provider. Before a later
+   base is staffed, reserve workers and the defender now, then the part
+   of the base a worker cycle of mining cannot cover. Use spare cash
+   only after worker slots fill and while no new base is building.
+   In 18 paired computer drills to 200, five Terran pairs changed at
+   35/46. Mean capped time across all 18 fell from 94.12 to 82.67 seconds.
+   The five kept the next worker and Marine on time but delayed the
+   next base by 5.61 seconds on average. Two reached 200 later. The six
+   fresh Torches pairs averaged 0.86 seconds slower to 200. All 12
+   fixed-clock pressure runs kept the same commands. See
+   `lead-0219/report.md`. Do not extend this credit into construction
+   or while halls are idle. Broad savings displaced defenders under
+   pressure. Counting extra worker cycles alone also delayed the base.
+
+   **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
+   an SCV needed 129 loops to reach the site. The last estimated dispatch
+   was 7092, before the previous Depot completed. Saving the entire
+   trip would still leave a 280-loop shortfall. Use the new receipts
+   before trying to reproduce that timing. Track whether the SCV can
+   reach the site and whether the next base, worker and support orders
+   move. Compare 180 to 200 separately. In `maxout_compare.py`, check the
+   purchase command first row. Opposite spawns and earlier state changes
+   can move the full matrix means even with the same spending logic.
+   `maxout_prefix.py --reuse-baseline` now normalizes the verified
+   coordinates before comparing a saved control to a live run.
+   See `lead-0219/transit/summary.md` and `lead-0219/pro/report.md`.
    Also check T-v-T at loop 8684 in
    `staff-0100/protect/T-v-T-789`. The earlier Depot preserved the next
    SCV and Marine receipts but the pair added 120 capped loops by 11000.

@@ -69,10 +69,10 @@ class PrefixTests(TestCase):
             replay = path.with_suffix(".SC2Replay")
             replay.write_bytes(b"MPQ replay")
             output = Path(root) / "copied.SC2Replay"
-            row = dict(
-                host=host(), binary_sha256="build", map_sha256="map", start=[33, 138],
-                replay_path=str(replay), replay_sha256=sha256(replay),
-            )
+            row = {
+                "host": host(), "binary_sha256": "build", "map_sha256": "map", "start": [33, 138],
+                "replay_path": str(replay), "replay_sha256": sha256(replay),
+            }
 
             def reuse(**updates):
                 path.write_text(json.dumps(dict(row, **updates)))
@@ -81,16 +81,16 @@ class PrefixTests(TestCase):
                 )
 
             for change in (
-                dict(binary_sha256="other"), dict(map_sha256="other"),
-                dict(host=dict(host(), seed=12)), dict(start=[138, 33]),
-                dict(replay_path="other"), dict(replay_sha256="other"),
-                dict(host=dict(host(), through_contact=True)),
+                {"binary_sha256": "other"}, {"map_sha256": "other"},
+                {"host": dict(host(), seed=12)}, {"start": [138, 33]},
+                {"replay_path": "other"}, {"replay_sha256": "other"},
+                {"host": dict(host(), through_contact=True)},
             ):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     reuse(**change)
                 self.assertFalse(output.exists())
             result = reuse()
-            self.assertEqual(result, dict(row, replay_path=str(output)))
+            self.assertEqual(result, dict(row, start=(33, 138), replay_path=str(output)))
             self.assertEqual(sha256(output), row["replay_sha256"])
 
     def test_computer_flags_follow_parser_order_for_each_opening(self):

@@ -90,4 +90,13 @@ theorem covered_deadline_preserves_hold (earlier : List Commitment) (next : Comm
     floor (earlier ++ [next]) = floor earlier := by
   simp [floor, hold_append, holdFrom, Nat.sub_eq_zero_of_le covered]
 
+-- The provider, worker starts and defender are paid from current cash.
+-- Only the unpaid portion of the later expansion requires a hold.
+-- This assumes the forecast income arrives before that deadline.
+theorem fund_round (cash supply workers defender base income : Nat) :
+    supply + floor [⟨workers, 0⟩, ⟨defender, 0⟩, ⟨base, income⟩] ≤ cash ↔
+      supply + workers + defender + (base - income) ≤ cash := by
+  simp [floor, holdFrom]
+  omega
+
 end Escrow

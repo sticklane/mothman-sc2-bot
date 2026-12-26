@@ -10,10 +10,11 @@ from itertools import pairwise, zip_longest
 from pathlib import Path
 
 from maxout import LOOPS_PER_MINUTE, cases
-from maxout_compare import start_position
+from maxout_compare import command_changed, start_position
 from maxout_duel import CAPS, POLICY_FLAGS
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
+
 from data.proto.ability_id import AbilityId
 
 STEP = 4
@@ -187,17 +188,10 @@ def compare(left, right, *, matching_start):
             "baseline": purchase_window(left, start, stop),
             "candidate": purchase_window(right, start, stop),
         }
-    changed_command = False
-    if command:
-        a, b = command["baseline"], command["candidate"]
-        changed_command = (
-            a is None
-            or b is None
-            or any(a[key] != b[key] for key in ("ability", "actors", "target", "queue"))
-        )
     # Published observations are macro summaries, not complete simulation state.
     evidence = bool(
-        changed_command
+        command
+        and command_changed(command["baseline"], command["candidate"])
         and matching_start
         and (state is None or command["tick"] < state["tick"])
     )
@@ -331,11 +325,14 @@ def reuse_baseline(path, replay, case, seed, limit, hashes, *, through_contact):
     row = json.loads(path.read_bytes())
     verify(row["host"], case, seed, limit, through_contact=through_contact)
     source = path.with_suffix(".SC2Replay")
+    # JSON turns the replay coordinate pair into a list. Keep the same
+    # representation as a fresh run when comparing the two starting bases.
+    row["start"] = tuple(row["start"])
     if (
         (row["binary_sha256"], row["map_sha256"]) != hashes
         or Path(row["replay_path"]) != source
         or row["replay_sha256"] != sha256(source)
-        or tuple(row["start"]) != start_position(source, row["host"])
+        or row["start"] != start_position(source, row["host"])
     ):
         raise ValueError("saved control differs from the requested inputs or replay")
     return {**row, **publish_replay(source, replay)}
