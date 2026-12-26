@@ -543,9 +543,9 @@ impl Frame {
         })
     }
 
-    // In addition to the basic army, allow room for the next worker
-    // per hall and a single support line. Forecast extra worker starts
-    // only for idle halls that can train again before delivery.
+    // Keep room for the next worker per hall and a support unit.
+    // Idle halls can start now. Busy halls must finish their paid
+    // order before the next round can begin.
     fn independent_demand(
         &self,
         world: &World,
@@ -553,6 +553,7 @@ impl Frame {
         bank: Resources,
         horizon: f32,
         halls: u32,
+        repeat_workers: bool,
     ) -> u32 {
         let kind = self.race.worker_type();
         let missing = self
@@ -564,11 +565,19 @@ impl Frame {
         {
             let starts = self.workers.open_slots().count() as u32
                 * (horizon / worker.build_loops).ceil() as u32;
-            let releasing = self
+            let releasing: u32 = self
                 .workers
                 .occupied_producers()
-                .filter(|tag| ready_next(world, data, *tag, kind, horizon))
-                .count() as u32;
+                .map(|tag| {
+                    if repeat_workers
+                        && ready_next(world, data, tag, kind, horizon - worker.build_loops)
+                    {
+                        2
+                    } else {
+                        u32::from(ready_next(world, data, tag, kind, horizon))
+                    }
+                })
+                .sum();
             staff = staff.max(missing.min(starts + releasing));
         }
         let mut demand = staff * self.workers.price().supply_halves;
@@ -682,8 +691,20 @@ impl Frame {
             .then(self.combat.price(), 0, 0)
             .then(base.price(), income as u32, 0);
         hold.permits(bank, self.supply.price()).then(|| {
+            // Budget a second worker round only when army production can
+            // also repeat before delivery and mining covers the next base.
+            let repeat = funded
+                && !self
+                    .support
+                    .iter()
+                    .flat_map(|p| p.products())
+                    .any(|p| p.open_slots().next().is_some() && bank.gas >= p.price().gas)
+                && data
+                    .units
+                    .get(&self.combat.kind())
+                    .is_some_and(|unit| unit.build_loops > 0. && unit.build_loops < horizon);
             self.sites * self.combat.price().supply_halves
-                + self.independent_demand(world, data, bank, horizon, halls)
+                + self.independent_demand(world, data, bank, horizon, halls, repeat)
         })
     }
 
@@ -833,7 +854,7 @@ impl Frame {
                 };
                 army + halls * self.workers.price().supply_halves
             } else {
-                slots * basic + self.independent_demand(world, data, bank, horizon, halls)
+                slots * basic + self.independent_demand(world, data, bank, horizon, halls, false)
             };
             let flexible = !sharing
                 && pending == 0

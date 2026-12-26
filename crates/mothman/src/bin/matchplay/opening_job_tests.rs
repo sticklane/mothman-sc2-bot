@@ -437,6 +437,79 @@ fn independent_buffer_protects_workers_defense_and_the_expansion() {
 }
 
 #[test]
+fn busy_halls_count_a_second_start_only_when_it_fits_the_funded_burst() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 85;
+    world.food_used = 76;
+    world.allies.insert(8, unit(8, 19, 0.9));
+    for tag in 110..133 {
+        world.allies.insert(tag, unit(tag, 45, 1.));
+    }
+    for tag in 1..=7 {
+        let hall = tag <= 3;
+        let mut producer = unit(tag, if hall { 18 } else { 21 }, 1.);
+        if hall {
+            producer.assigned_harvesters = 13;
+        }
+        producer.orders.push(Order {
+            ability: if hall { 524 } else { 560 },
+            ..Default::default()
+        });
+        producer.order_progress = 0.5;
+        world.allies.insert(tag, producer);
+    }
+    let goal = |w: &World, d: &UnitData, cash, target, action| {
+        let mut f = observed(w, d);
+        f.workers_wanted = target;
+        f.supply_goal(w, d, bank(cash, 18), 4, action)
+    };
+    // Nine free plus eight incoming. Four Marines, six SCVs and the
+    // eight-slot buffer require one more Depot after the current one.
+    assert_eq!(goal(&world, &data, 300, 50, Action::Wait), 2);
+    assert_eq!(goal(&world, &data, 299, 50, Action::Wait), 0);
+    assert_eq!(goal(&world, &data, 300, 50, Action::Build), 0);
+    assert_eq!(goal(&world, &data, 300, 47, Action::Wait), 0);
+    // The last hall has to release in 224 loops for a second SCV
+    // start within the 480-loop forecast.
+    world.allies.get_mut(&3).unwrap().order_progress = 0.12;
+    assert_eq!(goal(&world, &data, 300, 50, Action::Wait), 0);
+    world.allies.get_mut(&3).unwrap().order_progress = 0.125;
+    assert_eq!(goal(&world, &data, 300, 50, Action::Wait), 2);
+    world.allies.get_mut(&3).unwrap().assigned_harvesters = 10;
+    assert_eq!(goal(&world, &data, 400, 50, Action::Wait), 0);
+    world.allies.get_mut(&3).unwrap().assigned_harvesters = 13;
+    data.units.get_mut(&48).unwrap().build_loops = 480.;
+    assert_eq!(goal(&world, &data, 300, 50, Action::Wait), 0);
+
+    // A ready Tank gets the next purchase. After training starts,
+    // the forecast can cover the second SCV round again.
+    data.units.get_mut(&48).unwrap().build_loops = 400.;
+    add_factory_data(&mut data);
+    world.allies.insert(9, unit(9, 27, 1.));
+    world.allies.insert(99, unit(99, 39, 1.));
+    world.allies.get_mut(&9).unwrap().add_on_tag = 99;
+    let burst = |w: &World| {
+        let mut frame = observed(w, &data);
+        frame.workers_wanted = 50;
+        frame.support = super::super::support_tech::Plan::observe(w, &data, WorkerRace::Terran);
+        let funds = Resources {
+            gas: 125,
+            ..bank(400, 18)
+        };
+        frame.funded_burst(w, &data, funds, 480., frame.natural.as_ref().unwrap())
+    };
+    assert_eq!(burst(&world), Some(20));
+    let factory = world.allies.get_mut(&9).unwrap();
+    factory.orders.push(Order {
+        ability: 591,
+        ..Default::default()
+    });
+    factory.order_progress = 0.5;
+    assert_eq!(burst(&world), Some(26));
+}
+
+#[test]
 fn busy_lines_can_fund_a_second_provider_before_the_base_is_approved() {
     use super::super::natural::Action;
     let (mut world, data) = opening();
@@ -918,13 +991,7 @@ fn a_staffed_line_can_save_for_a_hatchery_until_threatened() {
     assert_eq!(decide(&frame, census, 250), Action::Wait);
 }
 
-#[test]
-fn independent_queues_only_add_reachable_starts() {
-    use super::super::natural::Action;
-    let (mut world, mut data) = opening();
-    world.food_cap = 46;
-    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
-    world.allies.insert(3, unit(3, 21, 1.));
+fn add_factory_data(data: &mut UnitData) {
     for (kind, ability, mineral_cost, vespene_cost, food_required) in [
         (27, 328, 150, 100, 0.),
         (39, 454, 50, 25, 0.),
@@ -943,6 +1010,16 @@ fn independent_queues_only_add_reachable_starts() {
             },
         );
     }
+}
+
+#[test]
+fn independent_queues_only_add_reachable_starts() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 46;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    world.allies.insert(3, unit(3, 21, 1.));
+    add_factory_data(&mut data);
     let goal = |w: &World, workers, gas| {
         let mut frame = observed(w, &data);
         frame.workers_wanted = workers;

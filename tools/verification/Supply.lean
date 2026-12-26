@@ -121,6 +121,29 @@ theorem saturated_forecast (bank provider receipts base limit : Nat)
       max bank provider + receipts < base := by
   omega
 
+-- For a hall with one paid worker, release is the remaining train time.
+-- Model exact whole loops. Rust reads fractional progress from the game.
+def busyStarts (release cycle horizon : Nat) (allowRepeat : Bool) : Nat :=
+  if allowRepeat && decide (cycle ≤ horizon) && decide (release ≤ horizon - cycle) then 2
+  else if release ≤ horizon then 1 else 0
+
+-- Only the starts due within the forecast count. The order already
+-- in the queue consumes no extra supply when its worker finishes.
+theorem busy_starts_spec (release cycle horizon n : Nat) (allowRepeat : Bool) :
+    n ≤ busyStarts release cycle horizon allowRepeat ↔
+      n ≤ 2 ∧ (1 ≤ n → release ≤ horizon) ∧
+      (2 ≤ n → allowRepeat = true ∧ release + cycle ≤ horizon) := by
+  cases allowRepeat <;> simp [busyStarts] <;> (repeat' split) <;> omega
+
+-- Extra starts cannot push the worker forecast beyond the remaining
+-- staffing goal or reduce the existing one-worker-per-hall reserve.
+theorem worker_burst_bounds (halls missing starts extra : Nat) (gap : halls < missing) :
+    let before := max halls (min missing starts)
+    let after := max halls (min missing (starts + extra))
+    before ≤ after ∧ after ≤ missing ∧ after ≤ before + extra := by
+  dsimp
+  omega
+
 -- Emit tab-separated inputs and demand for a Rust parity check.
 def printCases : IO Unit := do
   for slots in [:5] do

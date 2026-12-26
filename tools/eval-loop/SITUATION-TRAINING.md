@@ -242,6 +242,39 @@ sites and subsequent army starts it actually displaced. Overlapping
 windows can share the same money. Never sum them as recovered time.
 Older traces without a ledger still show deadlines and gross balances.
 
+If an intervening expansion consumed the provider money, price the two
+orders together from saved Terran or Protoss receipts.
+
+```bash
+python3 -B tools/eval-loop/maxout_expansion.py "$out/matrix.json" --pylibs "$arena/pylibs"
+```
+
+The diagnostic dispatches the provider one observation before its
+estimated deadline and looks for the earliest fully funded expansion
+order before the provider opens new slots. It keeps the original
+mineral income, other accepted debits and explicit holds through both
+moved receipts. A funded result gives post-hold slack and projected
+arrival using recorded builder travel. Check
+`hall_orders_before_delayed_completion` for recorded purchases that
+would lose access to the late hall. An empty list means no such
+recorded purchases. A null list means the hall could not be
+identified uniquely. Rows without a solution retain the reason.
+Verify the changed build order, staffing and defense in a paired
+drill. Supply unlocked after the expansion payment can still change
+later spending and army or worker timing.
+
+For a seeded pair from `maxout_prefix.py --through-contact`, pass its
+`comparison.json` in place of `matrix.json`. The tool rechecks the
+replays, starts and first command change. It compares the accepted
+expansion by order number, its foundation and completion, and all
+purchases through the later expansion order on a common clock.
+Positive `order_error_loops` means the candidate paid later than
+projected. A site change suppresses the error estimate and lists
+orders at the original site separately. The `next_provider` comparison
+uses the cap observed just before each delivery. It reports the change
+in blocked time only when those limits match and the deliveries are
+unique. Also check the whole run for blocks shifted to later limits.
+
 For Zerg, open **Last Larva before a supply block**. The report uses
 the first Overlord's accepted order and the observed capacity increase
 to measure delivery time. An overlapping Hatchery or second Overlord

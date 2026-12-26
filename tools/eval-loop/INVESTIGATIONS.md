@@ -409,7 +409,34 @@ decisions. Historical Racket experiments are outside the active queue.
    on its way in all six cases. Check when it delivers and when each
    worker and army queue can spend again.
 
-   **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
+   **Dec 26 busy worker lines.** Keep the scripted first provider.
+   In the six quiet standard Terran openings at 46, the bank could
+   pay the Depot at dispatch. Paying it early left the third base
+   85 to 100 minerals short. Each proposed delay to that base would
+   also move a recorded SCV start. Use `maxout_expansion.py` to check
+   both bills and the orders that require the finished base. Match
+   the expansion number separately from its site.
+
+   Later, a busy hall can start two workers during construction.
+   Count the second only when the paid order releases in time, there
+   is a staffing gap, basic production can also repeat, a worker cycle
+   of income covers the next base and no open support line has its gas.
+   Keep the existing escrow for workers, a defender and the base.
+   Across 33 matched Terran starts, 20 advanced a Depot. At that
+   delivery, all 14 blocks shrank and seven disappeared. Mean time
+   capped there fell from 2.74 to 0.87 seconds across the 20. Worker
+   starts in the next 480 loops were identical in every pair.
+
+   **Watch later limits.** Of those 20, seven reached 200 sooner and
+   twelve later. One tied. Mean time to 200 changed by only 0.1 seconds.
+   In the six changed starts from nine further runs, total later cap
+   time increased 2.74 seconds on average. At eight minutes those six
+   gained 2.17 supply on average. Check the next delivery and worker
+   losses under contact before advancing another purchase. See
+   `joint-0546/ready/effects.txt` and the `next_provider` field of the
+   paired [expansion review](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+
+   **Earlier evidence.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire
    trip would still leave a 280-loop shortfall. Use the new receipts
