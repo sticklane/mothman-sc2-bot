@@ -804,13 +804,27 @@ impl Frame {
             } else {
                 0
             };
+            // On a single base, fast queues can spend each mining return
+            // before a provider and a worker are affordable together.
+            // Outside a committed wave, fund supply first if those
+            // queues can start another round before it finishes.
+            let prepay = cycles > 1
+                && !sharing
+                && halls == 1
+                && !base.observed_pending()
+                && pending == 0
+                && self.rush.is_none()
+                && !self.prefer_army
+                && self.combat.completed_units() > 0
+                && income::observe(world, self.race).mineral_workers > 0;
             // The last forecast order can start at the end of a training
             // cycle. Give a safe expansion until that boundary to cover
             // it. Urgent purchases still use the observed room above.
             if free <= lead
-                && Escrow::minerals(reserve)
-                    .then(self.workers.price(), 0, 0)
-                    .permits(bank, self.supply.price())
+                && (prepay
+                    || Escrow::minerals(reserve)
+                        .then(self.workers.price(), 0, 0)
+                        .permits(bank, self.supply.price()))
                 && !covers_shortfall(
                     world,
                     data,

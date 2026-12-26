@@ -256,6 +256,46 @@ fn start_supply_before_the_last_parallel_round_including_during_a_rush() {
 }
 
 #[test]
+fn fast_parallel_queues_save_for_supply_after_the_wave() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 39;
+    world.food_used = 30;
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 14;
+    for tag in 2..=5 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    let goal = |frame: &Frame, world: &World, data: &UnitData, free, action| {
+        frame.supply_goal(world, data, bank(50, free), 4, action)
+    };
+    // Four Barracks can start twice, plus one SCV. Do not wait for
+    // a Depot instead of producing our first defender.
+    assert_eq!(
+        goal(&observed(&world, &data), &world, &data, 18, Action::Wait),
+        0
+    );
+    world.allies.insert(6, unit(6, 48, 1.));
+    let mut frame = observed(&world, &data);
+    frame.workers_wanted = 17;
+    assert_eq!(goal(&frame, &world, &data, 18, Action::Wait), 1);
+    assert_eq!(goal(&frame, &world, &data, 20, Action::Wait), 0);
+    assert_eq!(goal(&frame, &world, &data, 18, Action::Save), 0);
+    frame.prefer_army = true;
+    assert_eq!(goal(&frame, &world, &data, 18, Action::Wait), 0);
+    frame.prefer_army = false;
+    frame.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
+    assert_eq!(goal(&frame, &world, &data, 18, Action::Wait), 0);
+    frame.rush = None;
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 0;
+    assert_eq!(goal(&frame, &world, &data, 18, Action::Wait), 0);
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 14;
+    // A single round would also use all five free slots. Preserve
+    // the worker reserve when the provider finishes by the next round.
+    data.units.get_mut(&48).unwrap().build_loops = 480.;
+    assert_eq!(goal(&frame, &world, &data, 10, Action::Wait), 0);
+}
+
+#[test]
 fn independent_buffer_protects_workers_defense_and_the_expansion() {
     use super::super::natural::Action;
     let (mut world, data) = opening();
