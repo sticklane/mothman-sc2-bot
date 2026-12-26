@@ -778,6 +778,14 @@ pub fn play(
             &mut placement,
             (build_natural, &mut expansion),
         )?;
+        if maxout && let Some(sample) = checkpoints.last_mut() {
+            sample["expansion_action"] = json!(build_natural);
+            if let Some(search) = &expansion.search
+                && search.tick == world.tick
+            {
+                sample["expansion_search"] = json!(search);
+            }
+        }
         if let Some(reason) = frame.capacity(world.minerals, placement) {
             if maxout && let Some(frame) = checkpoints.last_mut() {
                 frame["capacity"] = json!(reason);
@@ -910,9 +918,21 @@ pub fn play(
         if let Some(last) = previous.as_deref() {
             runtime.observe_transitions(last, &world);
         }
+        let blocked = expansion
+            .search
+            .as_ref()
+            .filter(|s| {
+                s.tick == world.tick && !frame.threatened && !frame.shelter && !frame.worker_raid
+            })
+            .and_then(|s| s.blocked_home);
+        if blocked.is_some() {
+            routes.get_or_insert_with(operations::routes::Routes::default);
+        }
         if let Some(routes) = &mut routes {
-            routes.filter(&world, &mut external);
-            routes.exits(&world, &mut external);
+            if route_recovery {
+                routes.filter(&world, &mut external);
+            }
+            routes.exits(&world, blocked, &mut external);
         }
         let input = FrameInput {
             world: &world,
@@ -1012,7 +1032,7 @@ pub fn play(
                     rallies.record(action);
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     if let Some(routes) = &mut routes {
-                        routes.accepted(&world, action, army);
+                        routes.accepted(&world, action, army && route_recovery);
                     }
                     operations.record(action, army);
                 }

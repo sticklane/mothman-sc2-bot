@@ -16,7 +16,20 @@ const HALL_WIDTH: f32 = 5.;
 const SEPARATE_BASE_DISTANCE: f32 = 12.0;
 
 #[derive(Debug, Serialize, Default)]
+pub struct ExpansionSearch {
+    pub tick: u32,
+    pub workers: usize,
+    pub sites: usize,
+    pub legal: usize,
+    pub reachable: usize,
+    pub alternate: Option<u64>,
+    pub blocked_home: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Serialize, Default)]
 pub struct FirstBuilding {
+    #[serde(skip)]
+    pub search: Option<ExpansionSearch>,
     #[serde(skip)]
     lost: Vec<(f32, f32)>,
     kind: u32,
@@ -159,6 +172,12 @@ impl FirstBuilding {
             return self.find_repeat_expansion(game, world, data, building, hall);
         }
         let route_expansion = expansion && compare_routes;
+        if route_expansion {
+            self.search = Some(ExpansionSearch {
+                tick: world.tick,
+                ..Default::default()
+            });
+        }
         let mut site_groups = if expansion {
             let mut groups = expansion_sites(hall, world, data);
             if compare_routes {
@@ -180,13 +199,25 @@ impl FirstBuilding {
                 .exclude(building.ability(), &mut site_groups[0]);
         }
         let points: Vec<_> = site_groups.iter().flatten().copied().collect();
+        if let Some(search) = &mut self.search {
+            search.sites = points.len();
+        }
         let Some(&first) = points.first() else {
             return Ok(None);
         };
         let candidates = building
             .producer_tags()
             .filter(|p| !route_expansion || can_leave_line(world, &world.allies[&p.0]));
-        let Some(builder) = nearby_builder(world, first, candidates) else {
+        let builder = nearby_builder(
+            world,
+            first,
+            candidates.inspect(|_| {
+                if let Some(search) = &mut self.search {
+                    search.workers += 1;
+                }
+            }),
+        );
+        let Some(mut builder) = builder else {
             return Ok(None);
         };
         let mut answers = check_placements(
@@ -223,7 +254,26 @@ impl FirstBuilding {
                     .filter_map(|(p, ok)| ok.then_some(p))
                     .collect()
             };
-            let paths = game.path_distances(builder.0, &legal)?;
+            let mut paths = game.path_distances(builder.0, &legal)?;
+            if let Some(search) = &mut self.search {
+                search.legal = legal.len();
+                // A trapped worker does not prove the base is sealed.
+                // Check a second eligible miner before asking for an exit.
+                if !legal.is_empty() && shortest_reachable(&legal, &paths).is_none() {
+                    let others = building
+                        .producer_tags()
+                        .filter(|p| p.0 != builder.0 && can_leave_line(world, &world.allies[&p.0]));
+                    if let Some(other) = nearby_builder(world, first, others) {
+                        search.alternate = Some(other.0);
+                        paths = game.path_distances(other.0, &legal)?;
+                        builder = other;
+                    }
+                    if shortest_reachable(&legal, &paths).is_none() {
+                        search.blocked_home = Some((hall.x, hall.y));
+                    }
+                }
+                search.reachable = paths.iter().filter(|&&p| p.is_finite() && p > 0.).count();
+            }
             if expansion {
                 shortest_reachable(&legal, &paths)
             } else {

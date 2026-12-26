@@ -120,7 +120,12 @@ impl Routes {
         })
     }
 
-    pub(crate) fn exits(&self, world: &World, orders: &mut Vec<Candidate>) {
+    pub(crate) fn exits(
+        &self,
+        world: &World,
+        blocked_home: Option<Point>,
+        orders: &mut Vec<Candidate>,
+    ) {
         let mut lower = Vec::new();
         let mut raise = Vec::new();
         for depot in world.allies.values().filter(|u| {
@@ -138,14 +143,16 @@ impl Routes {
                 raise.push(depot.tag);
             } else if !under_attack
                 && depot.kind == DEPOT
-                && self.attempts.iter().any(|(tag, a)| {
-                    a.delay > 0
-                        && world.allies.get(tag).is_some_and(|u| {
-                            !u.flying
-                                && u.orders.is_empty()
-                                && distance(xy(u), xy(depot)) <= depot.radius + 2. * u.radius + 1.
-                        })
-                })
+                && (blocked_home.is_some_and(|home| distance(home, xy(depot)) <= HOME_RADIUS)
+                    || self.attempts.iter().any(|(tag, a)| {
+                        a.delay > 0
+                            && world.allies.get(tag).is_some_and(|u| {
+                                !u.flying
+                                    && u.orders.is_empty()
+                                    && distance(xy(u), xy(depot))
+                                        <= depot.radius + 2. * u.radius + 1.
+                            })
+                    }))
             {
                 lower.push(depot.tag);
             }
@@ -278,6 +285,43 @@ mod tests {
     }
 
     #[test]
+    fn blocked_expansion_only_opens_completed_local_depots_away_from_ground_contact() {
+        let mut world = World::default();
+        let routes = Routes::default();
+        for (tag, x, progress) in [(1, 8., 1.), (2, 60., 1.), (3, 3., 0.5)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    x,
+                    progress,
+                    kind: DEPOT,
+                    health: 400.,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut orders = Vec::new();
+        routes.exits(&world, None, &mut orders);
+        assert!(orders.is_empty());
+        routes.exits(&world, Some((0., 0.)), &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, LOWER);
+        assert_eq!(orders[0].tags, [1]);
+        orders.clear();
+        world.enemies.insert(
+            4,
+            Unit {
+                tag: 4,
+                health: 40.,
+                ..Default::default()
+            },
+        );
+        routes.exits(&world, Some((0., 0.)), &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    #[test]
     fn open_only_a_safe_nearby_exit_and_close_it_on_ground_contact() {
         let (mut w, mut r) = stuck();
         let depot = |tag, x| Unit {
@@ -300,17 +344,17 @@ mod tests {
             },
         );
         let mut orders = vec![];
-        r.exits(&w, &mut orders);
+        r.exits(&w, None, &mut orders);
         assert!(orders.is_empty());
         w.enemies.get_mut(&4).unwrap().flying = true;
-        r.exits(&w, &mut orders);
+        r.exits(&w, None, &mut orders);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, LOWER);
         assert_eq!(orders[0].tags, [2]);
         orders.clear();
         w.allies.get_mut(&2).unwrap().kind = LOWERED;
         w.enemies.get_mut(&4).unwrap().flying = false;
-        r.exits(&w, &mut orders);
+        r.exits(&w, None, &mut orders);
         assert!(orders.is_empty());
         r.accepted(
             &w,
@@ -322,7 +366,7 @@ mod tests {
             },
             false,
         );
-        r.exits(&w, &mut orders);
+        r.exits(&w, None, &mut orders);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, RAISE);
         assert_eq!(orders[0].tags, [2]);
