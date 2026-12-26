@@ -4,7 +4,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
-from maxout_compare import compare, markdown, start_position
+from maxout_compare import (
+    compare,
+    first_difference,
+    markdown,
+    production_tempo,
+    start_position,
+)
 from native_opening import sha256
 from test_maxout_review import host
 
@@ -96,6 +102,19 @@ class ComparisonTests(unittest.TestCase):
         path.write_text(json.dumps(rows))
         return rows
 
+    def test_first_difference_keeps_unmatched_orders_only_through_shared_finish(self):
+        base = host({}, {}, {})
+        later = host({}, {"minerals": 55}, {}, {})
+        self.assertIsNone(first_difference(base, later))
+        base["purchases"] = []
+        later["purchases"] = [{"tick": 12, "result": 1}]
+        self.assertEqual(first_difference(base, later), (4, None))
+        later["purchases"].insert(0, {"tick": 8, "result": 3})
+        self.assertEqual(first_difference(base, later), (4, 8))
+        base["purchases"] = [{"tick": 8, "result": 1}]
+        self.assertEqual(first_difference(base, later), (4, 8))
+        self.assertEqual(first_difference(base, base), (None, None))
+
     def test_recomputes_older_matrices_and_groups_pinned_random_races(self):
         self.spawn.side_effect = [(33, 138), (142, 33), (33, 138), (33, 138)]
         selected = [("X-T-v-Z", "X", "Terran"), ("XR-P-v-Z", "XR", "Protoss")]
@@ -121,6 +140,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("| All | 2 |", rendered)
         self.assertIn("| Ready at cap |", rendered)
         self.assertIn("| n/a | n/a |", rendered)
+        self.assertIn("n/a (n=0, recorded 0 → 0)", rendered)
         self.assertIn("| Terran standard | 0:00 → 0:00 (-0.2s) |", rendered)
         self.assertIn("| 2/2 | 0:01 → 0:00 (-0.2s) | 2/2 |", rendered)
         self.assertIn("15/15 at 0 to 8 (8 loops) → 15/15 at 0 to 4 (4 loops)", rendered)
@@ -133,6 +153,95 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(pairs[0]["baseline"]["clean"])
         self.assertTrue(pairs[0]["candidate"]["clean"])
         self.assertIn("| 0/1 → 1/1 |", markdown(pairs))
+
+    def test_production_tempo_means_use_only_pairs_with_both_orders(self):
+        first_start = (33, 138)
+        other_start = (142, 33)
+        self.spawn.side_effect = [first_start, other_start] + [first_start] * 4
+        selected = [
+            ("Z-v-Z", "Z", "Zerg"),
+            ("X-Z-v-Z", "X", "Zerg"),
+            ("Z-v-T", "Z", "Zerg"),
+        ]
+        for path, support_ticks in (
+            (self.baseline, (4, 0, None)),
+            (self.candidate, (8, None, 0)),
+        ):
+            self.fixture(path, selected)
+            for (name, _, _), tick in zip(selected, support_ticks, strict=True):
+                trace = path.parent / f"{name}.json"
+                report = json.loads(trace.read_bytes())
+                player = report["host"]
+                player["checkpoints"][0]["workers_committed"] = 40
+                player["checkpoints"][2]["workers"] = 40
+                player["purchases"] = [
+                    {"tick": 0, "ability": 1152, "result": 44},
+                    {"tick": 4, "ability": 1152, "result": 1},
+                    {"tick": 4, "ability": 1343, "result": 1},
+                    {"tick": 8, "ability": 1152, "result": 1},
+                    {"tick": 8, "ability": 1351, "result": 1},
+                ]
+                if tick is not None:
+                    player["purchases"].append(
+                        {"tick": tick, "ability": 1632, "result": 1}
+                    )
+                trace.write_text(json.dumps(report))
+        pairs = compare(self.baseline, self.candidate)
+        self.assertEqual(pairs[0]["baseline"]["workers_40"], 8)
+        self.assertEqual(pairs[0]["baseline"]["second_expansion_order"], 8)
+        self.assertEqual(pairs[0]["baseline"]["basic_order"], 4)
+        self.assertEqual(pairs[0]["baseline"]["advanced_order"], 8)
+        self.assertEqual(pairs[1]["baseline"]["support_order"], 0)
+        self.assertIsNone(pairs[1]["candidate"]["support_order"])
+        tempo = (
+            markdown(pairs)
+            .split("## Economy and production tempo\n", 1)[1]
+            .split("\n## ", 1)[0]
+        )
+        self.assertIn("| Second expansion order |", tempo)
+        rows = {
+            row.split(" | ", 2)[0].removeprefix("| "): row
+            for row in tempo.splitlines()
+            if row.startswith("| ")
+        }
+        for label in ("Zerg standard", "All"):
+            self.assertTrue(rows[label].startswith(f"| {label} | 3 |"))
+            self.assertIn("0:00 → 0:00 (+0.2s) (n=1, recorded 2 → 2)", rows[label])
+        self.assertTrue(rows["Same start"].startswith("| Same start | 2 |"))
+        self.assertIn("n/a (n=0, recorded 1 → 1)", rows["Same start"])
+
+    def test_production_tempo_uses_race_specific_orders_and_legacy_expansions(self):
+        for race, abilities in (
+            ("Terran", (318, 560, 561, 591)),
+            ("Protoss", (880, 916, 917, 979)),
+        ):
+            with self.subTest(race=race):
+                hall, basic, advanced, support = abilities
+                player = {
+                    **host({}, {}, {}, {}, {}),
+                    "race": race,
+                    "stats": {"expansion_ticks": [8, 12], "first_army": 4},
+                    "purchases": [
+                        {"tick": 0, "ability": support, "result": 44},
+                        {"tick": 4, "ability": basic, "result": 1},
+                        {"tick": 8, "ability": advanced, "result": 1},
+                        {"tick": 12, "ability": hall, "result": 1},
+                    ],
+                }
+                self.assertEqual(
+                    production_tempo(player),
+                    {
+                        "workers_40": None,
+                        "second_expansion_order": None,
+                        "basic_order": 4,
+                        "advanced_order": 8,
+                        "support_order": None,
+                    },
+                )
+                del player["purchases"]
+                legacy = production_tempo(player)
+                self.assertEqual(legacy["second_expansion_order"], 12)
+                self.assertIsNone(legacy["basic_order"])
 
     def test_spawn_requires_the_hosts_original_town_hall(self):
         birth = {

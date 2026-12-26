@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 mod combat_production;
+mod escrow;
 mod gas;
 mod harvest;
 mod larva;
@@ -12,6 +13,7 @@ mod supply;
 mod survival;
 mod workers;
 pub use combat_production::*;
+pub use escrow::Escrow;
 pub use gas::{GasProduction, GasReservation};
 pub use harvest::{MiningDisruption, idle_mining_orders, mineral_target};
 pub use larva::*;
@@ -123,7 +125,8 @@ enum ProducerUse {
 /// observation, accounting for any pending commands before supplying open slots.
 #[derive(Debug)]
 pub struct ResourceLedger {
-    available: Resources,
+    bank: Resources,
+    escrow: Escrow,
     slots: HashSet<ProductionSlot>,
     producers: HashMap<ProducerTag, ProducerUse>,
     upgrades: HashSet<UpgradeId>,
@@ -145,7 +148,8 @@ impl ResourceLedger {
         unavailable_upgrades: impl IntoIterator<Item = UpgradeId>,
     ) -> Self {
         Self {
-            available,
+            bank: available,
+            escrow: Escrow::default(),
             slots: open_slots.into_iter().collect(),
             producers: occupied_producers
                 .into_iter()
@@ -159,14 +163,24 @@ impl ResourceLedger {
         }
     }
 
+    /// Protect higher priorities for the remaining passes of this observation.
+    /// A new observation rebuilds the schedule from outstanding goals only.
+    pub fn protect(&mut self, cost: Resources) {
+        self.escrow = self.escrow.then(cost, 0, 0);
+    }
+
     pub fn available(&self) -> Resources {
-        self.available
+        self.escrow.surplus(self.bank)
     }
 
     /// Return the largest affordable, compatible prefix of eligible candidates
     /// in caller preference order, skipping unavailable and duplicate slots.
     pub fn preview(&self, purchase: Purchase<'_>) -> Vec<ProductionSlot> {
-        self.select(purchase, self.available)
+        self.preview_after(purchase, Resources::default())
+    }
+
+    fn preview_after(&self, purchase: Purchase<'_>, keep: Resources) -> Vec<ProductionSlot> {
+        self.select(purchase, self.escrow.then(keep, 0, 0).surplus(self.bank))
     }
 
     /// Is one command feasible if additional minerals become available?
@@ -181,7 +195,7 @@ impl ResourceLedger {
         };
         let resources = Resources {
             minerals: u32::MAX,
-            ..self.available
+            ..self.available()
         };
         !self.select(first, resources).is_empty()
     }
@@ -189,7 +203,17 @@ impl ResourceLedger {
     /// Hold the funded slot selection while the command admission layer decides
     /// which commands to emit. Only one reservation can be open at a time.
     pub fn reserve(&mut self, purchase: Purchase<'_>) -> Option<Reservation<'_>> {
-        let slots = self.preview(purchase);
+        self.reserve_after(purchase, Resources::default())
+    }
+
+    /// Some holds apply only to one request. The next request may be
+    /// the very order the caller kept those resources for.
+    fn reserve_after(
+        &mut self,
+        purchase: Purchase<'_>,
+        keep: Resources,
+    ) -> Option<Reservation<'_>> {
+        let slots = self.preview_after(purchase, keep);
         if slots.is_empty() {
             return None;
         }
@@ -205,7 +229,7 @@ impl ResourceLedger {
     /// Select disjoint, affordable pairs in caller preference order.
     pub fn preview_pairs(&self, purchase: PairPurchase<'_>) -> Vec<ProductionPair> {
         let limit = self
-            .available
+            .available()
             .affordable_count(purchase.price, purchase.count) as usize;
         if limit == 0 {
             return Vec::new();
@@ -395,7 +419,7 @@ impl ResourceLedger {
         }
 
         // A validated receipt contains at most the funded u32 command count.
-        self.available.spend(price, command_count);
+        self.bank.spend(price, command_count);
         let producer_use = match claim {
             Claim::Slot => ProducerUse::Occupied,
             Claim::Producer => ProducerUse::Exclusive,

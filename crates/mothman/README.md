@@ -136,12 +136,23 @@ export PATH="${CARGO_TARGET_DIR:-$ANTT_ROOT/target}/release:$PATH"
 cargo xtask verify
 ```
 
-The spending proof covers one proposed purchase and one future commitment.
+The AnTT spending proof covers one proposed purchase and one future commitment.
 Given at least the forecast income by the deadline, the price is affordable
 now and the remaining bank plus income covers that commitment. Eight Rust
 comparisons exercise the boundary cases. This does not establish the
 accuracy of the forecast, producer availability or the time a defender
-can fight. The live planner does not spend on this forecast.
+can fight. The opening planner can start a worker while a production
+building is under construction. It protects the next defender, gas site
+and expansion at the observed completion time. Only current minerals
+can pay for that worker.
+
+For several commitments, [escrow](src/economy/escrow.rs) computes the
+balance needed now for each deadline, accounting for income only once.
+The [ledger](src/economy.rs) applies that protection to purchase
+previews and reservations. A worker request can protect a higher priority
+order for just that request. Holds for all remaining orders last until
+the next observation. Receipts charge only accepted commands. See the
+[multi-deadline proof](../../tools/verification/README.md#saving-for-upcoming-purchases).
 
 The checker creates a fresh project, checks the AnTT proofs and asks
 `antt-core` to recheck with the native natural number extension. The

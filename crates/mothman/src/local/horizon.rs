@@ -3,7 +3,16 @@
 /// A forecast can release a hold, but cannot pay for a purchase today.
 /// Apply separately to each resource. The ledger still checks actual slots.
 pub fn can_spend_ahead(bank: u32, income: u32, committed: u32, price: u32) -> bool {
-    price <= bank && u64::from(bank - price) + u64::from(income) >= u64::from(committed)
+    use crate::economy::{Escrow, Resources};
+    let cost = Resources {
+        minerals: committed,
+        ..Resources::default()
+    };
+    // The AnTT single-bill contract requires full funding even for a
+    // zero-price probe. Check the hold explicitly for that case.
+    let hold = Escrow::default().then(cost, income, 0).required();
+    bank.checked_sub(price)
+        .is_some_and(|left| left >= hold.minerals)
 }
 
 const EXPANSION_RESERVE_SECONDS: f64 = 12.0;
@@ -37,6 +46,7 @@ mod tests {
         assert!(can_spend_ahead(50, 400, 400, 50));
         assert!(can_spend_ahead(450, 0, 400, 50));
         assert!(can_spend_ahead(u32::MAX, 1, u32::MAX, 1));
+        assert!(!can_spend_ahead(0, 0, 1, 0));
     }
 
     fn check(zerg: bool, activation: f64, flow: [f64; 6], price: f64, expected: f64) {

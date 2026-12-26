@@ -95,7 +95,7 @@ fn opening_job_requires_a_foundation_and_a_full_worker_cycle() {
     assert_eq!(observed(&world, &data).workers_wanted, 16);
     assert_eq!(
         observed(&world, &data).gas_worker_target(&world, &data, cash),
-        Some(19)
+        Some((19, bank(525, 2)))
     );
 
     let mut foundation = world.allies.remove(&FOUNDATION).unwrap();
@@ -112,7 +112,7 @@ fn opening_job_requires_a_foundation_and_a_full_worker_cycle() {
     world.allies.insert(FOUNDATION, foundation);
     assert_eq!(
         observed(&world, &data).gas_worker_target(&world, &data, cash),
-        Some(19)
+        Some((19, bank(525, 2)))
     );
 
     world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
@@ -130,10 +130,24 @@ fn opening_job_protects_minerals_and_supply() {
     };
     assert_eq!(decide(&world, 574, 4), None);
     assert_eq!(decide(&world, 575, 3), None);
-    assert_eq!(decide(&world, 575, 4), Some(19));
+    assert_eq!(decide(&world, 575, 4), Some((19, bank(525, 2))));
 
     world.allies.get_mut(&FOUNDATION).unwrap().progress = 0.751;
     assert_eq!(decide(&world, 575, 4), None);
+}
+
+#[test]
+fn projected_income_releases_only_the_part_due_after_the_worker() {
+    let (mut world, data) = opening();
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 16;
+    let goal =
+        |world: &World, cash| observed(world, &data).gas_worker_target(world, &data, bank(cash, 4));
+    // 512 loops of projected mining cover 353 of the 525 minerals.
+    assert_eq!(goal(&world, 221), None);
+    assert_eq!(goal(&world, 222), Some((19, bank(172, 2))));
+    // The same bank can no longer fund the worker after half the time elapses.
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 0.75;
+    assert_eq!(goal(&world, 222), None);
 }
 
 #[test]

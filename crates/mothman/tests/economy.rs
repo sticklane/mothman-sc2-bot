@@ -1,6 +1,6 @@
 use mothman::economy::{
-    Claim, InvalidPairReceipt, InvalidReceipt, PairPurchase, ProducerTag, ProductionSlot, Purchase,
-    ResourceLedger, Resources, UpgradeId,
+    Claim, Escrow, InvalidPairReceipt, InvalidReceipt, PairPurchase, ProducerTag, ProductionSlot,
+    Purchase, ResourceLedger, Resources, UpgradeId,
 };
 
 fn resources(minerals: u32, gas: u32, supply_halves: u32) -> Resources {
@@ -26,6 +26,71 @@ fn purchase(price: Resources, count: u32, candidates: &[ProductionSlot]) -> Purc
         claim: Claim::Slot,
         upgrade: None,
     }
+}
+
+#[test]
+fn escrow_respects_each_deadline_and_never_spends_estimated_income() {
+    // Exhaustively compare the computed hold to paying the bills in order.
+    // This is the optional_purchase condition in tools/verification/Escrow.lean.
+    for first in 0..5 {
+        for second in 0..5 {
+            for early in 0..5 {
+                for late in early..5 {
+                    let plan = Escrow::default()
+                        .then(resources(first, 0, 0), early, 0)
+                        .then(resources(second, 0, 0), late, 0);
+                    for cash in 0..9 {
+                        for cost in 0..6 {
+                            let ok = cost == 0
+                                || (cash >= cost
+                                    && cash - cost + early >= first
+                                    && cash - cost + late >= first + second);
+                            assert_eq!(
+                                plan.permits(resources(cash, 0, 0), resources(cost, 0, 0)),
+                                ok
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let plan = Escrow::now(resources(100, 0, 2)).then(resources(150, 125, 6), 200, 25);
+    assert_eq!(plan.surplus(resources(125, 120, 10)), resources(25, 20, 2));
+    // A gas shortfall needn't freeze a mineral-only order.
+    assert!(plan.permits(resources(150, 0, 10), resources(50, 0, 2)));
+    assert!(!plan.permits(resources(150, 90, 10), resources(50, 1, 2)));
+    // Accumulate full costs before subtraction even near the integer limit.
+    let high = Escrow::minerals(u32::MAX).then(resources(100, 0, 0), u32::MAX, 0);
+    assert_eq!(high.required().minerals, u32::MAX);
+}
+
+#[test]
+fn escrow_applies_to_previews_pairs_and_partial_receipts() {
+    let slots = [slot(1, 0), slot(2, 0), slot(3, 0), slot(4, 0)];
+    let bank = resources(200, 125, 10);
+    let mut ledger = ResourceLedger::new(bank, slots, [], []);
+    ledger.protect(resources(100, 0, 2));
+    ledger.protect(resources(0, 75, 4));
+    let unit = purchase(resources(50, 25, 2), 4, &slots);
+    let pairs = [[slots[0], slots[1]], [slots[2], slots[3]]];
+    let pair = PairPurchase {
+        price: resources(75, 25, 2),
+        count: 2,
+        candidates: &pairs,
+    };
+    assert_eq!(ledger.preview(unit), slots[..2]);
+    assert_eq!(ledger.preview_pairs(pair), pairs[..1]);
+    assert!(!ledger.ready_except_minerals(purchase(resources(20, 51, 0), 1, &slots)));
+    ledger.reserve(unit).unwrap().commit(&[]).unwrap();
+    assert_eq!(ledger.available(), resources(100, 50, 4));
+    ledger.reserve(unit).unwrap().commit(&[slots[1]]).unwrap();
+    assert_eq!(ledger.available(), resources(50, 25, 2));
+    assert!(ledger.reserve_pairs(pair).is_none());
+    assert_eq!(ledger.preview(unit), slots[..1]);
+    // Re-observing the bank after the goals disappear releases both holds.
+    let fresh = ResourceLedger::new(resources(150, 100, 8), slots, [], []);
+    assert_eq!(fresh.preview(unit), slots[..3]);
 }
 
 #[test]

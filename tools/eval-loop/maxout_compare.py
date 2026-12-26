@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import sys
+from itertools import zip_longest
 from pathlib import Path
 
 import maxout_duel
@@ -12,10 +13,39 @@ from maxout import LOOPS_PER_MINUTE, capped_interval, elapsed
 from maxout_review import analyze, production_readiness
 from native_opening import sha256
 
+from data.proto.ability_id import AbilityId
+
 CASE_FIELDS = ("id", "profile", "race", "opponent", "policy")
 INPUT_FIELDS = ("map", "map_sha256", "seed", "limit")
 RACES = ("Terran", "Protoss", "Zerg")
 TOWN_HALL = {"Terran": b"CommandCenter", "Protoss": b"Nexus", "Zerg": b"Hatchery"}
+TEMPO_ORDERS = {
+    "Terran": (
+        AbilityId.TERRANBUILD_COMMANDCENTER,
+        AbilityId.BARRACKSTRAIN_MARINE,
+        AbilityId.BARRACKSTRAIN_REAPER,
+        AbilityId.FACTORYTRAIN_SIEGETANK,
+    ),
+    "Protoss": (
+        AbilityId.PROTOSSBUILD_NEXUS,
+        AbilityId.GATEWAYTRAIN_ZEALOT,
+        AbilityId.GATEWAYTRAIN_STALKER,
+        AbilityId.ROBOTICSFACILITYTRAIN_IMMORTAL,
+    ),
+    "Zerg": (
+        AbilityId.ZERGBUILD_HATCHERY,
+        AbilityId.LARVATRAIN_ZERGLING,
+        AbilityId.LARVATRAIN_ROACH,
+        AbilityId.TRAINQUEEN_QUEEN,
+    ),
+}
+TEMPO_COLUMNS = (
+    ("workers_40", "40 observed workers"),
+    ("second_expansion_order", "Second expansion order"),
+    ("basic_order", "First basic army order"),
+    ("advanced_order", "First advanced order"),
+    ("support_order", "First support order"),
+)
 
 
 def start_position(replay, host):
@@ -54,6 +84,53 @@ def read_matrix(path):
     if len({row["binary_sha256"] for row in cases.values()}) != 1:
         raise ValueError(f"{path}: mixed executable builds")
     return cases
+
+
+def production_tempo(host):
+    """Read milestone ticks from observations and accepted purchase receipts."""
+    hall, basic, advanced, support = (
+        ability.value for ability in TEMPO_ORDERS[host["race"]]
+    )
+    accepted = {ability: [] for ability in (hall, basic, advanced, support)}
+    for receipt in host.get("purchases", []):
+        ability = receipt["ability"]
+        if receipt["result"] == 1 and ability in accepted:
+            accepted[ability].append(receipt["tick"])
+    expansions = sorted(
+        accepted[hall]
+        if "purchases" in host
+        else host["stats"].get("expansion_ticks", [])
+    )
+    return {
+        "workers_40": next(
+            (
+                frame["tick"]
+                for frame in host["checkpoints"]
+                if frame.get("workers", 0) >= 40
+            ),
+            None,
+        ),
+        "second_expansion_order": expansions[1] if len(expansions) >= 2 else None,
+        "basic_order": min(accepted[basic], default=None),
+        "advanced_order": min(accepted[advanced], default=None),
+        "support_order": min(accepted[support], default=None),
+    }
+
+
+def first_difference(left, right):
+    """Compare only the shared runtime, including rejected purchase receipts."""
+    if "purchases" not in left or "purchases" not in right:
+        return None
+    end = min(left["end_tick"], right["end_tick"])
+
+    def changed_tick(key):
+        for a, b in zip_longest(left[key], right[key]):
+            if a != b:
+                tick = min(item["tick"] for item in (a, b) if item is not None)
+                return tick if tick <= end else None
+        return None
+
+    return changed_tick("checkpoints"), changed_tick("purchases")
 
 
 def measure(folder, row):
@@ -98,7 +175,7 @@ def measure(folder, row):
         or row["final"] != host["checkpoints"][-1]
     ):
         raise ValueError(f"{name}: trace did not end at its first maxout")
-    return {
+    return host, {
         "spawn": start_position(folder / f"{name}.SC2Replay", host),
         "clean": review["clean"],
         "capped": review["supply_at_cap"]["total_loops"],
@@ -107,6 +184,7 @@ def measure(folder, row):
         **{f"used_{m['supply']}": m["tick"] for m in review["supply_milestones"]},
         "one_slot": review["one_slot_army_wait"]["total_loops"],
         **production_readiness(host),
+        **production_tempo(host),
     }
 
 
@@ -126,13 +204,16 @@ def compare(baseline, candidate):
         ]
         if mismatch:
             raise ValueError(f"{name}: inputs differ in {', '.join(mismatch)}")
+        left, before = measure(baseline.parent, old)
+        right, after = measure(candidate.parent, new)
         pairs.append(
             {
                 "id": name,
                 "race": old["race"],
                 "rush": old["policy"].get("rush_goal", False),
-                "baseline": measure(baseline.parent, old),
-                "candidate": measure(candidate.parent, new),
+                "baseline": before,
+                "candidate": after,
+                "difference": first_difference(left, right),
             }
         )
     return pairs
@@ -149,14 +230,33 @@ def mean_time(group, key):
     return paired_time(old, new)
 
 
+def milestone_time(group, key):
+    before = [pair for pair in group if pair["baseline"][key] is not None]
+    matched = [pair for pair in before if pair["candidate"][key] is not None]
+    if len(matched) == len(group):
+        return mean_time(matched, key)
+    after = sum(pair["candidate"][key] is not None for pair in group)
+    mean = mean_time(matched, key) if matched else "n/a"
+    return f"{mean} (n={len(matched)}, recorded {len(before)} → {after})"
+
+
 def markdown(pairs):
     matched = [p for p in pairs if p["baseline"]["spawn"] == p["candidate"]["spawn"]]
+    changes = [p["difference"] for p in matched if p.get("difference") is not None]
+    earlier = sum(
+        state is not None and state < order
+        for state, order in changes
+        if order is not None
+    )
+    changed = sum(order is not None for _, order in changes)
     lines = [
         "# Paired maxout supply comparison",
         "",
         "A clean case reaches 200/200 and spends zero observed loops at or above the active cap below 200. First 200 uses committed supply, including queued units. Deltas are candidate minus baseline and counts use unrounded game loops. Random profiles are grouped by their pinned race.",
         "",
-        f"Starting town halls matched in {len(matched)} of {len(pairs)} pairs. The full groups include both sides of the map. The same-start row includes only pairs with identical starting coordinates. Mining paths can still differ.",
+        f"Starting town halls matched in {len(matched)} of {len(pairs)} pairs. The full groups include both sides of the map. Same start rows include only pairs with identical starting coordinates. Mining paths can still differ.",
+        "",
+        f"Both purchase logs were available for {len(changes)} same-start pairs. Receipts differed in {changed}. In {earlier} of those, the recorded game state already differed before the first receipt change. Check the first difference before attributing a timing change to spending policy.",
         "",
         "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait | Clean cases |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -169,7 +269,8 @@ def markdown(pairs):
         for race in RACES
         for rush in (False, True)
     ]
-    for label, group in [*groups, ("All", pairs), ("Same start", matched)]:
+    summary_groups = [*groups, ("All", pairs), ("Same start", matched)]
+    for label, group in summary_groups:
         if not group:
             continue
         size = len(group)
@@ -213,6 +314,27 @@ def markdown(pairs):
         lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",
+        "## Economy and production tempo",
+        "",
+        (
+            "Worker counts come from game observations. Accepted expansion orders can include retries. "
+            "Basic, advanced and support orders track Marine, Reaper and Siege Tank for Terran, "
+            "Zealot, Stalker and Immortal for Protoss, and Zergling, Roach and Queen for Zerg."
+        ),
+        "",
+        "Each mean uses pairs with both times recorded. For incomplete milestones, n counts those pairs and recorded gives the baseline and candidate counts.",
+        "",
+        "| Group | Pairs | " + " | ".join(label for _, label in TEMPO_COLUMNS) + " |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for label, group in summary_groups:
+        if group:
+            cells = [label, str(len(group))] + [
+                milestone_time(group, key) for key, _ in TEMPO_COLUMNS
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
         "## Could a producer use the supply?",
         "",
         "Mean time per game with enough minerals for a basic army order or a worker below target. Ready counts a free producer at cap. When both are ready that time counts once. The two Larva columns cover Zerg waits with and without supply room. Book priorities and resource reservations can still prevent an order.",
@@ -237,6 +359,10 @@ def markdown(pairs):
             else:
                 cells.append(mean_time(group, key))
         lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "The last column gives the first differing observation and purchase receipt in game loops through the earlier finish. A dash means no difference. Older logs may lack receipts.",
+    ]
     for label, group in groups:
         if not group:
             continue
@@ -244,17 +370,23 @@ def markdown(pairs):
             "",
             f"## {label}",
             "",
-            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | First capped interval |",
-            "| --- | ---: | ---: | ---: | ---: | --- | --- |",
+            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | First capped interval | Observation / receipt |",
+            "| --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
         ]
         for pair in group:
             old, new = pair["baseline"], pair["candidate"]
+            diff = pair.get("difference")
+            change = (
+                " / ".join(str(t) if t is not None else "-" for t in diff)
+                if diff
+                else "n/a"
+            )
             lines.append(
                 f"| {pair['id']} | {paired_time(old['capped'], new['capped'])} | "
                 f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} | "
                 f"{paired_time(old['cap_ready_loops'], new['cap_ready_loops'])} | "
                 f"{old['spawn']} → {new['spawn']} | "
-                f"{capped_interval(old['first_capped'])} → {capped_interval(new['first_capped'])} |"
+                f"{capped_interval(old['first_capped'])} → {capped_interval(new['first_capped'])} | {change} |"
             )
     return "\n".join(lines)
 

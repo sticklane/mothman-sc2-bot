@@ -107,14 +107,27 @@ decisions. Historical Racket experiments are outside the active queue.
    repeats it spent 19.9 more seconds capped but maxed 10.2 seconds
    earlier. Only three repeats matched the starting base.
 
-   Next trace the 40 to 59 supply window, now the largest contributor
-   at 16.1 seconds per game. Track the expansion purchase, builder
-   travel, worker starts and first support unit together. Keep the
-   strict gate and separately measure gross funded slots. The first
-   15/15 can coexist with uninterrupted Probe starts. Avoid shifting
-   the delay to an earlier worker. Replacing expansion savings with a
-   production round delayed 200 by nine seconds in 12 drills. See
-   `orders-2156/report.md`, `first.md`, `bands.md` and `plan/changes.md`.
+   **Spending at 40 to 59 supply.** In 12 standard T and P drills,
+   builder travel alone could not explain the 46 and 54 blocks. Holding
+   other purchases and mining fixed, deferring one Zealot or two Marines
+   freed enough money for both providers. The live tests invalidated the
+   assumption that those other purchases stay fixed. Keep the common Rust
+   escrow calculation. Reject the nine purchase reorderings. See
+   `priority-2217/report.md` and `orders-2156/window/budget.md`.
+
+   Saving for expansion by the first support site's completion cut cap
+   time by 12.1 seconds but delayed 40 workers by 13.7 seconds and 200
+   by 8.9 seconds. Replacing a round of discretionary units cut cap time
+   by 23.6 seconds but worsened estimated net trade in seven of eight
+   active pairs. Starts varied in the unchallenged drills. Use
+   `maxout_compare.py` to check the same starting positions separately.
+   Track actual worker counts and accepted expansion and army orders.
+   The next expansion depends on staffing. Use observed worker orders
+   and producer release times to estimate eligibility. Track the first
+   conflicting purchase through repayment and first contact. Keep the
+   strict gate. A first 15/15 can coexist with uninterrupted Probe
+   starts, so separately check that worker cadence. See
+   `orders-2156/first.md`.
 
    Reject borrowing against future income. It helped quiet drills but
    cost 49 supply and 38 workers in total over twelve nine-minute pairs.

@@ -248,12 +248,6 @@ impl WorkerProduction {
             })
             .map(|p| p.slot)
             .collect();
-        let protected = plan.keep_available;
-        let spendable = Resources {
-            minerals: bank.minerals.saturating_sub(protected.minerals),
-            gas: bank.gas.saturating_sub(protected.gas),
-            supply_halves: bank.supply_halves.saturating_sub(protected.supply_halves),
-        };
         let request = Purchase {
             price: self.price,
             count: deficit,
@@ -273,20 +267,20 @@ impl WorkerProduction {
                     return None;
                 }
                 let affordable = ledger
-                    .select(
+                    .preview_after(
                         Purchase {
                             count: u32::MAX,
                             ..request
                         },
-                        spendable,
+                        plan.keep_available,
                     )
                     .len();
                 quota.min((affordable as f64 * worker_fraction.clamp(0.0, 1.0)).floor() as u32)
             }
         };
-        let count = spendable.affordable_count(self.price, deficit.min(max_batch));
+        let count = deficit.min(max_batch);
         ledger
-            .reserve(Purchase { count, ..request })
+            .reserve_after(Purchase { count, ..request }, plan.keep_available)
             .map(|reservation| WorkerReservation {
                 reservation,
                 race: self.race,

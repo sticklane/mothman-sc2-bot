@@ -20,6 +20,21 @@ A proof about the order history cannot say when to stop covering a retreat.
 Keep observations of actual movement, shots and survival separate from
 controller bookkeeping.
 
+## Saving for upcoming purchases
+
+From `tools/verification`, run `lean Escrow.lean`. For each resource,
+[Escrow.lean](Escrow.lean) proves the minimum balance to hold now is the
+largest shortfall across the ordered deadlines. Both spending and income
+are cumulative. Later income cannot cover an earlier bill. The proof also
+covers a bank already below the hold. An order using none of that resource
+can proceed without increasing the shortfall.
+
+[Rust tests](../../crates/mothman/tests/economy.rs) compare the calculation
+to direct payment at two deadlines over 20,250 small cases. The planner
+supplies the order, income estimates and deadlines. The proof uses natural
+numbers and assumes those inputs are correct. Producer availability, SC2
+receipts and how well the bot chooses its goals are separate checks.
+
 ## Forecasting supply for shared production
 
 From `tools/verification`, run `lean Supply.lean`. The proof covers the

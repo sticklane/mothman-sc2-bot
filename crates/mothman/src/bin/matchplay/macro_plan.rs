@@ -241,8 +241,12 @@ impl Frame {
     // A free town hall can train workers for the planned geyser while the
     // first producer builds. Keep gas on schedule so it cannot displace
     // basic defenders. A consumed Drone or shared Larva needs a separate budget.
-    fn gas_worker_target(&self, world: &World, data: &UnitData, bank: Resources) -> Option<u32> {
-        use mothman::local::horizon::can_spend_ahead;
+    fn gas_worker_target(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+    ) -> Option<(u32, Resources)> {
         let (base, gas) = (self.natural.as_ref()?, self.gas.as_ref()?);
         let staff = self.workers.workers_including_orders();
         let target = self.workers_wanted + GasProduction::WORKERS_PER_SITE;
@@ -284,24 +288,15 @@ impl Frame {
             return None;
         }
         let defender = self.combat.price();
-        let keep = base.price().minerals + defender.minerals;
         let income =
             (income::observe(world, self.race).minerals * f64::from(remaining) / 22.4) as u32;
-        let worker = self.workers.price();
+        let escrow = Escrow::default()
+            .then(defender, income, 0)
+            .then(gas.price(), income, 0)
+            .then(base.price(), income, 0);
         (remaining >= data.units.get(&self.race.worker_type())?.build_loops
-            && can_spend_ahead(
-                bank.supply_halves,
-                0,
-                defender.supply_halves,
-                worker.supply_halves,
-            )
-            && can_spend_ahead(
-                bank.minerals,
-                income,
-                keep + gas.price().minerals,
-                worker.minerals,
-            ))
-        .then_some(target)
+            && escrow.permits(bank, self.workers.price()))
+        .then_some((target, escrow.required()))
     }
 
     pub(super) fn first_gas_status(
@@ -679,8 +674,9 @@ impl Frame {
             // cycle. Give a safe expansion until that boundary to cover
             // it. Urgent purchases still use the observed room above.
             if free <= lead
-                && bank.minerals
-                    >= reserve + self.supply.price().minerals + self.workers.price().minerals
+                && Escrow::minerals(reserve)
+                    .then(self.workers.price(), 0, 0)
+                    .permits(bank, self.supply.price())
                 && !covers_shortfall(
                     world,
                     data,
@@ -707,7 +703,9 @@ impl Frame {
             _ => base.price().minerals,
         };
         if self.rush.is_some()
-            || bank.minerals < reserve + self.supply.price().minerals + self.combat.price().minerals
+            || !Escrow::minerals(reserve)
+                .then(self.combat.price(), 0, 0)
+                .permits(bank, self.supply.price())
         {
             return urgent;
         }
@@ -820,7 +818,7 @@ impl Frame {
             && self
                 .natural
                 .as_ref()
-                .is_some_and(|site| bank.minerals >= price.minerals + site.price().minerals)
+                .is_some_and(|site| Escrow::minerals(site.price().minerals).permits(bank, price))
     }
 
     pub fn reserve<'a>(
@@ -1205,9 +1203,9 @@ impl Frame {
         {
             return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
         }
-        let target = self
+        let (target, opening_hold) = self
             .gas_worker_target(world, data, bank)
-            .unwrap_or(self.workers_wanted);
+            .unwrap_or((self.workers_wanted, Resources::default()));
         let workers_due = self.workers.workers_including_orders() < target
             && self.workers.open_slots().next().is_some();
         // Only the final choice between a replacement Drone and a pair
@@ -1221,18 +1219,15 @@ impl Frame {
         // Protect the partner only until its order is accepted. When both
         // purchases fit, keep ordinary worker priority. Save no minerals
         // during a tech, gas, supply or production capacity shortage.
-        let hold_worker = self.pair_budget
-            && can_train_pair
-            && self.advanced.as_ref().is_some_and(|army| {
-                let price = army.price();
-                bank.minerals < price.minerals.saturating_add(self.workers.price().minerals)
-                    || bank.supply_halves
-                        < price
-                            .supply_halves
-                            .saturating_add(self.workers.price().supply_halves)
-            });
+        // The opening hold requires zero finished sites. The pair
+        // requires two, so they never compete for the same income.
+        let partner = self
+            .advanced
+            .as_ref()
+            .filter(|_| self.pair_budget && can_train_pair)
+            .map(CombatProduction::price);
         if workers_due
-            && !hold_worker
+            && partner.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
             && ((self.rush.is_none() && self.combat.completed_units() > 0)
                 || !self.combat.prerequisites_ready()
@@ -1247,7 +1242,7 @@ impl Frame {
                         priority: WorkerPriority::AtMost(1),
                         home_under_attack: false,
                         below_army_safety_floor: false,
-                        keep_available: Resources::default(),
+                        keep_available: partner.unwrap_or(opening_hold),
                         preserve_bare_command_centers: false,
                     },
                 )
@@ -1280,10 +1275,14 @@ impl Frame {
                 return Ok(step.reserve(ledger));
             }
         }
+        ledger.protect(Resources {
+            gas: floor,
+            ..Resources::default()
+        });
         if let Some(army) = &self.advanced
             && prefer_advanced(
                 army.open_slots().next().is_some(),
-                bank.gas.saturating_sub(floor),
+                ledger.available().gas,
                 army.price().gas,
                 bank.supply_halves,
                 army.price().supply_halves,
@@ -1291,8 +1290,10 @@ impl Frame {
         {
             return Ok(army.reserve_idle(ledger).map(PurchasePlan::Army));
         }
-        if build_natural == super::natural::Action::DeferBasic {
-            return Ok(None);
+        if build_natural == super::natural::Action::DeferBasic
+            && let Some(site) = &self.natural
+        {
+            ledger.protect(site.price());
         }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }
