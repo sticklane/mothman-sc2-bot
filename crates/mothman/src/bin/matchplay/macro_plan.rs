@@ -691,9 +691,9 @@ impl Frame {
             .then(self.combat.price(), 0, 0)
             .then(base.price(), income as u32, 0);
         hold.permits(bank, self.supply.price()).then(|| {
-            // Budget a second worker round only when army production can
-            // also repeat before delivery and mining covers the next base.
-            let repeat = funded
+            // Only budget a second worker round once the expansion
+            // is underway. Until then it competes with the base and gas.
+            let repeat = base.observed_pending()
                 && !self
                     .support
                     .iter()

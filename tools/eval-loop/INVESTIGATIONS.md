@@ -418,11 +418,15 @@ decisions. Historical Racket experiments are outside the active queue.
    the expansion number separately from its site.
 
    Later, a busy hall can start two workers during construction.
-   Count the second only when the paid order releases in time, there
-   is a staffing gap, basic production can also repeat, a worker cycle
-   of income covers the next base and no open support line has its gas.
-   Keep the existing escrow for workers, a defender and the base.
-   Across 33 matched Terran starts, 20 advanced a Depot. At that
+   **Wait for an expansion order or foundation before adding this
+   second round to the supply buffer.** Keep the existing escrow for
+   workers, a defender and the base. Count the second start only
+   when the paid order releases in time, there is a staffing gap,
+   basic production can also repeat, a worker cycle of income covers
+   the base and no open support line has its gas.
+
+   The earlier trial in `joint-0546/ready` also advanced supply before
+   expansion. Across 33 matched Terran starts, 20 advanced a Depot. At that
    delivery, all 14 blocks shrank and seven disappeared. Mean time
    capped there fell from 2.74 to 0.87 seconds across the 20. Worker
    starts in the next 480 loops were identical in every pair.
@@ -435,6 +439,24 @@ decisions. Historical Racket experiments are outside the active queue.
    losses under contact before advancing another purchase. See
    `joint-0546/ready/effects.txt` and the `next_provider` field of the
    paired [expansion review](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+
+   In the 24 six-minute checks for that trial, three standard Terran
+   trades fell by a combined 675 estimated resources. Two runs lost
+   a Refinery order. Projecting a second worker round against the
+   same mining income failed to keep every order. Even requiring
+   enough cash to cover both the base and the Depot moved a purchase
+   just ahead of the Refinery in the Protoss matchup. Waiting for the
+   observed expansion restored all four affected command streams,
+   including Random as Terran. See `joint-0546/paid/six.log`.
+
+   In `joint-0546/paid`, only two of 33 seeded Terran comparisons
+   changed. At Torches against Terran the wait at 117 fell from 76 to
+   40 loops. At Pylon against Zerg the Depot started 416 loops sooner
+   with the next three Marines, two SCVs and Tank still on time.
+   Those runs reached 200 four and 248 loops earlier respectively.
+   At eight minutes the replays showed one and two fewer completed
+   SCVs, with no worker deaths. Compare births as well as orders.
+   The additional nine starts had no command changes.
 
    **Earlier evidence.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch

@@ -464,6 +464,9 @@ fn busy_halls_count_a_second_start_only_when_it_fits_the_funded_burst() {
         f.workers_wanted = target;
         f.supply_goal(w, d, bank(cash, 18), 4, action)
     };
+    // The next expansion has priority until it starts.
+    assert_eq!(goal(&world, &data, 500, 50, Action::Wait), 0);
+    world.allies.insert(98, unit(98, 18, 0.1));
     // Nine free plus eight incoming. Four Marines, six SCVs and the
     // eight-slot buffer require one more Depot after the current one.
     assert_eq!(goal(&world, &data, 300, 50, Action::Wait), 2);
