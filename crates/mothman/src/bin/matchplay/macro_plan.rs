@@ -668,31 +668,26 @@ impl Frame {
         base: &ProductionBuilding,
     ) -> Option<u32> {
         let halls = base.completed_count();
-        // A staffed line can still need several rounds of workers.
-        // Overlap an existing delivery only when every lane is busy.
-        let replenishing = self.supply.started_count() > 0
-            && self.combat.open_slots().next().is_none()
-            && self.workers.open_slots().next().is_none()
-            && self
-                .workers_wanted
-                .saturating_sub(self.workers.workers_including_orders())
-                > halls;
-        if !replenishing
-            && !base.observed_pending()
-            && self.workers.workers_including_orders()
-                >= super::natural::expansion_staff(self.workers_wanted)
-        {
-            return None;
-        }
         let cycle = data.units.get(&self.race.worker_type())?.build_loops;
         let income =
             income::observe(world, self.race).minerals * f64::from(cycle.min(horizon)) / 22.4;
-        // Before using spare cash, give open worker slots and the jobs at
-        // a new base their turn. Mining alone can still fund the buffer.
-        if income < f64::from(base.price().minerals)
-            && (base.observed_pending() || self.workers.open_slots().next().is_some())
-        {
+        let funded = income >= f64::from(base.price().minerals);
+        let idle = self.workers.open_slots().next().is_some();
+        if !funded && (base.observed_pending() || idle) {
             return None;
+        }
+        // Once staffed, reserve for the next base unless every line is
+        // busy. Cover another round if mining can fund the base or
+        // workers alone still need several rounds behind a delivery.
+        let workers = self.workers.workers_including_orders();
+        if !base.observed_pending()
+            && workers >= super::natural::expansion_staff(self.workers_wanted)
+        {
+            let replenishing = self.supply.started_count() > 0
+                && self.workers_wanted.saturating_sub(workers) > halls;
+            if idle || self.combat.open_slots().next().is_some() || !(funded || replenishing) {
+                return None;
+            }
         }
         let hold = Escrow::minerals(halls * self.workers.price().minerals)
             .then(self.combat.price(), 0, 0)

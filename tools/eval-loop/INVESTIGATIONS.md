@@ -326,6 +326,35 @@ decisions. Historical Racket experiments are outside the active queue.
    for coverage. All 36 multiplayer pairs in the last comparison had
    different recorded lobby seeds, even when their starts matched.
 
+   **Dec 26 income check.** The first provider still follows the build
+   order. In six standard Zerg openings, the Overlord started at the
+   first observed 100 minerals. The second Drone filled 14/14 before
+   delivery. In the pro sample 74 of 76 Zerg sides touched the cap in
+   the first 40 seconds. Keep counting this interval and check Drone,
+   natural and first defender timing alongside it.
+
+   In 36 unchallenged runs with the live policy, 75 of 150 priced
+   deadlines had cash for earlier supply. Only 41 could pay every
+   intervening order and hold. A flat income forecast approved two more
+   that ran short. Check the orders an earlier delivery enables. In
+   the LeyLines TvP replay, both sides mined 1,675 minerals between
+   loops 4576 and 6100. Four additional Marine orders spent 200 of
+   those minerals before the third Command Center could start.
+   See `income-0351/report.md` and the income windows in
+   [the max-out drill](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+
+   Once the next expansion has enough workers, allow a buffer if the
+   worker and army lines are busy and projected mining covers the full
+   base within one worker cycle. Keep the existing worker and defender
+   holds and the priority of an approved base. In 18 seeded contested
+   comparisons, seven changed orders before any observed state change.
+   Six reached 200 earlier. Across those seven, later capped time fell
+   12.35 seconds on average and first 200 came 2.60 seconds earlier.
+   The other eleven kept the same orders. In twelve pressure pairs
+   the candidate gained 15 supply in total at six minutes and 16 at
+   eight. Estimated army trades fell by 675 in total. Watch the
+   reinforcement timing in the two losing Terran exchanges.
+
    **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

@@ -12,7 +12,7 @@ from pathlib import Path
 from maxout import LOOPS_PER_MINUTE, cases
 from maxout_compare import command_changed, production_tempo, start_position
 from maxout_duel import CAPS, POLICY_FLAGS
-from maxout_review import first_supply, production_readiness
+from maxout_review import first_supply, harvest_windows, production_readiness
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
 
@@ -222,6 +222,11 @@ def compare(left, right, *, matching_start):
             "baseline": purchase_window(left, start, stop),
             "candidate": purchase_window(right, start, stop),
         }
+        if left.get("through_contact") and right.get("through_contact"):
+            followup["harvest"] = {
+                "baseline": harvest_windows(left, start, cutoff=stop),
+                "candidate": harvest_windows(right, start, cutoff=stop),
+            }
     # Published observations are macro summaries, not complete simulation state.
     evidence = bool(
         command

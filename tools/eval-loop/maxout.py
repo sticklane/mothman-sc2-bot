@@ -10,7 +10,12 @@ import maxout_duel
 from clips import _streams
 from maxout_books import compare
 from maxout_review import (
-    CAP_PHASES, analyze, first_supply, last_larva, later_supply, production_readiness,
+    CAP_PHASES,
+    analyze,
+    first_supply,
+    last_larva,
+    later_supply,
+    production_readiness,
 )
 from native_opening import sha256
 
@@ -353,29 +358,51 @@ def markdown(rows):
                 "",
                 "## Could supply have started sooner?",
                 "",
-                f"Of {len(spans)} later blocks, {len(priced)} had an identifiable "
-                f"provider cost and deadline. {cash} had enough cash at the deadline. "
-                f"{funded} could still pay every recorded order and hold. "
-                f"Delaying one extra production building would raise that count "
-                f"to {funded + swaps}. These windows can overlap. Verify "
-                "builder availability and displaced training orders in paired drills.",
+                (
+                    f"Of {len(spans)} later blocks, {len(priced)} had an identifiable "
+                    f"provider cost and deadline. {cash} had enough cash at the deadline. "
+                    f"{funded} could still pay every recorded order and hold. "
+                    f"Delaying one extra production building would raise that count "
+                    f"to {funded + swaps}. These windows can overlap. Verify "
+                    "builder availability and displaced training orders in paired drills."
+                ),
             ]
+            measured = [s for s in priced if "forecast_margin" in s]
+            if measured:
+                optimistic = sum(
+                    s["forecast_margin"] >= 0 > s["funding"]["margin"] for s in measured
+                )
+                cautious = sum(
+                    s["forecast_margin"] < 0 <= s["funding"]["margin"] for s in measured
+                )
+                lines += [
+                    "",
+                    (
+                        f"Across {len(measured)} deadlines, projecting income at the starting "
+                        f"rate would approve {optimistic} purchases that ran short and reject "
+                        f"{cautious} that the recorded cash flow covered. This comparison "
+                        "keeps later purchases and holds fixed until the original order. "
+                        "An earlier delivery can also enable new spending."
+                    ),
+                ]
         lines += [
             "",
             "## Longest supply block after the opening",
             "",
-            "Times are game loops. The replay identifies the structure or Overlord that "
-            "lifted the cap. The estimated deadline moves its accepted order earlier by "
-            "the length of the block, holding demand and delivery time fixed. The bank "
-            "shows gross minerals at that deadline. A drop in used supply can also "
-            "end a block without a delivery. Missing or ambiguous evidence and "
-            "Overlord foundations are shown as a dash. Margin is the lowest "
-            "mineral balance after moving the provider to its deadline, paying "
-            "accepted orders and retaining recorded holds. Defer site gives the "
-            "order tick of an extra Barracks or Gateway that could cover a "
-            "shortfall by waiting until the original provider order. These "
-            "estimates hold mining and travel fixed. See later_supply in "
-            "matrix.json for every interval.",
+            (
+                "Times are game loops. The replay identifies the structure or Overlord that "
+                "lifted the cap. The estimated deadline moves its accepted order earlier by "
+                "the length of the block, holding demand and delivery time fixed. The bank "
+                "shows gross minerals at that deadline. A drop in used supply can also "
+                "end a block without a delivery. Missing or ambiguous evidence and "
+                "Overlord foundations are shown as a dash. Margin is the lowest "
+                "mineral balance after moving the provider to its deadline, paying "
+                "accepted orders and retaining recorded holds. Defer site gives the "
+                "order tick of an extra Barracks or Gateway that could cover a "
+                "shortfall by waiting until the original provider order. These "
+                "estimates hold mining and travel fixed. See later_supply in "
+                "matrix.json for every interval."
+            ),
             "",
             "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank | Margin | Defer site |",
             "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",

@@ -9,7 +9,7 @@ They cannot determine affordability, policy intent, or preventability.
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from itertools import pairwise
-from math import hypot
+from math import ceil, hypot, isfinite
 
 STEP = 4
 MEANINGFUL_LOOPS = 112
@@ -192,6 +192,59 @@ def _mineral_ledger(host, frames):
     return ledger
 
 
+def harvest_windows(host, start, *, cutoff=None):
+    """Compare the starting income rate to SC2's counters through two worker cycles."""
+    trace = host.get("harvest")
+    if trace is None or trace["worker_loops"] is None:
+        return None
+    cycle = trace["worker_loops"]
+    samples = trace["samples"]
+    if (start < 0 or start % STEP or start > host["end_tick"]
+            or len(samples) != host["end_tick"] // STEP + 1
+            or not isfinite(cycle) or cycle <= 0):
+        raise ValueError("invalid harvest window")
+    index = start // STEP
+    tick, workers, mules, minerals, gas, _, _ = samples[index]
+    if tick != start or any(not isfinite(v) or v < 0 for v in (minerals, gas)):
+        raise ValueError("invalid harvest estimate")
+
+    windows = []
+    for cycles in (1, 2):
+        steps = ceil(cycle * cycles / STEP)
+        if (index + steps >= len(samples)
+                or (cutoff is not None and start + STEP * steps > cutoff)):
+            break
+        rows = samples[index:index + steps + 1]
+        if any(row[0] != start + i * STEP for i, row in enumerate(rows)):
+            raise ValueError("missing harvest observation")
+        result = {"cycles": cycles, "end_tick": rows[-1][0]}
+        for label, rate, column in (("minerals", minerals, 5), ("gas", gas, 6)):
+            values = [row[column] for row in rows]
+            # Missing counters and resets cannot establish gross receipts.
+            known = (all(v is not None and isfinite(v) and v >= 0 for v in values)
+                     and all(b >= a for a, b in pairwise(values)))
+            result[label] = {
+                "forecast": int(rate * (rows[-1][0] - start) / 22.4),
+                "collected": values[-1] - values[0] if known else None,
+            }
+        windows.append(result)
+    return {"tick": start, "mineral_workers": workers, "mules": mules, "windows": windows}
+
+
+def forecast_margin(host, ledger, span):
+    """Replay the same debits and temporary holds with flat projected income."""
+    start, stop = span["deadline"], span["order"]
+    rate = host["harvest"]["samples"][start // STEP][3]
+    cash = span["bank"] - span["funding"]["cost"]
+    margin = cash
+    for tick in range(start, stop, STEP):
+        spent, available = ledger[tick]
+        hold = host["checkpoints"][tick // STEP]["minerals"] - spent - available
+        cash -= spent
+        margin = min(margin, cash + int(rate * (tick - start) / 22.4) - hold)
+    return margin
+
+
 def _funding(span, frames, ledger, orders):
     """Advance one provider, keeping observed income, other orders and holds fixed."""
     start, stop = span["deadline"], span["order"]
@@ -257,10 +310,14 @@ def later_supply(host, events):
         span["deadline"] = deadline
         if deadline >= 0 and deadline % STEP == 0:
             span["bank"] = frames[deadline // STEP]["minerals"]
+            if (harvest := harvest_windows(host, deadline)) is not None:
+                span["harvest"] = harvest
             if ledger is not None and source == SUPPLY[host["race"]][3].decode():
                 funding = _funding(span, frames, ledger, orders)
                 if funding is not None:
                     span["funding"] = funding
+                    if "harvest" in span:
+                        span["forecast_margin"] = forecast_margin(host, ledger, span)
     return spans
 
 

@@ -1,6 +1,14 @@
 import unittest
 
-from maxout_review import analyze, first_supply, last_larva, later_supply, production_readiness
+from maxout_review import (
+    analyze,
+    first_supply,
+    forecast_margin,
+    harvest_windows,
+    last_larva,
+    later_supply,
+    production_readiness,
+)
 
 
 def host(*overrides):
@@ -38,11 +46,56 @@ class LaterSupplyTest(unittest.TestCase):
             {"tick": 8, "ability": 319, "result": 1, "target": [3, 7]},
             {"tick": 12, "ability": 319, "result": 1, "target": [2, 3]},
         ])
-        self.start = dict(
-            _event="SUnitInitEvent", _gameloop=15, m_unitTagIndex=9, m_unitTagRecycle=7,
-            m_controlPlayerId=2, m_unitTypeName=b"SupplyDepot", m_x=2, m_y=3,
-        )
-        self.done = dict(_event="SUnitDoneEvent", _gameloop=19, m_unitTagIndex=9, m_unitTagRecycle=7)
+        self.start = {
+            "_event": "SUnitInitEvent", "_gameloop": 15, "m_unitTagIndex": 9, "m_unitTagRecycle": 7,
+            "m_controlPlayerId": 2, "m_unitTypeName": b"SupplyDepot", "m_x": 2, "m_y": 3,
+        }
+        self.done = {"_event": "SUnitDoneEvent", "_gameloop": 19, "m_unitTagIndex": 9, "m_unitTagRecycle": 7}
+
+    def test_forecast_at_dispatch_uses_starting_rate_and_actual_collections(self):
+        self.game["harvest"] = {
+            "worker_loops": 8,
+            "samples": [
+                [tick, 16, 1, 28.0 if tick == 4 else 1.0, 3.0, 90 + tick, 12]
+                for tick in range(0, 21, 4)
+            ],
+        }
+        row, = later_supply(self.game, [self.start, self.done])
+        harvest = row["harvest"]
+        self.assertEqual(harvest["tick"], row["deadline"])
+        self.assertEqual(harvest["mineral_workers"], 16)
+        self.assertEqual(harvest["mules"], 1)
+        first, second = harvest["windows"]
+        self.assertEqual(first["minerals"], {"forecast": 10, "collected": 8})
+        self.assertEqual(second["minerals"], {"forecast": 20, "collected": 16})
+        self.assertEqual(second["gas"], {"forecast": 2, "collected": 0})
+        self.assertEqual(len(harvest_windows(self.game, 8)["windows"]), 1)
+        self.assertEqual(harvest_windows(self.game, 20)["windows"], [])
+
+    def test_missing_and_reset_scores_do_not_establish_income(self):
+        self.assertIsNone(harvest_windows(self.game, 4))
+        rows = [[t, 1, 0, 1.0, 0.0, 20 + t, 0] for t in range(0, 21, 4)]
+        self.game["harvest"] = {"worker_loops": 8, "samples": rows}
+        for missing in (None, 0, float("nan")):
+            rows[2][5] = missing
+            first, second = harvest_windows(self.game, 4)["windows"]
+            self.assertIsNone(first["minerals"]["collected"])
+            self.assertIsNone(second["minerals"]["collected"])
+            self.assertEqual(first["gas"]["collected"], 0)
+        rows[2][0] += 4
+        with self.assertRaisesRegex(ValueError, "missing harvest"):
+            harvest_windows(self.game, 4)
+
+    def test_projected_margin_checks_each_bill_and_releases_temporary_holds(self):
+        game = host(*[{"minerals": 150}] * 4)
+        game["harvest"] = {"samples": [[0, 20, 1, 28.0]]}
+        span = {"deadline": 0, "order": 12, "bank": 150, "funding": {"cost": 100}}
+        # Income brings five minerals per step. A hold at loop zero
+        # expires before the first debit. Later income cannot rescue it.
+        ledger = {0: (0, 100), 4: (55, 95), 8: (5, 145)}
+        self.assertEqual(forecast_margin(game, ledger, span), 0)
+        ledger[4] = (55, 90)
+        self.assertEqual(forecast_margin(game, ledger, span), -5)
 
     def test_reconstructs_only_later_receipts_by_site_and_unit_lifetime(self):
         other = self.done | {"m_unitTagRecycle": 6}
@@ -114,10 +167,10 @@ class LaterSupplyTest(unittest.TestCase):
             {"tick": t, "ability": 1344, "result": 1, "actors": [(1 << 32) + (8 << 18) + r]}
             for t, r in [(4, 3), (8, 4)]
         ])
-        born = self.start | dict(
-            _event="SUnitBornEvent", _gameloop=18, m_unitTypeName=b"Overlord",
-            m_creatorUnitTagIndex=8, m_creatorUnitTagRecycle=4,
-        )
+        born = self.start | {
+            "_event": "SUnitBornEvent", "_gameloop": 18, "m_unitTypeName": b"Overlord",
+            "m_creatorUnitTagIndex": 8, "m_creatorUnitTagRecycle": 4,
+        }
         row, = later_supply(self.game, [born])
         self.assertEqual((row["order"], row["foundation"], row["deadline"]), (8, None, 0))
 

@@ -281,6 +281,21 @@ had exactly half a supply point free. An older trace may lack that field.
 The report counts those intervals as unknown. The zero-block check still
 uses the observed cap below 200 and requires finishing at 200/200.
 
+Read `later_supply[].harvest` in the matrix for the starting worker
+assignments and active MULEs at an estimated dispatch deadline. Each
+window projects the observed mineral and gas rates through one or two
+worker cycles, rounded up to the observation grid. Actual collections
+come from SC2's cumulative score counters. Missing or decreasing counters
+leave that resource unknown. Incomplete windows are omitted.
+
+Compare `forecast_margin` with `funding.margin` at the same deadline.
+Both move the provider debit forward and keep every intervening order
+and temporary hold. The forecast uses the initial rate. The recorded
+balance includes refunds and other adjustments. A negative margin
+means at least one bill came due too soon. A positive balance still
+requires a free builder, a reachable placement and a paired drill to
+check any newly enabled spending.
+
 ### Reproduce the first changed opening order
 
 Use two frozen builds with the pre-contact diagnostic and one set of
@@ -328,6 +343,10 @@ the unchanged binary twice and require the same replay starting base,
 recorded state and commands through the decision. Use the first changed
 command and its following checkpoints to track the outcome. Use the idle
 opponent matrix for the unchallenged zero-block check.
+
+In this mode, `purchase_window.harvest` compares projected and measured
+income from the first changed purchase through each complete worker
+cycle inside the shared window. Older builds may lack these counters.
 
 In these contested runs, `outcomes` follows each side to its own finish.
 Check the first provider order and delivery, then the time at each cap.

@@ -385,6 +385,7 @@ pub fn play(
     let mut checkpoints = vec![];
     let mut purchases = vec![];
     let mut mineral_ledger = Vec::new();
+    let mut harvest = Vec::new();
     let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
@@ -674,6 +675,22 @@ pub fn play(
             }
         }
         if maxout {
+            // Keep estimates separate from checkpoints so diagnostics alone
+            // cannot change where two runs first diverge.
+            let rate = mothman::local::income::observe(&world, race);
+            let score = world
+                .score
+                .as_ref()
+                .filter(|s| s.player_id == Some(game.player_id()));
+            harvest.push((
+                world.tick,
+                rate.mineral_workers,
+                rate.active_mules,
+                rate.minerals,
+                rate.gas,
+                score.and_then(|s| s.collected_minerals),
+                score.and_then(|s| s.collected_vespene),
+            ));
             let mut halls = 0;
             let mut idle_halls = 0;
             let mut larva = 0;
@@ -1244,6 +1261,10 @@ pub fn play(
         report["maxout"] = json!(true);
         report["purchases"] = purchases.into();
         report["mineral_ledger"] = json!(mineral_ledger);
+        report["harvest"] = json!({
+            "worker_loops": data.units.get(&race.worker_type()).map(|unit| unit.build_loops),
+            "samples": harvest,
+        });
         report["deferred"] = deferred.into();
     }
     if let Some(state) = rush {

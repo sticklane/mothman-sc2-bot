@@ -339,13 +339,26 @@ fn independent_buffer_protects_workers_defense_and_the_expansion() {
     });
     let mut staffed = observed(&world, &data);
     staffed.workers_wanted = 48;
+    // Give idle producers their turn even at full income.
     assert_eq!(goal(&staffed, &world, 300, Action::Wait), 0);
-    for tag in [5, 6] {
+    for (tag, ability) in [(5, 524), (6, 524), (2, 560), (3, 560), (4, 560)] {
         world.allies.get_mut(&tag).unwrap().orders.push(Order {
-            ability: 524,
+            ability,
             ..Default::default()
         });
     }
+    let mut staffed = observed(&world, &data);
+    staffed.workers_wanted = 48;
+    // When every line is busy, retain the cash floor and priority of
+    // an approved base even if one worker cycle covers the full base.
+    assert_eq!(goal(&staffed, &world, 299, Action::Wait), 0);
+    assert_eq!(goal(&staffed, &world, 300, Action::Wait), 1);
+    assert_eq!(goal(&staffed, &world, 300, Action::Build), 0);
+    // At 36 mineral workers this cycle earns 397, at 37 it earns 408.
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 10;
+    assert_eq!(goal(&staffed, &world, 300, Action::Wait), 0);
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 11;
+    assert_eq!(goal(&staffed, &world, 300, Action::Wait), 1);
     world.allies.get_mut(&6).unwrap().assigned_harvesters = 0;
     let mut busy = observed(&world, &data);
     busy.workers_wanted = 51;
@@ -397,6 +410,12 @@ fn busy_lines_can_fund_a_second_provider_before_the_base_is_approved() {
     assert_eq!(goal(&world, 30, 363, Action::Wait), 0);
     assert_eq!(goal(&world, 34, 400, Action::Build), 0);
     world.allies.get_mut(&2).unwrap().orders.clear();
+    assert_eq!(goal(&world, 34, 363, Action::Wait), 0);
+    // Even an entire base of projected income cannot make the idle
+    // Barracks consume more supply before the first delivery.
+    for tag in [1, 5] {
+        world.allies.get_mut(&tag).unwrap().assigned_harvesters = 19;
+    }
     assert_eq!(goal(&world, 34, 363, Action::Wait), 0);
 }
 

@@ -299,6 +299,21 @@ class PrefixTests(TestCase):
         self.assertEqual(report["first_contacts"], {"baseline": 8, "candidate": 8})
         self.assertEqual(report["first_command_difference"]["tick"], 12)
 
+    def test_income_window_stops_at_the_other_builds_finish(self):
+        left, right = host(12), host(16)
+        left["through_contact"] = right["through_contact"] = True
+        right["unit_commands"] = right["purchases"] = [receipt(0), receipt(4, 881)]
+        right["harvest"] = {
+            "worker_loops": 5,
+            "samples": [[t, 12, 0, 10, 0, 10 + t, 0] for t in range(0, 17, 4)],
+        }
+        report = compare(left, right, matching_start=True)
+        sample = report["purchase_window"]["harvest"]
+        self.assertIsNone(sample["baseline"])
+        first, = sample["candidate"]["windows"]
+        self.assertEqual(first["end_tick"], 12)
+        self.assertEqual(first["minerals"]["collected"], 8)
+
     def test_continued_verification_requires_mode_and_matching_contact(self):
         report = host() | {"through_contact": True}
         verify(report, CASE, 789, 16, through_contact=True)
