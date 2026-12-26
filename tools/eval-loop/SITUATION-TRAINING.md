@@ -195,6 +195,37 @@ Gateway cannot spend 187/188 supply on a Zealot. Inspect the raw bank,
 pending supply, available production and the next accepted order. The
 one-slot timer excludes 199/200 and cannot prove a purchase was due.
 
+### Reproduce the first changed opening order
+
+Use two frozen builds with the pre-contact diagnostic and one set of
+release policies. Build each binary with the maxout command above.
+Keep the output under the arena and use an empty destination.
+
+```sh
+python3 -B tools/eval-loop/maxout_prefix.py "$baseline/maxout" "$candidate/maxout" \
+  "$ladder" "$arena/maps/AcropolisAIE.SC2Map" "$out/first-TvP" \
+  --case T-v-P --seed 789 --limit 7200
+```
+
+The difficulty-1 computer uses a single client. Both openings stop before
+any order on the first observation of an enemy. Read `comparison.json`
+at the earlier cutoff. It compares replay starting bases, four-loop
+checkpoints, the first different unit command including movement, and
+the first different purchase receipt. A null command means that side
+issued no corresponding order on that tick. The first four accepted
+worker orders expose delays that can make time at cap look better.
+Check each receipt's result and follow the builder to the foundation.
+Matching checkpoints only cover the recorded fields.
+
+The opening sets the first provider at 14 for standard Terran and
+Protoss and 13 for standard Zerg. Rush and Pool orders use their own
+triggers. A worker can move ahead while funding catches up. Movement
+uses the action budget. Construction still needs a free worker, a valid
+placement and the full cost in the ledger. Once starting capacity rises,
+the production forecast takes over. Verify the full unchallenged run and
+active opponents separately. A pre-contact result cannot pass the
+200/200 or zero-block checks.
+
 ### Check which defenders an opening actually produces
 
 For a worker or gas change, run the following with two frozen siege

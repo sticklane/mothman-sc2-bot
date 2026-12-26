@@ -532,3 +532,75 @@ fn extra_producers_can_outgrow_one_base_without_spending_a_save() {
     frame.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
     assert_eq!(frame.supply_goal(&world, &data, cash, 4, Action::Wait), 0);
 }
+
+#[test]
+fn first_provider_matches_each_macro_book_before_forecasting() {
+    let (mut world, mut data) = opening();
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../../books.json")).unwrap();
+    let mut checked = std::collections::HashSet::new();
+    for book in catalog["followups"].as_array().unwrap() {
+        let (race, kind, ability, symbol, cap) =
+            match book["source"].as_str().unwrap().split('/').nth(1) {
+                Some("zerg") => (WorkerRace::Zerg, 106, 1344, "overlord", 14),
+                Some("terran") => (WorkerRace::Terran, 19, 319, "supply-depot", 15),
+                Some("protoss") => (WorkerRace::Protoss, 60, 881, "pylon", 15),
+                _ => continue,
+            };
+        let step = &book["steps"][0];
+        assert_eq!(step["target_sym"], symbol);
+        assert_eq!(step["trigger"]["kind"], "supply");
+        let at = step["trigger"]["threshold"].as_f64().unwrap() as u32;
+        let mut frame = observed(&world, &data);
+        data.units.insert(
+            kind,
+            UnitType {
+                ability,
+                mineral_cost: 100,
+                food_provided: 8.,
+                ..Default::default()
+            },
+        );
+        frame.supply = SupplyProduction::observe(&world, &data, race).unwrap();
+        frame.race = race;
+        world.food_cap = cap;
+        world.food_used = at - 1;
+        assert_eq!(frame.opening_supply(&world), Some(false));
+        world.food_used = at;
+        assert_eq!(frame.opening_supply(&world), Some(true));
+        world.food_cap += frame.supply.capacity();
+        assert_eq!(frame.opening_supply(&world), None);
+        checked.insert(book["matchup"].as_str().unwrap());
+    }
+    assert_eq!(checked.len(), 9);
+}
+
+#[test]
+fn builder_approach_requires_an_active_worker_and_a_safe_standard_opening() {
+    let (mut world, data) = opening();
+    world.food_cap = 15;
+    world.food_used = 14;
+    world.allies.remove(&FOUNDATION);
+    let eligible = |w: &World| observed(w, &data).prepare_first_supply(w, &data);
+    assert!(!eligible(&world));
+    world.allies.get_mut(&1).unwrap().orders.push(Order {
+        ability: 524,
+        ..Default::default()
+    });
+    assert!(eligible(&world));
+    world.food_used = 13;
+    assert!(!eligible(&world));
+    let mut rush = observed(&world, &data);
+    rush.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
+    assert_eq!(rush.opening_supply(&world), Some(true));
+    assert!(!rush.prepare_first_supply(&world, &data));
+    world.food_used = 14;
+    world.allies.insert(7, unit(7, 19, 0.25));
+    assert!(!eligible(&world));
+    world.allies.remove(&7);
+    world.enemies.insert(8, unit(8, 48, 1.));
+    assert!(!eligible(&world));
+    world.enemies.clear();
+    world.allies.get_mut(&1).unwrap().orders[0].ability = 1516;
+    assert!(!eligible(&world));
+}

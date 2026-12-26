@@ -122,12 +122,26 @@ decisions. Historical Racket experiments are outside the active queue.
    active pairs. Starts varied in the unchallenged drills. Use
    `maxout_compare.py` to check the same starting positions separately.
    Track actual worker counts and accepted expansion and army orders.
-   The next expansion depends on staffing. Use observed worker orders
-   and producer release times to estimate eligibility. Track the first
-   conflicting purchase through repayment and first contact. Keep the
-   strict gate. A first 15/15 can coexist with uninterrupted Probe
-   starts, so separately check that worker cadence. See
-   `orders-2156/first.md`.
+   **Opening supply and builder travel.** Keep the first provider on
+   the build order. Give the production forecast control after capacity
+   rises. In 12 [paired openings](SITUATION-TRAINING.md#reproduce-the-first-changed-opening-order),
+   sending a builder ahead gave 48 loops back without moving the first
+   three worker orders or the supply purchase. The fourth Probe started
+   on time. Terran still waited 40 loops with a funded SCV slot.
+   The 36 full runs all maxed, none passed zero. Mean capped time was
+   88.2 seconds versus 93.8 for the escrow build and 86.8 and 90.5 in
+   two repeats of its predecessor. Keep the strict gate. See
+   `paired-2253/pace.md` and `paired-2253/report.md`.
+
+   Reject the provider-first purchase at 13 for standard T and P.
+   It held the second worker. Forecasting the third base from queued
+   workers also improved some capped times but changed reinforcements
+   and fights. Reserving against every pending provider held units
+   even where no earlier supply had been bought. Limiting the reserve
+   to an accepted advance eliminated six unintended changes in eight
+   pairs. Both remaining pairs lost more value. Removing the hold
+   delayed the third base beyond contact in all three seeded T checks.
+   See `paired-2253/workers/report.md` and `paired-2253/fights/T2-X2.md`.
 
    Reject borrowing against future income. It helped quiet drills but
    cost 49 supply and 38 workers in total over twelve nine-minute pairs.

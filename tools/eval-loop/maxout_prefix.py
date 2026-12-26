@@ -1,0 +1,345 @@
+"""Compare two Rust openings before first contact with a difficulty-1 computer."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import uuid
+from itertools import pairwise, zip_longest
+from pathlib import Path
+
+from maxout import cases
+from maxout_compare import start_position
+from maxout_duel import CAPS, POLICY_FLAGS
+from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
+from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
+
+STEP = 4
+
+# The computer launch parser consumes positional flags from right to left.
+COMPUTER_FLAGS = (
+    "gas",
+    "expand",
+    "twelve_pool",
+    "rush_goal",
+    "support_tech",
+    "wait_for_support",
+)
+
+
+def policy_args(policy):
+    return [
+        f"--{flag.replace('_', '-')}" for flag in COMPUTER_FLAGS if policy.get(flag)
+    ]
+
+
+def verify(host, case, seed, limit):
+    expected = {
+        "requested": case["race"],
+        "race": case["race"],
+        "opponent_requested": case["opponent"],
+        "difficulty": 1,
+        "seed": seed,
+        "loop_limit": limit,
+        "caps": list(CAPS),
+        "maxout": True,
+    }
+    if any(host.get(key) != value for key, value in expected.items()) or any(
+        bool(host.get(flag)) != case["policy"].get(flag, False) for flag in POLICY_FLAGS
+    ):
+        raise ValueError("prefix run settings differ from the requested case")
+
+    end = host["end_tick"]
+    result = host["result"]
+    contact = host["stats"].get("first_contact")
+    if (
+        type(end) is not int
+        or not 0 <= end <= limit
+        or end % STEP
+        or result not in ("Contact", "Limit", "Maxed")
+        or (result == "Limit" and end != limit)
+        or (result == "Contact" and (type(contact) is not int or contact != end))
+        or (result != "Contact" and contact is not None)
+    ):
+        raise ValueError("invalid prefix terminal result")
+
+    frames = host["checkpoints"]
+    stop = end if result == "Contact" else end + STEP
+    if [frame["tick"] for frame in frames] != list(range(0, stop, STEP)) or any(
+        frame["enemy"] != 0 for frame in frames
+    ):
+        raise ValueError("expected complete contact-free four-loop checkpoints")
+    if result == "Maxed" and (frames[-1]["used"], frames[-1]["cap"]) != (200, 200):
+        raise ValueError("Maxed requires a terminal 200/200 checkpoint")
+    for key in ("unit_commands", "purchases"):
+        if key not in host:
+            raise ValueError(f"missing {key} trace, rebuild the prefix binary")
+        ticks = [row["tick"] for row in host[key]]
+        if ticks != sorted(ticks) or any(t < 0 or t >= end or t % STEP for t in ticks):
+            raise ValueError(f"{key} outside the observed decision prefix")
+    # A purchase must be present in the full command stream in the same order.
+    commands = iter(host["unit_commands"])
+    if not all(row in commands for row in host["purchases"]):
+        raise ValueError("purchase receipt missing from command stream")
+
+
+def first_difference(left, right, field, cutoff):
+    rows = ([r for r in host[field] if r["tick"] < cutoff] for host in (left, right))
+    for a, b in zip_longest(*rows):
+        if a != b:
+            tick = min(row["tick"] for row in (a, b) if row is not None)
+            # Do not attribute a later command to the first changed tick.
+            return {
+                "tick": tick,
+                "baseline": a if a and a["tick"] == tick else None,
+                "candidate": b if b and b["tick"] == tick else None,
+            }
+    return None
+
+
+def first_workers(frames, total, cutoff):
+    # Each checkpoint is taken before the order. A single receipt can
+    # cover more than one hall or Larva.
+    counts = [frame["worker_orders"] for frame in frames if frame["tick"] < cutoff]
+    counts.append(total)
+    ticks = []
+    for i, (start, end) in enumerate(pairwise(counts)):
+        if end < start:
+            raise ValueError("worker receipts went backwards")
+        ticks.extend([i * STEP] * (end - start))
+    return ticks[:4]
+
+
+def compare(left, right, *, matching_start):
+    cutoff = min(left["end_tick"], right["end_tick"])
+    contact = any(
+        host["result"] == "Contact" and host["end_tick"] == cutoff
+        for host in (left, right)
+    )
+    frames = [
+        [
+            f
+            for f in host["checkpoints"]
+            if f["tick"] < cutoff or (f["tick"] == cutoff and not contact)
+        ]
+        for host in (left, right)
+    ]
+    common = None
+    state = None
+    for a, b in zip(*frames, strict=True):
+        if a != b:
+            state = {
+                "tick": a["tick"],
+                "fields": {
+                    key: [a.get(key), b.get(key)]
+                    for key in sorted(a.keys() | b.keys())
+                    if a.get(key) != b.get(key) or (key in a) != (key in b)
+                },
+            }
+            break
+        common = {key: a[key] for key in ("tick", "used", "cap", "workers", "minerals")}
+
+    receipt = first_difference(left, right, "purchases", cutoff)
+    command = first_difference(left, right, "unit_commands", cutoff)
+    changed_command = False
+    if command:
+        a, b = command["baseline"], command["candidate"]
+        changed_command = (
+            a is None
+            or b is None
+            or any(a[key] != b[key] for key in ("ability", "actors", "target", "queue"))
+        )
+    # Published observations are macro summaries, not complete simulation state.
+    evidence = bool(
+        changed_command
+        and matching_start
+        and (state is None or command["tick"] < state["tick"])
+    )
+    # Checkpoint counters are captured before that loop's purchases. At contact
+    # there is no checkpoint, so that arm's final counter counts the same prefix.
+    worker_counts = [
+        next(
+            (
+                frame["worker_orders"]
+                for frame in host["checkpoints"]
+                if frame["tick"] == cutoff
+            ),
+            host["stats"]["workers_ordered"],
+        )
+        for host in (left, right)
+    ]
+    return {
+        "cutoff": cutoff,
+        "cutoff_reason": "first_contact" if contact else "shorter_finish",
+        "matching_start": matching_start,
+        "first_state_difference": state,
+        "first_command_difference": command,
+        "first_receipt_difference": receipt,
+        "policy_evidence": evidence,
+        "policy_evidence_basis": (
+            "Different command on matching pre-command checkpoints"
+            if evidence
+            else None
+        ),
+        "last_common_state": common,
+        "sides": {
+            label: {
+                "capped_loops": sum(
+                    min(STEP, cutoff - f["tick"])
+                    for f in side
+                    if f["cap"] < 200 and f["used"] >= f["cap"]
+                ),
+                "accepted_workers": count,
+                "first_four_worker_orders": first_workers(side, count, cutoff),
+                "last_checkpoint": (
+                    {key: side[-1][key] for key in ("tick", "used", "cap", "workers")}
+                    if side
+                    else None
+                ),
+            }
+            for label, side, count in zip(
+                ("baseline", "candidate"), frames, worker_counts, strict=True
+            )
+        },
+    }
+
+
+def run(binary, map_path, replay, case, seed, limit, hashes, timeout=480):
+    arena = map_path.parent.parent
+    name = f"mothman-prefix-{uuid.uuid4().hex}"
+    command = [
+        "podman",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--pull=never",
+        "--workdir",
+        SC2_HOME,
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{binary}:{BINARY}:ro",
+        "-v",
+        f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
+        IMAGE,
+        "-c",
+        RUN_MATCH,
+        "native-match",
+        SC2,
+        PORT,
+        map_path.name,
+        case["race"],
+        str(seed),
+        *map(str, CAPS),
+        case["opponent"],
+        "1",
+        str(limit),
+        "--maxout",
+        *policy_args(case["policy"]),
+    ]
+    with replay_capture(command, replay, arena) as capture:
+        try:
+            process = subprocess.run(
+                command, check=True, stdout=subprocess.PIPE, text=True, timeout=timeout
+            )
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            subprocess.run(["podman", "rm", "--force", name], check=False, timeout=15)
+            raise
+        host = json.loads(process.stdout)
+        verify(host, case, seed, limit)
+        if (sha256(binary), sha256(map_path)) != hashes:
+            raise ValueError("executable or map changed during the prefix run")
+        start = start_position(capture[0], host)
+        return {
+            "host": host,
+            "start": start,
+            "binary_sha256": hashes[0],
+            "map_sha256": hashes[1],
+            **publish_replay(*capture),
+        }
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("baseline", type=Path)
+    cli.add_argument("candidate", type=Path)
+    cli.add_argument("archives", type=Path)
+    cli.add_argument("map", type=Path)
+    cli.add_argument("out", type=Path)
+    cli.add_argument("--case", required=True)
+    cli.add_argument("--seed", type=int, default=789)
+    cli.add_argument("--limit", type=int, default=26880, help="SC2 game loops")
+    args = cli.parse_args()
+    if not 0 < args.seed < 2**32 or not 0 < args.limit < 2**32 or args.limit % STEP:
+        cli.error(
+            "seed and limit must be positive uint32 values and limit divisible by four"
+        )
+    case = next(
+        (cell for cell in cases(args.archives) if cell["id"] == args.case), None
+    )
+    if case is None:
+        cli.error("unknown case")
+    binaries = args.baseline.resolve(), args.candidate.resolve()
+    map_path = args.map.resolve()
+    out = args.out.resolve()
+    arena = map_path.parent.parent
+    if any(":" in str(p) for p in (*binaries, map_path, out)) or not out.is_relative_to(
+        arena
+    ):
+        cli.error("paths must contain no colon and output must be under the map arena")
+    if any(not p.is_file() or not os.access(p, os.X_OK) for p in binaries):
+        cli.error("both binaries must be executable files")
+    if map_path.suffix != ".SC2Map" or not map_path.is_file():
+        cli.error("expected an existing SC2Map file")
+    out.mkdir(parents=True, exist_ok=True)
+    labels = ("baseline", "candidate")
+    reserved = [
+        out / f"{label}.{suffix}"
+        for label in labels
+        for suffix in ("json", "SC2Replay")
+    ]
+    if any(os.path.lexists(path) for path in (*reserved, out / "comparison.json")):
+        cli.error("output already contains prefix results")
+    sys.path.append(str(arena / "pylibs"))
+    map_hash = sha256(map_path)
+    binary_hashes = [sha256(binary) for binary in binaries]
+    results = []
+    for label, binary, digest in zip(labels, binaries, binary_hashes, strict=True):
+        result = run(
+            binary,
+            map_path,
+            out / f"{label}.SC2Replay",
+            case,
+            args.seed,
+            args.limit,
+            (digest, map_hash),
+        )
+        (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
+        results.append(result)
+    baseline, candidate = results
+    report = {
+        "experiment": "difficulty-1 computer pre-contact diagnostic",
+        "case": case,
+        "seed": args.seed,
+        "map": map_path.name,
+        "map_sha256": map_hash,
+        "starts": {
+            label: row["start"] for label, row in zip(labels, results, strict=True)
+        },
+        **compare(
+            baseline["host"],
+            candidate["host"],
+            matching_start=baseline["start"] == candidate["start"],
+        ),
+    }
+    summary = json.dumps(report, indent=2)
+    (out / "comparison.json").write_text(summary + "\n")
+    print(summary)
+
+
+if __name__ == "__main__":
+    main()

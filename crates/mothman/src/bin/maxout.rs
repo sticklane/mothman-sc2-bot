@@ -1,4 +1,4 @@
-//! Isolated two-player macro drill. Only the host runs the production policy.
+//! Full macro drill with an idle guest, or a seeded opening until contact.
 #[path = "matchplay/player.rs"]
 mod player;
 
@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|arg| arg == "--maxout")
         .ok_or("expected --maxout")?;
     args.remove(marker);
-    if !args.iter().any(|arg| arg == "--host") {
+    if args.iter().any(|arg| arg == "--GamePort") && !args.iter().any(|arg| arg == "--host") {
         // RUN_DUEL passes the host's opening flags to both processes.
         args.retain(|arg| {
             !matches!(

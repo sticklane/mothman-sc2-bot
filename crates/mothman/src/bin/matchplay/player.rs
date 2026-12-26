@@ -1,5 +1,7 @@
 //! Native player-vision match against a computer or a second participant.
 //! Only the separate siege executable supplies a scenario setup callback.
+#[path = "approach.rs"]
+mod approach;
 #[path = "battery.rs"]
 mod battery;
 #[path = "book_trace.rs"]
@@ -345,6 +347,7 @@ pub fn play(
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
     let mut mining = Mining::default();
+    let mut approach = approach::Approach::default();
     let mut support = if mineral_support {
         MineralSupport::with_contact_assist(true).with_movement_buffer()
     } else {
@@ -367,6 +370,8 @@ pub fn play(
     let mut race = None;
     let mut checkpoints = vec![];
     let mut purchases = vec![];
+    let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
+    let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
     let mut last_buffs = std::collections::HashSet::new();
@@ -447,6 +452,12 @@ pub fn play(
             support_tech || rush.as_ref().is_some_and(|s| s.plan_factory(race, use_gas));
         if !world.enemies.is_empty() {
             stats.first_contact.get_or_insert(world.tick);
+            // A computer game has repeatable openings, but its opponent
+            // is active. End the comparison before observing a purchase
+            // or commanding a unit on the first contested tick.
+            if prefix {
+                break ("Contact".to_owned(), world.tick, vec![]);
+            }
         }
         let mut sites = previous
             .as_deref_mut()
@@ -769,6 +780,14 @@ pub fn play(
             .orbital_order
             .is_some_and(|t| world.tick.saturating_sub(t) <= 4);
         frame.gas_receipt = stats.last_gas_order;
+        let (position, prepared) = approach.prepare(
+            &mut game,
+            &world,
+            &frame,
+            &mut mining,
+            stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data),
+        )?;
+        frame.prepared_supply = prepared;
         let mut placement = None;
         let plan = frame.reserve(
             &mut game,
@@ -793,6 +812,7 @@ pub fn play(
             *stats.capacity_frames.entry(reason).or_default() += 1;
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
+        external.extend(position);
         if expand && let Some(before) = previous.as_deref() {
             planner.salvage(&world, before, &mut external);
         }
@@ -965,13 +985,17 @@ pub fn play(
                 .zip(batch.origins())
                 .zip(&ack.results)
             {
+                if result.accepted() && origin.is_some_and(|o| o.source == approach::SOURCE) {
+                    approach.accepted(action);
+                }
+                let purchase = origin.is_some_and(|o| o.source == 1);
                 if maxout
-                    && origin.is_some_and(|o| o.source == 1)
+                    && (purchase || prefix)
                     && let Action::UnitCommand {
                         ability,
                         tags,
                         target,
-                        ..
+                        queue,
                     } = action
                 {
                     let destination = match target {
@@ -979,10 +1003,17 @@ pub fn play(
                         Target::Unit(tag) => json!(tag),
                         Target::None => serde_json::Value::Null,
                     };
-                    purchases.push(json!({
+                    let mut row = json!({
                         "tick":world.tick, "ability":ability, "actors":tags,
                         "target":destination, "result":result.0
-                    }));
+                    });
+                    if prefix {
+                        row["queue"] = json!(queue);
+                        unit_commands.push(row.clone());
+                    }
+                    if purchase {
+                        purchases.push(row);
+                    }
                 }
                 if let Some(trace) = &mut books {
                     trace.record(
@@ -1151,7 +1182,7 @@ pub fn play(
         let replay = game.save_replay()?;
         File::create_new(path)?.write_all(&replay)?;
     }
-    if maxout && end_tick < limit {
+    if maxout && matches!(mode, launch::Mode::Host { .. }) && end_tick < limit {
         File::create_new(env::temp_dir().join(format!("maxout-{}", end_tick + 4)))?;
         game.advance(4)?;
     }
@@ -1170,6 +1201,9 @@ pub fn play(
     });
     launch.annotate(&mut report);
     if maxout {
+        if prefix {
+            report["unit_commands"] = unit_commands.into();
+        }
         report["maxout"] = json!(true);
         report["purchases"] = purchases.into();
         report["deferred"] = deferred.into();

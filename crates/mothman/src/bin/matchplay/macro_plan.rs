@@ -128,6 +128,7 @@ pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool
 }
 
 pub struct Frame {
+    pub(super) prepared_supply: Option<SupplyTarget>,
     pub(super) gas_receipt: Option<u32>,
     pub(super) book_gas_due: bool,
     pub(super) pair_due: bool,
@@ -408,6 +409,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            prepared_supply: None,
             gas_receipt: None,
             support: None,
             threatened: false,
@@ -586,6 +588,40 @@ impl Frame {
             demand += line.price().supply_halves;
         }
         demand
+    }
+
+    // The opening owns both the buy and the wait. Forecast demand
+    // only after the starting supply limit has been lifted.
+    pub(super) fn opening_supply(&self, world: &World) -> Option<bool> {
+        if world.food_cap > 15 {
+            return None;
+        }
+        let threshold = self
+            .opening
+            .map(|o| o.book.overlord_supply)
+            .or_else(|| self.rush.map(|r| r.first_supply_at));
+        Some(match threshold {
+            Some(at) => world.food_used >= at.min(world.food_cap),
+            None => FirstSupply::new(self.race, world.food_cap, &self.supply).due(world),
+        })
+    }
+
+    // Move only during the current opening worker cycle. If the hall
+    // stops training, release the worker even if income has dried up.
+    pub(super) fn prepare_first_supply(&self, world: &World, data: &UnitData) -> bool {
+        self.race != WorkerRace::Zerg
+            && self.rush.is_none()
+            && self.opening_supply(world) == Some(true)
+            && self
+                .workers
+                .occupied_producers()
+                .any(|tag| ready_next(world, data, tag, self.race.worker_type(), f32::INFINITY))
+            && !self.supply.observed_pending()
+            && !self.shelter
+            && self.battery.is_none()
+            && !self.worker_raid
+            && !self.threatened
+            && world.enemies.is_empty()
     }
 
     // Compare production through the next delivery with the room already
@@ -858,11 +894,6 @@ impl Frame {
                 && u.progress >= 1.
                 && !u.flying
         });
-        let mut first_due = world.food_cap <= 15
-            && self.rush.map_or_else(
-                || first.due(world),
-                |goal| world.food_used >= goal.first_supply_at || world.food_used >= world.food_cap,
-            );
         let pool_supply = self
             .opening
             .map(|opening| opening.book.pool_supply)
@@ -884,23 +915,17 @@ impl Frame {
                 .reserve(game, world, data, &self.building, pool_supply, ledger)?
                 .map(|r| PurchasePlan::Building(self.tech, r)));
         }
-        let mut wave_due = false;
-        if let Some(opening) = self.opening {
-            let book = opening.book;
-            first_due = world.food_cap <= 15
-                && (world.food_used >= book.overlord_supply || world.food_used >= world.food_cap);
-            wave_due = opening.started < book.first_lings;
-        }
-        let goal = if world.food_cap <= 15 {
-            u32::from(first_due)
-        } else {
-            self.supply_goal(world, data, bank, demand, build_natural)
-        };
+        let wave_due = self.opening.is_some_and(|o| o.started < o.book.first_lings);
+        let opening = self.opening_supply(world);
+        let goal = opening.map_or_else(
+            || self.supply_goal(world, data, bank, demand, build_natural),
+            u32::from,
+        );
         if has_home
             && world.food_cap < 200
             && self.supply.can_start(goal)
             && !(self.pair_supply
-                && !first_due
+                && opening != Some(true)
                 && self
                     .advanced
                     .as_ref()
@@ -935,7 +960,10 @@ impl Frame {
             } else if self.shelter {
                 state.sheltered_target(game, world, data, self.race, &self.supply)?
             } else {
-                state.target(game, world, self.race, &self.supply)?
+                match self.prepared_supply {
+                    Some(target) => Some(target),
+                    None => state.target(game, world, self.race, &self.supply)?,
+                }
             };
             if let Some(target) = target {
                 return Ok(self
