@@ -61,3 +61,88 @@ impl Escrow {
         self.surplus(bank).affordable_count(purchase, 1) == 1
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resources(minerals: u32, gas: u32, supply_halves: u32) -> Resources {
+        Resources {
+            minerals,
+            gas,
+            supply_halves,
+        }
+    }
+
+    fn minimum_cash(
+        income: &[Resources],
+        bills: &[(usize, Resources)],
+        amount: fn(Resources) -> u32,
+    ) -> u32 {
+        let total = bills.iter().map(|&(_, price)| amount(price)).sum();
+        (0..=total)
+            .find(|&cash| {
+                let mut balance = i64::from(cash);
+                for (tick, &receipt) in income.iter().enumerate() {
+                    balance += i64::from(amount(receipt));
+                    for &(_, price) in bills.iter().filter(|&&(due, _)| due == tick) {
+                        balance -= i64::from(amount(price));
+                    }
+                    if balance < 0 {
+                        return false;
+                    }
+                }
+                true
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn staggered_reservations_match_cash_flow_when_income_and_deadlines_shift() {
+        let zero = Resources::default();
+        let income_streams = [
+            [
+                zero,
+                resources(2, 1, 0),
+                resources(2, 1, 0),
+                resources(2, 1, 0),
+                resources(2, 1, 0),
+                resources(2, 1, 0),
+                resources(2, 1, 0),
+            ],
+            [
+                zero,
+                resources(2, 0, 0),
+                zero,
+                zero,
+                resources(6, 0, 0),
+                resources(2, 4, 0),
+                resources(2, 2, 0),
+            ],
+            [zero; 7],
+        ];
+        for income in income_streams {
+            for middle_due in 2..=4 {
+                for last_due in 4..=6 {
+                    let bills = [
+                        (0, resources(3, 0, 2)),
+                        (middle_due, resources(5, 3, 1)),
+                        (last_due, resources(4, 3, 2)),
+                    ];
+                    let mut plan = Escrow::default();
+                    for &(due, price) in &bills {
+                        let minerals = income[..=due].iter().map(|receipt| receipt.minerals).sum();
+                        let gas = income[..=due].iter().map(|receipt| receipt.gas).sum();
+                        plan = plan.then(price, minerals, gas);
+                    }
+                    let required = resources(
+                        minimum_cash(&income, &bills, |r| r.minerals),
+                        minimum_cash(&income, &bills, |r| r.gas),
+                        minimum_cash(&income, &bills, |r| r.supply_halves),
+                    );
+                    assert_eq!(plan.required(), required, "{bills:?} with {income:?}");
+                }
+            }
+        }
+    }
+}

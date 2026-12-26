@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from maxout_prefix import compare, policy_args, reuse_baseline, sha256, verify
+from maxout_prefix import compare, outcome, policy_args, reuse_baseline, sha256, verify
 
 CASE = {
     "id": "P-v-T",
@@ -61,6 +61,37 @@ def host(end=16, contact=None):
 
 
 class PrefixTests(TestCase):
+    def test_whole_run_separates_the_opening_and_each_later_block(self):
+        run = host()
+        run["purchases"] = [receipt(0), receipt(4, 881)]
+        for frame, cap in zip(run["checkpoints"], (15, 15, 23, 31, 31), strict=True):
+            frame.update(
+                used=cap, cap=cap, workers_committed=14, workers_wanted=16,
+                worker_slots=1, army_ready=False, idle_producers=0, army=0,
+            )
+        measured = outcome(run)
+        self.assertEqual(measured["first_supply"]["delivery_tick"], 8)
+        self.assertEqual(measured["capped_loops_by_limit"], {"15": 8, "23": 4, "31": 4})
+        self.assertEqual(measured["readiness"]["opening_cap_loops"], 8)
+        self.assertEqual(measured["readiness"]["later_cap_ready_loops"], 8)
+        self.assertIsNone(measured["supply_ticks"]["200"])
+        self.assertEqual(measured["end_supply"], 31)
+        self.assertEqual(measured["minutes"], {})
+
+    def test_full_supply_counts_as_a_finish_without_adding_blocked_time(self):
+        run = host(end=1344)
+        run["result"] = "Maxed"
+        for frame in run["checkpoints"]:
+            frame.update(
+                used=199, cap=200, workers_committed=70, workers_wanted=70,
+                worker_slots=0, army_ready=False, idle_producers=0, army=40,
+            )
+        run["checkpoints"][-1]["used"] = 200
+        measured = outcome(run)
+        self.assertEqual(measured["supply_ticks"]["200"], 1344)
+        self.assertEqual(measured["minutes"]["1"]["army"], 40)
+        self.assertEqual(measured["capped_loops_by_limit"], {})
+
     def test_reuse_checks_inputs_before_publishing_the_control(self):
         with TemporaryDirectory() as root, patch(
             "maxout_prefix.start_position", return_value=(33, 138)

@@ -329,6 +329,14 @@ recorded state and commands through the decision. Use the first changed
 command and its following checkpoints to track the outcome. Use the idle
 opponent matrix for the unchallenged zero-block check.
 
+In these contested runs, `outcomes` follows each side to its own finish.
+Check the first provider order and delivery, then the time at each cap.
+Compare producer readiness, expansion and support orders, committed
+workers, army counts and the first 200. A missing milestone stays null.
+Check the final supply and result before averaging finish times. Compare
+only minutes observed on both sides. The shared prefix still ends at the
+earlier finish, and a change after contact may reflect the opponent.
+
 For another candidate on the same start, use a fresh output directory
 and add `--reuse-baseline "$previous/baseline.json"`. This reuses the
 saved control after checking the executable and map hashes, requested
@@ -368,11 +376,14 @@ python3 -B tools/eval-loop/maxout_compare.py "$baseline/matrix.json" \
 
 This rechecks the original traces and replay hashes. It accepts completed
 200/200 runs with capped time for comparison. It rejects different case
-sets, policies, maps, seeds, horizons and incomplete runs. The same
-seed can still put the town hall on opposite sides. The report reads the
-host's starting position from the replay tracker. Compare the full sample
-with the same-start subset and repeat any missing starts before attributing
-small timing changes to the bot. Each group includes the corresponding
+sets, policies, maps, requested seeds, horizons and incomplete runs.
+Multiplayer can record different lobby seeds for the same requested
+seed, even for identical binaries starting on the same side. The report
+reads the host's starting position from the tracker and each recorded
+lobby seed from replay initialization. Missing seed data stays unknown.
+Use these runs to check coverage. For a policy comparison, check for
+the changed command before any observed state difference in a seeded
+computer prefix. Each group includes the corresponding
 pinned Random draws. Compare capped time and
 one-slot time alongside the times to 60, 100, 160 and 200. A smaller
 army can stay under the cap longer. Check the actual production pace

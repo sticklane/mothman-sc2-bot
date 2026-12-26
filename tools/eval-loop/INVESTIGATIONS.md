@@ -310,6 +310,22 @@ decisions. Historical Racket experiments are outside the active queue.
    The construction model cannot choose between those units. Compare
    the next fight and economy before assuming a faster Immortal is best.
 
+   **Dec 26 Terran spending follow-up.** Keep the deployed policy.
+   Eight variants ran on the same five seeded starts. The queue forecast
+   changed four pairs before any observed state difference or contact.
+   Mean later capped time fell by 33.84 seconds, but the third base order
+   slipped by 43.75 seconds. At six minutes the bot had 4.25 fewer
+   committed workers. All four reached 200 later, by 15.49 seconds on
+   average. Reserving a full Marine round ahead of the second Depot
+   shifted much of the block from 46 to 54. Pausing routine purchases
+   near the expansion price left one run at 198 when the drill ended.
+   See `fund-0333/report.md` and the full-game `outcomes` from
+   `maxout_prefix.py --through-contact`. Check when the next worker,
+   defender and expansion can all be paid before advancing a delivery.
+   Keep the first supply book and the zero-block target. Use idle games
+   for coverage. All 36 multiplayer pairs in the last comparison had
+   different recorded lobby seeds, even when their starts matched.
+
    **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

@@ -10,8 +10,9 @@ from itertools import pairwise, zip_longest
 from pathlib import Path
 
 from maxout import LOOPS_PER_MINUTE, cases
-from maxout_compare import command_changed, start_position
+from maxout_compare import command_changed, production_tempo, start_position
 from maxout_duel import CAPS, POLICY_FLAGS
+from maxout_review import first_supply, production_readiness
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
 
@@ -143,6 +144,39 @@ def purchase_window(host, start, stop):
         for tag in row["actors"]:
             actors.setdefault(str(tag), []).append(row["tick"])
     return orders
+
+
+def outcome(host):
+    """Measure the whole contested run independently of the shared prefix."""
+    frames = host["checkpoints"]
+    # Keep every cap separate. An earlier delivery can shift a block to
+    # the next cap, or hide it by starving a producer or the next base.
+    capped = {}
+    for frame in frames[:-1]:
+        cap = frame["cap"]
+        if frame["used"] >= cap and cap < 200:
+            key = str(cap)
+            capped[key] = capped.get(key, 0) + STEP
+    return {
+        "result": host["result"],
+        "end_tick": host["end_tick"],
+        "end_supply": frames[-1]["used"],
+        "first_supply": first_supply(host),
+        "capped_loops_by_limit": capped,
+        "readiness": production_readiness(host),
+        "tempo": production_tempo(host),
+        "supply_ticks": {
+            str(n): next((f["tick"] for f in frames if f["used"] >= n), None)
+            for n in (60, 100, 160, 180, 200)
+        },
+        "minutes": {
+            str(f["tick"] // LOOPS_PER_MINUTE): {
+                field: f[field] for field in ("used", "workers_committed", "army")
+            }
+            for f in frames
+            if f["tick"] and f["tick"] % LOOPS_PER_MINUTE == 0
+        },
+    }
 
 
 def compare(left, right, *, matching_start):
@@ -436,6 +470,10 @@ def main():
             matching_start=baseline["start"] == candidate["start"],
         ),
     }
+    if args.through_contact:
+        report["outcomes"] = {
+            label: outcome(row["host"]) for label, row in zip(labels, results, strict=True)
+        }
     summary = json.dumps(report, indent=2)
     (out / "comparison.json").write_text(summary + "\n")
     print(summary)

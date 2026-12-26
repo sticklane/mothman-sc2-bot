@@ -10,6 +10,7 @@ from maxout_compare import (
     markdown,
     production_tempo,
     purchase_command_before_state,
+    replay_lobby_seed,
     start_position,
 )
 from native_opening import sha256
@@ -20,6 +21,9 @@ class ComparisonTests(unittest.TestCase):
     def setUp(self):
         self.spawn = self.enterContext(
             patch("maxout_compare.start_position", return_value=(33, 138))
+        )
+        self.lobby_seed = self.enterContext(
+            patch("maxout_compare.replay_lobby_seed", return_value=None)
         )
         root = Path(self.enterContext(TemporaryDirectory()))
         self.baseline = root / "baseline" / "matrix.json"
@@ -167,6 +171,48 @@ class ComparisonTests(unittest.TestCase):
         pairs = compare(self.baseline, self.candidate)
         self.assertEqual([pair["purchase_evidence"] for pair in pairs], [False, True])
         self.assertIn("| Same start, purchase command first | 1 |", markdown(pairs))
+
+    def test_reports_lobby_seed_mismatches_and_missing_metadata(self):
+        selected = [("T-v-T", "T", "Terran"), ("T-v-Z", "T", "Terran")]
+        for path in (self.baseline, self.candidate):
+            self.fixture(path, selected)
+        self.lobby_seed.side_effect = [111, 222, 333, None]
+        pairs = compare(self.baseline, self.candidate)
+        self.assertEqual(pairs[0]["baseline"]["requested_seed"], 23)
+        self.assertEqual(pairs[0]["baseline"]["replay_lobby_seed"], 111)
+        self.assertEqual(pairs[0]["candidate"]["replay_lobby_seed"], 222)
+        rendered = markdown(pairs)
+        self.assertIn("differed in 1 of 1 pairs", rendered)
+        self.assertIn("including 1 with the same start", rendered)
+        self.assertIn("Pairs with missing seed data total 1", rendered)
+        self.assertIn("| 23 | 111 → 222 |", rendered)
+        self.assertIn("| 23 | 333 → n/a |", rendered)
+
+    def test_reads_the_multiplayer_lobby_seed(self):
+        with patch("maxout_compare._streams") as streams:
+            archive, protocol = MagicMock(), MagicMock()
+            streams.return_value.__enter__.return_value = (archive, {}, protocol)
+            decode = protocol.decode_replay_initdata
+            lobby = {"m_isSinglePlayer": False, "m_randomSeed": 0}
+            decode.return_value = {
+                "m_syncLobbyState": {
+                    "m_gameDescription": {"m_randomValue": 789},
+                    "m_lobbyState": lobby,
+                    "m_userInitialData": [{"m_randomSeed": 23}],
+                }
+            }
+            self.assertEqual(replay_lobby_seed(self.baseline), 0)
+            archive.read_file.assert_called_once_with("replay.initData")
+            lobby["m_isSinglePlayer"] = True
+            self.assertIsNone(replay_lobby_seed(self.baseline))
+            decode.return_value = {"m_syncLobbyState": {"m_lobbyState": None}}
+            self.assertIsNone(replay_lobby_seed(self.baseline))
+            decode.return_value = {}
+            self.assertIsNone(replay_lobby_seed(self.baseline))
+            archive.read_file.return_value = None
+            decode.reset_mock()
+            self.assertIsNone(replay_lobby_seed(self.baseline))
+            decode.assert_not_called()
 
     def test_recomputes_older_matrices_and_groups_pinned_random_races(self):
         self.spawn.side_effect = [(33, 138), (142, 33), (33, 138), (33, 138)]

@@ -69,6 +69,20 @@ def start_position(replay, host):
     raise ValueError(f"{replay}: missing starting town hall")
 
 
+def replay_lobby_seed(replay):
+    """Read the multiplayer lobby's recorded random seed when present."""
+    with _streams(replay) as (archive, _, protocol):
+        init = archive.read_file("replay.initData")
+        if not init:
+            return None
+        sync = protocol.decode_replay_initdata(init).get("m_syncLobbyState") or {}
+        lobby = sync.get("m_lobbyState") or {}
+    seed = lobby.get("m_randomSeed")
+    if lobby.get("m_isSinglePlayer") is False and type(seed) is int and 0 <= seed < 2**32:
+        return seed
+    return None
+
+
 def read_matrix(path):
     matrix = json.loads(path.read_bytes())
     if not isinstance(matrix, list) or not matrix:
@@ -162,6 +176,7 @@ def purchase_command_before_state(left, right, difference):
 def measure(folder, row):
     case = {key: row[key] for key in CASE_FIELDS}
     name = case["id"]
+    replay = folder / f"{name}.SC2Replay"
     policy = case["policy"]
     if (
         not isinstance(policy, dict)
@@ -178,7 +193,7 @@ def measure(folder, row):
             row[key] != report[key]
             for key in ("map", "map_sha256", "binary_sha256", "replay_sha256")
         )
-        or sha256(folder / f"{name}.SC2Replay") != row["replay_sha256"]
+        or sha256(replay) != row["replay_sha256"]
     ):
         raise ValueError(f"{name}: matrix and saved trace or replay disagree")
     maxout_duel.verify(
@@ -202,7 +217,9 @@ def measure(folder, row):
     ):
         raise ValueError(f"{name}: trace did not end at its first maxout")
     return host, {
-        "spawn": start_position(folder / f"{name}.SC2Replay", host),
+        "spawn": start_position(replay, host),
+        "requested_seed": row["seed"],
+        "replay_lobby_seed": replay_lobby_seed(replay),
         "clean": review["clean"],
         "capped": review["supply_at_cap"]["total_loops"],
         "first_capped": review["supply_at_cap"]["first"],
@@ -276,6 +293,23 @@ def milestone_time(group, key):
 
 def markdown(pairs):
     matched = [p for p in pairs if p["baseline"]["spawn"] == p["candidate"]["spawn"]]
+    known_seeds = [
+        pair
+        for pair in pairs
+        if all(
+            pair[side].get("replay_lobby_seed") is not None
+            for side in ("baseline", "candidate")
+        )
+    ]
+    different_seeds = [
+        pair
+        for pair in known_seeds
+        if pair["baseline"]["replay_lobby_seed"] != pair["candidate"]["replay_lobby_seed"]
+    ]
+    same_start_seed_mismatches = sum(
+        pair["baseline"]["spawn"] == pair["candidate"]["spawn"]
+        for pair in different_seeds
+    )
     purchase_first = [p for p in matched if p.get("purchase_evidence")]
     purchase_label = "Same start, purchase command first"
     changes = [p["difference"] for p in matched if p.get("difference") is not None]
@@ -291,6 +325,8 @@ def markdown(pairs):
         "A clean case reaches 200/200 and spends zero observed loops at or above the active cap below 200. First 200 uses committed supply, including queued units. Deltas are candidate minus baseline and counts use unrounded game loops. Random profiles are grouped by their pinned race.",
         "",
         f"Starting town halls matched in {len(matched)} of {len(pairs)} pairs. The full groups include both sides of the map. Same start rows include only pairs with identical starting coordinates. Mining paths can still differ.",
+        "",
+        f"Multiplayer lobby seeds differed in {len(different_seeds)} of {len(known_seeds)} pairs with both seeds recorded, including {same_start_seed_mismatches} with the same start. Pairs with missing seed data total {len(pairs) - len(known_seeds)}. Check commands and observations before attributing differences to the bot.",
         "",
         f"Both purchase logs were available for {len(changes)} same-start pairs. Receipts differed in {changed}. In {earlier} of those, the recorded game state already differed before the first receipt change. Check the first difference before attributing a timing change to spending policy.",
         "",
@@ -421,7 +457,7 @@ def markdown(pairs):
         lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",
-        "The last column gives the first differing observation and purchase receipt in game loops through the earlier finish. A dash means no difference. Older logs may lack receipts.",
+        "The last column gives the first differing observation and purchase receipt in game loops through the earlier finish. A dash means no difference. Older logs may lack receipts or replay lobby seeds.",
     ]
     for label, group in groups:
         if not group:
@@ -430,8 +466,8 @@ def markdown(pairs):
             "",
             f"## {label}",
             "",
-            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | First capped interval | Observation / receipt |",
-            "| --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
+            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | Requested seed | Replay lobby seed | First capped interval | Observation / receipt |",
+            "| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- | --- |",
         ]
         for pair in group:
             old, new = pair["baseline"], pair["candidate"]
@@ -441,11 +477,16 @@ def markdown(pairs):
                 if diff
                 else "n/a"
             )
+            seeds = " → ".join(
+                str(seed) if seed is not None else "n/a"
+                for seed in (old.get("replay_lobby_seed"), new.get("replay_lobby_seed"))
+            )
             lines.append(
                 f"| {pair['id']} | {paired_time(old['capped'], new['capped'])} | "
                 f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} | "
                 f"{paired_time(old['cap_ready_loops'], new['cap_ready_loops'])} | "
                 f"{old['spawn']} → {new['spawn']} | "
+                f"{old.get('requested_seed', 'n/a')} | {seeds} | "
                 f"{capped_interval(old['first_capped'])} → {capped_interval(new['first_capped'])} | {change} |"
             )
     return "\n".join(lines)
