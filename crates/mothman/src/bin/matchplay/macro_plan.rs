@@ -925,20 +925,23 @@ impl Frame {
                     plan.committed() && plan.products().all(|p| p.open_slots().next().is_none())
                 });
             // With just one hall the paid worker sets the next deadline.
-            // After opening gas, an idle army line can pay for supply
-            // if mining restores the worker budget before that deadline.
-            let receipts =
-                if halls == 1 && army_budget && self.gas.as_ref().is_some_and(|g| g.completed()) {
-                    let wait = self
-                        .workers
-                        .occupied_producers()
-                        .filter_map(|tag| release_in(world, data, tag, self.race.worker_type()))
-                        .reduce(f32::min)
-                        .unwrap_or_default();
-                    (income::observe(world, self.race).minerals * f64::from(wait) / 22.4) as u32
-                } else {
-                    0
-                };
+            // Use the idle army line's budget only out of contact.
+            // A forward fight can need the same reinforcement as home defense.
+            let receipts = if halls == 1
+                && army_budget
+                && world.enemies.is_empty()
+                && self.gas.as_ref().is_some_and(|g| g.completed())
+            {
+                let wait = self
+                    .workers
+                    .occupied_producers()
+                    .filter_map(|tag| release_in(world, data, tag, self.race.worker_type()))
+                    .reduce(f32::min)
+                    .unwrap_or_default();
+                (income::observe(world, self.race).minerals * f64::from(wait) / 22.4) as u32
+            } else {
+                0
+            };
             let worker = Escrow::default().then(self.workers.price(), receipts, 0);
             let reserve = if halls <= 1 || base.observed_pending() || overlap {
                 worker

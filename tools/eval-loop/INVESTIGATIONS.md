@@ -579,6 +579,16 @@ decisions. Historical Racket experiments are outside the active queue.
    for both. No matched professional example of this rush in 901
    Protoss sides. The construction model gives no unit queue timings.
 
+   **Protect reinforcements during contact.** The six-minute release
+   run caught two lost rush wins against Terran and Protoss. Both
+   became unfinished games at the cutoff. All four changed pairs
+   faced visible opposition at the decision and ordered a Pylon in
+   place of a Zealot. Total estimated trades fell 3,600 resources.
+   Keep the full worker hold while enemies are visible. This protects
+   reinforcement priority during a forward attack even when the
+   mineral line is safe. The extra income allowance applies only
+   outside contact. Urgent supply keeps its priority.
+
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)
    isolates the last open Pylon site. In `winner/T-v-P-3481` lowering

@@ -301,7 +301,7 @@ fn worker_escrow_counts_only_income_before_the_paid_slot_reopens() {
     let (mut world, mut data) = opening();
     world.food_used = 42;
     world.food_cap = 47;
-    // A single attack order costs as much as a provider and takes
+    // A single army order costs as much as a provider and takes
     // more than one construction window. Three lines can fill the cap.
     let army = data.units.get_mut(&48).unwrap();
     army.build_loops = 608.;
@@ -328,6 +328,18 @@ fn worker_escrow_counts_only_income_before_the_paid_slot_reopens() {
     assert_eq!(goal(&world, 99, Action::Wait), 0);
     assert_eq!(goal(&world, 100, Action::Save), 0);
     assert_eq!(goal(&world, 100, Action::Build), 0);
+    // The forward army has made contact. Keep its reinforcement
+    // budget even though nothing is threatening the mineral line.
+    world.enemies.insert(
+        7,
+        Unit {
+            x: 90.,
+            ..unit(7, 48, 1.)
+        },
+    );
+    assert_eq!(goal(&world, 100, Action::Wait), 0);
+    assert_eq!(goal(&world, 150, Action::Wait), 1);
+    world.enemies.clear();
     world.allies.get_mut(&5).unwrap().progress = 0.9;
     assert_eq!(goal(&world, 100, Action::Wait), 0);
     world.allies.get_mut(&5).unwrap().progress = 1.;
