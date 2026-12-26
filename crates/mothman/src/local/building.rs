@@ -164,6 +164,18 @@ impl FirstBuilding {
         let Some(hall) = home_hall(world) else {
             return Ok(None);
         };
+        self.find_from(game, world, data, building, hall, compare_routes)
+    }
+
+    fn find_from(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+        hall: &Unit,
+        compare_routes: bool,
+    ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
         let expansion = building.is_expansion();
         if expansion
             && compare_routes
@@ -358,25 +370,32 @@ impl FirstBuilding {
         if building.is_expansion() || !self.can_place(world, building) {
             return Ok(None);
         }
-        let Some(hall) = home_hall(world) else {
-            return Ok(None);
-        };
-        let request = SiteRequest {
-            sites: home_sites(hall, world),
-            footprint: Footprint::Production,
-            builders: building.producer_tags().collect(),
-            ability: building.ability(),
-        };
-        match request.choose_with_addon_space(
-            game,
-            world,
-            data,
-            building.needs_addon_space(),
-            &mut self.placements_checked,
-        )? {
-            SiteChoice::Unthreatened => self.find_placement(game, world, data, building, false),
-            SiteChoice::Exposed(site) => Ok(site),
+        // A full starting base does not preclude a safe site on another
+        // completed line. Keep the usual order and recheck every route.
+        for hall in production_halls(world) {
+            let request = SiteRequest {
+                sites: home_sites(hall, world),
+                footprint: Footprint::Production,
+                builders: building.producer_tags().collect(),
+                ability: building.ability(),
+            };
+            let placement = match request.choose_with_addon_space(
+                game,
+                world,
+                data,
+                building.needs_addon_space(),
+                &mut self.placements_checked,
+            )? {
+                SiteChoice::Unthreatened => {
+                    self.find_from(game, world, data, building, hall, false)?
+                }
+                SiteChoice::Exposed(site) => site,
+            };
+            if placement.is_some() {
+                return Ok(placement);
+            }
         }
+        Ok(None)
     }
 
     fn can_place(&self, world: &World, building: &ProductionBuilding) -> bool {
@@ -925,12 +944,21 @@ fn local_power(world: &World, hall: &Unit) -> usize {
         .count()
 }
 
-pub fn home_hall(world: &World) -> Option<&Unit> {
+fn completed_halls(world: &World) -> impl Iterator<Item = &Unit> {
     world
         .allies
         .values()
         .filter(|u| town_hall(u, world) && u.progress.is_finite() && u.progress >= 1.)
-        .min_by_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag))
+}
+
+fn production_halls(world: &World) -> Vec<&Unit> {
+    let mut halls: Vec<_> = completed_halls(world).collect();
+    halls.sort_by_cached_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag));
+    halls
+}
+
+pub fn home_hall(world: &World) -> Option<&Unit> {
+    completed_halls(world).min_by_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag))
 }
 
 pub use crate::perception::town_hall;
@@ -1144,6 +1172,29 @@ mod tests {
                 hallucination: true,
                 ..structure(44, 60, 67.)
             },
+        );
+        w.allies.insert(
+            19,
+            Unit {
+                flying: true,
+                ..structure(19, 132, 70.)
+            },
+        );
+        w.allies.insert(
+            20,
+            Unit {
+                progress: 0.7,
+                ..structure(20, 59, 75.)
+            },
+        );
+        w.allies.insert(21, structure(21, 59, 80.));
+        w.dead_units.push(21);
+        assert_eq!(
+            production_halls(&w)
+                .iter()
+                .map(|h| h.tag)
+                .collect::<Vec<_>>(),
+            [15, 2]
         );
         assert_eq!(home_hall(&w).unwrap().tag, 15);
         w.dead_units.push(42);

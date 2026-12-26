@@ -112,6 +112,8 @@ struct Stats {
     orbital_order: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     scans: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mules: Vec<u32>,
     last_supply_order: Option<u32>,
     combat_actions: u32,
     camera_moves: u32,
@@ -876,6 +878,7 @@ pub fn play(
             if stats
                 .scans
                 .last()
+                .max(stats.mules.last())
                 .is_none_or(|t| world.tick.saturating_sub(*t) > 4)
             {
                 scanner::propose(&world, &data, &mut external);
@@ -1100,6 +1103,14 @@ pub fn play(
                     ) {
                         stats.scans.push(world.tick);
                         stats.combat_actions += 1;
+                    } else if matches!(
+                        action,
+                        Action::UnitCommand {
+                            ability: scanner::CALL_MULE,
+                            ..
+                        }
+                    ) {
+                        stats.mules.push(world.tick);
                     } else if matches!(action, Action::UnitCommand { ability: 251, .. }) {
                         stats.inject_orders += 1;
                     } else if !matches!(

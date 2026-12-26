@@ -359,13 +359,19 @@ impl Frame {
         } else {
             3
         };
-        let building = ProductionBuilding::observe_goal(world, data, tech, goal)
-            .ok_or("missing production data")?;
         let sites = world
             .allies
             .values()
-            .filter(|u| u.kind == building.kind() && u.health > 0. && u.progress >= 1.)
+            .filter(|u| u.kind == tech.kind() && u.health > 0. && u.progress >= 1.)
             .count() as u32;
+        // Only overlap new capacity after the opening line is running.
+        // Each dispatched builder must have a matching foundation.
+        let building = if sites >= 3 && goal > sites + 1 {
+            ProductionBuilding::observe_batch(world, data, tech, goal)
+        } else {
+            ProductionBuilding::observe_goal(world, data, tech, goal)
+        }
+        .ok_or("missing production data")?;
         let (gas, research, advanced) = if use_gas {
             let target = if expand {
                 gas_goal(income::observe(world, race))
@@ -811,7 +817,7 @@ impl Frame {
     // at a safe home with enough left for supply, a base and one full round
     // of defenders. Placement and the ledger still check the actual order.
     fn can_grow_production(&self, bank: Resources) -> bool {
-        !self.threatened
+        (!self.threatened && !self.building.observed_pending())
             || (!self.shelter
                 && self.rush.is_none()
                 && self.natural.as_ref().is_some_and(|hall| {

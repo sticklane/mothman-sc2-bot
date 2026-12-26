@@ -261,9 +261,8 @@ impl ProductionBuilding {
         })
     }
 
-    /// A build that needs several facilities before launch can start the
-    /// next one once each outstanding order has a visible foundation.
-    /// Ordinary macro and expansions still finish one at a time.
+    /// Overlap facilities only when each outstanding builder has a
+    /// matching foundation. Expansions still finish one at a time.
     pub fn observe_batch(
         world: &World,
         data: &UnitData,

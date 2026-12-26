@@ -21,7 +21,6 @@ impl Frame {
                 natural,
                 super::super::natural::Action::Build | super::super::natural::Action::Save
             )
-            || !(support.unit.observed_pending() || support.unit.completed_units() > 0)
         {
             return None;
         }
@@ -30,23 +29,39 @@ impl Frame {
         };
         let ready =
             |u: &mothman::world::Unit| live(u) && u.progress >= 1. && !u.flying && !u.lifted();
-        // The current consumer of Orbital energy is counter-battery vision.
-        if !world
-            .enemies
-            .values()
-            .any(|u| matches!(u.kind, 32 | 33) && live(u))
-        {
-            return None;
-        }
         let base = data.units.get(&COMMAND_CENTER)?;
         let orbital = data.units.get(&ORBITAL)?;
+        // A staffed line has no worker order to interrupt. Finish the
+        // morph before the new mineral line opens for production.
+        let idle_window = self.natural.is_some()
+            && self.workers.workers_including_orders() >= self.workers_wanted
+            && self.gas.as_ref().is_some_and(GasProduction::completed)
+            && !self.worker_raid
+            && !self.shelter
+            && self.combat.completed_units() > 0
+            && orbital.build_loops > 0.
+            && pending_base(world, COMMAND_CENTER, data, |progress, hall, danger| {
+                !danger && (1. - progress) * hall.build_loops >= orbital.build_loops
+            });
+        let reserve = if idle_window {
+            self.combat.price().minerals
+        } else if (support.unit.observed_pending() || support.unit.completed_units() > 0)
+            && world
+                .enemies
+                .values()
+                .any(|u| matches!(u.kind, 32 | 33) && live(u))
+        {
+            support.unit.price().minerals
+        } else {
+            return None;
+        };
         let minerals = orbital.mineral_cost.checked_sub(base.mineral_cost)?;
         let gas = orbital.vespene_cost.checked_sub(base.vespene_cost)?;
         if orbital.ability == 0
             || orbital.ability > i32::MAX as u32
             || base.mineral_cost == 0
             || minerals == 0
-            || bank.minerals.checked_sub(minerals)? < support.unit.price().minerals
+            || bank.minerals.checked_sub(minerals)? < reserve
             || bank.gas < gas
             || !world
                 .allies
@@ -93,14 +108,15 @@ mod tests {
         world::{Order, Unit, UnitType},
     };
 
-    #[test]
-    fn orbital_claims_one_idle_hall_and_preserves_the_next_tank() {
-        use super::super::super::natural::Action;
+    use super::super::super::natural::Action;
 
+    fn setup() -> (World, UnitData) {
         let mut data = UnitData::default();
         for (kind, ability, mineral_cost, structure, food_required, food_provided) in [
             (18, 318, 400, true, 0., 15.),
             (19, 319, 100, true, 0., 8.),
+            (20, 320, 75, true, 0., 0.),
+            (49, 561, 50, false, 1., 0.),
             (21, 321, 150, true, 0., 0.),
             (27, 328, 150, true, 0., 0.),
             (33, 591, 150, false, 3., 0.),
@@ -137,6 +153,82 @@ mod tests {
                 },
             );
         }
+        (world, data)
+    }
+
+    #[test]
+    fn use_a_staffed_idle_hall_only_if_it_will_be_ready_for_the_expansion() {
+        let (mut world, mut data) = setup();
+        data.units.get_mut(&COMMAND_CENTER).unwrap().build_loops = 1600.;
+        data.units.get_mut(&ORBITAL).unwrap().build_loops = 560.;
+        world.allies.get_mut(&4).unwrap().progress = 0.5;
+        for (tag, kind) in [(5, 20), (6, 48), (7, 45), (8, 45), (9, 45)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    health: 100.,
+                    progress: 1.,
+                    vespene_contents: if kind == 20 { 1000 } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        let allowed = |w: &World, minerals| {
+            let mut frame = Frame::observe(
+                w,
+                &data,
+                WorkerRace::Terran,
+                true,
+                true,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+            frame.support =
+                super::super::super::support_tech::Plan::observe(w, &data, WorkerRace::Terran);
+            frame
+                .orbital_purchase(
+                    w,
+                    &data,
+                    Resources {
+                        minerals,
+                        ..Default::default()
+                    },
+                    Action::Wait,
+                )
+                .is_some()
+        };
+        assert!(allowed(&world, 200));
+        assert!(!allowed(&world, 199));
+        world.allies.get_mut(&4).unwrap().progress = 0.9;
+        assert!(!allowed(&world, 300));
+        world.allies.get_mut(&4).unwrap().progress = 0.5;
+        world.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+        assert!(!allowed(&world, 300));
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        world.dead_units.push(9);
+        assert!(!allowed(&world, 300));
+        world.dead_units.clear();
+        world.enemies.insert(
+            10,
+            Unit {
+                tag: 10,
+                kind: 48,
+                health: 45.,
+                ..Default::default()
+            },
+        );
+        assert!(!allowed(&world, 300));
+    }
+
+    #[test]
+    fn orbital_claims_one_idle_hall_and_preserves_the_next_tank() {
+        let (mut world, data) = setup();
         let observed = |world: &World| {
             let mut frame = Frame::observe(
                 world,

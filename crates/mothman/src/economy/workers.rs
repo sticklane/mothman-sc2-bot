@@ -136,11 +136,9 @@ impl WorkerProduction {
         unobserved.remove(&ProducerTag(0));
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
-        for unit in world
-            .allies
-            .values()
-            .filter(|u| u.tag != 0 && !u.hallucination && u.health > 0.0)
-        {
+        for unit in world.allies.values().filter(|u| {
+            u.tag != 0 && !u.hallucination && u.health > 0.0 && !world.dead_units.contains(&u.tag)
+        }) {
             // SC2 can reject training on the last frame before completion.
             let ready = unit.progress >= 1.0;
             if unit.kind == worker_type {
