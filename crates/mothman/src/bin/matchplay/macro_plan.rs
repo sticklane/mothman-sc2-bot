@@ -668,7 +668,17 @@ impl Frame {
         base: &ProductionBuilding,
     ) -> Option<u32> {
         let halls = base.completed_count();
-        if !base.observed_pending()
+        // A staffed line can still need several rounds of workers.
+        // Overlap an existing delivery only when every lane is busy.
+        let replenishing = self.supply.started_count() > 0
+            && self.combat.open_slots().next().is_none()
+            && self.workers.open_slots().next().is_none()
+            && self
+                .workers_wanted
+                .saturating_sub(self.workers.workers_including_orders())
+                > halls;
+        if !replenishing
+            && !base.observed_pending()
             && self.workers.workers_including_orders()
                 >= super::natural::expansion_staff(self.workers_wanted)
         {
@@ -801,26 +811,33 @@ impl Frame {
             } else {
                 slots * basic + self.independent_demand(world, data, bank, horizon, halls)
             };
-            // Keep the next expansion affordable between construction
-            // cycles. An expansion in progress has already been paid for.
-            let reserve = if halls > 1 && !base.observed_pending() {
-                base.price().minerals
-            } else {
-                0
-            };
-            // On a single base, fast queues can spend each mining return
-            // before a provider and a worker are affordable together.
-            // Outside a committed wave, fund supply first if those
-            // queues can start another round before it finishes.
-            let prepay = cycles > 1
-                && !sharing
-                && halls == 1
-                && !base.observed_pending()
+            // Prepay on a single base when queues can start twice before
+            // delivery. Otherwise keep the next worker funded. While the
+            // support facility is building, use the next army slot's
+            // budget only if it pays for the whole provider.
+            let flexible = !sharing
                 && pending == 0
                 && self.rush.is_none()
                 && !self.prefer_army
                 && self.combat.completed_units() > 0
+                && !base.observed_pending();
+            let prepay = flexible
+                && cycles > 1
+                && halls == 1
                 && income::observe(world, self.race).mineral_workers > 0;
+            let ramping = flexible
+                && self.combat.price().minerals >= self.supply.price().minerals
+                && self.workers.open_slots().next().is_none()
+                && self.combat.open_slots().next().is_some()
+                && self
+                    .support
+                    .as_ref()
+                    .is_some_and(|p| p.building.observed_pending());
+            let reserve = if halls > 1 && !base.observed_pending() && !ramping {
+                base.price().minerals
+            } else {
+                0
+            };
             // The last forecast order can start at the end of a training
             // cycle. Give a safe expansion until that boundary to cover
             // it. Urgent purchases still use the observed room above.

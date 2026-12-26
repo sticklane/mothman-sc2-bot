@@ -288,6 +288,28 @@ decisions. Historical Racket experiments are outside the active queue.
    or while halls are idle. Broad savings displaced defenders under
    pressure. Counting extra worker cycles alone also delayed the base.
 
+   **Dec 26 overlapping supply.** Keep the first supply book. Use the
+   existing worker and defender escrow to overlap a delivery on a busy
+   mineral line with more than one worker round still needed. Before
+   the first support facility completes, a routine army purchase can
+   yield its budget to a full provider if workers are already training.
+   A funded expansion keeps priority. Broad facility holds delayed the
+   third base or displaced troops under pressure. A blanket post-rush
+   worker forecast also increased Terran blocking. See
+   `tempo-0300/report.md` and `maxout_causes.py`.
+
+   In 18 paired drills against the computer, five Terran and three
+   Protoss games changed before contact. Every changed pair spent less
+   time capped. Across all 18, mean later capped time fell from 70.59 to
+   62.06 seconds. Four reached 200 earlier, four later. All 12 pressure
+   pairs kept their previous commands. At six minutes the five Terrans
+   averaged 2.6 fewer committed workers and 2.8 more army units. The
+   three Protoss averaged two fewer army units. At Robo completion a
+   second Pylon delayed Immortals by 188 to 216 loops. Of 16 nearby
+   pro examples, nine produced an Observer first and seven a Warp Prism.
+   The construction model cannot choose between those units. Compare
+   the next fight and economy before assuming a faster Immortal is best.
+
    **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

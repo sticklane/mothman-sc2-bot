@@ -209,6 +209,18 @@ Two completions in one observation or an ambiguous receipt leave the
 corresponding fields unknown. Read `later_supply` in `matrix.json` for
 every later block, including those that could not be attributed.
 
+Rank the later blocks by race and supply cap with
+`python3 -B tools/eval-loop/maxout_causes.py "$baseline/matrix.json"`.
+Keep the individual case traces beside the matrix. Ready loops count
+time with an idle producer and the gross minerals for an army unit or
+needed worker. Credit loops count the subset where delaying one other
+purchase could cover the entire shortfall. The search looks back one
+observed delivery time before the deadline. It skips previous providers
+of the same type and ambiguous or multi-actor purchases. Each interval
+counts once in the total. Several abilities can cover the same interval.
+This calculation freezes income, production demand, delivery time and
+other debits. Confirm each proposed change in a paired drill.
+
 In a new trace, `mineral_ledger` records the loop, remaining minerals
 after accepted purchases and the explicit mineral hold for that decision.
 Local affordability checks and purchases deferred by the build order

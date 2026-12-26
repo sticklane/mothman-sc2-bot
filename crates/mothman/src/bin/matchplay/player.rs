@@ -32,6 +32,9 @@ mod rush;
 mod scanner;
 #[path = "siege_mode.rs"]
 mod siege_mode;
+#[path = "site_trace.rs"]
+mod site_trace;
+use site_trace::PendingSites;
 #[path = "strategy.rs"]
 mod strategy;
 #[path = "study.rs"]
@@ -125,6 +128,8 @@ struct Stats {
     delayed_errors: BTreeMap<String, u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed_sites: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deferred_placement_samples: Vec<serde_json::Value>,
 }
 
 impl Stats {
@@ -363,6 +368,7 @@ pub fn play(
     };
     let mut previous: Option<Box<World>> = None;
     let mut stats = Stats::default();
+    let mut pending_sites = PendingSites::default();
     let mut first_pair = Vec::new();
     let mut tech_stats = support_tech::Stats::default();
     let mut siege = siege_mode::SiegeMode::default();
@@ -470,7 +476,17 @@ pub fn play(
             .map(|w| std::mem::take(&mut w.placement_failures))
             .unwrap_or_default();
         sites.advance(&world);
+        pending_sites.advance(&world, &data);
         for err in &world.action_errors {
+            // Only the runtime's unambiguous dispatch may change placement.
+            let failed = runtime
+                .failed_site(&world, err)
+                .filter(|order| order.source == 1);
+            if stats.deferred_placement_samples.len() < 8
+                && let Some(sample) = pending_sites.refusal(&world, &data, err, failed)
+            {
+                stats.deferred_placement_samples.push(sample);
+            }
             if maxout {
                 deferred.push(json!({
                     "tick":world.tick, "actor":err.unit_tag, "ability":err.ability,
@@ -489,11 +505,6 @@ pub fn play(
             if !(expansion_error || supply_error || avoid_blocked_sites) {
                 continue;
             }
-            // A late error names the actor, not the build point. Never
-            // infer a site from a newer order or an ambiguous dispatch.
-            let failed = runtime
-                .failed_site(&world, err)
-                .filter(|order| order.source == 1);
             let point = failed.and_then(|order| match order.target {
                 Target::Point { x, y } => Some((x, y)),
                 _ => None,
@@ -997,6 +1008,9 @@ pub fn play(
                     approach.accepted(action);
                 }
                 let purchase = origin.is_some_and(|o| o.source == 1);
+                if purchase && result.accepted() {
+                    pending_sites.record(world.tick, &data, action);
+                }
                 if maxout
                     && (purchase || prefix)
                     && let Action::UnitCommand {

@@ -317,6 +317,22 @@ def last_larva(host):
     return {"lead": lead, "checked": checked, "windows": windows}
 
 
+def _production_availability(frame, race):
+    """Return ready worker, ready army and funded Larva shortage flags."""
+    worker_funded = (
+        frame["workers_committed"] < frame["workers_wanted"]
+        and frame["minerals"] >= WORKER_WAIT_MINERALS
+    )
+    army_funded = frame["army_ready"] and frame["minerals"] >= BASIC_ARMY_MINERALS[race]
+    if race == "Zerg" and frame["larva"] == 0:
+        return False, False, worker_funded or army_funded
+    return (
+        worker_funded and frame["worker_slots"] > 0,
+        army_funded and frame["idle_producers"] > 0,
+        False,
+    )
+
+
 def production_readiness(host):
     """Count loops with gross bank for basic production and no supply or Larva.
 
@@ -332,7 +348,6 @@ def production_readiness(host):
     """
     frames = _checkpoints(host)
     race = host["race"]
-    army_price = BASIC_ARMY_MINERALS[race]
     loops = dict.fromkeys(
         (
             "cap_army_only_loops",
@@ -348,22 +363,16 @@ def production_readiness(host):
     for frame in frames[:-1]:
         if frame["cap"] > frames[0]["cap"]:
             phase = "later"
-        worker_funded = (
-            frame["workers_committed"] < frame["workers_wanted"]
-            and frame["minerals"] >= WORKER_WAIT_MINERALS
-        )
-        army_funded = frame["army_ready"] and frame["minerals"] >= army_price
+        worker, army, larva_shortage = _production_availability(frame, race)
         capped = _at_cap(frame)
         if capped:
             loops[f"{phase}_cap_loops"] += STEP
-        if race == "Zerg" and frame["larva"] == 0 and (worker_funded or army_funded):
+        if larva_shortage:
             if capped:
                 loops["cap_no_larva_loops"] += STEP
             elif frame["used"] < frame["cap"]:
                 loops["room_no_larva_loops"] += STEP
         elif capped:
-            worker = worker_funded and frame["worker_slots"] > 0
-            army = army_funded and frame["idle_producers"] > 0
             if worker or army:
                 loops[f"{phase}_cap_ready_loops"] += STEP
             if worker and army:

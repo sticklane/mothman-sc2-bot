@@ -364,6 +364,89 @@ fn independent_buffer_protects_workers_defense_and_the_expansion() {
 }
 
 #[test]
+fn busy_lines_can_fund_a_second_provider_before_the_base_is_approved() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 46;
+    world.food_used = 42;
+    world.allies.insert(7, unit(7, 19, 0.8));
+    for tag in 101..111 {
+        world.allies.insert(tag, unit(tag, 45, 1.));
+    }
+    for tag in 1..=5 {
+        let hall = tag == 1 || tag == 5;
+        let mut site = unit(tag, if hall { 18 } else { 21 }, 1.);
+        if hall {
+            site.assigned_harvesters = 13;
+        }
+        site.orders.push(Order {
+            ability: if hall { 524 } else { 560 },
+            ..Default::default()
+        });
+        world.allies.insert(tag, site);
+    }
+    let goal = |world: &World, target, cash, action| {
+        let mut f = observed(world, &data);
+        f.workers_wanted = target;
+        f.supply_goal(world, &data, bank(cash, 8), 4, action)
+    };
+    // Three busy Barracks, two busy halls and one Depot underway.
+    // A cycle of mining covers 287. Keep 113, two SCVs and a Marine.
+    assert_eq!(goal(&world, 34, 362, Action::Wait), 0);
+    assert_eq!(goal(&world, 34, 363, Action::Wait), 2);
+    assert_eq!(goal(&world, 30, 363, Action::Wait), 0);
+    assert_eq!(goal(&world, 34, 400, Action::Build), 0);
+    world.allies.get_mut(&2).unwrap().orders.clear();
+    assert_eq!(goal(&world, 34, 363, Action::Wait), 0);
+}
+
+#[test]
+fn parallel_production_preserves_the_next_worker_while_support_is_building() {
+    use super::super::{natural::Action, support_tech};
+    let (mut world, mut data) = opening();
+    // Exercise an army command that can pay for the entire provider.
+    data.units.get_mut(&48).unwrap().mineral_cost = 100;
+    for (kind, ability, cost, supply) in [(27, 328, 150, 0.), (39, 454, 50, 0.), (33, 591, 150, 3.)]
+    {
+        data.units.insert(
+            kind,
+            UnitType {
+                ability,
+                mineral_cost: cost,
+                food_required: supply,
+                structure: supply == 0.,
+                ..Default::default()
+            },
+        );
+    }
+    world.food_cap = 46;
+    world.food_used = 40;
+    for tag in [1, 5] {
+        let mut hall = unit(tag, 18, 1.);
+        hall.orders.push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+        world.allies.insert(tag, hall);
+    }
+    for tag in [2, 3] {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(4, unit(4, 48, 1.));
+    world.allies.insert(6, unit(6, 27, 0.5));
+    let goal = |world: &World, cash, action| {
+        let mut f = observed(world, &data);
+        f.support = support_tech::Plan::observe(world, &data, f.race);
+        f.supply_goal(world, &data, bank(cash, 12), 4, action)
+    };
+    assert_eq!(goal(&world, 149, Action::Wait), 0);
+    assert_eq!(goal(&world, 150, Action::Wait), 1);
+    assert_eq!(goal(&world, 150, Action::Save), 0);
+    world.allies.get_mut(&1).unwrap().orders.clear();
+    assert_eq!(goal(&world, 150, Action::Wait), 0);
+}
+
+#[test]
 fn parallel_supply_leaves_room_for_a_worker_and_the_next_expansion() {
     use super::super::natural::Action;
     let (mut world, data) = opening();

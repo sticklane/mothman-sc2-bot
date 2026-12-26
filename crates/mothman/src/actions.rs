@@ -165,6 +165,11 @@ impl ActionResult {
     pub fn accepted(self) -> bool {
         self == Self::SUCCESS
     }
+
+    /// CantFindPlacementLocation, CantBuildOnThat, CantBuildLocationInvalid.
+    pub fn placement_error(self) -> bool {
+        matches!(self.0, 41 | 42 | 44)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

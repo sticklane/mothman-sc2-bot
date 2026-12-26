@@ -178,9 +178,8 @@ impl PlacementFailures {
     }
 
     fn remember(&mut self, site: FailedSite, result: ActionResult) -> bool {
-        // CantFindPlacementLocation, CantBuildOnThat, CantBuildLocationInvalid.
         // A busy worker or a resource error says nothing about this site.
-        if matches!(result.0, 41 | 42 | 44) {
+        if result.placement_error() {
             self.0.push(site);
             return true;
         }
