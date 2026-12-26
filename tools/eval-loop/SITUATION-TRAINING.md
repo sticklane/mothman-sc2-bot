@@ -1869,6 +1869,16 @@ seconds, survivors and full replay losses. A missing exchange has
 insufficient coverage. A time limit leaves the winner unknown. Repeat
 unchanged controls because multiplayer paths and spawns can vary.
 
+The `renewed_attack` field follows individual attackers. A unit must
+receive a move away from the post while within 12 map units, be observed
+farther out and receive an attack order back within two units of the
+post. Both orders must come from the army controller, be accepted and
+unqueued. The count of returning units can be smaller than the group
+ordered forward that tick. The nearest other fighter is a different
+unit type, measured from the post. It may be on a different assignment.
+The next 30 seconds count deaths across the game. A missing return
+does not rule out continued combat, pursuit or a direct target order.
+
 ## When should a Terran rush retry a defended base?
 
 Start with the two positions from AI Arena games 5228954 and 5229580. On Torches, vary the number of Shield Batteries and when the next Stalkers arrive. On Persephone, vary the timing and strength of a Queen and Roach defense. The Terran player runs its normal rush from the start. The passive Zerg guest spawns completed units and structures, including Protoss defenders on Torches. The guest does not reproduce the original opponent's economy, decisions or micro.

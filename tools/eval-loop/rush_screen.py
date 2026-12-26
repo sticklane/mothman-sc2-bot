@@ -5,7 +5,10 @@ from collections import Counter
 from functools import partial
 from math import dist
 
+from cohesion_review import ARMY_SOURCE
 from front_drill import checked_front, run_cases
+from front_response import FIGHTERS, command_point, target_point
+from return_review import MOVE, appended
 from static_contact import HOME, POST, SETTINGS
 
 WAVE = {"Zerg": 105, "Terran": 48, "Protoss": 73}
@@ -64,6 +67,50 @@ def first_exchange(game, side, tick):
     }
 
 
+def renewed_attack(samples, kind, start):
+    """Find an accepted order back to the post on a withdrawn unit's tag."""
+    if start is None:
+        return None
+    leaving = {}
+    for frame in samples:
+        if frame["tick"] < start:
+            continue
+        allies = {u[0]: u for u in frame["units"] if not u[1] and u[5] > 0}
+        ordered = set()
+        for c in frame["commands"]:
+            if c["code"] != 1 or c["source"] != ARMY_SOURCE or appended(c):
+                continue
+            point = command_point(c)
+            if point is None:
+                continue
+            if c["ability"] == MOVE:
+                for tag in c["tags"]:
+                    unit = allies.get(tag)
+                    if unit and unit[2] == kind:
+                        gap = dist(POST, unit[3:5])
+                        if gap <= 12 and gap < dist(POST, point):
+                            leaving.setdefault(tag, (frame["tick"], gap))
+            elif target_point(c) and dist(POST, point) <= 2:
+                ordered.update(c["tags"])
+        returning = [
+            tag
+            for tag in ordered.intersection(leaving, allies)
+            if dist(POST, allies[tag][3:5]) > leaving[tag][1]
+        ]
+        if returning:
+            support = [u for u in allies.values() if u[2] != kind and u[2] in FIGHTERS]
+            return {
+                "tick": frame["tick"],
+                "withdrew": min(leaving[t][0] for t in returning),
+                "returning": len(returning),
+                "ordered": Counter(allies[t][2] for t in ordered.intersection(allies)),
+                "nearest_other_fighter": min(
+                    (dist(POST, u[3:5]) for u in support), default=None
+                ),
+            }
+    return None
+
+
 def review(path, limit, hashes, *, race):
     host, game, samples, _ = checked_front(
         path,
@@ -78,6 +125,9 @@ def review(path, limit, hashes, *, race):
     live = {u[0] for u in samples[-1]["units"] if not u[1] and u[5] > 0}
     side = host["player_id"]
     change = host.get("shadow", {}).get("first_difference")
+    renewed = renewed_attack(samples, WAVE[race], tick)
+    if renewed:
+        renewed["first_30s"] = first_exchange(game, side, renewed["tick"])
     return {
         "case": path.stem,
         "race": race,
@@ -90,6 +140,7 @@ def review(path, limit, hashes, *, race):
         "nearby_surviving": len(live.intersection(attackers)),
         "first_changed_order": change["tick"] if change else None,
         "first_30s": first_exchange(game, side, tick),
+        "renewed_attack": renewed,
         "own_losses": Counter(k for _, s, k, *_ in game["kills"] if s == side),
         "enemy_losses": Counter(k for _, s, k, *_ in game["kills"] if s == 3 - side),
     }

@@ -48,8 +48,14 @@ decisions. Historical Racket experiments are outside the active queue.
    insufficient time to close kept all four Protoss wins. Across four
    Zerg trials, deaths in 30 seconds fell from 47 to six. By 5:20 the
    same runs lost 56 Lings versus 60, and one Roach versus ten.
-   Inspect the second commitment before crediting a conversion gain.
-   Keep the ladder release unchanged.
+   The first return order sent Lings without Roaches in all four.
+   Requiring Roach support changed all four returns, but lost 57
+   Lings and two Roaches and killed one fewer Spine and Queen. Reject
+   that follow-up. For the release build, all 24 paired openings
+   matched. Check the [second attack](SITUATION-TRAINING.md#can-melee-reach-the-defenders)
+   and `return-1223/report.md` before attributing changes in a short
+   combat drill to the bot. Both packages issued the same orders on
+   the losing Spine recording.
 
    In eight six-minute games on Acropolis, every Rust entry had fewer
    workers at two minutes than its paired Racket entry. Standard Rust got
