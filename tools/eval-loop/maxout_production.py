@@ -393,7 +393,9 @@ def tables(pro, local):
         cases = [r for r in local if r["matchup"] == matchup]
         if not cases:
             continue
-        columns = {k: [r for r in cases if r["arm"] == k] for k in labels}
+        columns = {
+            k: group for k in labels if (group := [r for r in cases if r["arm"] == k])
+        }
         columns.update({k: groups[matchup, k] for k in COHORTS})
         header = ["Measure", *columns]
         rows = [

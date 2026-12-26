@@ -610,6 +610,86 @@ The control replay stays available alongside the new result by hard link.
 Use the same filesystem for both runs. Omit this option when measuring
 repeatability or after changing the game environment.
 
+#### Measure the complete position and macro mechanics
+
+Use the same production reference and the two verified max-out matrices.
+The quiet replay itself must still be beside its report. The roster reader
+verifies both clients, damage, outcome, speed, map name, opening ID and
+replay digest. It checks the saved executable and map fingerprints against
+the matrix. Retain the original files for independent verification.
+Run the following in the arena Python environment with PyTorch installed.
+Use a fresh destination for each evaluation.
+
+```sh
+export PYTHONPATH=".:tools:tools/eval-loop:$arena/pylibs:${PYTHONPATH:-}"
+reference="$out/production/reference.json"
+review="$out/macro"
+mkdir -p "$review"
+python3 -B tools/eval-loop/maxout_pace.py "$out/books/matrix.json" "$reference" "$review/books"
+python3 -B tools/eval-loop/maxout_pace.py "$out/matrix.json" "$reference" "$review/release"
+python3 -B tools/eval-loop/maxout_mechanics.py --pro "$reference" --output "$review/pro.jsonl"
+python3 -B tools/eval-loop/maxout_mechanics.py \
+  --quiet books "$out/books/matrix.json" --quiet release "$out/matrix.json" \
+  --output "$review/quiet.jsonl"
+python3 -B tools/eval-loop/maxout_mechanics_report.py \
+  --pro "$review/pro.jsonl" --quiet "$review/quiet.jsonl" --output "$review/mechanics.md"
+python3 -B tools/eval-loop/maxout_model.py --pro "$review/pro.jsonl" \
+  --quiet "$review/quiet.jsonl" --out "$review/model"
+python3 -B tools/eval-loop/maxout_model.py --pro "$review/pro.jsonl" \
+  --quiet "$review/quiet.jsonl" --capacity-context --out "$review/capacity"
+```
+
+In each pace report, start with the matching openings before a known
+enemy kill. Scouting and pressure can still affect these sides. Read the
+individual worker, base, production and army clocks in `targets.csv`.
+All four must coexist in one observation to earn a core match. Full
+also requires the other structures. Look for the earliest time each
+side actually held the target, which can precede the sampling minute.
+An unmatched roster can reflect a different composition, even if the
+opening matched. Look at missing types and queue availability before
+changing the plan. A lead of 10% is a configurable goal via `--lead-pct`.
+It carries no statistical confidence claim. Training comparisons require
+a separate output with `--split train`. Rush cases have different goals
+and receive no standard opening grade.
+
+Check `economy.md` and `context.json` for successive worker deliveries,
+the roster at each new town hall foundation, losses and supply samples.
+`production.html` compares delivery gaps and output per completed slot.
+Only the quiet observations measure local queue occupancy directly.
+A spell command, an observed effect and an available caster answer
+different questions. Check `mechanics.md` for each separately. Creep
+placement includes Queen and child tumors. Caster time cannot establish
+energy or ability readiness. Tracker events do not measure creep area.
+Local Chrono receipts include the next observed buff when available.
+Professional Chrono and Scan labels use decoded attempts.
+
+The offline network forecasts the next 30 seconds from past observations.
+Use the full replay-disjoint split for training and check recent matched
+validation separately. The capacity fit also observes a trailing window
+of grounded production, deliveries, patch and recent losses. Compare
+each head to its matchup and game clock baseline and to the fit without
+mechanics context. Lower Brier error is better. A worker gap means fewer
+worker completions than completed halls. An army gap means zero field
+deliveries while production exists. Neither label proves an order was
+affordable. The model does not choose or issue commands.
+
+To replay a change, export new quiet observations, keep the old weights
+beside `reference_rates.json` and `evaluation.json`. Score new runs without refitting.
+
+```sh
+python3 -B tools/eval-loop/maxout_model.py --weights "$review/capacity/weights.json" \
+  --quiet "$trial/quiet.jsonl" --out "$trial/forecast"
+```
+
+Read `review.md` for specific discrepancies and suggested replay checks.
+The report only ranks heads that beat the matchup and clock baseline
+in the saved held-out evaluation. It requires that evaluation file.
+Inspect individual outcomes in `quiet.jsonl`. In `quiet_diffs.jsonl`,
+check the map, patch, case, requested seed and actual spawn. A matching
+requested seed need not reproduce the same lobby. Use forecast differences
+to find the first missed action and check the receipt and its consequences.
+Also run the paired active opening and entry drills before publishing.
+
 ### Check which defenders an opening actually produces
 
 For a worker or gas change, run the following with two frozen siege
