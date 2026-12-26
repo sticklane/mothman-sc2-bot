@@ -10,7 +10,7 @@ from pathlib import Path
 
 import builder_drill
 from assault_study import frames, replay, score
-from cohesion_review import first_change
+from cohesion_review import ARMY_SOURCE, COOLDOWN_RISE, first_change
 from native_match import run_match
 from native_opening import sha256
 from reinforcement_drill import march_restarts
@@ -19,6 +19,7 @@ CASES = ("column", "near", "back", "thin", "mass", "light", "solo", "none", "far
 LEVEL = "UltraloveAIE_v2.SC2Map"
 START = 400
 END = 1120
+SIEGE_SOURCE = 8
 
 
 def scenario(key):
@@ -156,6 +157,73 @@ RALLY = Drill(
 )
 
 
+def column_guard(key):
+    """Compare Tank escort against a fixed front and optional threats at home."""
+    if key not in COLUMN_GUARD.cases:
+        raise ValueError("unknown column guard case")
+    waves = []
+
+    def add(tick, ally, kind, count, x, y):
+        waves.append(_wave(COLUMN_GUARD, tick, ally, kind, count, x, y))
+
+    add(200, True, 18, 1, 32.5, 113.5)
+    add(200, True, 18, 1, 32.5, 85.5)
+    # Meet the first wave at the enemy base. In the moving control the
+    # scout instead follows a retreating enemy, changing the route.
+    moving = key == "moving"
+    add(240, True, 48, 1, *((105, 79) if moving else (136, 52)))
+    add(
+        240,
+        False,
+        48,
+        2 if key == "quiet" else 3,
+        *((109, 77) if moving else (138, 52)),
+    )
+    if key != "quiet":
+        add(240, False, 51, 2, *((110, 79) if moving else (138, 54)))
+    add(240, True, 48, 8 if key == "short" else 12, 37, 110)
+    add(440, True, 33, 1, 40, 130)
+    add(440, True, 33, 1, 41, 130)
+    if key == "raid":
+        add(424, False, 49, 2, 33, 106)
+    add(448, True, 48, 1, 40, 128)
+    add(1000, False, 48, 5, 115, 77)
+    add(1000, False, 51, 4, 116, 76)
+    if key == "late":
+        add(500, False, 49, 2, 33, 106)
+    if key == "near":
+        add(1040, False, 48, 3, 108, 75)
+    if key in ("air", "air-early", "air-late"):
+        add({"air-early": 980, "air-late": 1020}.get(key, 1000), False, 55, 1, 115, 75)
+    return waves
+
+
+COLUMN_GUARD = Drill(
+    "AcropolisAIE.SC2Map",
+    6795,
+    "Terran",
+    "Terran",
+    (33, 138),
+    200,
+    2600,
+    (
+        "line",
+        "air",
+        "air-early",
+        "air-late",
+        "raid",
+        "late",
+        "quiet",
+        "short",
+        "near",
+        "moving",
+    ),
+    column_guard,
+    support=True,
+    wait_for_support=True,
+)
+
+
 def ambush(key):
     """Vary support arrival and the second line of defenders in ZvZ seed 5229046."""
     if key not in AMBUSH.cases:
@@ -246,9 +314,13 @@ BUILDER = Drill(
     True,
 )
 NAMES = {
+    18: "CommandCenter",
     32: "SiegeTankSieged",
     33: "SiegeTank",
     48: "Marine",
+    49: "Reaper",
+    51: "Marauder",
+    55: "Banshee",
     311: "Adept",
     74: "Stalker",
     73: "Zealot",
@@ -263,6 +335,7 @@ def check_positions(game, drill, key):
         raise ValueError("unexpected start")
     # Assign each birth only once, even when adjacent spawn areas overlap.
     remaining = list(game["born"])
+    remaining.extend(row[:6] for row in game.get("buildings", ()))
     for w in drill.waves(key):
         x0 = w["dx"] + drill.home[0] + 0.5
         y0 = w["dy"] + drill.home[1] + 0.5
@@ -331,6 +404,79 @@ def rally_contact(observations, losses):
     }
 
 
+def column_change(before, after, start):
+    """The first intervention can be either an escort or a mode change."""
+    source = ARMY_SOURCE
+    for left, right in zip(before, after, strict=True):
+        if left["commands"] != right["commands"]:
+            old, new = (
+                [c for c in frame["commands"] if c["source"] == SIEGE_SOURCE]
+                for frame in (left, right)
+            )
+            if old != new:
+                source = SIEGE_SOURCE
+            break
+    # Still reject mixed interventions, unrelated commands or drift in vision.
+    result = first_change(before, after, start, source=source)
+    return result | {"source": source if result["tick"] is not None else None}
+
+
+def tank_deployments(observations):
+    """Summarize sampled Siege cooldown rises and friendly infantry within 12."""
+
+    def support(tank, infantry):
+        return sum(math.dist(tank[3:5], pos) <= 12 for pos in infantry)
+
+    rows = []
+    active = {}
+    previous = {}
+    previous_tick = None
+    for frame in observations:
+        tick = frame["tick"]
+        units = frame.get("units", ())
+        tanks = {u[0]: u for u in units if not u[1] and u[2] in (32, 33) and u[5] > 0}
+        infantry = [
+            u[3:5] for u in units if not u[1] and u[2] in (48, 50, 51) and u[5] > 0
+        ]
+
+        for tag in list(active):
+            tank = tanks.get(tag)
+            if not tank or (tank[2] == 33 and active[tag]["first_sieged"] is not None):
+                del active[tag]
+                continue
+            if tank[2] != 32:
+                continue
+            row = active[tag]
+            if row["first_sieged"] is None:
+                row["first_sieged"] = tick
+            if (
+                row["first_sieged_shot"] is None
+                and previous_tick == tick - 4
+                and tag in previous
+                and tank[6] > previous[tag][6] + COOLDOWN_RISE
+            ):
+                row["first_sieged_shot"] = tick
+                row["infantry_at_first_sieged_shot"] = support(tank, infantry)
+        for command in frame["commands"]:
+            if command["ability"] != 388 or command["code"] != 1:
+                continue
+            for tag in command["tags"]:
+                if tag not in tanks:
+                    continue
+                row = {
+                    "tag": tag,
+                    "siege_order": tick,
+                    "first_sieged": None,
+                    "first_sieged_shot": None,
+                    "infantry_at_siege_order": support(tanks[tag], infantry),
+                    "infantry_at_first_sieged_shot": None,
+                }
+                rows.append(row)
+                active[tag] = row
+        previous, previous_tick = tanks, tick
+    return rows
+
+
 def review(h, key, binary, level, drill=COVER):
     construction = drill.waves is builder_drill.scenario
     errors = h["stats"]["delayed_errors"]
@@ -360,6 +506,8 @@ def review(h, key, binary, level, drill=COVER):
         scores["contact"] = support_contact(h["study"]["frames"], game["kills"])
     if drill.waves is rally:
         scores["contact"] = rally_contact(h["study"]["frames"], game["kills"])
+    if drill is COLUMN_GUARD:
+        scores["tank_deployments"] = tank_deployments(h["study"]["frames"])
     if construction:
         scores["construction"] = builder_drill.measure(game, frames(h), errors)
     return scores
@@ -380,6 +528,7 @@ def main():
         ("--ramp", RAMP, "Approach the north base on Torches"),
         ("--ambush", AMBUSH, "Reinforce a fight on Ultralove"),
         ("--rally", RALLY, "Regroup against a moving screen on Incorporeal"),
+        ("--column-guard", COLUMN_GUARD, "Guard an advancing Tank column on Acropolis"),
     ):
         mode.add_argument(
             option, dest="suite", action="store_const", const=drill, help=help_text
@@ -428,7 +577,8 @@ def main():
                 path.write_text(json.dumps(h))
             rows[name] = review(h, key, binary, level, drill)
             arms.append(h["study"]["frames"][1:])
-        rows["difference"] = first_change(*arms, drill.start)
+        compare = column_change if suite is COLUMN_GUARD else first_change
+        rows["difference"] = compare(*arms, drill.start)
         return key, rows
 
     with ThreadPoolExecutor(3) as pool:

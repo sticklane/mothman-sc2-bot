@@ -5762,7 +5762,26 @@ export PYTHONPATH="$A/pylibs:tools:tools/eval-loop"
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ambush" "$BASE_SIEGE" "$TEST_SIEGE" --ambush
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ramp" "$BASE_SIEGE" "$TEST_SIEGE" --ramp
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/rally" "$BASE_SIEGE" "$TEST_SIEGE" --rally
+python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/column" "$BASE_SIEGE" "$TEST_SIEGE" --column-guard
 ```
+
+The Acropolis column drill uses two extra Command Centers to activate the
+same guard assignment that left two Tanks with one Marine in TvT seed 6795.
+Both Rust siege binaries need support for injecting allied town halls.
+To isolate the policy, build the control with the same drill support.
+Compare the line against the moving scout, short reserve, two Reaper raid
+timings, three Banshee timings and the variations in infantry strength.
+The computer controls the opposing units after they spawn. Follow the
+actual contact in each replay. The added bases test guard assignment,
+not expansion timing or income.
+
+Check the first changed order in `results.json` and whether the recipients
+were still idle at the guard post. Each `tank_deployments` row starts with
+an accepted Siege Mode command. Compare the first observed deployed form,
+nearby infantry and the first cooldown increase while deployed. A missing
+increase can mean a lost Tank, lost contact or a short observation window.
+A cooldown increase does not establish a hit. Check losses on both sides
+through the cutoff, including the simultaneous fight at home.
 
 Incorporeal uses the separation observed in the blocked third-base drill
 at loop 6916 of seed 7233542. Put a lead Roach ahead of two others, vary

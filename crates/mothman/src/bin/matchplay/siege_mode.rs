@@ -70,8 +70,15 @@ impl SiegeMode {
                     && !enemy.hallucination
                     && enemy.health > 0.
                     && !world.dead_units.contains(&enemy.tag)
-                    && enemy_visible(world, enemy)
             })
+            .collect();
+        // World keeps only visible non-blips. The center cell can still be
+        // fogged at the vision boundary. A mode change targets the Tank
+        // itself, but a directed attack needs the stricter visibility check.
+        let aim: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|e| enemy_visible(world, e))
             .collect();
         let mut excluded = Vec::new();
         let mut siege = Vec::new();
@@ -124,7 +131,7 @@ impl SiegeMode {
                     .any(|enemy| enemy.kind == SIEGED_TANK && edges(tank, enemy) <= range);
             if tank.kind == SIEGED_TANK
                 && !exposed
-                && let Some(tag) = counter_fire(tank, range, &targets, world)
+                && let Some(tag) = counter_fire(tank, range, &aim, world)
             {
                 external.push(Candidate {
                     source: FIRE,
@@ -361,6 +368,32 @@ mod tests {
         world.allies.get_mut(&1).unwrap().orders.clear();
         world.dead_units.push(1);
         assert!(!covers(&world, &data, &target));
+    }
+
+    #[test]
+    fn a_current_contact_at_the_vision_edge_allows_deployment_but_not_a_target_order() {
+        let (mut world, data) = fixture();
+        // A one-row player visibility image with the enemy center in fog.
+        let mut image = vec![8, 8, 18, 4, 8, 16, 16, 1, 26, 16];
+        image.extend([1; 16]);
+        for field in [1, 3, 5, 3, 10] {
+            image.splice(0..0, [field << 3 | 2, image.len() as u8]);
+        }
+        world.visibility_map = World::decode(&image, 1).unwrap().visibility_map;
+        world.enemies.insert(6, unit(6, SIEGED_TANK, 10.));
+        assert_eq!(world.visibility(10., 0.), Some(1));
+        let mut controller = SiegeMode::default();
+        let mut orders = Vec::new();
+        assert_eq!(controller.propose(&world, &data, &mut orders), [1]);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SIEGE);
+        world.allies.get_mut(&1).unwrap().kind = SIEGED_TANK;
+        orders.clear();
+        controller.propose(&world, &data, &mut orders);
+        assert!(orders.is_empty());
+        world.visibility_map = None;
+        controller.propose(&world, &data, &mut orders);
+        assert_eq!(orders[0].target, Target::Unit(6));
     }
 
     #[test]

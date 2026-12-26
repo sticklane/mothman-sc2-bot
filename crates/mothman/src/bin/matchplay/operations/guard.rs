@@ -332,10 +332,10 @@ impl Operations {
         force: &mut Vec<&Unit>,
         enemies: &[&Unit],
         external: &mut Vec<Candidate>,
-    ) {
+    ) -> Option<(Point, f32)> {
         let Some(goal) = self.home.and_then(|home| rally(world, map, home)) else {
             self.guards.clear();
-            return;
+            return None;
         };
         if self.protect_growth {
             self.escort_builder(world, data, map, force, enemies, external);
@@ -488,5 +488,56 @@ impl Operations {
         self.reserve_formed |= supply >= target;
         attack_route(external, goal, route);
         force.retain(|u| !self.guards.contains(&u.tag));
+        let threatened = enemies
+            .iter()
+            .any(|e| distance(xy(e), goal) <= super::HOME_RADIUS * 2.);
+        lend_guards(self.protect_growth, supply >= target, threatened)
+            .then_some((goal, supply - DEPARTURE_SUPPLY))
     }
+
+    // Join the column as it passes the post. Leaving with the departure order
+    // from the main would put the escort a base ahead of the units it covers.
+    pub(super) fn escort_column(
+        &self,
+        world: &World,
+        data: &UnitData,
+        post: (Point, f32),
+        goal: Point,
+        tags: &mut Vec<u64>,
+    ) {
+        let (rally, surplus) = post;
+        if distance(rally, goal) <= super::HOME_RADIUS * 2. {
+            return;
+        }
+        let passing: f32 = self
+            .outbound
+            .iter()
+            .filter(|(_, dest)| **dest == goal)
+            .filter_map(|(tag, _)| world.allies.get(tag))
+            .filter(|u| distance(xy(u), rally) <= ARRIVAL_RADIUS)
+            .filter_map(|u| data.units.get(&u.kind))
+            .filter(|k| k.ground_range > super::MELEE_RANGE && k.air_range == 0.)
+            .map(|k| k.food_required)
+            .sum();
+        let mut need = passing.min(surplus);
+        for tag in &self.guards {
+            if need <= 0. {
+                break;
+            }
+            let u = &world.allies[tag];
+            let k = &data.units[&u.kind];
+            if u.orders.is_empty()
+                && distance(xy(u), rally) <= ARRIVAL_RADIUS
+                && k.air_range > 0.
+                && k.food_required <= need
+            {
+                tags.push(*tag);
+                need -= k.food_required;
+            }
+        }
+    }
+}
+
+pub fn lend_guards(expanding: bool, staffed: bool, threatened: bool) -> bool {
+    expanding && staffed && !threatened
 }

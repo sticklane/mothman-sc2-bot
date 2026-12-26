@@ -177,6 +177,18 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Decisions already made
 
+* Keep a full expansion guard until a ranged ground unit without air
+  coverage passes its post. At a quiet post, let idle anti-air defenders
+  join the same outbound route while retaining a defense group. Keep
+  the stricter target visibility check for explicit fire. In Acropolis
+  seed 6795 the lead Tank fired at 8276 and lived through 8392. The
+  previous version died at 8249 without a sampled cooldown increase.
+  In the [column drills](SITUATION-TRAINING.md#can-support-arrive-before-the-first-casualty)
+  estimated trades improved in seven pairs, tied in one and fell in two
+  Banshee timings. Sending guards from the start of the march put them
+  ahead of the Tanks. Releasing the entire surplus also regressed against
+  air support. Keep both variants out. See `gunnery-1830/report.md`.
+
 * When a lone lead would move closer to a defender and support is late,
   try to meet an available ally first. In `rally-1805` third-base seed
   7233542 the group fired together. Roach losses from 6916 through

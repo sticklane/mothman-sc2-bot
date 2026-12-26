@@ -358,7 +358,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let detector = at_opponent && wave.ally && !wave.home && wave.kind == 129;
                 // Sentinel Missiles are an ability, absent from normal weapon data.
                 let mine = !wave.ally && matches!(wave.kind, 498 | 500);
+                // Recreate the expansion guard assignment before a second attack.
+                let base = expansion
+                    && wave.ally
+                    && !at_opponent
+                    && wave.count == 1
+                    && matches!(wave.kind, 18 | 59 | 86);
                 if !blocker
+                    && !base
                     && !proxy
                     && !mine
                     && !detector

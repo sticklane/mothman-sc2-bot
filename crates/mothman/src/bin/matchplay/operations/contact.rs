@@ -203,8 +203,10 @@ pub(super) fn screen(
     // When nobody can help before the first loss, don't send the lead
     // closer to the defender to wait. Meet the first available ally.
     let gap = distance(xy(front), contact);
-    if support.len() == 1 && distance(rally, contact) < gap && available(front) {
-        if let Some((_, point)) = force
+    if support.len() == 1
+        && distance(rally, contact) < gap
+        && available(front)
+        && let Some((_, point)) = force
             .iter()
             .copied()
             .filter(|u| u.tag != front.tag && available(u))
@@ -213,9 +215,8 @@ pub(super) fn screen(
                 distance(point, contact) > gap && !near_enemy(point, largest_ally)
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-        {
-            rally = point;
-        }
+    {
+        rally = point;
     }
     let mut staging = Vec::new();
     force.retain(|u| {

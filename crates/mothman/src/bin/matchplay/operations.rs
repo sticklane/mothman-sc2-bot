@@ -193,6 +193,7 @@ impl Operations {
                     && (wave_route || self.proposed == Some((*x, *y)))
                 {
                     self.outbound.insert(*tag, (*x, *y));
+                    self.guards.remove(tag);
                 }
             }
         }
@@ -461,11 +462,12 @@ impl Operations {
         if !self.departed && self.wave.is_none() {
             return groups;
         }
+        let mut post = None;
         if self.reserve {
             self.hold_reserve(&mut force, data);
         } else if self.guard_expansion || self.protect_growth {
             let start = external.len();
-            self.stage_guards(world, data, map, &mut force, &visible, external);
+            post = self.stage_guards(world, data, map, &mut force, &visible, external);
             if self.guard_step && !self.guards.is_empty() {
                 // Rally and local combat need the same owner. The rest of
                 // the army keeps its original objective and directive.
@@ -633,13 +635,16 @@ impl Operations {
             }
             self.diversion
                 .redirect(world, data, &mut force, goal, external);
-            let tags = force
+            let mut tags = force
                 .into_iter()
                 .filter(|unit| {
                     ready_for_route(unit, goal) && !in_local_combat(unit, data, &visible)
                 })
                 .map(|unit| unit.tag)
                 .collect();
+            if let Some(post) = post {
+                self.escort_column(world, data, post, goal, &mut tags);
+            }
             self.proposed = Some(goal);
             attack_route(external, goal, tags);
         }
@@ -1343,6 +1348,57 @@ mod tests {
         ops.record(&command, true);
         w.tick = 268;
         assert!(!ops.crossing_group(&w, &mut groups));
+    }
+
+    #[test]
+    fn a_passing_column_can_take_idle_escorts_only_on_its_own_route() {
+        let (mut world, mut data, _) = fixture();
+        let post = (2., 3.);
+        let goal = (90., 70.);
+        data.units.insert(
+            33,
+            UnitType {
+                ground_range: 7.,
+                food_required: 3.,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(9, unit(9, 33, 2., 3.));
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: 16,
+            ..Default::default()
+        });
+        let mut ops = Operations {
+            guards: [2, 3, 4, 5].into(),
+            outbound: [(9, goal)].into(),
+            proposed: Some(goal),
+            ..Default::default()
+        };
+        let escorts = |w: &World, dest, spare| {
+            let mut tags = vec![];
+            ops.escort_column(w, &data, (post, spare), dest, &mut tags);
+            tags
+        };
+        assert!(escorts(&world, (70., 80.), 3.).is_empty());
+        world.allies.get_mut(&9).unwrap().x = 24.;
+        assert!(escorts(&world, goal, 3.).is_empty());
+        world.allies.get_mut(&9).unwrap().x = 2.;
+        assert_eq!(escorts(&world, goal, 2.), [3, 4]);
+        assert_eq!(escorts(&world, goal, 8.), [3, 4, 5]);
+        assert_eq!(ops.guards.len(), 4);
+        let order = Action::UnitCommand {
+            ability: ATTACK,
+            tags: vec![3],
+            queue: false,
+            target: Target::Point {
+                x: goal.0,
+                y: goal.1,
+            },
+        };
+        ops.record(&order, false);
+        assert_eq!(ops.guards.len(), 4);
+        ops.record(&order, true);
+        assert_eq!(ops.guards, [2, 4, 5].into());
     }
 
     #[test]

@@ -156,6 +156,11 @@ CONTRACTS = (
         "not (not idle || fighting || not capable || arrived)",
     ),
     (
+        "bin/matchplay/operations/guard.rs",
+        "lend_guards",
+        "not (threatened || not staffed || not expanding)",
+    ),
+    (
         "bin/matchplay/operations/objective.rs",
         "maintain_attack",
         "not (not supported || not workers || unsupported || not viable)",
@@ -232,7 +237,7 @@ CONTRACTS = (
         "weaker && active && reachable && armed && reloading",
     ),
     (
-        "bin/matchplay/operations.rs",
+        "arbitration.rs",
         "can_recall",
         "capable && not engaged && (outbound || idle)",
     ),
