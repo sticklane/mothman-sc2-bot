@@ -1,9 +1,12 @@
 """Build contracts over straight-line Rust functions in a separate Rattle module."""
 
 import argparse
+import fcntl
 import json
+import os
 import re
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -329,14 +332,32 @@ def extract(source, name, formula):
     return f"#[total]\n{signature}\n    ensures {{ result ≡ ({formula}) }}\n{body}\n"
 
 
-def prepare(work, checkout):
-    # Keep Bazel's workspace path stable to reuse the standard library proofs.
-    # Refuse to clobber any unrelated module.
-    marker = work / ".mothman-rattle"
-    if work.exists() and not marker.is_file():
+def owned_directory(path, marker_name):
+    marker = path / marker_name
+    if path.is_symlink() or (
+        path.exists() and (marker.is_symlink() or not marker.is_file())
+    ):
         raise ValueError(
-            f"choose a fresh external directory for the proof build, got {work}"
+            f"choose a fresh external directory for the proof build, got {path}"
         )
+    return marker
+
+
+def prepare(work, checkout):
+    marker = owned_directory(work, ".mothman-rattle")
+    for name in (
+        ".bazelversion",
+        "MODULE.bazel",
+        "BUILD.bazel",
+        "proofs",
+        "proofs/Lib.antt",
+        "src",
+        "src/lib.rt",
+    ):
+        if (work / name).is_symlink():
+            raise ValueError(
+                f"refusing to replace redirected proof input: {work / name}"
+            )
     program = "\n".join(
         extract((SOURCE / file).read_text(), name, formula)
         for file, name, formula in CONTRACTS
@@ -362,6 +383,38 @@ def prepare(work, checkout):
     (work / "src/lib.rt").write_text(program)
 
 
+def build(bazel, checkout, work, cache, jobs):
+    # Bazel otherwise derives an output base from the workspace path, even
+    # when all proof runs share the same output user root.
+    output = cache / "mothman-rattle-output"
+    with ExitStack() as locks:
+        # Protect both Bazel's shared state and the generated inputs. Lock
+        # directories in a fixed order, including when work.parent == cache.
+        for directory in sorted({work.parent, cache}):
+            directory.mkdir(parents=True, exist_ok=True)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            locks.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        marker = owned_directory(output, ".mothman-rattle-output")
+        prepare(work, checkout)
+        output.mkdir(exist_ok=True)
+        marker.touch()
+        subprocess.run(
+            [
+                bazel,
+                "--batch",
+                "--ignore_all_rc_files",
+                f"--output_user_root={cache}",
+                f"--output_base={output}",
+                "build",
+                f"--jobs={jobs}",
+                ":orders",
+            ],
+            cwd=work,
+            check=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -371,7 +424,11 @@ def main():
         "work", type=Path, help="dedicated proof directory outside the repository"
     )
     parser.add_argument("--bazel", default="bazel")
-    parser.add_argument("--cache", type=Path, help="external Bazel output root")
+    parser.add_argument(
+        "--cache",
+        type=Path,
+        help="external cache to reuse across proof work directories",
+    )
     parser.add_argument("--jobs", type=int, default=6)
     args = parser.parse_args()
     checkout, work = args.checkout.resolve(), args.work.resolve()
@@ -379,23 +436,14 @@ def main():
         parser.error("build Rattle in the specified checkout first")
     if work.is_relative_to(SOURCE.parents[2]) or args.jobs < 1:
         parser.error("use an external work directory and a positive job count")
-    cache = args.cache.resolve() if args.cache else work.parent / f"{work.name}-cache"
-    if cache.is_relative_to(SOURCE.parents[2]) or cache.is_relative_to(work):
+    cache = (args.cache or Path.home() / "sc2-local-arena/rattle-cache").resolve()
+    if (
+        cache.is_relative_to(SOURCE.parents[2])
+        or cache.is_relative_to(work)
+        or work.is_relative_to(cache)
+    ):
         parser.error("use a separate external cache")
-    prepare(work, checkout)
-    subprocess.run(
-        [
-            args.bazel,
-            "--batch",
-            "--ignore_all_rc_files",
-            f"--output_user_root={cache}",
-            "build",
-            f"--jobs={args.jobs}",
-            ":orders",
-        ],
-        cwd=work,
-        check=True,
-    )
+    build(args.bazel, checkout, work, cache, args.jobs)
 
 
 if __name__ == "__main__":

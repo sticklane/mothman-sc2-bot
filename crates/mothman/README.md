@@ -186,8 +186,13 @@ downloads build dependencies and checks the standard library.
 
 ```bash
 python3 -B -m unittest discover -s crates/mothman/proof -p test_rattle.py
-python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-orders"
+python3 -B crates/mothman/proof/rattle.py "$ANTT_ROOT/../rattle" "$ARENA/rattle-orders" --cache "$ARENA/rattle-cache"
 ```
+
+Keep `--cache` fixed across trials, even when the proof workspace changes.
+Each cache holds one Bazel output tree. Runs sharing a cache take turns.
+Keep the generated source and the build log for each trial. The Bazel
+links in older workspaces can point to the newest build.
 
 Pass `--bazel` with an absolute executable path if needed. The script
 extracts Rust functions whose syntax is shared with Rattle
