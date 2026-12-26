@@ -15,7 +15,7 @@ new observation invalidates the decision, record that observation before
 reopening it. A flag or archived binary alone is not an open investigation.
 
 Evidence below lives under `~/sc2-local-arena/eval-loop/runtime/checks/`.
-Reviewed Dec 25, 2026. The list covers recent Rust gameplay and release
+Reviewed Dec 26, 2026. The list covers recent Rust gameplay and release
 decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
@@ -134,7 +134,35 @@ decisions. Historical Racket experiments are outside the active queue.
    two repeats of its predecessor. Keep the strict gate. See
    `paired-2253/pace.md` and `paired-2253/report.md`.
 
-   **Release decision for 7c00e39c45c6.** Keep df0d4f64c28b live.
+   **Release decision for 59d1edfb9825.** Promote the staffed Orbital,
+   MULE and parallel production changes. Keep the first provider in
+   the opening and leave later spending on the shared ledger. All 36
+   matched professional Terran sides started an Orbital at 19 SCVs,
+   before their natural. Ours uses a later idle window while the
+   natural finishes. In the four original active starts the morph
+   was the first changed order against 7c00e39c45c6. The first seven
+   SCV births, natural and first Marine held in the income trial.
+
+   Against df0d4f64c28b, the 24 six-minute pairs gained nine supply
+   and lost one visible worker in total. One PvP enemy changed its
+   construction order. Across seven eight-minute Terran comparisons
+   the new build gained 44 supply and 48 SCVs including gas workers.
+   Estimated trades improved in six. The longer checks share starts
+   with the shorter ones. See `cadence-2347/report.md`.
+
+   All 36 unchallenged cases reached 200 and none passed zero. Mean
+   capped time was 6.24 seconds at the starting cap and 77.22 later.
+   Total time per game rose 0.4 seconds on the 21 matching starts.
+   Protoss trained the fourth Probe on time despite reaching 15/15.
+   Keep counting those loops. All 18 standard openers ordered supply
+   on the first observation with 100 minerals after the planned workers.
+   Reject saving a full worker cycle for an earlier Depot. That moved
+   the block from 46 to 54 and delayed 200 by 13.9 seconds. Trace the
+   last discretionary purchase before the supply deadline and check
+   producer availability at that deadline, including Larva. See
+   `cadence-2347/early.md` and `cadence-2347/peer.md`.
+
+   **Earlier decision for 7c00e39c45c6.** Held that build off the ladder.
    In the rebuilt matrix, 36/36 reached 200 and 0/36 passed zero.
    Mean capped time was 6.22 seconds before the first capacity increase
    and 84.68 seconds later. A free producer with gross funds was present
