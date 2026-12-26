@@ -87,6 +87,26 @@ theorem provider_keeps_round (bank provider halls worker defender : Nat)
     halls * worker + defender ≤ bank - provider := by
   omega
 
+-- During a hold the bank can rise from its initial balance to the price
+-- of the provider. One upper bound covers every intermediate balance.
+-- The projection here stays fixed. Rust recomputes it each observation.
+theorem base_out_of_reach (bank provider receipts base : Nat) :
+    max bank provider + receipts < base ↔
+      ∀ cash, bank ≤ cash → cash ≤ max bank provider → cash + receipts < base := by
+  constructor
+  · intro h cash _ upper
+    exact Nat.lt_of_le_of_lt (Nat.add_le_add_right upper receipts) h
+  · intro h
+    exact h _ (Nat.le_max_left bank provider) (Nat.le_refl _)
+
+-- A saturating Rust addition cannot turn a reachable base into an
+-- unreachable one when the base price fits the resource counter.
+theorem saturated_forecast (bank provider receipts base limit : Nat)
+    (fits : base ≤ limit) :
+    min (max bank provider + receipts) limit < base ↔
+      max bank provider + receipts < base := by
+  omega
+
 -- Emit tab-separated inputs and demand for a Rust parity check.
 def printCases : IO Unit := do
   for slots in [:5] do

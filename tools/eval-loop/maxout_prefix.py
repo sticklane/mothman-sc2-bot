@@ -195,18 +195,24 @@ def compare(left, right, *, matching_start):
     ]
     common = None
     state = None
+    decision = None
     for a, b in zip(*frames, strict=True):
         if a != b:
-            state = {
-                "tick": a["tick"],
-                "fields": {
-                    key: [a.get(key), b.get(key)]
-                    for key in sorted(a.keys() | b.keys())
-                    if a.get(key) != b.get(key) or (key in a) != (key in b)
-                },
+            fields = {
+                key: [a.get(key), b.get(key)]
+                for key in sorted(a.keys() | b.keys())
+                if a.get(key) != b.get(key) or (key in a) != (key in b)
             }
+            # Matchplay adds this planner output after recording the checkpoint.
+            expansion = fields.pop("expansion_action", None)
+            if expansion is not None and decision is None:
+                decision = {"tick": a["tick"], "fields": {"expansion_action": expansion}}
+            if fields and state is None:
+                state = {"tick": a["tick"], "fields": fields}
+        if state is None:
+            common = {key: a[key] for key in ("tick", "used", "cap", "workers", "minerals")}
+        elif decision is not None:
             break
-        common = {key: a[key] for key in ("tick", "used", "cap", "workers", "minerals")}
 
     receipt = first_difference(left, right, "purchases", cutoff)
     command = first_difference(left, right, "unit_commands", cutoff)
@@ -256,12 +262,13 @@ def compare(left, right, *, matching_start):
         },
         "matching_start": matching_start,
         "first_state_difference": state,
+        "first_policy_difference": decision,
         "first_command_difference": command,
         "first_receipt_difference": receipt,
         "purchase_window": followup,
         "policy_evidence": evidence,
         "policy_evidence_basis": (
-            "Different command on matching pre-command checkpoints"
+            "Different command on matching recorded pre-command state"
             if evidence
             else None
         ),

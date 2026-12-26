@@ -44,6 +44,11 @@ that fit, and both types of army order use each forecast slot once.
 It assumes the arithmetic fits in a Rust `u32`. It does not predict the
 arrival of Larva, minerals or supply.
 
+For independent queues, the same file checks when the next base stays
+unaffordable as the bank rises to the supply price. The test includes
+the equality boundary and saturating addition. It assumes a fixed income
+estimate for one worker cycle. The planner updates that estimate each frame.
+
 `lean --run Supply.lean` emits 3,125 cases with columns for slots, basic
 supply, advanced supply, gas, cost and total demand. The Rust test
 `advanced_orders_replace_exactly_one_funded_slot_each` checks the same

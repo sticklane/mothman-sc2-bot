@@ -296,6 +296,66 @@ fn fast_parallel_queues_save_for_supply_after_the_wave() {
 }
 
 #[test]
+fn a_staffed_main_can_fund_supply_during_expansion() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 63;
+    world.food_used = 59;
+    data.units.get_mut(&48).unwrap().build_loops = 520.;
+    data.units.get_mut(&18).unwrap().food_provided = 15.;
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 16;
+    for tag in 2..=4 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(5, unit(5, 18, 0.1));
+    world.allies.insert(6, unit(6, 48, 1.));
+    let goal = |world: &World, missing, action| {
+        let mut frame = observed(world, &data);
+        frame.workers_wanted = frame.workers.workers_including_orders() + missing;
+        frame.supply_goal(world, &data, bank(100, 8), 4, action)
+    };
+    assert_eq!(goal(&world, 0, Action::Wait), 1);
+    assert_eq!(goal(&world, 0, Action::Build), 0);
+    assert_eq!(goal(&world, 1, Action::Wait), 0);
+    world.allies.get_mut(&5).unwrap().progress = 0.8;
+    assert_eq!(goal(&world, 0, Action::Wait), 0);
+}
+
+#[test]
+fn busy_halls_protect_the_next_base_within_one_worker_cycle() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 110;
+    world.food_used = 100;
+    for tag in 2..=5 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    for tag in [1, 6] {
+        let mut hall = unit(tag, 18, 1.);
+        hall.assigned_harvesters = 10;
+        hall.orders.push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+        world.allies.insert(tag, hall);
+    }
+    world.allies.insert(7, unit(7, 48, 1.));
+    let goal = |world: &World, cash, action| {
+        let mut f = observed(world, &data);
+        f.workers_wanted = 32;
+        f.supply_goal(world, &data, bank(cash, 20), 4, action)
+    };
+    // Twenty miners project 220 minerals. A 400 mineral base is
+    // within reach at 180. Below 100 a goal asks the ledger to save.
+    assert_eq!(goal(&world, 50, Action::Wait), 1);
+    assert_eq!(goal(&world, 179, Action::Wait), 1);
+    assert_eq!(goal(&world, 180, Action::Wait), 0);
+    assert_eq!(goal(&world, 100, Action::Save), 0);
+    world.allies.get_mut(&6).unwrap().orders.clear();
+    assert_eq!(goal(&world, 50, Action::Wait), 0);
+}
+
+#[test]
 fn independent_buffer_protects_workers_defense_and_the_expansion() {
     use super::super::natural::Action;
     let (mut world, data) = opening();
@@ -735,6 +795,36 @@ fn a_pending_natural_alone_does_not_reorder_the_first_defenders() {
     assert_eq!(forecast(&world), 1);
     world.allies.remove(&2);
     assert_eq!(forecast(&world), 0);
+}
+
+#[test]
+fn staffed_halls_hold_the_next_base_against_continuous_training() {
+    use super::super::natural::{Action, Planner};
+    use mothman::local::goals::Census;
+    let (mut world, data) = opening();
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 16;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    world.allies.insert(3, unit(3, 18, 1.));
+    let mut frame = observed(&world, &data);
+    frame.workers_wanted = 32;
+    let mut planner = Planner::default();
+    let mut decide = |workers, minerals, home_enemy_value| {
+        let census = Census {
+            workers,
+            bases: 2,
+            friendly_supply: 10.,
+            friendly_value: 400.,
+            home_enemy_value,
+            ..Default::default()
+        };
+        planner
+            .observe(&world, census, &frame, bank(minerals, 12), 0, None)
+            .unwrap()
+    };
+    assert_eq!(decide(31, 350, 0.), Action::Wait);
+    assert_eq!(decide(32, 350, 0.), Action::Save);
+    assert_eq!(decide(32, 350, 50.), Action::Wait);
+    assert_eq!(decide(32, 400, 0.), Action::Build);
 }
 
 #[test]

@@ -355,6 +355,35 @@ decisions. Historical Racket experiments are outside the active queue.
    eight. Estimated army trades fell by 675 in total. Watch the
    reinforcement timing in the two losing Terran exchanges.
 
+   **Dec 26 rush supply and the third base.** Leave the first provider
+   in the opening. After the wave, a staffed main can fund supply while
+   the natural builds if the natural would deliver too late. On several
+   bases with busy worker queues, protect the next base when it is within
+   one worker cycle of income. Otherwise fast army queues can save for
+   supply. A safe, staffed economy now saves for expansion across races.
+   The ledger still requires observed cash. Threats release the reserve.
+
+   In `bills-0433/cycle` prepaying alone delayed the 40th worker by
+   10.1 seconds across 18 seeded rush pairs. Replay births and deaths
+   showed no worker losses before 40. Saving for the next base as well
+   cut the mean delay to 0.7 seconds. Across the full 24 contested pairs
+   in `bills-0433/staffed`, 19 changed commands, 13 reached 200 sooner,
+   six later and five tied. Later capped time fell from 56.0 to 34.6
+   seconds and capped time with a funded idle producer from 35.2 to
+   20.3. First 200 came 9.9 seconds earlier, including 6.8 seconds less
+   at 199. The average gain at 180 was only 0.3 seconds. These are
+   post-contact outcomes. The matching check covers the first decision.
+
+   All nine rush Protoss pairs cleared 63, with a cost of 8.6 seconds
+   to 60. In PR-v-T-2309 an enemy appeared at loop 10576 and the
+   expansion reserve released. The third Nexus finished 26 seconds late.
+   Check that threat against player vision before changing the safety
+   rule. All nine rush Terran pairs spent less time capped, though five
+   still touched 110. Standard T-v-T-789 added 23.6 capped seconds.
+   Its first changed expansion decision preceded the first changed
+   command by 52 loops. Use `first_policy_difference` to distinguish the
+   planner output from the observed counters in `maxout_prefix.py`.
+
    **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

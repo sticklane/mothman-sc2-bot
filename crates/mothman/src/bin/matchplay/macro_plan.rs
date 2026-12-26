@@ -234,6 +234,12 @@ fn funds_reinforcement(
     bank >= building + base + supply + sites * unit
 }
 
+// Price the base before starting a supply hold and again at the
+// provider's purchase price. See Supply.lean for the interval check.
+fn base_out_of_reach(bank: u32, provider: u32, receipts: u32, base: u32) -> bool {
+    bank.max(provider).saturating_add(receipts) < base
+}
+
 #[cfg(test)]
 #[path = "opening_job_tests.rs"]
 mod opening_job_tests;
@@ -698,6 +704,46 @@ impl Frame {
         })
     }
 
+    // Fast production can spend each receipt before a provider is affordable.
+    // Count income only to decide if the next base is within reach.
+    fn prepay_supply(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        base: &ProductionBuilding,
+        cycles: u32,
+    ) -> bool {
+        let halls = base.completed_count();
+        let mining = income::observe(world, self.race);
+        if halls == 0 || mining.mineral_workers == 0 {
+            return false;
+        }
+        if base.observed_pending() {
+            // A fully staffed main has no next worker to reserve while
+            // the natural is being built. Its coming supply is checked below.
+            return halls == 1 && self.workers.workers_including_orders() >= self.workers_wanted;
+        }
+        if cycles < 2 {
+            return false;
+        }
+        if halls == 1 {
+            return true;
+        }
+        // Give open worker slots and a base within one worker cycle priority.
+        let Some(worker) = data.units.get(&self.race.worker_type()) else {
+            return false;
+        };
+        self.workers.open_slots().next().is_none()
+            && worker.build_loops > 0.
+            && base_out_of_reach(
+                bank.minerals,
+                self.supply.price().minerals,
+                (mining.minerals * f64::from(worker.build_loops) / 22.4) as u32,
+                base.price().minerals,
+            )
+    }
+
     // Compare production through the next delivery with the room already
     // available or on order. The ledger only spends actual supply.
     fn supply_goal(
@@ -806,21 +852,16 @@ impl Frame {
             } else {
                 slots * basic + self.independent_demand(world, data, bank, horizon, halls)
             };
-            // Prepay on a single base when queues can start twice before
-            // delivery. Otherwise keep the next worker funded. While the
-            // support facility is building, use the next army slot's
-            // budget only if it pays for the whole provider.
             let flexible = !sharing
                 && pending == 0
                 && self.rush.is_none()
                 && !self.prefer_army
-                && self.combat.completed_units() > 0
-                && !base.observed_pending();
-            let prepay = flexible
-                && cycles > 1
-                && halls == 1
-                && income::observe(world, self.race).mineral_workers > 0;
+                && self.combat.completed_units() > 0;
+            let prepay = flexible && self.prepay_supply(world, data, bank, base, cycles);
+            // A support facility in progress can use one army slot's
+            // budget only if it pays for the whole provider.
             let ramping = flexible
+                && !base.observed_pending()
                 && self.combat.price().minerals >= self.supply.price().minerals
                 && self.workers.open_slots().next().is_none()
                 && self.combat.open_slots().next().is_some()

@@ -228,6 +228,48 @@ class PrefixTests(TestCase):
         self.assertFalse(report["policy_evidence"])
         self.assertEqual(report["first_receipt_difference"]["candidate"]["result"], 2)
 
+    def test_expansion_action_is_logged_separately_from_recorded_state(self):
+        baseline, candidate = host(), host()
+        for frame in baseline["checkpoints"][1:4]:
+            frame["expansion_action"] = "Wait"
+        for frame in candidate["checkpoints"][1:4]:
+            frame["expansion_action"] = "Save"
+        candidate["unit_commands"] = [*candidate["unit_commands"], receipt(12, 16)]
+        candidate["checkpoints"][4]["minerals"] = 100
+
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_policy_difference"], {
+            "tick": 4, "fields": {"expansion_action": ["Wait", "Save"]},
+        })
+        self.assertEqual(report["first_state_difference"], {
+            "tick": 16, "fields": {"minerals": [50, 100]},
+        })
+        self.assertEqual(report["last_common_state"]["tick"], 12)
+        self.assertEqual(report["first_command_difference"]["tick"], 12)
+        self.assertTrue(report["policy_evidence"])
+        self.assertFalse(
+            compare(baseline, candidate, matching_start=False)["policy_evidence"]
+        )
+
+        candidate["checkpoints"][3]["capacity"] = "placement"
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_state_difference"], {
+            "tick": 12, "fields": {"capacity": [None, "placement"]},
+        })
+        self.assertFalse(report["policy_evidence"])
+
+    def test_policy_difference_can_follow_the_first_state_difference(self):
+        baseline, candidate = host(), host()
+        candidate["checkpoints"][0]["minerals"] = 100
+        candidate["checkpoints"][1]["expansion_action"] = "Save"
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_state_difference"]["tick"], 0)
+        self.assertEqual(report["first_policy_difference"], {
+            "tick": 4, "fields": {"expansion_action": [None, "Save"]},
+        })
+        self.assertIsNone(report["last_common_state"])
+        self.assertFalse(report["policy_evidence"])
+
     def test_shorter_normal_finish_excludes_other_arms_terminal_tick_orders(self):
         baseline, candidate = host(), host()
         baseline["end_tick"] = 8

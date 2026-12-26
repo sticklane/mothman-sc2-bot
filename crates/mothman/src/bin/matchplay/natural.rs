@@ -368,14 +368,10 @@ impl Planner {
             && frame.opening.is_none()
             && mothman::local::income::observe(world, frame.race).mineral_workers > 0
         {
-            // Continuous Larva spending can drain a fully staffed line
-            // before the next Hatchery is affordable. Recheck safety and
+            // Continuous training can drain a fully staffed line
+            // before the next base is affordable. Recheck safety and
             // staffing every frame. The ledger still buys urgent supply.
-            if frame.race == mothman::economy::WorkerRace::Zerg
-                && c.bases > 1
-                && c.workers >= demand
-                && c.friendly_value >= f64::from(cost)
-            {
+            if c.bases > 1 && c.workers >= demand && c.friendly_value >= f64::from(cost) {
                 action = Action::Save;
             } else if can_defer_basic(
                 c,

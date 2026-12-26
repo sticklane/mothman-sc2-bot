@@ -317,6 +317,11 @@ issued no corresponding order on that tick. The first four accepted
 worker orders expose delays that can make time at cap look better.
 Check each receipt's result and follow the builder to the foundation.
 Matching checkpoints only cover the recorded fields.
+Read `first_policy_difference` for the first change in the planner's
+`expansion_action`. The planner adds that decision to the checkpoint
+after observing the game. `policy_evidence` requires a matching replay
+start and a changed command before any difference in the other recorded
+checkpoint fields, including on the command's own loop.
 
 When purchases differ, `purchase_window` groups accepted order ticks by
 ability and actor from the first changed purchase to the earlier of the
