@@ -196,6 +196,19 @@ gross minerals. Check builder or Larva availability and the spending
 ledger before treating it as a purchase opportunity. Multiple possible
 sources for the first increase leave the result unknown.
 
+For later blocks, open **Longest supply block after the opening**. The
+matrix links the wait to a replay completion and the accepted purchase.
+Subtract the order tick from the foundation tick to see how long the
+builder took to start. Check the bank at the estimated deadline against
+the other purchases due through the original order. An expansion can
+lift the cap too. A bank large enough for a Depot can still be committed
+to that expansion. Overlords match by Larva tag and have no foundation.
+If used supply falls below an unchanged cap, `supply_freed` records
+the drop. That interval has no new provider deadline.
+Two completions in one observation or an ambiguous receipt leave the
+corresponding fields unknown. Read `later_supply` in `matrix.json` for
+every later block, including those that could not be attributed.
+
 For Zerg, open **Last Larva before a supply block**. The report uses
 the first Overlord's accepted order and the observed capacity increase
 to measure delivery time. An overlapping Hatchery or second Overlord

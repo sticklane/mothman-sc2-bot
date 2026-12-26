@@ -9,6 +9,7 @@ They cannot determine affordability, policy intent, or preventability.
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from itertools import pairwise
+from math import hypot
 
 STEP = 4
 MEANINGFUL_LOOPS = 112
@@ -92,21 +93,23 @@ def _at_cap(frame):
     return frame["used"] >= frame["cap"] and frame["cap"] < 200
 
 
+# Worker, provider and town hall abilities, then replay unit names.
+SUPPLY = {
+    "Terran": (524, 319, 318, b"SupplyDepot", b"CommandCenter"),
+    "Protoss": (1006, 881, 880, b"Pylon", b"Nexus"),
+    "Zerg": (1342, 1344, 1152, b"Overlord", b"Hatchery"),
+}
+
+
 def first_supply(host):
     """Audit the opening independently of later production forecasts.
 
     Keep demand and receipt-to-capacity time fixed to reconstruct the last
     possible order tick. A negative deadline precedes the start of play.
     """
-    abilities = {
-        # Worker, provider, town hall
-        "Terran": (524, 319, 318),
-        "Protoss": (1006, 881, 880),
-        "Zerg": (1342, 1344, 1152),
-    }
-    if not host.get("purchases") or host.get("race") not in abilities:
+    if not host.get("purchases") or host.get("race") not in SUPPLY:
         return None
-    worker, provider, hall = abilities[host["race"]]
+    worker, provider, hall, _, _ = SUPPLY[host["race"]]
     frames = _checkpoints(host)
     rise = next((f["tick"] for f in frames if f["cap"] > frames[0]["cap"]), None)
     if rise is None:
@@ -137,6 +140,75 @@ def first_supply(host):
             else None
         ),
     }
+
+
+def _deliveries(host, events):
+    """Match completed structures by site and Overlords by their Larva tag."""
+    _, ability, base, provider, hall = SUPPLY[host["race"]]
+    orders = [o for o in host.get("purchases", []) if o["result"] == 1]
+    sites = {}
+    for event in events:
+        kind = event["_event"].rsplit(".", 1)[-1]
+        tick = event["_gameloop"]
+        tag = event["m_unitTagIndex"], event["m_unitTagRecycle"]
+        if kind == "SUnitDoneEvent" and tag in sites:
+            site = sites.pop(tag)
+            name, start = site["m_unitTypeName"], site["_gameloop"]
+            matches = [
+                o for o in orders
+                if o["ability"] == (base if name == hall else ability)
+                and o["tick"] <= start and o.get("target")
+                and hypot(o["target"][0] - site["m_x"], o["target"][1] - site["m_y"]) < 1.01
+            ]
+        elif event.get("m_controlPlayerId") != host["player_id"]:
+            continue
+        elif kind == "SUnitInitEvent" and event.get("m_unitTypeName") in (provider, hall):
+            sites[tag] = event
+            continue
+        elif kind == "SUnitBornEvent" and tick and event.get("m_unitTypeName") == b"Overlord":
+            name, start = b"Overlord", None
+            creator = event.get("m_creatorUnitTagIndex"), event.get("m_creatorUnitTagRecycle")
+            matches = [
+                o for o in orders
+                if o["ability"] == ability and o["tick"] < tick and len(o.get("actors", [])) == 1
+                and ((o["actors"][0] >> 18) & 0x3fff, o["actors"][0] & 0x3ffff) == creator
+            ]
+        else:
+            continue
+        yield tick, name.decode(), start, matches[0]["tick"] if len(matches) == 1 else None
+
+
+def later_supply(host, events):
+    """Keep every later cap, including waits with no unique delivery or order."""
+    frames = _checkpoints(host)
+    first = next((f["tick"] for f in frames if f["cap"] > frames[0]["cap"]), None)
+    if first is None:
+        return []
+    spans = _intervals(
+        frames, lambda f, _: f["tick"] >= first and _at_cap(f), lambda f: f["cap"]
+    )
+    deliveries = list(_deliveries(host, events))
+    for span in spans:
+        span["cap"] = span.pop("group")
+        end = span["end"]
+        after = frames[end // STEP]
+        if after["cap"] == span["cap"] and after["used"] < after["cap"]:
+            # A Drone starting construction can free supply without a delivery.
+            span["supply_freed"] = frames[end // STEP - 1]["used"] - after["used"]
+            continue
+        matches = [d for d in deliveries if end - STEP < d[0] <= end]
+        if len(matches) != 1 or after["cap"] <= span["cap"]:
+            continue
+        done, source, foundation, order = matches[0]
+        span.update(source=source, completed=done, foundation=foundation, order=order)
+        if order is None:
+            continue
+        # Keep the observed travel, construction and sampling delay fixed.
+        deadline = order - span["loops"]
+        span["deadline"] = deadline
+        if deadline >= 0 and deadline % STEP == 0:
+            span["bank"] = frames[deadline // STEP]["minerals"]
+    return spans
 
 
 def last_larva(host):

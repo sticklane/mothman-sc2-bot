@@ -9,7 +9,9 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout_books import compare
-from maxout_review import CAP_PHASES, analyze, first_supply, last_larva, production_readiness
+from maxout_review import (
+    CAP_PHASES, analyze, first_supply, last_larva, later_supply, production_readiness,
+)
 from native_opening import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -104,7 +106,7 @@ def verify_replay(replay, host, guest, pylibs):
         sys.path.append(str(pylibs))
     try:
         with _streams(replay) as (archive, header, protocol):
-            verify_replay_streams(
+            return verify_replay_streams(
                 archive, header, protocol, host, guest, host_id, guest_id
             )
     except ModuleNotFoundError as exc:
@@ -139,9 +141,14 @@ def verify_replay_streams(archive, header, protocol, host, guest, host_id, guest
     users = {}
     owners = {}
     scored = set()
+    construction = []
     for event in protocol.decode_replay_tracker_events(tracker):
         kind = event["_event"].rsplit(".", 1)[-1]
         tick = event["_gameloop"]
+        if kind in ("SUnitInitEvent", "SUnitDoneEvent") or (
+            kind == "SUnitBornEvent" and event.get("m_unitTypeName") == b"Overlord"
+        ):
+            construction.append(event)
         if kind == "SPlayerSetupEvent":
             player, user = event.get("m_playerId"), event.get("m_userId")
             if (
@@ -193,6 +200,7 @@ def verify_replay_streams(archive, header, protocol, host, guest, host_id, guest
         observed_host_command = True
     if not observed_host_command:
         raise ValueError("maxout replay has no decoded host unit command")
+    return later_supply(host, construction)
 
 
 def run_cell(cell, binary, map_path, out, seed, limit, review_only):
@@ -238,7 +246,9 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
     ):
         raise ValueError(f"{name} host launched with an unexpected opponent or policy")
     result = summarize(report)
-    verify_replay(replay, host, report["guest"], map_path.parent.parent / "pylibs")
+    result["later_supply"] = verify_replay(
+        replay, host, report["guest"], map_path.parent.parent / "pylibs"
+    )
     cap = result["supply_at_cap"]
     print(
         name,
@@ -331,6 +341,33 @@ def markdown(rows):
             fields = ("delivery_tick", "first_block_tick", "deadline", "minerals_at_deadline")
             cells = ["-" if first[k] is None else str(first[k]) for k in fields]
             lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
+    blocked = [r for r in rows if r.get("later_supply")]
+    if blocked:
+        lines += [
+            "",
+            "## Longest supply block after the opening",
+            "",
+            "Times are game loops. The replay identifies the structure or Overlord that "
+            "lifted the cap. The estimated deadline moves its accepted order earlier by "
+            "the length of the block, holding demand and delivery time fixed. The bank "
+            "shows gross minerals at that deadline. A drop in used supply can also "
+            "end a block without a delivery. Missing or ambiguous evidence and "
+            "Overlord foundations are shown as a dash. See later_supply in matrix.json "
+            "for every interval.",
+            "",
+            "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank |",
+            "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|",
+        ]
+        for row in blocked:
+            span = max(row["later_supply"], key=lambda s: s["loops"])
+            if "supply_freed" in span:
+                span = dict(span, source=f"{span['supply_freed']} supply freed")
+            keys = (
+                "cap", "start", "loops", "source", "order", "foundation",
+                "completed", "deadline", "bank",
+            )
+            cells = [str(span[k]) if span.get(k) is not None else "-" for k in keys]
+            lines.append(f"| [{row['id']}]({row['id']}.SC2Replay) | " + " | ".join(cells) + " |")
     lines += [
         "",
         "## First waits and reference differences",

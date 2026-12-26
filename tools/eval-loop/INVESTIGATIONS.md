@@ -240,10 +240,33 @@ decisions. Historical Racket experiments are outside the active queue.
    worse capped time. A shorter unchallenged wait alone cannot establish
    better ladder play.
 
-   **Next check.** Terran rush still averages 81.37 seconds at cap after
-   the opening and reached 200 about six seconds later. At 39 supply
-   trace the first free worker, next Marine and the Depot funding deadline
-   after the wave. On the standard side check T-v-T at loop 8684 in
+   **Post-wave supply.** Keep the scripted opening. On one base after
+   launch, prepay supply when independent queues can start twice before
+   delivery. Waiting for a worker and provider together let Marine orders
+   consume every mineral return. Applying the change to slower queues
+   cost a Protoss win. In six Terran pairs the first post-launch Depot
+   finished 481 to 650 loops sooner. We kept all 16 SCV starts through
+   1,300 loops after launch and started 55 Marines instead of 61.
+   Reinforcements fired later in all six pairs. Estimated trades improved
+   in five. Review the exception and the first four losses in
+   `wave-0127/reinforce/new.md`. See `wave-0127/pro/first.md` for pro
+   opening supply, including time at cap during uninterrupted production.
+   All 36 final drills reached 200, six passed strict zero. The first
+   Terran rush block moved from 39 to 79 or 87. Average rush blocking
+   fell from 81.37 to 63.27 seconds, time to 200 from 791 to 775 seconds.
+   Across all profiles later blocking averaged 44.13 seconds, up from
+   43.57. Standard Terran never qualified and two contested standard
+   checks kept the same orders through loop 11000. See
+   `wave-0127/verify/quiet.md` and `wave-0127/eligible.txt`.
+
+   **Next check.** Use `later_supply` in each maxout matrix to check
+   when a production building competes with a provider and expansion.
+   In `wave-0127/release/all/T-v-T.json` a Barracks at 7080 left 235
+   minerals at the estimated Depot deadline of 7096. The expansion
+   at 7408 preceded the Depot at 7528. Construction began at 7661.
+   Check which workers actually needed immediate funding and whether
+   swapping the Barracks and Depot preserves the expansion and army.
+   Also check T-v-T at loop 8684 in
    `staff-0100/protect/T-v-T-789`. The earlier Depot preserved the next
    SCV and Marine receipts but the pair added 120 capped loops by 11000.
    At 156 supply the next Depot was ordered 64 loops later and took

@@ -124,6 +124,24 @@ class DrillTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.streams.call_count, 2)
 
+    def test_later_deadline_uses_verified_tracker_and_keeps_loop_zero(self):
+        game = self.game["host"]
+        game["checkpoints"][1].update(cap=192, used=192)
+        game["purchases"] = [
+            {"ability": 319, "tick": 4, "result": 1, "actors": [10], "target": [3, 4]}
+        ]
+        tag = dict(m_unitTagIndex=3, m_unitTagRecycle=1)
+        self.tracker += [
+            self.event(
+                "SUnitInitEvent", 5, m_controlPlayerId=1, m_unitTypeName=b"SupplyDepot",
+                m_x=3, m_y=4, **tag,
+            ),
+            self.event("SUnitDoneEvent", 7, **tag),
+        ]
+        row = self.review()
+        self.assertEqual(row["later_supply"][0]["deadline"], 0)
+        self.assertIn("| SupplyDepot | 4 | 5 | 7 | 0 | 50 |", markdown([row]))
+
     def test_first_supply_timing_keeps_loop_zero_and_missing_receipts_distinct(self):
         game = self.game["host"]
         game["checkpoints"][0].update(used=15, minerals=0)

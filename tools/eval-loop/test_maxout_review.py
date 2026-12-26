@@ -1,6 +1,6 @@
 import unittest
 
-from maxout_review import analyze, first_supply, last_larva, production_readiness
+from maxout_review import analyze, first_supply, last_larva, later_supply, production_readiness
 
 
 def host(*overrides):
@@ -25,6 +25,59 @@ def host(*overrides):
         frame | update | {"tick": 4 * index} for index, update in enumerate(overrides)
     ]
     return {"checkpoints": frames, "end_tick": frames[-1]["tick"], "stats": {}}
+
+
+class LaterSupplyTest(unittest.TestCase):
+    def setUp(self):
+        full = {"used": 23, "cap": 23}
+        self.game = host(
+            {"used": 15}, {"cap": 23, "minerals": 30}, {"cap": 23}, full, full, {"cap": 31}
+        )
+        self.game.update(race="Terran", player_id=2, purchases=[
+            {"tick": 8, "ability": 319, "result": 2, "target": [2, 3]},
+            {"tick": 8, "ability": 319, "result": 1, "target": [3, 7]},
+            {"tick": 12, "ability": 319, "result": 1, "target": [2, 3]},
+        ])
+        self.start = dict(
+            _event="SUnitInitEvent", _gameloop=15, m_unitTagIndex=9, m_unitTagRecycle=7,
+            m_controlPlayerId=2, m_unitTypeName=b"SupplyDepot", m_x=2, m_y=3,
+        )
+        self.done = dict(_event="SUnitDoneEvent", _gameloop=19, m_unitTagIndex=9, m_unitTagRecycle=7)
+
+    def test_reconstructs_only_later_receipts_by_site_and_unit_lifetime(self):
+        other = self.done | {"m_unitTagRecycle": 6}
+        self.assertEqual(later_supply(self.game, [self.start, other, self.done]), [{
+            "start": 12, "end": 20, "cap": 23, "loops": 8, "source": "SupplyDepot",
+            "order": 12, "foundation": 15, "completed": 19, "deadline": 4, "bank": 30,
+        }])
+        self.game["purchases"][0]["result"] = 1
+        row, = later_supply(self.game, [self.start, self.done])
+        self.assertIsNone(row["order"])
+        self.assertNotIn("deadline", row)
+
+    def test_keeps_blocks_without_unique_supply_increase(self):
+        hall = self.start | {"m_unitTagIndex": 8, "m_unitTypeName": b"CommandCenter"}
+        completed = self.done | {"m_unitTagIndex": 8}
+        for events in ([], [self.start, hall, self.done, completed], [self.start, self.done | {"_gameloop": 16}]):
+            row, = later_supply(self.game, events)
+            self.assertEqual(row["loops"], 8)
+            self.assertNotIn("source", row)
+        self.game["checkpoints"][-1].update(used=22, cap=23)
+        row, = later_supply(self.game, [self.start, self.done])
+        self.assertEqual(row["supply_freed"], 1)
+        self.assertNotIn("deadline", row)
+
+    def test_overlord_matches_larva_including_recycle_number(self):
+        self.game.update(race="Zerg", purchases=[
+            {"tick": t, "ability": 1344, "result": 1, "actors": [(1 << 32) + (8 << 18) + r]}
+            for t, r in [(4, 3), (8, 4)]
+        ])
+        born = self.start | dict(
+            _event="SUnitBornEvent", _gameloop=18, m_unitTypeName=b"Overlord",
+            m_creatorUnitTagIndex=8, m_creatorUnitTagRecycle=4,
+        )
+        row, = later_supply(self.game, [born])
+        self.assertEqual((row["order"], row["foundation"], row["deadline"]), (8, None, 0))
 
 
 class FirstSupplyTest(unittest.TestCase):
