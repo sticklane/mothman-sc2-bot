@@ -65,6 +65,16 @@ decisions. Historical Racket experiments are outside the active queue.
    and `slots-1343/hull/held`. Check a defended push against the new
    economy before treating a timing improvement as a ladder gain.
 
+   **Queen recovery.** In 5236813 an Overlord chase ended at loop
+   3772. The Queen had 39 energy and an empty queue at distance 12.084
+   from her only Hatchery. Her footprint overlapped the resource line,
+   although her center lay outside it. Account for the footprint when
+   reassigning a free Queen to the nearest quiet hall. At seven sampled
+   points the new Inject proposal recovered the same missed opportunity.
+   The two versions agreed on all twelve samples from 5236930. These
+   are proposal checks on captured vision. See `slots-1343/queen.md`
+   and `slots-1343/queen/results.txt`.
+
    **Dec 26 ladder check.** At loop 3200, 14 of 15 archived Rust TvZ
    starts and all four Random Terran rolls against Zerg were at 23/23.
    All six ordinary local Terran controls now show 23/31. Match the

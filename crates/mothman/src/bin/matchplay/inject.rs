@@ -18,7 +18,9 @@ const SOURCE: u32 = 3;
 // An idle Queen can be displaced from the town hall by combat or
 // friendly traffic. Resume at her own base only when the area is quiet.
 fn local_return(world: &World, queen: &Unit, hall: &Unit, distance: f32) -> bool {
-    distance <= BASE_RESOURCE_RADIUS
+    // A Queen can stop with her center just outside the mineral line
+    // after chasing a scout. Count contact with the edge of her footprint.
+    distance <= BASE_RESOURCE_RADIUS + queen.radius
         && !world.enemies.values().any(|u| {
             (u.x - queen.x).hypot(u.y - queen.y) <= BASE_RESOURCE_RADIUS
                 || (u.x - hall.x).hypot(u.y - hall.y) <= BASE_RESOURCE_RADIUS
@@ -172,6 +174,13 @@ mod tests {
         world.allies.insert(4, home);
         assert!(orders(&world).is_empty());
         world.allies.remove(&4);
+        let queen = world.allies.get_mut(&1).unwrap();
+        queen.radius = 0.5;
+        queen.x = 10. + BASE_RESOURCE_RADIUS + queen.radius;
+        assert_eq!(orders(&world).len(), 1);
+        world.enemies.insert(3, unit(3, 48, 25.));
+        assert!(orders(&world).is_empty());
+        world.enemies.clear();
         world.allies.get_mut(&1).unwrap().x = 23.;
         assert!(orders(&world).is_empty());
     }
