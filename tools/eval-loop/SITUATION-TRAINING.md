@@ -5761,7 +5761,22 @@ captures against both binaries and the map without running SC2 again.
 export PYTHONPATH="$A/pylibs:tools:tools/eval-loop"
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ambush" "$BASE_SIEGE" "$TEST_SIEGE" --ambush
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ramp" "$BASE_SIEGE" "$TEST_SIEGE" --ramp
+python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/rally" "$BASE_SIEGE" "$TEST_SIEGE" --rally
 ```
+
+Incorporeal uses the separation observed in the blocked third-base drill
+at loop 6916 of seed 7233542. Put a lead Roach ahead of two others, vary
+their spacing and the number of Zerglings, then add or remove a second
+wave of defenders. For a quick check use `--cases late near lings`.
+Compare the first Move, individual cooldown resets, first loss and the
+full trade. A cooldown increase is evidence of firing. A surviving unit
+that never fired contributes zero shooters. A late first shot may mean
+the defenders left before the group arrived. Check worker kills too.
+
+Use [the paired third-base runs](#blocked-third-base) with
+`--case third-7233542 --case third-7233544` to test transfer. The short
+drill recreates the initial spacing. The computer can take a different
+route, especially when the attacking Roaches lose vision.
 
 Ultralove recreates the order of sightings in the second ZvZ practice
 opening. Vary the distance of 27 Zerglings from four Roaches, add pursuers,

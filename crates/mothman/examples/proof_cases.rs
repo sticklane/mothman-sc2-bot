@@ -85,6 +85,12 @@ fn main() {
         );
         println!("unfolding rejectPlacement\nplacementCase{i} = refl");
     }
+    for i in 0..16 {
+        let (idle, owned, engaged, capable) = (i & 8 != 0, i & 4 != 0, i & 2 != 0, i & 1 != 0);
+        let result = mothman::arbitration::can_recall(idle, owned, engaged, capable);
+        println!("\nrecallCase{i} : canRecall {idle} {owned} {engaged} {capable} ≡ {result}");
+        println!("unfolding canRecall\nrecallCase{i} = refl");
+    }
     use mothman::economy::{SupplyEvent as Event, SupplyPhase as Phase};
     let label = |phase| match phase {
         Phase::Planned => "planned",

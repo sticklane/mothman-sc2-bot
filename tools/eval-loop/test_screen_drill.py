@@ -11,6 +11,8 @@ from screen_drill import (
     ambush,
     approach,
     check_positions,
+    rally,
+    rally_contact,
     ramp,
     review,
     scenario,
@@ -19,6 +21,42 @@ from screen_drill import (
 
 
 class ScreenTest(unittest.TestCase):
+    def test_rally_separates_support_changes_from_the_following_wave(self):
+        late = rally("late")
+        self.assertEqual(rally("lings"), late[:4])
+        self.assertEqual(rally("solo"), late[:1] + late[3:])
+        for key in ("near", "middle"):
+            self.assertEqual(rally(key)[0], late[0])
+            self.assertNotEqual(rally(key)[1:3], late[1:3])
+            self.assertEqual(rally(key)[3:], late[3:])
+        for key, count in (("thin", 1), ("four", 4), ("crowd", 5)):
+            self.assertEqual(
+                rally(key), late[:3] + [late[3] | {"count": count}] + late[4:]
+            )
+
+    def test_count_distinct_shooters_before_loss(self):
+        def frame(tick, first, second):
+            return {
+                "tick": tick,
+                "units": [
+                    [1, False, 110, 0, 0, 145, first],
+                    [2, False, 110, 0, 0, 145, second],
+                    [3, True, 110, 0, 0, 145, second],
+                    [4, False, 105, 0, 0, 35, first],
+                ],
+            }
+
+        frames = [frame(4, 0, 0), frame(8, 8, 0), frame(12, 4, 0), frame(16, 10, 8)]
+        self.assertEqual(
+            rally_contact(frames, [(5, 2, "Roach"), (15, 1, "Roach")]),
+            {
+                "first_shot_loops": [8, 16],
+                "first_roach_loss": 15,
+                "shooters_before_first_loss": 1,
+            },
+        )
+        self.assertEqual(rally_contact(frames, [])["shooters_before_first_loss"], 2)
+
     def test_ambush_changes_one_part_of_the_fight_at_a_time(self):
         late = ambush("late")
         self.assertTrue(AMBUSH.wait_for_support)

@@ -116,6 +116,46 @@ def _wave(drill, tick, ally, kind, count, x, y):
     }
 
 
+def rally(key):
+    """Vary the spacing and mobile defense in blocked third-base seed 7233542."""
+    if key not in RALLY.cases:
+        raise ValueError("unknown rally case")
+    waves = [_wave(RALLY, 240, True, 110, 1, 92.625, 79)]
+    if key != "solo":
+        x, y = {"near": (92, 81), "middle": (89, 92)}.get(key, (86.5, 98.5))
+        waves.append(_wave(RALLY, 240, True, 110, 1, x, y))
+        waves.append(_wave(RALLY, 240, True, 110, 1, x - 0.75, y + 1))
+    waves.append(
+        _wave(
+            RALLY,
+            240,
+            False,
+            105,
+            {"thin": 1, "crowd": 5, "four": 4}.get(key, 3),
+            93.25,
+            70.75,
+        )
+    )
+    if key != "lings":
+        waves.append(_wave(RALLY, 276, False, 110, 4, 94, 68))
+        waves.append(_wave(RALLY, 300, False, 110, 4, 94, 68))
+    return waves
+
+
+RALLY = Drill(
+    "IncorporealAIE_v4.SC2Map",
+    7233542,
+    "Zerg",
+    "Zerg",
+    (32, 139),
+    240,
+    1568,
+    ("late", "near", "middle", "solo", "thin", "lings", "four", "crowd"),
+    rally,
+    False,
+)
+
+
 def ambush(key):
     """Vary support arrival and the second line of defenders in ZvZ seed 5229046."""
     if key not in AMBUSH.cases:
@@ -267,6 +307,30 @@ def support_contact(observations, losses):
     }
 
 
+def rally_contact(observations, losses):
+    """Use cooldown resets as firing evidence, with a separate tracker death clock."""
+    fired = {}
+    cooldowns = {}
+    for frame in observations:
+        for tag, enemy, kind, _, _, _, cooldown, *_ in frame.get("units", ()):
+            if enemy or kind != 110:
+                continue
+            if tag in cooldowns and cooldown > cooldowns[tag]:
+                fired.setdefault(tag, frame["tick"])
+            cooldowns[tag] = cooldown
+    death = min(
+        (t for t, side, kind, *_ in losses if side == 1 and kind == "Roach"),
+        default=None,
+    )
+    return {
+        "first_shot_loops": sorted(fired.values()),
+        "first_roach_loss": death,
+        "shooters_before_first_loss": sum(
+            death is None or t < death for t in fired.values()
+        ),
+    }
+
+
 def review(h, key, binary, level, drill=COVER):
     construction = drill.waves is builder_drill.scenario
     errors = h["stats"]["delayed_errors"]
@@ -294,6 +358,8 @@ def review(h, key, binary, level, drill=COVER):
     scores["march_restarts"] = list(march_restarts(h["study"]["frames"]))
     if drill.waves is ambush:
         scores["contact"] = support_contact(h["study"]["frames"], game["kills"])
+    if drill.waves is rally:
+        scores["contact"] = rally_contact(h["study"]["frames"], game["kills"])
     if construction:
         scores["construction"] = builder_drill.measure(game, frames(h), errors)
     return scores
@@ -313,6 +379,7 @@ def main():
         ("--assault", ASSAULT, "Approach hostile tanks on Ley Lines"),
         ("--ramp", RAMP, "Approach the north base on Torches"),
         ("--ambush", AMBUSH, "Reinforce a fight on Ultralove"),
+        ("--rally", RALLY, "Regroup against a moving screen on Incorporeal"),
     ):
         mode.add_argument(
             option, dest="suite", action="store_const", const=drill, help=help_text

@@ -109,6 +109,21 @@ conservation : (price bank reserved sent : ℕ) → price * reserved ≤ bank �
 conservation price bank reserved sent funded subset =
   omega (partialBudget price bank reserved sent funded subset)
 
+-- Regrouping uses the current observation and the last accepted route.
+canRecall : Bool → Bool → Bool → Bool → Bool
+canRecall idle owned true capable = false
+canRecall false false false capable = false
+canRecall true owned false capable = capable
+canRecall false true false capable = capable
+
+keepFighting : (idle owned capable : Bool) → canRecall idle owned true capable ≡ false
+unfolding canRecall
+keepFighting idle owned capable = refl
+
+keepUnowned : (capable : Bool) → canRecall false false false capable ≡ false
+unfolding canRecall
+keepUnowned capable = refl
+
 -- Queue continuation requires a compatible primary and waypoint chain.
 canAppend : Bool → Bool → Bool → Bool
 canAppend false chain blocked = false

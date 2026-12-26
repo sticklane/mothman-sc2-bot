@@ -54,6 +54,23 @@ pub(super) fn reinforce(
     }
 }
 
+/// Estimate equal arrival using base speeds. The exposed unit needs a clear exit.
+/// Both units have already passed the mobile ground fighter check.
+fn meeting(front: &Unit, ally: &Unit, data: &UnitData, map: &MapInfo) -> Option<(f32, Point)> {
+    let speed = data.units[&front.kind].movement_speed;
+    let combined = speed + data.units[&ally.kind].movement_speed;
+    let share = speed / combined;
+    let point = (
+        front.x + (ally.x - front.x) * share,
+        front.y + (ally.y - front.y) * share,
+    );
+    map.walkable(
+        (front.x.into(), front.y.into()),
+        (point.0.into(), point.1.into()),
+    )
+    .then_some((distance(xy(front), xy(ally)) / combined, point))
+}
+
 pub(super) fn screen(
     map: &MapInfo,
     data: &UnitData,
@@ -149,7 +166,7 @@ pub(super) fn screen(
         .fold(0., f32::max);
     // Leave space for units to gather outside the firing line.
     let scale = (clearance + ARRIVAL_RADIUS) / length;
-    let rally = approach(
+    let mut rally = approach(
         map,
         (
             contact.0 + direction.0 * scale,
@@ -174,21 +191,38 @@ pub(super) fn screen(
     if near_enemy(rally, largest_ally) {
         return None;
     }
+    let available = |u: &Unit| {
+        distance(xy(u), contact) <= 2. * HOME_RADIUS
+            && can_recall(
+                u.orders.is_empty(),
+                retreat.owns_route(u) && u.orders[0].point == Some(goal),
+                in_local_combat(u, data, visible) || near_enemy(xy(u), u.radius),
+                ground_fighter(u, data),
+            )
+    };
+    // When nobody can help before the first loss, don't send the lead
+    // closer to the defender to wait. Meet the first available ally.
+    let gap = distance(xy(front), contact);
+    if support.len() == 1 && distance(rally, contact) < gap && available(front) {
+        if let Some((_, point)) = force
+            .iter()
+            .copied()
+            .filter(|u| u.tag != front.tag && available(u))
+            .filter_map(|u| meeting(front, u, data, map))
+            .filter(|&(_, point)| {
+                distance(point, contact) > gap && !near_enemy(point, largest_ally)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            rally = point;
+        }
+    }
     let mut staging = Vec::new();
     force.retain(|u| {
-        if distance(xy(u), contact) > 2. * HOME_RADIUS {
+        if !available(u) {
             return true;
         }
-        let routed_here = retreat.owns_route(u) && u.orders[0].point == Some(goal);
-        if !can_recall(
-            u.orders.is_empty(),
-            routed_here,
-            in_local_combat(u, data, visible) || near_enemy(xy(u), u.radius),
-            ground_fighter(u, data),
-        ) {
-            return true;
-        }
-        if distance(xy(u), rally) > ARRIVAL_RADIUS || routed_here {
+        if distance(xy(u), rally) > ARRIVAL_RADIUS || !u.orders.is_empty() {
             staging.push(u.tag);
         }
         false
@@ -401,6 +435,52 @@ mod tests {
         assert_eq!(order.ability, 16);
         assert_eq!(order.tags, [2, 5]);
         assert!(matches!(order.target, Target::Point { x, y: 4. } if x < 37.));
+    }
+
+    #[test]
+    fn isolated_lead_meets_available_support_before_the_mobile_screen() {
+        let (map, data) = setup();
+        let front = fighter(1, 36.);
+        let ally = fighter(2, 20.);
+        let mut other_route = fighter(3, 22.);
+        other_route.orders.push(Order {
+            ability: ATTACK,
+            point: Some(GOAL),
+            ..Order::default()
+        });
+        let mut force = vec![&front, &ally, &other_route];
+        let defenders = [fighter(11, 48.), fighter(12, 48.5), fighter(13, 49.)];
+        let order = screen(
+            &map,
+            &data,
+            &retreat::Retreat::default(),
+            (HOME, GOAL),
+            &defenders.iter().collect::<Vec<_>>(),
+            &mut force,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(order.ability, 16);
+        assert_eq!(order.tags, [1, 2]);
+        assert_eq!(order.target, Target::Point { x: 28., y: 4. });
+        assert_eq!(force.len(), 1);
+        assert_eq!(force[0].tag, other_route.tag);
+    }
+
+    #[test]
+    fn meeting_uses_both_speeds_and_requires_a_clear_exit() {
+        let (map, mut data) = setup();
+        let mut fast = data.units[&48].clone();
+        fast.movement_speed = 6.;
+        data.units.insert(74, fast);
+        let front = fighter(1, 36.);
+        let ally = Unit {
+            kind: 74,
+            ..fighter(2, 18.)
+        };
+        assert_eq!(meeting(&front, &ally, &data, &map), Some((2., (30., 4.))));
+        assert_eq!(meeting(&ally, &front, &data, &map), Some((2., (30., 4.))));
+        assert!(meeting(&fighter(3, -2.), &front, &data, &map).is_none());
     }
 
     #[test]

@@ -28,6 +28,7 @@ test "$(grep -c '^shot[0-9]* :' "$work/src/Lib.antt")" -eq 16
 test "$(grep -c '^armyCase[0-9]* :' "$work/src/Lib.antt")" -eq 176
 test "$(grep -c '^raidCase[0-9]* :' "$work/src/Lib.antt")" -eq 16
 test "$(grep -c '^placementCase[0-9]* :' "$work/src/Lib.antt")" -eq 16
+test "$(grep -c '^recallCase[0-9]* :' "$work/src/Lib.antt")" -eq 16
 cd "$work"
 antt check src
 antt-core --allow-native-ext nat --show mothman.protected "$ANTT_CACHE_DIR" > "$work/checked"
@@ -35,4 +36,5 @@ antt-core --allow-native-ext nat --show mothman.armyExactPair "$ANTT_CACHE_DIR" 
 antt-core --allow-native-ext nat --show mothman.OpeningProgress.openingProgress "$ANTT_CACHE_DIR" > "$work/checked-opening"
 antt-core --allow-native-ext nat --show mothman.keepWhenFinishable "$ANTT_CACHE_DIR" > "$work/checked-raid"
 antt-core --allow-native-ext nat --show mothman.rejectExactCenter "$ANTT_CACHE_DIR" > "$work/checked-placement"
-echo 'AnTT checked the order and budget invariants, 8 spending forecasts, 16 paired purchases, 5 metering rules, 40 decisions, 80 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions, 16 reload decisions, 16 splash comparisons, 176 first-army transitions, the conditional opening progress theorem, and all 16 cases each for Rust raid withdrawal and placement rejection. Core checked the proof cache.'
+antt-core --allow-native-ext nat --show mothman.keepFighting "$ANTT_CACHE_DIR" > "$work/checked-regroup"
+echo 'AnTT checked the order and budget invariants, 8 spending forecasts, 16 paired purchases, 5 metering rules, 40 decisions, 80 acknowledgements, 8 waypoint cases, 16 releases, 12 supply transitions, 16 reload decisions, 16 splash comparisons, 176 first-army transitions, the conditional opening progress theorem, and all 16 cases each for Rust raid withdrawal, placement rejection and army recall. Core checked the proof cache.'

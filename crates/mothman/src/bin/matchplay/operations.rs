@@ -1,7 +1,7 @@
 //! Assign the native army to local combat and a persistent strategic objective.
 use mothman::{
     actions::{Action, Target},
-    arbitration::Intent,
+    arbitration::{Intent, can_recall},
     perception::enemy_visible,
     runtime::Group,
     scheduler::Candidate,
@@ -126,11 +126,6 @@ pub fn continue_wave(
 
 pub fn admit_reinforcement(member: bool, enough_fresh: bool) -> bool {
     member || enough_fresh
-}
-
-/// An interrupted route must be our own and the unit must be free to fight.
-pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> bool {
-    (idle || outbound) && capable && !engaged
 }
 
 impl Operations {

@@ -2,6 +2,11 @@
 //! order. A new observation supplies current protection and resets claims.
 use std::collections::HashSet;
 
+/// Army regrouping may interrupt only our own route, never a local fight.
+pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> bool {
+    (idle || outbound) && capable && !engaged
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Routine,
