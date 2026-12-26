@@ -334,9 +334,11 @@ impl Frame {
             .then(defender, income, 0)
             .then(gas.price(), income, 0)
             .then(base.price(), income, 0);
-        (remaining >= data.units.get(&self.race.worker_type())?.build_loops
-            && escrow.permits(bank, self.workers.price()))
-        .then_some((target, escrow.required()))
+        // The worker uses the town hall. The first defender uses the
+        // new production site and only needs its payment protected.
+        escrow
+            .permits(bank, self.workers.price())
+            .then_some((target, escrow.required()))
     }
 
     pub(super) fn first_gas_status(
@@ -894,8 +896,21 @@ impl Frame {
                 .saturating_sub(self.workers.workers_including_orders())
                 .min(halls)
         };
+        // Extra army orders must fit after this provider and worker hires.
+        // Drones and army units already share the same Larva.
+        let basic = self.combat.price();
+        let surplus = bank
+            .minerals
+            .saturating_sub(self.supply.price().minerals + hires * self.workers.price().minerals);
+        // One new provider covers modest growth. Once the lines
+        // consume a whole delivery per cycle, budget the next round.
+        let orders = if sharing || self.recent_growth < self.supply.capacity() {
+            1
+        } else {
+            (surplus / basic.minerals.max(1)).min(producers).max(1)
+        };
         let floor = 2 * self.recent_growth
-            + self.combat.price().supply_halves
+            + orders * basic.supply_halves
             + hires * self.workers.price().supply_halves;
         if self.recent_growth > 0
             && halls > 1
@@ -1534,7 +1549,7 @@ impl Frame {
             {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
-                    Step::Attach(lab) => {
+                    Step::Attach(lab) if self.allows_fallback_addon(lab) => {
                         if let Some(lab) =
                             mothman::local::building::available_lab(game, world, lab.clone())?
                         {
@@ -1554,21 +1569,29 @@ impl Frame {
                                 .map(|r| PurchasePlan::Building(*kind, r)));
                         }
                     }
+                    Step::Attach(_) => {}
                 }
             }
-            match plan.decide(game, world, data, bank, safe, self.shelter)? {
-                Decision::Train(product) => {
-                    return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
-                }
-                Decision::Build(kind, site) => {
-                    return Ok(plan
-                        .building
-                        .reserve(ledger, site)
-                        .map(|r| PurchasePlan::Building(kind, r)));
-                }
-                Decision::Save => return Ok(None),
-                Decision::Continue { gas_floor } => {
-                    floor = plan.gas_floor(gas_floor, self.threatened);
+            // A fallback add-on would permanently occupy the book's producer.
+            if plan
+                .products()
+                .find(|product| product.open_slots().next().is_some())
+                .is_none_or(|product| self.allows_fallback_addon(product))
+            {
+                match plan.decide(game, world, data, bank, safe, self.shelter)? {
+                    Decision::Train(product) => {
+                        return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+                    }
+                    Decision::Build(kind, site) => {
+                        return Ok(plan
+                            .building
+                            .reserve(ledger, site)
+                            .map(|r| PurchasePlan::Building(kind, r)));
+                    }
+                    Decision::Save => return Ok(None),
+                    Decision::Continue { gas_floor } => {
+                        floor = plan.gas_floor(gas_floor, self.threatened);
+                    }
                 }
             }
         }

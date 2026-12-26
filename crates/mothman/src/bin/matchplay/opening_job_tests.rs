@@ -387,7 +387,7 @@ fn bank(minerals: u32, supply_halves: u32) -> Resources {
 }
 
 #[test]
-fn opening_job_requires_a_foundation_and_a_full_worker_cycle() {
+fn gas_staffing_requires_an_observed_foundation() {
     let (mut world, data) = opening();
     let cash = bank(575, 4);
     assert_eq!(observed(&world, &data).workers_wanted, 16);
@@ -430,8 +430,12 @@ fn opening_job_protects_minerals_and_supply() {
     assert_eq!(decide(&world, 575, 3), None);
     assert_eq!(decide(&world, 575, 4), Some((19, bank(525, 2))));
 
+    // The first defender can start while this worker is still training.
+    // Its reservation and the two construction bills are still due.
     world.allies.get_mut(&FOUNDATION).unwrap().progress = 0.751;
-    assert_eq!(decide(&world, 575, 4), None);
+    assert_eq!(decide(&world, 575, 4), Some((19, bank(525, 2))));
+    assert_eq!(decide(&world, 574, 4), None);
+    assert_eq!(decide(&world, 575, 3), None);
 }
 
 #[test]
@@ -1762,4 +1766,26 @@ fn supply_growth_uses_the_current_provider_cycle_and_expires_stalls() {
         assert_eq!(frame.recent_growth, expected);
     }
     assert_eq!(script.history.len(), 2);
+}
+
+#[test]
+fn growth_allows_only_funded_parallel_orders_after_workers_and_supply() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_used = 90;
+    world.food_cap = 102;
+    for tag in 2..=4 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(5, unit(5, 18, 1.));
+    let mut frame = observed(&world, &data);
+    frame.workers_wanted = frame.workers.workers_including_orders() + 2;
+    frame.recent_growth = 8;
+    let goal = |cash, room, action| frame.supply_goal(&world, &data, bank(cash, room), 4, action);
+    // Eight supply of growth, two hires and three possible Marine starts.
+    // With only two starts funded, the twelve remaining supply suffice.
+    assert_eq!(goal(349, 24, Action::Wait), 0);
+    assert_eq!(goal(350, 24, Action::Wait), 1);
+    assert_eq!(goal(500, 26, Action::Wait), 0);
+    assert_eq!(goal(350, 24, Action::Save), 0);
 }

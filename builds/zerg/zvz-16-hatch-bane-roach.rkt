@@ -12,7 +12,7 @@
    [16  expand]                                       ; 0:51 Natural Hatchery (#2)
    [17  extractor]                                    ; 1:08 Extractor #1
    [17  spawning-pool]                                ; 1:12 Spawning Pool
-   [20  overlord]
+   [19  overlord]                                     ; Leave a Larva cycle before the Queens start.
    [@pool     queen 2]                                ; 2:00 Queens at Main + Natural
    [@pool     zergling 6]                             ; 2:05 6 Zerglings for scout/safety
    [@gas>=100 metabolic-boost]                        ; 2:10 Ling Speed
@@ -20,6 +20,7 @@
    [30  queen 3]
    [31  baneling-nest]                                ; 3:05 Baneling Nest safety vs Ling/Bane
    [35  roach-warren]                                 ; 3:25 Safety Roach Warren after 3rd Hatch & Bane Nest
+   [35  zergling 10]                                  ; Protect the third while the Warren builds.
    [37  extractor #:total 2]                          ; 3:32 Gas #2 after Drone saturation
    [@roach-warren roach 3]                            ; 3:50 Safety Roaches without starving Drones
    [41  evolution-chamber]                            ; 4:00 +1 Missile timing

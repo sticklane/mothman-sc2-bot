@@ -31,14 +31,17 @@ impl Frame {
             |u: &mothman::world::Unit| live(u) && u.progress >= 1. && !u.flying && !u.lifted();
         let base = data.units.get(&COMMAND_CENTER)?;
         let orbital = data.units.get(&ORBITAL)?;
-        // A staffed line has no worker order to interrupt. Finish the
-        // morph before the new mineral line opens for production.
+        // Paid gas and defense can finish in parallel with the upgrade.
+        // Keep the next defender funded and finish before the new line opens.
         let idle_window = self.natural.is_some()
             && self.current_lines_staffed
-            && self.gas.as_ref().is_some_and(GasProduction::completed)
+            && self
+                .gas
+                .as_ref()
+                .is_some_and(|g| g.completed() || g.observed_pending())
             && !self.worker_raid
             && !self.shelter
-            && self.combat.completed_units() > 0
+            && (self.combat.completed_units() > 0 || self.combat.observed_pending())
             && orbital.build_loops > 0.
             && pending_base(world, COMMAND_CENTER, data, |progress, hall, danger| {
                 !danger && (1. - progress) * hall.build_loops >= orbital.build_loops
@@ -216,6 +219,18 @@ mod tests {
         };
         assert!(allowed(&world, 200));
         assert!(!allowed(&world, 199));
+        let mut pending = world.clone();
+        pending.allies.get_mut(&5).unwrap().progress = 0.5;
+        pending.allies.remove(&6);
+        assert!(!allowed(&pending, 200));
+        pending.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: 560,
+            ..Default::default()
+        });
+        assert!(allowed(&pending, 200));
+        assert!(!allowed(&pending, 199));
+        pending.allies.remove(&5);
+        assert!(!allowed(&pending, 300));
         world.allies.get_mut(&4).unwrap().progress = 0.9;
         assert!(!allowed(&world, 300));
         world.allies.get_mut(&4).unwrap().progress = 0.5;

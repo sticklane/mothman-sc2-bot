@@ -20,6 +20,15 @@ const FACTORY_TECH_LAB: u32 = 39;
 const ROBOTICS_FACILITY: u32 = 71;
 const IMMORTAL: u32 = 83;
 
+fn addon_parent(kind: u32) -> Option<u32> {
+    match kind {
+        BARRACKS_TECH_LAB | 38 => Some(BARRACKS),
+        FACTORY_TECH_LAB | 40 => Some(FACTORY),
+        41 | 42 => Some(28), // Starport
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CombatProduction {
     kind: u32,
@@ -31,6 +40,7 @@ pub struct CombatProduction {
     producers: Vec<ProductionSlot>,
     occupied: Vec<ProducerTag>,
     warp: Option<(u32, Target)>,
+    claim: Claim,
 }
 
 /// A later batch relaxes only the check for a previous completion.
@@ -121,8 +131,12 @@ impl CombatProduction {
         race: WorkerRace,
     ) -> Option<Self> {
         let target = data.units.get(&kind)?;
-        let is_addon = matches!(kind, FACTORY_TECH_LAB | BARRACKS_TECH_LAB);
+        let addon = addon_parent(kind);
+        let is_addon = addon.is_some();
         if target.structure != is_addon || target.ability == 0 || target.ability > i32::MAX as u32 {
+            return None;
+        }
+        if addon.is_some_and(|parent| parent != producer_kind || race != WorkerRace::Terran) {
             return None;
         }
         let price = command_price(kind, target)?;
@@ -176,7 +190,7 @@ impl CombatProduction {
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
                 SIEGE_TANK => has_tech_lab(world, unit),
-                FACTORY_TECH_LAB | BARRACKS_TECH_LAB => unit.add_on_tag == 0,
+                _ if is_addon => unit.add_on_tag == 0,
                 _ => true,
             };
             if kind == SIEGE_TANK && ready && has_required_addon {
@@ -205,7 +219,43 @@ impl CombatProduction {
             producers,
             occupied,
             warp: None,
+            claim: Claim::Producer,
         })
+    }
+
+    /// A named job may use the second slot of a completed, attached Reactor
+    /// when the producer is already training the same recipe.
+    pub fn with_reactor_lane(mut self, world: &World) -> Self {
+        if !self.prerequisites_ready || self.addon_parent().is_some() {
+            return self;
+        }
+        for &producer in &self.occupied {
+            let Some(building) = world.allies.get(&producer.0) else {
+                continue;
+            };
+            if !matches!(building.kind, BARRACKS | FACTORY | 28)
+                || !complete(building)
+                || building.flying
+                || building.contaminated()
+                || !matches!(building.orders.as_slice(), [order] if order.ability == self.ability)
+            {
+                continue;
+            }
+            if world
+                .allies
+                .get(&building.add_on_tag)
+                .is_some_and(|reactor| {
+                    matches!(reactor.kind, 6 | 38 | 40 | 42)
+                        && alive(world, building.add_on_tag, reactor)
+                        && complete(reactor)
+                        && !reactor.flying
+                })
+            {
+                self.producers.push(ProductionSlot { producer, index: 1 });
+                self.claim = Claim::Slot;
+            }
+        }
+        self
     }
 
     /// A ready Warp Gate takes a point target. Keep the ordinary training
@@ -230,6 +280,10 @@ impl CombatProduction {
 
     pub fn kind(&self) -> u32 {
         self.kind
+    }
+
+    pub fn addon_parent(&self) -> Option<u32> {
+        addon_parent(self.kind)
     }
 
     pub fn ability(&self) -> u32 {
@@ -320,7 +374,7 @@ impl CombatProduction {
             price: self.price,
             count: 1,
             candidates: &self.producers,
-            claim: Claim::Producer,
+            claim: self.claim,
             upgrade: None,
         })?;
         let (ability, target) = self.warp.unwrap_or((self.ability, Target::None));
@@ -383,7 +437,7 @@ fn command_price(kind: u32, target: &UnitType) -> Option<Resources> {
     let supply_halves = f64::from(target.food_required) * 2.0 * f64::from(multiplier);
     let minerals = target.mineral_cost.checked_mul(multiplier)?;
     let gas = target.vespene_cost.checked_mul(multiplier)?;
-    let valid_supply = if matches!(kind, FACTORY_TECH_LAB | BARRACKS_TECH_LAB) {
+    let valid_supply = if addon_parent(kind).is_some() {
         supply_halves == 0.0
     } else {
         (1.0..=f64::from(u32::MAX)).contains(&supply_halves) && supply_halves.fract() == 0.0
@@ -518,6 +572,121 @@ mod tests {
             progress: 1.0,
             ..Unit::default()
         }
+    }
+
+    #[test]
+    fn terran_addons_reserve_an_idle_bare_parent() {
+        let cases = [
+            (BARRACKS, BARRACKS_TECH_LAB, 421),
+            (BARRACKS, 38, 422),
+            (FACTORY, FACTORY_TECH_LAB, 454),
+            (FACTORY, 40, 455),
+            (28, 41, 487),
+            (28, 42, 488),
+        ];
+        for (parent, addon, ability) in cases {
+            let mut data = UnitData::default();
+            data.units.insert(
+                addon,
+                UnitType {
+                    ability,
+                    structure: true,
+                    mineral_cost: 50,
+                    vespene_cost: 50,
+                    ..UnitType::default()
+                },
+            );
+            let mut world = World::default();
+            world.allies.insert(1, unit(1, parent));
+            world.allies.insert(
+                2,
+                Unit {
+                    add_on_tag: 3,
+                    ..unit(2, parent)
+                },
+            );
+            world.allies.insert(3, unit(3, addon));
+            let plan =
+                CombatProduction::observe_unit(&world, &data, addon, parent, WorkerRace::Terran)
+                    .unwrap();
+            assert_eq!(plan.ability(), ability);
+            assert_eq!(
+                plan.open_slots()
+                    .map(|slot| slot.producer)
+                    .collect::<Vec<_>>(),
+                [ProducerTag(1)]
+            );
+            assert!(
+                CombatProduction::observe_unit(
+                    &world,
+                    &data,
+                    addon,
+                    parent + 1,
+                    WorkerRace::Terran
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn named_train_reserves_the_second_reactor_lane() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            53,
+            UnitType {
+                ability: 595,
+                mineral_cost: 100,
+                food_required: 2.,
+                ..UnitType::default()
+            },
+        );
+        let order = Order {
+            ability: 595,
+            ..Order::default()
+        };
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                add_on_tag: 2,
+                orders: vec![order.clone()],
+                ..unit(1, FACTORY)
+            },
+        );
+        world.allies.insert(2, unit(2, 40));
+        let observe = |world: &World| {
+            CombatProduction::observe_unit(world, &data, 53, FACTORY, WorkerRace::Terran).unwrap()
+        };
+        assert!(observe(&world).open_slots().next().is_none());
+        let named = observe(&world).with_reactor_lane(&world);
+        let mut ledger = ResourceLedger::new(
+            named.price(),
+            named.open_slots(),
+            named.occupied_producers(),
+            [],
+        );
+        let queued = named.reserve_idle(&mut ledger).unwrap();
+        assert_eq!(queued.slot().index, 1);
+        queued.commit(true);
+        assert!(named.reserve_idle(&mut ledger).is_none());
+        world.allies.get_mut(&1).unwrap().orders.push(order);
+        assert!(
+            observe(&world)
+                .with_reactor_lane(&world)
+                .open_slots()
+                .next()
+                .is_none()
+        );
+        world.allies.get_mut(&1).unwrap().orders.pop();
+        world.allies.get_mut(&2).unwrap().progress = 0.5;
+        assert!(
+            observe(&world)
+                .with_reactor_lane(&world)
+                .open_slots()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

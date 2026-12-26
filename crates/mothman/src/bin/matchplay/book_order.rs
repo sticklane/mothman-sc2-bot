@@ -49,6 +49,15 @@ impl Job {
         payment(self.step)
     }
 
+    fn allows_addon(self, parent: u32, ability: u32) -> bool {
+        std::iter::once(self.step)
+            .chain(self.following)
+            .find(|step| {
+                step.kind == StepKind::Addon && symbols::kind(&step.producer_slot) == Some(parent)
+            })
+            .is_none_or(|step| symbols::command(&step.target_sym) == Some(ability))
+    }
+
     // Supply, gas and expansions use their own placement searches.
     pub(super) fn building(self) -> Option<OpeningBuilding> {
         use OpeningBuilding::*;
@@ -97,7 +106,10 @@ impl Job {
         }
         let kind = symbols::kind(&step.target_sym)?;
         let producer = symbols::kind(&step.producer_slot)?;
-        let plan = CombatProduction::observe_unit(world, data, kind, producer, race)?;
+        let mut plan = CombatProduction::observe_unit(world, data, kind, producer, race)?;
+        if race == WorkerRace::Terran && step.kind == StepKind::Train {
+            plan = plan.with_reactor_lane(world);
+        }
         (plan.ability() == symbols::command(&step.target_sym)?).then_some(plan)
     }
 
@@ -211,6 +223,12 @@ impl Choice<'_> {
 }
 
 impl Frame {
+    pub(super) fn allows_fallback_addon(&self, product: &CombatProduction) -> bool {
+        self.book_order
+            .zip(product.addon_parent())
+            .is_none_or(|(job, parent)| job.allows_addon(parent, product.ability()))
+    }
+
     fn independent_train(&self, job: Job) -> bool {
         self.race != WorkerRace::Zerg
             && !self.prefer_army
@@ -641,5 +659,33 @@ impl Frame {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_book_addon_protects_the_parent_while_the_current_job_waits() {
+        let book = mothman::books::catalog()
+            .lookup("TvZ-REAPER-FE-111-BIO-TANK")
+            .unwrap();
+        let reactor = book
+            .steps
+            .iter()
+            .position(|step| step.target_sym == "factory-reactor")
+            .unwrap();
+        let job = Job {
+            step: &book.steps[reactor - 1],
+            following: &book.steps[reactor..],
+            triggered: false,
+            ready: false,
+        };
+        let factory = symbols::kind("factory").unwrap();
+        assert!(!job.allows_addon(factory, symbols::command("factory-techlab").unwrap()));
+        assert!(job.allows_addon(factory, symbols::command("factory-reactor").unwrap()));
+        let starport = symbols::kind("starport").unwrap();
+        assert!(job.allows_addon(starport, symbols::command("starport-techlab").unwrap()));
     }
 }

@@ -12,7 +12,7 @@
    [16  expand]                                       ; 0:52 Natural Hatchery (#2)
    [18  extractor]                                    ; 1:08 Extractor #1
    [17  spawning-pool]                                ; 1:11 Spawning Pool (17 supply after Gas Drone)
-   [20  overlord]
+   [19  overlord]                                     ; Leave a Larva cycle before the Queens start.
    [@pool     queen 2]                                ; 2:00 Queens at Main + Natural
    [@pool     zergling 4]                             ; 2:00 4 Lings vs Reaper
    [@gas>=100 metabolic-boost #:pull-off-gas 2]       ; 2:18 Ling Speed; leave 1 on gas for fast 3rd Hatch
