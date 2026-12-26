@@ -515,14 +515,62 @@ fn parallel_production_preserves_the_next_worker_while_support_is_building() {
     world.allies.insert(6, unit(6, 27, 0.5));
     let goal = |world: &World, cash, action| {
         let mut f = observed(world, &data);
+        f.workers_wanted = 32;
         f.support = support_tech::Plan::observe(world, &data, f.race);
         f.supply_goal(world, &data, bank(cash, 12), 4, action)
     };
     assert_eq!(goal(&world, 149, Action::Wait), 0);
     assert_eq!(goal(&world, 150, Action::Wait), 1);
     assert_eq!(goal(&world, 150, Action::Save), 0);
+    // A separate support line still needs its share of the bank.
+    world.allies.get_mut(&6).unwrap().progress = 1.;
+    assert_eq!(goal(&world, 100, Action::Wait), 0);
+    world.allies.remove(&6);
+    let goal = |world: &World, cash, action| {
+        let mut f = observed(world, &data);
+        f.workers_wanted = 32;
+        f.supply_goal(world, &data, bank(cash, 12), 4, action)
+    };
+    assert_eq!(goal(&world, 99, Action::Wait), 0);
+    assert_eq!(goal(&world, 100, Action::Wait), 1);
+    assert_eq!(goal(&world, 100, Action::Save), 0);
+    let mut frame = observed(&world, &data);
+    frame.workers_wanted = frame.workers.workers_including_orders() + 2;
+    assert_eq!(
+        frame.supply_goal(&world, &data, bank(100, 12), 4, Action::Wait),
+        0
+    );
+    world.allies.insert(7, unit(7, 19, 0.5));
+    assert_eq!(goal(&world, 100, Action::Wait), 0);
+    world.allies.remove(&7);
     world.allies.get_mut(&1).unwrap().orders.clear();
     assert_eq!(goal(&world, 150, Action::Wait), 0);
+}
+
+#[test]
+fn staffing_tracks_safe_progress_only_after_the_natural() {
+    use super::super::natural::prepare_workers;
+    let (mut world, mut data) = opening();
+    let extra = |world: &World, data: &UnitData, post_wave| {
+        let mut frame = observed(world, data);
+        let before = frame.workers_wanted;
+        prepare_workers(world, data, &mut frame, post_wave);
+        frame.workers_wanted - before
+    };
+    world.allies.insert(3, unit(3, 18, 0.5));
+    assert_eq!(extra(&world, &data, true), 0);
+    world.allies.insert(4, unit(4, 18, 1.));
+    assert_eq!(extra(&world, &data, false), 4);
+    assert_eq!(extra(&world, &data, true), 0);
+    data.units.get_mut(&48).unwrap().food_required = 2.;
+    assert_eq!(extra(&world, &data, true), 2);
+    world.enemies.insert(80, unit(80, 48, 1.));
+    assert_eq!(extra(&world, &data, true), 0);
+    world.enemies.clear();
+    world.allies.get_mut(&3).unwrap().progress = 0.125;
+    assert_eq!(extra(&world, &data, true), 1);
+    world.dead_units.push(3);
+    assert_eq!(extra(&world, &data, true), 0);
 }
 
 #[test]

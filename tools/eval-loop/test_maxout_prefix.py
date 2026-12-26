@@ -228,18 +228,21 @@ class PrefixTests(TestCase):
         self.assertFalse(report["policy_evidence"])
         self.assertEqual(report["first_receipt_difference"]["candidate"]["result"], 2)
 
-    def test_expansion_action_is_logged_separately_from_recorded_state(self):
+    def test_planner_outputs_are_logged_separately_from_recorded_state(self):
         baseline, candidate = host(), host()
         for frame in baseline["checkpoints"][1:4]:
             frame["expansion_action"] = "Wait"
+            frame["workers_wanted"] = 16
         for frame in candidate["checkpoints"][1:4]:
             frame["expansion_action"] = "Save"
+            frame["workers_wanted"] = 17
         candidate["unit_commands"] = [*candidate["unit_commands"], receipt(12, 16)]
         candidate["checkpoints"][4]["minerals"] = 100
 
         report = compare(baseline, candidate, matching_start=True)
         self.assertEqual(report["first_policy_difference"], {
-            "tick": 4, "fields": {"expansion_action": ["Wait", "Save"]},
+            "tick": 4,
+            "fields": {"expansion_action": ["Wait", "Save"], "workers_wanted": [16, 17]},
         })
         self.assertEqual(report["first_state_difference"], {
             "tick": 16, "fields": {"minerals": [50, 100]},
@@ -255,6 +258,27 @@ class PrefixTests(TestCase):
         report = compare(baseline, candidate, matching_start=True)
         self.assertEqual(report["first_state_difference"], {
             "tick": 12, "fields": {"capacity": [None, "placement"]},
+        })
+        self.assertFalse(report["policy_evidence"])
+
+    def test_worker_target_can_change_on_the_loop_with_a_new_worker_order(self):
+        baseline, candidate = host(), host()
+        baseline["checkpoints"][1].update(workers_wanted=16, workers_committed=14)
+        candidate["checkpoints"][1].update(workers_wanted=17, workers_committed=14)
+        # The fixture shares purchase and command lists within each arm.
+        baseline["purchases"].pop(1)
+
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_policy_difference"], {
+            "tick": 4, "fields": {"workers_wanted": [16, 17]},
+        })
+        self.assertIsNone(report["first_state_difference"])
+        self.assertTrue(report["policy_evidence"])
+
+        candidate["checkpoints"][1]["workers_committed"] += 1
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_state_difference"], {
+            "tick": 4, "fields": {"workers_committed": [14, 15]},
         })
         self.assertFalse(report["policy_evidence"])
 

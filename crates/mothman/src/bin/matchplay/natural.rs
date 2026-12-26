@@ -72,30 +72,42 @@ pub(super) fn expansion_staff(demand: u32) -> u32 {
     demand.saturating_sub(MINERAL_LINE_HEADROOM)
 }
 
-// The caller keeps rush caps intact. Larva remains shared with the army.
+// A launched wave still needs reinforcements. Prepare at most one
+// round of workers while the next mineral line comes online.
 pub(super) fn prepare_workers(
     world: &World,
     data: &mothman::world::UnitData,
     frame: &mut super::macro_plan::Frame,
+    post_wave: bool,
 ) {
     use mothman::economy::WorkerRace;
     let Some(hall) = &frame.natural else { return };
-    if hall.completed_count() < 2 || !hall.observed_pending() {
+    let halls = hall.completed_count();
+    if halls < 2 || !hall.observed_pending() || frame.race == WorkerRace::Zerg {
         return;
     }
-    frame.workers_wanted += match frame.race {
-        WorkerRace::Terran => incoming_jobs(world, hall.kind()),
-        WorkerRace::Protoss if super::macro_plan::probe_due(world, data) => hall.completed_count(),
-        _ => 0,
+    frame.workers_wanted += if post_wave {
+        // Only pretrain workers that fit in smaller gaps than a
+        // reinforcement. An equal-sized worker displaces a whole unit.
+        if frame.workers.price().supply_halves >= frame.combat.price().supply_halves {
+            return;
+        }
+        incoming_jobs(world, hall.kind()).min(halls)
+    } else if frame.race == WorkerRace::Terran {
+        incoming_jobs(world, hall.kind())
+    } else if super::macro_plan::probe_due(world, data) {
+        halls
+    } else {
+        0
     };
 }
 
-// Release the same headroom gradually while a later base is built.
-fn incoming_jobs(world: &World, kind: u32) -> u32 {
+// Supply and jobs must both come from a real, surviving foundation.
+pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32, bool)> {
     world
         .allies
         .values()
-        .filter(|u| {
+        .filter(move |u| {
             u.kind == kind
                 && (0.0..1.0).contains(&u.progress)
                 && u.health > 0.
@@ -103,7 +115,21 @@ fn incoming_jobs(world: &World, kind: u32) -> u32 {
                 && !u.hallucination
                 && !world.dead_units.contains(&u.tag)
         })
-        .map(|hall| (MINERAL_LINE_HEADROOM as f32 * hall.progress) as u32)
+        .map(|u| {
+            let threatened = world.enemies.values().any(|enemy| {
+                enemy.health > 0.
+                    && !enemy.hallucination
+                    && (u.x - enemy.x).hypot(u.y - enemy.y) <= 14.5
+            });
+            (u.progress, threatened)
+        })
+}
+
+// Release the expansion headroom gradually as construction progresses.
+fn incoming_jobs(world: &World, kind: u32) -> u32 {
+    foundations(world, kind)
+        .filter(|(_, threatened)| !threatened)
+        .map(|(progress, _)| (MINERAL_LINE_HEADROOM as f32 * progress) as u32)
         .max()
         .unwrap_or(0)
 }

@@ -55,34 +55,17 @@ pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool
     finishing && sufficient && !threatened
 }
 
-// Base progress and local danger must agree before either forecasting
-// supply or training Probes for a new mineral line.
 fn pending_base(
     world: &World,
     base_kind: u32,
     data: &UnitData,
     check: impl Fn(f32, &mothman::world::UnitType, bool) -> bool,
 ) -> bool {
-    world.allies.values().any(|u| {
-        if u.kind != base_kind
-            || u.flying
-            || u.hallucination
-            || u.health <= 0.
-            || world.dead_units.contains(&u.tag)
-            || u.progress >= 1.
-        {
-            return false;
-        }
-        let Some(kind) = data.units.get(&u.kind) else {
-            return false;
-        };
-        let threatened = world.enemies.values().any(|enemy| {
-            enemy.health > 0.
-                && !enemy.hallucination
-                && (u.x - enemy.x).hypot(u.y - enemy.y) <= 14.5
-        });
-        check(u.progress, kind, threatened)
-    })
+    let Some(kind) = data.units.get(&base_kind) else {
+        return false;
+    };
+    super::natural::foundations(world, base_kind)
+        .any(|(progress, threatened)| check(progress, kind, threatened))
 }
 
 // Leave just enough time for one cycle at each existing Nexus.
@@ -858,30 +841,41 @@ impl Frame {
                 && !self.prefer_army
                 && self.combat.completed_units() > 0;
             let prepay = flexible && self.prepay_supply(world, data, bank, base, cycles);
-            // A support facility in progress can use one army slot's
-            // budget only if it pays for the whole provider.
-            let ramping = flexible
+            // An idle army line can give up a routine purchase only
+            // when its price covers the whole provider.
+            let army_budget = flexible
                 && !base.observed_pending()
                 && self.combat.price().minerals >= self.supply.price().minerals
                 && self.workers.open_slots().next().is_none()
-                && self.combat.open_slots().next().is_some()
+                && self.combat.open_slots().next().is_some();
+            let worker = Escrow::now(self.workers.price());
+            let reserve = if halls <= 1 || base.observed_pending() {
+                worker
+            } else if army_budget
+                && self.support.is_none()
+                && self
+                    .workers_wanted
+                    .saturating_sub(self.workers.workers_including_orders())
+                    > halls
+            {
+                // All halls are busy with more than one round left.
+                // No second army line needs this payment.
+                Escrow::default()
+            } else if army_budget
                 && self
                     .support
                     .as_ref()
-                    .is_some_and(|p| p.building.observed_pending());
-            let reserve = if halls > 1 && !base.observed_pending() && !ramping {
-                base.price().minerals
+                    .is_some_and(|p| p.building.observed_pending())
+            {
+                worker
             } else {
-                0
+                worker.then(base.price(), 0, 0)
             };
             // The last forecast order can start at the end of a training
             // cycle. Give a safe expansion until that boundary to cover
             // it. Urgent purchases still use the observed room above.
             if free <= lead
-                && (prepay
-                    || Escrow::minerals(reserve)
-                        .then(self.workers.price(), 0, 0)
-                        .permits(bank, self.supply.price()))
+                && (prepay || reserve.permits(bank, self.supply.price()))
                 && !covers_shortfall(
                     world,
                     data,

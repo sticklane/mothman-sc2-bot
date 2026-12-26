@@ -384,6 +384,31 @@ decisions. Historical Racket experiments are outside the active queue.
    command by 52 loops. Use `first_policy_difference` to distinguish the
    planner output from the observed counters in `maxout_prefix.py`.
 
+   **Dec 26 post-wave supply.** All 36 starts in `bills-0433/grow`
+   bought the first provider at the intended supply. Keep that script.
+   In every rush Protoss run the Pylon for 94 was missing at its
+   estimated dispatch deadline. Both Probe queues were busy in five of
+   six. A routine army purchase can fund a provider when worker lines
+   are busy for more than one round, no support line needs the budget
+   and expansion is waiting. Use the same safe foundation for both
+   staffing and supply. After a wave, only pretrain workers that take
+   less supply than a reinforcement, at most one round. Doing this for
+   equal-sized units added 5.1 seconds capped in nine Terran pairs.
+
+   In `halls-0506/room`, nine paired rush Protoss starts changed first
+   at 87 or 89 supply. Mean later capped time fell from 36.8 to 28.9 seconds.
+   Time capped with a funded idle producer fell from 20.6 to 14.2.
+   Five spent less time capped, four more. Supply 100 came 6.8 seconds
+   later but 180 came 8.8 seconds earlier and 200 came 3.2 seconds
+   earlier. Six reached 200 sooner, three later. The other 15 paired
+   starts kept their orders. Check `halls-0506/report.md` before
+   extending this to support production. A broader change cost a
+   defender under pressure. The pro construction model cannot resolve
+   order timing within a 30-second bin. Use accepted orders and replay
+   foundations. In standard Protoss at 54 another Pylon was already
+   on its way in all six cases. Check when it delivers and when each
+   worker and army queue can spend again.
+
    **Next check.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

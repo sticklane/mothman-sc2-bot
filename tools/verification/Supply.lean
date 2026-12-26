@@ -78,6 +78,20 @@ theorem staffing_gate (visible queued hidden demand headroom : Nat) :
       visible + queued + hidden < demand + hidden - headroom := by
   omega
 
+-- For a safe later foundation, count only the additional orders allowed
+-- beyond staffing the existing bases. Committed includes queued workers.
+def postWaveJobs (jobs halls workerSupply armySupply : Nat) : Nat :=
+  if workerSupply < armySupply then min jobs halls else 0
+
+theorem post_wave_orders (demand committed jobs halls workerSupply armySupply : Nat) :
+    let extra := postWaveJobs jobs halls workerSupply armySupply
+    let additional := (demand + extra - committed) - (demand - committed)
+    additional = extra - (committed - demand) ∧
+    additional ≤ jobs ∧ additional ≤ halls ∧
+    (armySupply ≤ workerSupply → additional = 0) := by
+  unfold postWaveJobs
+  split <;> omega
+
 -- For a positive provider price, passing the immediate escrow leaves
 -- enough minerals for every hall and one basic defender. Estimated
 -- income is only a gate. No mineral return is needed to pay this round.

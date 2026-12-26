@@ -203,10 +203,14 @@ def compare(left, right, *, matching_start):
                 for key in sorted(a.keys() | b.keys())
                 if a.get(key) != b.get(key) or (key in a) != (key in b)
             }
-            # Matchplay adds this planner output after recording the checkpoint.
-            expansion = fields.pop("expansion_action", None)
-            if expansion is not None and decision is None:
-                decision = {"tick": a["tick"], "fields": {"expansion_action": expansion}}
+            # Matchplay records these planner outputs alongside observed counts.
+            policy_fields = {
+                key: fields.pop(key)
+                for key in ("expansion_action", "workers_wanted")
+                if key in fields
+            }
+            if policy_fields and decision is None:
+                decision = {"tick": a["tick"], "fields": policy_fields}
             if fields and state is None:
                 state = {"tick": a["tick"], "fields": fields}
         if state is None:
