@@ -544,8 +544,8 @@ impl Frame {
         })
     }
 
-    // Forecast one purchase per producer. Count every provider already
-    // underway before requesting one more. The ledger uses actual supply.
+    // Compare production through the next delivery with the room already
+    // available or on order. The ledger only spends actual supply.
     fn supply_goal(
         &self,
         world: &World,
@@ -554,18 +554,80 @@ impl Frame {
         demand: u32,
         expansion: super::natural::Action,
     ) -> u32 {
-        let immediate = u32::from(bank.supply_halves <= demand);
+        let urgent = u32::from(bank.supply_halves <= demand);
         let Some(base) = &self.natural else {
-            return immediate;
+            return urgent;
         };
-        // An imminent purchase has priority. Otherwise give the first provider
-        // the same production lead time as a second one.
         let pending = self.supply.started_count();
         let capacity = self.supply.capacity() * pending;
+        if (pending == 0 && urgent == 1)
+            || !self.supply.can_start(pending + 1)
+            || world.food_cap + capacity >= 200
+            || self.opening.is_some()
+            || self.shelter
+            || self.worker_raid
+            || self.threatened
+        {
+            return urgent;
+        }
+        let Some(provider_data) = data.units.get(&self.supply.kind()) else {
+            return urgent;
+        };
+        let horizon = provider_data.build_loops;
+        let halls = base.completed_count();
+        let Some(provider) = self.supply.open_slots().next() else {
+            return urgent;
+        };
+        let sharing = self
+            .workers
+            .open_slots()
+            .any(|slot| slot.producer == provider.producer);
+        // Hatcheries replenish Larva. A Nexus or Command Center adds
+        // worker capacity but does not create another army producer.
+        let producers = if sharing { halls } else { self.sites };
+        // Once production is parallel, cover the training cycles that
+        // can start during construction. Count an additional site in
+        // progress and the next worker per hall. Never spend this credit.
+        if pending < 2
+            && producers > 1
+            && expansion == super::natural::Action::Wait
+            && let Some(unit) = data.units.get(&self.combat.kind())
+            && unit.build_loops > 0.
+            && horizon > 0.
+        {
+            let sites = producers + u32::from(!sharing && self.building.observed_pending());
+            let cycles = (horizon / unit.build_loops).ceil() as u32;
+            let army = sites * cycles * self.combat.price().supply_halves;
+            let lead = army + halls * self.workers.price().supply_halves;
+            let free = bank.supply_halves + 2 * capacity;
+            // Keep the next expansion affordable between construction
+            // cycles. An expansion in progress has already been paid for.
+            let reserve = if halls > 1 && !base.observed_pending() {
+                base.price().minerals
+            } else {
+                0
+            };
+            // The last forecast order can start at the end of a training
+            // cycle. Give a safe expansion until that boundary to cover
+            // it. Urgent purchases still use the observed room above.
+            if free <= lead
+                && bank.minerals
+                    >= reserve + self.supply.price().minerals + self.workers.price().minerals
+                && !covers_shortfall(
+                    world,
+                    data,
+                    base.kind(),
+                    cycles as f32 * unit.build_loops,
+                    lead + 1 - free,
+                )
+            {
+                return pending + 1;
+            }
+        }
         // Multiple production buildings can exhaust the first base's supply.
         // Finish the opening gas commitment before using its surplus.
-        let reserve = match base.completed_count() {
-            0 => return immediate,
+        let reserve = match halls {
+            0 => return urgent,
             1 if self.sites > 1
                 && expansion == super::natural::Action::Wait
                 && !base.observed_pending()
@@ -573,28 +635,14 @@ impl Frame {
             {
                 0
             }
-            1 => return immediate,
+            1 => return urgent,
             _ => base.price().minerals,
         };
-        if (pending == 0 && immediate == 1)
-            || !self.supply.can_start(pending + 1)
-            || world.food_cap + capacity >= 200
-            || self.opening.is_some()
-            || self.rush.is_some()
-            || self.shelter
-            || self.worker_raid
-            || self.threatened
+        if self.rush.is_some()
             || bank.minerals < reserve + self.supply.price().minerals + self.combat.price().minerals
         {
-            return immediate;
+            return urgent;
         }
-        let Some(provider) = self.supply.open_slots().next() else {
-            return immediate;
-        };
-        let Some(provider_data) = data.units.get(&self.supply.kind()) else {
-            return immediate;
-        };
-        let horizon = provider_data.build_loops;
         let mut claimed = std::collections::HashSet::from([provider.producer]);
         // Claim each producer once in the same order as purchases.
         // A Larva earmarked for a worker cannot also become a Roach.
@@ -614,10 +662,6 @@ impl Frame {
             .take(workers as usize)
             .count() as u32;
         let mut needed = available * self.workers.price().supply_halves;
-        let sharing = self
-            .workers
-            .open_slots()
-            .any(|slot| slot.producer == provider.producer);
         // Shared slots can switch to a cheaper unit when gas runs out.
         // Dedicated producers still need room when their gas arrives.
         let mut gas = bank.gas;
@@ -657,7 +701,7 @@ impl Frame {
         if missing > 0 && !covers_shortfall(world, data, base.kind(), horizon, missing) {
             pending + 1
         } else {
-            immediate
+            urgent
         }
     }
 

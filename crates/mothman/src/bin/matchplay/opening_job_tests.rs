@@ -189,6 +189,64 @@ fn funded_production_keeps_one_provider_ahead_without_oversupplying() {
 }
 
 #[test]
+fn start_supply_before_the_last_parallel_round_including_during_a_rush() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 23;
+    world.food_used = 16;
+    world.allies.insert(3, unit(3, 21, 1.));
+    world.allies.insert(4, unit(4, 21, 1.));
+    let goal = |world: &World, data: &UnitData, action| {
+        let mut frame = observed(world, data);
+        frame.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
+        frame.supply_goal(world, data, bank(235, 14), 4, action)
+    };
+    // Two Barracks plus a third under construction can consume seven
+    // slots including a worker before the Depot arrives.
+    assert_eq!(goal(&world, &data, Action::Wait), 1);
+    assert_eq!(goal(&world, &data, Action::Build), 0);
+    assert_eq!(goal(&world, &data, Action::Save), 0);
+    // This base finishes in 600 loops, after the 480-loop Depot
+    // build time but within the two projected 400-loop cycles.
+    data.units.get_mut(&18).unwrap().food_provided = 15.;
+    world.allies.insert(6, unit(6, 18, 0.625));
+    assert_eq!(goal(&world, &data, Action::Wait), 0);
+    world.allies.get_mut(&6).unwrap().progress = 0.25;
+    assert_eq!(goal(&world, &data, Action::Wait), 1);
+    world.allies.remove(&6);
+    world.allies.remove(&FOUNDATION);
+    assert_eq!(goal(&world, &data, Action::Wait), 0);
+    world.allies.insert(FOUNDATION, unit(FOUNDATION, 21, 1.));
+    world.allies.insert(5, unit(5, 19, 0.25));
+    assert_eq!(goal(&world, &data, Action::Wait), 0);
+    world.allies.remove(&5);
+    data.units.get_mut(&48).unwrap().build_loops = 500.;
+    assert_eq!(goal(&world, &data, Action::Wait), 0);
+}
+
+#[test]
+fn parallel_supply_leaves_room_for_a_worker_and_the_next_expansion() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 46;
+    world.food_used = 38;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    world.allies.insert(3, unit(3, 21, 1.));
+    world.allies.insert(4, unit(4, 21, 1.));
+    world.allies.insert(5, unit(5, 18, 1.));
+    let goal = |world: &World, minerals| {
+        observed(world, &data).supply_goal(world, &data, bank(minerals, 16), 4, Action::Wait)
+    };
+    // The third base, a Depot and an SCV together cost 550.
+    assert_eq!(goal(&world, 549), 0);
+    assert_eq!(goal(&world, 550), 1);
+    // The foundation is already paid for and will finish too late.
+    world.allies.insert(6, unit(6, 18, 0.1));
+    assert_eq!(goal(&world, 149), 0);
+    assert_eq!(goal(&world, 150), 1);
+}
+
+#[test]
 fn overlap_counts_distinct_sites_and_protects_the_expansion() {
     use super::super::natural::Action;
     let (mut world, data) = opening();
