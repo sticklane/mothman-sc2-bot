@@ -1505,16 +1505,16 @@ fn first_provider_matches_each_macro_book_before_forecasting() {
         frame.race = race;
         world.food_cap = cap;
         let mut script = SupplyOpening::default();
-        script.observe(&world, &mut frame);
+        script.observe(&world, &data, &mut frame);
         world.food_used = at - 1;
         assert_eq!(frame.opening_supply(&world), Some(false));
         world.food_used = at;
         assert_eq!(frame.opening_supply(&world), Some(true));
         world.food_cap += frame.supply.capacity();
-        script.observe(&world, &mut frame);
+        script.observe(&world, &data, &mut frame);
         assert_eq!(frame.opening_supply(&world), None);
         world.food_cap = cap;
-        script.observe(&world, &mut frame);
+        script.observe(&world, &data, &mut frame);
         assert_eq!(frame.opening_supply(&world), None);
         checked.insert(book["matchup"].as_str().unwrap());
     }
@@ -1530,7 +1530,7 @@ fn cancellation_keeps_the_book_but_losing_a_completed_depot_does_not_restart_it(
     world.allies.insert(7, unit(7, 19, 0.5));
     let observe = |script: &mut SupplyOpening, w: &World| {
         let mut frame = observed(w, &data);
-        script.observe(w, &mut frame);
+        script.observe(w, &data, &mut frame);
         frame
     };
     assert!(!observe(&mut script, &world).supply.can_start(1));
@@ -1709,4 +1709,29 @@ fn buy_room_for_the_busy_lines_before_adding_another_one() {
     world.food_cap -= 8;
     world.allies.get_mut(&7).unwrap().orders.clear();
     assert_eq!(goal(&world, 250, Action::Wait), 0);
+}
+
+#[test]
+fn supply_growth_uses_the_current_provider_cycle_and_expires_stalls() {
+    let (mut world, mut data) = opening();
+    let mut script = SupplyOpening::default();
+    let mut frame = observed(&world, &data);
+    data.units
+        .entry(frame.supply.kind())
+        .or_default()
+        .build_loops = 400.;
+    for (tick, used, expected) in [
+        (0, 30, 0),
+        (80, 33, 3),
+        (400, 40, 10),
+        (480, 41, 8),
+        (488, 31, 0),
+        (888, 31, 0),
+    ] {
+        world.tick = tick;
+        world.food_used = used;
+        script.observe(&world, &data, &mut frame);
+        assert_eq!(frame.recent_growth, expected);
+    }
+    assert_eq!(script.history.len(), 2);
 }

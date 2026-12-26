@@ -592,7 +592,7 @@ pub fn play(
             occupancy.hidden,
             &structures,
         )?;
-        supply_opening.observe(&world, &mut frame);
+        supply_opening.observe(&world, &data, &mut frame);
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
         } else {

@@ -120,11 +120,24 @@ pub(super) mod book_order;
 #[derive(Default)]
 pub(super) struct SupplyOpening {
     starting_cap: Option<u32>,
+    history: std::collections::VecDeque<(u32, u32)>,
     pub(super) forecast_from: Option<u32>,
 }
 
 impl SupplyOpening {
-    pub(super) fn observe(&mut self, world: &World, frame: &mut Frame) {
+    pub(super) fn observe(&mut self, world: &World, data: &UnitData, frame: &mut Frame) {
+        // Net growth captures actual queue acceleration and spending gaps.
+        // Keep one provider build time of observations, including the left boundary.
+        if let Some(provider) = data.units.get(&frame.supply.kind()) {
+            let cutoff = world
+                .tick
+                .saturating_sub(provider.build_loops.ceil() as u32);
+            self.history.push_back((world.tick, world.food_used));
+            while self.history.get(1).is_some_and(|p| p.0 <= cutoff) {
+                self.history.pop_front();
+            }
+            frame.recent_growth = world.food_used.saturating_sub(self.history[0].1);
+        }
         // A drill that starts above the opening cap is already in production.
         let start = *self.starting_cap.get_or_insert(world.food_cap.min(15));
         if world.food_cap > start {
@@ -142,6 +155,7 @@ pub(super) struct Decision {
 
 pub struct Frame {
     forecasting: bool,
+    recent_growth: u32,
     pub(super) book_order: Option<book_order::Job>,
     book_product: Option<CombatProduction>,
     book_site: Option<(OpeningBuilding, ProductionBuilding)>,
@@ -443,6 +457,7 @@ impl Frame {
         };
         Ok(Self {
             forecasting: false,
+            recent_growth: 0,
             book_order: None,
             book_product: None,
             book_site: None,
@@ -866,6 +881,20 @@ impl Frame {
         // worker capacity but does not create another army producer.
         let producers = if sharing { halls } else { self.sites };
         let free = bank.supply_halves + 2 * capacity;
+        // Once the opening hands off, budget for another delivery cycle
+        // at the observed rate plus one basic army order. A stalled queue
+        // cannot reduce the estimate from live production below.
+        let floor = 2 * self.recent_growth + self.combat.price().supply_halves;
+        if self.recent_growth > 0
+            && halls > 1
+            && self.rush.is_none()
+            && self.book_order.is_none()
+            && expansion == super::natural::Action::Wait
+            && free < floor
+            && !covers_shortfall(world, data, base.kind(), horizon, floor - free)
+        {
+            return pending + 1;
+        }
         if !sharing
             && pending == 0
             && let Some((payment, earned)) = self.upcoming_training(world, data, horizon)
