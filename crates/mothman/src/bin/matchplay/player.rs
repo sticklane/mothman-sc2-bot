@@ -595,8 +595,6 @@ pub fn play(
         supply_opening.observe(&world, &data, &mut frame);
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
-        } else {
-            natural::prepare_workers(&world, &data, &mut frame, rush.is_some());
         }
         if rush.is_some() {
             operations.set_wave(rush_commit.map(|goal| goal.wave(&frame.combat)));
@@ -626,12 +624,13 @@ pub fn play(
                         .is_some_and(|gas| trace.ready(gas.ability()));
             }
             danger
-        } else if pool.is_some() || (support_tech && race != WorkerRace::Zerg) {
+        } else if pool.is_some() || ((support_tech || expand) && race != WorkerRace::Zerg) {
             threats::observe(&world, &data, &map)
         } else {
             threats::Threats::default()
         };
         frame.worker_raid = danger.workers;
+        let threatened = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
         let research = mobility.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
             frame.opening = state.update(
@@ -681,8 +680,7 @@ pub fn play(
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
-            frame.threatened =
-                danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+            frame.threatened = threatened;
             frame.support = Some(tech);
         }
         if let Some(advanced) = &frame.advanced {
@@ -698,9 +696,11 @@ pub fn play(
         }
         if play_book && study_start.is_some_and(|start| world.tick >= start) {
             let job = books.as_ref().and_then(|trace| trace.next);
-            let danger = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
-            frame.book_order = script.observe(&world, job, danger);
+            frame.book_order = script.observe(&world, job, threatened);
             frame.prepare_book_sites(&mut script, &mut game, &world, &data, &structures)?;
+        }
+        if rush_commit.is_none() && (rush.is_some() || !threatened) {
+            natural::prepare_workers(&world, &data, &mut frame, rush.is_some());
         }
         if race == WorkerRace::Protoss {
             frame.prepare_warps(&mut game, &world, &data, &structures)?;

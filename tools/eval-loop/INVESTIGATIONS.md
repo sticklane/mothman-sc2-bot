@@ -35,6 +35,22 @@ decisions. Historical Racket experiments are outside the active queue.
    third Pylon and PvT supply after 100. See `flow-1121/report.md` and
    `flow-1121/guarded/production/report.html`.
 
+   **Dec 26 expansion staffing.** The pro-trained forecast flagged worker
+   delivery gaps in both wins and losses. At loop 1612 in quiet PvZ the
+   main Nexus had 380 minerals, four free supply and no current job.
+   The first safe hiring opportunity came later, after the natural was
+   under construction and the first defender was out. Forecast jobs at
+   worker completion, protect a defender due in that interval and retain
+   the staffed Command Center for an Orbital. Rank competing paid Chrono
+   targets by remaining training work. Keep the named books local.
+
+   In six new paired pressure starts the first changed receipts were
+   Probes at loops 2688 to 2816 and SCVs at 3440 to 3464. At six minutes
+   Protoss gained 8 to 10 workers and Terran 0 to 8. Two Protoss trades
+   worsened. All twelve games reached the time limit. Check first-wave
+   losses alongside worker gaps and ready queues. See
+   `slots-1343/final/novel` and `slots-1343/pressure2.md`.
+
    **Dec 26 ladder check.** At loop 3200, 14 of 15 archived Rust TvZ
    starts and all four Random Terran rolls against Zerg were at 23/23.
    All six ordinary local Terran controls now show 23/31. Match the

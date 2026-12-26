@@ -211,6 +211,19 @@ impl WorkerProduction {
         self.producers.iter().map(|p| p.slot)
     }
 
+    /// Producer choices after reserving any Command Centers for upgrades.
+    pub fn eligible_slots(
+        &self,
+        preserve_bare_command_centers: bool,
+    ) -> impl Iterator<Item = ProductionSlot> + '_ {
+        self.producers
+            .iter()
+            .filter(move |p| {
+                !(preserve_bare_command_centers && self.race == WorkerRace::Terran && p.kind == 18)
+            })
+            .map(|p| p.slot)
+    }
+
     /// The shared ledger can use these tags to block other whole-producer claims.
     pub fn occupied_producers(&self) -> impl Iterator<Item = ProducerTag> + '_ {
         self.occupied.iter().copied()
@@ -237,14 +250,7 @@ impl WorkerProduction {
         }
 
         let candidates: Vec<_> = self
-            .producers
-            .iter()
-            .filter(|p| {
-                !(plan.preserve_bare_command_centers
-                    && self.race == WorkerRace::Terran
-                    && p.kind == 18)
-            })
-            .map(|p| p.slot)
+            .eligible_slots(plan.preserve_bare_command_centers)
             .collect();
         let request = Purchase {
             price: self.price,

@@ -33,6 +33,7 @@ pub struct Cast {
 #[derive(Default)]
 pub struct Chrono {
     requested: BTreeMap<u64, u32>,
+    durations: BTreeMap<u32, f32>,
     pub casts: Vec<Cast>,
 }
 
@@ -67,6 +68,13 @@ impl Chrono {
                 && data.units.get(&u.kind).is_some_and(|t| t.structure)
             {
                 self.request(*tag, *ability);
+                self.durations.entry(*ability).or_insert_with(|| {
+                    data.units
+                        .values()
+                        .filter(|u| u.ability == *ability && u.build_loops.is_finite())
+                        .map(|u| u.build_loops)
+                        .fold(0., f32::max)
+                });
             }
         }
     }
@@ -121,17 +129,32 @@ impl Chrono {
             .requested
             .keys()
             .filter(|&&tag| {
-                !external
-                    .iter()
-                    .any(|c| c.ability == BOOST && c.target == Target::Unit(tag))
+                (0.0..=1.0).contains(&world.allies[&tag].order_progress)
+                    && !external
+                        .iter()
+                        .any(|c| c.ability == BOOST && c.target == Target::Unit(tag))
             })
             .copied()
             .collect();
-        // Prefer a fresh order when several queues can use the same energy.
+        // A fresh short order can have less work left than a partially
+        // trained defender. Break equal or unknown durations by progress.
+        let work = |tag: &u64| {
+            let progress = world.allies[tag].order_progress;
+            let duration = self
+                .durations
+                .get(&self.requested[tag])
+                .copied()
+                .unwrap_or(0.);
+            duration * (1. - progress)
+        };
         targets.sort_by(|a, b| {
-            world.allies[a]
-                .order_progress
-                .total_cmp(&world.allies[b].order_progress)
+            work(b)
+                .total_cmp(&work(a))
+                .then_with(|| {
+                    world.allies[a]
+                        .order_progress
+                        .total_cmp(&world.allies[b].order_progress)
+                })
                 .then(a.cmp(b))
         });
         for (caster, tag) in sources.into_iter().zip(targets) {
@@ -196,6 +219,39 @@ mod tests {
             }
         }
         (w, c)
+    }
+
+    #[test]
+    fn choose_more_remaining_work_even_if_training_started_earlier() {
+        let (mut w, _) = fixture();
+        let mut c = Chrono::default();
+        w.allies.get_mut(&2).unwrap().energy = 0.;
+        let mut data = UnitData::default();
+        for (tag, structure, kind, ability, duration) in
+            [(1, NEXUS, 84, 1006, 272.), (3, GATEWAY, 74, 917, 608.)]
+        {
+            data.units.entry(structure).or_default().structure = true;
+            let unit = data.units.entry(kind).or_default();
+            unit.ability = ability;
+            unit.build_loops = duration;
+            c.production(
+                &w,
+                &data,
+                &Action::UnitCommand {
+                    ability,
+                    tags: vec![tag],
+                    target: Target::None,
+                    queue: false,
+                },
+            );
+        }
+        for (progress, target) in [(0.3, 3), (0.9, 1), (f32::NAN, 1)] {
+            w.allies.get_mut(&3).unwrap().order_progress = progress;
+            let mut out = vec![];
+            c.propose(&w, false, &mut out);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].target, Target::Unit(target));
+        }
     }
 
     #[test]

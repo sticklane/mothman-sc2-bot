@@ -184,11 +184,13 @@ pub struct Frame {
     pub(super) workers: WorkerProduction,
     pub(super) supply: SupplyProduction,
     tech: OpeningBuilding,
-    building: ProductionBuilding,
+    pub(super) building: ProductionBuilding,
     pub combat: CombatProduction,
     pub queen: Option<CombatProduction>,
     pub(super) sites: u32,
     pub(super) workers_wanted: u32,
+    // Opening a future job must not cancel a morph on a staffed line.
+    current_lines_staffed: bool,
 }
 
 // Expand one site at a time. Staff existing fields and protect mineral income
@@ -455,7 +457,9 @@ impl Frame {
         } else {
             None
         };
+        let workers_wanted = mineral_target(world) + gas_workers;
         Ok(Self {
+            current_lines_staffed: workers.workers_including_orders() >= workers_wanted,
             forecasting: false,
             recent_growth: 0,
             book_order: None,
@@ -490,7 +494,7 @@ impl Frame {
             combat,
             queen,
             sites,
-            workers_wanted: mineral_target(world) + gas_workers,
+            workers_wanted,
         })
     }
 
@@ -881,10 +885,18 @@ impl Frame {
         // worker capacity but does not create another army producer.
         let producers = if sharing { halls } else { self.sites };
         let free = bank.supply_halves + 2 * capacity;
-        // Once the opening hands off, budget for another delivery cycle
-        // at the observed rate plus one basic army order. A stalled queue
-        // cannot reduce the estimate from live production below.
-        let floor = 2 * self.recent_growth + self.combat.price().supply_halves;
+        // Cover the observed growth during one delivery and the next
+        // independent orders. Drones share their Larva with the army.
+        let hires = if sharing {
+            0
+        } else {
+            self.workers_wanted
+                .saturating_sub(self.workers.workers_including_orders())
+                .min(halls)
+        };
+        let floor = 2 * self.recent_growth
+            + self.combat.price().supply_halves
+            + hires * self.workers.price().supply_halves;
         if self.recent_growth > 0
             && halls > 1
             && self.rush.is_none()
@@ -1196,6 +1208,39 @@ impl Frame {
                 .natural
                 .as_ref()
                 .is_some_and(|site| Escrow::minerals(site.price().minerals).permits(bank, price))
+    }
+
+    // Extra capacity and speculative hires must leave the same defender
+    // affordable. An occupied producer can become free during an order.
+    fn next_defender(&self, bank: Resources) -> &CombatProduction {
+        self.advanced
+            .as_ref()
+            .filter(|line| {
+                let cost = line.price();
+                line.prerequisites_ready()
+                    && cost.gas <= bank.gas
+                    && cost.supply_halves <= bank.supply_halves
+            })
+            .unwrap_or(&self.combat)
+    }
+
+    fn defender_due(&self, world: &World, data: &UnitData, line: &CombatProduction) -> bool {
+        if line.open_slots().next().is_some() {
+            return true;
+        }
+        let Some(worker) = data.units.get(&self.race.worker_type()) else {
+            return false;
+        };
+        // Basic and advanced defenders share a Barracks or Gateway.
+        line.occupied_producers().any(|tag| {
+            if !world.allies.get(&tag.0).is_some_and(|u| {
+                !u.contaminated() && (self.race != WorkerRace::Protoss || u.powered)
+            }) {
+                return false;
+            }
+            ready_next(world, data, tag, self.combat.kind(), worker.build_loops)
+                || ready_next(world, data, tag, line.kind(), worker.build_loops)
+        })
     }
 
     pub fn reserve<'a>(
@@ -1544,6 +1589,7 @@ impl Frame {
                     .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Orbital)));
             }
         }
+        let next_unit = self.next_defender(bank);
         let expand = build_natural != super::natural::Action::Save
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
@@ -1551,7 +1597,7 @@ impl Frame {
             && !self.building.goal_already_complete()
             && (self.sites < 3
                 || (self.combat.open_slots().next().is_none() && self.can_grow_production(bank)))
-            && bank.minerals >= self.building.price().minerals + self.combat.price().minerals;
+            && bank.minerals >= self.building.price().minerals + next_unit.price().minerals;
         if has_home
             && (need_first || expand)
             && self.building.needs_site()
@@ -1615,8 +1661,7 @@ impl Frame {
         let (target, opening_hold) = self
             .gas_worker_target(world, data, bank)
             .unwrap_or((self.workers_wanted, Resources::default()));
-        let workers_due = self.workers.workers_including_orders() < target
-            && self.workers.open_slots().next().is_some();
+        let workers_due = self.workers.workers_including_orders() < target;
         // Only the final choice between a replacement Drone and a pair
         // of Lings changes. All earlier purchases keep their priority.
         let can_reinforce = self.prefer_army
@@ -1635,8 +1680,23 @@ impl Frame {
             .as_ref()
             .filter(|_| self.pair_budget && can_train_pair)
             .map(CombatProduction::price);
+        let pretraining = workers_due
+            && self.current_lines_staffed
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(ProductionBuilding::observed_pending);
+        let reserve = partner.or_else(|| {
+            (pretraining && self.defender_due(world, data, next_unit)).then(|| next_unit.price())
+        });
+        let hold_for_morph = pretraining
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(|h| h.completed_count() == 1);
         if workers_due
-            && partner.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
+            && self.workers.eligible_slots(hold_for_morph).next().is_some()
+            && reserve.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
             && ((self.rush.is_none() && self.combat.completed_units() > 0)
                 || !self.combat.prerequisites_ready()
@@ -1651,8 +1711,8 @@ impl Frame {
                         priority: WorkerPriority::AtMost(1),
                         home_under_attack: false,
                         below_army_safety_floor: false,
-                        keep_available: partner.unwrap_or(opening_hold),
-                        preserve_bare_command_centers: false,
+                        keep_available: reserve.unwrap_or(opening_hold),
+                        preserve_bare_command_centers: hold_for_morph,
                     },
                 )
                 .map(PurchasePlan::Workers));

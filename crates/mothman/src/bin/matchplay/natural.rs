@@ -72,8 +72,8 @@ pub(super) fn expansion_staff(demand: u32) -> u32 {
     demand.saturating_sub(MINERAL_LINE_HEADROOM)
 }
 
-// A launched wave still needs reinforcements. Prepare at most one
-// round of workers while the next mineral line comes online.
+// Forecast the jobs available when a new worker would finish. A launched
+// wave still needs reinforcements, so keep its original one-round limit.
 pub(super) fn prepare_workers(
     world: &World,
     data: &mothman::world::UnitData,
@@ -83,7 +83,11 @@ pub(super) fn prepare_workers(
     use mothman::economy::WorkerRace;
     let Some(hall) = &frame.natural else { return };
     let halls = hall.completed_count();
-    if halls < 2 || !hall.observed_pending() || frame.race == WorkerRace::Zerg {
+    if halls == 0
+        || (post_wave && halls < 2)
+        || !hall.observed_pending()
+        || frame.race == WorkerRace::Zerg
+    {
         return;
     }
     frame.workers_wanted += if post_wave {
@@ -92,13 +96,29 @@ pub(super) fn prepare_workers(
         if frame.workers.price().supply_halves >= frame.combat.price().supply_halves {
             return;
         }
-        incoming_jobs(world, hall.kind()).min(halls)
-    } else if frame.race == WorkerRace::Terran {
-        incoming_jobs(world, hall.kind())
-    } else if super::macro_plan::worker_due(world, data, frame.race) {
-        halls
+        incoming_jobs(world, hall.kind(), 0.).min(halls)
     } else {
-        0
+        if frame.combat.completed_units() == 0
+            || frame.worker_raid
+            || frame.threatened
+            || frame.shelter
+            || frame.book_order.is_some()
+        {
+            return;
+        }
+        let Some(worker) = data.units.get(&frame.race.worker_type()) else {
+            return;
+        };
+        let Some(base) = data.units.get(&hall.kind()) else {
+            return;
+        };
+        if [base.build_loops, worker.build_loops]
+            .iter()
+            .any(|t| !t.is_finite() || *t <= 0.)
+        {
+            return;
+        }
+        incoming_jobs(world, hall.kind(), worker.build_loops / base.build_loops)
     };
 }
 
@@ -126,10 +146,10 @@ pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32
 }
 
 // Release the expansion headroom gradually as construction progresses.
-fn incoming_jobs(world: &World, kind: u32) -> u32 {
+fn incoming_jobs(world: &World, kind: u32, advance: f32) -> u32 {
     foundations(world, kind)
         .filter(|(_, threatened)| !threatened)
-        .map(|(progress, _)| (MINERAL_LINE_HEADROOM as f32 * progress) as u32)
+        .map(|(progress, _)| (MINERAL_LINE_HEADROOM as f32 * (progress + advance).min(1.)) as u32)
         .max()
         .unwrap_or(0)
 }
@@ -397,7 +417,14 @@ impl Planner {
             // Continuous training can drain a fully staffed line
             // before the next base is affordable. Recheck safety and
             // staffing every frame. The ledger still buys urgent supply.
-            if c.bases > 1 && c.workers >= demand && c.friendly_value >= f64::from(cost) {
+            // Once another production site costs at least the remaining
+            // shortfall, save for the eligible base before adding capacity.
+            let growing =
+                frame.sites > c.bases && cost - bank.minerals <= frame.building.price().minerals;
+            if c.bases > 1
+                && c.friendly_value >= f64::from(cost)
+                && (c.workers >= demand || growing)
+            {
                 action = Action::Save;
             } else if can_defer_basic(
                 c,
@@ -715,11 +742,11 @@ mod tests {
                 },
             );
         }
-        assert_eq!(incoming_jobs(&world, 59), 4);
-        assert_eq!(incoming_jobs(&world, 18), 0);
+        assert_eq!(incoming_jobs(&world, 59, 0.), 4);
+        assert_eq!(incoming_jobs(&world, 18, 0.), 0);
         world.dead_units.push(2);
-        assert_eq!(incoming_jobs(&world, 59), 2);
+        assert_eq!(incoming_jobs(&world, 59, 0.), 2);
         world.allies.get_mut(&3).unwrap().progress = 1.;
-        assert_eq!(incoming_jobs(&world, 59), 0);
+        assert_eq!(incoming_jobs(&world, 59, 0.), 0);
     }
 }

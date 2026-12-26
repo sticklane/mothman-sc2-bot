@@ -979,7 +979,7 @@ fn parallel_production_preserves_the_next_worker_while_support_is_building() {
 }
 
 #[test]
-fn staffing_tracks_safe_progress_only_after_the_natural() {
+fn staffing_accounts_for_worker_training_time_and_nearby_threats() {
     use super::super::natural::prepare_workers;
     let (mut world, mut data) = opening();
     let extra = |world: &World, data: &UnitData, post_wave| {
@@ -990,17 +990,23 @@ fn staffing_tracks_safe_progress_only_after_the_natural() {
     };
     world.allies.insert(3, unit(3, 18, 0.5));
     assert_eq!(extra(&world, &data, true), 0);
+    assert_eq!(extra(&world, &data, false), 0);
+    world.allies.insert(5, unit(5, 48, 1.));
+    // Half built now, almost two thirds built when an SCV is ready.
+    assert_eq!(extra(&world, &data, false), 5);
     world.allies.insert(4, unit(4, 18, 1.));
-    assert_eq!(extra(&world, &data, false), 4);
+    assert_eq!(extra(&world, &data, false), 5);
     assert_eq!(extra(&world, &data, true), 0);
     data.units.get_mut(&48).unwrap().food_required = 2.;
     assert_eq!(extra(&world, &data, true), 2);
     world.enemies.insert(80, unit(80, 48, 1.));
     assert_eq!(extra(&world, &data, true), 0);
+    assert_eq!(extra(&world, &data, false), 0);
     world.enemies.clear();
     world.allies.get_mut(&3).unwrap().progress = 0.125;
     assert_eq!(extra(&world, &data, true), 1);
     world.dead_units.push(3);
+    assert_eq!(extra(&world, &data, false), 0);
     assert_eq!(extra(&world, &data, true), 0);
 }
 
@@ -1324,7 +1330,8 @@ fn staffed_halls_hold_the_next_base_against_continuous_training() {
     let mut frame = observed(&world, &data);
     frame.workers_wanted = 32;
     let mut planner = Planner::default();
-    let mut decide = |workers, minerals, home_enemy_value| {
+    let mut decide = |workers, minerals, home_enemy_value, sites| {
+        frame.sites = sites;
         let census = Census {
             workers,
             bases: 2,
@@ -1337,10 +1344,31 @@ fn staffed_halls_hold_the_next_base_against_continuous_training() {
             .observe(&world, census, &frame, bank(minerals, 12), 0, None)
             .unwrap()
     };
-    assert_eq!(decide(31, 350, 0.), Action::Wait);
-    assert_eq!(decide(32, 350, 0.), Action::Save);
-    assert_eq!(decide(32, 350, 50.), Action::Wait);
-    assert_eq!(decide(32, 400, 0.), Action::Build);
+    assert_eq!(decide(31, 350, 0., 1), Action::Wait);
+    assert_eq!(decide(32, 350, 0., 1), Action::Save);
+    assert_eq!(decide(32, 350, 50., 1), Action::Wait);
+    assert_eq!(decide(32, 400, 0., 1), Action::Build);
+    // With spare production, hold the last building's cost for a safe third.
+    assert_eq!(decide(31, 249, 0., 3), Action::Wait);
+    assert_eq!(decide(31, 250, 0., 3), Action::Save);
+    assert_eq!(decide(31, 350, 1., 3), Action::Wait);
+    assert_eq!(decide(31, 400, 0., 3), Action::Build);
+}
+
+#[test]
+fn reserve_a_defender_when_its_producer_reopens_within_one_worker_cycle() {
+    let (mut world, data) = opening();
+    let barracks = world.allies.get_mut(&FOUNDATION).unwrap();
+    barracks.progress = 1.;
+    barracks.orders.push(Order {
+        ability: 560,
+        ..Default::default()
+    });
+    for (progress, due) in [(0.35, false), (0.4, true)] {
+        world.allies.get_mut(&FOUNDATION).unwrap().order_progress = progress;
+        let frame = observed(&world, &data);
+        assert_eq!(frame.defender_due(&world, &data, &frame.combat), due);
+    }
 }
 
 #[test]

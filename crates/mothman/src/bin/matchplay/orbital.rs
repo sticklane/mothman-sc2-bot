@@ -34,7 +34,7 @@ impl Frame {
         // A staffed line has no worker order to interrupt. Finish the
         // morph before the new mineral line opens for production.
         let idle_window = self.natural.is_some()
-            && self.workers.workers_including_orders() >= self.workers_wanted
+            && self.current_lines_staffed
             && self.gas.as_ref().is_some_and(GasProduction::completed)
             && !self.worker_raid
             && !self.shelter
@@ -198,6 +198,8 @@ mod tests {
                 &Default::default(),
             )
             .unwrap();
+            // A future mineral job must not delay today's upgrade.
+            frame.workers_wanted += 1;
             frame.support =
                 super::super::super::support_tech::Plan::observe(w, &data, WorkerRace::Terran);
             frame
