@@ -14,6 +14,8 @@ from enemy_labels import labels
 from maxout_mechanics import _tracker_data, clean
 from maxout_roster import BUILDING_NAMES, UNIT_NAMES, canonical
 from native_opening import sha256
+from play_review import HALLS
+from situations import RADIUS
 
 STEP = 336  # 15 seconds on Faster
 
@@ -26,19 +28,36 @@ def unit_type(raw):
     )
 
 
+def worker_positions(workers, halls):
+    """Use the nearest observed landed town hall within the shared base radius."""
+    counts = Counter()
+    for x, y in workers:
+        distance, owner = min(
+            (((x - hx) ** 2 + (y - hy) ** 2, side) for side, hx, hy in halls),
+            default=(float("inf"), None),
+        )
+        where = ("our_base", "their_base")[owner] if distance <= RADIUS**2 else "away"
+        counts[where] += 1
+    return counts
+
+
 def observations(frames):
     """Yield sparse snapshots. Tags never leave the observer or index features."""
     last, peak, seen, newly = {}, Counter(), {}, Counter()
     prior = -16
+    nearby = Counter()
     for frame in frames:
         tick = frame["tick"]
         if tick != prior + 16:
             raise ValueError("missing or out-of-order player observation")
         prior = tick
         visible, own = Counter(), Counter()
+        workers, halls = [], []
         sample = tick > 0 and tick % STEP == 0
         for u in frame["units"]:
             if not u[1]:
+                if u[2] in HALLS and not u[6] and u[7]:
+                    halls.append((0, u[3], u[4]))
                 if sample and (name := unit_type(u[2])):
                     # "building" means still in progress. Field 7 is completion.
                     own[("own/" if u[7] else "building/") + name] += 1
@@ -49,6 +68,10 @@ def observations(frames):
             name = unit_type(u[2])
             if not name:
                 continue
+            if name in ("Drone", "Probe", "SCV"):
+                workers.append((u[3], u[4]))
+            elif name in HALLS and not u[6] and u[7]:
+                halls.append((1, u[3], u[4]))
             if seen.get(u[0]) != name:
                 newly[name] += 1
                 seen[u[0]] = name
@@ -56,8 +79,15 @@ def observations(frames):
             last[name] = tick
         for name, n in visible.items():
             peak[name] = max(peak[name], n)
+        here = worker_positions(workers, halls) if workers else {}
+        for place, count in here.items():
+            nearby[place] = max(nearby[place], count)
         if sample:
             x = {"seconds": tick * 5 / 112, **own}
+            for place, count in nearby.items():
+                x["workers15/" + place] = count
+                if place in here:
+                    x["workers/" + place] = here[place]
             for name, time in last.items():
                 x["age/" + name] = 1 + (tick - time) / 22.4
                 x["peak/" + name] = peak[name]
@@ -66,6 +96,7 @@ def observations(frames):
                     x[prefix + name] = count
             yield tick, x
             newly.clear()
+            nearby.clear()
 
 
 def capture(root, pin):

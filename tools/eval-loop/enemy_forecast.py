@@ -3,6 +3,7 @@
 import argparse
 import copy
 import json
+import shutil
 from collections import Counter
 from pathlib import Path
 
@@ -219,6 +220,60 @@ def scores(y, p, mask):
     return metrics
 
 
+def combine(base, spatial, choose):
+    """Export both hidden stacks as one network, routing entire output families."""
+    result = dict(spatial)
+    cols = list(spatial["columns"])
+    order = [cols.index(k) for k in base["columns"]]
+    aligned = np.zeros((len(base["b0"]), len(cols)), dtype=np.float32)
+    aligned[:, order] = base["w0"]
+    result["w0"] = np.vstack([aligned, spatial["w0"]])
+    for key in ("b0", "b1"):
+        result[key] = np.concatenate([base[key], spatial[key]])
+    a, b = base["w1"], spatial["w1"]
+    result["w1"] = np.zeros((len(a) + len(b), len(result["b0"])), dtype=np.float32)
+    result["w1"][: len(a), : a.shape[1]] = a
+    result["w1"][len(a) :, a.shape[1] :] = b
+    groups = [*ECON, *(["army"] * len(UNITS)), *(["upgrade_brier"] * len(TECH))]
+    use = np.tile([choose[k] for k in groups], len(HORIZONS))
+    result["w2"] = np.hstack([base["w2"] * ~use[:, None], spatial["w2"] * use[:, None]])
+    result["b2"] = np.where(use, spatial["b2"], base["b2"])
+    return result
+
+
+def choose_heads(args):
+    models = [restore(path / "vision.npz") for path in (args.base, args.spatial)]
+    columns = {name: i for i, name in enumerate(models[1]["columns"])}
+    with args.input.open() as stream:
+        rows = [
+            row
+            for g in map(json.loads, stream)
+            if g["split"] == "validation"
+            for row in examples(g, columns)
+        ]
+    x, y, mask = (np.asarray(a, dtype=np.float32) for a in zip(*rows, strict=True))
+    errors = []
+    for model in models:
+        p = forward(model, x[:, [columns[k] for k in model["columns"]]])
+        results = scores(y, p, mask).values()
+        errors.append(
+            {
+                k: sum(r[k] * r["n"] for r in results) / sum(r["n"] for r in results)
+                for k in (*ECON, "army", "upgrade_brier")
+            }
+        )
+    choose = {k: errors[1][k] < v for k, v in errors[0].items()}
+    args.output.mkdir(exist_ok=True, parents=True)
+    np.savez_compressed(args.output / "vision.npz", **combine(*models, choose))
+    shutil.copyfile(args.base / "own.npz", args.output / "own.npz")
+    evidence = {
+        "count_errors": errors[0],
+        "spatial_errors": errors[1],
+        "use_spatial": choose,
+    }
+    (args.output / "selection.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+
 def fit(args):
     import torch
 
@@ -234,7 +289,12 @@ def fit(args):
         keys = [
             k
             for k in columns
-            if mode == "vision" or k == "seconds" or k.startswith(("own/", "building/"))
+            if (
+                mode == "vision"
+                or k == "seconds"
+                or k.startswith(("own/", "building/"))
+            )
+            and not (args.without_location and k.startswith(("workers/", "workers15/")))
         ]
         selected = [columns[k] for k in keys]
         model, curve = train(data, selected, args.epochs, args.seed)
@@ -257,11 +317,20 @@ def main():
     fit_args.add_argument("--epochs", type=int, default=18)
     fit_args.add_argument("--seed", type=int, default=7331)
     fit_args.add_argument("--fast", action="store_true")
+    fit_args.add_argument("--without-location", action="store_true")
+    select_args = sub.add_parser(
+        "select", help="Choose each output family on the same validation games"
+    )
+    for key in ("input", "base", "spatial", "output"):
+        select_args.add_argument(key, type=Path)
     run = sub.add_parser("predict")
     run.add_argument("weights", type=Path)
     run.add_argument("view", type=Path, help="one capture .json.gz")
     run.add_argument("seconds", type=int, help="15-second sample boundary")
     args = parser.parse_args()
+    if args.cmd == "select":
+        choose_heads(args)
+        return
     if args.cmd == "train":
         fit(args)
         return

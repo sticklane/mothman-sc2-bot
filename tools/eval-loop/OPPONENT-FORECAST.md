@@ -11,7 +11,12 @@ we read identified units from that player's raw view. We exclude radar
 blips and unidentified cloaked units. At each 15-second boundary the input
 contains the game clock, our completed and in-progress counts by type,
 visible enemy counts, last sighting ages, peak simultaneous counts and
-newly observed enemy tags per type. Tags only deduplicate observations.
+newly observed enemy tags per type. Worker counts also distinguish which
+player's observed, completed town hall is closest within the existing
+base radius. A third category covers workers away from any such hall.
+Each category retains its peak across the last 15 seconds. A scouting
+worker in our mineral line and a worker beside its own Hatchery need not
+imply the same income. Tags only deduplicate observations.
 No tag value, name, result, map, replay length, opponent race from metadata
 or hidden tracker fact is a feature. The initial sample is at 15 seconds.
 
@@ -24,11 +29,15 @@ normalize modes and exclude plain Overlords, summons and construction.
 The research catalog excludes cosmetic markers. Review it on patch changes.
 Missing labels and horizons beyond game end contribute no loss.
 
-The model shares two hidden layers across all five outputs. It fits scaled
+Each model shares two hidden layers across the five horizons. It fits scaled
 absolute error for economic quantities, a robust loss on log unit counts
 and binary cross entropy for completed upgrades. The control trains the
 same heads on our units, our buildings and the clock. Model selection uses
-validation loss. Whole replay hashes stay in one split. The report also
+validation loss. Train once with worker locations and once without them.
+For each output family, select the lower error on all eligible validation
+samples across the five horizons. Use mean absolute error for the economy,
+summed count error for the army and Brier score for research. Export the
+selected outputs in one network. Whole replay hashes stay in one split. The report also
 isolates games against names absent from training. Identity overlap is
 possible across different account names. This is a replay holdout, with
 no guarantee that training games predate test games.
@@ -57,7 +66,11 @@ mkdir -p "$OUT"
 python3 -B tools/eval-loop/enemy_vision.py "$ARC/vision" "$OUT/train.jsonl" \
   --pins "$LAB/all.pins.json" --jobs 8
 python3 -B tools/eval-loop/enemy_forecast.py train "$OUT/train.jsonl" \
-  "$OUT/models" --fast --epochs 18 --seed 7331
+  "$OUT/counts" --fast --epochs 18 --seed 7331 --without-location
+python3 -B tools/eval-loop/enemy_forecast.py train "$OUT/train.jsonl" \
+  "$OUT/spatial" --fast --epochs 18 --seed 7331
+python3 -B tools/eval-loop/enemy_forecast.py select "$OUT/train.jsonl" \
+  "$OUT/counts" "$OUT/spatial" "$OUT/models"
 python3 -B tools/eval-loop/enemy_vision.py "$V/observer" "$OUT/held.jsonl" \
   --ladder "$OLD" "$NEW" --count 0 --jobs 6
 python3 -B tools/eval-loop/scout_contacts.py "$PRO" "$OLD" "$ARC/pairs" \
@@ -71,7 +84,8 @@ the comparison. The JSONL inputs contain the hidden targets. The prediction
 command needs only a player-view capture and the weights.
 
 ```sh
-python3 -B tools/eval-loop/enemy_forecast.py predict "$LAB/broad/vision.npz" \
+MID=385d05f502fc8195e66aa6e20233c383df0b5982e9de31f1acd722708b67856d-2
+python3 -B tools/eval-loop/enemy_forecast.py predict "$LAB/selected/vision.npz" \
   "$V/observer/out/$MID.json.gz" 300
 ```
 

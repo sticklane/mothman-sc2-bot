@@ -27,7 +27,10 @@ decisions. Historical Racket experiments are outside the active queue.
    **Dec 26, player vision and production.** The [opponent forecast](OPPONENT-FORECAST.md)
    uses one player's view for all five horizons. Keep predictions in
    replay review. Check unseen opponents before using a point estimate
-   for spending. See `swarm-1535/estimator/review` and `swarm-1535/late`.
+   for spending. See `swarm-1535/estimator/selected-review` and `swarm-1535/late`.
+   In 217 validation samples with five or more enemy workers at our bases,
+   adding worker locations cut mineral rate error from 891 to 292 per minute
+   but raised worker error from 7.4 to 13.5. Keep the count model for workers.
    In the 54 Rust fights with a full minute of follow-up, none added a
    new advanced type. Compare first replacement orders with available
    tech and capacity before changing the retreat or re-engagement policy.

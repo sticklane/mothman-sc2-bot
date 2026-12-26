@@ -47,6 +47,27 @@ def view():
 
 
 class EnemyForecastTest(unittest.TestCase):
+    def test_workers_follow_observed_bases_and_expire(self):
+        frames = view()
+        base = unit(10, "Nexus", 0)
+        hatch = unit(11, "Hatchery")
+        hatch[3] = 71
+        near = unit(12, "Drone")
+        far = unit(13, "Drone")
+        far[3] = 74
+        other = unit(14, "Drone")
+        other[3] = 40
+        frames[20]["units"] += [base, hatch, near, other, far]
+        frames[21]["units"] += [base, near, far]
+        (_, first), (_, later) = list(observations(frames))
+        self.assertEqual(first["workers/our_base"], 1)
+        self.assertEqual(first["workers15/their_base"], 1)
+        self.assertEqual(first["workers/away"], 1)
+        self.assertNotIn("workers/their_base", first)
+        self.assertNotIn("workers15/our_base", later)
+        base[6] = True
+        self.assertNotIn("workers/our_base", next(observations(frames))[1])
+
     def test_only_visible_history_until_sample(self):
         frames = view()
         (tick, a), (_, b) = list(observations(frames))
@@ -163,3 +184,30 @@ class EnemyForecastTest(unittest.TestCase):
         metrics = forecast.scores(rows, forecasted, mask)
         self.assertEqual(metrics[60]["workers"], 0)
         self.assertEqual(metrics[30]["upgrade_f1"], 1.0)
+
+    def test_composed_heads_preserve_separate_hidden_layers(self):
+        rng = np.random.default_rng(5)
+
+        def model(keys, hidden):
+            weights = {"columns": keys}
+            sizes = [len(keys), hidden, hidden + 1, forecast.N * 5]
+            for i in range(3):
+                weights[f"w{i}"] = rng.normal(0, 0.1, (sizes[i + 1], sizes[i])).astype(
+                    np.float32
+                )
+                weights[f"b{i}"] = rng.normal(0, 0.1, sizes[i + 1]).astype(np.float32)
+            return weights
+
+        simple = model(["seconds", "own/SCV"], 3)
+        full = model(["own/SCV", "seconds", "workers/our_base"], 5)
+        choice = {
+            k: k in ("minerals", "army")
+            for k in (*forecast.ECON, "army", "upgrade_brier")
+        }
+        joined = forecast.combine(simple, full, choice)
+        x = np.array([[0.8, 2.0, 0.4], [3.0, 1.0, 0]], dtype=np.float32)
+        expected = forecast.forward(simple, x[:, [1, 0]])
+        other = forecast.forward(full, x)
+        expected[:, :, 0] = other[:, :, 0]
+        expected[:, :, 4 : forecast.ARMY_END] = other[:, :, 4 : forecast.ARMY_END]
+        np.testing.assert_allclose(forecast.forward(joined, x), expected, rtol=1e-5)
