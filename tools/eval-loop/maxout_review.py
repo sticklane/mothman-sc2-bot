@@ -257,18 +257,44 @@ def harvest_windows(host, start, *, cutoff=None):
     return {"tick": start, "mineral_workers": workers, "mules": mules, "windows": windows}
 
 
-def forecast_margin(host, ledger, span):
-    """Replay the same debits and temporary holds with flat projected income."""
-    start, stop = span["deadline"], span["order"]
+def cash_sequence(host, ledger, span, stop):
+    """Move one provider debit earlier, keeping every other bill and temporary hold."""
+    start, order = span["deadline"], span["order"]
     rate = host["harvest"]["samples"][start // STEP][3]
-    cash = span["bank"] - span["funding"]["cost"]
-    margin = cash
+    price = span["funding"]["cost"]
+    cash = span["bank"] - price
     for tick in range(start, stop, STEP):
         spent, available = ledger[tick]
         hold = host["checkpoints"][tick // STEP]["minerals"] - spent - available
-        cash -= spent
-        margin = min(margin, cash + int(rate * (tick - start) / 22.4) - hold)
-    return margin
+        # From the original order onward both traces have paid this bill.
+        cash -= spent - (price if tick == order else 0)
+        projected = cash + int(rate * (tick - start) / 22.4) - hold
+        observed = available - (price if tick < order else 0)
+        yield tick, projected, observed
+
+
+def forecast_margin(host, ledger, span):
+    """Minimum projected free minerals before the original purchase."""
+    return min(v for _, v, _ in cash_sequence(host, ledger, span, span["order"]))
+
+
+def cycle_balance(host, ledger, span):
+    """Keep pricing releases after the original order through one worker cycle."""
+    steps = ceil(host["harvest"]["worker_loops"] / STEP)
+    stop = span["deadline"] + steps * STEP
+    if stop > host["end_tick"]:
+        return None
+    rows = list(cash_sequence(host, ledger, span, stop))
+    tick, projected, _ = min(rows, key=lambda row: row[1])
+    actual_tick, _, observed = min(rows, key=lambda row: row[2])
+    return {
+        "stop": stop,
+        "projected_min": projected,
+        "projected_tick": tick,
+        "recorded_min": observed,
+        "recorded_tick": actual_tick,
+        "max_overestimate": max(0, max(p - o for _, p, o in rows)),
+    }
 
 
 def _funding(span, frames, ledger, orders):
@@ -350,6 +376,7 @@ def later_supply(host, events):
                     span["funding"] = funding
                     if "harvest" in span:
                         span["forecast_margin"] = forecast_margin(host, ledger, span)
+                        span["cycle_balance"] = cycle_balance(host, ledger, span)
     return spans
 
 

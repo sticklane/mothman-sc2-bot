@@ -1882,6 +1882,40 @@ mod tests {
     }
 
     #[test]
+    fn divert_nearby_guards_only_for_a_contestable_hall_under_fire() {
+        let (mut w, d, map) = air_fixture();
+        let hall = w.allies.get_mut(&1).unwrap();
+        hall.assigned_harvesters = 0;
+        hall.health_max = hall.health;
+        hall.radius = 2.;
+        for tag in 2..=5 {
+            w.allies.get_mut(&tag).unwrap().x = 20.;
+        }
+        // The attacker can reach the edge of the evacuated hall.
+        w.enemies.insert(10, unit(10, 74, 1., 9.));
+        let response = |w: &World| {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            let visible: Vec<_> = w.enemies.values().collect();
+            Operations::default().intercept(w, &d, &map, &visible, &mut force, &mut orders);
+            orders
+        };
+        assert!(response(&w).is_empty());
+        w.allies.get_mut(&1).unwrap().health -= 1.;
+        let orders = response(&w);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, ATTACK);
+        assert_eq!(orders[0].target, Target::Point { x: 1., y: 9. });
+        assert_eq!(orders[0].tags, [5, 4]);
+        w.enemies.get_mut(&10).unwrap().y = 9.5;
+        assert!(response(&w).is_empty());
+        w.enemies.get_mut(&10).unwrap().y = 9.;
+        // Support outside firing range still changes the local odds.
+        w.enemies.insert(11, unit(11, 74, 1., 12.));
+        assert!(response(&w).is_empty());
+    }
+
+    #[test]
     fn revealed_mines_get_a_local_response_even_without_catalog_weapons() {
         let (mut w, mut d, map) = air_fixture();
         d.units.insert(

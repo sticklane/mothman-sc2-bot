@@ -510,11 +510,27 @@ decisions. Historical Racket experiments are outside the active queue.
    Center. Allowing only one early Depot cleared both affected 62
    blocks but delayed 200 in both. Reserving a defender against the
    next producer release alone cost 8.85 seconds to max across nine
-   Protoss pairs. Reject all three variants. The next forecast test
-   should price the entire sequence of upcoming releases in time
-   order, including intervening workers, sites and support. Compare
-   the predicted minimum bank with recorded receipts before using it
-   for new purchases. See `staff-0743/report.md`.
+   Protoss pairs. Reject all three variants. See `staff-0743/report.md`.
+
+   **Dec 26 supply and raid response.** Of 103 later deadlines in
+   those 36 runs, 56 had the provider price on hand. Only 24 could
+   still pay each recorded bill and hold through the original order.
+   Over the first worker cycle, observed income covered 25 and flat
+   projected income covered 23. Reject earlier spending based on that
+   projection alone. At Torches T-v-P 3917, two newly enabled Marines
+   helped push the fourth Command Center past first contact. The same
+   Stalker then destroyed the third in both runs. Five or more idle
+   Marines were nearby. Respond to ground weapons in range of a damaged
+   hall before assigning guards, including when the workers evacuated.
+   Use the same local strength check as posted guards. Without it, a
+   mixed assault killed all 18 initial responders in the stronger
+   Protoss control. See `stream-0807/report.md`.
+
+   Next price the purchases that earlier capacity would enable. Check
+   each newly eligible producer against the worker, defender and
+   expansion commitments in the shared escrow. Compare orders through
+   the next base payment in both arms. Protect the scripted first
+   provider and keep measuring opening blocks in full.
 
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)

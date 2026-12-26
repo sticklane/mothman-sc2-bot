@@ -161,7 +161,10 @@ class DrillTests(unittest.TestCase):
         self.assertEqual(row["first_supply"]["delivery_tick"], 4)
         self.assertIn("| - | 15 at 0 | 4 | 0 | -4 | - |", markdown([row]))
         game["opening_supply"] = {"due": 0, "funded_slot": 0, "forecast": 4}
-        self.assertIn("| 15 at 0 | 0 | 0 | - | 4 | yes |", markdown([self.review()]))
+        report = markdown([self.review()])
+        self.assertIn("| 15 at 0 | 0 | 0 | - | 4 | yes |", report)
+        self.assertIn("1 of 1 traced openings", report)
+        self.assertIn("1 of 1 opening blocks", report)
         game["purchases"] = []
         legacy = self.review()
         self.assertIsNone(legacy["first_supply"])

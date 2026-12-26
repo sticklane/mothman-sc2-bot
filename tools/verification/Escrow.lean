@@ -90,6 +90,67 @@ theorem covered_deadline_preserves_hold (earlier : List Commitment) (next : Comm
     floor (earlier ++ [next]) = floor earlier := by
   simp [floor, hold_append, holdFrom, Nat.sub_eq_zero_of_le covered]
 
+-- Bills with the same cumulative income can share one deadline entry.
+theorem hold_merge_same_income (committed first second income : Nat)
+    (earlier later : List Commitment) :
+    holdFrom committed (earlier ++ [⟨first, income⟩, ⟨second, income⟩] ++ later) =
+      holdFrom committed (earlier ++ [⟨first + second, income⟩] ++ later) := by
+  simp only [List.append_assoc, List.cons_append, List.nil_append, hold_append, holdFrom]
+  have first_le :
+      cumulativeCost committed earlier + first - income ≤
+        cumulativeCost committed earlier + first + second - income := by omega
+  rw [← Nat.add_assoc, Nat.max_eq_right (Nat.le_trans first_le (Nat.le_max_left _ _))]
+
+-- Align the same bills and bound the cumulative overestimate at each deadline.
+def IncomeWithin (margin : Nat) : List Commitment → List Commitment → Prop
+  | expected :: forecast, received :: actual =>
+    expected.cost = received.cost ∧
+      expected.incomeByDeadline ≤ received.incomeByDeadline + margin ∧
+      IncomeWithin margin forecast actual
+  | [], [] => True
+  | _, _ => False
+
+theorem hold_income_margin (committed margin : Nat) (forecast actual : List Commitment)
+    (bounded : IncomeWithin margin forecast actual) :
+    holdFrom committed actual ≤ holdFrom committed forecast + margin := by
+  induction forecast generalizing committed actual with
+  | nil =>
+    cases actual <;> simp_all [IncomeWithin, holdFrom]
+  | cons expected forecast ih =>
+    cases actual with
+    | nil => simp [IncomeWithin] at bounded
+    | cons received actual =>
+      rcases bounded with ⟨same_cost, income_bound, rest⟩
+      simp only [holdFrom]
+      rw [← same_cost]
+      apply Nat.max_le.mpr
+      have first_le := Nat.le_max_left
+        (committed + expected.cost - expected.incomeByDeadline)
+        (holdFrom (committed + expected.cost) forecast)
+      have later_le := Nat.le_max_right
+        (committed + expected.cost - expected.incomeByDeadline)
+        (holdFrom (committed + expected.cost) forecast)
+      have later_bound := ih (committed + expected.cost) actual rest
+      constructor <;> omega
+
+-- One margin covers the largest cumulative error across the whole schedule.
+theorem optional_purchase_with_margin (bank cost margin : Nat) (forecast actual : List Commitment)
+    (bounded : IncomeWithin margin forecast actual)
+    (funded : cost + floor forecast + margin ≤ bank) :
+    cost ≤ bank ∧ MeetsDeadlines (bank - cost) 0 actual := by
+  apply (optional_purchase bank cost actual).mp
+  have hold_bound : floor actual ≤ floor forecast + margin :=
+    hold_income_margin 0 margin forecast actual bounded
+  omega
+
+-- The second release gets another 5 minerals. A cumulative shortfall of
+-- 10 minerals at each release still leaves both starts funded after spending 25.
+example : 25 ≤ 130 ∧
+    MeetsDeadlines (130 - 25) 0 [⟨75, 20⟩, ⟨50, 25⟩] := by
+  exact optional_purchase_with_margin 130 25 10
+    [⟨75, 30⟩, ⟨50, 35⟩] [⟨75, 20⟩, ⟨50, 25⟩]
+    (by simp [IncomeWithin]) (by decide)
+
 -- The provider, worker starts and defender are paid from current cash.
 -- Only the unpaid portion of the later expansion requires a hold.
 -- This assumes the forecast income arrives before that deadline.

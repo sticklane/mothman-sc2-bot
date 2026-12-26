@@ -350,9 +350,27 @@ def markdown(rows):
             lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
     books = [r for r in rows if (r.get("first_supply") or {}).get("book")]
     if books:
+        openings = [r["first_supply"] for r in books]
+        handoffs = sum(o["book"]["forecast_on_delivery"] for o in openings)
+        deadlines = [
+            o for o in openings
+            if o["deadline"] is not None and o["book"]["due"] is not None
+        ]
+        early = sum(o["deadline"] < o["book"]["due"] for o in deadlines)
         lines += [
             "",
             "## Opening supply decisions",
+            "",
+            (
+                f"In {handoffs} of {len(books)} traced openings, the forecast took over "
+                "when the first provider delivered."
+                + (
+                    f" In {early} of {len(deadlines)} opening blocks with a known trigger and "
+                    "deadline, avoiding the cap at the recorded production pace would have "
+                    "required an order before the build called for it."
+                    if deadlines else ""
+                )
+            ),
             "",
             (
                 "Trigger shows supply used and the first loop the opening supply condition held. "
@@ -431,6 +449,21 @@ def markdown(rows):
                         f"{cautious} that the recorded cash flow covered. This comparison "
                         "keeps later purchases and holds fixed until the original order. "
                         "An earlier delivery can also enable new spending."
+                    ),
+                ]
+            cycles = [s["cycle_balance"] for s in priced if s.get("cycle_balance")]
+            if cycles:
+                feasible = sum(c["recorded_min"] >= 0 for c in cycles)
+                missed = sum(c["projected_min"] < 0 <= c["recorded_min"] for c in cycles)
+                short = sum(c["recorded_min"] < 0 <= c["projected_min"] for c in cycles)
+                lines += [
+                    "",
+                    (
+                        f"During the first worker cycle after {len(cycles)} proposed dispatches, "
+                        f"{feasible} could cover all recorded bills and holds. Flat projected "
+                        f"income missed {missed} of these and admitted {short} that ran short. "
+                        "The window starts at the deadline and counts the provider once, even "
+                        "if its original order falls inside the cycle."
                     ),
                 ]
         lines += [

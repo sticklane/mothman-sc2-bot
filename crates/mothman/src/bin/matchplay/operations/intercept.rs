@@ -1,7 +1,10 @@
 //! Intercept visible raiders with nearby units that can hit them. The tactical group
 //! still owns the fight. Distant units can continue their operation.
 use super::*;
-use mothman::{engagement::can_intercept, perception::ground_range};
+use mothman::{
+    engagement::can_intercept,
+    perception::{ground_range, town_hall, worker},
+};
 
 const BURROWED_MINE: u32 = 500;
 
@@ -24,10 +27,10 @@ impl Operations {
                     && !world.dead_units.contains(&e.tag)
                     && data.units.get(&e.kind).is_some_and(|k| {
                         !k.structure
-                            && if e.flying {
-                                ground_range(e, k) > 0.
+                            && if e.kind == BURROWED_MINE {
+                                e.cloak != 1
                             } else {
-                                e.kind == BURROWED_MINE && e.cloak != 1
+                                ground_range(e, k) > 0. && !worker(e)
                             }
                     })
             })
@@ -36,19 +39,40 @@ impl Operations {
             return covered;
         }
         raiders.sort_by_key(|u| u.tag);
-        let mut bases: Vec<_> = watch::working_bases(world).collect();
+        let mut bases: Vec<_> = world
+            .allies
+            .values()
+            .filter(|b| town_hall(b, world) && b.progress >= 1.)
+            .collect();
         bases.sort_by_key(|u| u.tag);
         // Allocate separate responders to simultaneous air and ground
         // contacts. A unit assigned in one pass is unavailable in the next.
         for air in [true, false] {
             for &base in &bases {
                 let local = |u: &Unit| distance(xy(base), xy(u)) <= HOME_RADIUS;
+                // An evacuated hall can still be saved. Require both damage
+                // and a weapon in reach before diverting guards to it.
                 let raid: Vec<_> = raiders
                     .iter()
                     .copied()
                     .filter(|e| e.flying == air && local(e) && !covered.contains(&e.tag))
+                    .filter(|e| {
+                        if air || e.kind == BURROWED_MINE {
+                            base.assigned_harvesters > 0
+                        } else {
+                            (base.health < base.health_max || base.shield < base.shield_max)
+                                && distance(xy(base), xy(e))
+                                    <= base.radius + e.radius + data.units[&e.kind].ground_range
+                        }
+                    })
                     .collect();
                 if raid.is_empty() {
+                    continue;
+                }
+                let mine = raid.iter().any(|e| e.kind == BURROWED_MINE);
+                // Include the visible support behind the attackers. A
+                // losing engagement belongs to the army's regroup logic.
+                if !air && !mine && !guard::contestable(base, data, force, visible) {
                     continue;
                 }
                 // Join the nearest ground engagement. A mineral-line post can
@@ -118,7 +142,7 @@ impl Operations {
                 }
                 // Do not stack melee reinforcements on an area target
                 // when ranged cover is available.
-                if !air
+                if mine
                     && choices
                         .iter()
                         .any(|(_, _, u)| data.units[&u.kind].ground_range > MELEE_RANGE)
@@ -132,23 +156,24 @@ impl Operations {
                         .then_with(|| a.1.total_cmp(&b.1))
                         .then_with(|| a.2.tag.cmp(&b.2.tag))
                 });
-                let mut need = DEPARTURE_SUPPLY
-                    .max(raid.iter().map(|u| data.units[&u.kind].food_required).sum());
+                let threat: f32 = raid.iter().map(|u| data.units[&u.kind].food_required).sum();
+                let mut strength = 0.;
                 let mut assigned = Vec::new();
                 let mut send = vec![];
                 for (route, _, u) in choices {
                     assigned.push(u);
-                    need -= data.units[&u.kind].food_required;
+                    strength += data.units[&u.kind].food_required;
                     if route && distance(xy(u), goal) > 0.25 {
                         send.push(u);
                     }
-                    if need <= 0. {
+                    if strength >= DEPARTURE_SUPPLY.max(threat) {
                         break;
                     }
                 }
                 // Deployed mines have no sustained weapon profile. Clear a
                 // revealed mine before it can disappear and fire again.
                 if !assigned.is_empty()
+                    && (air || mine || strength >= threat)
                     && (!air
                         || (assigned.iter().any(|u| local(u))
                             && (send.is_empty() || can_intercept(&assigned, &send, &raid, data))))

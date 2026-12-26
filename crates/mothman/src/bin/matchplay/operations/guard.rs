@@ -151,7 +151,12 @@ pub(super) fn reinforcing(
 
 // Guards already posted at a working expansion stay there while they can
 // contest it. Regroup if the visible raid is ahead by an entire wave.
-fn contestable(base: &Unit, data: &UnitData, force: &[&Unit], enemies: &[&Unit]) -> bool {
+pub(super) fn contestable(
+    base: &Unit,
+    data: &UnitData,
+    force: &[&Unit],
+    enemies: &[&Unit],
+) -> bool {
     let nearby = |units: &[&Unit]| {
         units
             .iter()

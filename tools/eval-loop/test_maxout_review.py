@@ -3,6 +3,7 @@ import unittest
 from maxout_review import (
     _funding,
     analyze,
+    cycle_balance,
     first_supply,
     forecast_margin,
     harvest_windows,
@@ -97,6 +98,19 @@ class LaterSupplyTest(unittest.TestCase):
         self.assertEqual(forecast_margin(game, ledger, span), 0)
         ledger[4] = (55, 90)
         self.assertEqual(forecast_margin(game, ledger, span), -5)
+
+    def test_cycle_prices_following_orders_and_skips_the_displaced_debit(self):
+        game = host({"minerals": 180}, {"minerals": 185}, {"minerals": 80}, {"minerals": 10})
+        game["harvest"] = {"worker_loops": 12, "samples": [[0, 20, 1, 28.0]]}
+        span = {"deadline": 0, "order": 4, "bank": 180, "funding": {"cost": 100}}
+        ledger = {0: (0, 170), 4: (100, 85), 8: (75, 5)}
+        self.assertEqual(forecast_margin(game, ledger, span), 70)
+        self.assertEqual(cycle_balance(game, ledger, span), {
+            "stop": 12, "projected_min": 15, "projected_tick": 8,
+            "recorded_min": 5, "recorded_tick": 8, "max_overestimate": 10,
+        })
+        game["harvest"]["worker_loops"] = 13
+        self.assertIsNone(cycle_balance(game, ledger, span))
 
     def test_reconstructs_only_later_receipts_by_site_and_unit_lifetime(self):
         other = self.done | {"m_unitTagRecycle": 6}

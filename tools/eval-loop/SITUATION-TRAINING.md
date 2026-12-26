@@ -196,6 +196,12 @@ gross minerals. Check builder or Larva availability and the spending
 ledger before treating it as a purchase opportunity. Multiple possible
 sources for the first increase leave the result unknown.
 
+Check **Opening supply decisions** for the handoff to forecasting. If
+the deadline precedes the trigger, a faster dispatch at the same trigger
+could not have prevented the block with the same production pace and
+delivery time. Check the build, worker path and first receipts together.
+Delaying worker orders just to avoid a full cap can cost more production.
+
 For later blocks, open **Longest supply block after the opening**. The
 matrix links the wait to a replay completion and the accepted purchase.
 Subtract the order tick from the foundation tick to see how long the
@@ -235,6 +241,15 @@ tick can still shorten the wait, `partial_order` gives the earliest
 one that covers the provider and every remaining bill. It follows the
 last shortfall, which can come after the tightest tick. Subtract it
 from the recorded order tick to estimate the possible advance.
+
+For traces with income samples, `later_supply[].cycle_balance` follows
+each payment and temporary hold for one worker cycle from the deadline.
+It charges the provider once, even if the original order falls inside
+that window. Compare `projected_min` at the starting income rate with
+`recorded_min` under observed income. Each minimum has its own tick.
+`max_overestimate` compares balances at the same tick. A funded sequence
+only covers those recorded bills. In a paired drill check whether earlier
+supply enabled more training that competed with the next site or base.
 
 If deferring one extra Barracks or Gateway until the original order covers every
 shortfall, `defer_site` identifies that facility order. The search looks
