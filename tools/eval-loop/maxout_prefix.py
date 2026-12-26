@@ -12,7 +12,7 @@ from pathlib import Path
 from maxout import LOOPS_PER_MINUTE, cases
 from maxout_compare import command_changed, production_tempo, start_position
 from maxout_duel import CAPS, POLICY_FLAGS
-from maxout_review import first_supply, harvest_windows, production_readiness
+from maxout_review import collected, first_supply, harvest_windows, production_readiness
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
 
@@ -37,7 +37,7 @@ def policy_args(policy):
     ]
 
 
-def verify(host, case, seed, limit, *, through_contact=False):
+def verify(host, case, seed, limit, *, through_contact=False, through_limit=False):
     expected = {
         "requested": case["race"],
         "race": case["race"],
@@ -51,6 +51,8 @@ def verify(host, case, seed, limit, *, through_contact=False):
     if (
         any(host.get(key) != value for key, value in expected.items())
         or host.get("through_contact", False) is not through_contact
+        or host.get("through_limit", False) is not through_limit
+        or (through_limit and not through_contact)
         or any(
             bool(host.get(flag)) != case["policy"].get(flag, False)
             for flag in POLICY_FLAGS
@@ -66,6 +68,7 @@ def verify(host, case, seed, limit, *, through_contact=False):
         or not 0 <= end <= limit
         or end % STEP
         or result not in ("Contact", "Limit", "Maxed")
+        or (through_limit and result != "Limit")
         or (result == "Limit" and end != limit)
         or (
             result == "Contact"
@@ -157,7 +160,7 @@ def outcome(host):
         if frame["used"] >= cap and cap < 200:
             key = str(cap)
             capped[key] = capped.get(key, 0) + STEP
-    return {
+    result = {
         "result": host["result"],
         "end_tick": host["end_tick"],
         "end_supply": frames[-1]["used"],
@@ -177,6 +180,15 @@ def outcome(host):
             if f["tick"] and f["tick"] % LOOPS_PER_MINUTE == 0
         },
     }
+    if host.get("through_limit"):
+        samples = host["harvest"]["samples"]
+        if [row[0] for row in samples] != [f["tick"] for f in frames]:
+            raise ValueError("missing fixed-window harvest observation")
+        result["collected"] = {
+            "minerals": collected(samples, 5),
+            "gas": collected(samples, 6),
+        }
+    return result
 
 
 def compare(left, right, *, matching_start):
@@ -310,6 +322,7 @@ def run(
     timeout=480,
     *,
     through_contact=False,
+    through_limit=False,
 ):
     arena = map_path.parent.parent
     name = f"mothman-prefix-{uuid.uuid4().hex}"
@@ -348,6 +361,8 @@ def run(
     ]
     if through_contact:
         command.append("--through-contact")
+    if through_limit:
+        command.append("--through-limit")
     with replay_capture(command, replay, arena) as capture:
         try:
             process = subprocess.run(
@@ -357,7 +372,7 @@ def run(
             subprocess.run(["podman", "rm", "--force", name], check=False, timeout=15)
             raise
         host = json.loads(process.stdout)
-        verify(host, case, seed, limit, through_contact=through_contact)
+        verify(host, case, seed, limit, through_contact=through_contact, through_limit=through_limit)
         if (sha256(binary), sha256(map_path)) != hashes:
             raise ValueError("executable or map changed during the prefix run")
         start = start_position(capture[0], host)
@@ -370,10 +385,10 @@ def run(
         }
 
 
-def reuse_baseline(path, replay, case, seed, limit, hashes, *, through_contact):
+def reuse_baseline(path, replay, case, seed, limit, hashes, *, through_contact, through_limit=False):
     """Reuse an unchanged control after checking its inputs and starting position."""
     row = json.loads(path.read_bytes())
-    verify(row["host"], case, seed, limit, through_contact=through_contact)
+    verify(row["host"], case, seed, limit, through_contact=through_contact, through_limit=through_limit)
     source = path.with_suffix(".SC2Replay")
     # JSON turns the replay coordinate pair into a list. Keep the same
     # representation as a fresh run when comparing the two starting bases.
@@ -407,7 +422,14 @@ def main():
         action="store_true",
         help="continue against the active computer until maxout or the loop limit",
     )
+    cli.add_argument(
+        "--through-limit",
+        action="store_true",
+        help="continue through contact and past 200 supply to the fixed loop limit",
+    )
     args = cli.parse_args()
+    if args.through_limit:
+        args.through_contact = True
     if not 0 < args.seed < 2**32 or not 0 < args.limit < 2**32 or args.limit % STEP:
         cli.error(
             "seed and limit must be positive uint32 values and limit divisible by four"
@@ -452,6 +474,7 @@ def main():
                 args.limit,
                 (digest, map_hash),
                 through_contact=args.through_contact,
+                through_limit=args.through_limit,
             )
         else:
             result = run(
@@ -463,6 +486,7 @@ def main():
                 args.limit,
                 (digest, map_hash),
                 through_contact=args.through_contact,
+                through_limit=args.through_limit,
             )
         (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
         results.append(result)
@@ -487,6 +511,7 @@ def main():
         ),
     }
     if args.through_contact:
+        report["through_limit"] = args.through_limit
         report["outcomes"] = {
             label: outcome(row["host"]) for label, row in zip(labels, results, strict=True)
         }

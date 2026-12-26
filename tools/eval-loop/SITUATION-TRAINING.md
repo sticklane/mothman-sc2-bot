@@ -403,6 +403,16 @@ the production forecast takes over. Verify the full unchallenged run and
 active opponents separately. A pre-contact result cannot pass the
 200/200 or zero-block checks.
 
+In the max-out report, compare **Opening supply decisions** with the
+accepted order and first four worker starts. The trigger comes from
+the active Rust opening on that observation. The first funded slot
+checks gross resources and a producer before spending priorities and
+placement. The intervening orders explain why this may be early. In a
+12 Pool start, for example, the Pool and replacement Drone can take
+precedence over the first Overlord. Check that the forecast starts
+when capacity rises. Older traces lack this table. All observed cap
+time still counts, even when every producer was busy.
+
 Pass `--through-contact` to compare a later decision against the same
 active computer. The contested drill records both first-contact loops and
 keeps the four-loop trace until 200/200 or the loop limit. Pick a limit
@@ -423,6 +433,31 @@ workers, army counts and the first 200. A missing milestone stays null.
 Check the final supply and result before averaging finish times. Compare
 only minutes observed on both sides. The shared prefix still ends at the
 earlier finish, and a change after contact may reflect the opponent.
+
+Use `--through-limit` for a decision whose effects can arrive after
+200 supply. Both binaries must support this mode. It includes contact,
+records the first 200 even if supply drops again and continues until the
+same fixed loop in both arms. The `collected` fields measure gross income
+from SC2 counters over that interval. Missing or reset counters give a
+null result. A control that stopped at 200 cannot be reused here.
+
+For example, run the pair above with `--through-limit --limit 16128`
+for twelve minutes. Use the two saved traces to check a particular base.
+Base one is the starting hall. This example follows the fifth base for
+30 seconds after completion.
+
+```bash
+PYTHONPATH=../pylibs PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/expansion_returns.py --base 5 \
+    "$out/first-TvP/baseline.json" "$out/first-TvP/candidate.json"
+```
+
+Compare the first local gathering order, first probable drop-off interval
+and return count alongside total income and army production. A worker
+order alone cannot establish arrival. The drop-off proxy requires local
+mineral gathering, new cargo, a return order to that hall and cargo loss
+near it. No mineral amount is inferred from a cargo transition. A replay
+that ends inside the window cannot establish a zero return count.
 
 For another candidate on the same start, use a fresh output directory
 and add `--reuse-baseline "$previous/baseline.json"`. This reuses the

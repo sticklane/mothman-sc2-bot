@@ -245,6 +245,7 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 pub struct Experiment {
     pub maxout: bool,
     pub through_contact: bool,
+    pub through_limit: bool,
     pub shelter: bool,
     pub recall: bool,
     pub reserve: bool,
@@ -257,6 +258,7 @@ pub fn play(
     Experiment {
         maxout,
         through_contact,
+        through_limit,
         shelter,
         recall,
         reserve,
@@ -311,8 +313,8 @@ pub fn play(
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
     let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
-    if through_contact && !prefix {
-        return Err("--through-contact requires a seeded computer drill".into());
+    if (through_contact || through_limit) && !prefix {
+        return Err("continued play requires a seeded computer drill".into());
     }
     let mut runtime = Runtime::new(caps)?;
     let mut game = mode.connect(port, requested)?;
@@ -386,6 +388,7 @@ pub fn play(
     let mut purchases = vec![];
     let mut mineral_ledger = Vec::new();
     let mut harvest = Vec::new();
+    let (mut book_due, mut book_ready, mut forecast_from) = (None, None, None);
     let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
@@ -677,6 +680,23 @@ pub fn play(
         if maxout {
             // Keep estimates separate from checkpoints so diagnostics alone
             // cannot change where two runs first diverge.
+            if forecast_from.is_none() {
+                match frame.opening_supply(&world) {
+                    None => forecast_from = Some(world.tick),
+                    Some(true) => {
+                        book_due.get_or_insert(world.tick);
+                        let price = frame.supply.price();
+                        if world.minerals >= price.minerals
+                            && world.vespene >= price.gas
+                            && frame.supply.can_start(1)
+                            && frame.supply.open_slots().next().is_some()
+                        {
+                            book_ready.get_or_insert(world.tick);
+                        }
+                    }
+                    Some(false) => {}
+                }
+            }
             let rate = mothman::local::income::observe(&world, race);
             let score = world
                 .score
@@ -726,7 +746,7 @@ pub fn play(
                 "pending_supply":frame.supply.observed_pending(),"rush_active":rush_commit.is_some(),
                 "capacity":null
             }));
-            if world.food_cap == 200 && world.food_used == 200 {
+            if !through_limit && world.food_cap == 200 && world.food_used == 200 {
                 break ("Maxed".to_owned(), world.tick, vec![]);
             }
         } else if world.tick % 448 == 0 || world.tick == limit {
@@ -1257,9 +1277,15 @@ pub fn play(
     if maxout {
         if prefix {
             report["through_contact"] = json!(through_contact);
+            report["through_limit"] = json!(through_limit);
             report["unit_commands"] = unit_commands.into();
         }
         report["maxout"] = json!(true);
+        report["opening_supply"] = json!({
+            "due": book_due,
+            "funded_slot": book_ready,
+            "forecast": forecast_from,
+        });
         report["purchases"] = purchases.into();
         report["mineral_ledger"] = json!(mineral_ledger);
         report["harvest"] = json!({

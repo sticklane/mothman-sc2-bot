@@ -490,9 +490,31 @@ decisions. Historical Racket experiments are outside the active queue.
    **Check the last unit.** Mean time to 199 or higher improved 0.47
    seconds, but time to 200 increased 2.87 seconds. Of the extra 3.34
    seconds at 199, 3.33 had a funded worker slot and no staffing need.
-   Start with the 1404 loops at 199 in `winner/P-v-P-9719`. Compare
-   upcoming economic jobs and the last army purchase with the matching
-   control. Keep the worker goal tied to an actual job.
+   In the [fixed window drill](SITUATION-TRAINING.md#reproduce-the-first-changed-opening-order)
+   the fifth Nexus in `winner/P-v-P-9719` completed at 14141. Four
+   existing Probes delivered minerals locally in the next 30 seconds.
+   The Probe ordered at 14140 cannot explain the first return.
+   Advancing transfers added five probable drop-offs there but lost
+   ten minerals overall by 12 minutes. Across 15 Protoss pairs the
+   transfer averaged 53 more minerals. Both changed Zerg starts lost
+   minerals. Choosing the closest eligible miner first did not recover
+   those losses. Reject both transfer rules. Keep staffing tied to jobs.
+
+   **Dec 26 opening handoff.** In `staff-0743/audit/all`, all 36
+   quiet starts ordered at the book threshold, entered the forecast
+   on the first capacity increase and reached 200. Six passed zero.
+   Thirty ordered on the first funded slot. All six Zerg rush starts
+   paid for the Pool and replacement Drone first. Match income to
+   commitments before releasing any hold. Removing the worker reserve
+   on a full line authorized a second Depot ahead of the next Command
+   Center. Allowing only one early Depot cleared both affected 62
+   blocks but delayed 200 in both. Reserving a defender against the
+   next producer release alone cost 8.85 seconds to max across nine
+   Protoss pairs. Reject all three variants. The next forecast test
+   should price the entire sequence of upcoming releases in time
+   order, including intervening workers, sites and support. Compare
+   the predicted minimum bank with recorded receipts before using it
+   for new purchases. See `staff-0743/report.md`.
 
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)

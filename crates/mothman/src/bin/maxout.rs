@@ -13,6 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(index) = through_contact {
         args.remove(index);
     }
+    let through_limit = args.iter().position(|arg| arg == "--through-limit");
+    if let Some(index) = through_limit {
+        args.remove(index);
+    }
     if args.iter().any(|arg| arg == "--GamePort") && !args.iter().any(|arg| arg == "--host") {
         // RUN_DUEL passes the host's opening flags to both processes.
         args.retain(|arg| {
@@ -30,7 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args,
         player::Experiment {
             maxout: true,
-            through_contact: through_contact.is_some(),
+            through_contact: through_contact.is_some() || through_limit.is_some(),
+            through_limit: through_limit.is_some(),
             ..Default::default()
         },
         |_, _, _, _| Ok(()),

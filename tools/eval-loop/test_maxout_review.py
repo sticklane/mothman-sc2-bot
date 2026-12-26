@@ -191,6 +191,27 @@ class LaterSupplyTest(unittest.TestCase):
 
 
 class FirstSupplyTest(unittest.TestCase):
+    def test_book_distinguishes_money_or_slot_wait_from_dispatch(self):
+        g = host({"used": 13}, {"used": 14}, {"used": 14}, {"used": 15}, {"cap": 23})
+        g.update(race="Terran", purchases=[{"tick": 12, "result": 1, "ability": 319}])
+        self.assertNotIn("book", first_supply(g))
+        plan = {"due": 4, "funded_slot": 8, "forecast": 16}
+        g["opening_supply"] = plan
+        self.assertEqual(first_supply(g)["book"], {
+            **plan, "used_when_due": 14, "wait_for_funding_or_slot": 4,
+            "order_delay": 4, "intervening_orders": [], "forecast_on_delivery": True,
+        })
+        g["purchases"].insert(0, {"tick": 8, "ability": 524, "result": 1})
+        self.assertEqual(first_supply(g)["book"]["intervening_orders"], [{"tick": 8, "ability": 524}])
+        g["opening_supply"] = dict(plan, forecast=12, funded_slot=None)
+        book = first_supply(g)["book"]
+        self.assertFalse(book["forecast_on_delivery"])
+        self.assertIsNone(book["order_delay"])
+        for invalid in ({"due": 9}, {"funded_slot": 0}, {"forecast": 20}):
+            g["opening_supply"] = plan | invalid
+            with self.assertRaises(ValueError):
+                first_supply(g)
+
     def test_deadline_uses_the_opening_demand_and_the_accepted_provider(self):
         for race, worker, provider, hall in (
             ("Terran", 524, 319, 318),

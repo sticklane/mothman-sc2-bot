@@ -130,7 +130,7 @@ class DrillTests(unittest.TestCase):
         game["purchases"] = [
             {"ability": 319, "tick": 4, "result": 1, "actors": [10], "target": [3, 4]}
         ]
-        tag = dict(m_unitTagIndex=3, m_unitTagRecycle=1)
+        tag = {"m_unitTagIndex": 3, "m_unitTagRecycle": 1}
         self.tracker += [
             self.event(
                 "SUnitInitEvent", 5, m_controlPlayerId=1, m_unitTypeName=b"SupplyDepot",
@@ -160,6 +160,8 @@ class DrillTests(unittest.TestCase):
         row = self.review()
         self.assertEqual(row["first_supply"]["delivery_tick"], 4)
         self.assertIn("| - | 15 at 0 | 4 | 0 | -4 | - |", markdown([row]))
+        game["opening_supply"] = {"due": 0, "funded_slot": 0, "forecast": 4}
+        self.assertIn("| 15 at 0 | 0 | 0 | - | 4 | yes |", markdown([self.review()]))
         game["purchases"] = []
         legacy = self.review()
         self.assertIsNone(legacy["first_supply"])

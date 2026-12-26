@@ -61,6 +61,40 @@ def host(end=16, contact=None):
 
 
 class PrefixTests(TestCase):
+    def test_fixed_window_keeps_first_max_and_measures_gross_income(self):
+        run = dict(host(), through_contact=True, through_limit=True)
+        for frame in run["checkpoints"]:
+            frame.update(
+                used=200 if frame["tick"] == 8 else 198, cap=200,
+                workers_committed=60, workers_wanted=60, army=50,
+                worker_slots=1, army_ready=False, idle_producers=0,
+            )
+        rows = [[t, 12, 0, 10, 0, 100 + t, 32 + t] for t in range(0, 17, 4)]
+        run["harvest"] = {"samples": rows}
+        verify(run, CASE, 789, 16, through_contact=True, through_limit=True)
+        measured = outcome(run)
+        self.assertEqual(measured["supply_ticks"]["200"], 8)
+        self.assertEqual(measured["end_supply"], 198)
+        self.assertEqual(measured["collected"], {"minerals": 16, "gas": 16})
+        rows[2][5] = 0
+        rows[2][6] = None
+        self.assertEqual(outcome(run)["collected"], {"minerals": None, "gas": None})
+        rows.pop()
+        with self.assertRaisesRegex(ValueError, "harvest"):
+            outcome(run)
+
+    def test_fixed_window_refuses_a_truncated_or_different_control(self):
+        settings = {"through_contact": True, "through_limit": True}
+        for run in (
+            dict(host(), through_contact=True),
+            dict(host(), **settings, result="Maxed"),
+            dict(host(end=12), **settings),
+        ):
+            with self.assertRaises(ValueError):
+                verify(run, CASE, 789, 16, **settings)
+        with self.assertRaisesRegex(ValueError, "settings"):
+            verify(dict(host(), **settings), CASE, 789, 16, through_contact=True)
+
     def test_whole_run_separates_the_opening_and_each_later_block(self):
         run = host()
         run["purchases"] = [receipt(0), receipt(4, 881)]

@@ -126,7 +126,7 @@ def first_supply(host):
     blocked = next((f["tick"] for f in opening if _at_cap(f)), None)
     lead = rise - tick
     deadline = None if blocked is None else blocked - lead
-    return {
+    result = {
         "worker_ticks": [o["tick"] for o in orders if o["ability"] == worker][:4],
         "order_tick": tick,
         "used_at_order": frames[tick // STEP]["used"],
@@ -140,6 +140,26 @@ def first_supply(host):
             else None
         ),
     }
+    if "opening_supply" in host:
+        plan = host["opening_supply"]
+        due, ready, forecast = (plan[k] for k in ("due", "funded_slot", "forecast"))
+        for t in (due, ready, forecast):
+            if t is not None and (type(t) is not int or t % STEP or not 0 <= t <= host["end_tick"]):
+                raise ValueError("opening supply decision is off the observation grid")
+        if ready is not None and (due is None or ready < due):
+            raise ValueError("funded slot precedes the opening supply trigger")
+        result["book"] = {
+            **plan,
+            "used_when_due": None if due is None else frames[due // STEP]["used"],
+            "wait_for_funding_or_slot": None if ready is None else ready - due,
+            "order_delay": None if ready is None else tick - ready,
+            "intervening_orders": [
+                {"tick": o["tick"], "ability": o["ability"]}
+                for o in orders if ready is not None and ready <= o["tick"] < tick
+            ],
+            "forecast_on_delivery": forecast == rise,
+        }
+    return result
 
 
 def _deliveries(host, events):
@@ -192,6 +212,16 @@ def _mineral_ledger(host, frames):
     return ledger
 
 
+def collected(rows, column):
+    """Missing counters and resets cannot establish gross receipts."""
+    values = [row[column] for row in rows]
+    if not values or any(v is None or not isfinite(v) or v < 0 for v in values):
+        return None
+    if any(b < a for a, b in pairwise(values)):
+        return None
+    return values[-1] - values[0]
+
+
 def harvest_windows(host, start, *, cutoff=None):
     """Compare the starting income rate to SC2's counters through two worker cycles."""
     trace = host.get("harvest")
@@ -219,13 +249,9 @@ def harvest_windows(host, start, *, cutoff=None):
             raise ValueError("missing harvest observation")
         result = {"cycles": cycles, "end_tick": rows[-1][0]}
         for label, rate, column in (("minerals", minerals, 5), ("gas", gas, 6)):
-            values = [row[column] for row in rows]
-            # Missing counters and resets cannot establish gross receipts.
-            known = (all(v is not None and isfinite(v) and v >= 0 for v in values)
-                     and all(b >= a for a, b in pairwise(values)))
             result[label] = {
                 "forecast": int(rate * (rows[-1][0] - start) / 22.4),
-                "collected": values[-1] - values[0] if known else None,
+                "collected": collected(rows, column),
             }
         windows.append(result)
     return {"tick": start, "mineral_workers": workers, "mules": mules, "windows": windows}

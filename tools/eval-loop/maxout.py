@@ -22,6 +22,8 @@ from native_opening import sha256
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from maxout_cases import cases
 
+from data.proto.ability_id import AbilityId
+
 LOOPS_PER_MINUTE = 1344
 REPLAY_COMMANDS = {
     "SCmdEvent",
@@ -346,6 +348,40 @@ def markdown(rows):
             fields = ("delivery_tick", "first_block_tick", "deadline", "minerals_at_deadline")
             cells = ["-" if first[k] is None else str(first[k]) for k in fields]
             lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
+    books = [r for r in rows if (r.get("first_supply") or {}).get("book")]
+    if books:
+        lines += [
+            "",
+            "## Opening supply decisions",
+            "",
+            (
+                "Trigger shows supply used and the first loop the opening supply condition held. "
+                "The first wait ends when gross funds and a producer are available together. "
+                "Order delay runs from then to acceptance. Both waits use game loops. "
+                "Other purchases and placement can still delay dispatch. "
+                "Forecast is the first loop the opening released control. A dash means unobserved."
+            ),
+            "",
+            "| Case | Trigger | Wait for funds or slot | Order delay | Intervening orders | Forecast | At delivery |",
+            "|---|---|---:|---:|---|---:|---|",
+        ]
+        for row in books:
+            book = row["first_supply"]["book"]
+            due = "-" if book["due"] is None else f"{book['used_when_due']} at {book['due']}"
+            orders = []
+            for order in book["intervening_orders"]:
+                try:
+                    name = AbilityId(order["ability"]).name
+                except ValueError:
+                    name = str(order["ability"])
+                orders.append(f"{name} at {order['tick']}")
+            cells = [
+                book["wait_for_funding_or_slot"], book["order_delay"],
+                ", ".join(orders) or "-", book["forecast"],
+            ]
+            matched = "yes" if book["forecast_on_delivery"] else "no"
+            values = " | ".join("-" if c is None else str(c) for c in cells)
+            lines.append(f"| {row['id']} | {due} | {values} | {matched} |")
     blocked = [r for r in rows if r.get("later_supply")]
     if blocked:
         spans = [s for r in blocked for s in r["later_supply"]]
@@ -372,10 +408,12 @@ def markdown(rows):
                 loops = sum(s["order"] - s["funding"]["partial_order"] for s in partial)
                 lines += [
                     "",
-                    f"In {len(partial)} missed windows, the ledger could pay for supply "
-                    f"partway through the wait. These advances total {loops} "
-                    "loops at the recorded income and travel times. Test each separately. "
-                    "Earlier deliveries can create new spending.",
+                    (
+                        f"In {len(partial)} missed windows, the ledger could pay for supply "
+                        f"partway through the wait. These advances total {loops} "
+                        "loops at the recorded income and travel times. Test each separately. "
+                        "Earlier deliveries can create new spending."
+                    ),
                 ]
             measured = [s for s in priced if "forecast_margin" in s]
             if measured:
