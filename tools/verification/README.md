@@ -20,6 +20,19 @@ A proof about the order history cannot say when to stop covering a retreat.
 Keep observations of actual movement, shots and survival separate from
 controller bookkeeping.
 
+## Forecasting supply for shared production
+
+From `tools/verification`, run `lean Supply.lean`. The proof covers the
+gas and slot limits for substituting advanced units in a predicted round.
+It assumes the arithmetic fits in a Rust `u32`. It does not predict the
+arrival of Larva, minerals or supply.
+
+`lean --run Supply.lean` emits 3,125 cases with columns for slots, basic
+supply, advanced supply, gas, cost and total demand. The Rust test
+`advanced_orders_replace_exactly_one_funded_slot_each` checks the same
+grid against one purchase at a time. The opening tests also check
+partially trained units, worker goals, tech, gas and expansion reserves.
+
 ## When a deployed gun covers a retreat
 
 At loop 92 of a three-front drill, the enemy Tank disappeared from vision.

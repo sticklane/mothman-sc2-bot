@@ -96,6 +96,26 @@ decisions. Historical Racket experiments are outside the active queue.
    The 58.6-second version violated the opening gas reservation. Reject
    both. See `zeros-2109/report.md` and `zeros-2109/profiles.md`.
 
+   **Demand during supply construction.** Rust df0d4f64c28b includes
+   extra worker starts when wanted, a funded support queue, and gas
+   substitutions on shared Larva after staffing. The expansion reserve
+   stays intact. In 36 Acropolis cases against bc193452470f, all reached
+   200, none passed zero, and mean capped seconds fell from 104.2 to
+   86.8. Time with a gross funded worker or basic army slot fell from
+   72.6 to 56.7 seconds. Time to 200 barely changed. All 18 rush phases
+   stayed clear. Terran rush after the wave remains uncertain. In six
+   repeats it spent 19.9 more seconds capped but maxed 10.2 seconds
+   earlier. Only three repeats matched the starting base.
+
+   Next trace the 40 to 59 supply window, now the largest contributor
+   at 16.1 seconds per game. Track the expansion purchase, builder
+   travel, worker starts and first support unit together. Keep the
+   strict gate and separately measure gross funded slots. The first
+   15/15 can coexist with uninterrupted Probe starts. Avoid shifting
+   the delay to an earlier worker. Replacing expansion savings with a
+   production round delayed 200 by nine seconds in 12 drills. See
+   `orders-2156/report.md`, `first.md`, `bands.md` and `plan/changes.md`.
+
    Reject borrowing against future income. It helped quiet drills but
    cost 49 supply and 38 workers in total over twelve nine-minute pairs.
    In two Terran replays a third outstanding Depot advanced its delivery
