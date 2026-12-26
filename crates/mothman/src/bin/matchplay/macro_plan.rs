@@ -594,6 +594,9 @@ impl Frame {
             && let Some(unit) = data.units.get(&self.combat.kind())
             && unit.build_loops > 0.
             && horizon > 0.
+            // During a committed wave, keep its original purchase order
+            // unless the same producer can start again before delivery.
+            && (self.rush.is_none() || unit.build_loops < horizon)
         {
             let sites = producers + u32::from(!sharing && self.building.observed_pending());
             let cycles = (horizon / unit.build_loops).ceil() as u32;

@@ -222,6 +222,23 @@ fn start_supply_before_the_last_parallel_round_including_during_a_rush() {
     world.allies.remove(&5);
     data.units.get_mut(&48).unwrap().build_loops = 500.;
     assert_eq!(goal(&world, &data, Action::Wait), 0);
+    // Four free supply fits a round. The normal planner may prepare
+    // another round, but the rush can finish a Depot between waves.
+    world.food_used = 19;
+    let mut frame = observed(&world, &data);
+    assert_eq!(
+        frame.supply_goal(&world, &data, bank(235, 8), 4, Action::Wait),
+        1
+    );
+    frame.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
+    assert_eq!(
+        frame.supply_goal(&world, &data, bank(235, 8), 4, Action::Wait),
+        0
+    );
+    assert_eq!(
+        frame.supply_goal(&world, &data, bank(235, 4), 4, Action::Wait),
+        1
+    );
 }
 
 #[test]
