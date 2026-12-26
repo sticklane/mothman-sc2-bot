@@ -218,12 +218,38 @@ decisions. Historical Racket experiments are outside the active queue.
    visible. See `supply-0019/report.md` and the
    [drill instructions](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
 
-   **Next check.** In ten pairs still playing at eight minutes the bot
-   gained 101 supply and lost 69 workers in total. It hatched 74 fewer
-   Drones and started six fewer buildings. Trace the next Hatchery,
-   staffing target and Zergling speed purchase in the active Z1 and Z2
-   games. Preserve the first defenders, pressure results and supply
-   gains. See `supply-0019/ready/first.txt` and `ready/workers.txt`.
+   **Zerg staffing decision.** In ten pairs still playing at eight minutes
+   the bot gained 101 supply and lost 69 workers. An early Overlord took the
+   only Larva from the first Roach in Z1 and Z2. Speed then waited for live
+   ranged cover. Giving that Roach priority lost two wins at the nine minute
+   cutoff. Staging Drones before a later Hatchery finished gained 13 workers
+   across nine eight minute pairs but cost 5575 in estimated trades across
+   twelve games. Reject both changes. The 113 pro snapshots show players
+   spending similar Larva budgets on different reinforcements. See
+   `staff-0100/spend/report.md`, `defense.md` and `pro/report.md`.
+
+   **Parallel production in d87115dde35d.** Keep the exact first provider.
+   On a growing economy, compare the next production round plus one Depot
+   or Pylon with available and incoming room. Only advance the order with
+   the next workers and defender funded. Protect the expansion when the
+   queued workforce reaches its staffing gate. See `staff-0100/report.md`.
+   All 36 unchallenged drills maxed, six passed strict zero. In the 24
+   Terran and Protoss cases, mean later blocking fell from 81.86 to
+   65.36 seconds. In 12 active pairs the eight minute totals rose by
+   12 supply and two workers. Six separate active prefixes had flat or
+   worse capped time. A shorter unchallenged wait alone cannot establish
+   better ladder play.
+
+   **Next check.** Terran rush still averages 81.37 seconds at cap after
+   the opening and reached 200 about six seconds later. At 39 supply
+   trace the first free worker, next Marine and the Depot funding deadline
+   after the wave. On the standard side check T-v-T at loop 8684 in
+   `staff-0100/protect/T-v-T-789`. The earlier Depot preserved the next
+   SCV and Marine receipts but the pair added 120 capped loops by 11000.
+   At 156 supply the next Depot was ordered 64 loops later and took
+   another 54 loops to reach the site. Check when a second builder can
+   leave, how far it travels and which producers are about to finish.
+   See `staff-0100/protect/deadlines.txt`.
 
    In four standard Protoss starts the second Pylon already supplied
    power. The Core spent the last 150 minerals. Check the second fighter
