@@ -189,6 +189,120 @@ fn funded_production_keeps_one_provider_ahead_without_oversupplying() {
 }
 
 #[test]
+fn overlap_counts_distinct_sites_and_protects_the_expansion() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 120;
+    world.food_used = 120;
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 16;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    world.allies.insert(3, unit(3, 18, 1.));
+    world.allies.insert(4, unit(4, 19, 0.25));
+    world.allies.insert(5, unit(5, 19, 0.5));
+    let goal = |w: &World, cash, action| {
+        let frame = observed(w, &data);
+        frame.supply_goal(w, &data, bank(cash, 0), 4, action)
+    };
+    // Two incoming Depots cover the currently available slots plus a buffer.
+    assert!(goal(&world, 800, Action::Wait) <= 2);
+    for tag in 50..59 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    // Two sites cover this burst. Do not pull a third miner for padding.
+    assert!(goal(&world, 800, Action::Wait) <= 2);
+    for tag in 59..67 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    // Cover the expansion, the provider and a unit from the current bank.
+    assert!(goal(&world, 549, Action::Wait) <= 2);
+    assert_eq!(goal(&world, 550, Action::Wait), 3);
+    assert!(goal(&world, 415, Action::Save) <= 2);
+    assert!(goal(&world, 415, Action::Build) <= 2);
+    world.food_cap = 184;
+    world.food_used = 184;
+    assert!(goal(&world, 800, Action::Wait) <= 2);
+}
+
+#[test]
+fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
+    use super::super::natural::Action;
+    let mut data = UnitData::default();
+    for (kind, ability, mineral_cost, food_required) in [
+        (86, 1152, 350, 0.),
+        (88, 1154, 75, 0.),
+        (89, 1155, 250, 0.),
+        (97, 1165, 200, 0.),
+        (104, 1342, 50, 1.),
+        (105, 1343, 25, 0.5),
+        (106, 1344, 100, 0.),
+        (110, 1351, 75, 2.),
+        (126, 1632, 150, 2.),
+    ] {
+        data.units.insert(
+            kind,
+            UnitType {
+                ability,
+                mineral_cost,
+                food_required,
+                food_provided: if kind == 106 { 8. } else { 0. },
+                vespene_cost: if kind == 110 { 25 } else { 0 },
+                build_loops: 400.,
+                structure: kind < 100,
+                ..Default::default()
+            },
+        );
+    }
+    let mut world = World {
+        food_cap: 120,
+        food_used: 120,
+        ..Default::default()
+    };
+    for (i, kind) in [86, 86, 89, 97, 151, 151, 151, 151, 151, 151]
+        .into_iter()
+        .enumerate()
+    {
+        let tag = 1 + i as u64;
+        world.allies.insert(tag, unit(tag, kind, 1.));
+    }
+    for tag in [11, 12] {
+        let mut egg = unit(tag, 103, 1.);
+        egg.orders.push(Order {
+            ability: 1344,
+            ..Default::default()
+        });
+        world.allies.insert(tag, egg);
+    }
+    let mut frame = Frame::observe(
+        &world,
+        &data,
+        WorkerRace::Zerg,
+        true,
+        true,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut goal = |gas, workers| {
+        frame.workers_wanted = workers;
+        frame.supply_goal(
+            &world,
+            &data,
+            Resources {
+                gas,
+                ..bank(800, 0)
+            },
+            6,
+            Action::Wait,
+        )
+    };
+    // Of six Larva, reserve one for supply. Three Roaches plus two pairs
+    // of Lings consume eight supply. Four Roaches and a pair require nine.
+    assert!(goal(99, 0) <= 2);
+    assert_eq!(goal(100, 0), 3);
+    assert!(goal(125, 2) <= 2);
+}
+
+#[test]
 fn extra_producers_can_outgrow_one_base_without_spending_a_save() {
     use super::super::natural::Action;
     let (mut world, data) = opening();

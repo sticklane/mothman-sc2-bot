@@ -312,6 +312,10 @@ fn concurrent_supply_waits_for_distinct_foundations_and_uses_one_receipt() {
     );
     let full = SupplyProduction::observe(&observed, &data, WorkerRace::Protoss).unwrap();
     assert!(!full.can_start(2));
+    assert_eq!(full.started_count(), 2);
+    observed.dead_units.push(1);
+    let remaining = SupplyProduction::observe(&observed, &data, WorkerRace::Protoss).unwrap();
+    assert_eq!(remaining.started_count(), 1);
 }
 
 #[test]
@@ -333,9 +337,20 @@ fn count_only_eggs_morphing_into_supply() {
     let supply = SupplyProduction::observe(&seen, &data, WorkerRace::Zerg).unwrap();
     assert!(!supply.can_start(1));
     assert!(supply.can_start(2));
+    assert_eq!(supply.started_count(), 1);
     seen.allies.get_mut(&2).unwrap().orders = vec![order(1344)];
     let full = SupplyProduction::observe(&seen, &data, WorkerRace::Zerg).unwrap();
     assert!(!full.can_start(2));
+    assert_eq!(full.started_count(), 2);
+    let mut ledger = ResourceLedger::new(bank(200, 0), full.open_slots(), [], []);
+    full.reserve_to(&mut ledger, SupplyTarget::Larva, 3)
+        .unwrap()
+        .commit(true);
+    assert_eq!(ledger.available(), bank(100, 0));
+    assert!(
+        full.reserve_to(&mut ledger, SupplyTarget::Larva, 3)
+            .is_none()
+    );
 }
 
 #[test]

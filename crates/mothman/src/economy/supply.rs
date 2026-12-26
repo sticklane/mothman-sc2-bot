@@ -143,6 +143,11 @@ impl SupplyProduction {
         self.ordered || self.started > 0
     }
 
+    /// Distinct foundations and morphs. A travelling builder has no foundation yet.
+    pub fn started_count(&self) -> u32 {
+        self.started
+    }
+
     /// A builder in transit can still be headed to the same placement.
     /// Wait for a visible foundation or Egg before authorizing another.
     pub fn can_start(&self, goal: u32) -> bool {

@@ -544,8 +544,8 @@ impl Frame {
         })
     }
 
-    // A second provider is useful only if production before it finishes can
-    // consume more than the first adds. Each producer gets one purchase.
+    // Forecast one purchase per producer. Count every provider already
+    // underway before requesting one more. The ledger uses actual supply.
     fn supply_goal(
         &self,
         world: &World,
@@ -560,7 +560,7 @@ impl Frame {
         };
         // An imminent purchase has priority. Otherwise give the first provider
         // the same production lead time as a second one.
-        let pending = u32::from(self.supply.observed_pending());
+        let pending = self.supply.started_count();
         let capacity = self.supply.capacity() * pending;
         // Multiple production buildings can exhaust the first base's supply.
         // Finish the opening gas commitment before using its surplus.
@@ -577,7 +577,7 @@ impl Frame {
             _ => base.price().minerals,
         };
         if (pending == 0 && immediate == 1)
-            || !self.supply.can_start(2)
+            || !self.supply.can_start(pending + 1)
             || world.food_cap + capacity >= 200
             || self.opening.is_some()
             || self.rush.is_some()
@@ -596,20 +596,8 @@ impl Frame {
         };
         let horizon = provider_data.build_loops;
         let mut claimed = std::collections::HashSet::from([provider.producer]);
-        let mut needed = 0;
-        for product in std::iter::once(&self.combat)
-            .chain(&self.advanced)
-            .chain(self.support.iter().map(|p| &p.unit))
-        {
-            let releasing = product
-                .occupied_producers()
-                .filter(|tag| ready_next(world, data, *tag, product.kind(), horizon));
-            for tag in product.open_slots().map(|s| s.producer).chain(releasing) {
-                if claimed.insert(tag) {
-                    needed += product.price().supply_halves;
-                }
-            }
-        }
+        // Claim each producer once in the same order as purchases.
+        // A Larva earmarked for a worker cannot also become a Roach.
         let workers = self
             .workers_wanted
             .saturating_sub(self.workers.workers_including_orders());
@@ -623,19 +611,43 @@ impl Frame {
             .map(|s| s.producer)
             .chain(releasing)
             .filter(|tag| claimed.insert(*tag))
+            .take(workers as usize)
             .count() as u32;
-        needed += workers.min(available) * self.workers.price().supply_halves;
-        // Reserve one provider beyond the next burst. When production
-        // shares Larva, protect the workers for a growing mineral line
-        // until enough Larva remain for a full provider's worth of army.
+        let mut needed = available * self.workers.price().supply_halves;
         let sharing = self
             .workers
             .open_slots()
             .any(|slot| slot.producer == provider.producer);
+        // Shared slots can switch to a cheaper unit when gas runs out.
+        // Dedicated producers still need room when their gas arrives.
+        let mut gas = bank.gas;
+        for product in self
+            .advanced
+            .iter()
+            .chain(std::iter::once(&self.combat))
+            .chain(self.support.iter().map(|p| &p.unit))
+        {
+            let releasing = product
+                .occupied_producers()
+                .filter(|tag| ready_next(world, data, *tag, product.kind(), horizon));
+            for tag in product.open_slots().map(|s| s.producer).chain(releasing) {
+                if (!sharing || gas >= product.price().gas) && claimed.insert(tag) {
+                    gas = gas.saturating_sub(product.price().gas);
+                    needed += product.price().supply_halves;
+                }
+            }
+        }
+        // Reserve one provider beyond the next burst. When production
+        // shares Larva, protect the workers for a growing mineral line
+        // until enough Larva remain for a full provider's worth of army.
         let spare = (self.supply.open_slots().count() as u32).saturating_sub(1 + workers);
         let full_cycle = spare * demand.saturating_sub(self.workers.price().supply_halves)
             >= 2 * self.supply.capacity();
-        let extra = if sharing && !full_cycle && (workers > 0 || base.observed_pending()) {
+        // With multiple sites already building, send another miner only
+        // for demand the sites cannot cover. Larva have no travel cost.
+        let protect_miner = !sharing && pending > 1;
+        let protect_larva = sharing && !full_cycle && (workers > 0 || base.observed_pending());
+        let extra = if protect_miner || protect_larva {
             0
         } else {
             2 * self.supply.capacity()

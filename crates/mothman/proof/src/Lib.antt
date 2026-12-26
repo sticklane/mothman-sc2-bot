@@ -2,7 +2,7 @@ pub mod OpeningProgress
 from std.Bool use Bool, false, true, ◌&&◌, and-eq-true_iff
 from std.Path use refl, ◌≡◌
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
-from native.Nat use le_refl, mul-le-mul_left
+from native.Nat use add-mul, le_refl, mul-le-mul_left
 from native.Bool use ltb, ltb-eq-true_iff
 
 data Intent : Type 0 where
@@ -218,6 +218,43 @@ supplyComplete = refl
 supplyStable : (e : SupplyEvent) → advanceSupply finishedSupply e ≡ finishedSupply
 unfolding advanceSupply
 supplyStable e = refl
+
+-- Provider capacity is in supply points. Forecast demand and free supply
+-- are in half-slots. Only an observed cap change increases spendable supply.
+providerCapacity : ℕ → ℕ → ℕ
+providerCapacity started perProvider = started * perProvider
+
+forecastShortfall : ℕ → ℕ → ℕ → ℕ → ℕ
+forecastShortfall needed cushion free capacity = (needed + cushion) - (free + 2 * capacity)
+
+overlapDue : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+overlapDue true cap capacity needed cushion free = false
+overlapDue false cap capacity needed cushion free =
+  ltb (cap + capacity) 200 && ltb (free + 2 * capacity) (needed + cushion)
+
+oneOverlapPerObservation : (cap capacity needed cushion free : ℕ) →
+  overlapDue true cap capacity needed cushion free ≡ false
+unfolding overlapDue
+oneOverlapPerObservation cap capacity needed cushion free = refl
+
+-- The ceiling applies to the existing projection. A final provider can
+-- cover the remaining gap even if its full capacity would exceed 200.
+overlapReducesShortfall :
+  (cap started perProvider needed cushion free : ℕ) →
+  0 < perProvider →
+  overlapDue false cap (providerCapacity started perProvider) needed cushion free ≡ true →
+  (cap < 200) ×
+    (forecastShortfall needed cushion free (providerCapacity (started + 1) perProvider) <
+      forecastShortfall needed cushion free (providerCapacity started perProvider))
+unfolding overlapDue forecastShortfall providerCapacity
+overlapReducesShortfall cap started perProvider needed cushion free positive allowed =
+  let capacity = providerCapacity started perProvider in
+  let room = ltb (cap + capacity) 200 in
+  let shortage = ltb (free + 2 * capacity) (needed + cushion) in
+  let checks = (and-eq-true_iff room shortage).0 allowed in
+  let below = (ltb-eq-true_iff (cap + capacity) 200).0 checks.0 in
+  let missing = (ltb-eq-true_iff (free + 2 * capacity) (needed + cushion)).0 checks.1 in
+  (omega (below), omega (positive, missing, add-mul started 1 perProvider))
 
 -- Per actor in a disadvantaged group allowed to yield this observation.
 -- Inputs are weapon recovery, enemy reach, another commitment, hazard.
