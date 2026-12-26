@@ -70,6 +70,32 @@ decisions. Historical Racket experiments are outside the active queue.
    Zerg pairs only two changed. Both delivered the third Overlord sooner
    and traded better. See `delivery-2027/report.md`.
 
+   **Zero supply blocks through 200.** The default drill now fails on
+   any observed time at cap below 200, including the first provider.
+   Rust bc193452470f protects expansion funds and keeps rush orders
+   intact when the provider can finish between waves. On Acropolis all
+   36 maxed. Compared with 34727e8fbfa8, 32 spent less time at cap and
+   24 maxed sooner. Mean capped time fell from 154.7 to 104.2 seconds.
+   All 18 rush phases stayed clear. **No full game passed.** In the 22
+   same-start pairs the means fell by 51.9 seconds at cap and 8.8 to max.
+   Zerg rush took 5.6 seconds longer to max across its six cases.
+
+   An earlier Terran rush timed out on one base. In a separate 9-minute
+   probe the first builder had no route to 15 legal expansion centers
+   in 37 funded decisions. The planner now tries an alternate worker
+   and can lower nearby Depots without ground pressure. Inspect
+   `expansion_action` and `expansion_search` on the decision tick.
+   All six full repeats maxed. None required the fallback, so in-game
+   recovery remains unverified.
+
+   A provider was underway throughout every remaining block. Check the
+   order before dispatch and the first payable order before completion.
+   Start at 60 to 79 supply, the largest remaining range. Separate travel
+   from construction and the next Larva. Preserve worker and expansion
+   timing. The 50.8-second version lost 73 workers across 16 active pairs.
+   The 58.6-second version violated the opening gas reservation. Reject
+   both. See `zeros-2109/report.md` and `zeros-2109/profiles.md`.
+
    Reject borrowing against future income. It helped quiet drills but
    cost 49 supply and 38 workers in total over twelve nine-minute pairs.
    In two Terran replays a third outstanding Depot advanced its delivery

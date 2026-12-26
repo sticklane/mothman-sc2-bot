@@ -1,29 +1,68 @@
 {
-  "changed_order_pairs": 1,
+  "changed_order_pairs": 21,
   "pair_count": 24,
-  "plan_sha256": "970eedd79d590475865d748ce3073719f83267df98fcc2bd398d006a50e040da",
+  "plan_sha256": "a3d0ecb6d93cff6bf5708eef5445a7a455e0c51c395c4bff2960c7ec2efd8ae3",
   "profiles": {
     "Mothman-P": {
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "c969cbe161fdf24dae18390dd6ffa67bacd15021fdedc2f4abf2eae6708c3ea7",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "88e52e2c562e15b2379a71668b08d99ded2881598e3265c3276a7eaeb4ceb0f2",
+            "game_sha256": "9fd8b3e8705f944945a33c0c7c0ba3b530cf66d9ca448b118128b3e9b4e2dfd1",
             "rejections": {},
-            "replay_sha256": "aae57bab9d25e950e78eefded8b7ab7df95dd6a7879c70e57f183e7f6287fe33",
+            "replay_sha256": "7131d9d59c5b40866ddbfff3912cde09a5fc3d827daa0e76985c0d5a0cd6c605",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 159.5, y: 97.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 52.0, y: 42.0 }, tags: [4351590401], queue: false }",
+                "code": 1,
+                "point": [
+                  52.0,
+                  42.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4351590401
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 159.5, y: 97.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 7568
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 25.67,
-              "delta": 0.0,
+              "candidate": 25.33,
+              "delta": -0.34,
               "previous": 25.67
             },
             "army_units": {
@@ -32,8 +71,8 @@
               "previous": 13
             },
             "charged_events_per_minute": {
-              "candidate": 14.67,
-              "delta": 0.0,
+              "candidate": 14.33,
+              "delta": -0.34,
               "previous": 14.67
             },
             "enemy_worker_losses": {
@@ -84,13 +123,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "60102d01ac572c34a6944f321d7fbb5208245334017b946e1d73403950ca78c0",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "976cba0a78538a03f02c0fe8dee53d0f89eec0c9b10ad90947e633b60c60d218",
+            "game_sha256": "4c71f712cf589ef80c5ec3c166cf6c6fe1c386d3cbaf8d53457b84a5a957ff39",
             "rejections": {},
-            "replay_sha256": "4b5028ff318838dce8e2824f4fbfef0ace8daf934bc810852bf21515e35e4aa4",
+            "replay_sha256": "c7efe241440b221b9da03d780e9cd34b525d9d484e5ccb20755d9f3cd6d98251",
             "result": "Limit",
             "rush_exit": null
           },
@@ -99,23 +138,62 @@
         },
         {
           "candidate": {
-            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "c969cbe161fdf24dae18390dd6ffa67bacd15021fdedc2f4abf2eae6708c3ea7",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "2250ebdb897d883925639f10423fb9727ef0a3cfa4f755382f580b471ba792bc",
+            "game_sha256": "1ce3b646fe2dc67b87cc1792c01ead7cb40adad9d02ff7590280771a644285bf",
             "rejections": {},
-            "replay_sha256": "be44223eec78f7196d1ece0d6c25f4d1e010445d13c767e1f89a429f9b6d25d8",
+            "replay_sha256": "8f4cff2bc62c2b1ab736c128c8d47382970c24358fb0bb588b928b0c53d328e3",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 88.77051, y: 73.35205, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 121.0, y: 55.0 }, tags: [4354998273], queue: false }",
+                "code": 1,
+                "point": [
+                  121.0,
+                  55.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4354998273
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 88.77051, y: 73.35205, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 7380
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 25.67,
-              "delta": 0.0,
+              "candidate": 25.5,
+              "delta": -0.17,
               "previous": 25.67
             },
             "army_units": {
@@ -144,8 +222,8 @@
               "previous": 2568
             },
             "minerals_collected": {
-              "candidate": 6910.0,
-              "delta": 0.0,
+              "candidate": 6900.0,
+              "delta": -10.0,
               "previous": 6910.0
             },
             "own_worker_losses": {
@@ -176,13 +254,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "60102d01ac572c34a6944f321d7fbb5208245334017b946e1d73403950ca78c0",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "b43808e201e02b90bbec43e2e80d0cccff1c325f46d977eff00046aa0b69e7fb",
+            "game_sha256": "2a693c43d8a78c1ee1029f5fc35c64d5eee52cdccf8355a50335dd40d90a0920",
             "rejections": {},
-            "replay_sha256": "5318d325d4c3458d81406bc980294d46ab177e9b1638ce0bb3f50204b6080c92",
+            "replay_sha256": "c815c1d86aa98f5389866e12a29e2234d60fe3b087ebb762db95586c7e9c1620",
             "result": "Limit",
             "rush_exit": null
           },
@@ -191,23 +269,103 @@
         },
         {
           "candidate": {
-            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "c969cbe161fdf24dae18390dd6ffa67bacd15021fdedc2f4abf2eae6708c3ea7",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "83be7767d8c3d6c8fe40d68e518f4d10b92d3a05554a52687cd163a069f44da9",
+            "game_sha256": "1c557fa797c881621159cf1c7e67fbd20582d9b6de2469f7160c5ca4f22096e8",
             "rejections": {},
-            "replay_sha256": "90611c15fcab7e3b4564eebf814258d69e7d25f1fbb6ee724b6ad1b73a408cfa",
+            "replay_sha256": "0460015957ce01ec5edea5cf538b837a79f65c130a6ba77633e0e553d682950f",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 51.40088, y: 87.51782, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 134.0, y: 42.0 }, tags: [4372037633], queue: false }",
+                "code": 1,
+                "point": [
+                  134.0,
+                  42.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4372037633
+                ],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Point { x: 35.0, y: 133.0 }, tags: [4376494081], queue: false }",
+                "code": 1,
+                "point": [
+                  35.0,
+                  133.0
+                ],
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4376494081
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 51.40088, y: 87.51782, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 917,
+                "action": "UnitCommand { ability: 917, target: None, tags: [4365221889], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4365221889
+                ],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Point { x: 35.0, y: 133.0 }, tags: [4376494081], queue: false }",
+                "code": 1,
+                "point": [
+                  35.0,
+                  133.0
+                ],
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4376494081
+                ],
+                "target": null
+              }
+            ],
+            "tick": 7428
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 22.5,
-              "delta": 0.0,
+              "candidate": 23.0,
+              "delta": 0.5,
               "previous": 22.5
             },
             "army_units": {
@@ -216,18 +374,18 @@
               "previous": 10
             },
             "charged_events_per_minute": {
-              "candidate": 11.67,
-              "delta": 0.0,
+              "candidate": 12.17,
+              "delta": 0.5,
               "previous": 11.67
             },
             "enemy_worker_losses": {
-              "candidate": 0,
-              "delta": 0,
+              "candidate": 1,
+              "delta": 1,
               "previous": 0
             },
             "estimated_trade": {
-              "candidate": -1150,
-              "delta": 0,
+              "candidate": -1100,
+              "delta": 50,
               "previous": -1150
             },
             "first_army_tick": {
@@ -236,8 +394,8 @@
               "previous": 2536
             },
             "minerals_collected": {
-              "candidate": 6990.0,
-              "delta": 0.0,
+              "candidate": 6985.0,
+              "delta": -5.0,
               "previous": 6990.0
             },
             "own_worker_losses": {
@@ -246,8 +404,8 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 82.0,
-              "delta": 0.0,
+              "candidate": 83.0,
+              "delta": 1.0,
               "previous": 82.0
             },
             "supply": {
@@ -268,13 +426,13 @@
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "60102d01ac572c34a6944f321d7fbb5208245334017b946e1d73403950ca78c0",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "dc70bebbe4bc5ca6dca19f184ecf98d7bdc3cbec9daaaf786c8545f1445408c9",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "4f50d0095c9235ba0ab7f71c86de2914242fd237608b11936266eb219b068574",
+            "game_sha256": "94060f7ed2f7979aa42bcf277afe29ffc6f39c650572ff9652cdd32ac0daf3c5",
             "rejections": {},
-            "replay_sha256": "fc877b64e4dd61d25785084031c20e0f03c020829cdd7d96990ee4fbc258352c",
+            "replay_sha256": "70a99a12c7a6ed7411773dcc30252c506db6bfeca2d145944c1bcca56ca909bc",
             "result": "Limit",
             "rush_exit": null
           },
@@ -287,14 +445,14 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "91c3090926e49dfd92270ac7a1998a3b5be7dd0646d5b745b32f5da3311734df",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
-            "end_tick": 8064,
-            "game_sha256": "688a1d2c83a4e990571ee23f0047d232d780d3994446e256b4ef9755f190e29f",
+            "end_tick": 7836,
+            "game_sha256": "a90b02dd9745291af062e82e79b68b2ec8409b5c3af020cec6a0f6d513741993",
             "rejections": {},
-            "replay_sha256": "37af69a4ddc9b16d50ae24e84badf7ff2ebf996cef44876725ede05db32a3eb8",
-            "result": "Limit",
+            "replay_sha256": "7f8c70c0f01958b1c8354d5d3685f007c08deae2a7635be056f4988c849e7a6a",
+            "result": "Victory",
             "rush_exit": {
               "launched": {
                 "live_units": 6,
@@ -303,33 +461,72 @@
               }
             }
           },
-          "comparison_tick": 8064,
-          "first_changed_order": null,
+          "comparison_tick": 7616,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 42.0, y: 47.0 }, tags: [4349231105], queue: false }",
+                "code": 1,
+                "point": [
+                  42.0,
+                  47.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4349231105
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 3496
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 29.67,
-              "delta": 0.0,
+              "candidate": 23.84,
+              "delta": -5.83,
               "previous": 29.67
             },
             "army_units": {
-              "candidate": 17,
-              "delta": 0,
-              "previous": 17
+              "candidate": 18,
+              "delta": 3,
+              "previous": 15
             },
             "charged_events_per_minute": {
-              "candidate": 22.17,
-              "delta": 0.0,
+              "candidate": 16.29,
+              "delta": -5.88,
               "previous": 22.17
             },
             "enemy_worker_losses": {
-              "candidate": 18,
-              "delta": 0,
+              "candidate": 33,
+              "delta": 15,
               "previous": 18
             },
             "estimated_trade": {
-              "candidate": 1625,
-              "delta": 0,
+              "candidate": 3675,
+              "delta": 2050,
               "previous": 1625
             },
             "first_army_tick": {
@@ -338,9 +535,9 @@
               "previous": 2416
             },
             "minerals_collected": {
-              "candidate": 4890.0,
-              "delta": 0.0,
-              "previous": 4890.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "own_worker_losses": {
               "candidate": 0,
@@ -348,19 +545,19 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 113.0,
-              "delta": 0.0,
+              "candidate": 89.0,
+              "delta": -24.0,
               "previous": 113.0
             },
             "supply": {
               "candidate": 59,
-              "delta": 0,
-              "previous": 59
+              "delta": 4,
+              "previous": 55
             },
             "vespene_collected": {
-              "candidate": 488.0,
-              "delta": 0.0,
-              "previous": 488.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "workers": {
               "candidate": 18,
@@ -370,13 +567,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "d2f6d7cec8aa340b5abddc202ac0640591e00c5d5c6e5f09740f520f94c5e5ef",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "53b6fc64e348e9939aaa6720d50cd5d25add5bd59bd93b19866080b8d0a792e0",
+            "game_sha256": "7694eed21293f39ec3ab3798d1555413d2b144516ba87a8ada6d16bba500a25f",
             "rejections": {},
-            "replay_sha256": "4c41422e1f75e8f0a33918718e5d34133e44a53253850e0ae55c3f4f7083cc40",
+            "replay_sha256": "870b0f9d6f67ae280727140c98cbb40699c10f70b1de120346a0f379708f1a4b",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -391,13 +588,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "91c3090926e49dfd92270ac7a1998a3b5be7dd0646d5b745b32f5da3311734df",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "6232fa88c5507754f9e9a17160728fd832a56e8fa033644f30dacc85f8e353df",
+            "game_sha256": "f236c5e881e591b995cd5119604f486e15ead6d269d2ccd5e01506c300145c52",
             "rejections": {},
-            "replay_sha256": "f82f9534e5ea0f25117b51b3a0b505fec636acae4ea7a7e7e50a66b6f208d842",
+            "replay_sha256": "302d7e2e8dc99cacf46396a410ff7488d3e48f368b311e3497f85cf54c52b712",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -408,32 +605,82 @@
             }
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 124.5, y: 48.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 122.0, y: 53.0 }, tags: [4354211841], queue: false }",
+                "code": 1,
+                "point": [
+                  122.0,
+                  53.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4354211841
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 124.5, y: 48.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 882,
+                "action": "UnitCommand { ability: 882, target: Unit(4338221057), tags: [4355260417], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4355260417
+                ],
+                "target": 4338221057
+              }
+            ],
+            "tick": 3512
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 36.0,
-              "delta": 0.0,
+              "candidate": 35.0,
+              "delta": -1.0,
               "previous": 36.0
             },
             "army_units": {
-              "candidate": 18,
-              "delta": 0,
+              "candidate": 16,
+              "delta": -2,
               "previous": 18
             },
             "charged_events_per_minute": {
-              "candidate": 28.67,
-              "delta": 0.0,
+              "candidate": 27.67,
+              "delta": -1.0,
               "previous": 28.67
             },
             "enemy_worker_losses": {
-              "candidate": 33,
-              "delta": 0,
+              "candidate": 34,
+              "delta": 1,
               "previous": 33
             },
             "estimated_trade": {
-              "candidate": 4375,
-              "delta": 0,
+              "candidate": 3825,
+              "delta": -550,
               "previous": 4375
             },
             "first_army_tick": {
@@ -442,8 +689,8 @@
               "previous": 2432
             },
             "minerals_collected": {
-              "candidate": 4710.0,
-              "delta": 0.0,
+              "candidate": 4790.0,
+              "delta": 80.0,
               "previous": 4710.0
             },
             "own_worker_losses": {
@@ -452,13 +699,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 138.0,
-              "delta": 0.0,
+              "candidate": 134.0,
+              "delta": -4.0,
               "previous": 138.0
             },
             "supply": {
-              "candidate": 61,
-              "delta": 0,
+              "candidate": 57,
+              "delta": -4,
               "previous": 61
             },
             "vespene_collected": {
@@ -474,13 +721,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "d2f6d7cec8aa340b5abddc202ac0640591e00c5d5c6e5f09740f520f94c5e5ef",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "111a0d9a3124744ac625b43b30c007914acd0abdc7a7f2356b043132ab4e7bcb",
+            "game_sha256": "6c465926703b8b65792fcc4d75415255eb06e23faa27751ed9dea596145cf2b0",
             "rejections": {},
-            "replay_sha256": "daa5ed202a66e1a8ca45196eb368fc323d7228fb4382730c865a808cb08221cc",
+            "replay_sha256": "a57f59c43ce88c34d4612b91c07593cf108df7dab682098e38a52e991cf1ae45",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -495,13 +742,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "91c3090926e49dfd92270ac7a1998a3b5be7dd0646d5b745b32f5da3311734df",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
-            "end_tick": 7216,
-            "game_sha256": "b5b65b38962ebea575349c44e27569debe2a67b3333ab5a5430b41ef44dcad82",
+            "end_tick": 7608,
+            "game_sha256": "1845750e505780cf4058239dc7bec1561510d9734bf9845607e6920f19cd2718",
             "rejections": {},
-            "replay_sha256": "6184c1caf61b3290ca341defd4e9a916bb32e0b865f97f62a5d105de54fe7514",
+            "replay_sha256": "62f8fded4ea902693263afb171eead3d6e48378172567e2ccef49a4d9ae13150",
             "result": "Victory",
             "rush_exit": {
               "launched": {
@@ -512,12 +759,62 @@
             }
           },
           "comparison_tick": 7168,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 135.0, y: 38.0 }, tags: [4352376833], queue: false }",
+                "code": 1,
+                "point": [
+                  135.0,
+                  38.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4352376833
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 882,
+                "action": "UnitCommand { ability: 882, target: Unit(4323540993), tags: [4351590401], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4351590401
+                ],
+                "target": 4323540993
+              }
+            ],
+            "tick": 3492
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 20.67,
-              "delta": 0.0,
+              "candidate": 23.85,
+              "delta": 3.18,
               "previous": 20.67
             },
             "army_units": {
@@ -526,18 +823,18 @@
               "previous": 17
             },
             "charged_events_per_minute": {
-              "candidate": 13.04,
-              "delta": 0.0,
+              "candidate": 16.43,
+              "delta": 3.39,
               "previous": 13.04
             },
             "enemy_worker_losses": {
-              "candidate": 27,
-              "delta": 0,
+              "candidate": 26,
+              "delta": -1,
               "previous": 27
             },
             "estimated_trade": {
-              "candidate": 3375,
-              "delta": 0,
+              "candidate": 3200,
+              "delta": -175,
               "previous": 3375
             },
             "first_army_tick": {
@@ -556,8 +853,8 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 76.0,
-              "delta": 0.0,
+              "candidate": 89.0,
+              "delta": 13.0,
               "previous": 76.0
             },
             "supply": {
@@ -571,20 +868,20 @@
               "previous": null
             },
             "workers": {
-              "candidate": 19,
-              "delta": 0,
+              "candidate": 18,
+              "delta": -1,
               "previous": 19
             }
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "d2f6d7cec8aa340b5abddc202ac0640591e00c5d5c6e5f09740f520f94c5e5ef",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "8fb3446b8574e47f7651dff0c663f699407e3b54660aa46d0d8fd10bd82d751c",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 7216,
-            "game_sha256": "ad2bd31349f6c58183c6ec81b20b6964a12c72251aa2fc5038239401d01884e2",
+            "game_sha256": "74ab2736a923cbdab91eddf1bb8739844c08ebef9bc29ad3e181577d62adfa7e",
             "rejections": {},
-            "replay_sha256": "9f2204ea4d552a5f9fba78d7f983d58ff953eabf68f880294d4ec0c1f569ef21",
+            "replay_sha256": "ce1f6cf79e0565833d68a45fcf19449430fd276c41cd6fbf249959cc17039804",
             "result": "Victory",
             "rush_exit": {
               "launched": {
@@ -603,23 +900,62 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "b0cd09ed9acec64b527691efdfa982e5eb2ec7760ac5b5641e9e9c930fdf1b2b",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "11f8398a48b636937bb56c428013d383d2a316973ed3e58cf5d1b51b0ddf8d2e",
+            "game_sha256": "45e2242470e5e01325040ebbf3406e8f316b78e19fdb961b41011364310f6af8",
             "rejections": {},
-            "replay_sha256": "c9514bff1174df1a4da9c332c4fed314fee9c715cdd54ea36f765bf7d96bfceb",
+            "replay_sha256": "eed226fdfea4cbae3ffc6af5df48ddf5d3c096311450617032c9d3a69e0bb342",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 159.5, y: 111.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 46.0, y: 46.0 }, tags: [4363649027], queue: false }",
+                "code": 1,
+                "point": [
+                  46.0,
+                  46.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4363649027
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 159.5, y: 111.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 5996
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 28.33,
-              "delta": 0.0,
+              "candidate": 30.33,
+              "delta": 2.0,
               "previous": 28.33
             },
             "army_units": {
@@ -628,8 +964,8 @@
               "previous": 20
             },
             "charged_events_per_minute": {
-              "candidate": 13.5,
-              "delta": 0.0,
+              "candidate": 14.5,
+              "delta": 1.0,
               "previous": 13.5
             },
             "enemy_worker_losses": {
@@ -638,8 +974,8 @@
               "previous": 1
             },
             "estimated_trade": {
-              "candidate": -525,
-              "delta": 0,
+              "candidate": -200,
+              "delta": 325,
               "previous": -525
             },
             "first_army_tick": {
@@ -648,8 +984,8 @@
               "previous": 2376
             },
             "minerals_collected": {
-              "candidate": 6990.0,
-              "delta": 0.0,
+              "candidate": 7020.0,
+              "delta": 30.0,
               "previous": 6990.0
             },
             "own_worker_losses": {
@@ -658,13 +994,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 100.0,
-              "delta": 0.0,
+              "candidate": 107.0,
+              "delta": 7.0,
               "previous": 100.0
             },
             "supply": {
-              "candidate": 77,
-              "delta": 0,
+              "candidate": 83,
+              "delta": 6,
               "previous": 77
             },
             "vespene_collected": {
@@ -680,13 +1016,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "5c353d8485053ade47056dc7e38b4c9c7901c8ef29c050d7cb036a77302cefd8",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "29d1c7c4827d21ad478e493ac4b05f2fd4a06588a0638cb745bba041c0792e71",
+            "game_sha256": "c625d4b8638e2cbd91ed1abbbb1e01d81ff9f865729e51af5de1b588b7cf1941",
             "rejections": {},
-            "replay_sha256": "e536c56856329492b97333bf7f21955c3f9074a2d5c03a25f4933b2fe8f39583",
+            "replay_sha256": "0567a858429d99bd8f54eadea7339feba2045857294f9cd9be82efb01006dabf",
             "result": "Limit",
             "rush_exit": null
           },
@@ -695,35 +1031,94 @@
         },
         {
           "candidate": {
-            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
-            "delayed_errors": {
-              "Some(319)/Some(ActionResult(44))": 1
-            },
+            "archive_sha256": "b0cd09ed9acec64b527691efdfa982e5eb2ec7760ac5b5641e9e9c930fdf1b2b",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
+            "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "9389cf0e97a111c62f790018ad639390e29d60bc4923ff86c79fb348146bc7d7",
+            "game_sha256": "debe4f4c282365243dafdb35baedd82eb5b18de10f4646d7c8597e6187f44115",
             "rejections": {},
-            "replay_sha256": "a9bc38736e3b5af5af0790a276fa82b1bd482ac8c773220638f33d713f75790f",
+            "replay_sha256": "3120513fbae58fb31effe379563db609074ca1843b80cafae985b13c434aa42c",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 95.5, y: 50.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Unit(4375969794), tags: [4367319048], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4367319048
+                ],
+                "target": 4375969794
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 121.0, y: 52.0 }, tags: [4366794753], queue: false }",
+                "code": 1,
+                "point": [
+                  121.0,
+                  52.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4366794753
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 95.5, y: 50.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Unit(4375969794), tags: [4367319048], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4367319048
+                ],
+                "target": 4375969794
+              }
+            ],
+            "tick": 5724
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 46.67,
-              "delta": 0.0,
+              "candidate": 34.17,
+              "delta": -12.5,
               "previous": 46.67
             },
             "army_units": {
-              "candidate": 20,
-              "delta": 0,
+              "candidate": 22,
+              "delta": 2,
               "previous": 20
             },
             "charged_events_per_minute": {
-              "candidate": 32.33,
-              "delta": 0.0,
+              "candidate": 19.0,
+              "delta": -13.33,
               "previous": 32.33
             },
             "enemy_worker_losses": {
@@ -742,8 +1137,8 @@
               "previous": 2432
             },
             "minerals_collected": {
-              "candidate": 6620.0,
-              "delta": 0.0,
+              "candidate": 6770.0,
+              "delta": 150.0,
               "previous": 6620.0
             },
             "own_worker_losses": {
@@ -752,37 +1147,37 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 174.0,
-              "delta": 0.0,
+              "candidate": 124.0,
+              "delta": -50.0,
               "previous": 174.0
             },
             "supply": {
-              "candidate": 77,
-              "delta": 0,
+              "candidate": 80,
+              "delta": 3,
               "previous": 77
             },
             "vespene_collected": {
-              "candidate": 684.0,
-              "delta": 0.0,
+              "candidate": 660.0,
+              "delta": -24.0,
               "previous": 684.0
             },
             "workers": {
-              "candidate": 45,
-              "delta": 0,
+              "candidate": 50,
+              "delta": 5,
               "previous": 45
             }
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "5c353d8485053ade47056dc7e38b4c9c7901c8ef29c050d7cb036a77302cefd8",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {
               "Some(319)/Some(ActionResult(44))": 1
             },
             "end_tick": 8064,
-            "game_sha256": "1a0a1f8013e269d6d4893d58582f8a0bb2becbf800d43f0b199fe7f1e0c2a70c",
+            "game_sha256": "47674e15bec3fa2367fbc4651e1f3b89c27a28a87c1c9d75ddd8868391baf57e",
             "rejections": {},
-            "replay_sha256": "429179874dbd918433d098323121173e6a1ab468acbeedfa05c3278c52b82ec3",
+            "replay_sha256": "11aa0076d74af1bde6e9b0e45aabc4304bd2f3894698d118a09f95b24ad81926",
             "result": "Limit",
             "rush_exit": null
           },
@@ -791,33 +1186,72 @@
         },
         {
           "candidate": {
-            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "b0cd09ed9acec64b527691efdfa982e5eb2ec7760ac5b5641e9e9c930fdf1b2b",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "6741f89acc6d1c75a3497f834ec1d60eff8dd6defeacff54c1dbf48a2b82beec",
+            "game_sha256": "d68d0490d20e211b45e468c79c22e77abff9523451eb2eb74472b7230f702dc7",
             "rejections": {},
-            "replay_sha256": "0e875a25785c14e6cece1fe1cca3b23b2caefb4251d04d57e5c8aba533eb05dd",
+            "replay_sha256": "bd6b2d54b1ba6db55430a58d9774712fbc1de65949fc37d6d36a99c9cbe4d81c",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 117.5, y: 28.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 136.0, y: 42.0 }, tags: [4351852545], queue: false }",
+                "code": 1,
+                "point": [
+                  136.0,
+                  42.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4351852545
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 117.5, y: 28.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 5756
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 35.67,
-              "delta": 0.0,
+              "candidate": 36.67,
+              "delta": 1.0,
               "previous": 35.67
             },
             "army_units": {
-              "candidate": 21,
-              "delta": 0,
+              "candidate": 18,
+              "delta": -3,
               "previous": 21
             },
             "charged_events_per_minute": {
-              "candidate": 20.0,
-              "delta": 0.0,
+              "candidate": 21.17,
+              "delta": 1.17,
               "previous": 20.0
             },
             "enemy_worker_losses": {
@@ -826,8 +1260,8 @@
               "previous": 1
             },
             "estimated_trade": {
-              "candidate": -350,
-              "delta": 0,
+              "candidate": -500,
+              "delta": -150,
               "previous": -350
             },
             "first_army_tick": {
@@ -836,8 +1270,8 @@
               "previous": 2428
             },
             "minerals_collected": {
-              "candidate": 6810.0,
-              "delta": 0.0,
+              "candidate": 6925.0,
+              "delta": 115.0,
               "previous": 6810.0
             },
             "own_worker_losses": {
@@ -846,35 +1280,35 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 128.0,
-              "delta": 0.0,
+              "candidate": 132.0,
+              "delta": 4.0,
               "previous": 128.0
             },
             "supply": {
-              "candidate": 85,
-              "delta": 0,
+              "candidate": 81,
+              "delta": -4,
               "previous": 85
             },
             "vespene_collected": {
-              "candidate": 680.0,
-              "delta": 0.0,
+              "candidate": 660.0,
+              "delta": -20.0,
               "previous": 680.0
             },
             "workers": {
-              "candidate": 47,
-              "delta": 0,
+              "candidate": 50,
+              "delta": 3,
               "previous": 47
             }
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "5c353d8485053ade47056dc7e38b4c9c7901c8ef29c050d7cb036a77302cefd8",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "84b5a0f3209aa214104ec5524fcd8d61b26f520efa74b9f679e9e3b34a7636e7",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "454e8b03a47bfbc5c47bdff2072d488c0b07fb0b643d061493ed59a94bba2ad8",
+            "game_sha256": "69f8cf43865408e037bfccfdd54aa69272226160a9e78086b9c6b61a2746f038",
             "rejections": {},
-            "replay_sha256": "369992341db6d1d407bc3d9bd2b23f0ec5f7a8277d58d6468f763128fc085886",
+            "replay_sha256": "59ed8a5c075ab1f43200fc135b4e85c393a28295477c5d6427ec58fa4bbe30af",
             "result": "Limit",
             "rush_exit": null
           },
@@ -887,49 +1321,88 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3a63e9cd7265cd78f4fae5a1ee70b7d498dc88f7acb85be14d16cfb5864dcc6f",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "b5c90639a9d03640f1ff5689d94a02846c5599211093ef8ad3f82ff38f6b7fe0",
+            "game_sha256": "f0b3ecee7b7345aedd523117eae755266dcd87aea64326d6a38b6b0c64751629",
             "rejections": {},
-            "replay_sha256": "4c2166819ad720ece50a8e95646b8094c7bb42bcb14c0f1b127f4d6504fa6840",
+            "replay_sha256": "e496c4068ac74a26649946aad914b6782f19d76a4d94f61835161b767a36b0ea",
             "result": "Limit",
             "rush_exit": {
               "launched": {
                 "live_units": 10,
                 "ordered_units": 10,
-                "tick": 3656
+                "tick": 3460
               }
             }
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 42.0, y: 47.0 }, tags: [4349231105], queue: false }",
+                "code": 1,
+                "point": [
+                  42.0,
+                  47.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4349231105
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 2120
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 52.67,
-              "delta": 0.0,
+              "candidate": 52.83,
+              "delta": 0.16,
               "previous": 52.67
             },
             "army_units": {
-              "candidate": 21,
-              "delta": 0,
+              "candidate": 22,
+              "delta": 1,
               "previous": 21
             },
             "charged_events_per_minute": {
-              "candidate": 40.67,
-              "delta": 0.0,
+              "candidate": 41.0,
+              "delta": 0.33,
               "previous": 40.67
             },
             "enemy_worker_losses": {
-              "candidate": 27,
-              "delta": 0,
+              "candidate": 31,
+              "delta": 4,
               "previous": 27
             },
             "estimated_trade": {
-              "candidate": 950,
-              "delta": 0,
+              "candidate": 875,
+              "delta": -75,
               "previous": 950
             },
             "first_army_tick": {
@@ -938,8 +1411,8 @@
               "previous": 2276
             },
             "minerals_collected": {
-              "candidate": 4530.0,
-              "delta": 0.0,
+              "candidate": 4610.0,
+              "delta": 80.0,
               "previous": 4530.0
             },
             "own_worker_losses": {
@@ -948,35 +1421,35 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 200.0,
-              "delta": 0.0,
+              "candidate": 201.0,
+              "delta": 1.0,
               "previous": 200.0
             },
             "supply": {
-              "candidate": 47,
-              "delta": 0,
+              "candidate": 48,
+              "delta": 1,
               "previous": 47
             },
             "vespene_collected": {
-              "candidate": 464.0,
-              "delta": 0.0,
+              "candidate": 488.0,
+              "delta": 24.0,
               "previous": 464.0
             },
             "workers": {
-              "candidate": 18,
-              "delta": 0,
+              "candidate": 19,
+              "delta": 1,
               "previous": 18
             }
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "b4c15cdc43f1523d8509f6243b30f474a39c2c0da1d8172f31813ed0ebe76417",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "379dce9713f51e0c8b3860bc7bcf8d3f06837a2fef8125ad951426dbcd7d267b",
+            "game_sha256": "e965b75dc74a3f110758c844eed4aa8f1fa272ee17be0c889ae578ce6d7ca71a",
             "rejections": {},
-            "replay_sha256": "7589e4dd44ff6fde6653c920280f0fb06145fb98f5639d596ab390ca7dc8a5c7",
+            "replay_sha256": "784321bc523f360f3566702530b89f7af5ffd494a0206d19d59593fb32b4dd4c",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -991,50 +1464,89 @@
         },
         {
           "candidate": {
-            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3a63e9cd7265cd78f4fae5a1ee70b7d498dc88f7acb85be14d16cfb5864dcc6f",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
-            "end_tick": 8064,
-            "game_sha256": "2aab3a5a3829f6ea838f32368ddfc354b0606129e311b7c57046b4ca2c449241",
+            "end_tick": 8032,
+            "game_sha256": "dc70c63e45aab482d5f812399d6e7d6dda2315b2e5924e0c53163c1765361b72",
             "rejections": {},
-            "replay_sha256": "e6a2931b7cf266ca4408064738a82738861b3e75c7b3a34b5d90e5368bf3fdc0",
-            "result": "Limit",
+            "replay_sha256": "7d7a580af21b60e875a78d56a0df4ebdfdb1d593edf8a9cda085fa4eb4f1643f",
+            "result": "Victory",
             "rush_exit": {
               "launched": {
                 "live_units": 10,
                 "ordered_units": 10,
-                "tick": 3656
+                "tick": 3480
               }
             }
           },
-          "comparison_tick": 8064,
-          "first_changed_order": null,
+          "comparison_tick": 7616,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 124.5, y: 48.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 124.0, y: 53.0 }, tags: [4357095425], queue: false }",
+                "code": 1,
+                "point": [
+                  124.0,
+                  53.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4357095425
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 124.5, y: 48.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 2156
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 115.67,
-              "delta": 0.0,
+              "candidate": 115.29,
+              "delta": -0.38,
               "previous": 115.67
             },
             "army_units": {
-              "candidate": 38,
-              "delta": 0,
-              "previous": 38
+              "candidate": 36,
+              "delta": 1,
+              "previous": 35
             },
             "charged_events_per_minute": {
-              "candidate": 104.5,
-              "delta": 0.0,
+              "candidate": 103.41,
+              "delta": -1.09,
               "previous": 104.5
             },
             "enemy_worker_losses": {
-              "candidate": 23,
-              "delta": 0,
-              "previous": 23
+              "candidate": 15,
+              "delta": 3,
+              "previous": 12
             },
             "estimated_trade": {
-              "candidate": 4300,
+              "candidate": 3350,
               "delta": 0,
-              "previous": 4300
+              "previous": 3350
             },
             "first_army_tick": {
               "candidate": 2308,
@@ -1042,9 +1554,9 @@
               "previous": 2308
             },
             "minerals_collected": {
-              "candidate": 4435.0,
-              "delta": 0.0,
-              "previous": 4435.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "own_worker_losses": {
               "candidate": 0,
@@ -1052,19 +1564,19 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 453.0,
-              "delta": 0.0,
+              "candidate": 452.0,
+              "delta": -1.0,
               "previous": 453.0
             },
             "supply": {
-              "candidate": 60,
-              "delta": 0,
-              "previous": 60
+              "candidate": 59,
+              "delta": 2,
+              "previous": 57
             },
             "vespene_collected": {
-              "candidate": 468.0,
-              "delta": 0.0,
-              "previous": 468.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "workers": {
               "candidate": 18,
@@ -1074,13 +1586,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "b4c15cdc43f1523d8509f6243b30f474a39c2c0da1d8172f31813ed0ebe76417",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "10df4ba82e0721196497a18cd17d6ea82605a8edd3855085ab92f1a1015a49aa",
+            "game_sha256": "060d0cb7188286585ed363c417f896d960968f433d22de499a8950062dfbca65",
             "rejections": {},
-            "replay_sha256": "b30b2e9844adb8ced10671451e03f044005aec5b7ef433518eb640c1ffc35b8d",
+            "replay_sha256": "7ca5df54fbe0ae09efe15aee29a04f2c4368a95d971ef4aad23236be07daf730",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -1095,49 +1607,88 @@
         },
         {
           "candidate": {
-            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3a63e9cd7265cd78f4fae5a1ee70b7d498dc88f7acb85be14d16cfb5864dcc6f",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
-            "end_tick": 7828,
-            "game_sha256": "af4522444d0e7b2607e8910b5f70691789f05a5a31c3906d97a7c992e31dfbe0",
+            "end_tick": 7916,
+            "game_sha256": "7b9ea65b778509a6dcab05a75f946434334d92dac0e3703681e719f8e7733060",
             "rejections": {},
-            "replay_sha256": "fcda3a00486bc58e7e7f8942081d6e6b5549a0fd1700ed189cce7cee1527cf41",
+            "replay_sha256": "712b9f500453f14be97d16ed691f78cf424b555f74431893d36fb5fcc00810cb",
             "result": "Victory",
             "rush_exit": {
               "launched": {
                 "live_units": 10,
                 "ordered_units": 10,
-                "tick": 3612
+                "tick": 3468
               }
             }
           },
           "comparison_tick": 7616,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 137.0, y: 43.0 }, tags: [4351590401], queue: false }",
+                "code": 1,
+                "point": [
+                  137.0,
+                  43.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4351590401
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 2128
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 75.89,
-              "delta": 0.0,
+              "candidate": 80.48,
+              "delta": 4.59,
               "previous": 75.89
             },
             "army_units": {
-              "candidate": 33,
-              "delta": 0,
+              "candidate": 35,
+              "delta": 2,
               "previous": 33
             },
             "charged_events_per_minute": {
-              "candidate": 64.38,
-              "delta": 0.0,
+              "candidate": 68.25,
+              "delta": 3.87,
               "previous": 64.38
             },
             "enemy_worker_losses": {
-              "candidate": 19,
-              "delta": 0,
+              "candidate": 22,
+              "delta": 3,
               "previous": 19
             },
             "estimated_trade": {
-              "candidate": 3150,
-              "delta": 0,
+              "candidate": 3025,
+              "delta": -125,
               "previous": 3150
             },
             "first_army_tick": {
@@ -1156,13 +1707,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 293.0,
-              "delta": 0.0,
+              "candidate": 312.0,
+              "delta": 19.0,
               "previous": 293.0
             },
             "supply": {
-              "candidate": 56,
-              "delta": 0,
+              "candidate": 58,
+              "delta": 2,
               "previous": 56
             },
             "vespene_collected": {
@@ -1178,13 +1729,13 @@
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "b4c15cdc43f1523d8509f6243b30f474a39c2c0da1d8172f31813ed0ebe76417",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "88d4817065ca91d1fe54cbdf456d583856e3f4475694b8afd4cf0ddc93db0c38",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 7828,
-            "game_sha256": "7885eff9eac8121069060d6cab0d7b0d40ec8d8133c55c1e3c68d94b8c615450",
+            "game_sha256": "aeddbb78f91486f861205301a38fbd07e2c8ee3cb93e2554d9e83714103759be",
             "rejections": {},
-            "replay_sha256": "65d1beaf1bb6f25fc86c73ecfb2e0fc926a9b02a6f2a9982ee13a2c7bebe5e8c",
+            "replay_sha256": "3082a0f84439cbc6ae72fab7e980901e474fdf64a0ec0e451418a7292c695c16",
             "result": "Victory",
             "rush_exit": {
               "launched": {
@@ -1203,23 +1754,62 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3343c6a5ab1176c8f7d17cdefa88ffc306dfa620b554ca70a5076873f11e7b64",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "90362c423bd17505f8ebf3765712190afa556d615d0abba1d92ab4bc03a0a3c0",
+            "game_sha256": "bb91fba267abe98cbd1b56027cbd669a4144fcf5a4ecb8444e2892500a9ba069",
             "rejections": {},
-            "replay_sha256": "e9c2d3e8197bd21b92d6bbfd58de0d5750aa883ebfc54cedd7dcc70302042b6b",
+            "replay_sha256": "8087f957a462f8950a07291a2168b62a9bc7e742a5a8a6494151d2a02c6eeb9d",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 40.5, y: 69.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 46.0, y: 48.0 }, tags: [4352114689], queue: false }",
+                "code": 1,
+                "point": [
+                  46.0,
+                  48.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4352114689
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 40.5, y: 69.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 7516
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 18.83,
-              "delta": 0.0,
+              "candidate": 19.0,
+              "delta": 0.17,
               "previous": 18.83
             },
             "army_units": {
@@ -1248,8 +1838,8 @@
               "previous": 2512
             },
             "minerals_collected": {
-              "candidate": 6880.0,
-              "delta": 0.0,
+              "candidate": 6870.0,
+              "delta": -10.0,
               "previous": 6880.0
             },
             "own_worker_losses": {
@@ -1258,8 +1848,8 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 67.0,
-              "delta": 0.0,
+              "candidate": 68.0,
+              "delta": 1.0,
               "previous": 67.0
             },
             "supply": {
@@ -1280,13 +1870,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "35cc215d8a6d57c23dac805b3ff2f2396c104f36ca3fc1525f4a4dac56ebed9b",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "b2191398fe5f2b36fc30beff35204c932d9cd4acf403eca4a54fdf1cd2ac9680",
+            "game_sha256": "dc30f87e251c6e49ba2645acc7cd0ff80ca7600b93f28fff6651d613721ea211",
             "rejections": {},
-            "replay_sha256": "ba74a306b75289aec603b83b3bbf612b3b9e5421d093f3c29a791607efb6ddaf",
+            "replay_sha256": "e7dd447b1f974430f1c791d29d66739c9596ac7f74dff28e20b8043a267583c1",
             "result": "Limit",
             "rush_exit": null
           },
@@ -1295,33 +1885,79 @@
         },
         {
           "candidate": {
-            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3343c6a5ab1176c8f7d17cdefa88ffc306dfa620b554ca70a5076873f11e7b64",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "43d7c59e3f9534d2bcd164dc382e17867619725aeb1658b952838ac59e3cec12",
+            "game_sha256": "d534e024ea0c2855860b423e86d923ff4e27ebced18cc92d50a9cde79d89de28",
             "rejections": {},
-            "replay_sha256": "0187ed99f74e12dabbe6408eeab5c41098622ea90094f1a777aa82956c5a8ad0",
+            "replay_sha256": "c20caa1c33ffebfeae83626b659de6655fc412e74ea1a003b1d7920999089202",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 90.5, y: 132.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1344,
+                "action": "UnitCommand { ability: 1344, target: None, tags: [4368367618], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4368367618
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 90.5, y: 132.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1351,
+                "action": "UnitCommand { ability: 1351, target: None, tags: [4368367618], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4368367618
+                ],
+                "target": null
+              }
+            ],
+            "tick": 6052
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 39.0,
-              "delta": 0.0,
+              "candidate": 34.33,
+              "delta": -4.67,
               "previous": 39.0
             },
             "army_units": {
-              "candidate": 20,
-              "delta": 0,
+              "candidate": 18,
+              "delta": -2,
               "previous": 20
             },
             "charged_events_per_minute": {
-              "candidate": 24.0,
-              "delta": 0.0,
+              "candidate": 19.33,
+              "delta": -4.67,
               "previous": 24.0
             },
             "enemy_worker_losses": {
@@ -1330,8 +1966,8 @@
               "previous": 0
             },
             "estimated_trade": {
-              "candidate": -200,
-              "delta": 0,
+              "candidate": -375,
+              "delta": -175,
               "previous": -200
             },
             "first_army_tick": {
@@ -1340,8 +1976,8 @@
               "previous": 2272
             },
             "minerals_collected": {
-              "candidate": 7090.0,
-              "delta": 0.0,
+              "candidate": 7105.0,
+              "delta": 15.0,
               "previous": 7090.0
             },
             "own_worker_losses": {
@@ -1350,13 +1986,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 141.0,
-              "delta": 0.0,
+              "candidate": 123.0,
+              "delta": -18.0,
               "previous": 141.0
             },
             "supply": {
-              "candidate": 90,
-              "delta": 0,
+              "candidate": 87,
+              "delta": -3,
               "previous": 90
             },
             "vespene_collected": {
@@ -1372,13 +2008,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "35cc215d8a6d57c23dac805b3ff2f2396c104f36ca3fc1525f4a4dac56ebed9b",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "27892b33840d69ee6685bb3a171604cc033f249251b2487bb89ae8c61c88de7c",
+            "game_sha256": "29069acde5c78800c45b68163c3924271d149bf8ee1dcae8e4907d6aa59a8185",
             "rejections": {},
-            "replay_sha256": "1a6e6115c2dde993f81e26e8874d80f0f969cb3f1d6fa62a26aad2c65882e89b",
+            "replay_sha256": "515d6769d27703e0ed9e89b61c4efd94c2a90a3f9aa40823557c08c183d724cb",
             "result": "Limit",
             "rush_exit": null
           },
@@ -1387,33 +2023,72 @@
         },
         {
           "candidate": {
-            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "3343c6a5ab1176c8f7d17cdefa88ffc306dfa620b554ca70a5076873f11e7b64",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "6f7d0c9b2091506e14adeb4e7a319d70d37f1486a74c93326082a8189300f696",
+            "game_sha256": "06cccc90ea8d8f83fb7f3813194061e70f97cb30fb981a47d405d5d8fb8b66a7",
             "rejections": {},
-            "replay_sha256": "0a85bd8449103678015ee74cae554852b88f74f6d6a94e5e06c557fd7b3e6d97",
+            "replay_sha256": "dd934d600f7f5bf790b4c2fc0150ef3a9c278ac894760d0f5a4894a30254b875",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 86.5, y: 27.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 136.0, y: 42.0 }, tags: [4361027585], queue: false }",
+                "code": 1,
+                "point": [
+                  136.0,
+                  42.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4361027585
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 86.5, y: 27.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 5760
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 31.33,
-              "delta": 0.0,
+              "candidate": 33.83,
+              "delta": 2.5,
               "previous": 31.33
             },
             "army_units": {
-              "candidate": 21,
-              "delta": 0,
+              "candidate": 22,
+              "delta": 1,
               "previous": 21
             },
             "charged_events_per_minute": {
-              "candidate": 16.0,
-              "delta": 0.0,
+              "candidate": 18.33,
+              "delta": 2.33,
               "previous": 16.0
             },
             "enemy_worker_losses": {
@@ -1422,8 +2097,8 @@
               "previous": 1
             },
             "estimated_trade": {
-              "candidate": -450,
-              "delta": 0,
+              "candidate": -400,
+              "delta": 50,
               "previous": -450
             },
             "first_army_tick": {
@@ -1432,8 +2107,8 @@
               "previous": 2400
             },
             "minerals_collected": {
-              "candidate": 6785.0,
-              "delta": 0.0,
+              "candidate": 6940.0,
+              "delta": 155.0,
               "previous": 6785.0
             },
             "own_worker_losses": {
@@ -1442,35 +2117,35 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 111.0,
-              "delta": 0.0,
+              "candidate": 121.0,
+              "delta": 10.0,
               "previous": 111.0
             },
             "supply": {
-              "candidate": 83,
-              "delta": 0,
+              "candidate": 85,
+              "delta": 2,
               "previous": 83
             },
             "vespene_collected": {
-              "candidate": 684.0,
-              "delta": 0.0,
+              "candidate": 664.0,
+              "delta": -20.0,
               "previous": 684.0
             },
             "workers": {
-              "candidate": 45,
-              "delta": 0,
+              "candidate": 49,
+              "delta": 4,
               "previous": 45
             }
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "35cc215d8a6d57c23dac805b3ff2f2396c104f36ca3fc1525f4a4dac56ebed9b",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "26ce0ef4c4b1116ba0e53b93100e98d6c22d193748ae46a0b9a0cea91583e657",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "2e55ddaada107eff6f49ece188e3ca91b1e9060f5abd4c6858be729cc8869ef9",
+            "game_sha256": "9e2dff35789547a6bf39b4d71fbb8cc8502c0cc2f90a1451ec693683d019e028",
             "rejections": {},
-            "replay_sha256": "a0e0e55fe4a098da5a5e3144350509c5dec5922a197a2bc4f9aae78ec423e4a6",
+            "replay_sha256": "f134c588b9901c0e7cd7e39ddb71f352d5751d4c1c2e00e3540bde60c5a8e956",
             "result": "Limit",
             "rush_exit": null
           },
@@ -1483,14 +2158,14 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "94164f553fc8634a664c94cfbb1c9eade6b8dd1fe6bfec243e61451377ad87b0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
-            "end_tick": 8064,
-            "game_sha256": "94884b73144ee3889991bc8c18b77120e776558518d99ffa310eb29672f065cd",
+            "end_tick": 7740,
+            "game_sha256": "f83cfe0311c63b54dccbb63856a8a073721d3082dd89ddd9577b4c13b507ae17",
             "rejections": {},
-            "replay_sha256": "0ac53543d7473f20a63e8826fc829ff2d6bf811c5df29314f80fa789d3ea8eef",
-            "result": "Limit",
+            "replay_sha256": "fc259329a61ea2af2e9e463db8e2bc01116e2543d56e4ceea52b671807e50df6",
+            "result": "Victory",
             "rush_exit": {
               "launched": {
                 "live_units": 6,
@@ -1499,33 +2174,72 @@
               }
             }
           },
-          "comparison_tick": 8064,
-          "first_changed_order": null,
+          "comparison_tick": 7616,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 881,
+                "action": "UnitCommand { ability: 881, target: Point { x: 42.0, y: 47.0 }, tags: [4349231105], queue: false }",
+                "code": 1,
+                "point": [
+                  42.0,
+                  47.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4349231105
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 42.5, y: 40.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 3492
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 34.67,
-              "delta": 0.0,
+              "candidate": 32.12,
+              "delta": -2.55,
               "previous": 34.67
             },
             "army_units": {
-              "candidate": 21,
+              "candidate": 18,
               "delta": 0,
-              "previous": 21
+              "previous": 18
             },
             "charged_events_per_minute": {
-              "candidate": 27.33,
-              "delta": 0.0,
+              "candidate": 24.66,
+              "delta": -2.67,
               "previous": 27.33
             },
             "enemy_worker_losses": {
-              "candidate": 28,
-              "delta": 0,
+              "candidate": 27,
+              "delta": -1,
               "previous": 28
             },
             "estimated_trade": {
-              "candidate": 3700,
-              "delta": 0,
+              "candidate": 3675,
+              "delta": -25,
               "previous": 3700
             },
             "first_army_tick": {
@@ -1534,9 +2248,9 @@
               "previous": 2416
             },
             "minerals_collected": {
-              "candidate": 4910.0,
-              "delta": 0.0,
-              "previous": 4910.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "own_worker_losses": {
               "candidate": 0,
@@ -1544,19 +2258,19 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 132.0,
-              "delta": 0.0,
+              "candidate": 123.0,
+              "delta": -9.0,
               "previous": 132.0
             },
             "supply": {
-              "candidate": 63,
+              "candidate": 61,
               "delta": 0,
-              "previous": 63
+              "previous": 61
             },
             "vespene_collected": {
-              "candidate": 488.0,
-              "delta": 0.0,
-              "previous": 488.0
+              "candidate": null,
+              "delta": null,
+              "previous": null
             },
             "workers": {
               "candidate": 18,
@@ -1566,13 +2280,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "0f2c7f0b2134a26f1f8ade5a7c6d515de37b0b56e19bbaa945e0e5ce70ddb47d",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "dc0d1eff966392ed5c7b479d4dbff1c2d61d7143a8e68d7660bfd4d448e9e544",
+            "game_sha256": "5a98a03300c185b82d13fa6b1cd55bc259444169a8bbdb4474ea0cccf7f1c511",
             "rejections": {},
-            "replay_sha256": "d27455d3113470509351a40b15d399d7532a18e079dc57a794ce3009285e4f18",
+            "replay_sha256": "decf8174bb537050e488ef4e03bc88e4008724ada00fff3dba99b972de462f85",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -1587,13 +2301,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "94164f553fc8634a664c94cfbb1c9eade6b8dd1fe6bfec243e61451377ad87b0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "4871d74bb91a749e831e1622d508e39a92263993bdf1ea40429999e6febc4bb7",
+            "game_sha256": "d3ff4d2ee150660b6f7e15480de38d96cd79c700d5c02f081a6f1849094ed924",
             "rejections": {},
-            "replay_sha256": "ebced5c77930412f7c5d51468a518aa20dda2c6f469ea571b133a5e43ce5e7af",
+            "replay_sha256": "b60762bd6b704ceb0216fb07daebe6e063811357db4fabc50c743e0204cd4c88",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -1670,13 +2384,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "0f2c7f0b2134a26f1f8ade5a7c6d515de37b0b56e19bbaa945e0e5ce70ddb47d",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "6f373d2f7f9e73e241a86c0ed89ff807641a329b815657c85ccf45865a5dc052",
+            "game_sha256": "895fd593de1df8c3cbce51f9cc19af704f273ed9cf491ded889107dbfa3ab6f8",
             "rejections": {},
-            "replay_sha256": "e6b10169c7ac12bdb82ca218af023bc483c6224a91763bae2ec314427aef5439",
+            "replay_sha256": "386102ec7c0e7da179b557293bcf659f94cd02f50a6e1740030168b8023b9acc",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -1691,49 +2405,88 @@
         },
         {
           "candidate": {
-            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "94164f553fc8634a664c94cfbb1c9eade6b8dd1fe6bfec243e61451377ad87b0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "b2230ea1507cc1cc24a8dc7df2c3e2a66a5ca285a4bc8f5d9ea48c55aa4065d0",
+            "game_sha256": "40ac8997c57a9d75253e636a98d976b6d1a07b37226678cc59eb281554ed0f00",
             "rejections": {},
-            "replay_sha256": "7207f6bde5b0f3139179d816ad59345a4b455a3fd9d21c34d95164fe2b959a89",
+            "replay_sha256": "973b2f50b405da259780d0ae07dba9ae6716562bdf82f04ef6d7aacc020b1b28",
             "result": "Limit",
             "rush_exit": {
               "launched": {
                 "live_units": 10,
                 "ordered_units": 10,
-                "tick": 3708
+                "tick": 3472
               }
             }
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 319,
+                "action": "UnitCommand { ability: 319, target: Point { x: 135.0, y: 38.0 }, tags: [4351590401], queue: false }",
+                "code": 1,
+                "point": [
+                  135.0,
+                  38.0
+                ],
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4351590401
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 141.5, y: 38.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              }
+            ],
+            "tick": 2128
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 66.5,
-              "delta": 0.0,
+              "candidate": 62.83,
+              "delta": -3.67,
               "previous": 66.5
             },
             "army_units": {
-              "candidate": 16,
-              "delta": 0,
+              "candidate": 29,
+              "delta": 13,
               "previous": 16
             },
             "charged_events_per_minute": {
-              "candidate": 54.5,
-              "delta": 0.0,
+              "candidate": 50.5,
+              "delta": -4.0,
               "previous": 54.5
             },
             "enemy_worker_losses": {
-              "candidate": 29,
-              "delta": 0,
+              "candidate": 22,
+              "delta": -7,
               "previous": 29
             },
             "estimated_trade": {
-              "candidate": 850,
-              "delta": 0,
+              "candidate": 1600,
+              "delta": 750,
               "previous": 850
             },
             "first_army_tick": {
@@ -1742,8 +2495,8 @@
               "previous": 2300
             },
             "minerals_collected": {
-              "candidate": 4490.0,
-              "delta": 0.0,
+              "candidate": 4520.0,
+              "delta": 30.0,
               "previous": 4490.0
             },
             "own_worker_losses": {
@@ -1752,18 +2505,18 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 256.0,
-              "delta": 0.0,
+              "candidate": 240.0,
+              "delta": -16.0,
               "previous": 256.0
             },
             "supply": {
-              "candidate": 42,
-              "delta": 0,
+              "candidate": 51,
+              "delta": 9,
               "previous": 42
             },
             "vespene_collected": {
-              "candidate": 460.0,
-              "delta": 0.0,
+              "candidate": 352.0,
+              "delta": -108.0,
               "previous": 460.0
             },
             "workers": {
@@ -1774,13 +2527,13 @@
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "0f2c7f0b2134a26f1f8ade5a7c6d515de37b0b56e19bbaa945e0e5ce70ddb47d",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "33b2af57115c1d5fcf0eac1a77e9b5975c4f2a59e968ca0018c01b29d3dc3ebe",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "39fb9cab8f34e3affb889aee86d6ad08c1a3c206b79db8b50cef6d18b5718de1",
+            "game_sha256": "af3399758e480a193cbc213c947788606560315208338705b8d552d34c1d2259",
             "rejections": {},
-            "replay_sha256": "228990a4bbda06d1fcd6d8e82ddc9374dcf77f56a268d13e059762f9c0ffbd01",
+            "replay_sha256": "2938b02fe8c9bab9d82664ab979fcea192b4b4d9adf0ee9e74512b89a803f118",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -1799,43 +2552,111 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "80198def14c742ae18b81d0740d704a296b1ca6f0c6c7c604615cfe63802bdf0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "50312002863ee6c331883f4b837e59ca551ec55514f88e992967a20c56275e9f",
+            "game_sha256": "5dbcf3e4a5da7effb1680afa5f77c1a534716e042ff767a3770f28cb1a710585",
             "rejections": {},
-            "replay_sha256": "71a6be672ee3d601e85aff5e6771b5ec327392f03fe5a7c340000d2e2dac0718",
+            "replay_sha256": "f9d69faf7350d8cf61cd7301d097274d2e264df217eae0961c17f83d51fc07d2",
             "result": "Limit",
             "rush_exit": null
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 68.83838, y: 83.20215, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Unit(4360241155), tags: [4368367618], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4368367618
+                ],
+                "target": 4360241155
+              },
+              {
+                "ability": 1344,
+                "action": "UnitCommand { ability: 1344, target: None, tags: [4365221906], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4365221906
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 68.83838, y: 83.20215, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 23,
+                "action": "UnitCommand { ability: 23, target: Unit(4360241155), tags: [4368367618], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 2,
+                "tags": [
+                  4368367618
+                ],
+                "target": 4360241155
+              },
+              {
+                "ability": 1342,
+                "action": "UnitCommand { ability: 1342, target: None, tags: [4365221906], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4365221906
+                ],
+                "target": null
+              }
+            ],
+            "tick": 7064
+          },
           "map": "LeyLinesAIE_v3.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 42.83,
-              "delta": 0.0,
+              "candidate": 40.83,
+              "delta": -2.0,
               "previous": 42.83
             },
             "army_units": {
-              "candidate": 14,
-              "delta": 0,
+              "candidate": 12,
+              "delta": -2,
               "previous": 14
             },
             "charged_events_per_minute": {
-              "candidate": 31.0,
-              "delta": 0.0,
+              "candidate": 29.0,
+              "delta": -2.0,
               "previous": 31.0
             },
             "enemy_worker_losses": {
-              "candidate": 24,
-              "delta": 0,
+              "candidate": 25,
+              "delta": 1,
               "previous": 24
             },
             "estimated_trade": {
-              "candidate": 875,
-              "delta": 0,
+              "candidate": 725,
+              "delta": -150,
               "previous": 875
             },
             "first_army_tick": {
@@ -1844,8 +2665,8 @@
               "previous": 2228
             },
             "minerals_collected": {
-              "candidate": 6140.0,
-              "delta": 0.0,
+              "candidate": 6125.0,
+              "delta": -15.0,
               "previous": 6140.0
             },
             "own_worker_losses": {
@@ -1854,13 +2675,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 160.0,
-              "delta": 0.0,
+              "candidate": 152.0,
+              "delta": -8.0,
               "previous": 160.0
             },
             "supply": {
-              "candidate": 68,
-              "delta": 0,
+              "candidate": 62,
+              "delta": -6,
               "previous": 68
             },
             "vespene_collected": {
@@ -1876,13 +2697,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "cded95b8361f4472d1312f9fc892fed54082469852673b127827462672da05a3",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "f31ed068ba97be9ef6d96f197a45079c7f39b4992fa76760246088b7c40fa06b",
+            "game_sha256": "007da7d4edc94f3d8664de62d1e6c8aade4b7f1b3f6b3a77b6950aa8f3144e4b",
             "rejections": {},
-            "replay_sha256": "67f4dcca647e4e1c709ebe49cbe478d208bdbe5119bb15207a9611d6820410ac",
+            "replay_sha256": "12eb035412aaf3507c3fb54e06b6c08fdbb6a0d7e5a3ca57277cf4febaedabb9",
             "result": "Limit",
             "rush_exit": null
           },
@@ -1891,105 +2712,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "80198def14c742ae18b81d0740d704a296b1ca6f0c6c7c604615cfe63802bdf0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "8f8d642be4e5c6df14aab86ebf29cc9e88c9e4455a24d504d9701e722628638e",
+            "game_sha256": "a846d9c3d36b3f99b053c7d34b84ac0d237e9351030f6c583a8b592d32eea934",
             "rejections": {},
-            "replay_sha256": "6cba81ae9b37057af4b9b5b213c97f10452175465e69b0f69ca9965d72956d8a",
-            "result": "Limit",
-            "rush_exit": null
-          },
-          "comparison_tick": 8064,
-          "first_changed_order": null,
-          "map": "TorchesAIE_v4.SC2Map",
-          "metrics": {
-            "accepted_unit_orders_per_minute": {
-              "candidate": 34.5,
-              "delta": 0.0,
-              "previous": 34.5
-            },
-            "army_units": {
-              "candidate": 21,
-              "delta": 0,
-              "previous": 21
-            },
-            "charged_events_per_minute": {
-              "candidate": 20.0,
-              "delta": 0.0,
-              "previous": 20.0
-            },
-            "enemy_worker_losses": {
-              "candidate": 1,
-              "delta": 0,
-              "previous": 1
-            },
-            "estimated_trade": {
-              "candidate": 50,
-              "delta": 0,
-              "previous": 50
-            },
-            "first_army_tick": {
-              "candidate": 2236,
-              "delta": 0,
-              "previous": 2236
-            },
-            "minerals_collected": {
-              "candidate": 6945.0,
-              "delta": 0.0,
-              "previous": 6945.0
-            },
-            "own_worker_losses": {
-              "candidate": 0,
-              "delta": 0,
-              "previous": 0
-            },
-            "replay_apm": {
-              "candidate": 124.0,
-              "delta": 0.0,
-              "previous": 124.0
-            },
-            "supply": {
-              "candidate": 84,
-              "delta": 0,
-              "previous": 84
-            },
-            "vespene_collected": {
-              "candidate": 684.0,
-              "delta": 0.0,
-              "previous": 684.0
-            },
-            "workers": {
-              "candidate": 44,
-              "delta": 0,
-              "previous": 44
-            }
-          },
-          "opponent": "Zerg",
-          "previous": {
-            "archive_sha256": "cded95b8361f4472d1312f9fc892fed54082469852673b127827462672da05a3",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
-            "delayed_errors": {},
-            "end_tick": 8064,
-            "game_sha256": "5cca3b4089bf842960cf560baa391df12b7ff1ab16c96d6989cd21a2d6484fbb",
-            "rejections": {},
-            "replay_sha256": "2fc9de44b60cd2c765728c7532d7a7e9b2754b72a1c318d292aa6fdb3712a0c6",
-            "result": "Limit",
-            "rush_exit": null
-          },
-          "race": "Zerg",
-          "seed": 5233450
-        },
-        {
-          "candidate": {
-            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
-            "delayed_errors": {},
-            "end_tick": 8064,
-            "game_sha256": "eec9b49baf0a93e8a21ded22dae7885b08e3eb7ff196f43f24b16dd366c83894",
-            "rejections": {},
-            "replay_sha256": "26c8952c7b2f8b6ad2ec4a0d38b3a2f036bbfd9c8335fdde4a7d8c2a08a6cd07",
+            "replay_sha256": "6bca64a1f334661dc4fcd52b8e778954c8b14f9ba9f637ee5f0c9c5419d5cf4d",
             "result": "Limit",
             "rush_exit": null
           },
@@ -1998,7 +2727,7 @@
             "after": [
               {
                 "ability": null,
-                "action": "CameraMove { x: 86.5, y: 27.5, z: 0.0 }",
+                "action": "CameraMove { x: 114.12964, y: 152.34375, z: 0.0 }",
                 "code": 1,
                 "queue": false,
                 "source": null,
@@ -2007,12 +2736,12 @@
               },
               {
                 "ability": 1344,
-                "action": "UnitCommand { ability: 1344, target: None, tags: [4376494084], queue: false }",
+                "action": "UnitCommand { ability: 1344, target: None, tags: [4382523394], queue: false }",
                 "code": 1,
                 "queue": false,
                 "source": 1,
                 "tags": [
-                  4376494084
+                  4382523394
                 ],
                 "target": null
               }
@@ -2020,22 +2749,125 @@
             "before": [
               {
                 "ability": null,
-                "action": "CameraMove { x: 86.5, y: 27.5, z: 0.0 }",
+                "action": "CameraMove { x: 114.12964, y: 152.34375, z: 0.0 }",
                 "code": 1,
                 "queue": false,
                 "source": null,
                 "tags": [],
                 "target": null
+              },
+              {
+                "ability": 1351,
+                "action": "UnitCommand { ability: 1351, target: None, tags: [4382523394], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4382523394
+                ],
+                "target": null
               }
             ],
-            "tick": 7052
+            "tick": 6224
           },
+          "map": "TorchesAIE_v4.SC2Map",
+          "metrics": {
+            "accepted_unit_orders_per_minute": {
+              "candidate": 37.0,
+              "delta": 2.5,
+              "previous": 34.5
+            },
+            "army_units": {
+              "candidate": 18,
+              "delta": -3,
+              "previous": 21
+            },
+            "charged_events_per_minute": {
+              "candidate": 22.5,
+              "delta": 2.5,
+              "previous": 20.0
+            },
+            "enemy_worker_losses": {
+              "candidate": 1,
+              "delta": 0,
+              "previous": 1
+            },
+            "estimated_trade": {
+              "candidate": -350,
+              "delta": -400,
+              "previous": 50
+            },
+            "first_army_tick": {
+              "candidate": 2236,
+              "delta": 0,
+              "previous": 2236
+            },
+            "minerals_collected": {
+              "candidate": 6950.0,
+              "delta": 5.0,
+              "previous": 6945.0
+            },
+            "own_worker_losses": {
+              "candidate": 0,
+              "delta": 0,
+              "previous": 0
+            },
+            "replay_apm": {
+              "candidate": 134.0,
+              "delta": 10.0,
+              "previous": 124.0
+            },
+            "supply": {
+              "candidate": 77,
+              "delta": -7,
+              "previous": 84
+            },
+            "vespene_collected": {
+              "candidate": 684.0,
+              "delta": 0.0,
+              "previous": 684.0
+            },
+            "workers": {
+              "candidate": 43,
+              "delta": -1,
+              "previous": 44
+            }
+          },
+          "opponent": "Zerg",
+          "previous": {
+            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "delayed_errors": {},
+            "end_tick": 8064,
+            "game_sha256": "b29b6dff3cefd09bfd00a2f97e70e79b38d6cb2bd195df9e6fdaceae27e760c5",
+            "rejections": {},
+            "replay_sha256": "c5515b463cc21968e579e60e266e4921a8eaaf35109048e097ad86704d1aa36a",
+            "result": "Limit",
+            "rush_exit": null
+          },
+          "race": "Zerg",
+          "seed": 5233450
+        },
+        {
+          "candidate": {
+            "archive_sha256": "80198def14c742ae18b81d0740d704a296b1ca6f0c6c7c604615cfe63802bdf0",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
+            "delayed_errors": {},
+            "end_tick": 8064,
+            "game_sha256": "fbc79e3b3c083ccdc4c411d305e0a5787d05210a5a49268c4766ecb1a906c34d",
+            "rejections": {},
+            "replay_sha256": "dcb79234a2b52db2349e00b94a939b48a5b69404d2edeed840ad992fbb8cf00b",
+            "result": "Limit",
+            "rush_exit": null
+          },
+          "comparison_tick": 8064,
+          "first_changed_order": null,
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
               "candidate": 49.17,
-              "delta": 2.0,
-              "previous": 47.17
+              "delta": 0.0,
+              "previous": 49.17
             },
             "army_units": {
               "candidate": 17,
@@ -2044,8 +2876,8 @@
             },
             "charged_events_per_minute": {
               "candidate": 34.5,
-              "delta": 2.0,
-              "previous": 32.5
+              "delta": 0.0,
+              "previous": 34.5
             },
             "enemy_worker_losses": {
               "candidate": 0,
@@ -2064,8 +2896,8 @@
             },
             "minerals_collected": {
               "candidate": 6880.0,
-              "delta": -40.0,
-              "previous": 6920.0
+              "delta": 0.0,
+              "previous": 6880.0
             },
             "own_worker_losses": {
               "candidate": 0,
@@ -2074,8 +2906,8 @@
             },
             "replay_apm": {
               "candidate": 183.0,
-              "delta": 9.0,
-              "previous": 174.0
+              "delta": 0.0,
+              "previous": 183.0
             },
             "supply": {
               "candidate": 89,
@@ -2095,13 +2927,13 @@
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "cded95b8361f4472d1312f9fc892fed54082469852673b127827462672da05a3",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "2e8b044509f259ebc0e92cee5e70d1d2c78a8bad0151d8c9bdc26ac54d04fa0a",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "1205ad202a1966a257e16a1337a192e8f3ef586e80f8c61ff0489a9e09be7efe",
+            "game_sha256": "3d0f3a8ff6a483e83a5c2fbdeaf41e87a35c5469c013a1d2aab6d0a48a9345b4",
             "rejections": {},
-            "replay_sha256": "2c6f41508d7f06c8235bd3ce6e82e553473f7d1b71e37174038138a2e4ee9028",
+            "replay_sha256": "fb526a6c05af7da87a2f89db6fc120c2680b63d814d14352efbfe0a91180171d",
             "result": "Limit",
             "rush_exit": null
           },
@@ -2114,13 +2946,13 @@
       "pairs": [
         {
           "candidate": {
-            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "f7b34c91b244bb559759a155407282631e031797a3131ec6a0419f0f4adb6808",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "15dbcca8b65c565717a56ff322cac0e0c159cdb6da217d572c65cfe9100ce098",
+            "game_sha256": "35b885522f724d932d86eb2c55029a0a523c78cd5adef6956cfc68f8bf70511b",
             "rejections": {},
-            "replay_sha256": "39eada60b3538db0e2843340fbda936149c79966d9a01619a6ddafcc52b3fb71",
+            "replay_sha256": "ce59bd57212af5c1cacadbbac8104637d8a5c527992c8ad256cded4e961627b6",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2197,13 +3029,13 @@
           },
           "opponent": "Terran",
           "previous": {
-            "archive_sha256": "8652c9c99a78012f33c678bcba82808b557f1250a7fa86dcd3c794ab407fcaba",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "40aaa50c394cdd77e03721556c6c0ca095eb4eaeb59a882f687656c42cbc05d3",
+            "game_sha256": "1765f65b67cc66256915adc1506e083985dde5f32898182323235b3255aee133",
             "rejections": {},
-            "replay_sha256": "0d64d1fbf26ddfee9bd5e89c5dcd7c013053a5b609590678470759671cd6440f",
+            "replay_sha256": "eaf49c6045ed9f7f9586e62d87b3af2a0acb786279c0789e6c4feef0bd158c39",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2218,13 +3050,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "f7b34c91b244bb559759a155407282631e031797a3131ec6a0419f0f4adb6808",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "4747ed2ffc517325558c312a150991cc1e62777963d963ffce6db8add7e0ee13",
+            "game_sha256": "69ab4d960d5f1967c508c0e36eb0440ac41808ef34ecc0cf67cc5d8cd98727e5",
             "rejections": {},
-            "replay_sha256": "e3bbb04f23d062d9a345040a39b98ed16253686963ca41218b044fee15720b92",
+            "replay_sha256": "8b096970f5e652647a53716db3d748e62e608e4dee65cc9a62776362587f9d93",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2235,12 +3067,58 @@
             }
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 95.5, y: 50.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1344,
+                "action": "UnitCommand { ability: 1344, target: None, tags: [4384620546], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4384620546
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 95.5, y: 50.5, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1351,
+                "action": "UnitCommand { ability: 1351, target: None, tags: [4384620546], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4384620546
+                ],
+                "target": null
+              }
+            ],
+            "tick": 7656
+          },
           "map": "TorchesAIE_v4.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 29.67,
-              "delta": 0.0,
+              "candidate": 30.0,
+              "delta": 0.33,
               "previous": 29.67
             },
             "army_units": {
@@ -2279,13 +3157,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 109.0,
-              "delta": 0.0,
+              "candidate": 110.0,
+              "delta": 1.0,
               "previous": 109.0
             },
             "supply": {
-              "candidate": 52,
-              "delta": 0,
+              "candidate": 54,
+              "delta": 2,
               "previous": 52
             },
             "vespene_collected": {
@@ -2301,13 +3179,13 @@
           },
           "opponent": "Zerg",
           "previous": {
-            "archive_sha256": "8652c9c99a78012f33c678bcba82808b557f1250a7fa86dcd3c794ab407fcaba",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "5561cbf3ef42e6bfd404e5e0cb8be65b23423b6210dbd0c8c50c8cbbbf021df3",
+            "game_sha256": "8c657c8b9e38022a12a56c334edfd41fc7a63771521dc0dd1c75143267b728e8",
             "rejections": {},
-            "replay_sha256": "6e2bb6a4f87a4f55ca57205eed940c8e85f544a274d68b74d8d933941f2d73e5",
+            "replay_sha256": "cfdad0585bf18770ea5a065c10f5a7f1c8b4aac0eaeb8022ca7cb40728759488",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2322,13 +3200,13 @@
         },
         {
           "candidate": {
-            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
-            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
+            "archive_sha256": "f7b34c91b244bb559759a155407282631e031797a3131ec6a0419f0f4adb6808",
+            "binary_sha256": "674806c67131d310030f00fa9e3a68b9a4a28c149bc837b57fc98cbf9e6ba280",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "ba1bb7a24d8b1123d14db6c256ea571432849e7a259b79eabed8bddb5043a827",
+            "game_sha256": "b86e8a5f9fcb4e9ac9943240009fd10c5fdb1d8b5994f24a4067d50abf9d0e6c",
             "rejections": {},
-            "replay_sha256": "aae6f1c5f7ab3ac9a0bdb7d8b40a1a9c3dbffceffaa0412969653235ca3ecfae",
+            "replay_sha256": "6069ff2756c61d8cc794be965fa8c7c337d89164dd94a6ff74d6f9e37169bb7c",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2339,22 +3217,68 @@
             }
           },
           "comparison_tick": 8064,
-          "first_changed_order": null,
+          "first_changed_order": {
+            "after": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 52.507324, y: 83.78174, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1344,
+                "action": "UnitCommand { ability: 1344, target: None, tags: [4366794758], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4366794758
+                ],
+                "target": null
+              }
+            ],
+            "before": [
+              {
+                "ability": null,
+                "action": "CameraMove { x: 52.507324, y: 83.78174, z: 0.0 }",
+                "code": 1,
+                "queue": false,
+                "source": null,
+                "tags": [],
+                "target": null
+              },
+              {
+                "ability": 1342,
+                "action": "UnitCommand { ability: 1342, target: None, tags: [4366794758], queue: false }",
+                "code": 1,
+                "queue": false,
+                "source": 1,
+                "tags": [
+                  4366794758
+                ],
+                "target": null
+              }
+            ],
+            "tick": 7596
+          },
           "map": "MagannathaAIE_v2.SC2Map",
           "metrics": {
             "accepted_unit_orders_per_minute": {
-              "candidate": 30.0,
-              "delta": 0.0,
+              "candidate": 29.5,
+              "delta": -0.5,
               "previous": 30.0
             },
             "army_units": {
-              "candidate": 9,
-              "delta": 0,
+              "candidate": 10,
+              "delta": 1,
               "previous": 9
             },
             "charged_events_per_minute": {
-              "candidate": 20.0,
-              "delta": 0.0,
+              "candidate": 19.5,
+              "delta": -0.5,
               "previous": 20.0
             },
             "enemy_worker_losses": {
@@ -2363,8 +3287,8 @@
               "previous": 5
             },
             "estimated_trade": {
-              "candidate": -400,
-              "delta": 0,
+              "candidate": -200,
+              "delta": 200,
               "previous": -400
             },
             "first_army_tick": {
@@ -2383,13 +3307,13 @@
               "previous": 0
             },
             "replay_apm": {
-              "candidate": 110.0,
-              "delta": 0.0,
+              "candidate": 109.0,
+              "delta": -1.0,
               "previous": 110.0
             },
             "supply": {
-              "candidate": 51,
-              "delta": 0,
+              "candidate": 53,
+              "delta": 2,
               "previous": 51
             },
             "vespene_collected": {
@@ -2405,13 +3329,13 @@
           },
           "opponent": "Protoss",
           "previous": {
-            "archive_sha256": "8652c9c99a78012f33c678bcba82808b557f1250a7fa86dcd3c794ab407fcaba",
-            "binary_sha256": "8c6d04573677ac034bd3a0c8987656e0b076d324850f7ce3dc45c554ba677127",
+            "archive_sha256": "b10258be13271a20434ce0883048a3a4416c9a8dcc8c36d2988107d993ce00e0",
+            "binary_sha256": "0e715220e469dae2651c58fe4ac10fe417924c49da6590261afd1442dc792dc6",
             "delayed_errors": {},
             "end_tick": 8064,
-            "game_sha256": "8a5024a461094c6bfe4cbf95b554cbd20f5c9bdeea2030676d2290d8431865aa",
+            "game_sha256": "a43483f1acdcdc21d7c31bb4c2f7b7fb6d0a73497f7848147e1ce26a9ba08306",
             "rejections": {},
-            "replay_sha256": "fdb458568086ffd58b80fcc685ab0a9813a7ea01c8c974c1ab6fc3b98a431ddb",
+            "replay_sha256": "28237aa0eadc3fb67c829acd62a0aa0d2016354791fdfcd6f173ba998064cc53",
             "result": "Limit",
             "rush_exit": {
               "launched": {
@@ -2427,5 +3351,5 @@
       ]
     }
   },
-  "source": "34727e8fbfa8d04654c3d2e28a84f04e27743551"
+  "source": "bc193452470fb5da3ff26e27f3d0499154c51a57"
 }
