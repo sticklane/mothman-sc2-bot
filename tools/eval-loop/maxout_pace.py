@@ -242,6 +242,31 @@ def economy(quiet, refs):
     return "\n".join(lines) + "\n"
 
 
+def deadlines(rows):
+    """Require both fixed and pinned Random to reproduce each distinct pro side."""
+    paired = defaultdict(dict)
+    for r in rows:
+        if r["minute"] == 5 and r["local_prefix"]:
+            key = r["pro_sha"], r["pro_side"]
+            profile = r["id"].startswith("X-")
+            if profile in paired[key]:
+                raise ValueError("duplicate profile for a five-minute pro side")
+            paired[key][profile] = r
+    for label, minute in [("Pro time", None), ("5:00", 5), ("6:00", 6), ("7:00", 7)]:
+        passed = total = 0
+        for pair in paired.values():
+            if len(pair) < 2:
+                continue
+            limit = round(minute * 60 * FPS) if minute else pair[False]["pro_core"]
+            if any(r["local_end"] < limit for r in pair.values()):
+                continue
+            total += 1
+            passed += all(
+                r["core"] is not None and r["core"] <= limit for r in pair.values()
+            )
+        yield label, passed, total
+
+
 def render(quiet, rows, lead, split):
     lines = [
         "# Can the bot field the same roster earlier?",
@@ -254,6 +279,18 @@ def render(quiet, rows, lead, split):
         "",
         "[Workers, idle time and expansion attempts](economy.md) · [Production](production.html) · [Rosters and gaps](targets.csv) · [Replay paths, builds, worker births and town hall starts](context.json)",
     ]
+    paired = list(deadlines(rows))
+    if any(total for _, _, total in paired):
+        lines += [
+            "",
+            "## When did both profiles reach the five-minute core?",
+            "",
+            "Each pro side counts once. Both the fixed race and pinned Random must match the opening and cover the deadline. Pro time is when that player first fielded the core. Later columns in the matchup tables can include much longer drills.",
+            "",
+            "| Deadline | Matched by both | Eligible pro sides |",
+            "| --- | ---: | ---: |",
+            *(f"| {label} | {passed} | {total} |" for label, passed, total in paired),
+        ]
     lines += [
         "",
         "## What prevented a five-minute match?",

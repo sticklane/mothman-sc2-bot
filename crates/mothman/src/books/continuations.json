@@ -1,0 +1,55 @@
+{
+  "PvP-2GATE-EXPAND-BLINK-IMMORTAL": {
+    "adept": 3,
+    "sentry": 4,
+    "stalker": 7
+  },
+  "PvT-19-NEXUS-BLINK-COLOSSUS": {
+    "observer": 1,
+    "sentry": 1,
+    "stalker": 8,
+    "zealot": 1
+  },
+  "PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON": {
+    "adept": 5,
+    "oracle": 3,
+    "stalker": 1
+  },
+  "TvP-REAPER-FE-3RAX-STIM": {
+    "barracks-techlab": 2,
+    "cyclone": 1,
+    "factory-techlab": 1,
+    "marine": 17,
+    "orbital-command": 2,
+    "siege-tank": 1
+  },
+  "TvT-DOUBLE-GAS-111-RAVEN-TANK": {
+    "cyclone": 1,
+    "factory-techlab": 1,
+    "marine": 12,
+    "orbital-command": 2,
+    "raven": 2,
+    "siege-tank": 1
+  },
+  "TvZ-REAPER-FE-111-BIO-TANK": {
+    "banshee": 1,
+    "barracks-techlab": 1,
+    "hellion": 6,
+    "marine": 3,
+    "orbital-command": 3,
+    "reaper": 1,
+    "starport-techlab": 1
+  },
+  "ZvP-16-HATCH-ROACH-HYDRA": {
+    "queen": 5,
+    "zergling": 7
+  },
+  "ZvT-16-HATCH-MACRO": {
+    "queen": 6,
+    "zergling": 21
+  },
+  "ZvZ-16-HATCH-BANE-ROACH": {
+    "queen": 1,
+    "zergling": 20
+  }
+}

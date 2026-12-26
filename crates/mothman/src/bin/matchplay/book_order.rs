@@ -171,6 +171,8 @@ impl Job {
 
 pub(in super::super) struct Opening {
     through: f64,
+    original: Option<String>,
+    goals: super::continuation::Goals,
     research: Option<mothman::world::Upgrade>,
     pub release: Option<(u32, &'static str)>,
 }
@@ -185,12 +187,23 @@ impl Opening {
             .fold(50., f64::max);
         Self {
             through,
+            original: book.map(|b| b.id.clone()),
+            goals: super::continuation::Goals::new(book),
             research: None,
             release: None,
         }
     }
 
+    pub fn check_branch(&mut self, active: &str) {
+        if self.original.as_deref() != Some(active) {
+            self.goals.stop();
+        }
+    }
+
     pub fn observe(&mut self, world: &World, job: Option<Job>, danger: bool) -> Option<Job> {
+        if danger {
+            self.goals.stop();
+        }
         if self.release.is_none() {
             if danger {
                 self.release = Some((world.tick, "pressure"));
@@ -440,6 +453,9 @@ impl Frame {
         {
             self.workers_wanted += 1;
         }
+        if opening.release.is_some() {
+            return opening.goals.prepare(self, game, world, data);
+        }
         let Some(job) = self.book_order.filter(|j| j.triggered && j.ready) else {
             return Ok(());
         };
@@ -515,7 +531,8 @@ impl Frame {
             structures,
             std::iter::once(&mut self.combat)
                 .chain(&mut self.advanced)
-                .chain(&mut self.book_product),
+                .chain(&mut self.book_product)
+                .chain(&mut self.continuation),
         )
     }
 
@@ -559,6 +576,23 @@ impl Frame {
                 &self.supply,
             )?;
             return Ok(target.map(|t| Choice::Supply(&self.supply, t)));
+        }
+        // Let a second, independent hall train through a long research
+        // or production wait. Do not claim a shared larva or a morph slot.
+        let worker = self.workers.price();
+        if self.race != WorkerRace::Zerg
+            && !supply_due
+            && job.step.producer_slot != "townhall"
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(|hall| hall.completed_count() > 1)
+            && self.workers.workers_including_orders() < self.workers_wanted
+            && self.workers.open_slots().next().is_some()
+            && bank.minerals >= worker.minerals
+            && bank.supply_halves >= worker.supply_halves + job.payment().supply_halves
+        {
+            return Ok(Some(Choice::Worker(&self.workers, self.workers_wanted)));
         }
         if below {
             if bank.supply_halves < self.workers.price().supply_halves {

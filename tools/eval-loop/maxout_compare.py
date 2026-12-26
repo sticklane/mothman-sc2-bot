@@ -79,7 +79,11 @@ def replay_lobby_seed(replay):
         sync = protocol.decode_replay_initdata(init).get("m_syncLobbyState") or {}
         lobby = sync.get("m_lobbyState") or {}
     seed = lobby.get("m_randomSeed")
-    if lobby.get("m_isSinglePlayer") is False and type(seed) is int and 0 <= seed < 2**32:
+    if (
+        lobby.get("m_isSinglePlayer") is False
+        and type(seed) is int
+        and 0 <= seed < 2**32
+    ):
         return seed
     return None
 
@@ -131,6 +135,24 @@ def production_tempo(host):
         "basic_order": min(accepted[basic], default=None),
         "advanced_order": min(accepted[advanced], default=None),
         "support_order": min(accepted[support], default=None),
+    }
+
+
+def orbital_tempo(host):
+    """Count a distinct producer once even if it retries a cancelled morph."""
+    starts = {}
+    for order in host.get("purchases", []):
+        if (
+            order["result"] == 1
+            and order["ability"] == AbilityId.UPGRADETOORBITAL_ORBITALCOMMAND.value
+            and len(order.get("actors", [])) == 1
+        ):
+            starts.setdefault(order["actors"][0], order["tick"])
+    times = sorted(starts.values())
+    return {
+        "first_orbital": times[0] if times else None,
+        "second_orbital": times[1] if len(times) > 1 else None,
+        "first_mule": min(host["stats"].get("mules", []), default=None),
     }
 
 
@@ -248,6 +270,7 @@ def measure(folder, row):
         "one_slot": review["one_slot_army_wait"]["total_loops"],
         **production_readiness(host),
         **production_tempo(host),
+        **orbital_tempo(host),
     }
 
 
@@ -339,7 +362,8 @@ def markdown(pairs):
     different_seeds = [
         pair
         for pair in known_seeds
-        if pair["baseline"]["replay_lobby_seed"] != pair["candidate"]["replay_lobby_seed"]
+        if pair["baseline"]["replay_lobby_seed"]
+        != pair["candidate"]["replay_lobby_seed"]
     ]
     same_start_seed_mismatches = sum(
         pair["baseline"]["spawn"] == pair["candidate"]["spawn"]
@@ -405,7 +429,9 @@ def markdown(pairs):
     for label, group in summary_groups:
         if not group:
             if label == purchase_label:
-                lines.append(f"| {label} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
+                lines.append(
+                    f"| {label} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |"
+                )
             continue
         size = len(group)
         totals = {
@@ -481,6 +507,26 @@ def markdown(pairs):
             cells = [label, str(len(group))] + [
                 milestone_time(group, key) for key, _ in TEMPO_COLUMNS
             ]
+            lines.append("| " + " | ".join(cells) + " |")
+    terran = [pair for pair in pairs if pair["race"] == "Terran"]
+    if terran:
+        lines += [
+            "",
+            "## Terran income orders",
+            "",
+            "Each Orbital order counts a distinct Command Center. Times use accepted commands. Check the replay for completions. A missing order is shown as a dash.",
+            "",
+            "| Case | First Orbital | Second Orbital | First MULE |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for pair in terran:
+            cells = [pair["id"]]
+            for key in ("first_orbital", "second_orbital", "first_mule"):
+                cells.append(
+                    " → ".join(
+                        elapsed(pair[side][key]) for side in ("baseline", "candidate")
+                    )
+                )
             lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",

@@ -322,7 +322,7 @@ impl CombatProduction {
         self.producers.iter().copied()
     }
 
-    pub(crate) fn retain_producers(&mut self, allowed: impl Fn(&ProductionSlot) -> bool) {
+    pub fn retain_producers(&mut self, allowed: impl Fn(&ProductionSlot) -> bool) {
         self.producers.retain(allowed);
     }
 
@@ -335,6 +335,23 @@ impl CombatProduction {
     /// commands that have not appeared in the world yet.
     pub fn reserve<'a>(&self, ledger: &'a mut ResourceLedger) -> Option<CombatReservation<'a>> {
         self.reserve_batch(ledger, false, self.observed_pending)
+    }
+
+    /// Preview the same physical slot and budget used by reserve_next.
+    pub fn can_reserve_next(&self, ledger: &ResourceLedger) -> bool {
+        !self.observed_pending
+            && !ledger.opening_combat_committed.contains(&self.kind)
+            && !ledger.preview(self.purchase()).is_empty()
+    }
+
+    fn purchase(&self) -> Purchase<'_> {
+        Purchase {
+            price: self.price,
+            count: 1,
+            candidates: &self.producers,
+            claim: self.claim,
+            upgrade: None,
+        }
     }
 
     /// Reserve another train command with the same pending and admission
@@ -370,13 +387,7 @@ impl CombatProduction {
         ) {
             return None;
         }
-        let order = ledger.reserve(Purchase {
-            price: self.price,
-            count: 1,
-            candidates: &self.producers,
-            claim: self.claim,
-            upgrade: None,
-        })?;
+        let order = ledger.reserve(self.purchase())?;
         let (ability, target) = self.warp.unwrap_or((self.ability, Target::None));
         Some(CombatReservation {
             order,
@@ -609,6 +620,15 @@ mod tests {
             let plan =
                 CombatProduction::observe_unit(&world, &data, addon, parent, WorkerRace::Terran)
                     .unwrap();
+            let mut ledger = ResourceLedger::new(plan.price(), plan.open_slots(), [], []);
+            assert!(plan.can_reserve_next(&ledger));
+            plan.reserve_next(&mut ledger).unwrap().commit(false);
+            assert!(plan.can_reserve_next(&ledger));
+            plan.reserve_next(&mut ledger).unwrap().commit(true);
+            assert!(!plan.can_reserve_next(&ledger));
+            let occupied =
+                ResourceLedger::new(plan.price(), plan.open_slots(), [ProducerTag(1)], []);
+            assert!(!plan.can_reserve_next(&occupied));
             assert_eq!(plan.ability(), ability);
             assert_eq!(
                 plan.open_slots()

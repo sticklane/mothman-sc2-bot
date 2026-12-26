@@ -24,6 +24,19 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, army composition after the opening.** See
+   `forecast-1645/report.md` and the [training instructions](SITUATION-TRAINING.md#teach-a-named-opening-what-to-produce-next).
+   Retain the learned follow-up in the named drills only. Across both maps,
+   22 of 58 unique five-minute pro positions matched by seven minutes in
+   both profiles, up from seven. All 15 additional positions were Protoss.
+   Just one target per map matched by the pro time. Supply stalls grew
+   on Ley Lines. Check expansion staffing and production commitments
+   together, using the first delayed receipt and the full budget through
+   the next supply delivery. Terran still needs compatible production
+   buildings and add-ons before the handoff. Avoid optimizing late coverage
+   by extending the drill. Extra Orbitals in the generic policy reduced
+   trade value in all four standard nine-minute starts and were discarded.
+
    **Dec 26, player vision and production.** The [opponent forecast](OPPONENT-FORECAST.md)
    uses one player's view for all five horizons. Keep predictions in
    replay review. Check unseen opponents before using a point estimate

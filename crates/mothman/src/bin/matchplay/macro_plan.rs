@@ -16,6 +16,8 @@ use std::error::Error;
 const COMMAND_CENTER: u32 = 18;
 const ORBITAL: u32 = 132;
 
+#[path = "continuation.rs"]
+mod continuation;
 #[path = "orbital.rs"]
 mod orbital;
 #[path = "roach_tech.rs"]
@@ -158,6 +160,8 @@ pub struct Frame {
     recent_growth: u32,
     pub(super) book_order: Option<book_order::Job>,
     book_product: Option<CombatProduction>,
+    orbital_goal: Option<u32>,
+    continuation: Vec<CombatProduction>,
     book_site: Option<(OpeningBuilding, ProductionBuilding)>,
     pub(super) prepared_supply: Option<SupplyTarget>,
     pub(super) gas_receipt: Option<u32>,
@@ -466,6 +470,8 @@ impl Frame {
             recent_growth: 0,
             book_order: None,
             book_product: None,
+            orbital_goal: None,
+            continuation: Vec::new(),
             book_site: None,
             prepared_supply: None,
             gas_receipt: None,
@@ -553,6 +559,7 @@ impl Frame {
                 .chain(
                     self.book_product
                         .iter()
+                        .chain(&self.continuation)
                         .flat_map(CombatProduction::open_slots),
                 )
                 .chain(self.support.iter().flat_map(|s| s.building.open_slots()))
@@ -570,6 +577,7 @@ impl Frame {
                 .chain(
                     self.book_product
                         .iter()
+                        .chain(&self.continuation)
                         .flat_map(CombatProduction::occupied_producers),
                 )
                 .chain(
@@ -913,13 +921,15 @@ impl Frame {
         // the basic line. Count at most one additional booked command.
         let booked = self
             .book_product
-            .as_ref()
+            .iter()
+            .chain(&self.continuation)
             .filter(|p| p.prerequisites_ready() && bank.gas >= p.price().gas)
-            .and_then(|p| {
+            .filter_map(|p| {
                 let slot = p.open_slots().next()?;
                 let producer = world.allies.get(&slot.producer.0)?;
                 (producer.kind != self.building.kind()).then_some(p.price().supply_halves)
             })
+            .max()
             .unwrap_or_default();
         let floor = 2 * self.recent_growth
             + booked
@@ -1541,6 +1551,24 @@ impl Frame {
                         && bank.supply_halves >= army.price().supply_halves,
                 )
             });
+        // An opening continuation may use an idle slot. Leave the next
+        // worker affordable and respect the prior expansion and supply decisions.
+        if !self.continuation.is_empty() && build_natural == super::natural::Action::Wait {
+            let hold = if self.workers.workers_including_orders() < self.workers_wanted
+                && self.workers.open_slots().next().is_some()
+            {
+                Escrow::now(self.workers.price())
+            } else {
+                Escrow::default()
+            };
+            if let Some(plan) = self
+                .continuation
+                .iter()
+                .find(|p| hold.permits(bank, p.price()) && p.can_reserve_next(ledger))
+            {
+                return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
+            }
+        }
         let mut floor = 0;
         if let Some(plan) = &self.support
             && build_natural != super::natural::Action::Save

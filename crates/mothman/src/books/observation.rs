@@ -51,7 +51,8 @@ pub(super) fn structure_symbol(symbol: &str) -> &str {
     }
 }
 
-pub(super) fn unit_symbol(symbol: &str) -> &str {
+/// Normalize a unit's current combat mode for production counts.
+pub fn unit_symbol(symbol: &str) -> &str {
     match symbol {
         "siege-tank-sieged" => "siege-tank",
         "thor-ap" => "thor",

@@ -1,7 +1,34 @@
 import unittest
 from collections import Counter
 
-from maxout_pace import compare, core_result, missing, score, summarize
+from maxout_pace import compare, core_result, deadlines, missing, score, summarize
+
+
+class DeadlinesTest(unittest.TestCase):
+    def test_both_profiles_and_common_follow_up_are_required(self):
+        row = {
+            "minute": 5,
+            "local_prefix": True,
+            "pro_sha": "a",
+            "pro_side": 1,
+            "id": "P-v-P",
+            "pro_core": 6000,
+            "core": 6000,
+            "local_end": 9000,
+        }
+        random = dict(row, id="X-P-v-P", core=8064)
+        rows = [
+            row,
+            random,
+            dict(row, pro_side=2),
+            dict(random, pro_side=2, local_prefix=False),
+        ]
+        self.assertEqual(
+            list(deadlines(rows)),
+            [("Pro time", 0, 1), ("5:00", 0, 1), ("6:00", 1, 1), ("7:00", 0, 0)],
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate profile"):
+            list(deadlines([row, row]))
 
 
 def replay(frames, matchup="PvZ", **other):

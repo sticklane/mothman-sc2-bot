@@ -40,6 +40,10 @@ impl Trace {
         !self.finished && self.ready_orders.contains(&ability)
     }
 
+    pub fn active_id(&self) -> &str {
+        &self.active.id
+    }
+
     pub fn observe(
         &mut self,
         world: &World,

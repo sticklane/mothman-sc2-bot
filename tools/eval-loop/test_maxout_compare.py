@@ -8,6 +8,7 @@ from maxout_compare import (
     compare,
     first_difference,
     markdown,
+    orbital_tempo,
     production_tempo,
     purchase_command_before_state,
     replay_lobby_seed,
@@ -127,8 +128,12 @@ class ComparisonTests(unittest.TestCase):
 
     def test_purchase_evidence_checks_command_and_timing_before_state(self):
         command = {
-            "tick": 4, "ability": 319, "actors": [1], "target": [2, 3],
-            "queue": False, "result": 1,
+            "tick": 4,
+            "ability": 319,
+            "actors": [1],
+            "target": [2, 3],
+            "queue": False,
+            "result": 1,
         }
         base = host({}, {}, {}, {})
         base["purchases"] = [command]
@@ -152,7 +157,9 @@ class ComparisonTests(unittest.TestCase):
             trial["checkpoints"][state_tick // 4]["minerals"] = 55
             trial["purchases"] = [command | {"ability": 321}]
             self.assertFalse(
-                purchase_command_before_state(base, trial, first_difference(base, trial))
+                purchase_command_before_state(
+                    base, trial, first_difference(base, trial)
+                )
             )
         base["purchases"] = []
         trial = host({}, {}, {}, {})
@@ -350,6 +357,25 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(legacy["second_expansion_order"], 12)
                 self.assertIsNone(legacy["basic_order"])
 
+    def test_income_milestones_use_distinct_halls_and_accepted_commands(self):
+        morph = {"ability": 1516, "actors": [9], "result": 1}
+        player = {
+            "stats": {"mules": [640, 2100]},
+            "purchases": [
+                dict(morph, tick=4, result=44),
+                dict(morph, tick=80),
+                dict(morph, tick=104),
+                dict(morph, tick=120, actors=[12], result=44),
+            ],
+        }
+        self.assertEqual(
+            orbital_tempo(player),
+            {"first_orbital": 80, "second_orbital": None, "first_mule": 640},
+        )
+        player["purchases"].append(dict(morph, tick=700, actors=[12]))
+        self.assertEqual(orbital_tempo(player)["second_orbital"], 700)
+        self.assertIsNone(orbital_tempo({"stats": {}})["first_mule"])
+
     def test_spawn_requires_the_hosts_original_town_hall(self):
         birth = {
             "_gameloop": 0,
@@ -392,6 +418,7 @@ class ComparisonTests(unittest.TestCase):
             "ordinary release policy (executable SHA-256 `baseline`)", rendered
         )
         self.assertIn("named macro books (executable SHA-256 `candidate`)", rendered)
+        self.assertIn("| First Orbital | Second Orbital | First MULE |", rendered)
         self.assertIn("executables differ", rendered)
         self.assertIn("| X-T-v-Z | TvZ-REAPER-FE-111-BIO-TANK |", rendered)
         with self.assertRaisesRegex(ValueError, "unbooked baseline"):

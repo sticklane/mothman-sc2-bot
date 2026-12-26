@@ -53,6 +53,8 @@ impl Frame {
         });
         let reserve = if booked.is_some() {
             0
+        } else if self.orbital_goal.is_some() && !self.worker_raid && !self.shelter {
+            self.workers.price().minerals + self.combat.price().minerals
         } else if idle_window {
             self.combat.price().minerals
         } else if (support.unit.observed_pending() || support.unit.completed_units() > 0)
@@ -89,7 +91,10 @@ impl Frame {
                                     .any(|order| order.ability == orbital.ability)))
                 })
                 .count()
-                >= booked.map_or(1, |job| job.step.target_count as usize)
+                >= booked.map_or_else(
+                    || self.orbital_goal.unwrap_or(1) as usize,
+                    |job| job.step.target_count as usize,
+                )
         {
             return None;
         }
@@ -169,6 +174,43 @@ mod tests {
             );
         }
         (world, data)
+    }
+
+    #[test]
+    fn follow_up_needs_an_explicit_shortfall_and_funding_for_a_worker_and_defender() {
+        let (mut world, data) = setup();
+        world.allies.get_mut(&1).unwrap().kind = ORBITAL;
+        let mut frame = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        frame.support = super::super::super::support_tech::Plan::observe(&world, &data, frame.race);
+        let allowed = |f: &Frame, minerals| {
+            f.orbital_purchase(
+                &world,
+                &data,
+                Resources {
+                    minerals,
+                    ..Default::default()
+                },
+                Action::Wait,
+            )
+            .is_some()
+        };
+        assert!(!allowed(&frame, 300));
+        frame.orbital_goal = Some(1);
+        assert!(!allowed(&frame, 300));
+        frame.orbital_goal = Some(2);
+        assert!(!allowed(&frame, 249));
+        assert!(allowed(&frame, 250));
+        frame.worker_raid = true;
+        assert!(!allowed(&frame, 300));
     }
 
     #[test]

@@ -652,6 +652,43 @@ It carries no statistical confidence claim. Training comparisons require
 a separate output with `--split train`. Rush cases have different goals
 and receive no standard opening grade.
 
+### Teach a named opening what to produce next
+
+Use the same frozen production reference as the pace study. The learner
+reads only the 2025 and newer training sides matching the opening prefix.
+It takes each side's simultaneous five-minute army, attached Tech Labs
+and Orbitals, then selects the real combination covering the most training
+sides in that matchup. Ties favor fewer missing units across those sides,
+then a smaller roster. The audit retains the replay, side, original counts
+and unsupported orders. Different tech branches still require separate
+plans. A selected target does not imply the player can execute it.
+
+```sh
+python3 -B tools/eval-loop/opening_composition.py "$reference" \
+  "$review/continuations.json" "$review/selected-sides.json"
+cmp "$review/continuations.json" crates/mothman/src/books/continuations.json
+```
+
+To try newly trained goals, save the candidate JSON as
+`crates/mothman/src/books/continuations.json` before compiling the Rust
+maxout binary. Run the control and candidate with `--macro-books`, then
+use `maxout_pace.py` separately on each matrix. Keep the map and seed
+fixed within a comparison. Repeat on another map. The summary counts
+each five-minute pro side once and requires the fixed race and pinned
+Random to pass. Check the pro deadline first, then six and seven minutes.
+Check the denominator too. Both local games must cover the cutoff. Use
+the complete roster and worker, army, production and supply results to
+check what a gain cost. A higher eventual count alone can come from a
+slower max-out and more time to match.
+
+The follow-up runs only in explicit named opening experiments. An opening
+change or danger retires it. It buys through the ordinary ledger and uses
+SC2's available orders for each producer. The current plan can use existing
+facilities and add Tech Labs. It cannot design a different tech path. Keep
+the original order trace for the opening, then use accepted purchases and
+replay completions to check the follow-up. Compare the same two named
+policies under pressure before considering a release.
+
 Check `economy.md` and `context.json` for successive worker deliveries,
 the roster at each new town hall foundation, losses and supply samples.
 `production.html` compares delivery gaps and output per completed slot.

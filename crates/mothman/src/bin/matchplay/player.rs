@@ -696,6 +696,9 @@ pub fn play(
         }
         if play_book && study_start.is_some_and(|start| world.tick >= start) {
             let job = books.as_ref().and_then(|trace| trace.next);
+            if let Some(trace) = &books {
+                script.check_branch(trace.active_id());
+            }
             frame.book_order = script.observe(&world, job, threatened);
             frame.prepare_book_sites(&mut script, &mut game, &world, &data, &structures)?;
         }
