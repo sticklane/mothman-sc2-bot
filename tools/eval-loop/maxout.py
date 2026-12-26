@@ -268,6 +268,45 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
     return result
 
 
+def placement_report(rows):
+    groups = {"Earlier order": [], "Shorter walk needed": [], "Late even with no walk": []}
+    for row in rows:
+        for span in row["later_supply"]:
+            if (t := span.get("placement_timing")) is None:
+                continue
+            if t["zero_walk_shortfall"]:
+                group = "Late even with no walk"
+            elif t["walk_reduction"]:
+                group = "Shorter walk needed"
+            else:
+                group = "Earlier order"
+            groups[group].append((row["id"], span))
+    if not any(groups.values()):
+        return []
+    lines = [
+        "",
+        "## Would a faster builder prevent the block?",
+        "",
+        "Each row shows the longest block in that group. Times are game loops. "
+        "Start at the earliest order that preserves every recorded payment and hold. "
+        "The walk includes all time from order to foundation. A dash means even an "
+        "immediate foundation would be late. These estimates assume unchanged demand, "
+        "income and construction time. Verify the worker and route in the replay.",
+        "",
+        "| What would be needed | Blocks | Replay | Cap | Order possible | Foundation due | Actual walk | Walk budget | Still late with no walk |",
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for label, cases in groups.items():
+        if cases:
+            name, span = max(cases, key=lambda item: item[1]["loops"])
+            t = span["placement_timing"]
+            cells = [label, len(cases), f"[{name}]({name}.SC2Replay)", span["cap"],
+                     t["affordable_order"], t["latest_foundation"], t["observed_walk"],
+                     t["walk_budget"], t["zero_walk_shortfall"]]
+            lines.append("| " + " | ".join("-" if v is None else str(v) for v in cells) + " |")
+    return lines
+
+
 def markdown(rows):
     maxed = sum(r["result"] == "Maxed" for r in rows)
     clean = sum(r["clean"] for r in rows)
@@ -466,6 +505,7 @@ def markdown(rows):
                         "if its original order falls inside the cycle."
                     ),
                 ]
+        lines += placement_report(blocked)
         lines += [
             "",
             "## Longest supply block after the opening",

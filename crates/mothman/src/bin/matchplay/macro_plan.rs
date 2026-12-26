@@ -110,7 +110,27 @@ pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool
     ready && blocked && funded && !pending
 }
 
+// The first delivery ends the scripted opening for the rest of this match.
+// An accepted order or a foundation alone can still be cancelled.
+#[derive(Default)]
+pub(super) struct SupplyOpening {
+    starting_cap: Option<u32>,
+    pub(super) forecast_from: Option<u32>,
+}
+
+impl SupplyOpening {
+    pub(super) fn observe(&mut self, world: &World, frame: &mut Frame) {
+        // A drill that starts above the opening cap is already in production.
+        let start = *self.starting_cap.get_or_insert(world.food_cap.min(15));
+        if world.food_cap > start {
+            self.forecast_from.get_or_insert(world.tick);
+        }
+        frame.forecasting = self.forecast_from.is_some();
+    }
+}
+
 pub struct Frame {
+    forecasting: bool,
     pub(super) prepared_supply: Option<SupplyTarget>,
     pub(super) gas_receipt: Option<u32>,
     pub(super) book_gas_due: bool,
@@ -404,6 +424,7 @@ impl Frame {
             None
         };
         Ok(Self {
+            forecasting: false,
             prepared_supply: None,
             gas_receipt: None,
             support: None,
@@ -597,7 +618,7 @@ impl Frame {
     // The opening owns both the buy and the wait. Forecast demand
     // only after the starting supply limit has been lifted.
     pub(super) fn opening_supply(&self, world: &World) -> Option<bool> {
-        if world.food_cap > 15 {
+        if self.forecasting {
             return None;
         }
         let threshold = self

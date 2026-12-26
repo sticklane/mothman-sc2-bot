@@ -1112,15 +1112,65 @@ fn first_provider_matches_each_macro_book_before_forecasting() {
         frame.supply = SupplyProduction::observe(&world, &data, race).unwrap();
         frame.race = race;
         world.food_cap = cap;
+        let mut script = SupplyOpening::default();
+        script.observe(&world, &mut frame);
         world.food_used = at - 1;
         assert_eq!(frame.opening_supply(&world), Some(false));
         world.food_used = at;
         assert_eq!(frame.opening_supply(&world), Some(true));
         world.food_cap += frame.supply.capacity();
+        script.observe(&world, &mut frame);
+        assert_eq!(frame.opening_supply(&world), None);
+        world.food_cap = cap;
+        script.observe(&world, &mut frame);
         assert_eq!(frame.opening_supply(&world), None);
         checked.insert(book["matchup"].as_str().unwrap());
     }
     assert_eq!(checked.len(), 9);
+}
+
+#[test]
+fn cancellation_keeps_the_book_but_losing_a_completed_depot_does_not_restart_it() {
+    let (mut world, data) = opening();
+    let mut script = SupplyOpening::default();
+    world.food_cap = 15;
+    world.food_used = 14;
+    world.allies.insert(7, unit(7, 19, 0.5));
+    let observe = |script: &mut SupplyOpening, w: &World| {
+        let mut frame = observed(w, &data);
+        script.observe(w, &mut frame);
+        frame
+    };
+    assert!(!observe(&mut script, &world).supply.can_start(1));
+    world.allies.remove(&7);
+    world.tick = 4;
+    let retry = observe(&mut script, &world);
+    assert_eq!(retry.opening_supply(&world), Some(true));
+    assert!(retry.supply.can_start(1));
+    assert_eq!(script.forecast_from, None);
+
+    world.tick = 600;
+    world.food_cap = 23;
+    assert_eq!(observe(&mut script, &world).opening_supply(&world), None);
+    world.tick = 800;
+    world.food_cap = 15;
+    world.food_used = 13;
+    let recovering = observe(&mut script, &world);
+    assert_eq!(recovering.opening_supply(&world), None);
+    assert_eq!(
+        recovering.supply_goal(
+            &world,
+            &data,
+            bank(100, 4),
+            4,
+            super::super::natural::Action::Wait
+        ),
+        1
+    );
+    world.tick = 1400;
+    world.food_cap = 23;
+    observe(&mut script, &world);
+    assert_eq!(script.forecast_from, Some(600));
 }
 
 #[test]

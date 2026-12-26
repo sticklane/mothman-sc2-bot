@@ -224,6 +224,41 @@ class PrefixTests(TestCase):
             "candidate": {"NEXUSTRAIN_PROBE": {"42": [4, 8], "43": [4]}},
         })
 
+    def test_expansion_compares_spending_before_the_earlier_order_even_beyond_model_window(self):
+        baseline, candidate = host(720), host(720)
+        baseline["purchases"].extend([receipt(8, 880, result=2), receipt(700, 880)])
+        candidate["purchases"].extend([
+            dict(receipt(8), actors=[42, 43]), receipt(700, 881), receipt(708, 880)
+        ])
+        for run in (baseline, candidate):
+            run["mineral_ledger"] = [[t, 50, 0] for t in range(0, 720, 4)]
+        candidate["mineral_ledger"][2] = [8, 10, 5]
+        candidate["checkpoints"][175]["minerals"] = 350
+        baseline["checkpoints"][175]["minerals"] = 400
+        result = compare(baseline, candidate, matching_start=True)["expansion_window"]
+        self.assertEqual(result["decision_tick"], 700)
+        self.assertEqual(result["delay_loops"], 8)
+        self.assertEqual(result["candidate"], {
+            "order": 708, "minerals": 350, "spent": 40, "starts": {"NEXUSTRAIN_PROBE": 2}
+        })
+        self.assertEqual(result["baseline"], {
+            "order": 700, "minerals": 400, "spent": 0, "starts": {}
+        })
+        candidate["mineral_ledger"][3][0] = 16
+        with self.assertRaisesRegex(ValueError, "mineral ledger"):
+            compare(baseline, candidate, matching_start=True)
+
+    def test_unobserved_expansion_is_censored_at_contact(self):
+        left, right = host(12, 12), host()
+        left["purchases"].append(receipt(8, 880))
+        right["purchases"].append(receipt(12, 880))
+        result = compare(left, right, matching_start=True)["expansion_window"]
+        self.assertEqual(result["decision_tick"], 8)
+        self.assertEqual(result["baseline"]["order"], 8)
+        self.assertIsNone(result["candidate"]["order"])
+        self.assertNotIn("delay_loops", result)
+        self.assertNotIn("spent", result["candidate"])
+
     def test_purchase_window_is_limited_to_one_model_interval(self):
         baseline, candidate = host(700), host(700)
         candidate["purchases"].extend([receipt(8, 881), receipt(676), receipt(680)])

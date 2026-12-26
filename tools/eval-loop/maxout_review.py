@@ -198,17 +198,22 @@ def _deliveries(host, events):
         yield tick, name.decode(), start, matches[0]["tick"] if len(matches) == 1 else None
 
 
+def mineral_balance(frame, row):
+    """Return settled spending and available cash for a single observation."""
+    tick, remaining, held = row
+    if (any(type(v) is not int or v < 0 for v in row)
+            or tick != frame["tick"] or remaining > frame["minerals"]):
+        raise ValueError("invalid post-decision mineral ledger")
+    return frame["minerals"] - remaining, remaining - held
+
+
 def _mineral_ledger(host, frames):
     """Reconcile settled spending and holds without a second unit price list."""
     if "mineral_ledger" not in host:
         return None
     ledger = {}
     for frame, row in zip(frames[:-1], host["mineral_ledger"], strict=True):
-        tick, remaining, held = row
-        if (any(type(v) is not int or v < 0 for v in row)
-                or tick != frame["tick"] or remaining > frame["minerals"]):
-            raise ValueError("invalid post-decision mineral ledger")
-        ledger[tick] = (frame["minerals"] - remaining, remaining - held)
+        ledger[frame["tick"]] = mineral_balance(frame, row)
     return ledger
 
 
@@ -333,6 +338,29 @@ def _funding(span, frames, ledger, orders):
     return result
 
 
+def _placement_timing(span, funding):
+    """Bound the walk using fixed spending and the observed foundation-to-capacity delay."""
+    foundation = span["foundation"]
+    if foundation is None or not span["order"] <= foundation < span["completed"]:
+        return None
+    affordable_order = (
+        span["deadline"]
+        if funding["margin"] >= 0
+        else funding.get("partial_order", span["order"])
+    )
+    latest_foundation = span["start"] - (span["end"] - foundation)
+    observed_walk = foundation - span["order"]
+    walk_budget = latest_foundation - affordable_order
+    return {
+        "affordable_order": affordable_order,
+        "latest_foundation": latest_foundation,
+        "observed_walk": observed_walk,
+        "walk_budget": walk_budget if walk_budget >= 0 else None,
+        "walk_reduction": max(0, observed_walk - walk_budget) if walk_budget >= 0 else None,
+        "zero_walk_shortfall": max(0, -walk_budget),
+    }
+
+
 def later_supply(host, events):
     """Keep every later cap, including waits with no unique delivery or order."""
     frames = _checkpoints(host)
@@ -374,6 +402,8 @@ def later_supply(host, events):
                 funding = _funding(span, frames, ledger, orders)
                 if funding is not None:
                     span["funding"] = funding
+                    if (timing := _placement_timing(span, funding)) is not None:
+                        span["placement_timing"] = timing
                     if "harvest" in span:
                         span["forecast_margin"] = forecast_margin(host, ledger, span)
                         span["cycle_balance"] = cycle_balance(host, ledger, span)

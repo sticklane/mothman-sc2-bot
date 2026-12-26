@@ -6,12 +6,28 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from maxout import COMBAT_SCORE_FIELDS, main, markdown, run_cell
+from maxout import COMBAT_SCORE_FIELDS, main, markdown, placement_report, run_cell
 from native_opening import sha256
 from test_maxout_review import host
 
 
 class DrillTests(unittest.TestCase):
+    def test_walk_report_keeps_zero_budget_separate_from_impossible(self):
+        rows = [{"id": "P-v-T", "later_supply": [{"cap": 46}]}]
+        self.assertEqual(placement_report(rows), [])
+        for order, budget, cut, late in [(40, 12, 0, 0), (52, 0, 12, 0), (60, None, None, 8)]:
+            rows[0]["later_supply"].append({
+                "cap": 54, "loops": 24,
+                "placement_timing": {
+                    "affordable_order": order, "latest_foundation": 52, "observed_walk": 12,
+                    "walk_budget": budget, "walk_reduction": cut, "zero_walk_shortfall": late,
+                },
+            })
+        report = "\n".join(placement_report(rows))
+        self.assertIn("Earlier order | 1", report)
+        self.assertIn("| 52 | 52 | 12 | 0 | 0 |", report)
+        self.assertIn("| 60 | 52 | 12 | - | 8 |", report)
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

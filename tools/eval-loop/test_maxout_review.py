@@ -122,6 +122,7 @@ class LaterSupplyTest(unittest.TestCase):
         row, = later_supply(self.game, [self.start, self.done])
         self.assertIsNone(row["order"])
         self.assertNotIn("deadline", row)
+        self.assertNotIn("placement_timing", row)
 
     def test_price_and_remaining_money_come_from_the_settled_ledger(self):
         game = self.game
@@ -161,6 +162,55 @@ class LaterSupplyTest(unittest.TestCase):
         self.assertEqual(funding(), {"cost": 50, "tightest_tick": 8, "margin": 0})
         game["purchases"].append(dict(game["purchases"][1], tick=12))
         self.assertIsNone(funding())
+        row, = later_supply(game, [self.start, self.done])
+        self.assertNotIn("placement_timing", row)
+
+    def test_placement_timing_prices_the_last_shortfall_and_observed_foundation_lead(self):
+        full = {"used": 23, "cap": 23}
+        game = host(
+            {}, *[{"cap": 23}] * 5, *[full] * 4, {"cap": 31}
+        )
+        for frame in game["checkpoints"]:
+            frame["minerals"] = 125
+        game.update(race="Terran", player_id=2, purchases=[
+            {"tick": 20, "ability": 319, "result": 1, "actors": [7], "target": [2, 3]}
+        ])
+        foundation = self.start | {"_gameloop": 31}
+        done = self.done | {"_gameloop": 39}
+        game["mineral_ledger"] = [[t, 125, 0] for t in range(0, 40, 4)]
+        game["mineral_ledger"][5][1] = 25
+
+        cases = (
+            (None, 4, 11, 0, 0),
+            (8, 12, 3, 8, 0),
+            (12, 16, None, None, 1),
+            (16, 20, None, None, 5),
+        )
+        for shortage, affordable_order, budget, reduction, late in cases:
+            with self.subTest(shortage=shortage):
+                for tick in (8, 12, 16):
+                    game["mineral_ledger"][tick // 4][2] = 50 if tick == shortage else 0
+                row, = later_supply(game, [foundation, done])
+                self.assertEqual(row["placement_timing"], {
+                    "affordable_order": affordable_order,
+                    "latest_foundation": 15,
+                    "observed_walk": 11,
+                    "walk_budget": budget,
+                    "walk_reduction": reduction,
+                    "zero_walk_shortfall": late,
+                })
+
+        # A zero-loop travel budget is distinct from the impossible case.
+        game["mineral_ledger"][3][2] = 50
+        game["mineral_ledger"][4][2] = 0
+        row, = later_supply(game, [foundation | {"_gameloop": 32}, done])
+        self.assertEqual(row["placement_timing"]["walk_budget"], 0)
+        self.assertEqual(row["placement_timing"]["walk_reduction"], 12)
+        self.assertEqual(row["placement_timing"]["zero_walk_shortfall"], 0)
+
+        del game["mineral_ledger"]
+        row, = later_supply(game, [foundation, done])
+        self.assertNotIn("placement_timing", row)
 
     def test_partial_advance_must_clear_the_last_shortfall(self):
         span = {"deadline": 0, "order": 20, "end": 28}
@@ -200,8 +250,13 @@ class LaterSupplyTest(unittest.TestCase):
             "_event": "SUnitBornEvent", "_gameloop": 18, "m_unitTypeName": b"Overlord",
             "m_creatorUnitTagIndex": 8, "m_creatorUnitTagRecycle": 4,
         }
+        self.game["mineral_ledger"] = [
+            [0, 50, 0], [4, 30, 0], [8, 0, 0], [12, 50, 0], [16, 50, 0]
+        ]
         row, = later_supply(self.game, [born])
         self.assertEqual((row["order"], row["foundation"], row["deadline"]), (8, None, 0))
+        self.assertEqual(row["funding"]["cost"], 50)
+        self.assertNotIn("placement_timing", row)
 
 
 class FirstSupplyTest(unittest.TestCase):

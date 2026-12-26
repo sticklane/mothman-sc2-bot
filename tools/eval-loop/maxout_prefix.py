@@ -10,9 +10,9 @@ from itertools import pairwise, zip_longest
 from pathlib import Path
 
 from maxout import LOOPS_PER_MINUTE, cases
-from maxout_compare import command_changed, production_tempo, start_position
+from maxout_compare import TEMPO_ORDERS, command_changed, production_tempo, start_position
 from maxout_duel import CAPS, POLICY_FLAGS
-from maxout_review import collected, first_supply, harvest_windows, production_readiness
+from maxout_review import collected, first_supply, harvest_windows, mineral_balance, production_readiness
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
 
@@ -149,6 +149,45 @@ def purchase_window(host, start, stop):
     return orders
 
 
+def expansion_window(left, right, start, cutoff):
+    """Price both queues just before the first side pays for its next base."""
+    sides = {"baseline": left, "candidate": right}
+    ticks = {}
+    for side, host in sides.items():
+        hall = TEMPO_ORDERS[host["race"]][0].value
+        ticks[side] = next((
+            r["tick"] for r in host["purchases"]
+            if start <= r["tick"] < cutoff and r["result"] == 1 and r["ability"] == hall
+        ), None)
+    if all(t is None for t in ticks.values()):
+        return None
+
+    # Comparing each side through its own payment would give the later
+    # side extra mining time. Both banks here precede the same decision.
+    tick = min(t for t in ticks.values() if t is not None)
+    result = {"start": start, "decision_tick": tick, "cutoff_exclusive": cutoff}
+    if None not in ticks.values():
+        result["delay_loops"] = ticks["candidate"] - ticks["baseline"]
+    for side, host in sides.items():
+        frames = host["checkpoints"]
+        purchases = purchase_window(host, start, tick)
+        summary = {
+            "order": ticks[side],
+            "minerals": frames[tick // STEP]["minerals"],
+            "starts": {
+                name: sum(map(len, producers.values())) for name, producers in purchases.items()
+            },
+        }
+        if "mineral_ledger" in host:
+            interval = slice(start // STEP, tick // STEP)
+            summary["spent"] = sum(
+                mineral_balance(frame, row)[0]
+                for frame, row in zip(frames[interval], host["mineral_ledger"][interval], strict=True)
+            )
+        result[side] = summary
+    return result
+
+
 def outcome(host):
     """Measure the whole contested run independently of the shared prefix."""
     frames = host["checkpoints"]
@@ -282,6 +321,9 @@ def compare(left, right, *, matching_start):
         "first_command_difference": command,
         "first_receipt_difference": receipt,
         "purchase_window": followup,
+        "expansion_window": (
+            expansion_window(left, right, receipt["tick"], cutoff) if receipt else None
+        ),
         "policy_evidence": evidence,
         "policy_evidence_basis": (
             "Different command on matching recorded pre-command state"

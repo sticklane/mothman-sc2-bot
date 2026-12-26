@@ -242,6 +242,19 @@ one that covers the provider and every remaining bill. It follows the
 last shortfall, which can come after the tightest tick. Subtract it
 from the recorded order tick to estimate the possible advance.
 
+For a uniquely priced structure with a known foundation,
+`later_supply[].placement_timing` splits the wait into dispatch and
+travel. Start at the deadline or the first affordable order after it,
+keeping all recorded bills and income fixed. Preserve the observed
+delay from foundation to the first sample with more capacity. The
+remaining time is the builder's walk budget. A zero budget requires
+immediate placement. A missing budget with a positive
+`zero_walk_shortfall` means even instant placement would be late.
+The report separates those cases from ones where an earlier order
+alone could work or the builder would also need a shorter trip.
+These estimates include observation delay. Verify the actual order,
+foundation and completion in a replay before changing builder selection.
+
 For traces with income samples, `later_supply[].cycle_balance` follows
 each payment and temporary hold for one worker cycle from the deadline.
 It charges the provider once, even if the original order falls inside
@@ -409,12 +422,25 @@ A multi-unit receipt lists each actor. Check the replays for completions.
 A change to `capacity` on the same loop can reflect a placement search
 made during planning. It still fails the strict checkpoint match.
 
+`expansion_window` follows the next accepted town hall order on each
+side, including payments beyond the model interval. Compare both banks
+at the earlier payment, before issuing that tick's commands. The window
+counts accepted starts by ability and, when the trace includes a ledger,
+totals mineral debits from the first changed receipt up to that decision.
+Temporary holds do not count as spending. A positive `delay_loops` means
+the candidate paid later. An absent order at the shared cutoff gives
+no delay estimate. If neither side bought a base, the window is null.
+Check `policy_evidence` before attributing a difference to the policy.
+
 The opening sets the first provider at 14 for standard Terran and
 Protoss and 13 for standard Zerg. Rush and Pool orders use their own
 triggers. A worker can move ahead while funding catches up. Movement
 uses the action budget. Construction still needs a free worker, a valid
-placement and the full cost in the ledger. Once starting capacity rises,
-the production forecast takes over. Verify the full unchallenged run and
+placement and the full cost in the ledger. Until capacity rises, a
+cancelled provider can be ordered again at the scripted trigger.
+The first rise switches to production forecasting for the remainder
+of the match, even if a provider is destroyed. The game and the
+opening report use the same transition. Verify the full unchallenged run and
 active opponents separately. A pre-contact result cannot pass the
 200/200 or zero-block checks.
 

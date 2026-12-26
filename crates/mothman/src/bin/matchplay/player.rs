@@ -388,7 +388,8 @@ pub fn play(
     let mut purchases = vec![];
     let mut mineral_ledger = Vec::new();
     let mut harvest = Vec::new();
-    let (mut book_due, mut book_ready, mut forecast_from) = (None, None, None);
+    let mut supply_opening = macro_plan::SupplyOpening::default();
+    let (mut book_due, mut book_ready) = (None, None);
     let mut unit_commands = vec![];
     let mut deferred = vec![];
     let mut final_score = None;
@@ -544,6 +545,7 @@ pub fn play(
             occupancy.hidden,
             &structures,
         )?;
+        supply_opening.observe(&world, &mut frame);
         if let Some(goal) = rush_commit {
             frame.commit_rush(&world, &data, goal)?;
         } else {
@@ -680,21 +682,15 @@ pub fn play(
         if maxout {
             // Keep estimates separate from checkpoints so diagnostics alone
             // cannot change where two runs first diverge.
-            if forecast_from.is_none() {
-                match frame.opening_supply(&world) {
-                    None => forecast_from = Some(world.tick),
-                    Some(true) => {
-                        book_due.get_or_insert(world.tick);
-                        let price = frame.supply.price();
-                        if world.minerals >= price.minerals
-                            && world.vespene >= price.gas
-                            && frame.supply.can_start(1)
-                            && frame.supply.open_slots().next().is_some()
-                        {
-                            book_ready.get_or_insert(world.tick);
-                        }
-                    }
-                    Some(false) => {}
+            if frame.opening_supply(&world) == Some(true) {
+                book_due.get_or_insert(world.tick);
+                let price = frame.supply.price();
+                if world.minerals >= price.minerals
+                    && world.vespene >= price.gas
+                    && frame.supply.can_start(1)
+                    && frame.supply.open_slots().next().is_some()
+                {
+                    book_ready.get_or_insert(world.tick);
                 }
             }
             let rate = mothman::local::income::observe(&world, race);
@@ -1284,7 +1280,7 @@ pub fn play(
         report["opening_supply"] = json!({
             "due": book_due,
             "funded_slot": book_ready,
-            "forecast": forecast_from,
+            "forecast": supply_opening.forecast_from,
         });
         report["purchases"] = purchases.into();
         report["mineral_ledger"] = json!(mineral_ledger);

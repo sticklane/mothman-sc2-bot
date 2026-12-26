@@ -526,11 +526,28 @@ decisions. Historical Racket experiments are outside the active queue.
    mixed assault killed all 18 initial responders in the stronger
    Protoss control. See `stream-0807/report.md`.
 
-   Next price the purchases that earlier capacity would enable. Check
-   each newly eligible producer against the worker, defender and
-   expansion commitments in the shared escrow. Compare orders through
-   the next base payment in both arms. Protect the scripted first
-   provider and keep measuring opening blocks in full.
+   **Dec 26 supply after a loss.** Keep the first capacity increase
+   as match history. A cancelled foundation can still need a retry.
+   Losing a completed provider must not restart the opening script.
+   The Rust tests cover both paths. The Lean model checks that the
+   first handoff time survives every subsequent capacity observation.
+
+   In the 36 unchallenged starts from `stream-0807`, 116 of 120 later
+   blocks had a unique priced provider. Holding recorded purchases
+   fixed, 31 could take the same walk after an earlier order, 30
+   needed less travel as well and 55 were late even at zero travel.
+   Choosing a faster builder moved all 12 first foundations earlier
+   but added 4.93 seconds to mean time to 200. Keep the existing
+   builder choice and escrow. See `bills-0836/report.md`.
+
+   Use `expansion_window` to check the first changed order against
+   the next base. In the Magannatha Protoss mirror at seed 3481,
+   a Pylon took the 100 minerals needed for the fifth Nexus. Extra
+   unit orders then delayed that base 464 loops. This run reached
+   199 sooner and 200 later. Test protecting a feasible expansion
+   across successive observations, including the new purchases it
+   competes with. Compare first returns and army strength as well
+   as cap time.
 
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)

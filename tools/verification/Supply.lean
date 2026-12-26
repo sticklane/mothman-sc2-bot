@@ -1,5 +1,32 @@
 namespace Supply
 
+-- SupplyOpening::observe records the first rise over the initial cap.
+-- Later observations include lost providers as well as new deliveries.
+def observeCap (start : Nat) (first : Option Nat) (sample : Nat × Nat) : Option Nat :=
+  if sample.2 > start then first.or (some sample.1) else first
+
+theorem opening_waits (start tick cap : Nat) (pending : cap ≤ start) :
+    observeCap start none (tick, cap) = none := by
+  simp [observeCap, Nat.not_lt_of_ge pending]
+
+theorem forecast_keeps_first_rise (start tick cap : Nat) (later : List (Nat × Nat))
+    (delivered : start < cap) :
+    ((tick, cap) :: later).foldl (observeCap start) none = some tick := by
+  have keep (xs : List (Nat × Nat)) :
+      xs.foldl (observeCap start) (some tick) = some tick := by
+    induction xs with
+    | nil => rfl
+    | cons p xs ih =>
+      rw [List.foldl_cons]
+      have same : observeCap start (some tick) p = some tick := by
+        unfold observeCap
+        split <;> rfl
+      rwa [same]
+  rw [List.foldl_cons]
+  have first : observeCap start none (tick, cap) = some tick := by
+    simp [observeCap, delivered]
+  rw [first, keep]
+
 -- Natural numbers model the Rust arithmetic when the products and sum fit in u32.
 def funded (slots gas cost : Nat) : Nat :=
   if cost = 0 then slots else min slots (gas / cost)
