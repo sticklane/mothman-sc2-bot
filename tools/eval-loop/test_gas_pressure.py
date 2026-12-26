@@ -14,6 +14,7 @@ from gas_pressure import (
     first_divergence,
     main,
     mine_exchange,
+    opening_cohort,
     opening_wait,
     production_starts,
     production_wait,
@@ -232,6 +233,98 @@ class GasPressure(unittest.TestCase):
         self.assertIsNone(
             production_wait([denied(24), final])["longest_completed_wait"]
         )
+
+    def test_opening_cohort_reports_birth_kind_and_censors_later_events(self):
+        def worker_order(tick, code=1):
+            return {
+                "tick": tick,
+                "commands": [{"ability": 524, "source": 1, "code": code}],
+            }
+
+        match = {
+            "race": "Terran",
+            "player_id": 1,
+            "end_tick": 3600,
+            "stats": {"expansion_order": 2008, "expansion_complete": 3700},
+            "study": {
+                "frames": [
+                    worker_order(900),
+                    worker_order(1188),
+                    worker_order(1460, 44),
+                    worker_order(2008),
+                ]
+            },
+            "checkpoints": [{"tick": 2688, "workers": 18, "hidden_workers": 1}],
+        }
+        game = {
+            "end": 3600,
+            "buildings": [
+                [0, 1, "CommandCenter", 1, 1, 0, None],
+                [955, 1, "Barracks", 2, 2, 2008, None],
+                [2050, 2, "Nexus", 3, 3, 2300, None],
+                [2180, 1, "CommandCenter", 1, 3, 3388, None],
+            ],
+            "born": [
+                [1100, 1, "SCV", 1, 1, 1],
+                [1650, 2, "SCV", 1, 1, 2],
+                [2100, 1, "SCV", 2, 2, 3],
+                [2416, 1, "Marine", 2, 2, 4],
+                [2500, 1, "Marine", None, None, 4],
+                [2780, 1, "Reaper", 2, 2, 5],
+                [3250, 1, "Marine", 2, 2, 6],
+            ],
+        }
+        result = opening_cohort(match, game, 3270)
+        self.assertEqual(
+            result,
+            {
+                "first_production": {
+                    "kind": "Barracks",
+                    "start": 955,
+                    "complete": 2008,
+                    "lost": None,
+                },
+                "workers_during_construction": {
+                    "order_ticks": [1188],
+                    "birth_ticks": [1100],
+                },
+                "first_fighters": [
+                    {"kind": "Marine", "tick": 2416},
+                    {"kind": "Reaper", "tick": 2780},
+                    {"kind": "Marine", "tick": 3250},
+                ],
+                "workers_at_2m": {"visible": 18, "hidden": 1},
+                "expansion_order": 2008,
+                "expansion_complete": None,
+            },
+        )
+        short = opening_cohort(match, game, 1200)
+        self.assertIsNone(short["first_production"]["complete"])
+        self.assertEqual(short["first_fighters"], [])
+        self.assertIsNone(short["workers_at_2m"])
+        self.assertIsNone(short["expansion_order"])
+        self.assertEqual(opening_cohort(match, game, 3500)["expansion_complete"], 3388)
+
+    def test_opening_cohort_does_not_extend_destroyed_first_foundation(self):
+        match = {
+            "race": "Zerg",
+            "player_id": 1,
+            "end_tick": 2600,
+            "stats": {},
+            "checkpoints": [],
+            "study": {"frames": []},
+        }
+        game = {
+            "end": 2600,
+            "buildings": [
+                [780, 1, "SpawningPool", 1, 1, None, 1344],
+                [1420, 1, "SpawningPool", 2, 2, 2400, None],
+            ],
+            "born": [[1500, 1, "Drone", 1, 1, 1]],
+        }
+        result = opening_cohort(match, game, 2600)
+        self.assertEqual(result["first_production"]["lost"], 1344)
+        self.assertEqual(result["workers_during_construction"]["birth_ticks"], [])
 
     def test_construction_cutoff_preserves_pending_sites(self):
         g = {

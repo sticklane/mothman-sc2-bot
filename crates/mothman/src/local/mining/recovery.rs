@@ -19,7 +19,10 @@ fn job(world: &World, before: &World, data: &UnitData, site: &Unit) -> Option<u3
         return None;
     }
     if site.progress >= 1. {
-        return (site.health * 3. < site.health_max).then_some(REPAIR);
+        return (site.health * 3. < site.health_max
+            && world.minerals > 0
+            && (kind.vespene_cost == 0 || world.vespene > 0))
+            .then_some(REPAIR);
     }
     // Only foundations placed by an SCV. Add-ons and orbital morphs
     // progress on their own and cannot take a replacement builder.
@@ -73,6 +76,11 @@ impl Mining {
         sites.sort_by_key(|(site, ability)| (*ability != REPAIR, site.tag));
         let mut excluded = self.transfer_exclusions(world, reserved, orders);
         for (site, ability) in sites {
+            // Repair draws from the bank over time. Observe the post-purchase
+            // balance before starting it. Resuming a paid foundation is free.
+            if ability == REPAIR && orders.iter().any(|o| o.intent == Intent::Production) {
+                continue;
+            }
             if world.allies.values().any(|u| {
                 u.kind == 45
                     && u.health > 0.
@@ -175,6 +183,7 @@ mod tests {
     #[test]
     fn repair_precedes_replacement_but_leaves_paid_and_busy_workers_alone() {
         let (mut world, prior, data) = fixture();
+        world.minerals = 5;
         world.allies.insert(
             3,
             Unit {
@@ -215,6 +224,23 @@ mod tests {
         assert_eq!(orders[1].ability, SMART);
         assert_eq!(orders[1].tags, [2]);
         assert_eq!(orders[1].target, Target::Unit(1));
+        let mut spending = vec![Candidate {
+            source: 1,
+            intent: Intent::Production,
+            ability: 524,
+            tags: vec![3],
+            target: Target::None,
+            value: 1,
+            events: NonZeroU32::MIN,
+        }];
+        mining.recover(&world, &prior, &data, &slots, &mut spending);
+        assert_eq!(spending.len(), 2);
+        assert_eq!(spending[1].ability, SMART);
+        world.minerals = 0;
+        orders.clear();
+        mining.recover(&world, &prior, &data, &slots, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SMART);
     }
 
     #[test]

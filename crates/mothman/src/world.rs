@@ -125,9 +125,19 @@ pub fn reject_placement(
 }
 
 impl PlacementFailures {
-    pub fn advance(&mut self, tick: u32) {
-        // A moving blocker can clear. Retry after ten game seconds.
-        self.0.retain(|site| tick.saturating_sub(site.tick) < 224);
+    pub fn advance(&mut self, world: &World) {
+        // A passing blocker can clear during the retry interval. If a grounded
+        // ally still covers the rejected center, wait until it actually moves.
+        self.0.retain(|site| {
+            world.tick.saturating_sub(site.tick) < 224
+                || (site.delayed
+                    && world.allies.values().any(|unit| {
+                        !unit.flying
+                            && unit.health > 0.
+                            && !world.dead_units.contains(&unit.tag)
+                            && (unit.x - site.point.0).hypot(unit.y - site.point.1) < unit.radius
+                    }))
+        });
     }
 
     pub fn record(&mut self, tick: u32, order: &crate::actions::Action, result: ActionResult) {
@@ -866,16 +876,63 @@ mod tests {
         failures.exclude(321, &mut sites);
         assert_eq!(sites, original);
         failures.record(100, &action, ActionResult(41));
-        failures.advance(104);
+        failures.advance(&World {
+            tick: 104,
+            ..Default::default()
+        });
         failures.exclude(319, &mut sites);
         assert_eq!(sites, original);
         let mut legal = [true, true];
         failures.filter_placements(321, &sites, &mut legal, 5.);
         assert_eq!(legal, [false, true]);
-        failures.advance(324);
+        failures.advance(&World {
+            tick: 324,
+            ..Default::default()
+        });
         let mut sites = original.clone();
         failures.exclude(321, &mut sites);
         assert_eq!(sites, original);
+    }
+
+    #[test]
+    fn rejected_center_waits_for_the_live_ground_blocker_to_leave() {
+        let mut world = World {
+            tick: 500,
+            ..Default::default()
+        };
+        let site = (12., 8.);
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                x: 12.1,
+                y: 8.2,
+                radius: 0.6,
+                health: 30.,
+                ..Default::default()
+            },
+        );
+        let mut failures = PlacementFailures::default();
+        assert!(failures.record_deferred(4, 319, site, ActionResult(44)));
+        failures.advance(&world);
+        let mut points = vec![site, (14., 8.)];
+        failures.exclude(319, &mut points);
+        assert_eq!(points, [(14., 8.)]);
+        for release in ["move", "lift", "death"] {
+            let mut failures = failures.clone();
+            let mut state = World {
+                tick: 504,
+                allies: world.allies.clone(),
+                ..Default::default()
+            };
+            match release {
+                "move" => state.allies.get_mut(&1).unwrap().x += 2.,
+                "lift" => state.allies.get_mut(&1).unwrap().flying = true,
+                _ => state.dead_units.push(1),
+            }
+            failures.advance(&state);
+            assert!(failures.0.is_empty());
+        }
     }
 
     #[test]
@@ -892,7 +949,10 @@ mod tests {
             assert_eq!(legal, [true; 4]);
             failures.filter_placements(321, &sites, &mut legal, 5.);
             assert_eq!(legal, [false, false, false, true]);
-            failures.advance(228);
+            failures.advance(&World {
+                tick: 228,
+                ..Default::default()
+            });
             let mut refreshed = [true; 4];
             failures.filter_placements(321, &sites, &mut refreshed, 5.);
             assert_eq!(refreshed, [true; 4]);

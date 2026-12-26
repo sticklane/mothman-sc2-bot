@@ -2,7 +2,7 @@ pub mod OpeningProgress
 from std.Bool use Bool, false, true, ◌&&◌, and-eq-true_iff
 from std.Path use refl, ◌≡◌
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
-from native.Nat use mul-le-mul_left
+from native.Nat use le_refl, mul-le-mul_left
 from native.Bool use ltb, ltb-eq-true_iff
 
 data Intent : Type 0 where
@@ -445,3 +445,21 @@ spendAheadSafe bank income committed price actual allowed forecast =
   let affordable = (ltb-eq-true_iff price (bank + 1)).0 checks.0 in
   let funded = (ltb-eq-true_iff (committed + price) (bank + income + 1)).0 checks.1 in
   (omega (affordable), omega (affordable, funded, forecast))
+
+-- A preparatory worker leaves room for the natural, gas and first defender.
+-- The mineral claim depends on actual income, while supply uses no forecast.
+prepWorkerPreservesCommitments :
+  (bank income base defender gas worker actual freeHalves defenderHalves workerHalves : ℕ) →
+  (canSpendAhead bank income (base + defender + gas) worker &&
+    canSpendAhead freeHalves 0 defenderHalves workerHalves) ≡ true →
+  income ≤ actual →
+  ((worker ≤ bank) × (workerHalves ≤ freeHalves)) ×
+    ((base + defender + gas ≤ (bank - worker) + actual) ×
+      (defenderHalves ≤ freeHalves - workerHalves))
+prepWorkerPreservesCommitments bank income base defender gas worker actual freeHalves defenderHalves workerHalves allowed forecast =
+  let minerals = canSpendAhead bank income (base + defender + gas) worker in
+  let supply = canSpendAhead freeHalves 0 defenderHalves workerHalves in
+  let checks = (and-eq-true_iff minerals supply).0 allowed in
+  let funds = spendAheadSafe bank income (base + defender + gas) worker actual checks.0 forecast in
+  let slots = spendAheadSafe freeHalves 0 defenderHalves workerHalves 0 checks.1 (le_refl 0) in
+  ((funds.0, slots.0), (funds.1, omega (slots.1)))

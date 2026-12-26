@@ -60,6 +60,12 @@ use std::{collections::BTreeMap, env, error::Error, fs::File, io::Write};
 
 const SUPPORT: u32 = 7;
 
+fn supply_placement_ability(data: &UnitData, ability: Option<u64>) -> bool {
+    data.units.values().any(|unit| {
+        unit.structure && unit.food_provided > 0. && Some(u64::from(unit.ability)) == ability
+    })
+}
+
 #[derive(Default, Serialize)]
 struct Stats {
     capacity_frames: BTreeMap<&'static str, u32>,
@@ -446,7 +452,7 @@ pub fn play(
             .as_deref_mut()
             .map(|w| std::mem::take(&mut w.placement_failures))
             .unwrap_or_default();
-        sites.advance(world.tick);
+        sites.advance(&world);
         for err in &world.action_errors {
             if maxout {
                 deferred.push(json!({
@@ -462,7 +468,8 @@ pub fn play(
                 .units
                 .get(&OpeningBuilding::expansion(race).kind())
                 .is_some_and(|hall| Some(u64::from(hall.ability)) == err.ability);
-            if !(expansion_error || avoid_blocked_sites) {
+            let supply_error = supply_placement_ability(&data, err.ability);
+            if !(expansion_error || supply_error || avoid_blocked_sites) {
                 continue;
             }
             // A late error names the actor, not the build point. Never
@@ -1200,7 +1207,37 @@ pub fn play(
 #[cfg(test)]
 mod rejection_tests {
     use super::*;
-    use mothman::world::Unit;
+    use mothman::world::{Unit, UnitType};
+
+    #[test]
+    fn deferred_supply_placement_requires_a_supply_providing_structure() {
+        let mut data = UnitData::default();
+        for (kind, ability, structure, food_provided) in [
+            (19, 319, true, 8.),
+            (60, 881, true, 8.),
+            (97, 1165, true, 0.),
+            (33, 591, false, 0.),
+            (106, 1344, false, 8.),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    structure,
+                    food_provided,
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert!(supply_placement_ability(&data, Some(319)));
+        assert!(supply_placement_ability(&data, Some(881)));
+        assert!(!supply_placement_ability(&data, Some(1165)));
+        assert!(!supply_placement_ability(&data, Some(591)));
+        assert!(!supply_placement_ability(&data, Some(1344)));
+        assert!(!supply_placement_ability(&data, Some(9999)));
+        assert!(!supply_placement_ability(&data, None));
+    }
 
     #[test]
     fn bounded_rejection_samples_keep_dispatch_state_and_total_count() {

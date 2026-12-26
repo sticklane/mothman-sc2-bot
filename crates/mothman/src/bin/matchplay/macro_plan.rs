@@ -226,7 +226,77 @@ fn funds_reinforcement(
     bank >= building + base + supply + sites * unit
 }
 
+#[cfg(test)]
+#[path = "opening_job_tests.rs"]
+mod opening_job_tests;
+
 impl Frame {
+    // A free town hall can train workers for the planned geyser while the
+    // first producer builds. Keep gas on schedule so it cannot displace
+    // basic defenders. A consumed Drone or shared Larva needs a separate budget.
+    fn gas_worker_target(&self, world: &World, data: &UnitData, bank: Resources) -> Option<u32> {
+        use mothman::local::horizon::can_spend_ahead;
+        let (base, gas) = (self.natural.as_ref()?, self.gas.as_ref()?);
+        let staff = self.workers.workers_including_orders();
+        let target = self.workers_wanted + GasProduction::WORKERS_PER_SITE;
+        if self.sites != 0
+            || !self.building.observed_pending()
+            || self.tech.consumes_worker()
+            || self.rush.is_some()
+            || self.opening.is_some()
+            || self.worker_raid
+            || self.threatened
+            || self.shelter
+            || base.completed_count() != 1
+            || base.observed_pending()
+            || gas.completed()
+            || gas.open_slots().next().is_none()
+            || !(self.workers_wanted..target).contains(&staff)
+            || self.workers.open_slots().next().is_none()
+        {
+            return None;
+        }
+        // A builder en route supplies no construction deadline.
+        let kind = self.building.kind();
+        let progress = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == kind
+                    && u.health > 0.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && u.progress > 0.
+                    && u.progress < 1.
+            })
+            .map(|u| u.progress)
+            .max_by(f32::total_cmp)?;
+        let remaining = (1. - progress) * data.units.get(&kind)?.build_loops;
+        if !remaining.is_finite() || remaining <= 0. {
+            return None;
+        }
+        let defender = self.combat.price();
+        let keep = base.price().minerals + defender.minerals;
+        let income =
+            (income::observe(world, self.race).minerals * f64::from(remaining) / 22.4) as u32;
+        let worker = self.workers.price();
+        (remaining >= data.units.get(&self.race.worker_type())?.build_loops
+            && can_spend_ahead(
+                bank.supply_halves,
+                0,
+                defender.supply_halves,
+                worker.supply_halves,
+            )
+            && can_spend_ahead(
+                bank.minerals,
+                income,
+                keep + gas.price().minerals,
+                worker.minerals,
+            ))
+        .then_some(target)
+    }
+
     pub(super) fn first_gas_status(
         &self,
         tick: u32,
@@ -476,7 +546,14 @@ impl Frame {
 
     // A second provider is useful only if production before it finishes can
     // consume more than the first adds. Each producer gets one purchase.
-    fn supply_goal(&self, world: &World, data: &UnitData, bank: Resources, demand: u32) -> u32 {
+    fn supply_goal(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        demand: u32,
+        expansion: super::natural::Action,
+    ) -> u32 {
         let immediate = u32::from(bank.supply_halves <= demand);
         let Some(base) = &self.natural else {
             return immediate;
@@ -485,6 +562,20 @@ impl Frame {
         // the same production lead time as a second one.
         let pending = u32::from(self.supply.observed_pending());
         let capacity = self.supply.capacity() * pending;
+        // Multiple production buildings can exhaust the first base's supply.
+        // Finish the opening gas commitment before using its surplus.
+        let reserve = match base.completed_count() {
+            0 => return immediate,
+            1 if self.sites > 1
+                && expansion == super::natural::Action::Wait
+                && !base.observed_pending()
+                && self.gas.as_ref().is_none_or(|gas| gas.completed()) =>
+            {
+                0
+            }
+            1 => return immediate,
+            _ => base.price().minerals,
+        };
         if (pending == 0 && immediate == 1)
             || !self.supply.can_start(2)
             || world.food_cap + capacity >= 200
@@ -493,11 +584,7 @@ impl Frame {
             || self.shelter
             || self.worker_raid
             || self.threatened
-            || base.completed_count() < 2
-            || bank.minerals
-                < base.price().minerals
-                    + self.supply.price().minerals
-                    + self.combat.price().minerals
+            || bank.minerals < reserve + self.supply.price().minerals + self.combat.price().minerals
         {
             return immediate;
         }
@@ -538,7 +625,23 @@ impl Frame {
             .filter(|tag| claimed.insert(*tag))
             .count() as u32;
         needed += workers.min(available) * self.workers.price().supply_halves;
-        let missing = needed.saturating_sub(bank.supply_halves + 2 * capacity);
+        // Reserve one provider beyond the next burst. When production
+        // shares Larva, protect the workers for a growing mineral line
+        // until enough Larva remain for a full provider's worth of army.
+        let sharing = self
+            .workers
+            .open_slots()
+            .any(|slot| slot.producer == provider.producer);
+        let spare = (self.supply.open_slots().count() as u32).saturating_sub(1 + workers);
+        let full_cycle = spare * demand.saturating_sub(self.workers.price().supply_halves)
+            >= 2 * self.supply.capacity();
+        let extra = if sharing && !full_cycle && (workers > 0 || base.observed_pending()) {
+            0
+        } else {
+            2 * self.supply.capacity()
+        };
+        let target = needed + extra;
+        let missing = target.saturating_sub(bank.supply_halves + 2 * capacity);
         if missing > 0 && !covers_shortfall(world, data, base.kind(), horizon, missing) {
             pending + 1
         } else {
@@ -669,7 +772,7 @@ impl Frame {
         let goal = if world.food_cap <= 15 {
             u32::from(first_due)
         } else {
-            self.supply_goal(world, data, bank, demand)
+            self.supply_goal(world, data, bank, demand, build_natural)
         };
         if has_home
             && world.food_cap < 200
@@ -978,7 +1081,10 @@ impl Frame {
         {
             return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
         }
-        let workers_due = self.workers.workers_including_orders() < self.workers_wanted
+        let target = self
+            .gas_worker_target(world, data, bank)
+            .unwrap_or(self.workers_wanted);
+        let workers_due = self.workers.workers_including_orders() < target
             && self.workers.open_slots().next().is_some();
         // Only the final choice between a replacement Drone and a pair
         // of Lings changes. All earlier purchases keep their priority.
@@ -1013,7 +1119,7 @@ impl Frame {
                 .reserve_workers(
                     ledger,
                     WorkerPlan {
-                        target: self.workers_wanted,
+                        target,
                         priority: WorkerPriority::AtMost(1),
                         home_under_attack: false,
                         below_army_safety_floor: false,

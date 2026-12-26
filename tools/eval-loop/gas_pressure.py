@@ -13,6 +13,7 @@ from breakoff_review import SETTINGS
 from formation_trial import release_caps
 from native_match import resolve_map, run_match
 from native_opening import sha256
+from opening_parity import ARMY, MINUTE, WORKER
 from play_review import parse
 
 # Offsets are relative to the initial town hall. Each group arrives on one tick.
@@ -458,6 +459,103 @@ def opening_wait(match, until):
     }
 
 
+# Actual start race determines the first basic production building and worker order.
+OPENING_SITES = {
+    "Terran": ("Barracks", "CommandCenter", 524),
+    "Protoss": ("Gateway", "Nexus", 1006),
+    "Zerg": ("SpawningPool", "Hatchery", 1342),
+}
+
+
+def opening_cohort(match, game, until):
+    """Describe observed opening milestones through a shared inclusive cutoff.
+
+    The worker window starts at the first foundation and ends before its
+    completion or destruction. Accepted worker orders and completed births
+    are separate. The 2:00 checkpoint reports visible and hidden workers
+    separately. Expansion order and completion are independent firsts.
+    """
+    end = min(until, match["end_tick"], game["end"])
+    side = match["player_id"]
+    race = match["race"]
+    production, hall, worker_ability = OPENING_SITES[race]
+
+    def observed(tick):
+        return tick if tick is not None and tick <= end else None
+
+    buildings = [
+        (start, name, done, lost)
+        for start, owner, name, _, _, done, lost, *_ in game["buildings"]
+        if owner == side and start <= end
+    ]
+    foundation = min(
+        (row for row in buildings if row[1] == production),
+        key=lambda row: row[0],
+        default=None,
+    )
+    first_site = None
+    if foundation is not None:
+        start, name, done, lost = foundation
+        first_site = {
+            "kind": name,
+            "start": start,
+            "complete": observed(done),
+            "lost": observed(lost),
+        }
+    expansion_complete = min(
+        (
+            done
+            for start, name, done, _ in buildings
+            if name == hall and start > 0 and observed(done) is not None
+        ),
+        default=None,
+    )
+
+    def under_construction(tick):
+        if first_site is None or not first_site["start"] <= tick <= end:
+            return False
+        complete, lost = first_site["complete"], first_site["lost"]
+        return (complete is None or tick < complete) and (lost is None or tick < lost)
+
+    births = [
+        (tick, name)
+        for tick, owner, name, x, _, *_ in game["born"]
+        # The parsed stream also lists type changes, with no birth position.
+        if owner == side and 0 < tick <= end and x is not None
+    ]
+    workforce = next(
+        (
+            {"visible": row["workers"], "hidden": row.get("hidden_workers")}
+            for row in match["checkpoints"]
+            if row["tick"] == 2 * MINUTE <= end
+        ),
+        None,
+    )
+    return {
+        "first_production": first_site,
+        "workers_during_construction": {
+            "order_ticks": [
+                command["tick"]
+                for command in orders(match)
+                if command.get("source") == 1
+                and command["ability"] == worker_ability
+                and under_construction(command["tick"])
+            ],
+            "birth_ticks": [
+                tick
+                for tick, name in births
+                if name == WORKER[race] and under_construction(tick)
+            ],
+        },
+        "first_fighters": [
+            {"kind": name, "tick": tick} for tick, name in births if name in ARMY
+        ][:3],
+        "workers_at_2m": workforce,
+        "expansion_order": observed(match["stats"].get("expansion_order")),
+        "expansion_complete": expansion_complete,
+    }
+
+
 def raid_outcomes(match, game, ticks):
     """Measure recovery and the following attack at fixed times in one replay."""
     from route_stalls import routes
@@ -557,7 +655,10 @@ def compare(before, after, *, relax_trial=False, raid_ticks=()):
                 else {}
             ),
             **(
-                {"opening": opening_wait(m, attack)}
+                {
+                    "opening": opening_wait(m, attack),
+                    "opening_cohort": opening_cohort(m, g, t1),
+                }
                 if m["study"].get("start") == 4
                 else {}
             ),
