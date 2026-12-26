@@ -98,6 +98,27 @@ class MaxoutBooksTest(unittest.TestCase):
         with patch("maxout_books._references", return_value=({}, {})):
             self.assertIsNone(compare({"race": "Zerg"}, "Terran"))
 
+    def test_gateway_reversion_is_not_construction_and_warp_in_is_training(self):
+        host = opening_host(
+            "Protoss",
+            [(0, 12), (4, 14), (8, 16), (12, 17), (16, 17), (20, 25)],
+            [
+                receipt(4, 881),  # Pylon.
+                receipt(8, 883),  # Gateway.
+                receipt(12, 882),  # Assimilator.
+                receipt(16, 1520),  # Warp Gate reverting to a Gateway.
+                receipt(20, 1418),  # Warp-in Sentry.
+            ],
+        )
+        result = compare(host, "Protoss")
+        for view in (result, result["opening"]):
+            gateways = [row for row in view["steps"] if row["target"] == "gateway"]
+            self.assertEqual([row["accepted_tick"] for row in gateways], [8, None, None])
+        sentry = next(row for row in result["opening"]["steps"] if row["target"] == "sentry")
+        self.assertEqual(sentry["accepted_ability"], 1418)
+        self.assertEqual(sentry["accepted_tick"], 20)
+        self.assertEqual(len(sentry["orders"]), 1)
+
     def test_opening_counts_initial_assets_and_keeps_actual_order_supply(self):
         host = opening_host(
             "Zerg",
@@ -133,6 +154,7 @@ class MaxoutBooksTest(unittest.TestCase):
         steps = [
             {
                 "index": index,
+                "kind": "train",
                 "target_sym": "zergling",
                 "target_count": count,
                 "trigger": {"kind": "supply", "threshold": threshold},
@@ -146,7 +168,7 @@ class MaxoutBooksTest(unittest.TestCase):
             [receipt(tick, 1343) for tick in (8, 16, 20, 24)],
         )
         catalog = {"ZvT": {"id": "fixture", "matchup": "ZvT", "steps": steps}}
-        with patch("maxout_books._references", return_value=(catalog, {1343: "zergling"})):
+        with patch("maxout_books._references", return_value=(catalog, {1343: ("zergling", "train")})):
             opening = compare(host, "Terran")["opening"]
         self.assertEqual(opening["supply_limit"], 50)
         observed = opening["steps"]

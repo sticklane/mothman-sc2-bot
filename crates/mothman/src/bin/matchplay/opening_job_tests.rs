@@ -12,7 +12,7 @@ fn book_releases_once_after_fifty_or_immediately_on_pressure() {
         .unwrap();
     let job = book_order::Job {
         step: &book.steps[9],
-        following: Some(&book.steps[10]),
+        following: &book.steps[10..],
         triggered: false,
         ready: true,
     };
@@ -56,7 +56,7 @@ fn book_releases_once_after_fifty_or_immediately_on_pressure() {
         .unwrap();
     let job = book_order::Job {
         step: milestone,
-        following: None,
+        following: &[],
         ..job
     };
     let mut w = World {
@@ -83,7 +83,7 @@ fn every_standard_structure_has_a_placement_path() {
             }
             let job = book_order::Job {
                 step,
-                following: None,
+                following: &[],
                 triggered: true,
                 ready: true,
             };
@@ -107,7 +107,7 @@ fn book_uses_a_ready_powered_producer_and_checks_the_live_ability() {
         .unwrap();
     let mut job = book_order::Job {
         step: book.steps.iter().find(|s| s.target_sym == "adept").unwrap(),
-        following: None,
+        following: &[],
         triggered: true,
         ready: false,
     };
@@ -139,6 +139,39 @@ fn book_uses_a_ready_powered_producer_and_checks_the_live_ability() {
     assert_eq!(plan.open_slots().next().unwrap().producer, ProducerTag(7));
     data.units.get_mut(&311).unwrap().ability += 1;
     assert!(job.product(&world, &data, race).is_none());
+}
+
+#[test]
+fn worker_uses_a_paid_foundation_window_without_delaying_the_orbital() {
+    let book = mothman::books::catalog()
+        .lookup("TvP-REAPER-FE-3RAX-STIM")
+        .unwrap();
+    let job = book_order::Job {
+        step: &book.steps[3],
+        following: &book.steps[4..],
+        triggered: false,
+        ready: false,
+    };
+    assert_eq!(job.step.target_sym, "reaper");
+    let (mut world, data) = opening();
+    world.food_cap = 23;
+    world.food_used = 17;
+    let decide = |w: &World, cash| {
+        observed(w, &data)
+            .worker_window(w, &data, bank(cash, 12), job)
+            .map(|c| c.name())
+    };
+    // A half-built Barracks leaves two SCV cycles. At 80 percent a
+    // fresh SCV would occupy the hall when it should morph.
+    assert_eq!(decide(&world, 250), Some("worker"));
+    assert_ne!(decide(&world, 49), Some("worker"));
+    world.food_used = 18;
+    assert_eq!(decide(&world, 250), Some("save"));
+    world.food_used = 17;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 0.8;
+    assert_eq!(decide(&world, 250), Some("save"));
+    world.dead_units.push(FOUNDATION);
+    assert_eq!(decide(&world, 250), None);
 }
 
 #[test]

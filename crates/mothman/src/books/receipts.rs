@@ -163,8 +163,13 @@ impl Receipts {
 
 impl Receipt {
     fn matches_order(&self, order: &Order) -> bool {
+        let kind = match self.step.kind {
+            StepKind::Expand => StepKind::Build,
+            kind => kind,
+        };
         (order.ability == self.ability
-            || symbols::ability(order.ability) == Some(self.step.target_sym.as_str()))
+            || symbols::order_kind(order.ability) == Some(kind)
+                && symbols::ability(order.ability) == Some(self.step.target_sym.as_str()))
             && match self.target {
                 Target::None => order.target == 0 && order.point.is_none(),
                 Target::Point { x, y } => order.point.is_some_and(|point| near((x, y), point)),
@@ -263,6 +268,31 @@ mod tests {
                 x: 4.,
                 y: 6.,
                 ..unit(3, 60)
+            },
+        );
+        receipts.reconcile(&world);
+        assert!(receipts.is_empty());
+    }
+
+    #[test]
+    fn warp_in_projects_one_unit_until_its_foundation_is_visible() {
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 133));
+        let mut receipts = Receipts::default();
+        let target = Target::Point { x: 4., y: 6. };
+        receipts.accepted(&world, 1, 1414, target, step("stalker"));
+        assert_eq!(
+            receipts.projected(&BookWorld::default()).produced_units["stalker"],
+            1
+        );
+        world.tick += 1;
+        world.allies.insert(
+            2,
+            Unit {
+                x: 4.,
+                y: 6.,
+                progress: 0.2,
+                ..unit(2, 74)
             },
         );
         receipts.reconcile(&world);

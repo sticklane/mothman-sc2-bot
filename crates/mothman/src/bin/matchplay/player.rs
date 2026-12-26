@@ -245,6 +245,7 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 #[derive(Default)]
 pub struct Experiment {
     pub maxout: bool,
+    pub maxout_book: Option<&'static mothman::books::Playbook>,
     pub through_contact: bool,
     pub through_limit: bool,
     pub shelter: bool,
@@ -258,6 +259,7 @@ pub fn play(
     args: Vec<String>,
     Experiment {
         maxout,
+        maxout_book,
         through_contact,
         through_limit,
         shelter,
@@ -307,6 +309,26 @@ pub fn play(
         study_start,
         mut directive,
     } = launch;
+    if let Some(book) = maxout_book {
+        if !maxout || !matches!(mode, launch::Mode::Host { .. }) {
+            return Err("--maxout-book requires a local idle-guest host".into());
+        }
+        if !use_gas
+            || !expand
+            || rush_goal
+            || fixed_pool
+            || auto_opening
+            || guard_expansion
+            || shadow_book.is_some()
+        {
+            return Err("--maxout-book requires gas, expansion and sole opening control".into());
+        }
+        if *requested != format!("{:?}", book.matchup.races().0) {
+            return Err("--maxout-book requires a matching declared own race".into());
+        }
+    }
+    let shadow_book = maxout_book.or(shadow_book);
+    let play_book = play_book || maxout_book.is_some();
     use mothman::defense::Directive;
     if steady && directive.replace(Directive::SteadyFire).is_some() {
         return Err("choose one combat directive".into());
@@ -314,6 +336,9 @@ pub fn play(
     let mut study = study_start
         .map(|start| study::Study::new(start, limit))
         .transpose()?;
+    // Activate the book after the initial frame without collecting a second
+    // per-frame study alongside the maxout checkpoints and book trace.
+    let study_start = study_start.or(maxout_book.map(|_| 4));
     let prefix = maxout && matches!(mode, launch::Mode::Computer { .. });
     if (through_contact || through_limit) && !prefix {
         return Err("continued play requires a seeded computer drill".into());
@@ -333,6 +358,15 @@ pub fn play(
     }
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
+    if let Some(book) = maxout_book {
+        // A concrete roster race fixes the guest's race without exposing a
+        // Random choice through transport metadata.
+        let expected = format!("{:?}", book.matchup.races().1);
+        if opponent.is_none_or(|race| format!("{race:?}") != expected) {
+            game.close()?;
+            return Err(format!("--maxout-book requires a guest playing {expected}").into());
+        }
+    }
     let mut pool = None;
     let mut rush = None;
     let mut mobility = None;
@@ -510,7 +544,8 @@ pub fn play(
                 .get(&OpeningBuilding::expansion(race).kind())
                 .is_some_and(|hall| Some(u64::from(hall.ability)) == err.ability);
             let supply_error = supply_placement_ability(&data, err.ability);
-            if !(expansion_error || supply_error || avoid_blocked_sites) {
+            let warp_error = failed.is_some_and(|o| mothman::books::symbols::is_warp_in(o.ability));
+            if !(expansion_error || supply_error || warp_error || avoid_blocked_sites) {
                 continue;
             }
             let point = failed.and_then(|order| match order.target {
@@ -573,7 +608,7 @@ pub fn play(
         frame.pair_due = early_pair && first_pair.len() < 2;
         let danger = if let Some(trace) = &mut books {
             let (danger, scouts) = threats::signals(&world, &data, &map.start_locations);
-            if world.tick < limit {
+            if world.tick < limit && script.release.is_none() {
                 trace.observe(
                     &world,
                     &data,
@@ -664,6 +699,9 @@ pub fn play(
             let danger = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
             frame.book_order = script.observe(&world, job, danger);
             frame.prepare_book_sites(&mut script, &mut game, &world, &data, &structures)?;
+        }
+        if race == WorkerRace::Protoss {
+            frame.prepare_warps(&mut game, &world, &data, &structures)?;
         }
         let queens = frame.queen.as_ref().map_or(&[][..], |q| q.completed_tags());
         let buffs = world

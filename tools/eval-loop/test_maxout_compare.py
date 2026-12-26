@@ -13,6 +13,7 @@ from maxout_compare import (
     replay_lobby_seed,
     start_position,
 )
+from maxout_duel import macro_book
 from native_opening import sha256
 from test_maxout_review import host
 
@@ -31,7 +32,7 @@ class ComparisonTests(unittest.TestCase):
         for path in (self.baseline, self.candidate):
             path.parent.mkdir()
 
-    def fixture(self, path, selected, *, faster=False, clean=False):
+    def fixture(self, path, selected, *, faster=False, clean=False, named=False):
         rows = []
         for name, profile, race in selected:
             case = {
@@ -43,6 +44,8 @@ class ComparisonTests(unittest.TestCase):
             }
             if profile.endswith("R"):
                 case["policy"]["rush_goal"] = True
+            if named:
+                case["play_book"] = macro_book(race, case["opponent"])
             end = {"used": 200, "cap": 200, "enemy": 0}
             capped = {"used": 15, "cap": 15, "enemy": 0, "idle_producers": 1}
             if clean:
@@ -81,6 +84,8 @@ class ComparisonTests(unittest.TestCase):
                 "result": "Maxed",
                 "stats": {},
             }
+            if named:
+                player["play_book"] = case["play_book"]
             report = {
                 **details,
                 "case": case,
@@ -369,6 +374,74 @@ class ComparisonTests(unittest.TestCase):
             decode.return_value = [guest, {**birth, "_gameloop": 8}]
             with self.assertRaisesRegex(ValueError, "missing starting town hall"):
                 start_position(self.baseline, host)
+
+    def test_explicit_named_candidate_pairs_only_with_matching_release_controls(self):
+        selected = [("X-T-v-Z", "X", "Terran"), ("XR-Z-v-Z", "XR", "Zerg")]
+        self.fixture(self.baseline, selected)
+        self.fixture(self.candidate, selected[:1], faster=True, named=True)
+        with self.assertRaisesRegex(ValueError, "modes differ"):
+            compare(self.baseline, self.candidate)
+        pairs = compare(self.baseline, self.candidate, macro_books=True)
+        self.assertEqual([pair["id"] for pair in pairs], ["X-T-v-Z"])
+        self.assertIsNone(pairs[0]["baseline"]["play_book"])
+        self.assertEqual(
+            pairs[0]["candidate"]["play_book"], "TvZ-REAPER-FE-111-BIO-TANK"
+        )
+        rendered = markdown(pairs)
+        self.assertIn(
+            "ordinary release policy (executable SHA-256 `baseline`)", rendered
+        )
+        self.assertIn("named macro books (executable SHA-256 `candidate`)", rendered)
+        self.assertIn("executables differ", rendered)
+        self.assertIn("| X-T-v-Z | TvZ-REAPER-FE-111-BIO-TANK |", rendered)
+        with self.assertRaisesRegex(ValueError, "unbooked baseline"):
+            compare(self.candidate, self.baseline, macro_books=True)
+
+        self.fixture(self.candidate, [("T-v-Z", "T", "Terran")], named=True)
+        with self.assertRaisesRegex(ValueError, "candidate only"):
+            compare(self.baseline, self.candidate, macro_books=True)
+
+    def test_named_mode_keeps_input_and_trace_checks_in_both_directions(self):
+        selected = [("T-v-Z", "T", "Terran")]
+        self.fixture(self.baseline, selected, named=True)
+        [row] = self.fixture(self.candidate, selected, named=True)
+        self.assertEqual(len(compare(self.baseline, self.candidate)), 1)
+        with self.assertRaisesRegex(ValueError, "unbooked baseline"):
+            compare(self.baseline, self.candidate, macro_books=True)
+
+        trace = self.candidate.parent / "T-v-Z.json"
+        report = json.loads(trace.read_bytes())
+        report["host"]["play_book"] = "TvT-DOUBLE-GAS-111-RAVEN-TANK"
+        trace.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "macro book or declared matchup"):
+            compare(self.baseline, self.candidate)
+
+        self.fixture(self.baseline, selected)
+        self.candidate.write_text(json.dumps([row | {"seed": 25}]))
+        with self.assertRaisesRegex(ValueError, "inputs differ in seed"):
+            compare(self.baseline, self.candidate, macro_books=True)
+
+        del report["case"]["play_book"]
+        trace.write_text(json.dumps(report))
+        self.candidate.write_text(json.dumps([row]))
+        with self.assertRaisesRegex(ValueError, "matrix and saved trace"):
+            compare(self.baseline, self.candidate, macro_books=True)
+
+        self.fixture(self.candidate, selected)
+        report = json.loads(trace.read_bytes())
+        report["host"]["play_book"] = "TvZ-REAPER-FE-111-BIO-TANK"
+        trace.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "unexpected maxout macro book"):
+            compare(self.baseline, self.candidate)
+
+    def test_rejects_mixed_book_modes_even_if_unpaired(self):
+        selected = [("T-v-Z", "T", "Terran"), ("Z-v-Z", "Z", "Zerg")]
+        rows = self.fixture(self.baseline, selected)
+        rows[1]["play_book"] = "ZvZ-16-HATCH-BANE-ROACH"
+        self.baseline.write_text(json.dumps(rows))
+        self.fixture(self.candidate, selected[:1], named=True)
+        with self.assertRaisesRegex(ValueError, "mixed macro book modes"):
+            compare(self.baseline, self.candidate, macro_books=True)
 
     def test_rejects_duplicates_missing_cases_and_mixed_builds(self):
         selected = [("P-v-Z", "P", "Protoss"), ("T-v-Z", "T", "Terran")]

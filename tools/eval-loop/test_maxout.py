@@ -94,10 +94,11 @@ class DrillTests(unittest.TestCase):
         ]
         self.commands = [self.command(0)]
         self.archive = SimpleNamespace(read_file=lambda name: name.encode())
+        self.replay_races = [b"Terran", b"Zerg"]
         protocol = SimpleNamespace(
             decode_replay_details=lambda _data: {
                 "m_playerList": [
-                    {"m_observe": 0, "m_race": race} for race in (b"Terran", b"Zerg")
+                    {"m_observe": 0, "m_race": race} for race in self.replay_races
                 ]
             },
             decode_replay_tracker_events=lambda _data: iter(self.tracker),
@@ -272,6 +273,75 @@ class DrillTests(unittest.TestCase):
         self.header["m_elapsedGameLoops"] = limit
         self.assertEqual(run("--report-only"), 1)
         launch.assert_not_called()
+
+    @patch("maxout.run_cell")
+    def test_macro_book_cli_selects_all_standard_fixed_and_pinned_profiles(self, run):
+        _, binary, map_path, out, *_ = self.args
+        races = ("Protoss", "Terran", "Zerg")
+        matrix = [
+            {
+                "id": f"{profile_id}-v-{opponent[0]}",
+                "profile": profile,
+                "race": race,
+                "opponent": opponent,
+            }
+            for race in races
+            for opponent in races
+            for profile, profile_id in (
+                (race[0], race[0]),
+                ("X", f"X-{race[0]}"),
+                (f"{race[0]}R", f"{race[0]}R"),
+                ("XR", f"XR-{race[0]}"),
+            )
+        ]
+        run.side_effect = lambda cell, *_: {**cell, "clean": True}
+        args = ["maxout.py", str(binary), str(out), str(map_path), str(out)]
+        with (
+            patch("maxout.cases", return_value=matrix),
+            patch("maxout.markdown", return_value="fixture"),
+            patch("sys.argv", args + ["--macro-books"]),
+        ):
+            self.assertEqual(main(), 0)
+        rows = json.loads((out / "matrix.json").read_text())
+        self.assertEqual(len(rows), 18)
+        self.assertEqual({r["profile"] for r in rows}, {"P", "T", "Z", "X"})
+        self.assertEqual(len({r["play_book"] for r in rows}), 9)
+        pinned = next(r for r in rows if r["id"] == "X-T-v-Z")
+        fixed = next(r for r in rows if r["id"] == "T-v-Z")
+        self.assertEqual(pinned["play_book"], fixed["play_book"])
+
+    @patch("maxout.maxout_duel.run")
+    def test_named_book_launch_and_cache_validate_both_modes(self, launch):
+        case, *args, _ = self.args
+        book = "TvZ-REAPER-FE-111-BIO-TANK"
+        named = {**case, "play_book": book}
+        self.game["host"]["play_book"] = book
+        launch.return_value = self.game
+        row = run_cell(named, *args, False)
+        self.assertEqual(launch.call_args.kwargs, {"play_book": book})
+        self.assertEqual(row["play_book"], book)
+        self.assertIn("| Case | Macro book |", markdown([row]))
+        self.assertIn(f"| {book} |", markdown([row]))
+        self.assertEqual(run_cell(named, *args, True)["play_book"], book)
+        self.replay_races[1] = b"Protoss"
+        with self.assertRaisesRegex(ValueError, "replay participants"):
+            run_cell(named, *args, True)
+        self.replay_races[1] = b"Zerg"
+        with self.assertRaisesRegex(ValueError, "inputs or replay changed"):
+            run_cell(case, *args, True)
+
+        del self.game["host"]["play_book"]
+        self.trace.write_text(json.dumps(self.game))
+        with self.assertRaisesRegex(ValueError, "macro book"):
+            run_cell(named, *args, True)
+        self.game["case"] = case
+        self.review()
+        with self.assertRaisesRegex(ValueError, "inputs or replay changed"):
+            run_cell(named, *args, True)
+        self.game["host"]["play_book"] = book
+        with self.assertRaisesRegex(ValueError, "unexpected maxout macro book"):
+            self.review()
+        launch.assert_called_once()
 
     def test_invalidating_stale_and_contaminated_games(self):
         h = self.game["host"]

@@ -357,7 +357,7 @@ pub fn prereqs_ready(step: &Step, world: &BookWorld) -> bool {
         (StepKind::Morph, "orbital-command" | "planetary-fortress") => {
             sum(ready, &["command-center", "command-center-flying"]) > 0
         }
-        (StepKind::Morph, "lair" | "hive" | "greater-spire") => {
+        (StepKind::Morph, "lair" | "hive" | "greater-spire" | "warp-gate") => {
             morph_parent(&step.target_sym).is_some_and(|parent| count(ready, parent) > 0)
         }
         (StepKind::Morph, "archon") => sum(live, &["high-templar", "dark-templar"]) >= 2,
@@ -631,6 +631,33 @@ mod tests {
         scouts: Option<&ScoutSignals>,
     ) -> BookFront<'a> {
         evaluate(book, world, scouts, |id| catalog().lookup(id))
+    }
+
+    #[test]
+    fn warp_gate_morph_requires_a_gateway_and_its_research() {
+        let mut step = catalog()
+            .followups
+            .iter()
+            .flat_map(|book| &book.steps)
+            .find(|step| step.target_sym == "gateway")
+            .unwrap()
+            .clone();
+        step.kind = StepKind::Morph;
+        step.target_sym = "warp-gate".into();
+        step.producer_slot = "gateway".into();
+        step.prereqs = vec!["warp-gate-research".into()];
+
+        let mut world = BookWorld {
+            ready_buildings: BTreeMap::from([("gateway".into(), 1)]),
+            ..BookWorld::default()
+        };
+        assert!(!prereqs_ready(&step, &world));
+        world
+            .researched_upgrades
+            .insert("warp-gate-research".into());
+        assert!(prereqs_ready(&step, &world));
+        world.ready_buildings = BTreeMap::from([("warp-gate".into(), 1)]);
+        assert!(!prereqs_ready(&step, &world));
     }
 
     #[test]

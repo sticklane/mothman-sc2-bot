@@ -9,6 +9,7 @@ from maxout_duel import CAPS, run, validate
 from native_duel import RUN_DUEL
 from native_opening import SC2, sha256
 
+BOOK = "TvZ-REAPER-FE-111-BIO-TANK"
 POLICY = {"gas": True, "expand": True, "support_tech": True, "wait_for_support": True}
 
 
@@ -42,6 +43,32 @@ class ValidateTests(unittest.TestCase):
     def test_accepts_resolved_race_and_different_guest_end(self):
         host, guest = reports()
         self.assertEqual(self.validate(host, guest), {"host": host, "guest": guest})
+
+    def test_named_book_requires_exact_metadata_and_a_pinned_matchup(self):
+        host, guest = reports()
+        host.update(requested="Terran", opponent_requested="Zerg", play_book=BOOK)
+        self.assertEqual(
+            validate(lines(host, guest), 789, "Terran", "Zerg", 2048, play_book=BOOK),
+            {"host": host, "guest": guest},
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected maxout macro book"):
+            validate(lines(host, guest), 789, "Terran", "Zerg", 2048)
+        for change in (
+            {"play_book": None},
+            {"play_book": BOOK.lower()},
+            {"opponent_requested": "Protoss"},
+            {"requested": "Random"},
+            {"race": "Zerg"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate(
+                    lines(host | change, guest),
+                    789,
+                    "Terran",
+                    "Zerg",
+                    2048,
+                    play_book=BOOK,
+                )
 
     def test_limit_is_a_valid_outcome_only_at_the_requested_tick(self):
         host, guest = reports()
@@ -105,11 +132,11 @@ class RunTests(unittest.TestCase):
             self.binary, self.sc2map, 789, "Random", "Zerg", policy, 2048, self.replay
         )
 
-    def fake_sc2(self, command, **kwargs):
+    def fake_sc2(self, command, *, report=None, **kwargs):
         mount = next(arg for arg in command if arg.endswith(":/captures:rw"))
         capture = Path(mount.removesuffix(":/captures:rw")) / "match.SC2Replay"
         capture.write_bytes(b"MPQreplay")
-        return subprocess.CompletedProcess(command, 0, lines(*reports()))
+        return subprocess.CompletedProcess(command, 0, lines(*(report or reports())))
 
     @patch("maxout_duel.subprocess.run")
     def test_launches_same_binary_and_publishes_replay(self, launch):
@@ -145,6 +172,51 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["map"], "Map.SC2Map")
         self.assertEqual(report["replay_path"], str(self.replay))
         self.assertEqual(report["replay_sha256"], sha256(self.replay))
+
+    @patch("maxout_duel.subprocess.run")
+    def test_named_book_option_follows_shared_duel_flags(self, launch):
+        host, guest = reports()
+        host.update(requested="Terran", opponent_requested="Zerg", play_book=BOOK)
+        launch.side_effect = lambda command, **kwargs: self.fake_sc2(
+            command, report=(host, guest), **kwargs
+        )
+        report = run(
+            self.binary,
+            self.sc2map,
+            789,
+            "Terran",
+            "Zerg",
+            POLICY,
+            2048,
+            self.replay,
+            play_book=BOOK,
+        )
+        command = launch.call_args.args[0]
+        shared = command[command.index(RUN_DUEL) + 10 :]
+        self.assertEqual(shared[0], "--maxout")
+        self.assertEqual(shared[-2:], ["--maxout-book", BOOK])
+        self.assertEqual(report["host"]["play_book"], BOOK)
+
+    @patch("maxout_duel.subprocess.run")
+    def test_refuses_mismatched_or_rush_book_before_launch(self, launch):
+        for race, policy, book in (
+            ("Terran", POLICY, "TvT-DOUBLE-GAS-111-RAVEN-TANK"),
+            ("Terran", POLICY | {"rush_goal": True}, BOOK),
+            ("Random", POLICY, BOOK),
+        ):
+            with self.subTest(race=race, policy=policy), self.assertRaises(ValueError):
+                run(
+                    self.binary,
+                    self.sc2map,
+                    789,
+                    race,
+                    "Zerg",
+                    policy,
+                    2048,
+                    self.replay,
+                    play_book=book,
+                )
+        launch.assert_not_called()
 
     @patch("maxout_duel.subprocess.run")
     def test_does_not_publish_on_invalid_report(self, launch):

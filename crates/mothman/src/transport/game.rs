@@ -3,7 +3,7 @@ use super::{Client, Result};
 use crate::actions::{Action, ActionResult, encode_request};
 use crate::world::{DecodeError, MapInfo, UnitData, World};
 use prost::Message;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 #[derive(Message)]
@@ -543,6 +543,51 @@ fn vitals_call(values: &[(u64, f32, f32)]) -> Result<Call> {
     Ok(Call::Debug(Debug { commands }))
 }
 
+fn ability_call(abilities: Vec<AbilityRequest>, ignore_resource_requirements: bool) -> Call {
+    Call::Query(Query {
+        abilities,
+        ignore_resource_requirements,
+        ..Default::default()
+    })
+}
+
+fn ability_results(
+    response: Response,
+    mut requested: HashSet<u64>,
+) -> Result<HashMap<u64, Vec<u32>>> {
+    let query = response.query.ok_or("no SC2 query response")?;
+    if query.abilities.len() != requested.len() {
+        return Err(format!(
+            "SC2 returned {} ability results, expected {}",
+            query.abilities.len(),
+            requested.len()
+        )
+        .into());
+    }
+    query
+        .abilities
+        .into_iter()
+        .map(|reply| {
+            if !requested.remove(&reply.tag) {
+                return Err(
+                    format!("unexpected or duplicate SC2 ability tag {}", reply.tag).into(),
+                );
+            }
+            let ids = reply
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    u32::try_from(entry.id)
+                        .ok()
+                        .filter(|&id| id > 0)
+                        .ok_or_else(|| format!("invalid SC2 ability ID for tag {}", reply.tag))
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((reply.tag, ids))
+        })
+        .collect()
+}
+
 fn placement_call(ability: u32, builder: u64, points: &[(f32, f32)]) -> Result<Call> {
     let ability = i32::try_from(ability)
         .ok()
@@ -935,6 +980,29 @@ impl LocalGame {
         Ok(World::decode(&self.call(Call::Observe(()))?.0, self.owner)?)
     }
 
+    /// Query currently usable ability IDs for each observed unit tag in one request.
+    /// An empty ability list is a valid reply. Ignoring resource requirements
+    /// leaves minerals, gas and supply to the caller's production ledger.
+    pub fn available_abilities(
+        &mut self,
+        unit_tags: &[u64],
+        ignore_resource_requirements: bool,
+    ) -> Result<HashMap<u64, Vec<u32>>> {
+        if unit_tags.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let requested: HashSet<_> = unit_tags.iter().copied().collect();
+        if requested.len() != unit_tags.len() || requested.contains(&0) {
+            return Err("SC2 ability queries require distinct nonzero unit tags".into());
+        }
+        let abilities = unit_tags
+            .iter()
+            .map(|&unit_tag| AbilityRequest { unit_tag })
+            .collect();
+        let (_, response) = self.call(ability_call(abilities, ignore_resource_requirements))?;
+        ability_results(response, requested)
+    }
+
     /// One resource-aware request for reloading combatants in this observation.
     #[cfg(feature = "formation")]
     pub fn ready_abilities(&mut self, world: &mut World, data: &UnitData) -> Result<()> {
@@ -957,10 +1025,7 @@ impl LocalGame {
         if abilities.is_empty() {
             return Ok(());
         }
-        let (_, response) = self.call(Call::Query(Query {
-            abilities,
-            ..Default::default()
-        }))?;
+        let (_, response) = self.call(ability_call(abilities, false))?;
         if let Some(q) = response.query {
             for reply in q.abilities {
                 if let Some(unit) = world.allies.get_mut(&reply.tag)
@@ -1316,6 +1381,88 @@ mod tests {
             (2, 10.0, f32::INFINITY),
         ] {
             assert!(vitals_call(&[valid, invalid]).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn ability_batch_matches_python_sc2_descriptor() {
+        let tags = [0x1_2345_6789, 17];
+        for ignore in [false, true] {
+            let request = Request {
+                id: 7,
+                call: Some(ability_call(
+                    tags.into_iter()
+                        .map(|unit_tag| AbilityRequest { unit_tag })
+                        .collect(),
+                    ignore,
+                )),
+            };
+            // Python s2clientprotocol Request(query=...).SerializeToString().
+            assert_eq!(
+                request.encode_to_vec(),
+                [
+                    114,
+                    14,
+                    18,
+                    6,
+                    8,
+                    137,
+                    207,
+                    149,
+                    154,
+                    18,
+                    18,
+                    2,
+                    8,
+                    17,
+                    32,
+                    u8::from(ignore),
+                    136,
+                    6,
+                    7
+                ],
+            );
+        }
+        // Reverse reply order so the empty response is attributed by tag.
+        let response = Response::decode(
+            [
+                114, 30, 18, 5, 16, 17, 24, 133, 1, 18, 21, 10, 5, 8, 133, 11, 16, 1, 10, 3, 8,
+                240, 11, 16, 137, 207, 149, 154, 18, 24, 133, 1, 136, 6, 7,
+            ]
+            .as_slice(),
+        )
+        .unwrap();
+        let abilities = ability_results(response, tags.into_iter().collect()).unwrap();
+        assert_eq!(abilities[&tags[0]], [1413, 1520]);
+        assert!(abilities[&tags[1]].is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_or_mismatched_ability_replies() {
+        let reply = |rows: &[(u64, i32)]| Response {
+            query: Some(QueryResponse {
+                abilities: rows
+                    .iter()
+                    .map(|&(tag, id)| Abilities {
+                        tag,
+                        entries: vec![Available { id }],
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let tags = HashSet::from([1, 2]);
+        assert!(ability_results(Response::default(), tags.clone()).is_err());
+        for rows in [
+            &[(1, 1413)][..],
+            &[(1, 1413), (1, 1413)],
+            &[(1, 1413), (3, 1413)],
+            &[(1, 1413), (2, -1)],
+            &[(1, 1413), (2, 0)],
+        ] {
+            assert!(ability_results(reply(rows), tags.clone()).is_err());
         }
     }
 

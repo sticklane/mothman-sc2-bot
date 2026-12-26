@@ -7,6 +7,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from maxout_books import RACE_KEYS, _references
 from native_duel import RUN_DUEL
 from native_match import RACES, publish_replay, replay_capture
 from native_opening import IMAGE, SC2, SC2_HOME, sha256
@@ -23,16 +24,26 @@ POLICY_FLAGS = (
 )
 
 
-def validate(stdout, seed, race, opponent, limit):
+def macro_book(race, opponent):
+    """Select the exact catalog ID for a pinned standard matchup."""
+    races = RACE_KEYS.get(race), RACE_KEYS.get(opponent)
+    books, _ = _references()
+    book = books.get(f"{races[0]}v{races[1]}") if all(races) else None
+    if book is None:
+        raise ValueError(f"no standard macro book for {race} vs {opponent}")
+    return book["id"]
+
+
+def validate(stdout, seed, race, opponent, limit, *, play_book=None):
     records = stdout.splitlines()
     if len(records) != 2:
         raise ValueError("expected a host report and one idle guest report")
     host, guest = (json.loads(record) for record in records)
-    verify(host, guest, seed, race, opponent, limit)
+    verify(host, guest, seed, race, opponent, limit, play_book=play_book)
     return {"host": host, "guest": guest}
 
 
-def verify(host, guest, seed, race, opponent, limit):
+def verify(host, guest, seed, race, opponent, limit, *, play_book=None):
     expected = {
         "mode": "host",
         "seed": seed,
@@ -49,6 +60,17 @@ def verify(host, guest, seed, race, opponent, limit):
     actual = host.get("race")
     if actual not in RACES[:-1] or (race != "Random" and actual != race):
         raise ValueError("unexpected resolved host race")
+    if play_book is None:
+        if "play_book" in host:
+            raise ValueError("unexpected maxout macro book")
+    elif (
+        play_book != macro_book(race, opponent)
+        or host.get("play_book") != play_book
+        or host.get("opponent_requested") != opponent
+    ):
+        raise ValueError(
+            "maxout macro book or declared matchup differs from the request"
+        )
 
     result = host.get("result")
     tick = host.get("end_tick")
@@ -85,7 +107,19 @@ def verify(host, guest, seed, race, opponent, limit):
         raise ValueError("enemy contact invalidates an unchallenged drill")
 
 
-def run(binary, map_path, seed, race, opponent, policy, limit, replay, timeout=480):
+def run(
+    binary,
+    map_path,
+    seed,
+    race,
+    opponent,
+    policy,
+    limit,
+    replay,
+    timeout=480,
+    *,
+    play_book=None,
+):
     """Run one maxout fixture and publish a validated replay."""
     if (
         type(seed) is not int
@@ -110,6 +144,14 @@ def run(binary, map_path, seed, race, opponent, policy, limit, replay, timeout=4
         raise ValueError(
             "expected a supported maxout macro policy with gas and expansion"
         )
+
+    if play_book is not None and (
+        play_book != macro_book(race, opponent)
+        or any(
+            policy.get(flag) for flag in ("rush_goal", "twelve_pool", "auto_opening")
+        )
+    ):
+        raise ValueError("maxout macro book requires its pinned standard matchup")
 
     binary, map_path = Path(binary).resolve(), Path(map_path).resolve()
     if ":" in str(binary) or not binary.is_file() or not os.access(binary, os.X_OK):
@@ -157,6 +199,8 @@ def run(binary, map_path, seed, race, opponent, policy, limit, replay, timeout=4
         str(limit),
         *(f"--{flag.replace('_', '-')}" for flag in POLICY_FLAGS if policy.get(flag)),
     ]
+    if play_book is not None:
+        command.extend(("--maxout-book", play_book))
     with replay_capture(command, replay, arena) as capture:
         try:
             result = subprocess.run(
@@ -174,7 +218,9 @@ def run(binary, map_path, seed, race, opponent, policy, limit, replay, timeout=4
             except (OSError, subprocess.TimeoutExpired):
                 pass
             raise
-        report = validate(result.stdout, seed, race, opponent, limit)
+        report = validate(
+            result.stdout, seed, race, opponent, limit, play_book=play_book
+        )
         if sha256(binary) != binary_digest or sha256(map_path) != map_digest:
             raise ValueError(
                 "the frozen maxout executable or map changed during the run"

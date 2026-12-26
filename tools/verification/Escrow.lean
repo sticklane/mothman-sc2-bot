@@ -41,6 +41,16 @@ theorem optional_no_borrow (bank cost : Nat) (queue : List Commitment)
     (safe : cost + floor queue ≤ bank) : cost ≤ bank :=
   (optional_purchase bank cost queue).mp safe |>.1
 
+-- A worker can start while a foundation finishes if it clears the hall
+-- by the morph deadline and both jobs remain funded. Apply the cash
+-- condition separately to minerals and gas, with a single income estimate.
+theorem worker_before_unlock (bank worker train morph income cycle wait : Nat)
+    (available : worker + floor [⟨train, income⟩, ⟨morph, income⟩] ≤ bank)
+    (clears : cycle ≤ wait) :
+    worker ≤ bank ∧ train + morph ≤ bank - worker + income ∧ cycle ≤ wait := by
+  simp only [floor, holdFrom, Nat.zero_add, Nat.max_zero] at available
+  omega
+
 -- Switching to cheaper supply leaves every already funded deadline
 -- covered. The deferred production site must qualify again when retried.
 theorem replace_optional (bank site supply : Nat) (queue : List Commitment)

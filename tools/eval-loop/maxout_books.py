@@ -33,7 +33,17 @@ def _references():
         for book in catalog["followups"]
         if book["source"].split("/")[1] in ("zerg", "terran", "protoss")
     }
-    return books, dict(symbols["abilities"])
+    kinds = dict(symbols["order_kinds"])
+    return books, {
+        ability: (target, kinds[ability])
+        for ability, target in symbols["abilities"]
+        if ability in kinds
+    }
+
+
+def _purchase_key(step):
+    kind = step["kind"]
+    return step["target_sym"], "build" if kind == "expand" else kind
 
 
 def _opening_frontier(host, book, opening_supply):
@@ -111,7 +121,7 @@ def _opening(host, book, symbols, checkpoints, receipts):
     last_tick = next(reversed(opening_supply), None)
     starting = STARTING_COUNTS[host["race"]]
     spawn_counts = {
-        step["target_sym"]: step["tech"]["spawn_count"] for step in book["steps"]
+        _purchase_key(step): step["tech"]["spawn_count"] for step in book["steps"]
     }
     orders = defaultdict(list)
     for receipt in receipts:
@@ -120,11 +130,11 @@ def _opening(host, book, symbols, checkpoints, receipts):
             break
         if cutoff is None and (last_tick is None or tick > last_tick):
             break
-        target = symbols.get(receipt["ability"])
-        if receipt["result"] != 1 or target not in spawn_counts:
+        key = symbols.get(receipt["ability"])
+        if receipt["result"] != 1 or key not in spawn_counts:
             continue
-        quantity = spawn_counts[target] * len(receipt.get("actors", (None,)))
-        orders[target].extend([receipt] * quantity)
+        quantity = spawn_counts[key] * len(receipt.get("actors", (None,)))
+        orders[key].extend([receipt] * quantity)
 
     samples, frontier = _opening_frontier(host, book, opening_supply)
     rows = []
@@ -142,9 +152,10 @@ def _opening(host, book, symbols, checkpoints, receipts):
         if not explicit_supply and index not in frontier:
             continue
         quantities = []
+        purchases = orders[_purchase_key(step)]
         for ordinal in range(min(prior + 1, count), count + 1):
             position = ordinal - starting.get(target, 0) - 1
-            receipt = orders[target][position] if 0 <= position < len(orders[target]) else None
+            receipt = purchases[position] if 0 <= position < len(purchases) else None
             tick = receipt["tick"] if receipt else None
             used = opening_supply.get(tick)
             if used is None:
@@ -230,7 +241,7 @@ def compare(host, opponent):
     rows = []
     for step in book["steps"]:
         target = step["target_sym"]
-        candidates = positions[target]
+        candidates = positions[_purchase_key(step)]
         index = bisect_left(candidates, cursor)
         matched = index < len(candidates)
         if matched:

@@ -176,6 +176,25 @@ status 1. Reuse the command to resume, or add `--review-only` to require
 existing captures and apply the same checks. Repeat `--case T-v-Z --case XR-P-v-T`
 to produce a smaller `selection.md`. Change the horizon with `--minutes`.
 
+Use a separate directory to test the actual macro books. Each of the nine
+matchups runs as the fixed race and as pinned Random. The release matrix
+above remains the control. Keep the requested map, seed and time limit
+identical. Use `--report-only` to collect the comparison even when a case
+has a supply block. Inspect the clean count before making a release decision.
+
+```sh
+python3 -B tools/eval-loop/maxout.py "$out/maxout" "$ladder" \
+  "$arena/maps/AcropolisAIE.SC2Map" "$out/books" --seed 789 --jobs 4 \
+  --macro-books --report-only
+python3 -B tools/eval-loop/maxout_compare.py "$out/matrix.json" \
+  "$out/books/matrix.json" --macro-books > "$out/books/paired.md"
+```
+
+The comparison verifies the named opening and matches only the relevant
+release profiles. Check replay starting positions and lobby seeds before
+interpreting the differences. An equal requested seed can yield a different
+start. Use the active prefix drill for a repeatable first changed order.
+
 The **Build orders through 50 supply** table checks the final required
 purchase count for each explicit supply milestone. Counts include the
 starting units and structures, batches and multi-unit spawns. The window ends
@@ -480,6 +499,23 @@ ran while the head step lacked an executable request. A selected request
 still needs ledger approval and an accepted dispatch. Inspect
 `host.book_trace` for that distinction. Keep first defenders, time to
 the next supply milestone and worker production alongside cap time.
+
+Compare completed units and the first mobile ground defender in saved
+five-minute runs. Each input directory holds one subdirectory per pair
+with both replays, traces and `comparison.json`. Use the expected digest
+of each frozen executable. Repeat an arm with a second directory to cover
+another map. Supply `--expect-cases 18` for all nine matchups on two maps.
+
+```sh
+python3 -B tools/eval-loop/maxout_value.py --expect-cases 9 \
+  --arm release "$pairs" baseline "$release_sha256" \
+  --arm trial "$pairs" candidate "$trial_sha256" > "$out/field.json"
+```
+
+Field value sums the mineral and gas costs of surviving completed fighters,
+including Queens. Compare workers, technology, unfinished production and
+the remaining bank separately. A higher field value alone cannot establish
+better defense or a rating improvement.
 
 In the max-out report, compare **Opening supply decisions** with the
 accepted order and first four worker starts. The trigger comes from

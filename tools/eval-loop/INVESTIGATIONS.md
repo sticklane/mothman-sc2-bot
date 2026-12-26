@@ -23,13 +23,17 @@ decisions. Historical Racket experiments are outside the active queue.
 1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
    found that the live controller can reach the first supply goal without
    following the rest of the authored opening. Keep the local book trial
-   out of releases. In 18 matched starts it raised exact supply matches
-   from 49 to 131 of 228 but took 21.84 seconds longer to exceed 50.
-   The next check is whether protecting the next committed producer and
-   its price still lets independent worker and combat jobs start. Begin
-   at the first lost unit order. Check the full opening, timing of the
-   first defenders and time capped before accepting a change. See
-   `jobs-0949/report.md` for both maps and replays.
+   out of releases. Against the original trial, protecting worker and
+   army purchases raised five-minute field value from 1,072 to 1,193
+   and exact supply matches from 131 to 134 of 228. Release field
+   value was 1,572. All 18 quiet named runs reached 200 and all were
+   blocked. Warp Gate production now works after conversion. Reject
+   the extra parallel building variants. In PvZ, advancing Robo to 32
+   and protecting Oracle cut time capped but lost six Probes by five
+   minutes. Next price the worker starts during the third Nexus hold
+   and the wait for Robo, alongside the third Pylon. Check the Oracle,
+   Immortal, Nexus and Probe receipts together, then repeat against
+   pressure. See `lanes-1049/report.md` and `jobs-0949/report.md`.
 
    In eight six-minute games on Acropolis, every Rust entry had fewer
    workers at two minutes than its paired Racket entry. Standard Rust got

@@ -6,12 +6,49 @@ use mothman::books::{Step as Instruction, StepKind, TriggerKind, symbols};
 #[derive(Clone, Copy)]
 pub(in super::super) struct Job {
     pub step: &'static Instruction,
-    pub following: Option<&'static Instruction>,
+    pub following: &'static [Instruction],
     pub triggered: bool,
     pub ready: bool,
 }
 
+fn payment(step: &Instruction) -> Resources {
+    Resources {
+        minerals: step.tech.mineral_cost,
+        gas: step.tech.gas_cost,
+        supply_halves: (step.tech.supply_cost * 2.).ceil() as u32,
+    }
+}
+
 impl Job {
+    fn unlock_in(self, world: &World, data: &UnitData) -> Option<f32> {
+        if self.triggered || self.step.trigger.kind != TriggerKind::MilestoneReady {
+            return None;
+        }
+        let kind = symbols::kind(self.step.trigger.milestone_sym.as_deref()?)?;
+        let site = data.units.get(&kind)?;
+        if !site.structure || site.build_loops <= 0. {
+            return None;
+        }
+        world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == kind
+                    && u.health > 0.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && (0.0..=1.0).contains(&u.progress)
+            })
+            .map(|u| (1. - u.progress) * site.build_loops)
+            .reduce(f32::min)
+            .filter(|t| *t > 0. && t.is_finite())
+    }
+
+    pub(super) fn payment(self) -> Resources {
+        payment(self.step)
+    }
+
     // Supply, gas and expansions use their own placement searches.
     pub(super) fn building(self) -> Option<OpeningBuilding> {
         use OpeningBuilding::*;
@@ -68,7 +105,7 @@ impl Job {
     // An explicit provider still has its own place in the sequence.
     pub(super) fn needs_room(self, cap: u32) -> bool {
         std::iter::once(self.step)
-            .chain(self.following)
+            .chain(self.following.first())
             .take_while(|s| s.tech.supply_provided == 0.)
             .any(|s| {
                 s.trigger.kind == TriggerKind::Supply
@@ -174,6 +211,51 @@ impl Choice<'_> {
 }
 
 impl Frame {
+    // A paid foundation can leave room for workers before the next job
+    // unlocks. Respect the next explicit supply target and any hall morph.
+    pub(super) fn worker_window(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        job: Job,
+    ) -> Option<Choice<'_>> {
+        let wait = job.unlock_in(world, data)?;
+        let worker = self.workers.price();
+        let index = job
+            .following
+            .iter()
+            .position(|s| s.trigger.kind == TriggerKind::Supply)?;
+        let (before, next) = job.following.split_at(index);
+        let demand = f64::from(world.food_used)
+            + f64::from(job.payment().supply_halves + worker.supply_halves) / 2.;
+        if matches!(job.step.producer_slot.as_str(), "larva" | "townhall") {
+            return None;
+        }
+        let hall = before.iter().any(|s| s.producer_slot == "townhall");
+        if demand > next[0].trigger.threshold
+            || hall && data.units.get(&self.race.worker_type())?.build_loops > wait
+        {
+            return hall.then_some(Choice::Save);
+        }
+        let rate = income::observe(world, self.race);
+        let earned = (rate.minerals * f64::from(wait) / 22.4) as u32;
+        let mut schedule = Escrow::default().then(job.payment(), earned, 0);
+        for step in before.iter().filter(|s| {
+            s.trigger.kind == TriggerKind::MilestoneReady
+                && s.trigger.milestone_sym == job.step.trigger.milestone_sym
+        }) {
+            schedule = schedule.then(payment(step), earned, 0);
+        }
+        if self.workers.open_slots().next().is_some() && schedule.permits(bank, worker) {
+            return Some(Choice::Worker(
+                &self.workers,
+                self.workers.workers_including_orders() + 1,
+            ));
+        }
+        None
+    }
+
     // Include book producers and sites before the ledger snapshots slots.
     pub(in super::super) fn prepare_book_sites(
         &mut self,
@@ -209,7 +291,7 @@ impl Frame {
             }
         }
         if let Some(plan) = job.product(world, data, self.race)
-            && plan.open_slots().next().is_some()
+            && (job.step.kind != StepKind::Addon || plan.open_slots().next().is_some())
         {
             self.book_product = if job.step.kind == StepKind::Addon {
                 mothman::local::building::available_lab(game, world, plan)?
@@ -242,6 +324,24 @@ impl Frame {
             );
         }
         Ok(())
+    }
+
+    pub(in super::super) fn prepare_warps(
+        &mut self,
+        game: &mut LocalGame,
+        world: &World,
+        data: &UnitData,
+        structures: &mothman::owm::EnemyStructureHistory,
+    ) -> Result<(), Box<dyn Error>> {
+        mothman::local::warp::prepare(
+            game,
+            world,
+            data,
+            structures,
+            std::iter::once(&mut self.combat)
+                .chain(&mut self.advanced)
+                .chain(&mut self.book_product),
+        )
     }
 
     pub(super) fn book_purchase(
@@ -300,12 +400,29 @@ impl Frame {
                 .occupied_producers()
                 .any(|tag| release_in(world, data, tag, self.race.worker_type()).is_some())
             {
+                let cost = self.combat.price();
+                let fits = f64::from(world.food_used) + f64::from(cost.supply_halves) / 2.
+                    <= trigger.threshold;
+                let free = self.combat.open_slots().next().is_some_and(|slot| {
+                    world.allies.get(&slot.producer.0).is_some_and(|u| {
+                        let kind = if u.kind == 133 { 62 } else { u.kind };
+                        symbols::unit(kind).is_some_and(|s| s != job.step.producer_slot)
+                    })
+                });
+                if fits
+                    && free
+                    && Escrow::now(job.payment())
+                        .then(self.workers.price(), 0, 0)
+                        .permits(bank, cost)
+                {
+                    return Ok(Some(Choice::Army(&self.combat)));
+                }
                 return Ok(Some(Choice::Save));
             }
             return Ok(None);
         }
         if !job.triggered || !job.ready {
-            return Ok(None);
+            return Ok(self.worker_window(world, data, bank, job));
         }
         let Some(ability) = symbols::command(&job.step.target_sym) else {
             return Ok(None);

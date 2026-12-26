@@ -213,6 +213,7 @@ def verify_replay_streams(archive, header, protocol, host, guest, host_id, guest
 
 def run_cell(cell, binary, map_path, out, seed, limit, review_only):
     name = cell["id"]
+    book = {"play_book": cell["play_book"]} if "play_book" in cell else {}
     replay = out / (name + ".SC2Replay")
     trace = out / (name + ".json")
     if trace.exists():
@@ -229,6 +230,7 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
             cell["policy"],
             limit,
             replay,
+            **book,
         )
         report["case"] = cell
         with trace.open("x") as file:
@@ -246,7 +248,7 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
         )
     host = report["host"]
     maxout_duel.verify(
-        host, report["guest"], seed, cell["race"], cell["opponent"], limit
+        host, report["guest"], seed, cell["race"], cell["opponent"], limit, **book
     )
     if host["opponent_requested"] != cell["opponent"] or any(
         bool(host.get(k)) != cell["policy"].get(k, False)
@@ -312,6 +314,9 @@ def placement_report(rows):
 
 def markdown(rows):
     maxed = sum(r["result"] == "Maxed" for r in rows)
+    named_books = any("play_book" in row for row in rows)
+    book_header = " Macro book |" if named_books else ""
+    book_alignment = "---|" if named_books else ""
     clean = sum(r["clean"] for r in rows)
     lines = [
         "# Unchallenged Rust openings",
@@ -324,8 +329,8 @@ def markdown(rows):
         "",
         "Half free counts game loops at 199/200 with half a supply point free in the opening ledger. Older traces can have unknown time at 199/200.",
         "",
-        "| Case | 60 | 100 | 160 | Cap 200 | Used 200 | End | Clean | Time capped (loops) | First capped interval | 199 | Half free (loops) | Bank | Flat | Errors |",
-        "|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|",
+        f"| Case |{book_header} 60 | 100 | 160 | Cap 200 | Used 200 | End | Clean | Time capped (loops) | First capped interval | 199 | Half free (loops) | Bank | Flat | Errors |",
+        f"|---|{book_alignment}---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for row in rows:
         milestones = {m["supply"]: elapsed(m["tick"]) for m in row["supply_milestones"]}
@@ -340,6 +345,7 @@ def markdown(rows):
             half_cell += f" (+{unknown} unknown)"
         line = [
             f"[{row['id']}]({row['id']}.SC2Replay)",
+            *([row.get("play_book", "-")] if named_books else []),
             milestones[60],
             milestones[100],
             milestones[160],
@@ -596,7 +602,12 @@ def markdown(rows):
         "",
         "## First waits and reference differences",
         "",
-        "The first wait lasts at least five seconds. Worker and army waits are opportunities to inspect. Other obligations can prevent a purchase. Reference steps compare the order of accepted commands with a matchup book. A step seen elsewhere may have been ordered earlier. These books do not control the bot.",
+        "The first wait lasts at least five seconds. Worker and army waits are opportunities to inspect. Other obligations can prevent a purchase. Reference steps compare the order of accepted commands with a matchup book. A step seen elsewhere may have been ordered earlier. "
+        + (
+            "The first table lists which book controls each opening."
+            if named_books
+            else "These books do not control the bot."
+        ),
         "",
         "Opening idle shows the longest wait with the worker goal met, a free worker slot, at least 400 minerals and basic army production still locked. The goal is the planner's own count, which can exclude workers inside gas structures.",
         "",
@@ -689,6 +700,11 @@ def main():
         help="repeat to select specific IDs such as T-v-Z or XR-P-v-T",
     )
     parser.add_argument(
+        "--macro-books",
+        action="store_true",
+        help="run the nine standard matchup books with fixed and pinned Random profiles",
+    )
+    parser.add_argument(
         "--review-only", action="store_true", help="require saved games"
     )
     parser.add_argument(
@@ -700,6 +716,18 @@ def main():
     if args.jobs < 1 or args.minutes < 1:
         parser.error("minutes and jobs must be positive")
     matrix = cases(args.ladder)
+    if args.macro_books:
+        try:
+            matrix = [
+                {
+                    **cell,
+                    "play_book": maxout_duel.macro_book(cell["race"], cell["opponent"]),
+                }
+                for cell in matrix
+                if cell["profile"] in ("P", "T", "Z", "X")
+            ]
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.case:
         matrix = [c for c in matrix if c["id"] in args.case]
         if len(matrix) != len(args.case):

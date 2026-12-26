@@ -16,6 +16,7 @@ from native_opening import sha256
 from data.proto.ability_id import AbilityId
 
 CASE_FIELDS = ("id", "profile", "race", "opponent", "policy")
+STANDARD_PROFILES = ("P", "T", "Z", "X")
 INPUT_FIELDS = ("map", "map_sha256", "seed", "limit")
 RACES = ("Terran", "Protoss", "Zerg")
 TOWN_HALL = {"Terran": b"CommandCenter", "Protoss": b"Nexus", "Zerg": b"Hatchery"}
@@ -97,6 +98,8 @@ def read_matrix(path):
         cases[name] = row
     if len({row["binary_sha256"] for row in cases.values()}) != 1:
         raise ValueError(f"{path}: mixed executable builds")
+    if len({"play_book" in row for row in cases.values()}) != 1:
+        raise ValueError(f"{path}: mixed macro book modes")
     return cases
 
 
@@ -178,6 +181,11 @@ def measure(folder, row):
     name = case["id"]
     replay = folder / f"{name}.SC2Replay"
     policy = case["policy"]
+    play_book = row.get("play_book")
+    if "play_book" in row:
+        if not isinstance(play_book, str) or case["profile"] not in STANDARD_PROFILES:
+            raise ValueError(f"{name}: invalid named macro book case")
+        case["play_book"] = play_book
     if (
         not isinstance(policy, dict)
         or policy.keys() - set(maxout_duel.POLICY_FLAGS)
@@ -197,7 +205,13 @@ def measure(folder, row):
     ):
         raise ValueError(f"{name}: matrix and saved trace or replay disagree")
     maxout_duel.verify(
-        host, guest, row["seed"], case["race"], case["opponent"], row["limit"]
+        host,
+        guest,
+        row["seed"],
+        case["race"],
+        case["opponent"],
+        row["limit"],
+        play_book=play_book,
     )
     if host["opponent_requested"] != case["opponent"] or any(
         bool(host.get(flag)) != policy.get(flag, False)
@@ -206,6 +220,10 @@ def measure(folder, row):
         raise ValueError(
             f"{name}: trace was produced with a different policy or opponent"
         )
+    if play_book is not None and any(
+        policy.get(flag) for flag in ("rush_goal", "twelve_pool", "auto_opening")
+    ):
+        raise ValueError(f"{name}: named macro books require standard policy")
     if row["result"] != "Maxed" or host["result"] != "Maxed":
         raise ValueError(f"{name}: incomplete maxout")
     review = analyze(host)
@@ -217,6 +235,8 @@ def measure(folder, row):
     ):
         raise ValueError(f"{name}: trace did not end at its first maxout")
     return host, {
+        "play_book": play_book,
+        "binary_sha256": row["binary_sha256"],
         "spawn": start_position(replay, host),
         "requested_seed": row["seed"],
         "replay_lobby_seed": replay_lobby_seed(replay),
@@ -231,9 +251,19 @@ def measure(folder, row):
     }
 
 
-def compare(baseline, candidate):
+def compare(baseline, candidate, *, macro_books=False):
     base, trial = read_matrix(baseline), read_matrix(candidate)
-    if base.keys() != trial.keys():
+    base_named = "play_book" in next(iter(base.values()))
+    trial_named = "play_book" in next(iter(trial.values()))
+    if macro_books and (base_named or not trial_named):
+        raise ValueError(
+            "--macro-books requires an unbooked baseline and a named candidate"
+        )
+    if not macro_books and base_named != trial_named:
+        raise ValueError(
+            "macro book modes differ, use --macro-books for a policy comparison"
+        )
+    if trial.keys() - base.keys() or (not macro_books and base.keys() != trial.keys()):
         raise ValueError(
             "case sets differ "
             f"(baseline only {sorted(base.keys() - trial.keys())}, "
@@ -241,10 +271,14 @@ def compare(baseline, candidate):
         )
     pairs = []
     for name, old in base.items():
+        if name not in trial:
+            continue
         new = trial[name]
         mismatch = [
             key for key in (*CASE_FIELDS, *INPUT_FIELDS) if old[key] != new[key]
         ]
+        if not macro_books and old.get("play_book") != new.get("play_book"):
+            mismatch.append("play_book")
         if mismatch:
             raise ValueError(f"{name}: inputs differ in {', '.join(mismatch)}")
         left, before = measure(baseline.parent, old)
@@ -292,6 +326,7 @@ def milestone_time(group, key):
 
 
 def markdown(pairs):
+    named = any(pair["candidate"].get("play_book") for pair in pairs)
     matched = [p for p in pairs if p["baseline"]["spawn"] == p["candidate"]["spawn"]]
     known_seeds = [
         pair
@@ -335,6 +370,24 @@ def markdown(pairs):
         "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait | Clean cases |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if named:
+        before, after = pairs[0]["baseline"], pairs[0]["candidate"]
+        base_label = (
+            "named macro books" if before["play_book"] else "ordinary release policy"
+        )
+        labels = [
+            (
+                f"Baseline uses {base_label} (executable SHA-256 `{before['binary_sha256']}`). "
+                f"Candidate uses named macro books (executable SHA-256 `{after['binary_sha256']}`)."
+            ),
+            "",
+        ]
+        if before["binary_sha256"] != after["binary_sha256"]:
+            labels += [
+                "The executables differ, so the measured changes include build and policy differences.",
+                "",
+            ]
+        lines[2:2] = labels
     groups = [
         (
             f"{race} {'rush' if rush else 'standard'}",
@@ -459,6 +512,8 @@ def markdown(pairs):
         "",
         "The last column gives the first differing observation and purchase receipt in game loops through the earlier finish. A dash means no difference. Older logs may lack receipts or replay lobby seeds.",
     ]
+    book_header = " Macro book |" if named else ""
+    book_alignment = " --- |" if named else ""
     for label, group in groups:
         if not group:
             continue
@@ -466,8 +521,8 @@ def markdown(pairs):
             "",
             f"## {label}",
             "",
-            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | Requested seed | Replay lobby seed | First capped interval | Observation / receipt |",
-            "| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- | --- |",
+            f"| Case |{book_header} Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | Requested seed | Replay lobby seed | First capped interval | Observation / receipt |",
+            f"| --- |{book_alignment} ---: | ---: | ---: | ---: | --- | ---: | --- | --- | --- |",
         ]
         for pair in group:
             old, new = pair["baseline"], pair["candidate"]
@@ -481,8 +536,9 @@ def markdown(pairs):
                 str(seed) if seed is not None else "n/a"
                 for seed in (old.get("replay_lobby_seed"), new.get("replay_lobby_seed"))
             )
+            book_cell = f" {new['play_book']} |" if named else ""
             lines.append(
-                f"| {pair['id']} | {paired_time(old['capped'], new['capped'])} | "
+                f"| {pair['id']} |{book_cell} {paired_time(old['capped'], new['capped'])} | "
                 f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} | "
                 f"{paired_time(old['cap_ready_loops'], new['cap_ready_loops'])} | "
                 f"{old['spawn']} → {new['spawn']} | "
@@ -496,10 +552,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument(
+        "--macro-books",
+        action="store_true",
+        help="pair named standard cases with their ordinary release baseline cases",
+    )
     args = parser.parse_args()
     sys.path.append(str(Path.home() / "sc2-local-arena" / "pylibs"))
     try:
-        print(markdown(compare(args.baseline, args.candidate)))
+        print(
+            markdown(
+                compare(args.baseline, args.candidate, macro_books=args.macro_books)
+            )
+        )
     except ModuleNotFoundError as exc:
         parser.error(f"SC2 replay decoding needs mpyq and s2protocol ({exc})")
     except (OSError, ValueError, KeyError, TypeError) as exc:

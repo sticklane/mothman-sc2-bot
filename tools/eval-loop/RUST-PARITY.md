@@ -49,7 +49,46 @@ Follow `crates/mothman/src/bin/matchplay/player.rs` into `macro_plan.rs`,
 `production_building.rs`. In the archive checks, distinguish the Racket
 controls from all eight native releases.
 
-## What the drills showed
+## Which gaps the follow-up closed
+
+The unchallenged book drill exposed a stall hidden by short tests. A pinned
+Random Protoss start against Zerg stayed at 161/200 with 49,355 minerals
+after 20 minutes. All 12 Gateways had converted to Warp Gates. The replay
+showed zero warp-ins. The old production census kept asking for Gateways.
+
+Rust now counts both forms as production sites. When normal lanes are
+busy or gone it checks live Warp Gate abilities, filters occupied ground
+and enemy reach, validates the point with SC2 and reserves the unit through
+the shared ledger. Ignoring resource requirements in the query also hid
+the charge cooldown in these games. Across six quiet Protoss starts, all
+258 commands matched new units of the right type and position on the
+following replay loop. At 200 committed supply, 252 had finished and six
+were still warping in. This tests home reinforcement. It does not test
+forward reinforcement or simultaneous orders to multiple warp locations.
+
+The local opening controller also prices the next job and worker before
+starting an extra army unit. It uses observed foundation progress to fit
+a worker before the next unlock, including a hall morph. It protects gas
+that is accruing for a ready step. The Lean escrow result checks the
+funding inequality with the stated income. Actual income and builder
+arrival still need SC2 tests.
+
+Across the same 18 active starts, exact supply matches rose from 131 to
+134 of 228. The revised trial crossed 50 supply in 265.00 seconds on
+average. Release did so in 246.17. Completed field value at five minutes
+rose from 1,072 to 1,193 minerals plus gas, below release at 1,572. This
+metric includes Queens. It differs from the unit count below. First
+mobile ground defense took 140.84 seconds versus 106.11 on release.
+All nine ordinary Acropolis runs with the experiment off reproduced
+the release host traces exactly.
+
+All 18 unchallenged named starts maxed and all spent time capped. Average
+capped time rose by 6.0 seconds relative to ordinary starts. Twelve pairs
+had matching spawns and none had matching recorded multiplayer lobby
+seeds. See `~/sc2-local-arena/eval-loop/runtime/checks/lanes-1049/report.md`.
+The book remains a drill option. No ladder profile selects it.
+
+## What the original drills showed
 
 On Acropolis with an idle opponent, all 36 release starts maxed. Only
 the six Zerg rush starts had zero time capped. The 18 standard starts,
@@ -94,7 +133,7 @@ command streams, purchase receipts, checkpoints and five-minute outcomes.
 
 **Keep this trial off the ladder.** It restores more orders, including
 the Stargate and Oracle, Tech Lab and Stim, and Warp Gate research.
-Conversion and warp-ins are separate actions. The controller still
+The original trial did not use converted Warp Gates. The controller still
 concentrates on the first pending job. It may substitute workers while
 waiting or fall back to normal spending. Lair and Reactor steps still
 lack reliable execution. Check which other ready jobs could run while

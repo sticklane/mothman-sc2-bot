@@ -216,6 +216,7 @@ impl Observation {
         let mut unpaired_archons = 0_u32;
         let mut archon_pairs = std::collections::BTreeSet::new();
         let mut walking_sites = Vec::new();
+        let mut placed_trainees = std::collections::BTreeSet::new();
 
         for &(unit, symbol, structure) in &allied {
             if structure {
@@ -279,6 +280,7 @@ impl Observation {
                                     && *sym == target
                                     && u.progress < COMPLETE
                                     && within(u, point, 0.75)
+                                    && placed_trainees.insert(u.tag)
                             })
                         });
                         if !placed {
@@ -485,6 +487,53 @@ mod tests {
         assert_eq!(book.total_buildings["barracks-reactor"], 1);
         assert!(!book.total_buildings.contains_key("reactor"));
         assert_eq!(book.live_units["marine"], 2);
+    }
+
+    #[test]
+    fn nearby_warp_orders_cannot_share_a_single_foundation() {
+        let mut state = Observation::default();
+        let data = structures(&[133]);
+        let mut world = World::default();
+        for (tag, x) in [(1, 2.0), (2, 2.5)] {
+            put(&mut world, tag, 133, 1.0, &[1414]);
+            world.allies.get_mut(&tag).unwrap().orders[0].point = Some((x, 4.0));
+        }
+        put(&mut world, 3, 74, 0.4, &[]);
+        let first = world.allies.get_mut(&3).unwrap();
+        first.x = 2.0;
+        first.y = 4.0;
+        let book = state.observe(&world, &data, 0, true);
+        assert_eq!(book.live_units["stalker"], 2);
+        assert_eq!(book.produced_units["stalker"], 2);
+
+        world.tick += 1;
+        for tag in [1, 2] {
+            world.allies.get_mut(&tag).unwrap().orders.clear();
+        }
+        world.allies.get_mut(&3).unwrap().progress = 1.0;
+        put(&mut world, 4, 74, 1.0, &[]);
+        let book = state.observe(&world, &data, 0, true);
+        assert_eq!(book.live_units["stalker"], 2);
+        assert_eq!(book.produced_units["stalker"], 2);
+    }
+
+    #[test]
+    fn reversing_warp_gate_mode_preserves_one_gateway_family_structure() {
+        let mut state = Observation::default();
+        let data = structures(&[62, 133]);
+        let mut world = World::default();
+        put(&mut world, 1, 133, 1.0, &[1520]);
+        let book = state.observe(&world, &data, 0, true);
+        assert_eq!(book.total_buildings["gateway"], 1);
+        assert_eq!(book.ready_buildings["warp-gate"], 1);
+        assert!(!book.ready_buildings.contains_key("gateway"));
+
+        world.tick += 1;
+        put(&mut world, 1, 62, 1.0, &[]);
+        let book = state.observe(&world, &data, 0, true);
+        assert_eq!(book.total_buildings["gateway"], 1);
+        assert!(!book.total_buildings.contains_key("warp-gate"));
+        assert_eq!(book.ready_buildings["gateway"], 1);
     }
 
     #[test]

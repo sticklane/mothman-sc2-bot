@@ -30,6 +30,7 @@ pub struct CombatProduction {
     completed_tags: Vec<u64>,
     producers: Vec<ProductionSlot>,
     occupied: Vec<ProducerTag>,
+    warp: Option<(u32, Target)>,
 }
 
 /// A later batch relaxes only the check for a previous completion.
@@ -148,7 +149,11 @@ impl CombatProduction {
                     observed_pending = true;
                 }
             }
-            if kind != SIEGE_TANK && unit.kind == tech_kind && completed && !unit.flying {
+            if kind != SIEGE_TANK
+                && (unit.kind == tech_kind || (tech_kind == 62 && unit.kind == 133))
+                && completed
+                && !unit.flying
+            {
                 prerequisites_ready |= race != WorkerRace::Protoss || unit.powered;
             }
 
@@ -199,7 +204,28 @@ impl CombatProduction {
             completed_tags,
             producers,
             occupied,
+            warp: None,
         })
+    }
+
+    /// A ready Warp Gate takes a point target. Keep the ordinary training
+    /// ability for tech lookup and use the alternate only for dispatch.
+    pub(crate) fn use_warp_gates(
+        &mut self,
+        ability: u32,
+        point: (f32, f32),
+        gates: Vec<ProductionSlot>,
+    ) {
+        if self.prerequisites_ready && self.producers.is_empty() && !gates.is_empty() {
+            self.producers = gates;
+            self.warp = Some((
+                ability,
+                Target::Point {
+                    x: point.0,
+                    y: point.1,
+                },
+            ));
+        }
     }
 
     pub fn kind(&self) -> u32 {
@@ -297,10 +323,12 @@ impl CombatProduction {
             claim: Claim::Producer,
             upgrade: None,
         })?;
+        let (ability, target) = self.warp.unwrap_or((self.ability, Target::None));
         Some(CombatReservation {
             order,
             kind: self.kind,
-            ability: self.ability,
+            ability,
+            target,
         })
     }
 }
@@ -311,6 +339,7 @@ pub struct CombatReservation<'a> {
     order: Reservation<'a>,
     kind: u32,
     ability: u32,
+    target: Target,
 }
 
 impl CombatReservation<'_> {
@@ -325,7 +354,7 @@ impl CombatReservation<'_> {
     pub fn action(&self) -> Action {
         Action::UnitCommand {
             ability: self.ability,
-            target: Target::None,
+            target: self.target,
             tags: vec![self.slot().producer.0],
             queue: false,
         }

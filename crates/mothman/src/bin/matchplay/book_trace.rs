@@ -61,7 +61,7 @@ impl Trace {
             .first()
             .map(|step| super::macro_plan::book_order::Job {
                 step,
-                following: front.active_playbook.steps.get(step.index as usize + 1),
+                following: &front.active_playbook.steps[step.index as usize + 1..],
                 triggered: trigger_ready(step, &view),
                 ready: prereqs_ready(step, &view),
             });
@@ -80,7 +80,11 @@ impl Trace {
                 .frontier
                 .iter()
                 .filter(|s| trigger_ready(s, &view) && prereqs_ready(s, &view))
-                .filter_map(|s| symbols::command(&s.target_sym)),
+                .flat_map(|s| {
+                    symbols::command(&s.target_sym)
+                        .into_iter()
+                        .chain(symbols::warp_in_command(&s.target_sym))
+                }),
         );
         self.rows.push(json!({
             "id": book.id, "world": view, "scouts": scouts,
@@ -130,11 +134,11 @@ impl Trace {
         }
         // A successful command to an actor supersedes its old primary even
         // if the new order was issued outside the production controller.
-        let step = self
-            .active
-            .steps
-            .iter()
-            .find(|s| Some(s.target_sym.as_str()) == symbol);
+        let step = self.active.steps.iter().find(|s| {
+            Some(s.target_sym.as_str()) == symbol
+                && (symbols::command(&s.target_sym) == Some(*ability)
+                    || symbols::warp_in_command(&s.target_sym) == Some(*ability))
+        });
         for &tag in tags {
             if production && let Some(step) = step {
                 self.receipts.accepted(world, tag, *ability, *target, step);

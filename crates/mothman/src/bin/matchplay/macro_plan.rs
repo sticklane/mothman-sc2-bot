@@ -384,7 +384,11 @@ impl Frame {
         let sites = world
             .allies
             .values()
-            .filter(|u| u.kind == tech.kind() && u.health > 0. && u.progress >= 1.)
+            .filter(|u| {
+                (u.kind == tech.kind() || (tech == OpeningBuilding::Gateway && u.kind == 133))
+                    && u.health > 0.
+                    && u.progress >= 1.
+            })
             .count() as u32;
         // Only overlap new capacity after the opening line is running.
         // Each dispatched builder must have a matching foundation.
@@ -925,7 +929,15 @@ impl Frame {
                 };
                 army + halls * self.workers.price().supply_halves
             } else {
-                slots * basic + self.independent_demand(world, data, bank, horizon, halls, false)
+                slots * basic
+                    + self.independent_demand(
+                        world,
+                        data,
+                        bank,
+                        horizon,
+                        halls,
+                        self.book_order.is_some(),
+                    )
             };
             let routine = !sharing && self.rush.is_none() && !self.prefer_army;
             let flexible = routine && pending == 0 && self.combat.completed_units() > 0;
@@ -970,7 +982,9 @@ impl Frame {
                 0
             };
             let worker = Escrow::default().then(self.workers.price(), receipts, 0);
-            let reserve = if halls <= 1 || base.observed_pending() || overlap {
+            let reserve = if let Some(job) = self.book_order {
+                worker.then(job.payment(), 0, 0)
+            } else if halls <= 1 || base.observed_pending() || overlap {
                 worker
             } else if routine && lead >= 2 * 200_u32.saturating_sub(world.food_used) {
                 // These lines alone can reach the limit. Avoid reserving
@@ -1203,19 +1217,47 @@ impl Frame {
         }
         let wave_due = self.opening.is_some_and(|o| o.started < o.book.first_lings);
         let opening = self.opening_supply(world);
-        if self.forecasting
-            && let Some(job) = self.book_order
-        {
-            if let Some(order) = self.book_purchase(game, world, data, bank, job, expansion)? {
-                decision.book = Some(order.name());
-                return Ok(order.reserve(ledger));
-            }
-            decision.book = Some("fallback");
-        }
         let goal = opening.map_or_else(
             || self.supply_goal(world, data, bank, demand, build_natural),
             u32::from,
         );
+        if self.forecasting
+            && let Some(job) = self.book_order
+        {
+            let implicit = self.sites > 0
+                && goal > 0
+                && self.supply.can_start(goal)
+                && self.supply.open_slots().next().is_some_and(|provider| {
+                    !self
+                        .workers
+                        .open_slots()
+                        .any(|w| w.producer == provider.producer)
+                })
+                && std::iter::once(job.step).chain(job.following).all(|s| {
+                    mothman::books::symbols::command(&s.target_sym) != Some(self.supply.ability())
+                });
+            if implicit {
+                decision.book = Some("forecast");
+            } else if let Some(order) =
+                self.book_purchase(game, world, data, bank, job, expansion)?
+            {
+                decision.book = Some(order.name());
+                return Ok(order.reserve(ledger));
+            } else {
+                decision.book = Some("fallback");
+                if job.triggered
+                    && job.ready
+                    && job.payment().gas > bank.gas
+                    && income::observe(world, self.race).gas > 0.
+                {
+                    ledger.protect(Resources {
+                        gas: job.payment().gas,
+                        ..Resources::default()
+                    });
+                }
+            }
+        }
+        let bank = ledger.available();
         if has_home
             && world.food_cap < 200
             && self.supply.can_start(goal)

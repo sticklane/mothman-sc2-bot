@@ -71,6 +71,24 @@ pub fn command(symbol: &str) -> Option<u32> {
     by_symbol(&symbols().commands, symbol)
 }
 
+/// Alternate point-targeted command for a Gateway unit made at a Warp Gate.
+pub fn warp_in_command(target: &str) -> Option<u32> {
+    let alias = match target {
+        "adept" => "warp-in-adept",
+        "dark-templar" => "warp-in-dark-templar",
+        "high-templar" => "warp-in-high-templar",
+        "sentry" => "warp-in-sentry",
+        "stalker" => "warp-in-stalker",
+        "zealot" => "warp-in-zealot",
+        _ => return None,
+    };
+    command(alias)
+}
+
+pub fn is_warp_in(id: u32) -> bool {
+    ability(id).and_then(warp_in_command) == Some(id)
+}
+
 /// The completed upgrade ID of a book target or known upgrade alias.
 pub fn research(symbol: &str) -> Option<u32> {
     by_symbol(&symbols().research, symbol)
@@ -100,6 +118,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warp_in_commands_report_the_same_trainee_as_gateway_commands() {
+        for (target, train, warp) in [
+            ("zealot", 916, 1413),
+            ("stalker", 917, 1414),
+            ("high-templar", 919, 1416),
+            ("dark-templar", 920, 1417),
+            ("sentry", 921, 1418),
+            ("adept", 922, 1419),
+        ] {
+            assert_eq!(command(target), Some(train));
+            assert_eq!(warp_in_command(target), Some(warp));
+            assert!(is_warp_in(warp));
+            assert!(!is_warp_in(train));
+            assert_eq!(ability(warp), ability(train));
+            assert_eq!(order_kind(warp), Some(StepKind::Train));
+        }
+        assert_eq!(warp_in_command("gateway"), None);
+        assert_eq!(warp_in_command("immortal"), None);
     }
 
     #[test]
