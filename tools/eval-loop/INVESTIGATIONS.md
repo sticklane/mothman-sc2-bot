@@ -23,17 +23,33 @@ decisions. Historical Racket experiments are outside the active queue.
 1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
    found that the live controller can reach the first supply goal without
    following the rest of the authored opening. Keep the local book trial
-   out of releases. Against the original trial, protecting worker and
-   army purchases raised five-minute field value from 1,072 to 1,193
-   and exact supply matches from 131 to 134 of 228. Release field
-   value was 1,572. All 18 quiet named runs reached 200 and all were
-   blocked. Warp Gate production now works after conversion. Reject
-   the extra parallel building variants. In PvZ, advancing Robo to 32
-   and protecting Oracle cut time capped but lost six Probes by five
-   minutes. Next price the worker starts during the third Nexus hold
-   and the wait for Robo, alongside the third Pylon. Check the Oracle,
-   Immortal, Nexus and Probe receipts together, then repeat against
-   pressure. See `lanes-1049/report.md` and `jobs-0949/report.md`.
+   out of releases. The third Nexus and production timing investigation
+   is complete. Across six paired Protoss starts, the new trial added ten
+   Probes at five minutes and reduced mean sampled idle Nexus time by
+   23.5 hall-seconds. The full 18 still trail release on early defense.
+   All 18 quiet runs maxed and all were blocked. Reject unconditional
+   add-on priority. It gave TvZ the intended Hellions but cost supply
+   across Terran openings. Next test whether pricing a provider before
+   the next expansion, using projected builder travel and producer
+   demand, keeps worker and defense receipts on time. Check the PvZ
+   third Pylon and PvT supply after 100. See `flow-1121/report.md` and
+   `flow-1121/guarded/production/report.html`.
+
+   **Dec 26 ladder check.** At loop 3200, 14 of 15 archived Rust TvZ
+   starts and all four Random Terran rolls against Zerg were at 23/23.
+   All six ordinary local Terran controls now show 23/31. Match the
+   package before changing supply again. The Random rush crash
+   preceded play against Terran. Its 13 losses against Zerg ended
+   under game rules. See `flow-1121/ladder/report.md`.
+
+   **First pressure.** The [defended rush drill](SITUATION-TRAINING.md#can-melee-reach-the-defenders)
+   reproduced early Zerg losses on a defended approach. Reject
+   unconditional melee withdrawal. Requiring a losing exchange and
+   insufficient time to close kept all four Protoss wins. Across four
+   Zerg trials, deaths in 30 seconds fell from 47 to six. By 5:20 the
+   same runs lost 56 Lings versus 60, and one Roach versus ten.
+   Inspect the second commitment before crediting a conversion gain.
+   Keep the ladder release unchanged.
 
    In eight six-minute games on Acropolis, every Rust entry had fewer
    workers at two minutes than its paired Racket entry. Standard Rust got

@@ -119,7 +119,7 @@ pub fn regroup(
         || squad.iter().any(|u| {
             let kind = &data.units[&u.kind];
             kind.ground_range >= k.ground_range
-                || kind.ground_range <= 2.
+                || kind.ground_range <= 0.
                 || kind.movement_speed <= 0.
         })
     {
@@ -143,6 +143,23 @@ pub fn regroup(
     let (_, theirs) = exposure(&squad, &defenders, data)?;
     if ours >= theirs {
         return None;
+    }
+    // Breaking a melee approach gives up the closing distance. Keep the
+    // charge if a front unit can reach a defender before focused fire
+    // would kill it. Use game seconds for both weapon and movement rates.
+    for &unit in &squad {
+        let kind = &data.units[&unit.kind];
+        if kind.ground_range > 2. {
+            continue;
+        }
+        let (_, lifetime) = exposure(&defenders, &[unit], data)?;
+        let reach = unit.radius + kind.ground_range + lifetime * kind.movement_speed;
+        if defenders
+            .iter()
+            .any(|e| distance_sq(xy(unit), xy(e)) <= f64::from(reach + e.radius).powi(2))
+        {
+            return None;
+        }
     }
     let from = xy(lead);
     let angle = (from.1 - center.1).atan2(from.0 - center.0);

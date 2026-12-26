@@ -985,6 +985,42 @@ mod tests {
     }
 
     #[test]
+    fn melee_regroups_only_if_it_cannot_close_under_fire() {
+        use mothman::{defense::fort::regroup, world::Weapon};
+        let (world, mut data, map) = fixture();
+        for (kind, range, damage, speed) in [(98, 7., 25., 0.), (105, 0.1, 5., 3.)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    structure: speed == 0.,
+                    movement_speed: speed,
+                    ground_range: range,
+                    weapons: vec![Weapon {
+                        target_type: 1,
+                        damage,
+                        range,
+                        speed: 1.,
+                        attacks: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let mut gun = unit(20, 98, 2., 4.);
+        gun.health = 300.;
+        let mut lead = unit(2, 105, 8., 4.);
+        lead.health = 25.;
+        let withdraw = |u: &Unit| regroup(&world, &data, &map, &[u], &[&gun], &gun);
+        assert_eq!(withdraw(&lead).unwrap().tags, [lead.tag]);
+        lead.shield = 50.;
+        assert!(withdraw(&lead).is_none());
+        lead.shield = 0.;
+        lead.x = 3.;
+        assert!(withdraw(&lead).is_none());
+    }
+
+    #[test]
     fn ranged_raid_draws_idle_support_from_quiet_lines_only() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;

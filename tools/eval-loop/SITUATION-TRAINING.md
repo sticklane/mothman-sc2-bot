@@ -517,6 +517,32 @@ including Queens. Compare workers, technology, unfinished production and
 the remaining bank separately. A higher field value alone cannot establish
 better defense or a rating improvement.
 
+To compare production windows to the professional corpus, use the paired
+field file from the same experiment. The manifest comes from the frozen
+advisor training and validation splits. Every replay is checked by hash.
+Use the arena Python environment that runs the prefix comparison.
+
+```sh
+python3 -B tools/eval-loop/maxout_manifest.py "$arena/eval-loop/runtime" > "$out/pro.json"
+python3 -B tools/eval-loop/maxout_production.py "$out/pro.json" "$out/field.json" "$out/production"
+```
+
+Open `production/report.html` or read `production/report.md`. Check the
+opening match counts and unit mix first. Read the held-out 2025 and 2026
+column before the older season or the training columns. A Reaper expand
+can lead to either Tanks or Hellions. Use `production/local.json` and
+`production/reference.json` to locate the building, unit and delivery loop
+behind a long gap. At 22.4 loops per second, a minute is 1,344 loops.
+
+The same replay calculation runs on both sides. Per-building gaps subtract
+a nominal production cycle. Short windows can credit jobs started earlier,
+and Chrono can raise the nominal load above 100%. Only local checkpoints
+show sampled empty queues. Check both affordable idle time below the worker
+target and affordable time at the target. The latter can expose a staffing
+target that ignores a nearly complete expansion. Check the ledger and
+accepted orders before changing priorities. For Zerg, compare Drone and
+Queen output and Larva equivalents per completed hatchery-minute.
+
 In the max-out report, compare **Opening supply decisions** with the
 accepted order and first four worker starts. The trigger comes from
 the active Rust opening on that observation. The first funded slot
@@ -1816,6 +1842,32 @@ python3 -B tools/eval-loop/static_contact.py "$candidate" "$raider" "$trial/new"
 ```
 
 Repeat both commands with fresh output paths and `--opening` to replace the injected Marines with the bot's own production. Pass `--review` to inspect existing outputs. Check the first changed order in the shadow trace. Compare Marine deaths, remaining health, Roach kills and Spine kills. Check both the no-Spine control and the twelve-Marine column. A retreat that saves units but prevents a favorable attack is a regression. Compare the delayed wave to the same force arriving together. Opening runs can end in an early victory against the passive base. Check build timing and placement before interpreting a change.
+
+## Can melee reach the defenders?
+
+Compare a rush into two Queens with the same line backed by a Spine,
+three Roaches or both. Games 5234301 and 5234140 lost Zerglings and
+then their first Roaches. In 5230993 and 5233890, Marines met different
+defenses after a similar launch. These are controlled variations on
+Ultralove. The guest spawns completed defenders on creep and leaves
+them in place. The attacking bot builds and controls its own units.
+
+```sh
+for race in Zerg Protoss Terran
+do
+  python3 -B tools/eval-loop/rush_screen.py "$live" "$raider" "$trial/base/$race" --arena-dir "$arena" --race "$race" --limit 7168 --jobs 2
+  python3 -B tools/eval-loop/rush_screen.py "$candidate" "$raider" "$trial/new/$race" --arena-dir "$arena" --race "$race" --limit 7168 --jobs 2 --shadow "$live"
+done
+```
+
+Use a fresh directory per run. Add `--review` with the same inputs to
+verify the recordings. First proximity requires a defender and an
+attacker within 12 map units of the post in the same player observation.
+It can precede the first shot. Check the accepted launch, first changed
+request against the shadow, deaths on both sides over the next 30
+seconds, survivors and full replay losses. A missing exchange has
+insufficient coverage. A time limit leaves the winner unknown. Repeat
+unchanged controls because multiplayer paths and spawns can vary.
 
 ## When should a Terran rush retry a defended base?
 
