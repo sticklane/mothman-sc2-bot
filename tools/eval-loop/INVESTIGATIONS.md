@@ -51,6 +51,20 @@ decisions. Historical Racket experiments are outside the active queue.
    losses alongside worker gaps and ready queues. See
    `slots-1343/final/novel` and `slots-1343/pressure2.md`.
 
+   **Pressure transfer.** The worker trial improved the economy but
+   traded worse in seven of seven PvT pairs against early Barracks
+   production. Before vision, a faster ranged unit ran ahead of the
+   melee units sharing its attack route. Reacting at first sight failed.
+   On a clear approach let the leader meet its screen once its lead
+   exceeds weapon reach including both radii. In eight further PvT
+   starts across eight maps, workers rose in all eight. Estimated trades
+   improved in both fast expansion starts and three of six early bio
+   starts. Keep the latter separate. The original TvT Reaper death in
+   transit still reproduced with the same first route and birth time.
+   See `slots-1343/pressure-p-variants.md`, `slots-1343/pressure-t.md`
+   and `slots-1343/hull/held`. Check a defended push against the new
+   economy before treating a timing improvement as a ladder gain.
+
    **Dec 26 ladder check.** At loop 3200, 14 of 15 archived Rust TvZ
    starts and all four Random Terran rolls against Zerg were at 23/23.
    All six ordinary local Terran controls now show 23/31. Match the

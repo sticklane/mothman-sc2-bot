@@ -71,6 +71,40 @@ fn meeting(front: &Unit, ally: &Unit, data: &UnitData, map: &MapInfo) -> Option<
     .then_some((distance(xy(front), xy(ally)) / combined, point))
 }
 
+// Keep a fast ranged leader within weapon reach of the melee units on
+// its own route. Only adjust the leader while the approach is clear.
+fn catch_up_point(
+    front: &Unit,
+    force: &[&Unit],
+    goal: Point,
+    data: &UnitData,
+    map: &MapInfo,
+    retreat: &retreat::Retreat,
+) -> Option<Point> {
+    let gun = &data.units[&front.kind];
+    if gun.ground_range <= MELEE_RANGE || !retreat.owns_route(front) {
+        return None;
+    }
+    let ally = force
+        .iter()
+        .copied()
+        .filter(|u| {
+            ground_fighter(u, data)
+                && data.units[&u.kind].ground_range <= MELEE_RANGE
+                && data.units[&u.kind].movement_speed < gun.movement_speed
+                && retreat.owns_route(u)
+                && u.orders[0].point == front.orders[0].point
+        })
+        .min_by(|a, b| distance(xy(a), goal).total_cmp(&distance(xy(b), goal)))?;
+    let lead = distance(xy(ally), goal) - distance(xy(front), goal);
+    if lead <= gun.ground_range + front.radius + ally.radius
+        || distance(xy(front), xy(ally)) > HOME_RADIUS
+    {
+        return None;
+    }
+    meeting(front, ally, data, map).map(|(_, point)| point)
+}
+
 pub(super) fn screen(
     map: &MapInfo,
     data: &UnitData,
@@ -85,6 +119,23 @@ pub(super) fn screen(
         .copied()
         .filter(|u| ground_fighter(u, data))
         .min_by(|a, b| distance(xy(a), goal).total_cmp(&distance(xy(b), goal)))?;
+    if distance(xy(front), home) > 2. * HOME_RADIUS
+        && !visible
+            .iter()
+            .any(|e| distance(xy(front), xy(e)) <= HOME_RADIUS)
+        && let Some((x, y)) = catch_up_point(front, force, goal, data, map, retreat)
+    {
+        force.retain(|u| u.tag != front.tag);
+        return Some(Candidate {
+            source: ARMY,
+            intent: Intent::Routine,
+            ability: 16,
+            target: Target::Point { x, y },
+            tags: vec![front.tag],
+            value: 1,
+            events: NonZeroU32::MIN,
+        });
+    }
     let defender = visible
         .iter()
         .copied()
@@ -374,6 +425,65 @@ mod tests {
                 units: [(48, kind)].into(),
             },
         )
+    }
+
+    #[test]
+    fn a_ranged_leader_can_meet_its_own_melee_screen_before_contact() {
+        let (map, mut data) = setup();
+        data.units.insert(
+            73,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 2.,
+                ..UnitType::default()
+            },
+        );
+        let mut lead = fighter(1, 42.);
+        let mut ally = fighter(2, 34.);
+        ally.kind = 73;
+        let mut routes = retreat::Retreat::default();
+        for unit in [&mut lead, &mut ally] {
+            unit.orders.push(Order {
+                ability: ATTACK,
+                point: Some(GOAL),
+                ..Default::default()
+            });
+            routes.record(unit.tag, true);
+        }
+        let plan = |lead: &Unit, ally: &Unit, visible: &[&Unit], routes: &retreat::Retreat| {
+            let mut force = vec![lead, ally];
+            let order = screen(
+                &map,
+                &data,
+                routes,
+                (HOME, GOAL),
+                visible,
+                &mut force,
+                |_| true,
+            );
+            if order.is_some() {
+                assert_eq!(force.len(), 1);
+                assert_eq!(force[0].tag, ally.tag);
+            }
+            order
+        };
+        let move_back = plan(&lead, &ally, &[], &routes).unwrap();
+        assert_eq!(move_back.ability, 16);
+        assert_eq!(move_back.tags, [lead.tag]);
+        assert!(matches!(move_back.target,Target::Point{x,..} if x > ally.x && x < lead.x));
+        // An active fight, a different objective or a queued order takes priority.
+        assert!(plan(&lead, &ally, &[&fighter(3, 46.)], &routes).is_none());
+        ally.orders[0].point = Some(HOME);
+        assert!(plan(&lead, &ally, &[], &routes).is_none());
+        ally.orders[0].point = Some(GOAL);
+        ally.x = 37.; // One weapon range plus both radii.
+        assert!(plan(&lead, &ally, &[], &routes).is_none());
+        ally.x = 34.;
+        lead.orders.push(Order::default());
+        assert!(plan(&lead, &ally, &[], &routes).is_none());
+        lead.orders.pop();
+        routes.record(lead.tag, false);
+        assert!(plan(&lead, &ally, &[], &routes).is_none());
     }
 
     #[test]
