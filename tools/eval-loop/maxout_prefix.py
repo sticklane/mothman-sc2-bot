@@ -206,7 +206,7 @@ def compare(left, right, *, matching_start):
             # Matchplay records these planner outputs alongside observed counts.
             policy_fields = {
                 key: fields.pop(key)
-                for key in ("expansion_action", "workers_wanted")
+                for key in ("capacity", "expansion_action", "workers_wanted")
                 if key in fields
             }
             if policy_fields and decision is None:

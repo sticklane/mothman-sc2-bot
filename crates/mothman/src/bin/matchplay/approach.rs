@@ -8,7 +8,7 @@ use mothman::{
     local::{mining::Mining, production::FirstSupply},
     scheduler::Candidate,
     transport::game::LocalGame,
-    world::World,
+    world::{UnitData, World},
 };
 use std::{error::Error, num::NonZeroU32};
 
@@ -40,6 +40,7 @@ impl Approach {
         &mut self,
         game: &mut LocalGame,
         world: &World,
+        data: &UnitData,
         frame: &Frame,
         mining: &mut Mining,
         due: bool,
@@ -75,7 +76,7 @@ impl Approach {
             && world.food_used < world.food_cap
             && let Some(SupplyTarget::Placement { builder, x, y }) =
                 FirstSupply::new(frame.race, world.food_cap, supply)
-                    .target(game, world, frame.race, supply)?
+                    .target(game, world, data, frame.race, supply)?
             && !world.allies[&builder.0]
                 .buffs
                 .iter()

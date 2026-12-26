@@ -1215,3 +1215,56 @@ fn final_supply_uses_production_capacity_and_keeps_the_worker_bill() {
     assert_eq!(goal(192, 1, 150, Action::Wait), 1);
     assert_eq!(goal(192, 0, 150, Action::Build), 0);
 }
+
+#[test]
+fn buy_room_for_the_busy_lines_before_adding_another_one() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    let basic = data.units.get_mut(&48).unwrap();
+    basic.food_required = 2.;
+    basic.mineral_cost = 100;
+    basic.build_loops = 608.;
+    world.food_cap = 117;
+    world.food_used = 100;
+    for tag in 110..133 {
+        world.allies.insert(tag, unit(tag, 45, 1.));
+    }
+    for tag in [1, 5, 6] {
+        let mut hall = unit(tag, 18, 1.);
+        hall.assigned_harvesters = 13;
+        hall.orders.push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+        world.allies.insert(tag, hall);
+    }
+    for tag in [2, 3, 4, 7] {
+        let mut site = unit(tag, 21, 1.);
+        site.orders.push(Order {
+            ability: 560,
+            ..Default::default()
+        });
+        world.allies.insert(tag, site);
+    }
+    let goal = |w: &World, cash, action| {
+        let mut frame = observed(w, &data);
+        frame.workers_wanted = 50;
+        frame.supply_goal(
+            w,
+            &data,
+            bank(cash, 2 * (w.food_cap - w.food_used)),
+            4,
+            action,
+        )
+    };
+    // Four busy two-supply lines and three halls. Pay for supply,
+    // leaving the next worker and one defender their full price.
+    assert_eq!(goal(&world, 250, Action::Wait), 1);
+    assert_eq!(goal(&world, 249, Action::Wait), 0);
+    assert_eq!(goal(&world, 250, Action::Save), 0);
+    world.food_cap += 8;
+    assert_eq!(goal(&world, 250, Action::Wait), 0);
+    world.food_cap -= 8;
+    world.allies.get_mut(&7).unwrap().orders.clear();
+    assert_eq!(goal(&world, 250, Action::Wait), 0);
+}

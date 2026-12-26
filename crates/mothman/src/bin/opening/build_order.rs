@@ -565,7 +565,7 @@ impl BuildOrder {
                 return Ok(None);
             }
             return Ok(state
-                .target(game, world, self.race, provider)?
+                .target(game, world, data, self.race, provider)?
                 .and_then(|target| provider.reserve(ledger, target))
                 .map(PurchasePlan::Supply));
         }

@@ -203,7 +203,7 @@ impl FirstBuilding {
             }
             groups
         } else {
-            vec![home_sites(hall, world)]
+            vec![home_sites(hall, world, data)]
         };
         if !expansion {
             world
@@ -374,7 +374,7 @@ impl FirstBuilding {
         // completed line. Keep the usual order and recheck every route.
         for hall in production_halls(world) {
             let request = SiteRequest {
-                sites: home_sites(hall, world),
+                sites: home_sites(hall, world, data),
                 footprint: Footprint::Production,
                 builders: building.producer_tags().collect(),
                 ability: building.ability(),
@@ -882,13 +882,72 @@ impl Footprint {
     }
 }
 
-pub(super) fn home_grid(hall: &Unit, world: &World, footprint: Footprint) -> Vec<(f32, f32)> {
+// A training order can reach 100% and stay in the producer if the exit
+// fills. Look for a two-tile square along each face of a three-tile
+// producer. A square can wrap a corner if it shares at least one edge
+// tile. Ignore mobile units so a passing army cannot close a lane.
+fn production_exits(world: &World, data: &UnitData) -> Vec<Vec<(f32, f32)>> {
+    let buildings: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            u.health > 0.
+                && !u.flying
+                && !u.hallucination
+                && !matches!(u.kind, 19 | 47) // Depots can open for a completed unit.
+                && !world.dead_units.contains(&u.tag)
+                && data.units.get(&u.kind).is_some_and(|k| k.structure)
+        })
+        .collect();
+    let mut exits = Vec::new();
+    for &producer in &buildings {
+        // Reserve wide exits for Tanks and Immortals. Smaller units
+        // trained by Barracks and Gateways can use narrower spaces.
+        if !matches!(producer.kind, 27 | 71) {
+            continue;
+        }
+        let mut clear = Vec::new();
+        for (dx, dy) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+            for slide in [-1.5, -0.5, 0.5, 1.5] {
+                let pad = (
+                    producer.x + 2.5 * dx + slide * dy,
+                    producer.y + 2.5 * dy + slide * dx,
+                );
+                if buildings.iter().all(|u| {
+                    // Grounded home buildings have a collision radius just
+                    // above the tile-aligned half-width of their footprint.
+                    let half = (u.radius * 2.).floor() / 2.;
+                    clear_of_pads((u.x, u.y), half, &[pad])
+                }) {
+                    clear.push(pad);
+                }
+            }
+        }
+        if !clear.is_empty() {
+            exits.push(clear);
+        }
+    }
+    exits
+}
+
+pub(super) fn home_grid(
+    hall: &Unit,
+    world: &World,
+    data: &UnitData,
+    footprint: Footprint,
+) -> Vec<(f32, f32)> {
     let half = footprint.half_width();
     let (cx, cy) = match footprint {
         Footprint::Supply => (hall.x.round(), hall.y.round()),
         Footprint::Production => (hall.x, hall.y),
     };
     let pads: Vec<_> = factory_pads(world).collect();
+    let exits =
+        if matches!(footprint, Footprint::Supply) && hall.kind != OpeningBuilding::Nexus.kind() {
+            Vec::new()
+        } else {
+            production_exits(world, data)
+        };
     let resources: Vec<_> = world
         .neutral
         .values()
@@ -902,6 +961,11 @@ pub(super) fn home_grid(hall: &Unit, world: &World, footprint: Footprint) -> Vec
             let d = (x - hall.x).hypot(y - hall.y);
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
                 && clear_of_pads((x, y), half, &pads)
+                && exits.iter().all(|options| {
+                    options
+                        .iter()
+                        .any(|&pad| clear_of_pads((x, y), half, &[pad]))
+                })
                 && resources.iter().all(|r| (x - r.x).hypot(y - r.y) > 5.)
             {
                 sites.push(((x, y), d));
@@ -912,8 +976,8 @@ pub(super) fn home_grid(hall: &Unit, world: &World, footprint: Footprint) -> Vec
     sites.into_iter().map(|(p, _)| p).collect()
 }
 
-fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
-    home_grid(hall, world, Footprint::Production)
+fn home_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
+    home_grid(hall, world, data, Footprint::Production)
 }
 
 // Home sites are ordered by radius, and the legal subset preserves that order.
@@ -1204,13 +1268,60 @@ mod tests {
     }
 
     #[test]
+    fn keep_the_last_exit_around_a_producer_corner() {
+        let hall = Unit {
+            kind: 59,
+            x: 40.5,
+            y: 30.5,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        // South, east and north buildings leave just the upper west
+        // corner open once the last foundation starts. A passing unit
+        // in that space should not make it eligible for construction.
+        for (tag, kind, x, y, radius) in [
+            (1, 71, 34.5, 34.5, 1.8125),
+            (2, 62, 35.5, 31.5, 1.8125),
+            (3, 62, 37.5, 35.5, 1.8125),
+            (4, 65, 34.5, 37.5, 1.8125),
+            (5, 60, 38., 33., 1.125),
+            (6, 60, 33., 32., 1.125),
+            (7, 60, 32., 34., 1.125),
+            (8, 83, 32.25, 35.86, 0.75),
+        ] {
+            data.units.entry(kind).or_default().structure = kind != 83;
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y,
+                    radius,
+                    health: 10.,
+                    progress: if tag == 7 { 0.1 } else { 1. },
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(production_exits(&world, &data), [vec![(32., 36.)]]);
+        let sites = home_grid(&hall, &world, &data, Footprint::Supply);
+        assert!(!sites.contains(&(32., 36.)));
+        assert!(sites.contains(&(32., 38.)));
+        assert!(!home_sites(&hall, &world, &data).contains(&(31.5, 36.5)));
+        world.dead_units.push(7);
+        assert!(home_grid(&hall, &world, &data, Footprint::Supply).contains(&(32., 36.)));
+    }
+
+    #[test]
     fn when_home_is_full_use_reachable_outer_tiles() {
         let hall = Unit {
             x: 30.5,
             y: 30.5,
             ..Default::default()
         };
-        let grid = home_sites(&hall, &World::default());
+        let grid = home_sites(&hall, &World::default(), &UnitData::default());
         assert!(grid.contains(&(43.5, 30.5)));
         assert!(!grid.contains(&(45.5, 30.5)));
         let legal = [(36.5, 30.5), (40.5, 30.5), (43.5, 30.5)];
@@ -1736,7 +1847,7 @@ mod tests {
             y: 21.5,
             ..Default::default()
         };
-        let sites = home_sites(&hall, &World::default());
+        let sites = home_sites(&hall, &World::default(), &UnitData::default());
         let mut paths = vec![0.; sites.len()];
         paths[0] = 10.;
         paths[2] = 3.;
@@ -1762,7 +1873,7 @@ mod tests {
                 ..Unit::default()
             },
         );
-        let sites = home_sites(&hall, &w);
+        let sites = home_sites(&hall, &w, &UnitData::default());
         assert!(!sites.is_empty());
         assert!(sites.iter().all(|&(x, y)| x.fract() == 0.5
             && y.fract() == 0.5

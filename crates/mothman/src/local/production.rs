@@ -143,13 +143,13 @@ impl FirstSupply {
             return Ok(None);
         };
         let request = SiteRequest {
-            sites: home_sites(hall, world),
+            sites: home_sites(hall, world, data),
             footprint: super::building::Footprint::Supply,
             builders: supply.producer_tags().collect(),
             ability: supply.ability(),
         };
         match request.choose(game, world, data, &mut self.placements_checked)? {
-            SiteChoice::Unthreatened => self.target(game, world, race, supply),
+            SiteChoice::Unthreatened => self.target(game, world, data, race, supply),
             SiteChoice::Exposed(site) => Ok(site.map(|BuildingPlacement { builder, x, y }| {
                 self.placement = Some((x, y));
                 SupplyTarget::Placement { builder, x, y }
@@ -161,6 +161,7 @@ impl FirstSupply {
         &mut self,
         game: &mut LocalGame,
         world: &World,
+        data: &UnitData,
         race: WorkerRace,
         supply: &SupplyProduction,
     ) -> Result<Option<SupplyTarget>, Box<dyn Error>> {
@@ -177,7 +178,7 @@ impl FirstSupply {
         else {
             return Ok(None);
         };
-        let mut points = home_sites(hall, world);
+        let mut points = home_sites(hall, world, data);
         world
             .placement_failures
             .exclude(supply.ability(), &mut points);
@@ -204,9 +205,9 @@ impl FirstSupply {
 // Both starting structures occupy two tiles per side. Search from the
 // hall outward on integer centers away from gathering lanes. SC2 checks
 // placement, including buildability, terrain, obstructions and visibility.
-fn home_sites(hall: &Unit, world: &World) -> Vec<(f32, f32)> {
+fn home_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
     use super::building::{Footprint, home_grid};
-    home_grid(hall, world, Footprint::Supply)
+    home_grid(hall, world, data, Footprint::Supply)
 }
 
 /// One producer per reservation slot. Production shares the command
@@ -463,7 +464,7 @@ mod tests {
         };
         let mut world = World::default();
         let conflict = (36., 132.);
-        assert!(home_sites(&hall, &world).contains(&conflict));
+        assert!(home_sites(&hall, &world, &UnitData::default()).contains(&conflict));
         world.allies.insert(
             1,
             Unit {
@@ -476,7 +477,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let sites = home_sites(&hall, &world);
+        let sites = home_sites(&hall, &world, &UnitData::default());
         assert!(!sites.contains(&conflict));
         assert!(sites.contains(&(36., 133.)));
     }
@@ -500,6 +501,7 @@ mod tests {
                 ..Default::default()
             },
             &w,
+            &UnitData::default(),
         );
         assert!(sites.iter().any(|&(x, y)| (x - 10.5).hypot(y - 10.5) > 7.));
         assert!(sites.windows(2).all(|pair| {

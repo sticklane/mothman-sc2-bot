@@ -478,13 +478,29 @@ decisions. Historical Racket experiments are outside the active queue.
    2.9 higher at eight. The paired runs allow contact. Keep them
    separate from the unchallenged matrix.
 
-   **Check the last unit.** PvP was 4.1 seconds slower to 200 on
-   average. In `P-v-P-2309` the candidate reached 180 sooner, then
-   spent 896 loops at 199/200. The next Probe was ordered as soon as
-   the worker goal grew. Inspect the actual next mining job and the
-   last army start. Keep this separate from a missing provider.
-   In the other three slower mirrors check the last Stalker at
-   3481 and final Pylon deliveries at 8107 and 9719.
+   **Dec 26 supply before new production.** Keep the first purchase
+   scripted. A round of busy production can consume a whole delivery.
+   Before adding a site, reserve the next worker and defender and keep
+   ready support orders ahead of the extra provider. In `exit-0706/winner`
+   the 27 matched Protoss computer starts spent 7.93 seconds less at cap
+   after the opening and 8.71 seconds less with a funded idle line.
+   All 27 kept the first Immortal timing. The earlier `due` trial moved
+   the first Immortal from loop 5348 to 6640 under pressure. Reject it.
+
+   **Check the last unit.** Mean time to 199 or higher improved 0.47
+   seconds, but time to 200 increased 2.87 seconds. Of the extra 3.34
+   seconds at 199, 3.33 had a funded worker slot and no staffing need.
+   Start with the 1404 loops at 199 in `winner/P-v-P-9719`. Compare
+   upcoming economic jobs and the last army purchase with the matching
+   control. Keep the worker goal tied to an actual job.
+
+   **Production exits.** A paid train order can stay at 100% inside
+   a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)
+   isolates the last open Pylon site. In `winner/T-v-P-3481` lowering
+   adjacent Depots at 11128 allowed the stuck Tank to appear at 11148.
+   Eight Tanks were born versus six. Check onward movement separately.
+   The first recovered Tank was still near the Factory at 12020 in
+   the earlier `door` trial.
 
    **Earlier evidence.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch

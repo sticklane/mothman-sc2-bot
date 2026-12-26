@@ -818,6 +818,7 @@ pub fn play(
         let (position, prepared) = approach.prepare(
             &mut game,
             &world,
+            &data,
             &frame,
             &mut mining,
             stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data),
@@ -981,7 +982,7 @@ pub fn play(
                 s.tick == world.tick && !frame.threatened && !frame.shelter && !frame.worker_raid
             })
             .and_then(|s| s.blocked_home);
-        if blocked.is_some() {
+        if blocked.is_some() || race == WorkerRace::Terran {
             routes.get_or_insert_with(operations::routes::Routes::default);
         }
         if let Some(routes) = &mut routes {

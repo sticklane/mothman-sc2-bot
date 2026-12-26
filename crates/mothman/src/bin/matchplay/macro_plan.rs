@@ -666,6 +666,29 @@ impl Frame {
         base: &ProductionBuilding,
     ) -> Option<u32> {
         let halls = base.completed_count();
+        // A single round can consume a whole delivery. Fund supply
+        // before adding another site to an already busy line. Keep
+        // ready support orders and the next worker and defender funded.
+        if self.sites * self.combat.price().supply_halves >= 2 * self.supply.capacity()
+            && self.building.needs_site()
+            && !self.building.observed_pending()
+            && self.combat.open_slots().next().is_none()
+            && self.workers.open_slots().next().is_none()
+            && self.support.as_ref().is_none_or(|p| {
+                p.committed()
+                    && p.products()
+                        .all(|u| bank.gas < u.price().gas || u.open_slots().next().is_none())
+            })
+            && bank.minerals >= self.building.price().minerals + self.combat.price().minerals
+            && Escrow::now(self.workers.price())
+                .then(self.combat.price(), 0, 0)
+                .permits(bank, self.supply.price())
+        {
+            return Some(
+                self.sites * self.combat.price().supply_halves
+                    + self.independent_demand(world, data, bank, horizon, halls, false),
+            );
+        }
         let cycle = data.units.get(&self.race.worker_type())?.build_loops;
         let income =
             income::observe(world, self.race).minerals * f64::from(cycle.min(horizon)) / 22.4;
@@ -1159,7 +1182,7 @@ impl Frame {
             } else {
                 match self.prepared_supply {
                     Some(target) => Some(target),
-                    None => state.target(game, world, self.race, &self.supply)?,
+                    None => state.target(game, world, data, self.race, &self.supply)?,
                 }
             };
             if let Some(target) = target {

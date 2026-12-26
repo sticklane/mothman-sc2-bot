@@ -254,10 +254,24 @@ class PrefixTests(TestCase):
             compare(baseline, candidate, matching_start=False)["policy_evidence"]
         )
 
-        candidate["checkpoints"][3]["capacity"] = "placement"
+    def test_capacity_diagnostic_can_change_with_the_first_command(self):
+        baseline, candidate = host(), host()
+        baseline["checkpoints"][3]["capacity"] = "site_found"
+        candidate["checkpoints"][3]["capacity"] = "other_priority"
+        candidate["unit_commands"] = [*candidate["unit_commands"], receipt(12, 16)]
+
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertEqual(report["first_command_difference"]["tick"], 12)
+        self.assertEqual(report["first_policy_difference"], {
+            "tick": 12, "fields": {"capacity": ["site_found", "other_priority"]},
+        })
+        self.assertIsNone(report["first_state_difference"])
+        self.assertTrue(report["policy_evidence"])
+
+        candidate["checkpoints"][3]["minerals"] = 100
         report = compare(baseline, candidate, matching_start=True)
         self.assertEqual(report["first_state_difference"], {
-            "tick": 12, "fields": {"capacity": [None, "placement"]},
+            "tick": 12, "fields": {"minerals": [50, 100]},
         })
         self.assertFalse(report["policy_evidence"])
 

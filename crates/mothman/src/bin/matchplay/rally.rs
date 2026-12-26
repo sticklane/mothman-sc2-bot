@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 const RALLY: u32 = 3673;
 const FACTORY: u32 = 27;
+const LOWERED_DEPOT: u32 = 47;
 const GATEWAY: u32 = 62;
 const ROBOTICS_FACILITY: u32 = 71;
 const FACES: [(f32, f32); 4] = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
@@ -86,6 +87,7 @@ impl Rallies {
             .chain(world.neutral.values())
             .filter(|v| {
                 !v.flying
+                    && v.kind != LOWERED_DEPOT
                     && (data.units.get(&v.kind).is_some_and(|k| k.structure)
                         || v.mineral_contents > 0
                         || v.vespene_contents > 0)
@@ -177,6 +179,23 @@ mod tests {
                 ..Unit::default()
             },
         );
+    }
+
+    #[test]
+    fn a_lowered_depot_keeps_the_rally_lane_open() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            LOWERED_DEPOT,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        foundation(&mut world, 2, 3., 7.);
+        world.allies.get_mut(&2).unwrap().kind = LOWERED_DEPOT;
+        let mut proposals = vec![];
+        Rallies::default().propose(&world, &data, &map, None, &mut proposals);
+        assert!(proposals.is_empty());
     }
 
     #[test]

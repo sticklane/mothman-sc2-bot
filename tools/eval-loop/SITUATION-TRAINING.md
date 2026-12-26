@@ -334,6 +334,29 @@ means at least one bill came due too soon. A positive balance still
 requires a free builder, a reachable placement and a paired drill to
 check any newly enabled spending.
 
+### Check for a unit stuck inside its producer
+
+A paid order can still be in the queue at 100%. Look for a placement
+error on the training ability at completion. Match the producer, queue
+and unit birth before labeling a stall. A Depot can open after the error.
+A game that ends before the expected birth cannot prove recovery.
+
+Replay the Robotics Facility case with the local SC2 installation.
+Use a fresh folder in the arena for each pair.
+
+```sh
+PYTHONPATH="$arena/pylibs" python3 -B tools/eval-loop/production_exit_drill.py \
+  --sc2 "$arena/sc2-host" --out "$out/robotics-exit"
+```
+
+Both arms train the Zealot into the same gap and accept the Immortal
+order. Only the second Pylon target changes. Check `result.json` for
+matching starting geometry, foundations in place by the deadline, the
+blocked order, the on-time birth and a westbound move out of the base.
+The script returns failure if any of those checks fail. This isolates
+the engine behavior. Confirm the bot's actual placement separately in
+a paired opening.
+
 ### Reproduce the first changed opening order
 
 Use two frozen builds with the pre-contact diagnostic and one set of
@@ -355,8 +378,9 @@ issued no corresponding order on that tick. The first four accepted
 worker orders expose delays that can make time at cap look better.
 Check each receipt's result and follow the builder to the foundation.
 Matching checkpoints only cover the recorded fields.
-Read `first_policy_difference` for the first change in the planner's
-`expansion_action` or `workers_wanted` target. The checkpoint separately
+Read `first_policy_difference` for changes in `expansion_action`,
+`workers_wanted` or `capacity`. The planner records `capacity` after
+choosing whether to seek a production site. The checkpoint separately
 records actual workers, accepted worker orders, committed workers and
 open worker slots. `policy_evidence` requires a matching replay start
 and a changed command before any difference in the other recorded

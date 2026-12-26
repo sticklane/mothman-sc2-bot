@@ -126,6 +126,21 @@ impl Routes {
         blocked_home: Option<Point>,
         orders: &mut Vec<Candidate>,
     ) {
+        // A finished unit without space to spawn has no tag yet, so it
+        // cannot trigger the movement retries below.
+        let waiting: Vec<_> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, 21 | 27)
+                    && u.health > 0.
+                    && !u.flying
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && !u.orders.is_empty()
+                    && u.order_progress >= 1.
+            })
+            .collect();
         let mut lower = Vec::new();
         let mut raise = Vec::new();
         for depot in world.allies.values().filter(|u| {
@@ -144,6 +159,9 @@ impl Routes {
             } else if !under_attack
                 && depot.kind == DEPOT
                 && (blocked_home.is_some_and(|home| distance(home, xy(depot)) <= HOME_RADIUS)
+                    || waiting.iter().any(|site| {
+                        distance(xy(site), xy(depot)) <= site.radius + depot.radius + 1.
+                    })
                     || self.attempts.iter().any(|(tag, a)| {
                         a.delay > 0
                             && world.allies.get(tag).is_some_and(|u| {
@@ -318,6 +336,65 @@ mod tests {
             },
         );
         routes.exits(&world, Some((0., 0.)), &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn lower_only_adjacent_safe_depots_for_a_finished_unit_still_in_the_queue() {
+        let mut world = World::default();
+        let routes = Routes::default();
+        let mut orders = Vec::new();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 27,
+                health: 500.,
+                radius: 1.8125,
+                progress: 1.,
+                order_progress: 0.99,
+                orders: vec![mothman::world::Order {
+                    ability: 591,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        for (tag, x) in [(2, 2.5), (3, 6.)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: DEPOT,
+                    x,
+                    progress: 1.,
+                    health: 400.,
+                    radius: 1.25,
+                    ..Default::default()
+                },
+            );
+        }
+        routes.exits(&world, None, &mut orders);
+        assert!(orders.is_empty());
+        world.allies.get_mut(&1).unwrap().order_progress = 1.;
+        world.enemies.insert(
+            4,
+            Unit {
+                tag: 4,
+                health: 40.,
+                ..Default::default()
+            },
+        );
+        routes.exits(&world, None, &mut orders);
+        assert!(orders.is_empty());
+        world.enemies.clear();
+        routes.exits(&world, None, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, LOWER);
+        assert_eq!(orders[0].tags, [2]);
+        orders.clear();
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        routes.exits(&world, None, &mut orders);
         assert!(orders.is_empty());
     }
 
