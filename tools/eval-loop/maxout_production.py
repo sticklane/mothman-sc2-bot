@@ -42,7 +42,7 @@ def group(name):
     return None
 
 
-def tracker(events):
+def tracker(events, *, through=STOP):
     """Use the producer tag, including its recycle generation, for birth gaps."""
     sides = {
         i: {
@@ -93,7 +93,7 @@ def tracker(events):
 
     for e in events:
         tick = e["_gameloop"]
-        if tick > STOP:
+        if tick > through:
             break
         kind = e["_event"].rsplit(".", 1)[-1]
         if kind == "SPlayerStatsEvent" and e["m_playerId"] in sides:
@@ -142,7 +142,7 @@ def tracker(events):
             if done:
                 change(tag, side, name, tick)
     for tag in list(active):
-        change(tag, None, "", STOP)
+        change(tag, None, "", through)
     return sides
 
 

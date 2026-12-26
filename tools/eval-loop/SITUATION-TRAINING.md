@@ -673,6 +673,23 @@ worker completions than completed halls. An army gap means zero field
 deliveries while production exists. Neither label proves an order was
 affordable. The model does not choose or issue commands.
 
+To study later cycles, extend the same replay split and keep the
+opening model for comparison. Five minutes gives few opportunities to
+learn Scan. Check the positive count for every ability and compare
+early forecasts on the same windows before replacing a shorter fit.
+
+```sh
+python3 -B tools/eval-loop/maxout_mechanics.py --pro "$reference" \
+  --pro-minutes 10 --output "$review/pro-ten.jsonl"
+python3 -B tools/eval-loop/maxout_model.py --pro "$review/pro-ten.jsonl" \
+  --quiet "$review/quiet.jsonl" --capacity-context --out "$review/ten"
+```
+
+Games that end before ten minutes contribute every complete 30-second
+forecast window up to game end. Production features stop at the decision
+loop. The weights store the last trained horizon in `through_loop`.
+Saved models without this field retain the five-minute cutoff.
+
 To replay a change, export new quiet observations, keep the old weights
 beside `reference_rates.json` and `evaluation.json`. Score new runs without refitting.
 

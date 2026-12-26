@@ -96,6 +96,30 @@ class MacroModelTest(unittest.TestCase):
         self.assertEqual(later["capacity:worker_links_complete"], 0)
         self.assertNotIn("capacity:worker_gap_seconds", later)
 
+        # A later forecast must include a facility opened after 5:00
+        # and leave out the delivery just beyond the decision boundary.
+        at = STEP * 11
+        late = [
+            unit(at - STEP // 2, "Born", 5, "Barracks"),
+            unit(at + 1, "Born", 6, "Marine"),
+        ]
+        capacity = capacity_features(late, at, {1: "Terran"})[1]
+        self.assertEqual(capacity["capacity:Barracks:slot_seconds"], 15)
+        self.assertEqual(capacity["capacity:Barracks:completions"], 0)
+
+    def test_extended_cutoff_requires_complete_label_and_preserves_early_windows(self):
+        events = [{"tick": 11 * STEP, "mechanic": "inject", "status": "confirmed"}]
+        side = record(events, through=20 * STEP)
+        side["end"] = 11 * STEP + STEP // 2
+        snapshots = [(0, Counter(Hatchery=1, Drone=12))]
+        early = list(sample_rows(side, snapshots, {}))
+        extended = list(sample_rows(side, snapshots, {}, through=20 * STEP))
+        self.assertEqual(len(early), 9)
+        self.assertEqual(extended[:-1], early)
+        self.assertEqual(extended[-1]["tick"], 10 * STEP)
+        self.assertTrue(extended[-1]["labels"]["inject"])
+        self.assertEqual(extended[-1]["features"]["recent:inject"], 0)
+
     def test_features_stop_at_sample_but_labels_include_horizon_end(self):
         snapshots = [
             (0, Counter(Hatchery=1, Drone=12)),

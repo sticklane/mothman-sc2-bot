@@ -5,6 +5,7 @@ import json
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import groupby, takewhile
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from clips import ReplayCueError, _streams, hallucinated
 from maxout_production import STOP
 from maxout_targets import load_quiet
 from native_opening import sha256
-from play_review import _replay_tools, clean, played_year
+from play_review import FPS, _replay_tools, clean, played_year
 from spell_timeline import ability_catalog, command_rows, tag, tracker_facts
 
 # Use only corpus/arena builds covered by the ability-link catalog and a
@@ -357,11 +358,12 @@ def decode(path, *, expected_sha=None, through=None):
     ]
 
 
-def _pro(game):
-    rows = decode(game["path"], expected_sha=game["sha"], through=STOP)
+def _pro(game, *, through=STOP):
+    rows = decode(game["path"], expected_sha=game["sha"], through=through)
     pins = {side["side"]: side for side in game["sides"]}
     if set(pins) != {1, 2} or any(
-        row["through"] != STOP
+        row["through"] < STOP
+        or row["through"] != min(through, row["end"])
         or row["build"] != game["build"]
         or row["matchup"] != pins[row["side"]]["matchup"]
         or row["year"] != pins[row["side"]]["year"]
@@ -379,7 +381,7 @@ def _pro(game):
     ]
 
 
-def export_pro(reference, jobs):
+def export_pro(reference, jobs, *, through=STOP):
     games = json.loads(Path(reference).read_bytes())
     if any(g["split"] not in {"train", "validation"} for g in games):
         raise ValueError("invalid frozen professional reference split")
@@ -389,7 +391,7 @@ def export_pro(reference, jobs):
     # tracker samples at five minutes, independent of which sides match a book.
     games = [game for game in games if len(game["sides"]) == 2]
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        for rows in pool.map(_pro, games, chunksize=8):
+        for rows in pool.map(partial(_pro, through=through), games, chunksize=8):
             yield from rows
 
 
@@ -414,11 +416,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pro", type=Path)
     parser.add_argument(
+        "--pro-minutes",
+        type=int,
+        default=5,
+        help="export through this minute or game end, retaining the five-minute cohort",
+    )
+    parser.add_argument(
         "--quiet", action="append", nargs=2, default=[], metavar=("LABEL", "MATRIX")
     )
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.pro_minutes < 5:
+        parser.error("the professional cohort requires at least five minutes")
     if (args.pro is None and not args.quiet) or args.jobs < 1:
         parser.error(
             "provide a professional reference or quiet matrix and positive jobs"
@@ -428,7 +438,9 @@ def main():
         sys.path.append(str(pylibs))
     with args.output.open("x") as target:
         if args.pro is not None:
-            for row in export_pro(args.pro, args.jobs):
+            for row in export_pro(
+                args.pro, args.jobs, through=round(args.pro_minutes * 60 * FPS)
+            ):
                 target.write(json.dumps(row, separators=(",", ":")) + "\n")
         for label, matrix in args.quiet:
             for row in export_quiet(matrix, label):

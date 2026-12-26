@@ -159,8 +159,8 @@ def observed(series, tick, before):
     return bisect_right(series, tick) - bisect_right(series, before)
 
 
-def sample_rows(record, snapshots, facts, capacity=None):
-    horizon = min(record["through"], record.get("end", record["through"]), THROUGH)
+def sample_rows(record, snapshots, facts, capacity=None, *, through=THROUGH):
+    horizon = min(record["through"], record.get("end", record["through"]), through)
     series = defaultdict(list, facts)
     known = (
         set(MECHANICS[record["matchup"][0]])
@@ -300,7 +300,7 @@ def capacity_features(events, tick, races):
     The report's slot end is clipped at the decision clock inside window().
     """
     sides = production_tracker(
-        takewhile(lambda event: event["_gameloop"] <= tick, events)
+        takewhile(lambda event: event["_gameloop"] <= tick, events), through=tick
     )
     result = {}
     for side, race in races.items():
@@ -334,8 +334,8 @@ def capacity_features(events, tick, races):
     return result
 
 
-def replay_rows(records, *, capacity_context=False):
-    through = min(max(row["through"] for row in records), THROUGH)
+def replay_rows(records, *, capacity_context=False, through=THROUGH):
+    through = min(max(row["through"] for row in records), through)
     path = Path(records[0]["path"])
     if sha256(path) != records[0]["sha"]:
         raise ValueError(f"macro export no longer matches {path}")
@@ -365,11 +365,12 @@ def replay_rows(records, *, capacity_context=False):
             snapshots[row["side"]],
             facts[row["side"]],
             capacities[row["side"]] if capacity_context else None,
+            through=through,
         )
     ]
 
 
-def collect(records, jobs, *, capacity_context=False):
+def collect(records, jobs, *, capacity_context=False, through=THROUGH):
     groups = defaultdict(list)
     for row in records:
         groups[row["sha"]].append(row)
@@ -377,7 +378,9 @@ def collect(records, jobs, *, capacity_context=False):
         return [
             row
             for group in pool.map(
-                partial(replay_rows, capacity_context=capacity_context),
+                partial(
+                    replay_rows, capacity_context=capacity_context, through=through
+                ),
                 groups.values(),
                 chunksize=4,
             )
@@ -686,7 +689,12 @@ def apply_saved(weights, records, out, jobs):
     rates = {None: stored["global"]} | {
         (matchup, tick): prior for matchup, tick, prior in stored["conditions"]
     }
-    rows = collect(records, jobs, capacity_context=model.get("capacity_context", False))
+    rows = collect(
+        records,
+        jobs,
+        capacity_context=model.get("capacity_context", False),
+        through=model.get("through_loop", THROUGH),
+    )
     forecasts = predict(model, rows)
     out.mkdir(parents=True, exist_ok=True)
     result = score_slices(rows, forecasts, rates)
@@ -727,8 +735,13 @@ def main():
         apply_saved(args.weights, quiet_records, args.out, args.jobs)
         return
     groups = split_rows(read_jsonl(args.pro), quiet_records)
+    # Follow the training export only. A longer validation game or drill
+    # must never extend the model past the last trained decision.
+    through = max(r["through"] for r in groups["train"]) // STEP * STEP
     rows = {
-        key: collect(records, args.jobs, capacity_context=args.capacity_context)
+        key: collect(
+            records, args.jobs, capacity_context=args.capacity_context, through=through
+        )
         if records
         else []
         for key, records in groups.items()
@@ -737,6 +750,7 @@ def main():
         raise ValueError("validation replays produced no complete forecast windows")
     model = fit(rows["train"])
     model["capacity_context"] = args.capacity_context
+    model["through_loop"] = through
     rates = reference_rates(rows["train"])
     valid = predict(model, rows["validation"])
     quiet = predict(model, rows["quiet"])
