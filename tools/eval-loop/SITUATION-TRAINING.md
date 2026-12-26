@@ -220,9 +220,34 @@ python3 -B tools/eval-loop/maxout_compare.py "$baseline/matrix.json" \
 ```
 
 This rechecks the original traces and replay hashes. It rejects different
-case sets, policies, maps, seeds, horizons and incomplete runs. Each group
-includes the corresponding pinned Random draws. Compare capped time and
-one-slot time alongside time to 200. For a repeated refusal, check the
+case sets, policies, maps, seeds, horizons and incomplete runs. The same
+seed can still put the town hall on opposite sides. The report reads the
+host's starting position from the replay tracker. Compare the full sample
+with the same-start subset and repeat any missing starts before attributing
+small timing changes to the bot. Each group includes the corresponding
+pinned Random draws. Compare capped time and
+one-slot time alongside the times to 60, 100, 160 and 200. A smaller
+army can stay under the cap longer. Check the actual production pace
+before treating fewer blocked seconds as a gain.
+
+Read the **Ready at cap** column to separate missing supply from missing
+production. Count an idle basic producer with the minerals for one Marine,
+one Zealot or a pair of Zerglings. Also count a free worker slot when the
+worker target is unmet and the bank covers a worker. When both qualify,
+count that interval only once. The comparison splits those cases and
+shows how often Zerg had the minerals but no Larva, with and without
+supply room. An idle producer can still be reserved. Check the next
+accepted order before claiming a delay was recoverable.
+
+For an overlap decision, count separate foundations or Overlord Eggs.
+Check how much of the next delivery the available producers can use.
+Reserve each shared Larva once and check the gas for advanced units. If
+the planner uses forecast income, compare it with the actual bank just
+before the first delivery. Follow the next units through their first
+exchange. Less capped time can coincide with a later expansion, fewer
+workers or a weaker army.
+
+For a repeated refusal, check the
 builder, requested center and nearby units at the first rejected order.
 A temporary exclusion can expire while a ground unit still occupies the
 site. For successful providers, compare request, foundation or Egg, and

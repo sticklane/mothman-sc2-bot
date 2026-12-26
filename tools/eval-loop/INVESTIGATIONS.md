@@ -55,19 +55,37 @@ decisions. Historical Racket experiments are outside the active queue.
    after handoff. On the same 34 early replay samples, standard Protoss
    reached about 10% capped versus 5.1% in the contested pro reference.
 
-   **Next check.** Trace the next funded order to its earliest possible
-   start against each provider's arrival, including builder travel.
-   Standard Protoss averaged 53 seconds with one free slot and an idle
-   producer, up from 37. Confirm which unit was due. In 24 paired
-   openings against active opponents the capped count fell from 137 to
-   107 of 809 common samples. Supply rose in 11 starts and tied in 13.
-   In all four standard Protoss starts both the worker-only trial and
-   the combined build delayed Zealots two and three by 160 to 192 loops.
-   Check when each reaches the threatened base. For Protoss rush,
-   separate Random from fixed starts before interpreting the slower
-   pooled time to 200. See `overlap-1922/summary.md` and
+   **Dec 25 supply follow-up.** At 120 to 179 supply, pro Zerg had at
+   least three Overlords underway at 35 of 68 capped observations, or
+   20 under strict command matching. The previous standard Rust build
+   had zero of 134. A burst of four Roaches consumed the entire next
+   delivery in the traced opening. Count shared slots once, including
+   workers, and score time with spare supply but no Larva separately.
+   Keep the shared producer forecast. All 36 Acropolis cases reached
+   200. Average capped time fell by 7.7 seconds but first 200 came
+   4.2 seconds later. Only 12 pairs shared a starting position, including
+   none of the six standard Zerg cases. Repeating those six gave four
+   same-position pairs within the repeat. They averaged 7.6 seconds
+   less capped and 17.2 seconds earlier to 200. In six additional active
+   Zerg pairs only two changed. Both delivered the third Overlord sooner
+   and traded better. See `delivery-2027/report.md`.
+
+   Reject borrowing against future income. It helped quiet drills but
+   cost 49 supply and 38 workers in total over twelve nine-minute pairs.
+   In two Terran replays a third outstanding Depot advanced its delivery
+   by only 37 or 89 loops. Immediate combat receipts held or improved.
+   The fights went worse without showing a direct cause. See
+   `delivery-2027/trials.md` and `delivery-2027/depots.md`.
+
+   **Next check.** Follow funded Zerg bursts through the next Larva
+   arrival, worker and army receipts, and first exchange. Test whether
+   timing production around the next injection can convert fewer blocks
+   into earlier usable units. Count worker losses and consumed Drones.
+   In four standard Protoss starts the second Pylon already supplied
+   power. The Core spent the last 150 minerals. Check the second fighter
+   against the tech delay under direct pressure before changing supply
+   again for that symptom. See `overlap-1922/release/zealots.md` and
    [cohort checks](SITUATION-TRAINING.md#check-which-defenders-an-opening-actually-produces).
-   Keep Zerg separate because it shares Larva and consumes Drones.
 
    **Dec 25 decision.** Reject early gas plus three future jobs even
    when limited to a direct gas consumer and a progressing foundation.

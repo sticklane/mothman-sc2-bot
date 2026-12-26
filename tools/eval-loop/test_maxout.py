@@ -116,6 +116,8 @@ class DrillTests(unittest.TestCase):
         self.assertEqual(row["first_used_200"], 8)
         self.assertEqual(row["last_slot_wait"]["total_loops"], 4)
         self.assertIn("T-v-Z.SC2Replay", markdown([row]))
+        self.assertIn("Ready at cap", markdown([row]))
+        self.assertIn("cap_ready_loops", row["production_readiness"])
         self.game["host"]["result"] = "Limit"
         self.game["host"]["checkpoints"][-1]["used"] = 199
         self.assertIn("0 of 1", markdown([self.review()]))

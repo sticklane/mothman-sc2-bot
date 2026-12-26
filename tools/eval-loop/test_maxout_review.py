@@ -1,6 +1,6 @@
 import unittest
 
-from maxout_review import analyze
+from maxout_review import analyze, production_readiness
 
 
 def host(*overrides):
@@ -220,6 +220,55 @@ class MaxoutReviewTest(unittest.TestCase):
         )
         self.assertEqual(
             result["first_meaningful_wait"]["context"]["workers_wanted"], 16
+        )
+
+    def test_capped_readiness_uses_basic_command_prices_and_counts_overlap_once(self):
+        ready = {"used": 15, "idle_producers": 1, "worker_slots": 1}
+        report = host(
+            ready,
+            ready | {"minerals": 100},
+            ready | {"minerals": 100, "workers_committed": 16},
+            ready | {"minerals": 49},
+            ready | {"minerals": 100, "idle_producers": 0, "worker_slots": 0},
+            ready | {"minerals": 100, "used": 200, "cap": 200},
+            ready | {"minerals": 100},
+        )
+        for race, worker_only, both in (("Protoss", 4, 4), ("Terran", 0, 8)):
+            with self.subTest(race=race):
+                self.assertEqual(
+                    production_readiness(report | {"race": race}),
+                    {
+                        "cap_army_only_loops": 4,
+                        "cap_worker_only_loops": worker_only,
+                        "cap_both_loops": both,
+                        "cap_no_larva_loops": 0,
+                        "room_no_larva_loops": 0,
+                        "cap_ready_loops": 12,
+                    },
+                )
+
+    def test_zerg_larva_wait_tracks_room_separately_from_cap(self):
+        report = host(
+            {"used": 15},
+            {},
+            {"army_ready": False},
+            {"army_ready": False, "workers_committed": 16},
+            {"minerals": 49},
+            {"larva": 1, "idle_producers": 1},
+            {"used": 15, "larva": 1, "idle_producers": 1, "worker_slots": 1},
+            {"used": 199, "cap": 200},
+            {"used": 200, "cap": 200},
+        )
+        self.assertEqual(
+            production_readiness(report | {"race": "Zerg"}),
+            {
+                "cap_army_only_loops": 0,
+                "cap_worker_only_loops": 0,
+                "cap_both_loops": 4,
+                "cap_no_larva_loops": 4,
+                "room_no_larva_loops": 12,
+                "cap_ready_loops": 4,
+            },
         )
 
     def test_invalid_cadence_or_truncated_end(self):

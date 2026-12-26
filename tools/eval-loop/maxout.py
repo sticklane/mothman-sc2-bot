@@ -9,7 +9,7 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout_books import compare
-from maxout_review import analyze
+from maxout_review import analyze, production_readiness
 from native_opening import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -65,6 +65,7 @@ def summarize(report):
         "stats": host["stats"],
         "rush_exit": rush.get("exit"),
         "reference": compare(host, cell["opponent"]),
+        "production_readiness": production_readiness(host),
         **review,
     }
 
@@ -278,8 +279,10 @@ def markdown(rows):
         "",
         "One slot counts time below 200 capacity with exactly one supply free, at least 150 minerals, a ready but idle basic producer or Larva, and no new army order. Two-supply units cannot fit. This does not establish which unit the bot wanted.",
         "",
-        "| Trace | First wait | Opening idle | One slot | Rush exit | First out-of-sequence reference step |",
-        "|---|---|---|---|---|---|",
+        "Ready at cap counts an idle producer with enough minerals for a basic army order or a worker below target. Room without Larva counts funded Zerg waits with supply free and zero observed Larva. Actual spending priorities can still prevent the order.",
+        "",
+        "| Trace | First wait | Opening idle | One slot | Ready at cap | Room without Larva | Rush exit | First out-of-sequence reference step |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         wait = row["first_meaningful_wait"]
@@ -297,8 +300,13 @@ def markdown(rows):
             else "-"
         )
         ref = f"{gap['target']} ({gap['status'].replace('_', ' ')})" if gap else "-"
+        ready = row["production_readiness"]
+        larva = (
+            elapsed(ready["room_no_larva_loops"]) if row["race"] == "Zerg" else "n/a"
+        )
         lines.append(
-            f"| [{row['id']}]({row['id']}.json) | {desc} | {idle_time} | {elapsed(row['one_slot_army_wait']['total_loops'])} | {exit_kind} | {ref} |"
+            f"| [{row['id']}]({row['id']}.json) | {desc} | {idle_time} | {elapsed(row['one_slot_army_wait']['total_loops'])} | "
+            f"{elapsed(ready['cap_ready_loops'])} | {larva} | {exit_kind} | {ref} |"
         )
     lines.extend(["", "## Order errors", ""])
     errors = [

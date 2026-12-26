@@ -3,16 +3,40 @@
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 
 import maxout_duel
+from clips import _streams
 from maxout import LOOPS_PER_MINUTE, elapsed
-from maxout_review import analyze
+from maxout_review import analyze, production_readiness
 from native_opening import sha256
 
 CASE_FIELDS = ("id", "profile", "race", "opponent", "policy")
 INPUT_FIELDS = ("map", "map_sha256", "seed", "limit")
 RACES = ("Terran", "Protoss", "Zerg")
+TOWN_HALL = {"Terran": b"CommandCenter", "Protoss": b"Nexus", "Zerg": b"Hatchery"}
+
+
+def start_position(replay, host):
+    """The same requested seed can still put the host on opposite sides."""
+    player = host["player_id"]
+    if type(player) is not int or player not in (1, 2):
+        raise ValueError(f"{replay}: invalid host player")
+    with _streams(replay) as (archive, _, protocol):
+        events = protocol.decode_replay_tracker_events(
+            archive.read_file("replay.tracker.events")
+        )
+        for event in events:
+            if event["_gameloop"] > 0:
+                break
+            if (
+                event["_event"].endswith(".SUnitBornEvent")
+                and event.get("m_controlPlayerId") == player
+                and event.get("m_unitTypeName") == TOWN_HALL[host["race"]]
+            ):
+                return event["m_x"], event["m_y"]
+    raise ValueError(f"{replay}: missing starting town hall")
 
 
 def read_matrix(path):
@@ -75,9 +99,12 @@ def measure(folder, row):
     ):
         raise ValueError(f"{name}: trace did not end at its first maxout")
     return {
+        "spawn": start_position(folder / f"{name}.SC2Replay", host),
         "capped": review["supply_at_cap"]["total_loops"],
         "maxout": tick,
+        **{f"used_{m['supply']}": m["tick"] for m in review["supply_milestones"]},
         "one_slot": review["one_slot_army_wait"]["total_loops"],
+        **production_readiness(host),
     }
 
 
@@ -114,11 +141,20 @@ def paired_time(old, new):
     return f"{elapsed(old)} → {elapsed(new)} ({seconds:+.1f}s)"
 
 
+def mean_time(group, key):
+    old = sum(pair["baseline"][key] for pair in group) / len(group)
+    new = sum(pair["candidate"][key] for pair in group) / len(group)
+    return paired_time(old, new)
+
+
 def markdown(pairs):
+    matched = [p for p in pairs if p["baseline"]["spawn"] == p["candidate"]["spawn"]]
     lines = [
         "# Paired maxout supply comparison",
         "",
         "Capped time counts intervals at the active cap below 200. First 200 uses committed supply, including queued units. Deltas are candidate minus baseline and counts use unrounded game loops. Random profiles are grouped by their pinned race.",
+        "",
+        f"Starting town halls matched in {len(matched)} of {len(pairs)} pairs. The full groups include both sides of the map. The same-start row includes only pairs with identical starting coordinates. Mining paths can still differ.",
         "",
         "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -131,7 +167,7 @@ def markdown(pairs):
         for race in RACES
         for rush in (False, True)
     ]
-    for label, group in [*groups, ("All", pairs)]:
+    for label, group in [*groups, ("All", pairs), ("Same start", matched)]:
         if not group:
             continue
         size = len(group)
@@ -154,6 +190,46 @@ def markdown(pairs):
             f"| {label} | {size} | {mean['capped']} | {fewer}/{size} | {mean['maxout']} | {faster}/{size} | "
             f"{paired_time(*totals['capped'])} | {paired_time(*totals['maxout'])} | {mean['one_slot']} |"
         )
+    lines += [
+        "",
+        "## Did production keep up?",
+        "",
+        "Mean time to first reach each used supply level in the same paired games. A change can reduce time at cap by producing fewer units.",
+        "",
+        "| Group | 60 supply | 100 supply | 160 supply | 200 supply |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for label, group in groups:
+        if not group:
+            continue
+        cells = [label] + [mean_time(group, f"used_{s}") for s in (60, 100, 160, 200)]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "## Could a producer use the supply?",
+        "",
+        "Mean time per game with enough minerals for a basic army order or a worker below target. Ready counts a free producer at cap. When both are ready that time counts once. The two Larva columns cover Zerg waits with and without supply room. Book priorities and resource reservations can still prevent an order.",
+        "",
+        "| Group | Ready at cap | Army only | Worker only | Both | Capped without Larva | Room without Larva |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for label, group in groups:
+        if not group:
+            continue
+        cells = [label]
+        for key in (
+            "cap_ready_loops",
+            "cap_army_only_loops",
+            "cap_worker_only_loops",
+            "cap_both_loops",
+            "cap_no_larva_loops",
+            "room_no_larva_loops",
+        ):
+            if "larva" in key and group[0]["race"] != "Zerg":
+                cells.append("n/a")
+            else:
+                cells.append(mean_time(group, key))
+        lines.append("| " + " | ".join(cells) + " |")
     for label, group in groups:
         if not group:
             continue
@@ -161,14 +237,16 @@ def markdown(pairs):
             "",
             f"## {label}",
             "",
-            "| Case | Capped time | First 200 | One-slot army wait |",
-            "| --- | ---: | ---: | ---: |",
+            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
         ]
         for pair in group:
             old, new = pair["baseline"], pair["candidate"]
             lines.append(
                 f"| {pair['id']} | {paired_time(old['capped'], new['capped'])} | "
-                f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} |"
+                f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} | "
+                f"{paired_time(old['cap_ready_loops'], new['cap_ready_loops'])} | "
+                f"{old['spawn']} → {new['spawn']} |"
             )
     return "\n".join(lines)
 
@@ -178,8 +256,11 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
+    sys.path.append(str(Path.home() / "sc2-local-arena" / "pylibs"))
     try:
         print(markdown(compare(args.baseline, args.candidate)))
+    except ModuleNotFoundError as exc:
+        parser.error(f"SC2 replay decoding needs mpyq and s2protocol ({exc})")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 

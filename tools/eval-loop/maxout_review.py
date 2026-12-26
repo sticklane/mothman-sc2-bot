@@ -14,6 +14,9 @@ MEANINGFUL_LOOPS = 112
 ARMY_WAIT_MINERALS = 150
 ARMY_WAIT_SUPPLY_ROOM = 2
 WORKER_WAIT_MINERALS = 50
+# Marine and Zealot match clips.UNIT_NAME_VALUE. Rust's combat_production
+# normalizes the SC2 catalog's 25-mineral Zergling to a 50-mineral pair.
+BASIC_ARMY_MINERALS = {"Terran": 50, "Protoss": 100, "Zerg": 50}
 FLAT_SUPPLY_MINERALS = 400
 
 
@@ -65,6 +68,76 @@ def _context(frame):
     }
 
 
+def _checkpoints(host):
+    frames = host["checkpoints"]
+    if (
+        not frames
+        or frames[-1]["tick"] != host["end_tick"]
+        or any(frame["tick"] != index * STEP for index, frame in enumerate(frames))
+    ):
+        raise ValueError(
+            "expected checkpoints every four loops from zero through end_tick"
+        )
+    return frames
+
+
+def _at_cap(frame):
+    return frame["used"] >= frame["cap"] and frame["cap"] < 200
+
+
+def production_readiness(host):
+    """Count loops with gross bank for basic production and no supply or Larva.
+
+    Capped intervals below 200 require an observed idle producer and enough
+    minerals for the basic army command, a worker below target, or both.
+    Funded Zerg intervals with zero Larva are split between cap and room.
+    Each interval is classified from its first sample and counted once.
+    cap_ready_loops sums the three capped intervals with an open producer.
+    These counts use gross minerals and observed prerequisites. They do not
+    model reservations, policy intent, or recoverable production time.
+    """
+    frames = _checkpoints(host)
+    race = host["race"]
+    army_price = BASIC_ARMY_MINERALS[race]
+    loops = dict.fromkeys(
+        (
+            "cap_army_only_loops",
+            "cap_worker_only_loops",
+            "cap_both_loops",
+            "cap_no_larva_loops",
+            "room_no_larva_loops",
+        ),
+        0,
+    )
+    for frame in frames[:-1]:
+        worker_funded = (
+            frame["workers_committed"] < frame["workers_wanted"]
+            and frame["minerals"] >= WORKER_WAIT_MINERALS
+        )
+        army_funded = frame["army_ready"] and frame["minerals"] >= army_price
+        capped = _at_cap(frame)
+        if race == "Zerg" and frame["larva"] == 0 and (worker_funded or army_funded):
+            if capped:
+                loops["cap_no_larva_loops"] += STEP
+            elif frame["used"] < frame["cap"]:
+                loops["room_no_larva_loops"] += STEP
+        elif capped:
+            worker = worker_funded and frame["worker_slots"] > 0
+            army = army_funded and frame["idle_producers"] > 0
+            if worker and army:
+                loops["cap_both_loops"] += STEP
+            elif worker:
+                loops["cap_worker_only_loops"] += STEP
+            elif army:
+                loops["cap_army_only_loops"] += STEP
+    loops["cap_ready_loops"] = (
+        loops["cap_army_only_loops"]
+        + loops["cap_worker_only_loops"]
+        + loops["cap_both_loops"]
+    )
+    return loops
+
+
 def analyze(host):
     """Return JSON-safe milestones and interval summaries for one host report.
 
@@ -83,15 +156,7 @@ def analyze(host):
     Banked supply plateaus use the observed supply and mineral bank at the
     start of each interval, including the interval before supply changes.
     """
-    frames = host["checkpoints"]
-    if (
-        not frames
-        or frames[-1]["tick"] != host["end_tick"]
-        or any(frame["tick"] != index * STEP for index, frame in enumerate(frames))
-    ):
-        raise ValueError(
-            "expected checkpoints every four loops from zero through end_tick"
-        )
+    frames = _checkpoints(host)
 
     milestones = [
         {
@@ -102,11 +167,9 @@ def analyze(host):
         }
         for threshold in range(20, 201, 20)
     ]
-    at_cap = lambda frame: frame["used"] >= frame["cap"] and frame["cap"] < 200
-
-    cap_spans = _intervals(frames, lambda first, _: at_cap(first), lambda _: None)
+    cap_spans = _intervals(frames, lambda first, _: _at_cap(first), lambda _: None)
     cap_pending_loops = STEP * sum(
-        at_cap(frame) and frame["pending_supply"] for frame in frames[:-1]
+        _at_cap(frame) and frame["pending_supply"] for frame in frames[:-1]
     )
 
     def idle_army(first, second):
