@@ -181,6 +181,55 @@ Reference books compare accepted orders in sequence. Check the first
 acceptance anywhere before calling a building missing. Validate any
 policy change under pressure before release.
 
+Fresh and cached runs also decode each replay. The command stream must
+show the host acting and the guest issuing no orders. Check the player
+slots, final clock, guest production and combat scores before accepting
+a drill. The decoder uses the arena's existing `pylibs` installation.
+The one-slot column covers a gap in the capped timer. For example, a
+Gateway cannot spend 187/188 supply on a Zealot. Inspect the raw bank,
+pending supply, available production and the next accepted order. The
+one-slot timer excludes 199/200 and cannot prove a purchase was due.
+
+### Check which defenders an opening actually produces
+
+For a worker or gas change, run the following with two frozen siege
+binaries from the respective builds and a fresh directory.
+
+```sh
+python3 -B tools/eval-loop/gas_pressure.py "$previous/siege" "$candidate/siege" \
+  "$out/pressure" --early-reapers incorporeal
+```
+
+For captures from loop 4, inspect `opening_cohort` on both sides. Count
+worker orders and births between the first production foundation and its
+completion or destruction. Compare visible and hidden workers separately
+at two minutes. Check the kinds and birth times of the first three fighters,
+the time the expansion actually finishes, losses and later production.
+A third Marine replaced by a Reaper can leave fewer defenders in place
+even when the first two Marines finish on time. A birth does not show
+where the unit fought. Check arrival on the replay before blaming timing.
+
+### Compare supply blocks across builds
+
+Run the same maxout matrix on each build and keep both directories. To
+compare two maps, run this comparison separately for each map and seed.
+
+```sh
+python3 -B tools/eval-loop/maxout_compare.py "$baseline/matrix.json" \
+  "$candidate/matrix.json" > "$candidate/supply-comparison.md"
+```
+
+This rechecks the original traces and replay hashes. It rejects different
+case sets, policies, maps, seeds, horizons and incomplete runs. Each group
+includes the corresponding pinned Random draws. Compare capped time and
+one-slot time alongside time to 200. For a repeated refusal, check the
+builder, requested center and nearby units at the first rejected order.
+A temporary exclusion can expire while a ground unit still occupies the
+site. For successful providers, compare request, foundation or Egg, and
+the first actual supply credit. Counting a pending order as usable supply
+would hide that delay. After a quiet improvement, check the same purchase
+under pressure and follow the next combat group through contact.
+
 ### Diagnose an opening
 
 Use the previous and candidate Rust packages for each profile. Older

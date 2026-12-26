@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import maxout_duel
+from clips import _streams
 from maxout_books import compare
 from maxout_review import analyze
 from native_opening import sha256
@@ -15,6 +16,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from maxout_cases import cases
 
 LOOPS_PER_MINUTE = 1344
+REPLAY_COMMANDS = {
+    "SCmdEvent",
+    "SCmdUpdateTargetPointEvent",
+    "SCmdUpdateTargetUnitEvent",
+}
+COMBAT_SCORE_FIELDS = tuple(
+    f"m_scoreValue{resource}{change}{category}"
+    for resource in ("Minerals", "Vespene")
+    for change in ("Lost", "Killed")
+    for category in ("Army", "Economy", "Technology")
+)
 
 
 def elapsed(loops):
@@ -55,6 +67,123 @@ def summarize(report):
         "reference": compare(host, cell["opponent"]),
         **review,
     }
+
+
+def verify_replay(replay, host, guest, pylibs):
+    """Corroborate the live no-contact check with the saved SC2 event streams."""
+    host_id = host.get("player_id")
+    if type(host_id) is not int or host_id not in (1, 2):
+        raise ValueError("maxout report has no valid host player ID")
+    guest_id = 3 - host_id
+    score = host.get("score") or {}
+    for key in ("total_damage_dealt", "total_damage_taken"):
+        damage = score.get(key)
+        if not isinstance(damage, dict) or damage.keys() != {
+            "energy",
+            "life",
+            "shields",
+        }:
+            raise ValueError("maxout report lacks complete combat score")
+        if any(
+            type(amount) not in (int, float) or amount != 0
+            for amount in damage.values()
+        ):
+            raise ValueError("combat damage invalidates an unchallenged drill")
+
+    # Local arenas already carry the versioned SC2 decoder used by clips.
+    if pylibs.is_dir() and str(pylibs) not in sys.path:
+        sys.path.append(str(pylibs))
+    try:
+        with _streams(replay) as (archive, header, protocol):
+            verify_replay_streams(
+                archive, header, protocol, host, guest, host_id, guest_id
+            )
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            "replay verification requires the local mpyq and s2protocol decoders"
+        ) from exc
+
+
+def verify_replay_streams(archive, header, protocol, host, guest, host_id, guest_id):
+    if header.get("m_elapsedGameLoops") != host["end_tick"]:
+        raise ValueError("maxout replay duration differs from the host observation")
+    details = archive.read_file("replay.details")
+    tracker = archive.read_file("replay.tracker.events")
+    game = archive.read_file("replay.game.events")
+    if not details or not tracker or not game:
+        raise ValueError("maxout replay is missing required event streams")
+    players = [
+        player
+        for player in protocol.decode_replay_details(details)["m_playerList"]
+        if player["m_observe"] == 0
+    ]
+    if (
+        len(players) != 2
+        or players[host_id - 1]["m_race"] != host["race"].encode()
+        or (
+            guest["requested"] != "Random"
+            and players[guest_id - 1]["m_race"] != guest["requested"].encode()
+        )
+    ):
+        raise ValueError("maxout replay participants differ from the reported races")
+
+    users = {}
+    owners = {}
+    scored = set()
+    for event in protocol.decode_replay_tracker_events(tracker):
+        kind = event["_event"].rsplit(".", 1)[-1]
+        tick = event["_gameloop"]
+        if kind == "SPlayerSetupEvent":
+            player, user = event.get("m_playerId"), event.get("m_userId")
+            if (
+                player not in (1, 2)
+                or type(user) is not int
+                or user in users
+                or player in users.values()
+                or event.get("m_slotId") != player - 1
+                or tick != 0
+            ):
+                raise ValueError("maxout replay has ambiguous player slots")
+            users[user] = player
+        elif kind in ("SUnitBornEvent", "SUnitInitEvent", "SUnitOwnerChangeEvent"):
+            owner = event["m_controlPlayerId"]
+            owners[event["m_unitTagIndex"], event["m_unitTagRecycle"]] = owner
+            if owner == guest_id and tick > 0:
+                raise ValueError(f"idle guest acquired a unit at loop {tick}")
+        elif kind == "SUnitDiedEvent":
+            owner = owners.pop(
+                (event["m_unitTagIndex"], event["m_unitTagRecycle"]), None
+            )
+            killer = event.get("m_killerPlayerId")
+            if owner in (1, 2) and killer == 3 - owner:
+                raise ValueError(
+                    f"combat death invalidates the maxout replay at loop {tick}"
+                )
+        elif kind == "SPlayerStatsEvent":
+            player = event["m_playerId"]
+            if player not in (1, 2):
+                continue
+            stats = event["m_stats"]
+            if any(stats[key] != 0 for key in COMBAT_SCORE_FIELDS):
+                raise ValueError(
+                    f"combat score invalidates the maxout replay at loop {tick}"
+                )
+            scored.add(player)
+    if set(users.values()) != {1, 2} or scored != {1, 2}:
+        raise ValueError("maxout replay lacks participant setup or score evidence")
+
+    observed_host_command = False
+    for event in protocol.decode_replay_game_events(game):
+        if event["_event"].rsplit(".", 1)[-1] not in REPLAY_COMMANDS:
+            continue
+        actor = users.get(event["_userid"]["m_userId"])
+        if actor != host_id:
+            raise ValueError(
+                f"non-host unit command in maxout replay at loop {event['_gameloop']}"
+            )
+        observed_host_command = True
+    if not observed_host_command:
+        raise ValueError("maxout replay has no decoded host unit command")
 
 
 def run_cell(cell, binary, map_path, out, seed, limit, review_only):
@@ -100,6 +229,7 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
     ):
         raise ValueError(f"{name} host launched with an unexpected opponent or policy")
     result = summarize(report)
+    verify_replay(replay, host, report["guest"], map_path.parent.parent / "pylibs")
     print(name, result["result"], elapsed(result["end_tick"]), flush=True)
     return result
 
@@ -146,8 +276,10 @@ def markdown(rows):
         "",
         "Opening idle shows the longest wait with the worker goal met, a free worker slot, at least 400 minerals and basic army production still locked. The goal is the planner's own count, which can exclude workers inside gas structures.",
         "",
-        "| Trace | First wait | Opening idle | Rush exit | First out-of-sequence reference step |",
-        "|---|---|---|---|---|",
+        "One slot counts time below 200 capacity with exactly one supply free, at least 150 minerals, a ready but idle basic producer or Larva, and no new army order. Two-supply units cannot fit. This does not establish which unit the bot wanted.",
+        "",
+        "| Trace | First wait | Opening idle | One slot | Rush exit | First out-of-sequence reference step |",
+        "|---|---|---|---|---|---|",
     ]
     for row in rows:
         wait = row["first_meaningful_wait"]
@@ -166,7 +298,7 @@ def markdown(rows):
         )
         ref = f"{gap['target']} ({gap['status'].replace('_', ' ')})" if gap else "-"
         lines.append(
-            f"| [{row['id']}]({row['id']}.json) | {desc} | {idle_time} | {exit_kind} | {ref} |"
+            f"| [{row['id']}]({row['id']}.json) | {desc} | {idle_time} | {elapsed(row['one_slot_army_wait']['total_loops'])} | {exit_kind} | {ref} |"
         )
     lines.extend(["", "## Order errors", ""])
     errors = [

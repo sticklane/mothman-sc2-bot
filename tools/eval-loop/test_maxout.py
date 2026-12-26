@@ -1,10 +1,12 @@
 import json
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from maxout import markdown, run_cell
+from maxout import COMBAT_SCORE_FIELDS, markdown, run_cell
 from native_opening import sha256
 from test_maxout_review import host
 
@@ -41,6 +43,11 @@ class DrillTests(unittest.TestCase):
                 "requested": "Terran",
                 "opponent_requested": "Zerg",
                 "loop_limit": 8,
+                "player_id": 1,
+                "score": {
+                    key: {"energy": 0, "life": 0, "shields": 0}
+                    for key in ("total_damage_dealt", "total_damage_taken")
+                },
                 "result": "Maxed",
                 "purchases": [],
                 "stats": {"rejected": {}, "delayed_errors": {}},
@@ -53,6 +60,49 @@ class DrillTests(unittest.TestCase):
             "replay_sha256": sha256(replay),
         }
         self.trace = out / "T-v-Z.json"
+        self.tracker = [
+            self.event(
+                "SPlayerSetupEvent",
+                m_playerId=side,
+                m_userId=side - 1,
+                m_slotId=side - 1,
+            )
+            for side in (1, 2)
+        ] + [
+            self.event(
+                "SPlayerStatsEvent",
+                m_playerId=side,
+                m_stats=dict.fromkeys(COMBAT_SCORE_FIELDS, 0),
+            )
+            for side in (1, 2)
+        ]
+        self.commands = [self.command(0)]
+        self.archive = SimpleNamespace(read_file=lambda name: name.encode())
+        protocol = SimpleNamespace(
+            decode_replay_details=lambda _data: {
+                "m_playerList": [
+                    {"m_observe": 0, "m_race": race} for race in (b"Terran", b"Zerg")
+                ]
+            },
+            decode_replay_tracker_events=lambda _data: iter(self.tracker),
+            decode_replay_game_events=lambda _data: iter(self.commands),
+        )
+        self.header = {"m_elapsedGameLoops": 8}
+        self.streams = self.enterContext(
+            patch(
+                "maxout._streams",
+                side_effect=lambda _path: nullcontext(
+                    (self.archive, self.header, protocol)
+                ),
+            )
+        )
+
+    @staticmethod
+    def event(kind, tick=0, **data):
+        return {"_event": f"NNet.Replay.{kind}", "_gameloop": tick, **data}
+
+    def command(self, user, kind="SCmdEvent"):
+        return self.event(kind, 1, _userid={"m_userId": user})
 
     def review(self):
         self.trace.write_text(json.dumps(self.game))
@@ -70,6 +120,7 @@ class DrillTests(unittest.TestCase):
         self.game["host"]["checkpoints"][-1]["used"] = 199
         self.assertIn("0 of 1", markdown([self.review()]))
         launch.assert_not_called()
+        self.assertEqual(self.streams.call_count, 2)
 
     def test_invalidating_stale_and_contaminated_games(self):
         h = self.game["host"]
@@ -89,4 +140,64 @@ class DrillTests(unittest.TestCase):
             self.review()
         Path(self.game["replay_path"]).write_bytes(b"different")
         with self.assertRaisesRegex(ValueError, "inputs or replay changed"):
+            self.review()
+
+    @patch("maxout.maxout_duel.run")
+    def test_rejects_guest_or_unmapped_commands_in_new_and_cached_reports(self, launch):
+        launch.return_value = self.game
+        self.commands.append(self.command(1))
+        with self.assertRaisesRegex(ValueError, "non-host unit command"):
+            run_cell(*self.args[:-1], False)
+        launch.assert_called_once()
+        self.commands[-1] = self.command(9, "SCmdUpdateTargetUnitEvent")
+        with self.assertRaisesRegex(ValueError, "non-host unit command"):
+            run_cell(*self.args)
+        launch.assert_called_once()
+
+    def test_rejects_combat_tracker_and_host_damage(self):
+        h = self.game["host"]
+        h["score"]["total_damage_taken"]["life"] = 5
+        with self.assertRaisesRegex(ValueError, "combat damage"):
+            self.review()
+        h["score"]["total_damage_taken"]["life"] = 0
+
+        unit = {"m_unitTagIndex": 10, "m_unitTagRecycle": 1}
+        self.tracker.append(self.event("SUnitBornEvent", m_controlPlayerId=1, **unit))
+        self.tracker.append(self.event("SUnitDiedEvent", 4, m_killerPlayerId=2, **unit))
+        with self.assertRaisesRegex(ValueError, "combat death"):
+            self.review()
+        self.tracker[-1]["m_killerPlayerId"] = None
+        self.review()  # Unattributed removals are normal for consumed Zerg units.
+
+        score = self.tracker[2]["m_stats"]
+        score[COMBAT_SCORE_FIELDS[0]] = 50
+        with self.assertRaisesRegex(ValueError, "combat score"):
+            self.review()
+
+    def test_rejects_contact_or_late_guest_production(self):
+        self.game["host"]["checkpoints"][1]["enemy"] = 1
+        with self.assertRaisesRegex(ValueError, "enemy contact"):
+            self.review()
+        self.game["host"]["checkpoints"][1]["enemy"] = 0
+        self.tracker.append(
+            self.event(
+                "SUnitInitEvent",
+                4,
+                m_controlPlayerId=2,
+                m_unitTagIndex=10,
+                m_unitTagRecycle=1,
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "idle guest acquired"):
+            self.review()
+
+    def test_rejects_wrong_clock_or_missing_replay_stream(self):
+        self.header["m_elapsedGameLoops"] = 12
+        with self.assertRaisesRegex(ValueError, "replay duration"):
+            self.review()
+        self.header["m_elapsedGameLoops"] = 8
+        self.archive.read_file = lambda name: (
+            b"" if name == "replay.game.events" else b"data"
+        )
+        with self.assertRaisesRegex(ValueError, "required event streams"):
             self.review()

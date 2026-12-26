@@ -28,6 +28,29 @@ def host(*overrides):
 
 
 class MaxoutReviewTest(unittest.TestCase):
+    def test_one_slot_wait_excludes_full_cap_orders_and_final_packing(self):
+        ready = {"used": 107, "cap": 108, "minerals": 150, "idle_producers": 1}
+        pending = ready | {"pending_supply": True}
+        result = analyze(
+            host(
+                ready | {"minerals": 149},
+                ready | {"idle_producers": 0},
+                ready | {"army_ready": False},
+                ready | {"used": 108},
+                ready | {"used": 106},
+                ready,
+                pending,
+                pending | {"idle_producers": 0, "larva": 1},
+                pending,
+                ready | {"used": 199, "cap": 200, "army_orders": 1},
+                ready | {"used": 200, "cap": 200, "army_orders": 1},
+            )
+        )
+        self.assertEqual(result["one_slot_army_wait"]["total_loops"], 12)
+        self.assertEqual(result["one_slot_army_wait"]["pending_provider_loops"], 8)
+        self.assertEqual(result["army_order_wait"]["total_loops"], 4)
+        self.assertEqual(result["last_slot_wait"]["total_loops"], 4)
+
     def test_opening_wait_tracks_actual_staffing_and_prerequisites(self):
         waiting = {
             "minerals": 400,

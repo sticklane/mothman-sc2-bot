@@ -70,7 +70,7 @@ host=$!
 logs() {
     cat "$scratch/host.log" "$scratch/host-engine.log" "$scratch/guest-engine.log" >&2
 }
-while ! grep -Fxq 'mothman: duel created' "$scratch/host.log"; do
+while [ ! -f "$scratch/host.log" ] || ! grep -Fxq 'mothman: duel created' "$scratch/host.log"; do
     if ! kill -0 "$host" 2>/dev/null || ! kill -0 "$host_engine" 2>/dev/null || ! kill -0 "$guest_engine" 2>/dev/null; then
         logs
         exit 1

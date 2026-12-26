@@ -74,7 +74,9 @@ def analyze(host):
     uses the first observation of each interval. `army_order_wait` requires
     mineral bank, supply room, basic combat prerequisites, an observed idle
     basic site or Larva, and no increment in accepted army orders between
-    observations. It cannot certify affordability of any desired purchase.
+    observations. The same test with only one slot free below cap 200
+    captures waits that neither a full-cap nor a two-slot test would see.
+    Neither test establishes the intended unit or its affordability.
     `worker_goal_met_wait` and `worker_below_goal_wait` count potential worker
     slots with no order receipt, split by the planner's committed worker
     count and its current target. `last_slot_wait` separately counts 199/200.
@@ -106,16 +108,31 @@ def analyze(host):
     cap_pending_loops = STEP * sum(
         at_cap(frame) and frame["pending_supply"] for frame in frames[:-1]
     )
+
+    def idle_army(first, second):
+        return (
+            first["army_ready"]
+            and first["minerals"] >= ARMY_WAIT_MINERALS
+            and (first["idle_producers"] > 0 or first["larva"] > 0)
+            and first["army_orders"] == second["army_orders"]
+        )
+
     army_wait = _intervals(
         frames,
         lambda first, second: (
-            first["army_ready"]
-            and first["minerals"] >= ARMY_WAIT_MINERALS
-            and first["cap"] - first["used"] >= ARMY_WAIT_SUPPLY_ROOM
-            and (first["idle_producers"] > 0 or first["larva"] > 0)
-            and first["army_orders"] == second["army_orders"]
+            first["cap"] - first["used"] >= ARMY_WAIT_SUPPLY_ROOM
+            and idle_army(first, second)
         ),
         lambda _: None,
+    )
+    one_slot = _intervals(
+        frames,
+        lambda first, second: (
+            first["cap"] < 200
+            and first["cap"] - first["used"] == 1
+            and idle_army(first, second)
+        ),
+        lambda first: first["pending_supply"],
     )
 
     def worker_wait(first, second):
@@ -239,6 +256,12 @@ def analyze(host):
             (frame["tick"] for frame in frames if frame["cap"] >= 200), None
         ),
         "supply_at_cap": cap_summary,
+        "one_slot_army_wait": {
+            **_summary(one_slot),
+            "pending_provider_loops": sum(
+                span["loops"] for span in one_slot if span["group"]
+            ),
+        },
         "army_order_wait": army_summary,
         "last_slot_wait": _summary(last_slot),
         "worker_goal_met_wait": _summary(worker_goal_met),

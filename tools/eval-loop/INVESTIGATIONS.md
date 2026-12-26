@@ -38,16 +38,36 @@ decisions. Historical Racket experiments are outside the active queue.
    and account for shared Larva, consumed Drones and Orbital morphs.
 
    [Unchallenged max-out drills](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply)
-   on Acropolis reached 200/200 in all 36 cases, including all 18 rush
-   launches and each pinned Random race. The 16-worker Terran and Protoss
-   wait occurs at the planner's staffing target. Gas and the natural both
-   require a finished first production structure. Check which purchase
-   can overlap construction while preserving the first defender.
-   Keep safe and attacked controls. Check workers and gas alongside initial defense, lost workers,
-   army trades and completed expansions. A 16-Hatch opening and a Pool
-   opening have different commitments. Use the prior Rust release and pro
-   openings with the same intent as references. A command gap alone is
-   insufficient grounds to spend.
+   reached 200/200 in all 72 baseline cases on two maps, including 36 rush
+   launches and each pinned Random race. All 24 standard Terran and Protoss
+   starts sat at their worker goal with a free slot and 400 minerals for
+   20 to 22 seconds. Preparing workers during the first production build
+   keeps gas on its original schedule. Moving gas earlier instead replaced
+   the third Marine in all four affected Terran openings and delayed that
+   defender by 316 loops. Reject the earlier gas timing.
+
+   **Dec 25 supply results.** Starting supply ahead of parallel purchases,
+   protecting scarce Larva and avoiding occupied retry sites reduced time
+   at cap in 68 of 72 matched drills. Mean capped time fell from 3:29 to
+   2:48, but mean time to 200 improved by only 8.8 seconds. A provider
+   was pending for all but eight game loops of the remaining capped time.
+   Early Terran rush blocks persisted during the rush. The gains came
+   after handoff. On the same 34 early replay samples, standard Protoss
+   reached about 10% capped versus 5.1% in the contested pro reference.
+
+   **Next check.** Trace the next funded order to its earliest possible
+   start against each provider's arrival, including builder travel.
+   Standard Protoss averaged 53 seconds with one free slot and an idle
+   producer, up from 37. Confirm which unit was due. In 24 paired
+   openings against active opponents the capped count fell from 137 to
+   107 of 809 common samples. Supply rose in 11 starts and tied in 13.
+   In all four standard Protoss starts both the worker-only trial and
+   the combined build delayed Zealots two and three by 160 to 192 loops.
+   Check when each reaches the threatened base. For Protoss rush,
+   separate Random from fixed starts before interpreting the slower
+   pooled time to 200. See `overlap-1922/summary.md` and
+   [cohort checks](SITUATION-TRAINING.md#check-which-defenders-an-opening-actually-produces).
+   Keep Zerg separate because it shares Larva and consumes Drones.
 
    **Dec 25 decision.** Reject early gas plus three future jobs even
    when limited to a direct gas consumer and a progressing foundation.
