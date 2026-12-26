@@ -1,6 +1,7 @@
 import unittest
 
 from maxout_review import (
+    _funding,
     analyze,
     first_supply,
     forecast_margin,
@@ -132,6 +133,12 @@ class LaterSupplyTest(unittest.TestCase):
         # A later saving cannot cover a shortage before the site order.
         game["mineral_ledger"][1][2] = 130
         self.assertNotIn("defer_site", funding())
+        # Releasing only the later hold leaves enough at loop 8, not 4.
+        game["mineral_ledger"][2] = [8, 125, 25]
+        self.assertEqual(funding()["partial_order"], 8)
+        game["mineral_ledger"][2][2] += 1
+        self.assertNotIn("partial_order", funding())
+        game["mineral_ledger"][2] = [8, 75, 25]
         game["mineral_ledger"][1][2] = 0
         game["checkpoints"][2]["capacity"] = None
         self.assertNotIn("defer_site", funding())
@@ -140,6 +147,14 @@ class LaterSupplyTest(unittest.TestCase):
         self.assertEqual(funding(), {"cost": 50, "tightest_tick": 8, "margin": 0})
         game["purchases"].append(dict(game["purchases"][1], tick=12))
         self.assertIsNone(funding())
+
+    def test_partial_advance_must_clear_the_last_shortfall(self):
+        span = {"deadline": 0, "order": 20, "end": 28}
+        ledger = {i * 4: (0, cash) for i, cash in enumerate([30, 120, 99, 100, 115])}
+        ledger[20] = (100, 15)
+        row = _funding(span, [{}] * 6, ledger, {20: [{"actors": [7]}]})
+        self.assertEqual(row["tightest_tick"], 0)
+        self.assertEqual(row["partial_order"], 12)
 
     def test_invalid_ledger_is_not_treated_as_unspent_cash(self):
         for first in ([4, 50, 0], [0, 51, 0], [0, 50, -1], [0, True, 0]):

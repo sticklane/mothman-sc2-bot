@@ -147,6 +147,11 @@ class DrillTests(unittest.TestCase):
         self.assertIn("1 had enough cash at the deadline. 0 could still pay", report)
         self.assertIn("raise that count to 1.", report)
         self.assertIn("| 50 | -25 | 0 |", report)
+        row["later_supply"][0].update(order=12, deadline=4)
+        row["later_supply"][0]["funding"]["partial_order"] = 8
+        report = markdown([row])
+        self.assertIn("advances total 4 loops", report)
+        self.assertIn("| 50 | -25 | 0 | 8 |", report)
 
     def test_first_supply_timing_keeps_loop_zero_and_missing_receipts_distinct(self):
         game = self.game["host"]

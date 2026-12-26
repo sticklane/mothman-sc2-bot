@@ -1152,3 +1152,66 @@ fn builder_approach_requires_an_active_worker_and_a_safe_standard_opening() {
     world.allies.get_mut(&1).unwrap().orders[0].ability = 1516;
     assert!(!eligible(&world));
 }
+
+#[test]
+fn overlapping_supply_protects_workers_and_support() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    add_factory_data(&mut data);
+    world.food_cap = 54;
+    world.food_used = 54;
+    for tag in 2..=4 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(5, unit(5, 18, 1.));
+    world.allies.insert(6, unit(6, 19, 0.5));
+    world.allies.insert(7, unit(7, 27, 0.9));
+    let goal = |w: &World, missing, cash, action| {
+        let mut f = observed(w, &data);
+        f.workers_wanted = f.workers.workers_including_orders() + missing;
+        f.support = super::super::support_tech::Plan::observe(w, &data, f.race);
+        assert!(f.support.is_some());
+        f.supply_goal(w, &data, bank(cash, 0), 8, action)
+    };
+    // Even with no open support slot, the first Tank is still owed.
+    assert_eq!(goal(&world, 3, 150, Action::Wait), 1);
+    world.allies.insert(8, unit(8, 39, 1.));
+    let factory = world.allies.get_mut(&7).unwrap();
+    factory.progress = 1.;
+    factory.add_on_tag = 8;
+    factory.orders.push(Order {
+        ability: 591,
+        ..Default::default()
+    });
+    assert_eq!(goal(&world, 3, 150, Action::Wait), 2);
+    assert_eq!(goal(&world, 3, 149, Action::Wait), 1);
+    assert_eq!(goal(&world, 2, 150, Action::Wait), 1);
+    assert_eq!(goal(&world, 3, 150, Action::Save), 1);
+    world.allies.get_mut(&7).unwrap().orders.clear();
+    world.allies.insert(9, unit(9, 33, 1.));
+    assert_eq!(goal(&world, 3, 150, Action::Wait), 1);
+}
+
+#[test]
+fn final_supply_uses_production_capacity_and_keeps_the_worker_bill() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 196;
+    for tag in 2..=4 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(5, unit(5, 18, 1.));
+    let goal = |used, missing, cash, action| {
+        let mut w = world.clone();
+        w.food_used = used;
+        let mut f = observed(&w, &data);
+        f.workers_wanted = f.workers.workers_including_orders() + missing;
+        f.supply_goal(&w, &data, bank(cash, (196 - used) * 2), 4, action)
+    };
+    // Six Marine slots and two worker lines forecast eight supply.
+    assert_eq!(goal(191, 0, 100, Action::Wait), 0);
+    assert_eq!(goal(192, 0, 100, Action::Wait), 1);
+    assert_eq!(goal(192, 1, 149, Action::Wait), 0);
+    assert_eq!(goal(192, 1, 150, Action::Wait), 1);
+    assert_eq!(goal(192, 0, 150, Action::Build), 0);
+}

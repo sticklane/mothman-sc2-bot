@@ -367,6 +367,16 @@ def markdown(rows):
                     "builder availability and displaced training orders in paired drills."
                 ),
             ]
+            partial = [s for s in priced if "partial_order" in s["funding"]]
+            if partial:
+                loops = sum(s["order"] - s["funding"]["partial_order"] for s in partial)
+                lines += [
+                    "",
+                    f"In {len(partial)} missed windows, the ledger could pay for supply "
+                    f"partway through the wait. These advances total {loops} "
+                    "loops at the recorded income and travel times. Test each separately. "
+                    "Earlier deliveries can create new spending.",
+                ]
             measured = [s for s in priced if "forecast_margin" in s]
             if measured:
                 optimistic = sum(
@@ -399,13 +409,15 @@ def markdown(rows):
                 "mineral balance after moving the provider to its deadline, paying "
                 "accepted orders and retaining recorded holds. Defer site gives the "
                 "order tick of an extra Barracks or Gateway that could cover a "
-                "shortfall by waiting until the original provider order. These "
+                "shortfall by waiting until the original provider order. Partial order "
+                "gives the earliest affordable tick after a missed deadline "
+                "with every other order and hold intact. These "
                 "estimates hold mining and travel fixed. See later_supply in "
                 "matrix.json for every interval."
             ),
             "",
-            "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank | Margin | Defer site |",
-            "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Case | Cap | Start | Loops | Source | Order | Foundation | Complete | Deadline | Bank | Margin | Defer site | Partial order |",
+            "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for row in blocked:
             span = max(row["later_supply"], key=lambda s: s["loops"])
@@ -414,7 +426,7 @@ def markdown(rows):
                 span = dict(span, source=f"{span['supply_freed']} supply freed")
             keys = (
                 "cap", "start", "loops", "source", "order", "foundation",
-                "completed", "deadline", "bank", "margin", "defer_site",
+                "completed", "deadline", "bank", "margin", "defer_site", "partial_order",
             )
             cells = [str(span[k]) if span.get(k) is not None else "-" for k in keys]
             lines.append(f"| [{row['id']}]({row['id']}.SC2Replay) | " + " | ".join(cells) + " |")

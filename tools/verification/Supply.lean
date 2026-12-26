@@ -144,6 +144,24 @@ theorem worker_burst_bounds (halls missing starts extra : Nat) (gap : halls < mi
   dsimp
   omega
 
+-- With more than a round of jobs outstanding, the worker bill is
+-- still needed even after one start per hall. Buying the second
+-- provider through the one-worker escrow preserves that payment.
+theorem overlap_keeps_worker (wanted committed halls bank provider worker : Nat)
+    (jobs : halls < wanted - committed) (costs : 0 < provider)
+    (allowed : provider ≤ bank - worker) :
+    committed + halls < wanted ∧ worker ≤ bank - provider := by
+  omega
+
+-- Rust measures lead in half units. If a provider is still required
+-- below the limit and the forecast reaches the limit, even counting
+-- every incoming provider leaves strictly less room than the forecast.
+theorem final_provider_shortfall (used cap incoming limit lead : Nat)
+    (within : used ≤ cap) (need : cap + incoming < limit)
+    (forecast : 2 * (limit - used) ≤ lead) :
+    2 * (cap - used) + 2 * incoming < lead := by
+  omega
+
 -- Emit tab-separated inputs and demand for a Rust parity check.
 def printCases : IO Unit := do
   for slots in [:5] do

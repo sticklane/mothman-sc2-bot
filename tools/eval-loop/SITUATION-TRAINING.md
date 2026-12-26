@@ -230,8 +230,13 @@ For a uniquely priced provider, `later_supply[].funding` moves its
 settled debit to the estimated deadline. The margin is the lowest cash
 left after all other accepted purchases and explicit holds through the
 observation before the original order. A negative value shows how much
-was missing. `tightest_tick` locates the smallest balance. If deferring
-one extra Barracks or Gateway until the original order covers every
+was missing. `tightest_tick` locates the smallest balance. If a later
+tick can still shorten the wait, `partial_order` gives the earliest
+one that covers the provider and every remaining bill. It follows the
+last shortfall, which can come after the tightest tick. Subtract it
+from the recorded order tick to estimate the possible advance.
+
+If deferring one extra Barracks or Gateway until the original order covers every
 shortfall, `defer_site` identifies that facility order. The search looks
 back one observed delivery duration before the deadline and also checks
 later orders. Savings only count from the tick of the deferred purchase.

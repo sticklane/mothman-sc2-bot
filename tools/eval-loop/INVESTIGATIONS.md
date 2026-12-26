@@ -458,6 +458,34 @@ decisions. Historical Racket experiments are outside the active queue.
    SCVs, with no worker deaths. Compare births as well as orders.
    The additional nine starts had no command changes.
 
+   **Dec 26 overlapping deliveries.** Use the book through the first
+   provider. In `pylon-0640/full` the later forecast kept the next
+   worker funded while overlapping supply during sustained staffing.
+   Keep the first support purchase protected even while its building
+   is finishing. In the rejected `timed` Torches drill the Robo
+   completed at 5278 and the paid Pylon at 5345. Advancing another
+   Pylon to 5204 moved the first Immortal from 5348 to 6628.
+   The final policy kept all three hard defense command streams.
+   When existing production can fill the remaining supply to 200,
+   the planner can fund the last providers without setting aside
+   a whole extra base. An active expansion decision still wins.
+
+   On 27 matched Protoss computer starts, 19 spent less time capped
+   after the opening and 21 reached 200 sooner. All 13 blocks at the
+   first changed delivery shrank. Nine further Terran pairs kept
+   their orders. On the nine held-out Protoss starts, six reached 200
+   sooner, three later. Supply averaged 0.9 lower at six minutes and
+   2.9 higher at eight. The paired runs allow contact. Keep them
+   separate from the unchallenged matrix.
+
+   **Check the last unit.** PvP was 4.1 seconds slower to 200 on
+   average. In `P-v-P-2309` the candidate reached 180 sooner, then
+   spent 896 loops at 199/200. The next Probe was ordered as soon as
+   the worker goal grew. Inspect the actual next mining job and the
+   last army start. Keep this separate from a missing provider.
+   In the other three slower mirrors check the last Stalker at
+   3481 and final Pylon deliveries at 8107 and 9719.
+
    **Earlier evidence.** At 93 supply in `queue-0147/audit/all/T-v-T.json`,
    an SCV needed 129 loops to reach the site. The last estimated dispatch
    was 7092, before the previous Depot completed. Saving the entire

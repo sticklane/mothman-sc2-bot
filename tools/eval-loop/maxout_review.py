@@ -259,6 +259,12 @@ def _funding(span, frames, ledger, orders):
     result = {"cost": price, "tightest_tick": tightest, "margin": margin}
     if margin >= 0:
         return result
+    # Missing the deadline need not cost the entire interval. An advance
+    # is affordable only after the last shortfall, even if cash recovered
+    # briefly before a later purchase or temporary hold.
+    earliest = next(t for t in reversed(ticks) if ledger[t][1] < price) + STEP
+    if earliest < stop:
+        result["partial_order"] = earliest
     # Test one recent extra Barracks or Gateway at a time. A facility
     # bought after the deadline cannot fund the earlier part of the wait.
     lead = span["end"] - stop

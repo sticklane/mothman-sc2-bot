@@ -856,11 +856,8 @@ impl Frame {
             } else {
                 slots * basic + self.independent_demand(world, data, bank, horizon, halls, false)
             };
-            let flexible = !sharing
-                && pending == 0
-                && self.rush.is_none()
-                && !self.prefer_army
-                && self.combat.completed_units() > 0;
+            let routine = !sharing && self.rush.is_none() && !self.prefer_army;
+            let flexible = routine && pending == 0 && self.combat.completed_units() > 0;
             let prepay = flexible && self.prepay_supply(world, data, bank, base, cycles);
             // An idle army line can give up a routine purchase only
             // when its price covers the whole provider.
@@ -869,16 +866,32 @@ impl Frame {
                 && self.combat.price().minerals >= self.supply.price().minerals
                 && self.workers.open_slots().next().is_none()
                 && self.combat.open_slots().next().is_some();
+            let missing = self
+                .workers_wanted
+                .saturating_sub(self.workers.workers_including_orders());
+            // The current delivery cannot cover the whole forecast. While
+            // staffing needs more than one round and the army cannot start,
+            // keep a worker funded. Protect the first support order even if
+            // its building is still finishing, and any open support slot.
+            let overlap = routine
+                && pending == 1
+                && missing > halls
+                && bank.supply_halves < basic
+                && self.support.as_ref().is_none_or(|plan| {
+                    plan.committed() && plan.products().all(|p| p.open_slots().next().is_none())
+                });
             let worker = Escrow::now(self.workers.price());
-            let reserve = if halls <= 1 || base.observed_pending() {
+            let reserve = if halls <= 1 || base.observed_pending() || overlap {
                 worker
-            } else if army_budget
-                && self.support.is_none()
-                && self
-                    .workers_wanted
-                    .saturating_sub(self.workers.workers_including_orders())
-                    > halls
-            {
+            } else if routine && lead >= 2 * 200_u32.saturating_sub(world.food_used) {
+                // These lines alone can reach the limit. Avoid reserving
+                // a whole extra base ahead of the final supply purchases.
+                if missing > 0 {
+                    worker
+                } else {
+                    Escrow::default()
+                }
+            } else if army_budget && self.support.is_none() && missing > halls {
                 // All halls are busy with more than one round left.
                 // No second army line needs this payment.
                 Escrow::default()
