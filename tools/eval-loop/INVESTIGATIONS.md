@@ -549,6 +549,17 @@ decisions. Historical Racket experiments are outside the active queue.
    competes with. Compare first returns and army strength as well
    as cap time.
 
+   **Dec 26 repeated builder routes.** In `bills-0836/winner/all/X-T-v-Z`,
+   six delayed Depot errors were CouldntReachTarget at the same point.
+   The capacity of 195 lasted 1,960 loops until a Command Center finished.
+   Distinguish reachability from placement rejection. On Acropolis seeds
+   9941 and 9949, changing sites after a single failure delayed 200 in
+   both games. Only lower a site's rank when another builder fails a
+   timely retry for the same ability at the same point. Keep the site
+   legal and leave the expansion filter alone. Check both dispatch
+   histories before inferring a point from a delayed error. See
+   `bills-0836/path/report.md` and the Rust placement regression.
+
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)
    isolates the last open Pylon site. In `winner/T-v-P-3481` lowering

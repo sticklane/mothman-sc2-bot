@@ -6,6 +6,7 @@ import subprocess
 import sys
 import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from native_opening import sha256
@@ -90,7 +91,7 @@ def play_side(directory, command, expected):
         directory.rename(rejected / directory.name)
 
 
-def run(out, arena, archives):
+def run(out, arena, archives, *, jobs=1):
     for race, profile in PROFILES.items():
         save(
             out / profile / "bots/roster.json",
@@ -109,8 +110,13 @@ def run(out, arena, archives):
     catalog = out / "scenarios.json"
     catalog.write_bytes(CATALOG.read_bytes())
     harness = sha256(HARNESS)
-    pairs = []
-    for case in json.loads(catalog.read_bytes())["scenarios"]:
+    scenarios = json.loads(catalog.read_bytes())["scenarios"]
+    # Each pair writes to its own directory. Reject duplicate paths before
+    # starting either arm. Both use the same read-only bot packages.
+    if Counter(case["id"] for case in scenarios) != Counter(CASES.keys()):
+        raise ValueError("incomplete replay fixture set")
+
+    def play_pair(case):
         name = case["id"]
         profile = PROFILES[case["our_race"]]
         seed, _ = CASES[name]
@@ -214,7 +220,7 @@ def run(out, arena, archives):
             }
         save(out / name / "pair.json", pair)
         print("Matched", name, flush=True)
-        pairs.append(pair)
-    if Counter(p["id"] for p in pairs) != Counter(CASES.keys()):
-        raise ValueError("incomplete replay fixture set")
-    return pairs
+        return pair
+
+    with ThreadPoolExecutor(jobs) as pool:
+        return list(pool.map(play_pair, scenarios))

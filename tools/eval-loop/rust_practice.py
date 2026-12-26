@@ -83,7 +83,7 @@ def practice(out, folder, number, expected, jobs):
             name: {side: profiles[name][side][1] for side in ARMS}
             for name in rust_entry.PROFILES.values()
         }
-        entries = rust_entry.run(out, ARENA, archives)
+        entries = rust_entry.run(out, ARENA, archives, jobs=jobs)
         save(out / "comparison.json", dict(expected, number=number, entries=entries))
         return
     level, opponent, seed = STARTS[number]

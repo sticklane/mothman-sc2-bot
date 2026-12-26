@@ -11,6 +11,32 @@ import scheduler
 
 
 class PracticeTests(unittest.TestCase):
+    def test_entry_pairs_obey_the_configured_parallelism(self):
+        archives = {
+            name: {side: (None, side) for side in rust_practice.ARMS}
+            for name in rust_entry.PROFILES.values()
+        }
+        with patch.object(rust_practice, "freeze", return_value=archives), \
+             patch.object(rust_entry, "run", return_value=[]) as run, \
+             tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            rust_practice.practice(root, root, rust_practice.ENTRY_BATCH, {}, jobs=3)
+            self.assertEqual(run.call_args.kwargs, {"jobs": 3})
+
+    def test_duplicate_entry_paths_fail_before_any_game_starts(self):
+        catalog = json.loads(rust_entry.CATALOG.read_bytes())
+        catalog["scenarios"][-1] = catalog["scenarios"][0]
+        with tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            path = root / "duplicates.json"
+            path.write_text(json.dumps(catalog))
+            with patch.object(rust_entry, "CATALOG", path), \
+                 patch.object(rust_entry, "PROFILES", {}), \
+                 patch.object(rust_entry, "play_side") as play:
+                with self.assertRaisesRegex(ValueError, "fixture set"):
+                    rust_entry.run(root, root, {}, jobs=3)
+                play.assert_not_called()
+
     def test_retry_only_wrong_spawn_once_keep_failed_capture(self):
         for draws in ([1], [2, 1], [2, 2]):
             with self.subTest(draws=draws), tempfile.TemporaryDirectory() as out:

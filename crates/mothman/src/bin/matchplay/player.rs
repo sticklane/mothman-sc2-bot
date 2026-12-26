@@ -516,6 +516,13 @@ pub fn play(
             });
             let recorded = match (failed, point, err.result) {
                 (Some(order), Some(p), Some(result)) => {
+                    // CouldntReachTarget is evidence about the approach.
+                    // Keep the pad legal even after a failed retry.
+                    if result.0 == 208
+                        && let Some(worker) = err.unit_tag
+                    {
+                        sites.failed_approach(world.tick, order.tick, worker, order.ability, p);
+                    }
                     sites.record_deferred(world.tick, order.ability, p, result)
                 }
                 _ => false,

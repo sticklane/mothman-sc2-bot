@@ -104,7 +104,21 @@ pub struct Effect {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct PlacementFailures(Vec<FailedSite>);
+pub struct PlacementFailures {
+    blocked: Vec<FailedSite>,
+    approach: Option<FailedApproach>,
+}
+
+#[derive(Debug, Clone)]
+struct FailedApproach {
+    tick: u32,
+    builder: u64,
+    ability: u32,
+    point: (f32, f32),
+    repeated: bool,
+}
+
+const SITE_RETRY_LOOPS: u32 = 224;
 
 #[derive(Debug, Clone)]
 struct FailedSite {
@@ -128,8 +142,11 @@ impl PlacementFailures {
     pub fn advance(&mut self, world: &World) {
         // A passing blocker can clear during the retry interval. If a grounded
         // ally still covers the rejected center, wait until it actually moves.
-        self.0.retain(|site| {
-            world.tick.saturating_sub(site.tick) < 224
+        if let Some(path) = &mut self.approach {
+            path.repeated &= world.tick.saturating_sub(path.tick) < SITE_RETRY_LOOPS;
+        }
+        self.blocked.retain(|site| {
+            world.tick.saturating_sub(site.tick) < SITE_RETRY_LOOPS
                 || (site.delayed
                     && world.allies.values().any(|unit| {
                         !unit.flying
@@ -180,14 +197,53 @@ impl PlacementFailures {
     fn remember(&mut self, site: FailedSite, result: ActionResult) -> bool {
         // A busy worker or a resource error says nothing about this site.
         if result.placement_error() {
-            self.0.push(site);
+            self.blocked.push(site);
             return true;
         }
         false
     }
 
+    /// A path error can be specific to one builder. Only change the ranking
+    /// after a second builder fails a retry dispatched during the same wait.
+    pub fn failed_approach(
+        &mut self,
+        tick: u32,
+        sent: u32,
+        builder: u64,
+        ability: u32,
+        point: (f32, f32),
+    ) {
+        let repeated = self.approach.as_ref().is_some_and(|last| {
+            last.ability == ability
+                && last.point == point
+                && last.builder != builder
+                && sent
+                    .checked_sub(last.tick)
+                    .is_some_and(|age| age < SITE_RETRY_LOOPS)
+        });
+        self.approach = Some(FailedApproach {
+            tick,
+            builder,
+            ability,
+            point,
+            repeated,
+        });
+    }
+
     pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
-        sites.retain(|p| !self.0.iter().any(|s| s.ability == ability && s.point == *p));
+        sites.retain(|p| {
+            !self
+                .blocked
+                .iter()
+                .any(|s| s.ability == ability && s.point == *p)
+        });
+        // Keep the original pad available if no alternative is legal.
+        if let Some(path) = &self.approach
+            && path.repeated
+            && path.ability == ability
+        {
+            sites.sort_by_key(|&p| p == path.point);
+        }
     }
 
     /// A refusal at arrival can contradict a fresh placement query. Only in
@@ -203,7 +259,7 @@ impl PlacementFailures {
         // Snapshot query answers before applying any refusal. A second
         // conflicting footprint may overlap the first.
         let failed: Vec<_> = self
-            .0
+            .blocked
             .iter()
             .filter(|s| s.ability == ability)
             .map(|site| {
@@ -930,7 +986,7 @@ mod tests {
                 _ => state.dead_units.push(1),
             }
             failures.advance(&state);
-            assert!(failures.0.is_empty());
+            assert!(failures.blocked.is_empty());
         }
     }
 
@@ -956,6 +1012,50 @@ mod tests {
             failures.filter_placements(321, &sites, &mut refreshed, 5.);
             assert_eq!(refreshed, [true; 4]);
         }
+    }
+
+    #[test]
+    fn only_an_independent_failed_retry_changes_site_order() {
+        let pad = (38., 129.);
+        let other = (40., 131.);
+        let ordered = |f: &PlacementFailures, ability| {
+            let mut sites = vec![pad, other];
+            f.exclude(ability, &mut sites);
+            sites
+        };
+        let mut f = PlacementFailures::default();
+        f.failed_approach(11264, 10888, 7, 319, pad);
+        assert_eq!(ordered(&f, 319), [pad, other]);
+        for (sent, worker, ability, point) in [
+            (11264, 7, 319, pad),
+            (11264, 8, 321, pad),
+            (11264, 8, 319, other),
+            (11260, 8, 319, pad),
+            (11264 + SITE_RETRY_LOOPS, 8, 319, pad),
+        ] {
+            let mut retry = f.clone();
+            retry.failed_approach(11556, sent, worker, ability, point);
+            assert_eq!(ordered(&retry, 319), [pad, other]);
+        }
+        // The second trip can take longer than the retry interval.
+        f.advance(&World {
+            tick: 11556,
+            ..Default::default()
+        });
+        f.failed_approach(11556, 11264, 8, 319, pad);
+        assert_eq!(ordered(&f, 319), [other, pad]);
+        assert_eq!(ordered(&f, 321), [pad, other]);
+        let mut only = vec![pad];
+        f.exclude(319, &mut only);
+        assert_eq!(only, [pad]);
+        let mut legal = [true, true];
+        f.filter_placements(319, &[pad, other], &mut legal, 5.);
+        assert_eq!(legal, [true, true]);
+        f.advance(&World {
+            tick: 11556 + SITE_RETRY_LOOPS,
+            ..Default::default()
+        });
+        assert_eq!(ordered(&f, 319), [pad, other]);
     }
 
     #[test]
