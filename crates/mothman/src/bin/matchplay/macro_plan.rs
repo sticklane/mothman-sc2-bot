@@ -215,6 +215,13 @@ fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horiz
         && (1. - unit.order_progress) * product.build_loops <= horizon
 }
 
+// See tools/verification/Supply.lean. Replacing a basic purchase uses
+// its slot and charges only the difference in supply, in half units.
+fn shared_demand(slots: u32, basic: u32, advanced: u32, gas: u32, cost: u32) -> u32 {
+    let funded = slots.min(gas.checked_div(cost).unwrap_or(slots));
+    slots * basic + funded * advanced.saturating_sub(basic)
+}
+
 fn funds_reinforcement(
     bank: u32,
     building: u32,
@@ -544,6 +551,48 @@ impl Frame {
         })
     }
 
+    // In addition to the basic army, allow room for the next worker
+    // per hall and a single support line. Forecast extra worker starts
+    // only for idle halls that can train again before delivery.
+    fn independent_demand(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        horizon: f32,
+        halls: u32,
+    ) -> u32 {
+        let kind = self.race.worker_type();
+        let missing = self
+            .workers_wanted
+            .saturating_sub(self.workers.workers_including_orders());
+        let mut staff = halls;
+        if missing > halls
+            && let Some(worker) = data.units.get(&kind).filter(|w| w.build_loops > 0.)
+        {
+            let starts = self.workers.open_slots().count() as u32
+                * (horizon / worker.build_loops).ceil() as u32;
+            let releasing = self
+                .workers
+                .occupied_producers()
+                .filter(|tag| ready_next(world, data, *tag, kind, horizon))
+                .count() as u32;
+            staff = staff.max(missing.min(starts + releasing));
+        }
+        let mut demand = staff * self.workers.price().supply_halves;
+        if let Some(line) = self.support.as_ref().map(|p| &p.unit)
+            && line.prerequisites_ready()
+            && bank.gas >= line.price().gas
+            && (line.open_slots().next().is_some()
+                || line
+                    .occupied_producers()
+                    .any(|tag| ready_next(world, data, tag, line.kind(), horizon)))
+        {
+            demand += line.price().supply_halves;
+        }
+        demand
+    }
+
     // Compare production through the next delivery with the room already
     // available or on order. The ledger only spends actual supply.
     fn supply_goal(
@@ -600,8 +649,24 @@ impl Frame {
         {
             let sites = producers + u32::from(!sharing && self.building.observed_pending());
             let cycles = (horizon / unit.build_loops).ceil() as u32;
-            let army = sites * cycles * self.combat.price().supply_halves;
-            let lead = army + halls * self.workers.price().supply_halves;
+            let slots = sites * cycles;
+            let basic = self.combat.price().supply_halves;
+            let lead = if sharing {
+                // A worker and an army unit compete for the same Larva.
+                // Price the switch to advanced units once staffing is met.
+                let army = if self.workers.workers_including_orders() >= self.workers_wanted
+                    && let Some(product) =
+                        self.advanced.as_ref().filter(|p| p.prerequisites_ready())
+                {
+                    let price = product.price();
+                    shared_demand(slots, basic, price.supply_halves, bank.gas, price.gas)
+                } else {
+                    slots * basic
+                };
+                army + halls * self.workers.price().supply_halves
+            } else {
+                slots * basic + self.independent_demand(world, data, bank, horizon, halls)
+            };
             let free = bank.supply_halves + 2 * capacity;
             // Keep the next expansion affordable between construction
             // cycles. An expansion in progress has already been paid for.

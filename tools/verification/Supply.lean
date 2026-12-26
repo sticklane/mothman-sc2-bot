@@ -1,0 +1,65 @@
+namespace Supply
+
+-- Natural numbers model the Rust arithmetic when the products and sum fit in u32.
+def funded (slots gas cost : Nat) : Nat :=
+  if cost = 0 then slots else min slots (gas / cost)
+
+def sharedDemand (slots basic advanced gas cost : Nat) : Nat :=
+  slots * basic + funded slots gas cost * (advanced - basic)
+
+-- The chosen count is the greatest count that fits both budgets.
+theorem funded_spec (slots gas cost count : Nat) :
+    count ≤ funded slots gas cost ↔ count ≤ slots ∧ count * cost ≤ gas := by
+  by_cases free : cost = 0
+  · simp [funded, free]
+  · rw [funded, ite_eq_right free, Nat.le_min, Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero free)]
+
+theorem funded_fits (slots gas cost : Nat) :
+    funded slots gas cost ≤ slots ∧ funded slots gas cost * cost ≤ gas :=
+  (funded_spec slots gas cost _).mp (Nat.le_refl _)
+
+theorem slot_partition (slots gas cost : Nat) :
+    slots - funded slots gas cost + funded slots gas cost = slots :=
+  Nat.sub_add_cancel (funded_fits slots gas cost).1
+
+-- Each funded slot replaces one basic slot. Saturation keeps the basic
+-- requirement when the advanced requirement is smaller.
+theorem demand_mixture (slots basic advanced gas cost : Nat) :
+    sharedDemand slots basic advanced gas cost =
+      (slots - funded slots gas cost) * basic + funded slots gas cost * max basic advanced := by
+  have effective : basic + (advanced - basic) = max basic advanced := by
+    by_cases upgrade : basic ≤ advanced
+    · rw [Nat.add_sub_of_le upgrade, Nat.max_eq_right upgrade]
+    · have lower := Nat.le_of_lt (Nat.lt_of_not_ge upgrade)
+      simp [Nat.sub_eq_zero_of_le lower, Nat.max_eq_left lower]
+  let paid := funded slots gas cost
+  have basicSplit : (slots - paid) * basic + paid * basic = slots * basic := by
+    rw [← Nat.add_mul, slot_partition]
+  change slots * basic + paid * (advanced - basic) =
+    (slots - paid) * basic + paid * max basic advanced
+  rw [← basicSplit, ← effective, Nat.mul_add, Nat.add_assoc]
+
+theorem demand_bounds (slots basic advanced gas cost : Nat) :
+    slots * basic ≤ sharedDemand slots basic advanced gas cost ∧
+      sharedDemand slots basic advanced gas cost ≤ slots * max basic advanced := by
+  constructor
+  · exact Nat.le_add_right _ _
+  · rw [demand_mixture]
+    calc
+      _ ≤ (slots - funded slots gas cost) * max basic advanced +
+          funded slots gas cost * max basic advanced :=
+        Nat.add_le_add (Nat.mul_le_mul_left _ (Nat.le_max_left _ _)) (Nat.le_refl _)
+      _ = slots * max basic advanced := by rw [← Nat.add_mul, slot_partition]
+
+-- Emit tab-separated inputs and demand for a Rust parity check.
+def printCases : IO Unit := do
+  for slots in [:5] do
+    for basic in [:5] do
+      for advanced in [:5] do
+        for gas in [:5] do
+          for cost in [:5] do
+            IO.println s!"{slots}\t{basic}\t{advanced}\t{gas}\t{cost}\t{sharedDemand slots basic advanced gas cost}"
+
+end Supply
+
+def main : IO Unit := Supply.printCases

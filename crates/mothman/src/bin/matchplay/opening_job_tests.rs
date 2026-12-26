@@ -299,6 +299,32 @@ fn overlap_counts_distinct_sites_and_protects_the_expansion() {
 }
 
 #[test]
+fn advanced_orders_replace_exactly_one_funded_slot_each() {
+    // Same grid as Supply.lean. Compare with buying one slot at a time.
+    for slots in 0..5 {
+        for basic in 0..5 {
+            for advanced in 0..5 {
+                for gas in 0..5 {
+                    for cost in 0..5 {
+                        let mut left = gas;
+                        let mut demand = 0;
+                        for _ in 0..slots {
+                            demand += if left >= cost && advanced > basic {
+                                left -= cost;
+                                advanced
+                            } else {
+                                basic
+                            };
+                        }
+                        assert_eq!(shared_demand(slots, basic, advanced, gas, cost), demand);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
     use super::super::natural::Action;
     let mut data = UnitData::default();
@@ -375,6 +401,98 @@ fn shared_larva_forecast_spends_gas_once_and_keeps_the_worker_goal() {
     assert!(goal(99, 0) <= 2);
     assert_eq!(goal(100, 0), 3);
     assert!(goal(125, 2) <= 2);
+
+    // The next Hatchery has already been paid for. Both existing
+    // Hatcheries can replenish a Larva within one Overlord build.
+    world.allies.remove(&11);
+    world.allies.remove(&12);
+    world.allies.insert(13, unit(13, 86, 0.1));
+    world.food_used = 114;
+    let mut frame = Frame::observe(
+        &world,
+        &data,
+        WorkerRace::Zerg,
+        true,
+        true,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut next = |gas, workers| {
+        frame.workers_wanted = workers;
+        frame.supply_goal(
+            &world,
+            &data,
+            Resources {
+                gas,
+                ..bank(200, 12)
+            },
+            6,
+            Action::Wait,
+        )
+    };
+    assert_eq!(next(49, 0), 0);
+    assert_eq!(next(50, 0), 1);
+    assert_eq!(next(50, 2), 0);
+}
+
+#[test]
+fn independent_queues_only_add_reachable_starts() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_cap = 46;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    world.allies.insert(3, unit(3, 21, 1.));
+    for (kind, ability, mineral_cost, vespene_cost, food_required) in [
+        (27, 328, 150, 100, 0.),
+        (39, 454, 50, 25, 0.),
+        (33, 591, 150, 125, 3.),
+    ] {
+        data.units.insert(
+            kind,
+            UnitType {
+                ability,
+                mineral_cost,
+                vespene_cost,
+                food_required,
+                build_loops: 720.,
+                structure: kind != 33,
+                ..Default::default()
+            },
+        );
+    }
+    let goal = |w: &World, workers, gas| {
+        let mut frame = observed(w, &data);
+        frame.workers_wanted = workers;
+        frame.support = super::super::support_tech::Plan::observe(w, &data, WorkerRace::Terran);
+        assert!(frame.support.is_some());
+        frame.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
+        let bank = Resources {
+            gas,
+            ..bank(235, (w.food_cap - w.food_used) * 2)
+        };
+        frame.supply_goal(w, &data, bank, 8, Action::Wait)
+    };
+    // Four Marines plus two SCVs can start if both SCVs are wanted.
+    world.food_used = 40;
+    assert_eq!(goal(&world, 17, 0), 0);
+    assert_eq!(goal(&world, 18, 0), 1);
+    // Add one Tank only if the Lab is attached, gas is available
+    // and the Factory will be free within the Depot build time.
+    world.food_used = 38;
+    world.allies.insert(4, unit(4, 27, 1.));
+    world.allies.insert(5, unit(5, 39, 1.));
+    assert_eq!(goal(&world, 16, 125), 0);
+    world.allies.get_mut(&4).unwrap().add_on_tag = 5;
+    assert_eq!(goal(&world, 16, 124), 0);
+    assert_eq!(goal(&world, 16, 125), 1);
+    world.allies.get_mut(&4).unwrap().orders.push(Order {
+        ability: 591,
+        ..Default::default()
+    });
+    assert_eq!(goal(&world, 16, 125), 0);
+    world.allies.get_mut(&4).unwrap().order_progress = 0.5;
+    assert_eq!(goal(&world, 16, 125), 1);
 }
 
 #[test]
