@@ -24,6 +24,22 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, player vision and production.** The [opponent forecast](OPPONENT-FORECAST.md)
+   uses one player's view for all five horizons. Keep predictions in
+   replay review. Check unseen opponents before using a point estimate
+   for spending. See `swarm-1535/estimator/review` and `swarm-1535/late`.
+   In the 54 Rust fights with a full minute of follow-up, none added a
+   new advanced type. Compare first replacement orders with available
+   tech and capacity before changing the retreat or re-engagement policy.
+
+   **Dec 26, named openings.** See `swarm-1535/report.md`. Require a
+   completed producer before releasing its holds. An independent Orbital
+   can use the Command Center while the Reaper waits for gas. Keep PvT's
+   Adept after the alternative missed the Reaper defense. The two retained
+   Protoss recipes and the shared scheduler reached 20 of 116 five-minute
+   cores eventually, only two by the pro time. All 18 maxed, none avoided
+   every cap, and no complete roster arrived on time. Keep these local.
+
    **Dec 26, 15:29 CST.** The eight Rust profiles now run 3de029169388.
    Upload 52011129883 and readback 52011292348 verified all 16 archive
    hashes. See `funds-1446/report.md`. The two standard TvZ starts placed

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Opponent forecast | Mothman</title>
+<style>
+*{box-sizing:border-box} body{margin:0 auto;max-width:1150px;background:#11161c;color:#f0f3f5;font:16px/1.5 system-ui;font-variant-numeric:tabular-nums;padding:28px clamp(14px,4vw,48px) 70px}
+h1,h2,p{margin:0 0 12px}h1{font-size:clamp(28px,4vw,42px);letter-spacing:-.04em}h2{font-size:19px}
+section{margin-top:26px}header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:12px;justify-content:space-between}
+.tag{font-size:12px;font-weight:700;letter-spacing:.15em;color:#85dec5}p,small,th,label{color:#aab7c4}small{font-size:13px}
+input,select,button{font:inherit;accent-color:#72ddc1;color:inherit;max-width:100%}
+select,button{background:#1c242d;border:1px solid #40525e;border-radius:6px;padding:8px;cursor:pointer}
+button[aria-pressed=true]{color:#0b2322;background:#72ddc1;border-color:transparent}
+#game{flex:auto;width:300px;max-width:100%}input[type=range]{width:100%;margin:14px 0}
+#steps{display:flex;gap:4px}#steps button{font-size:14px;font-weight:600;padding:7px 11px}
+#cards{display:grid;grid-template-columns:repeat(4,1fr);gap:9px;margin-top:15px}
+#cards button{text-align:left;padding:11px;background:#1b242e;color:#cad7e0;font-size:13px}
+#cards button[aria-pressed=true]{border-color:#72ddc1;background:#173633}
+strong{font-size:24px;color:#85dec5;display:block}em,.truth{font-style:normal;color:#ffbd80}
+svg{width:100%;height:190px;display:block;overflow:visible}
+#evidence{display:flex;gap:12px;flex-wrap:wrap;color:#cad7e0;font-size:14px}
+#evidence span{border-bottom:2px solid #36444f;padding:2px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:30px}table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:right;padding:7px 3px;border-bottom:1px solid #2b3642}td:first-child,th:first-child{text-align:left;overflow-wrap:anywhere}
+td:nth-child(2),b{color:#8fe6d0}summary{cursor:pointer;font-weight:600}
+@media(max-width:640px){#cards{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr;gap:0}#steps{width:100%}#steps button{flex:auto;padding-inline:6px}table{font-size:13px}}
+</style>
+<header><div class="tag">MOTHMAN &nbsp; / &nbsp; REPLAY LAB</div><small id="total">Loading forecasts…</small></header>
+<h1>What could we infer?</h1>
+<p>Choose a replay and pause at a decision. Look ahead up to a minute using only what the bot had seen by that point.</p>
+<nav><select id="game" aria-label="Replay"></select><label><input id="show" type="checkbox" checked> Reveal actual state</label></nav>
+<small id="context"></small>
+<section><div class="row"><h2 id="now"></h2><div id="steps" role="group" aria-label="Forecast horizon"></div></div>
+<input type="range" id="clock" aria-label="Observation time" min="0" value="0" step="1">
+<div id="evidence"></div></section>
+<section><div class="row"><h2 id="target"></h2><small><b>Estimate</b> &nbsp; <em id="actual">Replay</em></small></div>
+<div id="cards"></div>
+<svg id="trend" role="img" aria-label="Forecast and observed values over game time"></svg>
+<small>Solid green shows past estimates at each observation. The dotted segment uses only the selected observation. Orange shows tracker samples when revealed.</small></section>
+<div class="grid">
+<section><h2>Army counts</h2><table id="army"></table></section>
+<section><h2>Completed upgrades</h2><table id="research"></table></section>
+</div>
+<section><details><summary>How to read this forecast</summary>
+<p>The model samples one player’s view every 15 seconds and remembers contacts between samples. Sight ages use game seconds. Enemy income and active workers come from tracker samples up to 7.1 seconds before the comparison time. Gas counts include completed gas buildings.</p>
+<p>Army estimates show types with a prediction of at least 0.25 units or a positive replay count. Research shows upgrade probabilities of at least 10% or confirmed upgrades. A missing replay sample has no score. Different possible armies can contribute to one forecast.</p>
+</details></section>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const fmt=t=>Math.floor(t/60)+':'+String(t%60).padStart(2,'0');
+const keys=['minerals','gas','workers','extractors'];
+const names=['Minerals / min','Gas / min','Active workers','Gas buildings'];
+const steps=[0,15,30,45,60];
+const num=(n,i)=>n==null?'N/A':n.toFixed(i>=2?1:0);
+let data,game,h=0,m=2;
+function el(tag,txt){const node=document.createElement(tag);node.textContent=txt;return node}
+function button(txt,fn,selected){const b=el('button',txt);b.onclick=fn;b.setAttribute('aria-pressed',selected);return b}
+function chart(rows,i,reveal){
+  const w=$('trend').clientWidth,H=185,stop=rows[i][0]+60;
+  const points=rows.slice(0,i+1).map(r=>[r[0],r[2][0][m]]);
+  const future=rows[i][2].map((a,j)=>[rows[i][0]+steps[j],a[m]]);
+  const truth=reveal?rows.slice(0,i+5).filter(r=>r[3]).map(r=>[r[0],r[3][keys[m]]]):[];
+  const max=Math.max(1,...[...points,...future,...truth].map(a=>a[1]));
+  const x=t=>42+t/stop*(w-63),y=n=>H-28-132*n/max;
+  const line=(a,color,dash='')=>'<polyline fill="none" stroke="'+color+'" stroke-width="2.5" stroke-dasharray="'+dash+'" points="'+a.map(([t,n])=>x(t)+','+y(n)).join(' ')+'"/>';
+  const t=rows[i][0],tx=rows[i][2][h][m];
+  $('trend').innerHTML=[0,.5,1].map(n=>'<path d="M42 '+y(max*n)+'H'+(w-19)+'" stroke="#33404a"/><text x="1" y="'+(4+y(max*n))+'" fill="#acc0cd" font-size="11">'+Math.round(max*n)+'</text>').join('')+
+    line(truth,'#ffbd80')+line(points,'#85dec5')+line(future,'#85dec5','5 4')+
+    '<path d="M'+x(t)+' 16V157" stroke="#899baa" stroke-dasharray="3 4"/><circle cx="'+x(t+steps[h])+'" cy="'+y(tx)+'" r="4" fill="#85dec5"/>'+
+    [0,stop].map((a,j)=>'<text x="'+x(a)+'" y="177" text-anchor="'+(j?'end':'start')+'" fill="#a6bbc8" font-size="12">'+fmt(a)+'</text>').join('');
+}
+function table(id,labels,p,a,research){
+  const root=$(id), head=el('tr','');root.replaceChildren(head);
+  for(const s of ['Type','Estimate',a?'Actual':''])head.append(el('th',s));
+  const entries=labels.map((n,j)=>[n,p[j],a?(research?+a.upgrades.includes(n):a.army[n]||0):null])
+    .filter(r=>r[1]>=(research?.1:.25)||r[2]).sort((l,r)=>r[1]-l[1]);
+  for(const [n,est,value] of entries){
+    const r=el('tr','');r.append(el('td',n.replace(/([a-z])([A-Z])/g,'$1 $2')),el('td',research?Math.round(est*100)+'%':est.toFixed(1)));
+    const cell=el('td',value==null?'':research?(value?'Yes':'No'):value);cell.className='truth';r.append(cell);root.append(r)
+  }
+  if(!entries.length){const r=el('tr',''),c=el('td','None above threshold');c.colSpan=3;r.append(c);root.append(r)}
+}
+function draw(){
+  const rows=game[4],i=+$('clock').value,[t,ages,est]=rows[i],p=est[h],reveal=$('show').checked;
+  const a=reveal?rows[i+h]?.[3]:null;
+  $('now').textContent='Vision through '+fmt(t);$('target').textContent='Opponent at '+fmt(t+steps[h]);
+  $('actual').textContent=reveal?(a?'Replay':'No replay sample'):'';
+  $('steps').replaceChildren(...steps.map((s,j)=>button(j?'+'+s+'s':'Now',()=>{h=j;draw()},j===h)));
+  $('evidence').replaceChildren(el('b','Last seen'),...[0,1,3,4].map((k,j)=>el('span',['Production','Army','Workers','Gas'][j]+' · '+(ages[k]==null?'unseen':ages[k]===0?'now':fmt(ages[k])+' ago'))));
+  $('cards').replaceChildren(...names.map((n,j)=>{
+    const b=button(n,()=>{m=j;draw()},j===m);b.append(el('strong',num(p[j],j)));if(a)b.append(el('em',num(a[keys[j]],j)+' actual'));return b
+  }));chart(rows,i,reveal);table('army',data.units,p.slice(4),a,false);table('research',data.tech,p.slice(4+data.units.length),a,true);
+}
+function choose(){
+  game=data.games[+$('game').value];$('clock').max=game[4].length-1;$('clock').value=Math.min(19,game[4].length-1);
+  $('context').textContent=(game[3]?'Opponent absent from training':'Opponent also seen in training')+' · Last sample '+fmt(game[4].at(-1)[0]);draw()
+}
+(async()=>{
+  const bytes=Uint8Array.from(atob('__FORECAST_DATA__'),c=>c.charCodeAt(0));
+  data=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+  data.games.sort((a,b)=>String(b[0]).localeCompare(String(a[0])));
+  $('total').textContent=data.games.length+' held-out games';
+  data.games.forEach(([id,bot,op],i)=>$('game').add(new Option('#'+id+'   '+bot+' vs '+op,i)));
+  $('game').value=Math.max(0,data.games.findIndex(g=>g[4].length>=40));
+  $('game').onchange=choose;$('clock').oninput=$('show').onchange=draw;window.onresize=draw;choose()
+})().catch(e=>{$('total').textContent='Could not load forecasts. Open in a current Chrome browser.';console.error(e)});
+</script>
+</html>
