@@ -195,23 +195,36 @@ decisions. Historical Racket experiments are outside the active queue.
    The fights went worse without showing a direct cause. See
    `delivery-2027/trials.md` and `delivery-2027/depots.md`.
 
-   **Zerg bursts.** Reject adding every imminent Inject to a full
-   production cycle when spending the last Larva. On identical
-   observations in 12 runs, the forecast changed 107 of 389 funded
-   Roach decisions after staffing. It caught 20 of 35 windows where
-   ordering an Overlord then could beat a later cap and waiting until
-   the next Larva would miss it. Several caps can occur close together.
-   The comparison holds demand and income fixed. In six active prefixes
-   first contact ended the test before this choice. See
-   `cadence-2347/shadow/windows.txt` and the last Larva section of
-   the [drill report](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+   **Zerg bursts in e7f30280218d.** Keep the first Overlord in the
+   build order. Give the forecast one slot per expected Larva, including
+   the cost of morphing the Overlord. Count a visible Inject only when
+   its timer fits. Preserve the first defenders while the natural is
+   building. A completed second army option can exhaust that one base.
 
-   **Next check.** Track the arrival of each pending Overlord against
-   each funded start. In ZR-v-T the last Larva bought a Roach at 8572.
-   A replacement appeared at 8732. Measured delivery took 404 loops
-   and the cap started at 8976. Check that moving the purchase preserves
-   the next Roach's arrival and the first exchange. Count worker losses
-   and consumed Drones.
+   The earlier ZR-v-T Roach at 8572 hatched at 9005. Swapping it for
+   the later Overlord could have prevented the 84/84 block at a cost
+   of 348 loops to that Roach. The first trial mostly traded supply
+   blocks for empty Hatcheries. Recovering stranded Queens, protecting
+   expansion funding and keeping a provider ahead improved throughput.
+   In a seeded Torches test the handoff changed a Roach to an Overlord
+   at 4836 and saved 316 capped loops through 8600. Both sides ordered
+   27 Drones. The new build had two less supply at that cutoff.
+
+   On Acropolis, 36/36 reached 200 and 5/36 passed zero. Across the
+   12 Zerg cases later blocks fell from 70.74 to 0.33 seconds on average.
+   The six same-start pairs had zero later blocks and maxed 17.8 seconds
+   sooner on average. In 12 additional cases on Torches, all six rush
+   games passed zero. Standard still hit 14/14 on both maps. Keep that
+   visible. See `supply-0019/report.md` and the
+   [drill instructions](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+
+   **Next check.** In ten pairs still playing at eight minutes the bot
+   gained 101 supply and lost 69 workers in total. It hatched 74 fewer
+   Drones and started six fewer buildings. Trace the next Hatchery,
+   staffing target and Zergling speed purchase in the active Z1 and Z2
+   games. Preserve the first defenders, pressure results and supply
+   gains. See `supply-0019/ready/first.txt` and `ready/workers.txt`.
+
    In four standard Protoss starts the second Pylon already supplied
    power. The Core spent the last 150 minerals. Check the second fighter
    against the tech delay under direct pressure before changing supply
