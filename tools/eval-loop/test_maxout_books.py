@@ -31,7 +31,7 @@ class MaxoutBooksTest(unittest.TestCase):
                 self.assertEqual(result["matched_steps"], 0)
                 self.assertIsNone(result["first_unmatched_reached_step"])
         self.assertEqual(len(references), 9)
-        self.assertEqual(total, 166)
+        self.assertEqual(total, 169)
 
     def test_matches_ordered_successes_and_reports_reached_gap(self):
         host = {
@@ -107,17 +107,17 @@ class MaxoutBooksTest(unittest.TestCase):
                 receipt(8, 883),  # Gateway.
                 receipt(12, 882),  # Assimilator.
                 receipt(16, 1520),  # Warp Gate reverting to a Gateway.
-                receipt(20, 1418),  # Warp-in Sentry.
+                receipt(20, 1414),  # Warp-in Stalker.
             ],
         )
         result = compare(host, "Protoss")
         for view in (result, result["opening"]):
             gateways = [row for row in view["steps"] if row["target"] == "gateway"]
             self.assertEqual([row["accepted_tick"] for row in gateways], [8, None, None])
-        sentry = next(row for row in result["opening"]["steps"] if row["target"] == "sentry")
-        self.assertEqual(sentry["accepted_ability"], 1418)
-        self.assertEqual(sentry["accepted_tick"], 20)
-        self.assertEqual(len(sentry["orders"]), 1)
+        stalker = next(row for row in result["opening"]["steps"] if row["target"] == "stalker")
+        self.assertEqual(stalker["accepted_ability"], 1414)
+        self.assertEqual(stalker["accepted_tick"], 20)
+        self.assertEqual(len(stalker["orders"]), 1)
 
     def test_opening_counts_initial_assets_and_keeps_actual_order_supply(self):
         host = opening_host(

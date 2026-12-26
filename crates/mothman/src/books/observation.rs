@@ -10,7 +10,9 @@ use super::StepKind;
 use super::symbols;
 use super::transitions::{BookWorld, Counts};
 
-const COMPLETE: f32 = 0.999;
+// A foundation one loop short of completion still blocks production.
+// Match the actual producer checks before releasing the opening's holds.
+const COMPLETE: f32 = 1.;
 const EGG: u32 = 103;
 const LARVA: u32 = 151;
 
@@ -404,6 +406,22 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn count_a_nearly_finished_barracks_without_unlocking_its_jobs() {
+        let mut world = World::default();
+        let mut state = Observation::default();
+        let data = structures(&[21]);
+        put(&mut world, 1, 21, 0.9991, &[]);
+        let view = state.observe(&world, &data, 0, true);
+        assert_eq!(view.total_buildings["barracks"], 1);
+        assert!(!view.ready_buildings.contains_key("barracks"));
+        world.tick += 4;
+        put(&mut world, 1, 21, 1., &[]);
+        let view = state.observe(&world, &data, 0, true);
+        assert_eq!(view.ready_buildings["barracks"], 1);
+        assert_eq!(view.total_buildings["barracks"], 1);
     }
 
     #[test]

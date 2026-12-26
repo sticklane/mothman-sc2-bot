@@ -5,7 +5,7 @@
 (define-build PvP-2GATE-EXPAND-BLINK-IMMORTAL
   #:matchup PvP
   #:archetype macro-3base
-  #:summary "2-Gate Double-Gas Cyber opening into Stalker/Sentry Natural Nexus, Robotics Immortal/Observer, and Blink"
+  #:summary "Two Gateways into Sentries for ramp defense, then Stalker, Robotics and Blink"
 
   #:steps
   ([14  pylon       #:placement main]
@@ -15,10 +15,10 @@
    [18  cybernetics-core]                             ; 1:12 Cybernetics Core before 2nd gas
    [19  expand]                                       ; 1:35 Fast Natural Nexus (#2 ahead of Pylon #2 & Gas #2)
    [20  assimilator #:total 2]                        ; 1:44 Assimilator #2 right after Nexus (< 2:00)
-   [21  pylon]                                        ; 1:48 Pylon #2 ahead of Stalker pair
-   [@cyber stalker 2 #:chrono #t]                     ; 1:52 2x Stalkers for PvP safety
+   [21  pylon]                                        ; 1:48 Pylon #2 ahead of the Sentries
+   [@cyber sentry 2]                                 ; Scout and protect the ramp
    [@cyber warp-gate-research]                        ; 1:58 Warp Gate
-   [25  sentry]                                       ; Hallucination scout / ramp Force Field
+   [25  stalker #:chrono #t]
    [28  robotics-facility]                            ; 2:55 Robotics Facility
    [@robo observer]
    [@robo immortal  #:chrono #t]                      ; 3:45 Immortal #1 backbone before Blink

@@ -167,6 +167,29 @@ def observed(series, tick, before):
     return bisect_right(series, tick) - bisect_right(series, before)
 
 
+def delivery_review(series, tick, workers_at_start):
+    """Record replay outcomes for the review, outside the inference features."""
+    losses = {}
+    first_loss = None
+    for group in ("workers", "bases"):
+        ticks = series.get(f"lost:{group}", ())
+        start = bisect_right(ticks, tick)
+        end = bisect_right(ticks, tick + STEP)
+        losses[group] = {
+            "prior": start - bisect_right(ticks, tick - STEP),
+            "during": end - start,
+        }
+        if start < end and (first_loss is None or ticks[start] < first_loss):
+            first_loss = ticks[start]
+    if first_loss is None and (workers_at_start or not losses["workers"]["prior"]):
+        return None
+    return {
+        "workers_at_start": workers_at_start,
+        "losses": losses,
+        "first_loss": first_loss,
+    }
+
+
 def sample_rows(
     record, snapshots, facts, capacity=None, *, opponent=None, through=THROUGH
 ):
@@ -290,6 +313,9 @@ def sample_rows(
         labels = {"expansion": bool(metrics["expansions"])}
         if halls:
             labels["worker_gap"] = workers < halls
+        worker_review = (
+            delivery_review(series, tick, count["workers"]) if halls else None
+        )
         if facilities:
             labels["production_gap"] = field == 0
         labels.update(
@@ -310,6 +336,7 @@ def sample_rows(
             },
             "cohort": record.get("cohort"),
             "patch": record.get("build"),
+            **({"worker_delivery_review": worker_review} if worker_review else {}),
             **({"expansion_context": context} if context is not None else {}),
             **{
                 k: record[k]
@@ -800,6 +827,49 @@ def read_jsonl(paths):
     ]
 
 
+def worker_delivery_notes(forecasts):
+    lines = []
+    for row in forecasts:
+        evidence = row.get("worker_delivery_review")
+        score = row["forecast"].get("worker_gap")
+        if evidence is None or score is None:
+            continue
+        losses = evidence["losses"]
+        first = evidence["first_loss"]
+        workers_at_start = evidence["workers_at_start"]
+        if not workers_at_start and losses["workers"]["prior"]:
+            situation = "Workforce already gone"
+        elif losses["workers"]["prior"] or losses["bases"]["prior"]:
+            situation = "Economic losses continued"
+        else:
+            situation = "Economic losses began"
+        minutes, seconds = divmod(round(row["tick"] / FPS), 60)
+        births = row["observed"]["workers"]
+        halls = row["eligible"]["completed_worker_halls"]
+        delivery = f"{births}/{halls}" + (" (gap)" if score["observed"] else "")
+        path = row.get("path")
+        name = row.get("id") or (Path(path).stem if path else row["sha"])
+        source = f"[{name}]({path})" if path else name
+        lines.append(
+            f"| {row['cohort'] or ''} | {source} | {minutes}:{seconds:02} | "
+            f"{score['model']:.1%} | {delivery} | {workers_at_start} | "
+            f"{losses['workers']['prior']} / {losses['bases']['prior']} | "
+            f"{losses['workers']['during']} / {losses['bases']['during']} | "
+            f"{first if first is not None else ''} | {situation} |"
+        )
+    if not lines:
+        return ""
+    return (
+        "\n## Worker delivery during economic losses\n\n"
+        "Delivery counts births against the hall count at the start. The loss columns "
+        "count workers and town halls killed by the opponent. Losses after the decision "
+        "are shown for replay review only. A gap can begin before the first loss.\n\n"
+        "| Group | Drill | From | Gap forecast | Births / halls | Workers at start | "
+        "Prior losses | Next 30s losses | First loss loop | Situation |\n"
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n" + "\n".join(lines) + "\n"
+    )
+
+
 def write_quiet(out, rows, forecasts, rates, validation, coverage=None):
     forecasts = list(quiet_scores(rows, forecasts, rates, coverage))
     if validation and forecasts:
@@ -856,7 +926,7 @@ def write_quiet(out, rows, forecasts, rates, validation, coverage=None):
                     f"{evidence['games']} games "
                     f"({evidence['status'].replace('_', ' ')}) |\n"
                 )
-        (out / "review.md").write_text(text)
+        (out / "review.md").write_text(text + worker_delivery_notes(forecasts))
     for label, entries in (
         ("quiet", forecasts),
         ("quiet_diffs", quiet_diffs(forecasts)),

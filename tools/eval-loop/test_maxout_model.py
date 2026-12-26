@@ -33,6 +33,55 @@ def record(events=(), through=3 * STEP):
 
 
 class MacroModelTest(unittest.TestCase):
+    def test_worker_review_keeps_gaps_and_exposes_losses_after_the_decision(self):
+        side = dict(
+            record(through=4 * STEP), id="rush", path="rush.SC2Replay", cohort="release"
+        )
+        snapshots = [
+            (0, Counter(Hatchery=1, Drone=6)),
+            (2 * STEP, Counter(Hatchery=1, Drone=4)),
+            (3 * STEP, Counter(Hatchery=1)),
+        ]
+        deliveries = {"workers": [2 * STEP + 3]}
+        facts = deliveries | {"lost:workers": [STEP + 1, 2 * STEP, 3 * STEP]}
+        first, second, third = rows = list(sample_rows(side, snapshots, facts))
+        quiet = next(sample_rows(side, snapshots, deliveries))
+        self.assertEqual(first["features"], quiet["features"])
+        self.assertEqual(first["labels"], quiet["labels"])
+        self.assertNotIn("worker_delivery_review", quiet)
+        first_review = first["worker_delivery_review"]
+        self.assertEqual(first_review["losses"]["workers"], {"prior": 0, "during": 2})
+        self.assertEqual(first_review["first_loss"], STEP + 1)
+        self.assertTrue(first["labels"]["worker_gap"])
+        self.assertFalse(second["labels"]["worker_gap"])
+        self.assertEqual(
+            second["worker_delivery_review"]["losses"]["workers"]["during"], 1
+        )
+        self.assertEqual(third["worker_delivery_review"]["workers_at_start"], 0)
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            write_quiet(
+                out,
+                rows,
+                [{"worker_gap": 0.01}] * len(rows),
+                {None: {"worker_gap": 0.1}},
+                {
+                    "worker_gap": {
+                        "positives": 1,
+                        "windows": 2,
+                        "brier": 0.1,
+                        "baseline_brier": 0.2,
+                    }
+                },
+            )
+            text = (out / "review.md").read_text()
+        self.assertIn("Worker deliveries below hall count", text)
+        self.assertIn("0/1 (gap)", text)
+        self.assertIn("Economic losses began", text)
+        self.assertIn("Economic losses continued", text)
+        self.assertIn("Workforce already gone", text)
+
     def test_pressure_uses_only_credited_losses_through_the_decision(self):
         def unit(tick, verb, index, side, name, killer=None):
             return {

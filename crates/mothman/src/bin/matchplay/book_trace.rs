@@ -56,15 +56,20 @@ impl Trace {
         let view = self.receipts.projected(&base);
         let book = self.active;
         let front = evaluate(book, &view, Some(&scouts), |id| catalog().lookup(id));
-        self.next = front
+        let mut jobs = front
             .frontier
-            .first()
+            .iter()
             .map(|step| super::macro_plan::book_order::Job {
                 step,
                 following: &front.active_playbook.steps[step.index as usize + 1..],
                 triggered: trigger_ready(step, &view),
                 ready: prereqs_ready(step, &view),
             });
+        self.next = jobs.next().map(|first| {
+            jobs.next().map_or(first, |next| {
+                first.prefer_parallel(next, mothman::economy::Resources::opening_bank(world, None))
+            })
+        });
         self.active = front.active_playbook;
         self.finished = front.handoff_active;
         let ready: Vec<_> = self

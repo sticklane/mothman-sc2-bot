@@ -126,6 +126,15 @@ def score(quiet, references, minutes=(2, 3, 4, 5)):
                 }
 
 
+def core_result(row):
+    """Separate a late joint roster from missing counts and disjoint peaks."""
+    if row["core"] is not None:
+        return "on time" if row["core"] <= row["pro_core"] else "late"
+    if any(category(k) != "infrastructure" for k in row["never_filled"]):
+        return "count missing"
+    return "different times"
+
+
 def summarize(rows, lead):
     core = [r for r in rows if r["core"] is not None]
     joint = [r for r in rows if r["joint"] is not None]
@@ -245,6 +254,33 @@ def render(quiet, rows, lead, split):
         "",
         "[Workers, idle time and expansion attempts](economy.md) · [Production](production.html) · [Rosters and gaps](targets.csv) · [Replay paths, builds, worker births and town hall starts](context.json)",
     ]
+    lines += [
+        "",
+        "## What prevented a five-minute match?",
+        "",
+        "Only matching opening prefixes are included. Late means the same core roster appeared after the pro first fielded it. Different times means every count was reached separately. A missing count stayed short through the end of the drill. The listed types can overlap. Check the build and its production receipts before changing timings.",
+        "",
+        "| Matchup | Pro losses by five | Comparisons | On time | Late | Different times | Count missing | Most frequent counts never reached |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    cohorts = defaultdict(list)
+    for row in rows:
+        if row["minute"] == 5 and row["local_prefix"]:
+            cohorts[row["matchup"], not row["before_loss"]].append(row)
+    for (matchup, lost), group in sorted(cohorts.items()):
+        counts = Counter(core_result(r) for r in group)
+        gaps = Counter(
+            k
+            for r in group
+            for k in r["never_filled"]
+            if category(k) != "infrastructure"
+        )
+        common = ", ".join(f"{k} ({n})" for k, n in gaps.most_common(3))
+        lines.append(
+            f"| {matchup} | {'yes' if lost else 'no'} | {len(group)} | "
+            f"{counts['on time']} | {counts['late']} | {counts['different times']} | "
+            f"{counts['count missing']} | {common or 'none'} |"
+        )
     by_case = defaultdict(list)
     for r in rows:
         by_case[r["id"], r["minute"]].append(r)

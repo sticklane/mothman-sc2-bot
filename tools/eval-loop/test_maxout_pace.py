@@ -1,7 +1,7 @@
 import unittest
 from collections import Counter
 
-from maxout_pace import compare, missing, score, summarize
+from maxout_pace import compare, core_result, missing, score, summarize
 
 
 def replay(frames, matchup="PvZ", **other):
@@ -35,6 +35,7 @@ class RosterTests(unittest.TestCase):
         self.assertIsNone(row["joint"])
         self.assertEqual(row["first_by_group"], {"workers": 0, "bases": 80})
         self.assertEqual(row["never_filled"], {})
+        self.assertEqual(core_result(row), "different times")
         self.assertEqual(row["missing_at_deadline"], {"Drone": 1})
 
     def test_tier_substitution_consumes_one_spare_only(self):
@@ -50,6 +51,18 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(
             missing(Counter(Stalker=1), Counter(Adept=2)), Counter(Stalker=1)
         )
+
+    def test_timing_and_missing_roster_counts_are_distinct(self):
+        target = Counter(Probe=16, Nexus=1, Gateway=1, Adept=2, Pylon=2)
+        initial = Counter(Probe=16, Nexus=1, Gateway=1, Adept=1)
+        short = compare([(0, initial)], 500, target, 300)
+        self.assertEqual(core_result(short), "count missing")
+        late = compare(
+            [(0, initial), (350, initial + Counter(Adept=1))], 500, target, 300
+        )
+        self.assertEqual(late["never_filled"], {"Pylon": 2})
+        self.assertEqual(core_result(dict(late, pro_core=300)), "late")
+        self.assertEqual(core_result(dict(late, pro_core=350)), "on time")
 
     def test_full_can_lag_after_core_and_unmet_types_remain(self):
         a = Counter(Probe=16, Nexus=1, Gateway=1, Adept=1)

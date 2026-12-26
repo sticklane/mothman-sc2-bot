@@ -142,6 +142,58 @@ fn book_uses_a_ready_powered_producer_and_checks_the_live_ability() {
 }
 
 #[test]
+fn a_parallel_morph_can_use_an_idle_hall_during_an_army_gas_wait() {
+    let book = mothman::books::catalog()
+        .lookup("TvZ-REAPER-FE-111-BIO-TANK")
+        .unwrap();
+    let job = |i: usize| book_order::Job {
+        step: &book.steps[i],
+        following: &book.steps[i + 1..],
+        triggered: true,
+        ready: true,
+    };
+    let (train, morph) = (job(3), job(4));
+    let cash = Resources {
+        minerals: 200,
+        gas: 44,
+        supply_halves: 10,
+    };
+    let pick = |next, funds| train.prefer_parallel(next, funds).step.target_sym.as_str();
+    assert_eq!(pick(morph, cash), "orbital-command");
+    assert_eq!(
+        pick(
+            morph,
+            Resources {
+                minerals: 199,
+                ..cash
+            }
+        ),
+        "reaper"
+    );
+    assert_eq!(pick(morph, Resources { gas: 50, ..cash }), "reaper");
+    assert_eq!(
+        pick(
+            book_order::Job {
+                ready: false,
+                ..morph
+            },
+            cash
+        ),
+        "reaper"
+    );
+    assert_eq!(
+        pick(
+            book_order::Job {
+                triggered: false,
+                ..morph
+            },
+            cash
+        ),
+        "reaper"
+    );
+}
+
+#[test]
 fn worker_uses_a_paid_foundation_window_without_delaying_the_orbital() {
     let book = mothman::books::catalog()
         .lookup("TvP-REAPER-FE-3RAX-STIM")

@@ -5,7 +5,7 @@
 (define-build PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON
   #:matchup PvZ
   #:archetype tech-harass-expand
-  #:summary "19-Nexus Gate FE with a Gateway and Cybernetics Core wall at the natural, 2:21 Stargate Oracle #1, 3:15 Robo Immortal safety, and 3:55 3rd Nexus"
+  #:summary "19-Nexus natural wall with two Adepts, an Oracle and Robotics before the third Nexus"
 
   #:steps
   ;; pro-data: 124 of 129 PvZ fast expands put the first Pylon, Gateway and Core
@@ -20,6 +20,7 @@
    [@cyber adept          #:chrono #t]                ; 2:08 Chrono scouting Adept
    [@cyber warp-gate-research]                        ; 2:14 Warp Gate
    [@cyber stargate       #:placement in-main-safe]   ; 2:21 Pro 141s Stargate
+   [@cyber adept 2]                                   ; Second Adept for the wall
    [@stargate oracle      #:chrono #t]                ; 2:52 Chrono Oracle #1
    [31  gateway           #:placement natural-wall]   ; 2:58 Safety Gateway #2 at Natural wall
    [32  robotics-facility #:placement in-main-safe]   ; 3:15 Early Robotics Facility before 3rd Nexus / Oracle #2

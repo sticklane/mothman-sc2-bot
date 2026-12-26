@@ -20,6 +20,24 @@ fn payment(step: &Instruction) -> Resources {
 }
 
 impl Job {
+    // A gas wait on one producer must not give a fallback order the
+    // other producer. Keep the first job's entire payment in escrow.
+    pub(in super::super) fn prefer_parallel(self, next: Self, bank: Resources) -> Self {
+        if self.step.directives.parallel
+            && self.triggered
+            && self.ready
+            && next.triggered
+            && next.ready
+            && self.step.producer_slot != next.step.producer_slot
+            && self.payment().gas > bank.gas
+            && Escrow::now(self.payment()).permits(bank, next.payment())
+        {
+            next
+        } else {
+            self
+        }
+    }
+
     fn unlock_in(self, world: &World, data: &UnitData) -> Option<f32> {
         if self.triggered || self.step.trigger.kind != TriggerKind::MilestoneReady {
             return None;
@@ -47,6 +65,25 @@ impl Job {
 
     pub(super) fn payment(self) -> Resources {
         payment(self.step)
+    }
+
+    // Independent jobs unlocked together share one income forecast.
+    // A second order on a reserved slot gets another production cycle.
+    fn linked_bill(self, earned: u32) -> Escrow {
+        let mut schedule = Escrow::default().then(self.payment(), earned, 0);
+        for (i, step) in self.following.iter().enumerate() {
+            if step.trigger.kind != TriggerKind::MilestoneReady
+                || step.trigger.milestone_sym != self.step.trigger.milestone_sym
+                || step.producer_slot == self.step.producer_slot
+                || self.following[..i]
+                    .iter()
+                    .any(|s| s.producer_slot == step.producer_slot)
+            {
+                break;
+            }
+            schedule = schedule.then(payment(step), earned, 0);
+        }
+        schedule
     }
 
     pub(super) fn schedules(self, ability: u32) -> bool {
@@ -268,8 +305,13 @@ impl Frame {
         data: &UnitData,
         job: Job,
     ) -> Option<Resources> {
+        let wait = job.unlock_in(world, data)?;
+        if job.step.directives.parallel && self.independent_train(job) {
+            let earned =
+                (income::observe(world, self.race).minerals * f64::from(wait) / 22.4) as u32;
+            return Some(job.linked_bill(earned).required());
+        }
         let halls = self.separate_lines(job)?;
-        job.unlock_in(world, data)?;
         let missing = self
             .workers_wanted
             .saturating_sub(self.workers.workers_including_orders());
@@ -338,7 +380,7 @@ impl Frame {
         let worker = self.workers.price();
         let rate = income::observe(world, self.race);
         let earned = (rate.minerals * f64::from(wait) / 22.4) as u32;
-        let mut schedule = Escrow::default().then(job.payment(), earned, 0);
+        let schedule = Escrow::default().then(job.payment(), earned, 0);
         if self.separate_lines(job).is_some()
             && self.workers.workers_including_orders() < self.workers_wanted
         {
@@ -365,12 +407,7 @@ impl Frame {
         {
             return hall.then_some(Choice::Save);
         }
-        for step in before.iter().filter(|s| {
-            s.trigger.kind == TriggerKind::MilestoneReady
-                && s.trigger.milestone_sym == job.step.trigger.milestone_sym
-        }) {
-            schedule = schedule.then(payment(step), earned, 0);
-        }
+        let schedule = job.linked_bill(earned);
         if self.workers.open_slots().next().is_some() && schedule.permits(bank, worker) {
             return Some(Choice::Worker(
                 &self.workers,
@@ -671,6 +708,33 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_income_forecast_protects_each_independent_slot_once() {
+        let book = mothman::books::catalog()
+            .lookup("PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON")
+            .unwrap();
+        let first = book
+            .steps
+            .iter()
+            .position(|step| step.target_sym == "adept")
+            .unwrap();
+        let job = Job {
+            step: &book.steps[first],
+            following: &book.steps[first + 1..],
+            triggered: false,
+            ready: false,
+        };
+        assert_eq!(job.following[2].target_sym, "adept");
+        assert_eq!(
+            job.linked_bill(100).required(),
+            Resources {
+                minerals: 200,
+                gas: 225,
+                supply_halves: 4
+            }
+        );
+    }
 
     #[test]
     fn later_book_addon_protects_the_parent_while_the_current_job_waits() {

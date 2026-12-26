@@ -102,7 +102,6 @@ pub(super) fn prepare_workers(
             || frame.worker_raid
             || frame.threatened
             || frame.shelter
-            || frame.book_order.is_some()
         {
             return;
         }

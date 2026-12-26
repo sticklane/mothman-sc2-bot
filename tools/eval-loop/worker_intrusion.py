@@ -1,4 +1,4 @@
-"""A scout harasses miners before the first military unit. Based on games 5232911 and 5232912."""
+"""Worker harassment and mass attacks before the first defender in 5232911, 5232912 and 5237603."""
 
 import argparse
 from functools import partial
@@ -6,7 +6,8 @@ from functools import partial
 from front_drill import checked_front, run_cases
 
 HOME = [38.5, 141.5]
-CASES = ["drone", "near", "probe", "pair", "pass", "scv"]
+APPROACHES = {"line": -8, "main": -4, "side": 6}
+CASES = ["drone", "near", "probe", "pair", "pass", "scv", *APPROACHES]
 WORKERS = {45, 84, 104}
 
 
@@ -29,6 +30,11 @@ def scenario(case):
     }
     if case == "pass":
         spec["withdraw"] = [64.5, 124.5]
+    if case in APPROACHES:
+        # Approximate first contact from 5237603 on a four-loop clock.
+        # The guest focuses workers but does not mineral-walk out of combat.
+        wave.update(tick=976, count=12, dx=APPROACHES[case], dy=-8)
+        spec["front"].append(dict(wave, tick=1232, count=1))
     return spec
 
 
@@ -56,6 +62,7 @@ def review(path, limit, hashes, *, settings):
         "case": path.stem,
         "deaths": deaths,
         "lost": sum(o == side for _, o, _ in deaths),
+        "killed": sum(o != side for _, o, _ in deaths),
         "attack": attacks[:3],
         "targets": len(evidence.get("worker_targets", [])),
         "workers": sum(not u[1] and u[2] in WORKERS for u in frames[-1]["units"]),
