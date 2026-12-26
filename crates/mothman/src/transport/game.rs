@@ -861,7 +861,7 @@ impl LocalGame {
 
     fn connect(port: u16) -> Result<Self> {
         Ok(Self {
-            client: Client::connect(port)?,
+            client: Client::connect(port).map_err(|e| format!("SC2 connect failed: {e}"))?,
             id: 0,
             owner: 0,
             opponent_requested: None,
@@ -880,10 +880,11 @@ impl LocalGame {
 
     fn join(&mut self, request: Join) -> Result<()> {
         // The controller can hold both replies for up to 40 seconds while
-        // the second player joins. Send once and restore the gameplay limit.
+        // the second player joins. Leave time for delivery past that boundary.
+        // Send once and restore the gameplay limit even on a failed response.
         let stream = self.client.socket.get_ref();
         let previous = stream.read_timeout()?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(40)))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(50)))?;
         let result = self.call(Call::Join(request));
         self.client.socket.get_ref().set_read_timeout(previous)?;
         let (_, response) = result?;
@@ -895,9 +896,34 @@ impl LocalGame {
         Ok(())
     }
 
+    fn exchange(&mut self, name: &str, request: Vec<u8>) -> Result<Vec<u8>> {
+        let started = std::time::Instant::now();
+        self.client.exchange(request).map_err(|e| {
+            format!(
+                "SC2 {name} #{} failed after {:.3}s: {e}",
+                self.id,
+                started.elapsed().as_secs_f64()
+            )
+            .into()
+        })
+    }
+
     fn call(&mut self, call: Call) -> Result<(Vec<u8>, Response)> {
         self.id = self.next_id()?;
-        let bytes = self.client.exchange(
+        let name = match &call {
+            Call::Create(_) => "CreateGame",
+            Call::Join(_) => "JoinGame",
+            Call::Restart(_) => "RestartGame",
+            Call::Info(_) => "GameInfo",
+            Call::Observe(_) => "Observation",
+            Call::Step(_) => "Step",
+            Call::Data(_) => "Data",
+            Call::Query(_) => "Query",
+            Call::SaveReplay(_) => "SaveReplay",
+            Call::Debug(_) => "Debug",
+        };
+        let bytes = self.exchange(
+            name,
             Request {
                 id: self.id,
                 call: Some(call),
@@ -1116,8 +1142,7 @@ impl LocalGame {
     /// The runtime validates the action response and consumes it exactly once.
     pub fn send(&mut self, actions: &[Action]) -> Result<Vec<u8>> {
         self.id = self.next_id()?;
-        self.client
-            .exchange(encode_request(actions, Some(self.id))?)
+        self.exchange("Action", encode_request(actions, Some(self.id))?)
     }
 
     /// Retrieve SC2's replay bytes while the game connection remains open.

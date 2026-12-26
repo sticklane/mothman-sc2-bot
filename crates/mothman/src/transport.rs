@@ -60,9 +60,11 @@ fn exchange<S: Read + Write>(socket: &mut WebSocket<S>, request: Vec<u8>) -> Res
     if request.is_empty() || request.len() > LIMIT {
         return Err("invalid SC2 request size".into());
     }
-    socket.send(Message::Binary(request.into()))?;
+    socket
+        .send(Message::Binary(request.into()))
+        .map_err(|e| format!("sending request: {e}"))?;
     loop {
-        match socket.read()? {
+        match socket.read().map_err(|e| format!("reading reply: {e}"))? {
             Message::Binary(bytes) if !bytes.is_empty() => return Ok(bytes.to_vec()),
             Message::Ping(_) | Message::Pong(_) => continue,
             _ => return Err("expected a binary SC2 response".into()),
