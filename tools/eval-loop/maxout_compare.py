@@ -8,7 +8,7 @@ from pathlib import Path
 
 import maxout_duel
 from clips import _streams
-from maxout import LOOPS_PER_MINUTE, elapsed
+from maxout import LOOPS_PER_MINUTE, capped_interval, elapsed
 from maxout_review import analyze, production_readiness
 from native_opening import sha256
 
@@ -100,7 +100,9 @@ def measure(folder, row):
         raise ValueError(f"{name}: trace did not end at its first maxout")
     return {
         "spawn": start_position(folder / f"{name}.SC2Replay", host),
+        "clean": review["clean"],
         "capped": review["supply_at_cap"]["total_loops"],
+        "first_capped": review["supply_at_cap"]["first"],
         "maxout": tick,
         **{f"used_{m['supply']}": m["tick"] for m in review["supply_milestones"]},
         "one_slot": review["one_slot_army_wait"]["total_loops"],
@@ -152,12 +154,12 @@ def markdown(pairs):
     lines = [
         "# Paired maxout supply comparison",
         "",
-        "Capped time counts intervals at the active cap below 200. First 200 uses committed supply, including queued units. Deltas are candidate minus baseline and counts use unrounded game loops. Random profiles are grouped by their pinned race.",
+        "A clean case reaches 200/200 and spends zero observed loops at or above the active cap below 200. First 200 uses committed supply, including queued units. Deltas are candidate minus baseline and counts use unrounded game loops. Random profiles are grouped by their pinned race.",
         "",
         f"Starting town halls matched in {len(matched)} of {len(pairs)} pairs. The full groups include both sides of the map. The same-start row includes only pairs with identical starting coordinates. Mining paths can still differ.",
         "",
-        "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Group | Pairs | Mean capped per game | Fewer capped | Mean first 200 | Faster | Total capped | Total first 200 | Mean one-slot army wait | Clean cases |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     groups = [
         (
@@ -186,9 +188,14 @@ def markdown(pairs):
             sum(pair["candidate"][metric] < pair["baseline"][metric] for pair in group)
             for metric in ("capped", "maxout")
         )
+        clean_old, clean_new = (
+            sum(pair[side]["clean"] for pair in group)
+            for side in ("baseline", "candidate")
+        )
         lines.append(
             f"| {label} | {size} | {mean['capped']} | {fewer}/{size} | {mean['maxout']} | {faster}/{size} | "
-            f"{paired_time(*totals['capped'])} | {paired_time(*totals['maxout'])} | {mean['one_slot']} |"
+            f"{paired_time(*totals['capped'])} | {paired_time(*totals['maxout'])} | {mean['one_slot']} | "
+            f"{clean_old}/{size} → {clean_new}/{size} |"
         )
     lines += [
         "",
@@ -237,8 +244,8 @@ def markdown(pairs):
             "",
             f"## {label}",
             "",
-            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall |",
-            "| --- | ---: | ---: | ---: | ---: | --- |",
+            "| Case | Capped time | First 200 | One-slot army wait | Ready at cap | Starting town hall | First capped interval |",
+            "| --- | ---: | ---: | ---: | ---: | --- | --- |",
         ]
         for pair in group:
             old, new = pair["baseline"], pair["candidate"]
@@ -246,7 +253,8 @@ def markdown(pairs):
                 f"| {pair['id']} | {paired_time(old['capped'], new['capped'])} | "
                 f"{paired_time(old['maxout'], new['maxout'])} | {paired_time(old['one_slot'], new['one_slot'])} | "
                 f"{paired_time(old['cap_ready_loops'], new['cap_ready_loops'])} | "
-                f"{old['spawn']} → {new['spawn']} |"
+                f"{old['spawn']} → {new['spawn']} | "
+                f"{capped_interval(old['first_capped'])} → {capped_interval(new['first_capped'])} |"
             )
     return "\n".join(lines)
 

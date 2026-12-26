@@ -36,6 +36,12 @@ def elapsed(loops):
     return f"{mins}:{secs:02}"
 
 
+def capped_interval(span):
+    if span is None:
+        return "-"
+    return f"{span['used']}/{span['cap']} at {span['start']} to {span['end']} ({span['loops']} loops)"
+
+
 def summarize(report):
     host, cell = report["host"], report["case"]
     review = analyze(host)
@@ -231,23 +237,32 @@ def run_cell(cell, binary, map_path, out, seed, limit, review_only):
         raise ValueError(f"{name} host launched with an unexpected opponent or policy")
     result = summarize(report)
     verify_replay(replay, host, report["guest"], map_path.parent.parent / "pylibs")
-    print(name, result["result"], elapsed(result["end_tick"]), flush=True)
+    cap = result["supply_at_cap"]
+    print(
+        name,
+        result["result"],
+        elapsed(result["end_tick"]),
+        "clean" if result["clean"] else "failed",
+        f"capped {cap['total_loops']} loops, first {capped_interval(cap['first'])}",
+        flush=True,
+    )
     return result
 
 
 def markdown(rows):
-    passed = sum(r["result"] == "Maxed" for r in rows)
+    maxed = sum(r["result"] == "Maxed" for r in rows)
+    clean = sum(r["clean"] for r in rows)
     lines = [
         "# Unchallenged Rust openings",
         "",
-        f"{passed} of {len(rows)} reached 200 used supply with 200 capacity. Map {rows[0]['map']}, seed {rows[0]['seed']}, time limit {elapsed(rows[0]['limit'])}.",
+        f"{clean} of {len(rows)} reached 200/200 without a supply block. {maxed} of {len(rows)} reached 200 used supply with 200 capacity. Map {rows[0]['map']}, seed {rows[0]['seed']}, time limit {elapsed(rows[0]['limit'])}.",
         "",
         "The opposing client issues zero commands. X and XR use their release flags with each race pinned. Waves stage on the home side. Times are game minutes and seconds rounded to the nearest second. Used supply includes queued units.",
         "",
-        "Select a case for the replay. Capped time counts observations at or above the current limit below 200. The 199 column counts time at 199/200. Bank is peak minerals. The flat column shows the longest unchanged supply interval with at least 400 minerals.",
+        "Select a case for the replay. A clean case reaches 200/200 and spends zero observed loops at or above the current capacity below 200. The first capped interval and total capped time are shown in game loops. The 199 column counts time at 199/200. Bank is peak minerals. The flat column shows the longest unchanged supply interval with at least 400 minerals.",
         "",
-        "| Case | 60 | 100 | 160 | Cap 200 | Used 200 | End | Capped | 199 | Bank | Flat | Errors |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Case | 60 | 100 | 160 | Cap 200 | Used 200 | End | Clean | Time capped (loops) | First capped interval | 199 | Bank | Flat | Errors |",
+        "|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|",
     ]
     for row in rows:
         milestones = {m["supply"]: elapsed(m["tick"]) for m in row["supply_milestones"]}
@@ -262,7 +277,9 @@ def markdown(rows):
             elapsed(row["first_cap_200"]),
             milestones[200],
             f"{row['final']['used']}/{row['final']['cap']}",
-            elapsed(row["supply_at_cap"]["total_loops"]),
+            "pass" if row["clean"] else "fail",
+            f"{elapsed(row['supply_at_cap']['total_loops'])} ({row['supply_at_cap']['total_loops']})",
+            capped_interval(row["supply_at_cap"]["first"]),
             elapsed(row["last_slot_wait"]["total_loops"]),
             str(row["largest_bank"]["minerals"]),
             f"{elapsed(flat['loops'])} at {flat['used']}" if flat else "-",
@@ -339,6 +356,11 @@ def main():
     parser.add_argument(
         "--review-only", action="store_true", help="require saved games"
     )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="allow blocked cases to exit successfully if every case reaches 200/200",
+    )
     args = parser.parse_args()
     if args.jobs < 1 or args.minutes < 1:
         parser.error("minutes and jobs must be positive")
@@ -366,7 +388,9 @@ def main():
     label = "selection" if args.case else "matrix"
     (out / f"{label}.json").write_text(json.dumps(rows, indent=2) + "\n")
     (out / f"{label}.md").write_text(markdown(rows))
-    return int(any(r["result"] != "Maxed" for r in rows))
+    if args.report_only:
+        return int(any(r["result"] != "Maxed" for r in rows))
+    return int(any(not r["clean"] for r in rows))
 
 
 if __name__ == "__main__":

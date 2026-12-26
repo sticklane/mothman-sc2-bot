@@ -166,10 +166,15 @@ home side so a rush can launch and return to ordinary production. Contact,
 guest disconnects and incomplete traces invalidate a drill.
 
 Open `matrix.md` for replay and trace links, or `matrix.json` for exact
-loops. A timeout at 20 game minutes retains its evidence and exits with
+loops. A case passes when it reaches 200/200 with zero observed loops at
+or above capacity below 200. The report gives the number of clean cases
+and total capped time in minutes, seconds and loops. For the first block
+it shows supply, start, end and duration. The command writes the reports
+before returning status 1 if any case fails. Add `--report-only` to allow
+blocked cases to return success when all reach 200/200. A timeout returns
 status 1. Reuse the command to resume, or add `--review-only` to require
-existing captures. Repeat `--case T-v-Z --case XR-P-v-T` to produce a
-smaller `selection.md`. Change the horizon with `--minutes`.
+existing captures and apply the same checks. Repeat `--case T-v-Z --case XR-P-v-T`
+to produce a smaller `selection.md`. Change the horizon with `--minutes`.
 
 Compare time to 60, 100, 160 and 200 **used** supply alongside first army,
 expansions, rush launch, worker count and order errors. SC2 includes units
@@ -219,8 +224,9 @@ python3 -B tools/eval-loop/maxout_compare.py "$baseline/matrix.json" \
   "$candidate/matrix.json" > "$candidate/supply-comparison.md"
 ```
 
-This rechecks the original traces and replay hashes. It rejects different
-case sets, policies, maps, seeds, horizons and incomplete runs. The same
+This rechecks the original traces and replay hashes. It accepts completed
+200/200 runs with capped time for comparison. It rejects different case
+sets, policies, maps, seeds, horizons and incomplete runs. The same
 seed can still put the town hall on opposite sides. The report reads the
 host's starting position from the replay tracker. Compare the full sample
 with the same-start subset and repeat any missing starts before attributing

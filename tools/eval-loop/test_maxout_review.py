@@ -91,6 +91,8 @@ class MaxoutReviewTest(unittest.TestCase):
         )
         self.assertEqual(result["first_cap_200"], 8)
         self.assertEqual(result["first_used_200"], 12)
+        self.assertTrue(result["clean"])
+        self.assertIsNone(result["supply_at_cap"]["first"])
         self.assertEqual(
             [(m["supply"], m["tick"]) for m in result["supply_milestones"]],
             [(20, 4), (40, 4), *((s, 8) for s in range(60, 181, 20)), (200, 12)],
@@ -110,11 +112,36 @@ class MaxoutReviewTest(unittest.TestCase):
             result["supply_at_cap"],
             {
                 "total_loops": 12,
+                "first": {"used": 15, "cap": 15, "start": 0, "end": 8, "loops": 8},
                 "longest": {"start": 0, "end": 8, "loops": 8},
                 "pending_provider_loops": 4,
                 "no_pending_provider_loops": 8,
             },
         )
+        self.assertFalse(result["clean"])
+
+    def test_first_cap_interval_and_clean_require_actual_maxout(self):
+        result = analyze(
+            host(
+                {},
+                {"used": 15, "cap": 15},
+                {},
+                {"used": 15, "cap": 15},
+                {"used": 15, "cap": 15},
+                {"used": 200, "cap": 200},
+            )
+        )
+        self.assertEqual(
+            result["supply_at_cap"]["first"],
+            {"used": 15, "cap": 15, "start": 4, "end": 8, "loops": 4},
+        )
+        self.assertEqual(
+            result["supply_at_cap"]["longest"], {"start": 12, "end": 20, "loops": 8}
+        )
+        self.assertFalse(result["clean"])
+        incomplete = analyze(host({}, {"used": 199, "cap": 200}))
+        self.assertEqual(incomplete["supply_at_cap"]["total_loops"], 0)
+        self.assertFalse(incomplete["clean"])
 
     def test_army_wait_requires_eligibility_proxies_and_no_new_receipt(self):
         ready = {"minerals": 150, "idle_producers": 1}

@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from maxout import COMBAT_SCORE_FIELDS, markdown, run_cell
+from maxout import COMBAT_SCORE_FIELDS, main, markdown, run_cell
 from native_opening import sha256
 from test_maxout_review import host
 
@@ -123,6 +123,61 @@ class DrillTests(unittest.TestCase):
         self.assertIn("0 of 1", markdown([self.review()]))
         launch.assert_not_called()
         self.assertEqual(self.streams.call_count, 2)
+
+    @patch("maxout.maxout_duel.run")
+    def test_cli_reports_blocked_maxout_before_failing_gate(self, launch):
+        case, binary, map_path, out, seed, _, _ = self.args
+        player = self.game["host"]
+        player["loop_limit"] = 1344
+        self.game["guest"]["end_tick"] = 12
+        args = [
+            "maxout.py",
+            str(binary),
+            str(out),
+            str(map_path),
+            str(out),
+            "--seed",
+            str(seed),
+            "--minutes",
+            "1",
+            "--review-only",
+            "--case",
+            case["id"],
+        ]
+
+        def run(*extra):
+            self.trace.write_text(json.dumps(self.game))
+            with (
+                patch("maxout.cases", return_value=[case]),
+                patch("sys.argv", args + list(extra)),
+            ):
+                return main()
+
+        self.assertEqual(run(), 0)
+        player["checkpoints"][1].update(used=15, cap=15)
+        self.assertEqual(run(), 1)
+        row = json.loads((out / "selection.json").read_text())[0]
+        self.assertEqual(row["result"], "Maxed")
+        self.assertFalse(row["clean"])
+        self.assertEqual(
+            row["supply_at_cap"]["first"],
+            {"used": 15, "cap": 15, "start": 4, "end": 8, "loops": 4},
+        )
+        report = (out / "selection.md").read_text()
+        self.assertIn(
+            "0 of 1 reached 200/200 without a supply block. 1 of 1 reached", report
+        )
+        self.assertIn("4 to 8 (4 loops)", report)
+        self.assertEqual(run("--report-only"), 0)
+        limit = player["loop_limit"]
+        timeout = host(*([{"enemy": 0}] * (limit // 4 + 1)))
+        player.update(
+            result="Limit", checkpoints=timeout["checkpoints"], end_tick=limit
+        )
+        self.game["guest"]["end_tick"] = limit
+        self.header["m_elapsedGameLoops"] = limit
+        self.assertEqual(run("--report-only"), 1)
+        launch.assert_not_called()
 
     def test_invalidating_stale_and_contaminated_games(self):
         h = self.game["host"]

@@ -20,7 +20,7 @@ class ComparisonTests(unittest.TestCase):
         for path in (self.baseline, self.candidate):
             path.parent.mkdir()
 
-    def fixture(self, path, selected, *, faster=False):
+    def fixture(self, path, selected, *, faster=False, clean=False):
         rows = []
         for name, profile, race in selected:
             case = {
@@ -34,6 +34,8 @@ class ComparisonTests(unittest.TestCase):
                 case["policy"]["rush_goal"] = True
             end = {"used": 200, "cap": 200, "enemy": 0}
             capped = {"used": 15, "cap": 15, "enemy": 0, "idle_producers": 1}
+            if clean:
+                capped["cap"] += 1
             one_slot = {
                 "used": 20,
                 "cap": 21,
@@ -121,6 +123,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("| n/a | n/a |", rendered)
         self.assertIn("| Terran standard | 0:00 → 0:00 (-0.2s) |", rendered)
         self.assertIn("| 2/2 | 0:01 → 0:00 (-0.2s) | 2/2 |", rendered)
+        self.assertIn("15/15 at 0 to 8 (8 loops) → 15/15 at 0 to 4 (4 loops)", rendered)
+
+    def test_clean_candidate_can_be_compared_to_blocked_maxout(self):
+        selected = [("T-v-Z", "T", "Terran")]
+        self.fixture(self.baseline, selected)
+        self.fixture(self.candidate, selected, faster=True, clean=True)
+        pairs = compare(self.baseline, self.candidate)
+        self.assertFalse(pairs[0]["baseline"]["clean"])
+        self.assertTrue(pairs[0]["candidate"]["clean"])
+        self.assertIn("| 0/1 → 1/1 |", markdown(pairs))
 
     def test_spawn_requires_the_hosts_original_town_hall(self):
         birth = {

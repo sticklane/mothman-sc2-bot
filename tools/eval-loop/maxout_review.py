@@ -143,8 +143,9 @@ def analyze(host):
 
     `supply_milestones` records the first observed used supply at or above each
     threshold. A null tick means the threshold was unobserved. `supply_at_cap`
-    covers used >= cap below the 200 supply cap. Its pending-provider split
-    uses the first observation of each interval. `army_order_wait` requires
+    covers used >= cap below the 200 supply cap and reports the first interval.
+    A clean drill finishes at 200/200 with zero capped loops. The
+    pending-provider split uses the first observation of each interval. `army_order_wait` requires
     mineral bank, supply room, basic combat prerequisites, an observed idle
     basic site or Larva, and no increment in accepted army orders between
     observations. The same test with only one slot free below cap 200
@@ -306,6 +307,15 @@ def analyze(host):
         }
 
     cap_summary = _summary(cap_spans)
+    cap_summary["first"] = None
+    if cap_spans:
+        first = cap_spans[0]
+        start = frames[first["start"] // STEP]
+        cap_summary["first"] = {
+            "used": start["used"],
+            "cap": start["cap"],
+            **{key: first[key] for key in ("start", "end", "loops")},
+        }
     cap_summary["pending_provider_loops"] = cap_pending_loops
     cap_summary["no_pending_provider_loops"] = (
         cap_summary["total_loops"] - cap_pending_loops
@@ -313,6 +323,10 @@ def analyze(host):
     army_summary = _summary(army_wait)
     largest = max(frames, key=lambda frame: frame["minerals"])
     return {
+        "clean": (
+            (frames[-1]["used"], frames[-1]["cap"]) == (200, 200)
+            and cap_summary["total_loops"] == 0
+        ),
         "supply_milestones": milestones,
         "first_used_200": milestones[-1]["tick"],
         "first_cap_200": next(
