@@ -657,6 +657,38 @@ impl Frame {
             )
     }
 
+    // Independent buildings can start a round together. Only advance
+    // supply if one worker cycle of estimated mining covers a new base.
+    // Keep cash for one worker per hall and the next basic defender.
+    fn funded_burst(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        horizon: f32,
+        base: &ProductionBuilding,
+    ) -> Option<u32> {
+        let halls = base.completed_count();
+        if !base.observed_pending()
+            && self.workers.workers_including_orders()
+                >= super::natural::expansion_staff(self.workers_wanted)
+        {
+            return None;
+        }
+        let hold =
+            Escrow::minerals(halls * self.workers.price().minerals).then(self.combat.price(), 0, 0);
+        if !hold.permits(bank, self.supply.price()) {
+            return None;
+        }
+        let cycle = data.units.get(&self.race.worker_type())?.build_loops;
+        let income =
+            income::observe(world, self.race).minerals * f64::from(cycle.min(horizon)) / 22.4;
+        (income >= f64::from(base.price().minerals)).then(|| {
+            self.sites * self.combat.price().supply_halves
+                + self.independent_demand(world, data, bank, horizon, halls)
+        })
+    }
+
     // Compare production through the next delivery with the room already
     // available or on order. The ledger only spends actual supply.
     fn supply_goal(
@@ -699,31 +731,37 @@ impl Frame {
         // worker capacity but does not create another army producer.
         let producers = if sharing { halls } else { self.sites };
         let free = bank.supply_halves + 2 * capacity;
-        // Buying the next provider also consumes a production slot.
-        // Keep a provider in reserve for the wait until the next Larva.
-        // A committed expansion, defense or opening retains priority.
-        // While the natural is building, only a live second production
-        // option justifies moving supply ahead of the first defenders.
-        let growing = halls > 1
-            || (halls == 1
-                && base.observed_pending()
-                && self
-                    .advanced
-                    .as_ref()
-                    .is_some_and(|p| p.prerequisites_ready()));
-        if sharing
-            && growing
-            && horizon > 0.
+        // Keep one provider ahead of the next burst. The opening,
+        // defense and committed expansions keep their priority.
+        if horizon > 0.
             && self.rush.is_none()
             && !self.prefer_army
             && expansion == super::natural::Action::Wait
-            && income::observe(world, self.race).mineral_workers > 0
         {
-            let target =
-                self.larva_demand(world, halls, horizon, bank.gas) + 2 * self.supply.capacity();
-            if free < target && !covers_shortfall(world, data, base.kind(), horizon, target - free)
-            {
-                return pending + 1;
+            let burst = if sharing {
+                // The first defenders come before a buffer unless the
+                // natural is building and a second army option is ready.
+                let growing = halls > 1
+                    || (halls == 1
+                        && base.observed_pending()
+                        && self
+                            .advanced
+                            .as_ref()
+                            .is_some_and(|p| p.prerequisites_ready()));
+                (growing && income::observe(world, self.race).mineral_workers > 0)
+                    .then(|| self.larva_demand(world, halls, horizon, bank.gas))
+            } else if halls > 1 && pending < 2 {
+                self.funded_burst(world, data, bank, horizon, base)
+            } else {
+                None
+            };
+            if let Some(needed) = burst {
+                let target = needed + 2 * self.supply.capacity();
+                if free < target
+                    && !covers_shortfall(world, data, base.kind(), horizon, target - free)
+                {
+                    return pending + 1;
+                }
             }
         }
         // Once production is parallel, cover the training cycles that

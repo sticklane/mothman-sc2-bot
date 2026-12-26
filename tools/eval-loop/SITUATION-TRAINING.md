@@ -185,6 +185,17 @@ An army slot and worker slot available together count once. Check the
 ledger before attributing a lost order to supply. Both periods count
 in full for the zero-block check.
 
+Check **First supply order and worker timing** before tuning the later
+forecast. Compare the first four accepted worker orders, supply used at
+the provider order and the first capacity increase with the same opening.
+The last order tick that would avoid the first block is the start of the
+block minus the observed delivery time, holding later demand fixed.
+A negative tick means the same worker schedule would outrun even an
+immediate order with that delivery time. The bank at the deadline is
+gross minerals. Check builder or Larva availability and the spending
+ledger before treating it as a purchase opportunity. Multiple possible
+sources for the first increase leave the result unknown.
+
 For Zerg, open **Last Larva before a supply block**. The report uses
 the first Overlord's accepted order and the observed capacity increase
 to measure delivery time. An overlapping Hatchery or second Overlord

@@ -1,6 +1,6 @@
 import unittest
 
-from maxout_review import analyze, last_larva, production_readiness
+from maxout_review import analyze, first_supply, last_larva, production_readiness
 
 
 def host(*overrides):
@@ -25,6 +25,38 @@ def host(*overrides):
         frame | update | {"tick": 4 * index} for index, update in enumerate(overrides)
     ]
     return {"checkpoints": frames, "end_tick": frames[-1]["tick"], "stats": {}}
+
+
+class FirstSupplyTest(unittest.TestCase):
+    def test_deadline_uses_the_opening_demand_and_the_accepted_provider(self):
+        for race, worker, provider, hall in (
+            ("Terran", 524, 319, 318),
+            ("Protoss", 1006, 881, 880),
+            ("Zerg", 1342, 1344, 1152),
+        ):
+            with self.subTest(race=race):
+                g = host({}, {"minerals": 0}, {"used": 14}, {"used": 15}, {"cap": 23})
+                g.update(race=race, purchases=[
+                    {"tick": 0, "ability": worker, "result": 1},
+                    {"tick": 4, "ability": provider, "result": 2},
+                    {"tick": 8, "ability": provider, "result": 1},
+                    {"tick": 12, "ability": worker, "result": 1},
+                ])
+                self.assertEqual(first_supply(g), {
+                    "worker_ticks": [0, 12], "order_tick": 8, "used_at_order": 14,
+                    "delivery_tick": 16, "lead": 8, "first_block_tick": 12,
+                    "deadline": 4, "minerals_at_deadline": 0,
+                })
+                g["purchases"].append({"tick": 12, "ability": hall, "result": 1})
+                self.assertIsNone(first_supply(g))
+
+    def test_late_cap_is_not_an_opening_block_and_negative_time_has_no_bank(self):
+        g = host({}, {}, {}, {"cap": 23}, {"used": 23, "cap": 23})
+        g.update(race="Zerg", purchases=[{"tick": 4, "ability": 1344, "result": 1}])
+        self.assertIsNone(first_supply(g)["deadline"])
+        g["checkpoints"][1]["used"] = 15
+        self.assertEqual(first_supply(g)["deadline"], -4)
+        self.assertIsNone(first_supply(g)["minerals_at_deadline"])
 
 
 class LastLarvaTest(unittest.TestCase):

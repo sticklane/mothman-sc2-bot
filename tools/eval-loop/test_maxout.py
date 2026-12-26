@@ -124,6 +124,18 @@ class DrillTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(self.streams.call_count, 2)
 
+    def test_first_supply_timing_keeps_loop_zero_and_missing_receipts_distinct(self):
+        game = self.game["host"]
+        game["checkpoints"][0].update(used=15, minerals=0)
+        game["purchases"] = [{"tick": 0, "ability": 319, "result": 1}]
+        row = self.review()
+        self.assertEqual(row["first_supply"]["delivery_tick"], 4)
+        self.assertIn("| - | 15 at 0 | 4 | 0 | -4 | - |", markdown([row]))
+        game["purchases"] = []
+        legacy = self.review()
+        self.assertIsNone(legacy["first_supply"])
+        self.assertIn("| unknown |", markdown([row, legacy]))
+
     def test_reports_half_supply_loops_and_unknown_legacy_time(self):
         legacy = markdown([self.review()])
         self.assertIn("| Half free (loops) |", legacy)

@@ -256,6 +256,56 @@ fn start_supply_before_the_last_parallel_round_including_during_a_rush() {
 }
 
 #[test]
+fn independent_buffer_protects_workers_defense_and_the_expansion() {
+    use super::super::natural::Action;
+    let (mut world, data) = opening();
+    world.food_cap = 93;
+    world.food_used = 81;
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    for tag in [3, 4] {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    for tag in [1, 5, 6] {
+        let mut hall = unit(tag, 18, 1.);
+        hall.assigned_harvesters = 13;
+        world.allies.insert(tag, hall);
+    }
+    for tag in 110..133 {
+        world.allies.insert(tag, unit(tag, 45, 1.));
+    }
+    let mut frame = observed(&world, &data);
+    frame.workers_wanted = 48;
+    assert_eq!(frame.workers.workers_including_orders(), 39);
+    let goal =
+        |f: &Frame, w: &World, cash, action| f.supply_goal(w, &data, bank(cash, 24), 4, action);
+    // Three SCVs, one Marine and a Depot cost exactly 300 minerals.
+    assert_eq!(goal(&frame, &world, 299, Action::Wait), 0);
+    assert_eq!(goal(&frame, &world, 300, Action::Wait), 1);
+    for action in [Action::Build, Action::Save, Action::DeferBasic] {
+        assert_eq!(goal(&frame, &world, 300, action), 0);
+    }
+    frame.prefer_army = true;
+    assert_eq!(goal(&frame, &world, 300, Action::Wait), 0);
+    frame.prefer_army = false;
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 0;
+    assert_eq!(goal(&frame, &world, 300, Action::Wait), 0);
+    world.allies.get_mut(&6).unwrap().assigned_harvesters = 13;
+    // One queued SCV puts expansion staffing within reach.
+    world.allies.get_mut(&1).unwrap().orders.push(Order {
+        ability: 524,
+        ..Default::default()
+    });
+    let mut staffed = observed(&world, &data);
+    staffed.workers_wanted = 48;
+    assert_eq!(goal(&staffed, &world, 300, Action::Wait), 0);
+    // Once construction starts there is no second expansion to fund.
+    world.allies.insert(7, unit(7, 18, 0.1));
+    let mut pending = observed(&world, &data);
+    pending.workers_wanted = 48;
+    assert_eq!(goal(&pending, &world, 300, Action::Wait), 1);
+}
+
+#[test]
 fn parallel_supply_leaves_room_for_a_worker_and_the_next_expansion() {
     use super::super::natural::Action;
     let (mut world, data) = opening();

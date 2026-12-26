@@ -9,7 +9,7 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout_books import compare
-from maxout_review import CAP_PHASES, analyze, last_larva, production_readiness
+from maxout_review import CAP_PHASES, analyze, first_supply, last_larva, production_readiness
 from native_opening import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -72,6 +72,7 @@ def summarize(report):
         "rush_exit": rush.get("exit"),
         "reference": compare(host, cell["opponent"]),
         "production_readiness": production_readiness(host),
+        "first_supply": first_supply(host),
         "last_larva": last_larva(host),
         **review,
     }
@@ -309,6 +310,27 @@ def markdown(rows):
         ready = row["production_readiness"]
         cells = [f"{ready[key] * 60 / LOOPS_PER_MINUTE:.2f}" for key, _ in CAP_PHASES]
         lines.append(f"| [{row['id']}]({row['id']}.json) | " + " | ".join(cells) + " |")
+    if any(row.get("first_supply") for row in rows):
+        lines += [
+            "",
+            "## First supply order and worker timing",
+            "",
+            "Times are game loops. Order shows used supply at the accepted command. Delivery is the first observed capacity increase. The deadline holds demand and delivery time fixed and asks when the order would have had to start to prevent the opening block. A negative deadline precedes the game. The bank is gross minerals at that deadline. A dash means no opening block or no bank observation. An ambiguous first delivery is marked unknown.",
+            "",
+            "| Case | First four worker orders | Order | Delivery | First block | Deadline | Bank |",
+            "|---|---|---|---:|---:|---:|---:|",
+        ]
+        for row in rows:
+            label = f"[{row['id']}]({row['id']}.json)"
+            first = row.get("first_supply")
+            if first is None:
+                lines.append(f"| {label} | unknown | - | - | - | - | - |")
+                continue
+            workers = ", ".join(map(str, first["worker_ticks"])) or "-"
+            order = f"{first['used_at_order']} at {first['order_tick']}"
+            fields = ("delivery_tick", "first_block_tick", "deadline", "minerals_at_deadline")
+            cells = ["-" if first[k] is None else str(first[k]) for k in fields]
+            lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
     lines += [
         "",
         "## First waits and reference differences",

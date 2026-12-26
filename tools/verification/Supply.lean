@@ -70,6 +70,23 @@ theorem larva_partition (available arrivals missing gas cost : Nat)
     omega
   · exact paid.2
 
+-- The independent buffer compares visible workers including orders
+-- against a demand that already accounts for workers inside gas sites.
+-- Adding the hidden workers back to both sides preserves the gate.
+theorem staffing_gate (visible queued hidden demand headroom : Nat) :
+    visible + queued < demand - headroom ↔
+      visible + queued + hidden < demand + hidden - headroom := by
+  omega
+
+-- For a positive provider price, passing the immediate escrow leaves
+-- enough minerals for every hall and one basic defender. Estimated
+-- income is only a gate. No mineral return is needed to pay this round.
+theorem provider_keeps_round (bank provider halls worker defender : Nat)
+    (costs : 0 < provider)
+    (allowed : provider ≤ bank - (halls * worker + defender)) :
+    halls * worker + defender ≤ bank - provider := by
+  omega
+
 -- Emit tab-separated inputs and demand for a Rust parity check.
 def printCases : IO Unit := do
   for slots in [:5] do

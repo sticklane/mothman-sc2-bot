@@ -68,6 +68,10 @@ pub fn release_claim(
 // while the next base is being built. The natural keeps its original gate.
 const MINERAL_LINE_HEADROOM: u32 = 8;
 
+pub(super) fn expansion_staff(demand: u32) -> u32 {
+    demand.saturating_sub(MINERAL_LINE_HEADROOM)
+}
+
 // The caller keeps rush caps intact. Larva remains shared with the army.
 pub(super) fn prepare_workers(
     world: &World,
@@ -311,7 +315,7 @@ impl Planner {
                 frame.threatened,
                 frame.opening.is_some(),
                 c.workers,
-                demand.saturating_sub(MINERAL_LINE_HEADROOM),
+                expansion_staff(demand),
             ),
         } && c.bases == site.completed_count();
         if recommendation.is_some() {

@@ -92,6 +92,53 @@ def _at_cap(frame):
     return frame["used"] >= frame["cap"] and frame["cap"] < 200
 
 
+def first_supply(host):
+    """Audit the opening independently of later production forecasts.
+
+    Keep demand and receipt-to-capacity time fixed to reconstruct the last
+    possible order tick. A negative deadline precedes the start of play.
+    """
+    abilities = {
+        # Worker, provider, town hall
+        "Terran": (524, 319, 318),
+        "Protoss": (1006, 881, 880),
+        "Zerg": (1342, 1344, 1152),
+    }
+    if not host.get("purchases") or host.get("race") not in abilities:
+        return None
+    worker, provider, hall = abilities[host["race"]]
+    frames = _checkpoints(host)
+    rise = next((f["tick"] for f in frames if f["cap"] > frames[0]["cap"]), None)
+    if rise is None:
+        return None
+    orders = [o for o in host["purchases"] if o["result"] == 1]
+    sources = [o for o in orders if o["tick"] < rise and o["ability"] in (hall, provider)]
+    # A second provider or a town hall makes attribution ambiguous.
+    if len(sources) != 1 or sources[0]["ability"] != provider:
+        return None
+    tick = sources[0]["tick"]
+    if tick < 0 or tick % STEP:
+        raise ValueError("opening supply receipt is off the observation grid")
+    opening = frames[: rise // STEP]
+    blocked = next((f["tick"] for f in opening if _at_cap(f)), None)
+    lead = rise - tick
+    deadline = None if blocked is None else blocked - lead
+    return {
+        "worker_ticks": [o["tick"] for o in orders if o["ability"] == worker][:4],
+        "order_tick": tick,
+        "used_at_order": frames[tick // STEP]["used"],
+        "delivery_tick": rise,
+        "lead": lead,
+        "first_block_tick": blocked,
+        "deadline": deadline,
+        "minerals_at_deadline": (
+            frames[deadline // STEP]["minerals"]
+            if deadline is not None and deadline >= 0
+            else None
+        ),
+    }
+
+
 def last_larva(host):
     """Find orders where waiting for another Larva would miss a later cap.
 
@@ -99,19 +146,14 @@ def last_larva(host):
     production fixed and compare the two delivery times. This is a replay
     diagnostic. Changing the order would also change demand and income.
     """
-    if host["race"] != "Zerg" or not host.get("purchases"):
+    if host["race"] != "Zerg":
         return None
-    frames = _checkpoints(host)
-    rise = next((f["tick"] for f in frames if f["cap"] > frames[0]["cap"]), None)
-    if rise is None:
+    first = first_supply(host)
+    if first is None:
         return None
+    frames = host["checkpoints"]
+    rise, lead = first["delivery_tick"], first["lead"]
     orders = [o for o in host["purchases"] if o["result"] == 1]
-    # Decline to infer a lead when a Hatchery or a second Overlord could
-    # have supplied the first increase.
-    opening = [o for o in orders if o["tick"] < rise and o["ability"] in (1152, 1344)]
-    if len(opening) != 1 or opening[0]["ability"] != 1344:
-        return None
-    lead = rise - opening[0]["tick"]
     arrivals = [f["tick"] for f in frames if f["larva"] > 0]
     caps = [
         f["tick"]
