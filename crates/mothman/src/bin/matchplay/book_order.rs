@@ -49,6 +49,12 @@ impl Job {
         payment(self.step)
     }
 
+    pub(super) fn schedules(self, ability: u32) -> bool {
+        std::iter::once(self.step)
+            .chain(self.following)
+            .any(|step| symbols::command(&step.target_sym) == Some(ability))
+    }
+
     fn allows_addon(self, parent: u32, ability: u32) -> bool {
         std::iter::once(self.step)
             .chain(self.following)

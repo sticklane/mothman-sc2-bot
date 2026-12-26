@@ -21,19 +21,57 @@ decisions. Historical Racket experiments are outside the active queue.
 ## Queue in decision order
 
 1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
-   found that the live controller can reach the first supply goal without
-   following the rest of the authored opening. Keep the local book trial
-   out of releases. The third Nexus and production timing investigation
-   is complete. Across six paired Protoss starts, the new trial added ten
-   Probes at five minutes and reduced mean sampled idle Nexus time by
-   23.5 hall-seconds. The full 18 still trail release on early defense.
-   All 18 quiet runs maxed and all were blocked. Reject unconditional
-   add-on priority. It gave TvZ the intended Hellions but cost supply
-   across Terran openings. Next test whether pricing a provider before
-   the next expansion, using projected builder travel and producer
-   demand, keeps worker and defense receipts on time. Check the PvZ
-   third Pylon and PvT supply after 100. See `flow-1121/report.md` and
-   `flow-1121/guarded/production/report.html`.
+   distinguishes the ladder policy from the locally exercised named
+   openings. Keep the latter local while they trail on defense.
+
+   **Dec 26, 15:29 CST.** The eight Rust profiles now run 3de029169388.
+   Upload 52011129883 and readback 52011292348 verified all 16 archive
+   hashes. See `funds-1446/report.md`. The two standard TvZ starts placed
+   an SCV order at loop 1684 while protecting the natural, gas and first
+   Marine. The first Marine order was unchanged. The Orbital started about
+   24 seconds earlier. Idle Barracks slot-seconds fell from 55.7 to 28.4
+   and time with a funded idle slot fell from 15.1 to 7.3. All four
+   affected active starts gained supply, but both TvP trades worsened.
+
+   **Next reproducer.** Replay `funds-1446/capacity/release/X-T-v-Z.json`
+   against its fixed start. At loop 5100 the bot spent 150 of 220 on
+   another Barracks at 44/46 with one Depot on the way. The next Depot
+   was late. The 54/54 stall occupied loops 5580 to 5880. Compare projected
+   arrival including travel against the first paid worker and army starts
+   that need the room. Preserve the expansion, first defense and Orbital.
+   A blanket earlier second Depot delayed the Orbital and raised later
+   waits. Standard Protoss also needs a check on its first Immortal and
+   worker starts. Its lower cap time came with slower maxout.
+
+   Across the 54 starts that tested the published binary, raw cap time
+   fell from 1,058.6 to 1,014.5 seconds and funded waits from 472.1 to
+   381.1. Only six runs had zero raw cap, down from seven. One Zerg rush
+   run spent four loops at 162/162. Keep both measures. Waiting to hire
+   the second Drone erased the first cap but delayed it by about 14
+   seconds. All 641 decoded pro Zerg sides also sampled 14/14.
+
+   Named Terran openings now protect the authored add-on and use both
+   Reactor lanes. Named ZvP and ZvZ reinforce while the Warren builds.
+   At five minutes 2/116 comparisons reached the simultaneous army,
+   workers, production and bases by the pro clock. Both reference one
+   ZvP side. Neither had its Spore Crawler. No full roster passed.
+   The offline expansion review separates unsupported scores. The Zerg
+   rush in 5236766 had eleven opposing economic losses and zero comparable
+   training games at 2:30. See `funds-1446/context/report.md`.
+
+   The subsequent local change forecasts parallel orders when no scripted
+   provider remains. The 18 named runs reached 200. Their total funded
+   wait fell from 235.4 to 121.3 seconds versus the original control.
+   All still capped. Named Terran reached 200 about 30 seconds later,
+   even with four Hellions and a Starport in both TvZ starts. Compare
+   its air and infantry delivery alongside the add-on receipts. See
+   `funds-1446/bookroom/pace/report.md`.
+
+   The first Terran rush loss after upload, 5237603, was a Drone attack.
+   Use `funds-1446/fresh/5237603.SC2Replay`. The second Barracks foundation
+   appeared at 985, the first SCV died at 1095, and all fifteen were dead
+   at 1547. Verify worker response and first contact before attributing
+   that loss to the economic scheduler.
 
    **Dec 26 expansion staffing.** The pro-trained forecast flagged worker
    delivery gaps in both wins and losses. At loop 1612 in quiet PvZ the

@@ -1789,3 +1789,55 @@ fn growth_allows_only_funded_parallel_orders_after_workers_and_supply() {
     assert_eq!(goal(500, 26, Action::Wait), 0);
     assert_eq!(goal(350, 24, Action::Save), 0);
 }
+
+#[test]
+fn implicit_supply_counts_an_independent_book_order_once() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    add_factory_data(&mut data);
+    data.units.insert(
+        53,
+        UnitType {
+            ability: 595,
+            mineral_cost: 100,
+            food_required: 2.,
+            ..Default::default()
+        },
+    );
+    world.food_cap = 46;
+    world.food_used = 34;
+    world.allies.insert(2, unit(2, 21, 1.));
+    world.allies.insert(3, unit(3, 27, 1.));
+    world.allies.insert(5, unit(5, 18, 1.));
+    let book = mothman::books::catalog()
+        .lookup("TvZ-REAPER-FE-111-BIO-TANK")
+        .unwrap();
+    let job = |name: &str| {
+        let i = book
+            .steps
+            .iter()
+            .position(|s| s.target_sym == name)
+            .unwrap();
+        book_order::Job {
+            step: &book.steps[i],
+            following: &book.steps[i + 1..],
+            triggered: true,
+            ready: true,
+        }
+    };
+    let mut frame = observed(&world, &data);
+    frame.recent_growth = 8;
+    frame.workers_wanted = frame.workers.workers_including_orders() + 2;
+    let goal = |f: &Frame, room| f.supply_goal(&world, &data, bank(200, room), 4, Action::Wait);
+    assert!(job("reaper").schedules(frame.supply.ability()));
+    let order = job("hellion");
+    assert!(!order.schedules(frame.supply.ability()));
+    frame.book_order = Some(order);
+    assert_eq!(goal(&frame, 24), 0);
+    frame.book_product = order.product(&world, &data, frame.race);
+    assert_eq!(goal(&frame, 24), 1);
+    assert_eq!(goal(&frame, 26), 0);
+    // A Marine on the same Barracks cannot consume an extra slot.
+    frame.book_product = Some(frame.combat.clone());
+    assert_eq!(goal(&frame, 24), 0);
+}

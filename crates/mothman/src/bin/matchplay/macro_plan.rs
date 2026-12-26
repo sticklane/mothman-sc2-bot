@@ -909,13 +909,30 @@ impl Frame {
         } else {
             (surplus / basic.minerals.max(1)).min(producers).max(1)
         };
+        // A ready recipe on a different producer can start alongside
+        // the basic line. Count at most one additional booked command.
+        let booked = self
+            .book_product
+            .as_ref()
+            .filter(|p| p.prerequisites_ready() && bank.gas >= p.price().gas)
+            .and_then(|p| {
+                let slot = p.open_slots().next()?;
+                let producer = world.allies.get(&slot.producer.0)?;
+                (producer.kind != self.building.kind()).then_some(p.price().supply_halves)
+            })
+            .unwrap_or_default();
         let floor = 2 * self.recent_growth
+            + booked
             + orders * basic.supply_halves
             + hires * self.workers.price().supply_halves;
+        // A book with no more explicit providers still needs room
+        // for parallel starts. Do not borrow Larva from the build.
         if self.recent_growth > 0
             && halls > 1
             && self.rush.is_none()
-            && self.book_order.is_none()
+            && self
+                .book_order
+                .is_none_or(|job| !sharing && !job.schedules(self.supply.ability()))
             && expansion == super::natural::Action::Wait
             && free < floor
             && !covers_shortfall(world, data, base.kind(), horizon, floor - free)
@@ -1334,9 +1351,7 @@ impl Frame {
                         .open_slots()
                         .any(|w| w.producer == provider.producer)
                 })
-                && std::iter::once(job.step).chain(job.following).all(|s| {
-                    mothman::books::symbols::command(&s.target_sym) != Some(self.supply.ability())
-                });
+                && !job.schedules(self.supply.ability());
             if implicit {
                 decision.book = Some("forecast");
             } else if let Some(order) =
