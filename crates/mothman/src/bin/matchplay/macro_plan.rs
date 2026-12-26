@@ -68,14 +68,15 @@ fn pending_base(
         .any(|(progress, threatened)| check(progress, kind, threatened))
 }
 
-// Leave just enough time for one cycle at each existing Nexus.
-pub(super) fn probe_due(world: &World, data: &UnitData) -> bool {
-    let Some(probe) = data.units.get(&84) else {
+// A worker starting now will finish on a safe new mineral line.
+pub(super) fn worker_due(world: &World, data: &UnitData, race: WorkerRace) -> bool {
+    let Some(worker) = data.units.get(&race.worker_type()) else {
         return false;
     };
-    pending_base(world, 59, data, |progress, nexus, threatened| {
-        let remaining = (1. - progress) * nexus.build_loops;
-        !threatened && remaining > 0. && remaining <= probe.build_loops
+    let base = OpeningBuilding::expansion(race).kind();
+    pending_base(world, base, data, |progress, hall, threatened| {
+        let remaining = (1. - progress) * hall.build_loops;
+        !threatened && remaining > 0. && remaining <= worker.build_loops
     })
 }
 
@@ -865,6 +866,17 @@ impl Frame {
         // worker capacity but does not create another army producer.
         let producers = if sharing { halls } else { self.sites };
         let free = bank.supply_halves + 2 * capacity;
+        if !sharing
+            && pending == 0
+            && let Some((payment, earned)) = self.upcoming_training(world, data, horizon)
+        {
+            let demand = self.independent_demand(world, data, bank, horizon, halls, true);
+            let reserve = Escrow::now(self.workers.price()).then(payment, earned, 0);
+            if free <= payment.supply_halves + demand && reserve.permits(bank, self.supply.price())
+            {
+                return 1;
+            }
+        }
         // Keep one provider ahead of the next burst. The opening,
         // defense and committed expansions keep their priority.
         if horizon > 0.
@@ -1245,6 +1257,9 @@ impl Frame {
                 return Ok(order.reserve(ledger));
             } else {
                 decision.book = Some("fallback");
+                if let Some(due) = self.pending_training(world, data, job) {
+                    ledger.protect(due);
+                }
                 if job.triggered
                     && job.ready
                     && job.payment().gas > bank.gas
@@ -1880,7 +1895,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!probe_due(&w, &data));
+        assert!(!worker_due(&w, &data, WorkerRace::Protoss));
         data.units.insert(
             84,
             mothman::world::UnitType {
@@ -1889,9 +1904,9 @@ mod tests {
             },
         );
         w.allies.get_mut(&1).unwrap().progress = 0.8;
-        assert!(!probe_due(&w, &data));
+        assert!(!worker_due(&w, &data, WorkerRace::Protoss));
         w.allies.get_mut(&1).unwrap().progress = 0.84;
-        assert!(probe_due(&w, &data));
+        assert!(worker_due(&w, &data, WorkerRace::Protoss));
         assert!(covers_shortfall(&w, &data, 59, 400., 30));
         assert!(!covers_shortfall(&w, &data, 59, 400., 31));
         assert!(!covers_shortfall(&w, &data, 59, 200., 30));
@@ -1911,16 +1926,16 @@ mod tests {
         );
         assert!(!incoming_supply(&w, &data, 4));
         assert!(!covers_shortfall(&w, &data, 59, 400., 10));
-        assert!(!probe_due(&w, &data));
+        assert!(!worker_due(&w, &data, WorkerRace::Protoss));
         w.enemies.clear();
         for progress in [0.94, 1.] {
             w.allies.get_mut(&1).unwrap().progress = progress;
             assert!(!incoming_supply(&w, &data, 4));
         }
         w.allies.get_mut(&1).unwrap().progress = 0.99;
-        assert!(probe_due(&w, &data));
+        assert!(worker_due(&w, &data, WorkerRace::Protoss));
         w.dead_units.push(1);
-        assert!(!probe_due(&w, &data));
+        assert!(!worker_due(&w, &data, WorkerRace::Protoss));
         assert!(!incoming_supply(&w, &data, 4));
     }
 

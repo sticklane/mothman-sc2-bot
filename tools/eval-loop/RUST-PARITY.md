@@ -88,6 +88,52 @@ had matching spawns and none had matching recorded multiplayer lobby
 seeds. See `~/sc2-local-arena/eval-loop/runtime/checks/lanes-1049/report.md`.
 The book remains a drill option. No ladder profile selects it.
 
+## Where worker production stops
+
+The [opening comparisons](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply)
+now include the first five minutes of the frozen production advisor corpus.
+Of 1,211 verified games, 1,162 had both players tracked through five minutes.
+The nine opening rules matched 146 held-out player sides and 606 training
+sides. These are early build choices. Check unit mix before drawing a
+conclusion about a particular producer.
+
+The local controller starts a worker when the first safe expansion is
+within one worker cycle of completion. Previously only later bases had
+a staffing forecast. On two completed bases it can train workers during
+an independent unit unlock followed by a building. The ledger protects
+the next purchase from fallback spending. Linked jobs such as an SCV
+producer morph keep their group schedule. An expansion hold leaves room
+for a worker while the base remains more than one mining cycle away.
+
+On the same 18 five-minute active starts, five Protoss runs spent
+less time capped and one held steady. Total new Probes rose from 148
+to 158. Sampled idle
+Nexus time fell from 129.8 to 106.3 hall-seconds per run. Mean field
+value across all 18 rose from 1,193 to 1,224. First mobile defense was
+unchanged. The fixed 50-supply audit stayed at 134 of 228 exact orders.
+A broader worker rule moved one Robo from 28 to 29 and cost 26 supply
+in a ten-minute PvP run. Keep workers out of that building hold.
+A PvT third Nexus counted as missing at
+50 was issued at 51, earlier on the clock than its old order at 50.
+
+Through 5:00 the median matched PvZ pro side completed 34 Probes in
+21 held-out 2025/26 examples. The two trials made 26 and 27. Pros
+typically put the third Pylon ahead of the third Nexus. Our order is
+still reversed. In TvZ all 15 recent held-out Reaper expands produced
+Hellions, while both trials committed their Factory pad to a Tech Lab
+and made Tanks. An experimental Reactor implementation did start Hellions
+on both maps, but aggressively prioritizing add-ons cost 5.3 supply per
+Terran game across six starts. That policy was rejected.
+
+In six ten-minute active Protoss starts, final supply improved in three,
+fell in two and held steady in one. The two PvZ starts finished at 198
+and 200, up from 193 and 165. One PvT start still finished at 180.
+All 18 quiet book runs reached 200. None passed zero capped time.
+Mean capped time rose from 47 to 50 seconds. Twelve starting locations
+matched and every multiplayer seed differed.
+See `~/sc2-local-arena/eval-loop/runtime/checks/flow-1121/report.md`.
+These results apply to local openings. The ladder profiles are unchanged.
+
 ## What the original drills showed
 
 On Acropolis with an idle opponent, all 36 release starts maxed. Only

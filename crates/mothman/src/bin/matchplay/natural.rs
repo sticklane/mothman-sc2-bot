@@ -95,7 +95,7 @@ pub(super) fn prepare_workers(
         incoming_jobs(world, hall.kind()).min(halls)
     } else if frame.race == WorkerRace::Terran {
         incoming_jobs(world, hall.kind())
-    } else if super::macro_plan::probe_due(world, data) {
+    } else if super::macro_plan::worker_due(world, data, frame.race) {
         halls
     } else {
         0

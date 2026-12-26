@@ -157,7 +157,9 @@ fn worker_uses_a_paid_foundation_window_without_delaying_the_orbital() {
     world.food_cap = 23;
     world.food_used = 17;
     let decide = |w: &World, cash| {
-        observed(w, &data)
+        let mut frame = observed(w, &data);
+        frame.workers_wanted += 1;
+        frame
             .worker_window(w, &data, bank(cash, 12), job)
             .map(|c| c.name())
     };
@@ -170,8 +172,118 @@ fn worker_uses_a_paid_foundation_window_without_delaying_the_orbital() {
     world.food_used = 17;
     world.allies.get_mut(&FOUNDATION).unwrap().progress = 0.8;
     assert_eq!(decide(&world, 250), Some("save"));
+    world.allies.insert(3, unit(3, 18, 1.));
+    assert_eq!(decide(&world, 250), Some("save"));
     world.dead_units.push(FOUNDATION);
     assert_eq!(decide(&world, 250), None);
+}
+
+#[test]
+fn two_nexuses_can_train_a_probe_while_the_robotics_facility_finishes() {
+    let book = mothman::books::catalog()
+        .lookup("PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON")
+        .unwrap();
+    let index = book
+        .steps
+        .iter()
+        .position(|step| step.target_sym == "immortal")
+        .unwrap();
+    let job = book_order::Job {
+        step: &book.steps[index],
+        following: &book.steps[index + 1..],
+        triggered: false,
+        ready: false,
+    };
+    let mut data = UnitData::default();
+    for (kind, ability, minerals, food, capacity, structure) in [
+        (59, 880, 400, 0., 15., true),
+        (60, 881, 100, 0., 8., true),
+        (62, 883, 150, 0., 0., true),
+        (71, 893, 150, 0., 0., true),
+        (73, 916, 100, 2., 0., false),
+        (84, 1006, 50, 1., 0., false),
+    ] {
+        data.units.insert(
+            kind,
+            UnitType {
+                ability,
+                mineral_cost: minerals,
+                build_loops: 800.,
+                structure,
+                food_required: food,
+                food_provided: capacity,
+                ..Default::default()
+            },
+        );
+    }
+    let mut world = World {
+        food_used: 36,
+        food_cap: 41,
+        ..Default::default()
+    };
+    world.allies.insert(1, unit(1, 59, 1.));
+    world.allies.insert(FOUNDATION, unit(FOUNDATION, 71, 0.5));
+    world.allies.insert(3, unit(3, 59, 1.));
+    world
+        .allies
+        .insert(FIRST_WORKER, unit(FIRST_WORKER, 84, 1.));
+    let observe = |w: &World| {
+        let mut frame = Frame::observe(
+            w,
+            &data,
+            WorkerRace::Protoss,
+            false,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        frame.workers_wanted = 3;
+        frame
+    };
+    let frame = observe(&world);
+    let decide = |minerals, supply| {
+        frame
+            .worker_window(
+                &world,
+                &data,
+                Resources {
+                    gas: 100,
+                    ..bank(minerals, supply)
+                },
+                job,
+            )
+            .map(|choice| choice.name())
+    };
+    assert_eq!(decide(300, 10), Some("worker"));
+    assert_eq!(decide(299, 10), Some("save"));
+    assert_eq!(decide(300, 9), Some("save"));
+    assert_eq!(
+        frame.pending_training(&world, &data, job),
+        Some(Resources {
+            gas: 100,
+            ..bank(350, 12)
+        })
+    );
+    let mut frame = frame;
+    frame.workers_wanted = 2;
+    assert_eq!(
+        frame.pending_training(&world, &data, job),
+        Some(Resources {
+            gas: 100,
+            ..bank(300, 10)
+        })
+    );
+    frame.threatened = true;
+    assert_eq!(frame.pending_training(&world, &data, job), None);
+
+    world.allies.get_mut(&3).unwrap().progress = 0.5;
+    assert_eq!(observe(&world).pending_training(&world, &data, job), None);
+    assert!(
+        observe(&world)
+            .worker_window(&world, &data, bank(300, 10), job)
+            .is_none()
+    );
 }
 
 #[test]
@@ -1015,6 +1127,43 @@ fn larva_line() -> (World, UnitData) {
         world.allies.insert(tag, unit(tag, kind, 1.));
     }
     (world, data)
+}
+
+#[test]
+fn shared_larva_and_townhall_jobs_keep_their_producer() {
+    let book = mothman::books::catalog()
+        .lookup("ZvT-16-HATCH-MACRO")
+        .unwrap();
+    let (mut world, data) = larva_line();
+    world.food_used = 20;
+    world.allies.insert(11, unit(11, 89, 0.5));
+    world.allies.remove(&3);
+    let mut frame = Frame::observe(
+        &world,
+        &data,
+        WorkerRace::Zerg,
+        false,
+        true,
+        0,
+        &Default::default(),
+    )
+    .unwrap();
+    frame.workers_wanted = 2;
+    for (index, target) in [(5, "queen"), (6, "zergling")] {
+        let job = book_order::Job {
+            step: &book.steps[index],
+            following: &book.steps[index + 1..],
+            triggered: false,
+            ready: false,
+        };
+        assert_eq!(job.step.target_sym, target);
+        assert_eq!(frame.pending_training(&world, &data, job), None);
+        assert!(
+            frame
+                .worker_window(&world, &data, bank(500, 20), job)
+                .is_none()
+        );
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ from clips import WORKERS, _streams, hallucinated
 from loss_sources import BUILDINGS, FREE, MORPHS, UNITS
 from maxout import LOOPS_PER_MINUTE
 from maxout_prefix import verify
+from maxout_workers import worker_idle
 from native_opening import sha256
 from play_review import FPS, clean, parse
 
@@ -223,6 +224,10 @@ def load_case(folder, comparison, source, binary):
         "book": host.get("play_book"),
         "replay": str(replay),
         "replay_sha256": trace["replay_sha256"],
+        "worker_idle": {
+            str(minute): worker_idle(host, minute * LOOPS_PER_MINUTE)
+            for minute in range(1, 6)
+        },
         **value,
     }
 

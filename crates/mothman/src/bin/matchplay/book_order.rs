@@ -211,6 +211,96 @@ impl Choice<'_> {
 }
 
 impl Frame {
+    fn independent_train(&self, job: Job) -> bool {
+        self.race != WorkerRace::Zerg
+            && !self.prefer_army
+            && !self.worker_raid
+            && !self.threatened
+            && !self.shelter
+            && job.step.kind == StepKind::Train
+            && !matches!(job.step.producer_slot.as_str(), "larva" | "townhall")
+    }
+
+    // A single unit unlocking before a building has a separate producer
+    // from both the worker and the builder. Keep linked purchases (such
+    // as a unit and a morph or add-on) on the grouped schedule below.
+    fn separate_lines(&self, job: Job) -> Option<u32> {
+        let next = job.following.first()?;
+        if !self.independent_train(job)
+            || !matches!(next.kind, StepKind::Build | StepKind::Expand)
+            || next.trigger.kind != TriggerKind::Supply
+        {
+            return None;
+        }
+        let halls = self.natural.as_ref()?.completed_count();
+        (halls > 1).then_some(halls)
+    }
+
+    // Fallback purchases can use only what remains after the next army
+    // order and one worker per independent hall still needing one.
+    pub(super) fn pending_training(
+        &self,
+        world: &World,
+        data: &UnitData,
+        job: Job,
+    ) -> Option<Resources> {
+        let halls = self.separate_lines(job)?;
+        job.unlock_in(world, data)?;
+        let missing = self
+            .workers_wanted
+            .saturating_sub(self.workers.workers_including_orders());
+        let mut reserve = Escrow::now(job.payment());
+        for _ in 0..halls.min(missing) {
+            reserve = reserve.then(self.workers.price(), 0, 0);
+        }
+        Some(reserve.required())
+    }
+
+    pub(super) fn upcoming_training(
+        &self,
+        world: &World,
+        data: &UnitData,
+        horizon: f32,
+    ) -> Option<(Resources, u32)> {
+        let job = self.book_order?;
+        self.separate_lines(job)?;
+        let wait = job.unlock_in(world, data)?;
+        if wait > horizon || job.payment().supply_halves == 0 {
+            return None;
+        }
+        let earned = (income::observe(world, self.race).minerals * f64::from(wait) / 22.4) as u32;
+        Some((job.payment(), earned))
+    }
+
+    // Do not freeze both halls for the entire time it takes to save for
+    // an expansion. Stop starting workers a cycle before the base is due.
+    fn worker_while_saving(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        price: Resources,
+    ) -> bool {
+        let worker = self.workers.price();
+        if self.race == WorkerRace::Zerg
+            || self.prefer_army
+            || self.workers.workers_including_orders() >= self.workers_wanted
+            || self.workers.open_slots().next().is_none()
+            || bank.supply_halves <= worker.supply_halves
+            || bank.minerals < worker.minerals
+        {
+            return false;
+        }
+        let Some(unit) = data.units.get(&self.race.worker_type()) else {
+            return false;
+        };
+        let mining = income::observe(world, self.race);
+        let receipts = (mining.minerals * f64::from(unit.build_loops) / 22.4) as u32;
+        mining.ready_bases > 1
+            && receipts > 0
+            && base_out_of_reach(bank.minerals, worker.minerals, receipts, price.minerals)
+    }
+
     // A paid foundation can leave room for workers before the next job
     // unlocks. Respect the next explicit supply target and any hall morph.
     pub(super) fn worker_window(
@@ -222,6 +312,19 @@ impl Frame {
     ) -> Option<Choice<'_>> {
         let wait = job.unlock_in(world, data)?;
         let worker = self.workers.price();
+        let rate = income::observe(world, self.race);
+        let earned = (rate.minerals * f64::from(wait) / 22.4) as u32;
+        let mut schedule = Escrow::default().then(job.payment(), earned, 0);
+        if self.separate_lines(job).is_some()
+            && self.workers.workers_including_orders() < self.workers_wanted
+        {
+            self.workers.open_slots().next()?;
+            return Some(if schedule.permits(bank, worker) {
+                Choice::Worker(&self.workers, self.workers_wanted)
+            } else {
+                Choice::Save
+            });
+        }
         let index = job
             .following
             .iter()
@@ -238,9 +341,6 @@ impl Frame {
         {
             return hall.then_some(Choice::Save);
         }
-        let rate = income::observe(world, self.race);
-        let earned = (rate.minerals * f64::from(wait) / 22.4) as u32;
-        let mut schedule = Escrow::default().then(job.payment(), earned, 0);
         for step in before.iter().filter(|s| {
             s.trigger.kind == TriggerKind::MilestoneReady
                 && s.trigger.milestone_sym == job.step.trigger.milestone_sym
@@ -265,6 +365,20 @@ impl Frame {
         data: &UnitData,
         structures: &mothman::owm::EnemyStructureHistory,
     ) -> Result<(), Box<dyn Error>> {
+        // Prepare one worker for the first expansion while another
+        // producer is training. Never let this displace a book building.
+        // Later expansions already have their workers in the target.
+        if self
+            .book_order
+            .is_some_and(|job| self.independent_train(job))
+            && self
+                .natural
+                .as_ref()
+                .is_some_and(|b| b.completed_count() == 1)
+            && worker_due(world, data, self.race)
+        {
+            self.workers_wanted += 1;
+        }
         let Some(job) = self.book_order.filter(|j| j.triggered && j.ready) else {
             return Ok(());
         };
@@ -482,6 +596,9 @@ impl Frame {
             }
             let price = plan.price();
             if save(price) {
+                if kind == natural && self.worker_while_saving(world, data, bank, price) {
+                    return Ok(Some(Choice::Worker(&self.workers, self.workers_wanted)));
+                }
                 return Ok(Some(Choice::Save));
             }
             if bank.gas < price.gas || bank.minerals < price.minerals {
