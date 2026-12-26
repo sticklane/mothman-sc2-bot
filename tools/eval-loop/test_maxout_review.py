@@ -1,6 +1,6 @@
 import unittest
 
-from maxout_review import analyze, production_readiness
+from maxout_review import analyze, last_larva, production_readiness
 
 
 def host(*overrides):
@@ -25,6 +25,67 @@ def host(*overrides):
         frame | update | {"tick": 4 * index} for index, update in enumerate(overrides)
     ]
     return {"checkpoints": frames, "end_tick": frames[-1]["tick"], "stats": {}}
+
+
+class LastLarvaTest(unittest.TestCase):
+    def setUp(self):
+        # Lead 8 loops. Delivery at 20 if we use the last Larva at 12,
+        # or 28 if we have to wait for the next one at 20.
+        room = {"cap": 23}
+        self.game = host(
+            {},
+            {},
+            room,
+            room | {"larva": 1, "minerals": 100, "pending_supply": True},
+            room,
+            room | {"larva": 1, "used": 23},
+            room,
+            room,
+            room,
+        )
+        self.game.update(
+            race="Zerg",
+            purchases=[
+                {"tick": 0, "ability": 1344, "result": 1},
+                {"tick": 12, "ability": 1351, "result": 1},
+            ],
+        )
+        self.frames = self.game["checkpoints"]
+
+    def test_delivery_on_first_capped_tick_counts_even_with_pending_supply(self):
+        result = last_larva(self.game)
+        self.assertEqual((result["lead"], result["checked"]), (8, 1))
+        (window,) = result["windows"]
+        self.assertEqual((window["tick"], window["unit"]), (12, "Roach"))
+        self.assertEqual((window["next_larva"], window["cap_tick"]), (20, 20))
+        self.assertTrue(window["pending_supply"])
+        self.assertFalse(window["staffed"])
+
+    def test_late_order_and_equal_alternative_do_not_count(self):
+        self.frames[5]["used"] = 12
+        for index in (4, 7, 8):
+            with self.subTest(index=index):
+                self.frames[index]["used"] = 23
+                self.assertEqual(last_larva(self.game)["windows"], [])
+                self.frames[index]["used"] = 12
+
+    def test_checks_affordability_single_larva_and_receipts(self):
+        for change in ({"minerals": 99}, {"larva": 2}, {"larva": 0}):
+            self.frames[3].update(larva=1, minerals=100)
+            self.frames[3].update(change)
+            self.assertEqual(last_larva(self.game)["checked"], 0)
+        self.frames[3]["larva"] = 1
+        self.game["purchases"][1]["result"] = 44
+        self.assertEqual(last_larva(self.game)["checked"], 0)
+
+    def test_incomplete_followup_and_ambiguous_first_delivery(self):
+        self.frames[5]["larva"] = 0
+        self.frames[7]["larva"] = 1
+        self.assertEqual(last_larva(self.game)["checked"], 0)
+        self.game["purchases"].append({"tick": 4, "ability": 1152, "result": 1})
+        self.assertIsNone(last_larva(self.game))
+        self.game["purchases"] = []
+        self.assertIsNone(last_larva(self.game))
 
 
 class MaxoutReviewTest(unittest.TestCase):

@@ -185,6 +185,21 @@ An army slot and worker slot available together count once. Check the
 ledger before attributing a lost order to supply. Both periods count
 in full for the zero-block check.
 
+For Zerg, open **Last Larva before a supply block**. The report uses
+the first Overlord's accepted order and the observed capacity increase
+to measure delivery time. An overlapping Hatchery or second Overlord
+order makes that estimate unavailable. The check skips orders before
+the first increase, orders without 100 minerals and traces that end
+before delivery from the next observed Larva. It includes pending
+supply. A pending Overlord may arrive after a different unit needs room.
+
+Inspect `last_larva.windows` in the matrix JSON. Each row identifies
+the accepted unit order, whether staffing was complete, rush status,
+pending supply and the loop of the later block. Replay the first choice
+on both builds. Check the displaced unit's next start, arrival and first
+fight. Swapping a Drone for an Overlord changes both supply and income.
+Measure the outcome in a paired drill before counting any time saved.
+
 Compare time to 60, 100, 160 and 200 **used** supply alongside first army,
 expansions, rush launch, worker count and order errors. SC2 includes units
 in production. A 200 cap with less used supply is a separate milestone.

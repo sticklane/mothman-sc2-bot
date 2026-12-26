@@ -6,6 +6,7 @@ but has no subsequent interval to count. Waiting metrics describe exposure.
 They cannot determine affordability, policy intent, or preventability.
 """
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from itertools import pairwise
 
@@ -89,6 +90,64 @@ def _checkpoints(host):
 
 def _at_cap(frame):
     return frame["used"] >= frame["cap"] and frame["cap"] < 200
+
+
+def last_larva(host):
+    """Find orders where waiting for another Larva would miss a later cap.
+
+    Use the first Overlord's observed lead on this trace. Hold subsequent
+    production fixed and compare the two delivery times. This is a replay
+    diagnostic. Changing the order would also change demand and income.
+    """
+    if host["race"] != "Zerg" or not host.get("purchases"):
+        return None
+    frames = _checkpoints(host)
+    rise = next((f["tick"] for f in frames if f["cap"] > frames[0]["cap"]), None)
+    if rise is None:
+        return None
+    orders = [o for o in host["purchases"] if o["result"] == 1]
+    # Decline to infer a lead when a Hatchery or a second Overlord could
+    # have supplied the first increase.
+    opening = [o for o in orders if o["tick"] < rise and o["ability"] in (1152, 1344)]
+    if len(opening) != 1 or opening[0]["ability"] != 1344:
+        return None
+    lead = rise - opening[0]["tick"]
+    arrivals = [f["tick"] for f in frames if f["larva"] > 0]
+    caps = [
+        f["tick"]
+        for prev, f in pairwise(frames[:-1])
+        if f["tick"] >= rise and _at_cap(f) and not _at_cap(prev)
+    ]
+    units = {1342: "Drone", 1343: "Zerglings", 1351: "Roach"}
+    windows = []
+    checked = 0
+    for order in orders:
+        tick = order["tick"]
+        if tick < rise or order["ability"] not in units:
+            continue
+        frame = frames[tick // STEP]
+        if frame["larva"] != 1 or frame["minerals"] < 100 or frame["cap"] >= 200:
+            continue
+        slot = bisect_right(arrivals, tick)
+        if slot == len(arrivals) or arrivals[slot] + lead > host["end_tick"]:
+            continue
+        checked += 1
+        index = bisect_left(caps, tick + lead)
+        if index == len(caps) or caps[index] >= arrivals[slot] + lead:
+            continue
+        windows.append(
+            {
+                "tick": tick,
+                "unit": units[order["ability"]],
+                "minerals": frame["minerals"],
+                "pending_supply": frame["pending_supply"],
+                "rush_active": frame["rush_active"],
+                "staffed": frame["workers_committed"] >= frame["workers_wanted"],
+                "next_larva": arrivals[slot],
+                "cap_tick": caps[index],
+            }
+        )
+    return {"lead": lead, "checked": checked, "windows": windows}
 
 
 def production_readiness(host):

@@ -9,7 +9,7 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout_books import compare
-from maxout_review import CAP_PHASES, analyze, production_readiness
+from maxout_review import CAP_PHASES, analyze, last_larva, production_readiness
 from native_opening import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -72,6 +72,7 @@ def summarize(report):
         "rush_exit": rush.get("exit"),
         "reference": compare(host, cell["opponent"]),
         "production_readiness": production_readiness(host),
+        "last_larva": last_larva(host),
         **review,
     }
 
@@ -338,6 +339,35 @@ def markdown(rows):
             f"| [{row['id']}]({row['id']}.json) | {desc} | {idle_time} | {elapsed(row['one_slot_army_wait']['total_loops'])} | "
             f"{elapsed(ready['cap_ready_loops'])} | {larva} | {exit_kind} | {ref} |"
         )
+    zerg = [r for r in rows if r["race"] == "Zerg"]
+    if zerg:
+        lines += [
+            "",
+            "## Last Larva before a supply block",
+            "",
+            (
+                "After the first supply increase, we check Drone, Zergling and Roach orders that spend the last Larva with at least 100 minerals available. "
+                "A window means an Overlord ordered then could arrive by a later block, and waiting for the next observed Larva would miss it. "
+                "This estimate holds production fixed and uses the first Overlord's delivery time. Times are game loops. Missing evidence is shown as n/a."
+            ),
+            "",
+            "| Case | Checked | Windows | First choice | Next Larva | Block starts |",
+            "|---|---:|---:|---|---:|---:|",
+        ]
+        for row in zerg:
+            label = f"[{row['id']}]({row['id']}.json)"
+            result = row.get("last_larva")
+            if result is None:
+                lines.append(f"| {label} | n/a | n/a | - | - | - |")
+                continue
+            windows = result["windows"]
+            detail = "- | - | -"
+            if windows:
+                first = windows[0]
+                detail = f"{first['unit']} at {first['tick']} | {first['next_larva']} | {first['cap_tick']}"
+            lines.append(
+                f"| {label} | {result['checked']} | {len(windows)} | {detail} |"
+            )
     lines.extend(["", "## Order errors", ""])
     errors = [
         f"* [{r['id']}]({r['id']}.json) recorded {count} {kind}{'s' if count != 1 else ''} for {key}."

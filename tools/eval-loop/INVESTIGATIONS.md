@@ -195,10 +195,23 @@ decisions. Historical Racket experiments are outside the active queue.
    The fights went worse without showing a direct cause. See
    `delivery-2027/trials.md` and `delivery-2027/depots.md`.
 
-   **Next check.** Follow funded Zerg bursts through the next Larva
-   arrival, worker and army receipts, and first exchange. Test whether
-   timing production around the next injection can convert fewer blocks
-   into earlier usable units. Count worker losses and consumed Drones.
+   **Zerg bursts.** Reject adding every imminent Inject to a full
+   production cycle when spending the last Larva. On identical
+   observations in 12 runs, the forecast changed 107 of 389 funded
+   Roach decisions after staffing. It caught 20 of 35 windows where
+   ordering an Overlord then could beat a later cap and waiting until
+   the next Larva would miss it. Several caps can occur close together.
+   The comparison holds demand and income fixed. In six active prefixes
+   first contact ended the test before this choice. See
+   `cadence-2347/shadow/windows.txt` and the last Larva section of
+   the [drill report](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply).
+
+   **Next check.** Track the arrival of each pending Overlord against
+   each funded start. In ZR-v-T the last Larva bought a Roach at 8572.
+   A replacement appeared at 8732. Measured delivery took 404 loops
+   and the cap started at 8976. Check that moving the purchase preserves
+   the next Roach's arrival and the first exchange. Count worker losses
+   and consumed Drones.
    In four standard Protoss starts the second Pylon already supplied
    power. The Core spent the last 150 minerals. Check the second fighter
    against the tech delay under direct pressure before changing supply
