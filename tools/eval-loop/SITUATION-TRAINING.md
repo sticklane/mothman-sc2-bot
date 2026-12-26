@@ -432,6 +432,14 @@ the candidate paid later. An absent order at the shared cutoff gives
 no delay estimate. If neither side bought a base, the window is null.
 Check `policy_evidence` before attributing a difference to the policy.
 
+When continuing through contact, read `sighting_window` at the earlier
+first sighting and ten game seconds later. Both sides use the same tick.
+Compare visible enemies, completed army count, workers and supply. A
+missing checkpoint gives a null comparison. This measures production
+at first sight, which can be a scout. Check the replay for actual combat.
+Compare the first 199 and 200 milestones in `outcomes` → `supply_ticks`.
+Reaching both in one purchase gives the same tick for each.
+
 The opening sets the first provider at 14 for standard Terran and
 Protoss and 13 for standard Zerg. Rush and Pool orders use their own
 triggers. A worker can move ahead while funding catches up. Movement

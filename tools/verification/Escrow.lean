@@ -160,4 +160,50 @@ theorem fund_round (cash supply workers defender base income : Nat) :
   simp [floor, holdFrom]
   omega
 
+-- A busy hall gives the worker a later deadline. Only receipts through
+-- that deadline can reduce the cash hold. Supply still needs cash now.
+theorem supply_before_worker (bank supply worker forecast actual : Nat)
+    (paid : supply + floor [⟨worker, forecast⟩] ≤ bank)
+    (received : forecast ≤ actual) :
+    supply ≤ bank ∧ worker ≤ bank - supply + actual := by
+  simp [floor, holdFrom] at paid
+  omega
+
+-- Each prefix step observes a new receipt before accepting a discretionary
+-- spend. Unspent cash carries forward and the same hold applies at each step.
+inductive DiscretionaryPrefix (hold : Nat) : Nat → List (Nat × Nat) → Nat → Prop where
+  | done (bank : Nat) : DiscretionaryPrefix hold bank [] bank
+  | spend {bank receipt cost closing : Nat} {later : List (Nat × Nat)}
+      (admitted : cost ≤ bank + receipt - hold)
+      (rest : DiscretionaryPrefix hold (bank + receipt - cost) later closing) :
+      DiscretionaryPrefix hold bank ((receipt, cost) :: later) closing
+
+theorem DiscretionaryPrefix.preserves_hold {hold opening closing : Nat}
+    {steps : List (Nat × Nat)} (history : DiscretionaryPrefix hold opening steps closing)
+    (funded : hold ≤ opening) : hold ≤ closing := by
+  induction history with
+  | done => exact funded
+  | spend admitted _ ih => exact ih (by omega)
+
+-- Reserve one designated urgent bill in cash alongside the target schedule.
+-- Forecast and actual income are cumulative from after the prefix, so neither
+-- can include a receipt already credited by a prefix step.
+theorem urgent_after_discretionary_prefix (urgent margin opening closing : Nat)
+    (forecast actual : List Commitment) (steps : List (Nat × Nat))
+    (history : DiscretionaryPrefix (urgent + floor forecast + margin) opening steps closing)
+    (funded : urgent + floor forecast + margin ≤ opening)
+    (bounded : IncomeWithin margin forecast actual) :
+    urgent ≤ closing ∧ MeetsDeadlines (closing - urgent) 0 actual := by
+  exact optional_purchase_with_margin closing urgent margin forecast actual bounded
+    (history.preserves_hold funded)
+
+-- A supply purchase spends the opening surplus. An observed receipt then
+-- pays for a newly enabled train without using cash held for either bill.
+example : 150 ≤ 450 ∧ MeetsDeadlines (450 - 150) 0 [⟨400, 100⟩] := by
+  apply urgent_after_discretionary_prefix 150 10 550 450 [⟨400, 110⟩]
+    [⟨400, 100⟩] [(0, 100), (50, 50)]
+  · exact .spend (by decide) (.spend (by decide) (.done 450))
+  · decide
+  · simp [IncomeWithin]
+
 end Escrow

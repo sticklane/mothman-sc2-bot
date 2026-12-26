@@ -296,6 +296,51 @@ fn fast_parallel_queues_save_for_supply_after_the_wave() {
 }
 
 #[test]
+fn worker_escrow_counts_only_income_before_the_paid_slot_reopens() {
+    use super::super::natural::Action;
+    let (mut world, mut data) = opening();
+    world.food_used = 42;
+    world.food_cap = 47;
+    // A single attack order costs as much as a provider and takes
+    // more than one construction window. Three lines can fill the cap.
+    let army = data.units.get_mut(&48).unwrap();
+    army.build_loops = 608.;
+    army.mineral_cost = 100;
+    army.food_required = 2.;
+    for tag in 2..=4 {
+        world.allies.insert(tag, unit(tag, 21, 1.));
+    }
+    world.allies.insert(5, unit(5, 20, 1.));
+    world.allies.insert(6, unit(6, 48, 1.));
+    let hall = world.allies.get_mut(&1).unwrap();
+    hall.assigned_harvesters = 14;
+    hall.orders.push(Order {
+        ability: 524,
+        ..Default::default()
+    });
+    hall.order_progress = 0.5;
+    let goal = |world: &World, cash, action| {
+        let mut frame = observed(world, &data);
+        frame.workers_wanted = 18;
+        frame.supply_goal(world, &data, bank(cash, 10), 4, action)
+    };
+    assert_eq!(goal(&world, 100, Action::Wait), 1);
+    assert_eq!(goal(&world, 99, Action::Wait), 0);
+    assert_eq!(goal(&world, 100, Action::Save), 0);
+    assert_eq!(goal(&world, 100, Action::Build), 0);
+    world.allies.get_mut(&5).unwrap().progress = 0.9;
+    assert_eq!(goal(&world, 100, Action::Wait), 0);
+    world.allies.get_mut(&5).unwrap().progress = 1.;
+    // 64 loops of estimated income covers 38 minerals of the next 50.
+    world.allies.get_mut(&1).unwrap().order_progress = 0.75;
+    assert_eq!(goal(&world, 111, Action::Wait), 0);
+    assert_eq!(goal(&world, 112, Action::Wait), 1);
+    world.allies.get_mut(&1).unwrap().orders.clear();
+    assert_eq!(goal(&world, 112, Action::Wait), 0);
+    assert_eq!(goal(&world, 150, Action::Wait), 1);
+}
+
+#[test]
 fn a_staffed_main_can_fund_supply_during_expansion() {
     use super::super::natural::Action;
     let (mut world, mut data) = opening();

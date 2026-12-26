@@ -209,7 +209,7 @@ def outcome(host):
         "tempo": production_tempo(host),
         "supply_ticks": {
             str(n): next((f["tick"] for f in frames if f["used"] >= n), None)
-            for n in (60, 100, 160, 180, 200)
+            for n in (60, 100, 160, 180, 199, 200)
         },
         "minutes": {
             str(f["tick"] // LOOPS_PER_MINUTE): {
@@ -228,6 +228,35 @@ def outcome(host):
             "gas": collected(samples, 6),
         }
     return result
+
+
+def sighting_window(left, right):
+    """Compare production at the same ticks, even when the scout arrives earlier on one side."""
+    sides = {"baseline": left, "candidate": right}
+    first = min(
+        (t for h in sides.values() if (t := h["stats"].get("first_contact")) is not None),
+        default=None,
+    )
+    if first is None:
+        return None
+
+    def snapshot(tick):
+        result = {"tick": tick}
+        for name, host in sides.items():
+            frames = host["checkpoints"]
+            index = tick // STEP
+            if index >= len(frames) or frames[index]["tick"] != tick:
+                return None
+            frame = frames[index]
+            result[name] = {k: frame.get(k) for k in ("enemy", "army", "workers", "used", "cap")}
+        return result
+
+    # A contact-stop run ends before the sighting checkpoint. Never use
+    # the previous tick or count a missing observation as an empty army.
+    now = snapshot(first)
+    if now is None:
+        return None
+    return {"first": now, "ten_seconds_later": snapshot(first + LOOPS_PER_MINUTE // 6)}
 
 
 def compare(left, right, *, matching_start):
@@ -311,6 +340,7 @@ def compare(left, right, *, matching_start):
     return {
         "cutoff": cutoff,
         "cutoff_reason": "first_contact" if contact else "shorter_finish",
+        "sighting_window": sighting_window(left, right),
         "first_contacts": {
             "baseline": left["stats"].get("first_contact"),
             "candidate": right["stats"].get("first_contact"),

@@ -201,22 +201,22 @@ fn first_gas_status(
     }
 }
 
-// Count one future purchase only when the current train order will finish
-// before the provider. A consumed producer or a longer queue has no such slot.
-fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horizon: f32) -> bool {
-    let Some(unit) = world.allies.get(&tag.0) else {
-        return false;
-    };
-    let Some(product) = data.units.get(&kind) else {
-        return false;
-    };
-    matches!(unit.orders.as_slice(), [o] if o.ability == product.ability)
-        && data.units.get(&unit.kind).is_some_and(|ty| ty.structure)
+// A consumed producer or a longer queue has no predictable next slot.
+fn release_in(world: &World, data: &UnitData, tag: ProducerTag, kind: u32) -> Option<f32> {
+    let unit = world.allies.get(&tag.0)?;
+    let product = data.units.get(&kind)?;
+    (matches!(unit.orders.as_slice(), [o] if o.ability == product.ability)
+        && data.units.get(&unit.kind)?.structure
         && !unit.flying
         && unit.progress >= 1.
         && (0.0..=1.0).contains(&unit.order_progress)
         && product.build_loops > 0.
-        && (1. - unit.order_progress) * product.build_loops <= horizon
+        && product.build_loops.is_finite())
+    .then_some((1. - unit.order_progress) * product.build_loops)
+}
+
+fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horizon: f32) -> bool {
+    release_in(world, data, tag, kind).is_some_and(|wait| wait <= horizon)
 }
 
 // See tools/verification/Supply.lean. Replacing a basic purchase uses
@@ -924,7 +924,22 @@ impl Frame {
                 && self.support.as_ref().is_none_or(|plan| {
                     plan.committed() && plan.products().all(|p| p.open_slots().next().is_none())
                 });
-            let worker = Escrow::now(self.workers.price());
+            // With just one hall the paid worker sets the next deadline.
+            // After opening gas, an idle army line can pay for supply
+            // if mining restores the worker budget before that deadline.
+            let receipts =
+                if halls == 1 && army_budget && self.gas.as_ref().is_some_and(|g| g.completed()) {
+                    let wait = self
+                        .workers
+                        .occupied_producers()
+                        .filter_map(|tag| release_in(world, data, tag, self.race.worker_type()))
+                        .reduce(f32::min)
+                        .unwrap_or_default();
+                    (income::observe(world, self.race).minerals * f64::from(wait) / 22.4) as u32
+                } else {
+                    0
+                };
+            let worker = Escrow::default().then(self.workers.price(), receipts, 0);
             let reserve = if halls <= 1 || base.observed_pending() || overlap {
                 worker
             } else if routine && lead >= 2 * 200_u32.saturating_sub(world.food_used) {

@@ -560,6 +560,25 @@ decisions. Historical Racket experiments are outside the active queue.
    histories before inferring a point from a delayed error. See
    `bills-0836/path/report.md` and the Rust placement regression.
 
+   **Dec 26 worker deadline.** Keep the first provider scripted.
+   After gas, a single busy hall gives the next worker a deadline.
+   Only credit mining through that release against the worker hold.
+   Keep the full provider cost in cash. A blanket expansion hold
+   across supply delivery cost 14.65 seconds to 200 on average in
+   16 changed Protoss starts. Requiring zero free supply before the
+   hold still cost 21.01 seconds in 14 changed starts. Reject both.
+
+   In `hold-0922/winner`, 16 of 18 seeded Protoss rush comparisons
+   changed. Mean time capped in those 16 fell from 28.65 to 17.58
+   seconds. The next Probe started 6.45 seconds earlier. At the earlier
+   sighting six had one fewer army unit. Ten seconds later counts were
+   equal in all 18 pairs. Two of six difficulty-7 pairs changed.
+   Both remained wins. First 199 came 3.49 seconds sooner in the 16,
+   first 200 came 0.29 seconds later. Check the final one-supply gap
+   and the first real fight. Use the [paired drill](SITUATION-TRAINING.md#reproduce-the-first-changed-opening-order)
+   for both. No matched professional example of this rush in 901
+   Protoss sides. The construction model gives no unit queue timings.
+
    **Production exits.** A paid train order can stay at 100% inside
    a surrounded producer. The [paired exit drill](SITUATION-TRAINING.md#check-for-a-unit-stuck-inside-its-producer)
    isolates the last open Pylon site. In `winner/T-v-P-3481` lowering

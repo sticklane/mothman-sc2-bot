@@ -61,6 +61,29 @@ def host(end=16, contact=None):
 
 
 class PrefixTests(TestCase):
+    def test_sighting_uses_one_clock_and_requires_both_observations(self):
+        left, right = host(end=240), host(end=240)
+        self.assertIsNone(compare(left, right, matching_start=True)["sighting_window"])
+        for side, first in ((left, 12), (right, 4)):
+            side["stats"]["first_contact"] = first
+            for f in side["checkpoints"]:
+                f.update(enemy=int(f["tick"] >= first), army=int(f["tick"] >= 12))
+
+        def window():
+            return compare(left, right, matching_start=True)["sighting_window"]
+
+        first = window()["first"]
+        self.assertEqual(first["tick"], 4)
+        self.assertEqual(first["baseline"]["enemy"], 0)
+        self.assertEqual(first["baseline"]["army"], 0)
+        self.assertEqual(first["candidate"]["enemy"], 1)
+        self.assertEqual(window()["ten_seconds_later"]["tick"], 228)
+        right["checkpoints"] = right["checkpoints"][:57]
+        right["end_tick"] = 224
+        self.assertIsNone(window()["ten_seconds_later"])
+        right.update(result="Contact", checkpoints=right["checkpoints"][:1], end_tick=4)
+        self.assertIsNone(window())
+
     def test_fixed_window_keeps_first_max_and_measures_gross_income(self):
         run = dict(host(), through_contact=True, through_limit=True)
         for frame in run["checkpoints"]:
@@ -73,6 +96,7 @@ class PrefixTests(TestCase):
         run["harvest"] = {"samples": rows}
         verify(run, CASE, 789, 16, through_contact=True, through_limit=True)
         measured = outcome(run)
+        self.assertEqual(measured["supply_ticks"]["199"], 8)
         self.assertEqual(measured["supply_ticks"]["200"], 8)
         self.assertEqual(measured["end_supply"], 198)
         self.assertEqual(measured["collected"], {"minerals": 16, "gas": 16})
@@ -446,6 +470,7 @@ class PrefixTests(TestCase):
         self.assertEqual(report["cutoff"], 16)
         self.assertEqual(report["cutoff_reason"], "shorter_finish")
         self.assertEqual(report["first_contacts"], {"baseline": 8, "candidate": 8})
+        self.assertIsNone(report["sighting_window"]["first"]["baseline"]["army"])
         self.assertEqual(report["first_command_difference"]["tick"], 12)
 
     def test_income_window_stops_at_the_other_builds_finish(self):
