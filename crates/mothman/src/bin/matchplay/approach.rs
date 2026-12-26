@@ -36,6 +36,12 @@ impl Approach {
         }
     }
 
+    pub fn reclaim(&self, world: &World, supply: &mut mothman::economy::SupplyProduction) {
+        if let Some(SupplyTarget::Placement { builder, x, y }) = self.0 {
+            supply.resume_approach(world, builder, (x, y));
+        }
+    }
+
     pub fn prepare(
         &mut self,
         game: &mut LocalGame,
@@ -65,10 +71,17 @@ impl Approach {
                 }
                 return Ok((None, None));
             }
-            // Consume the approach once. A changed builder, blocked site
-            // or late arrival must fall back to the usual placement search.
+            // Replace our own move with the build as soon as funds arrive.
+            // A changed builder or blocked site returns to the normal search.
             let prepared = self.0.take();
-            if arrived && game.placements(supply.ability(), builder.0, &[(x, y)])?[0] {
+            let approaching = supply.producer_tags().any(|tag| tag == builder)
+                && world.allies[&builder.0]
+                    .orders
+                    .first()
+                    .is_some_and(|o| matches!(o.ability, 16 | 3794) && o.point == Some((x, y)));
+            if (arrived || approaching)
+                && game.placements(supply.ability(), builder.0, &[(x, y)])?[0]
+            {
                 return Ok((None, prepared));
             }
         }

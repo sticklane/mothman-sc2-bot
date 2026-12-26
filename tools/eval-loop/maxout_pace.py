@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
+from layout_drills import compare_sites
 from maxout_production import report as production_report
 from maxout_roster import category
 from maxout_targets import load_pro, load_quiet
@@ -435,6 +436,7 @@ def main():
     quiet = load_quiet(args.matrix)
     refs = load_pro(args.reference, split=args.split, jobs=args.jobs)
     publish(quiet, refs, args.output, args.split, args.lead_pct)
+    compare_sites(quiet, args.reference, args.output, args.split, args.jobs)
 
 
 if __name__ == "__main__":

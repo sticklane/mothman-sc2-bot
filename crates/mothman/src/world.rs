@@ -13,7 +13,7 @@ pub(crate) mod recall {
 
 use crate::actions::{ActionError, ActionResult};
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 const VISIBLE: i32 = 1;
@@ -106,7 +106,7 @@ pub struct Effect {
 #[derive(Debug, Clone, Default)]
 pub struct PlacementFailures {
     blocked: Vec<FailedSite>,
-    approach: Option<FailedApproach>,
+    approaches: VecDeque<FailedApproach>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +119,13 @@ struct FailedApproach {
 }
 
 const SITE_RETRY_LOOPS: u32 = 224;
+const APPROACH_HISTORY_LIMIT: usize = 64;
+// Adjacent centers can feed the same short construction approach.
+const APPROACH_RADIUS: f32 = 2.5;
+
+fn nearby_approach(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= APPROACH_RADIUS
+}
 
 #[derive(Debug, Clone)]
 struct FailedSite {
@@ -142,7 +149,7 @@ impl PlacementFailures {
     pub fn advance(&mut self, world: &World) {
         // A passing blocker can clear during the retry interval. If a grounded
         // ally still covers the rejected center, wait until it actually moves.
-        if let Some(path) = &mut self.approach {
+        for path in &mut self.approaches {
             path.repeated &= world.tick.saturating_sub(path.tick) < SITE_RETRY_LOOPS;
         }
         self.blocked.retain(|site| {
@@ -203,8 +210,8 @@ impl PlacementFailures {
         false
     }
 
-    /// A path error can be specific to one builder. Only change the ranking
-    /// after a second builder fails a retry dispatched during the same wait.
+    /// A single route refusal can be specific to its builder. An independent
+    /// retry dispatched soon after that refusal can implicate the local approach.
     pub fn failed_approach(
         &mut self,
         tick: u32,
@@ -213,15 +220,18 @@ impl PlacementFailures {
         ability: u32,
         point: (f32, f32),
     ) {
-        let repeated = self.approach.as_ref().is_some_and(|last| {
+        let repeated = self.approaches.iter().any(|last| {
             last.ability == ability
-                && last.point == point
+                && nearby_approach(last.point, point)
                 && last.builder != builder
                 && sent
                     .checked_sub(last.tick)
                     .is_some_and(|age| age < SITE_RETRY_LOOPS)
         });
-        self.approach = Some(FailedApproach {
+        if self.approaches.len() == APPROACH_HISTORY_LIMIT {
+            self.approaches.pop_front();
+        }
+        self.approaches.push_back(FailedApproach {
             tick,
             builder,
             ability,
@@ -238,12 +248,21 @@ impl PlacementFailures {
                 .any(|s| s.ability == ability && s.point == *p)
         });
         // Keep the original pad available if no alternative is legal.
-        if let Some(path) = &self.approach
-            && path.repeated
-            && path.ability == ability
+        if self
+            .approaches
+            .iter()
+            .any(|path| path.repeated && path.ability == ability)
         {
-            sites.sort_by_key(|&p| p == path.point);
+            sites.sort_by_cached_key(|&p| self.approach_deferred(ability, p));
         }
+    }
+
+    /// Rank a recently failed approach after alternatives. Keep placement
+    /// legality separate so callers can still use it if alternatives fail.
+    pub fn approach_deferred(&self, ability: u32, point: (f32, f32)) -> bool {
+        self.approaches.iter().any(|path| {
+            path.repeated && path.ability == ability && nearby_approach(path.point, point)
+        })
     }
 
     /// A refusal at arrival can contradict a fresh placement query. Only in
@@ -406,8 +425,18 @@ impl PlayerScore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Wall {
+    pub supply: Vec<(f32, f32)>,
+    pub production: Vec<(f32, f32)>,
+    pub gap: Option<(f32, f32)>,
+    /// Walkable tile centers when the door is open.
+    pub passage: Vec<(f32, f32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct World {
+    pub wall: Option<Wall>,
     pub tick: u32,
     pub minerals: u32,
     pub vespene: u32,
@@ -1056,6 +1085,35 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(ordered(&f, 319), [pad, other]);
+    }
+
+    #[test]
+    fn nearby_failed_approaches_survive_interleaved_errors() {
+        let first = (10., 10.);
+        let neighbor = (12., 11.);
+        let alternate = (16., 10.);
+        let other_ability = 881;
+        let ability = 319;
+        let mut failures = PlacementFailures::default();
+        failures.failed_approach(156, 0, 1, ability, first);
+        failures.failed_approach(180, 160, 3, other_ability, neighbor);
+        failures.advance(&World {
+            tick: 400,
+            ..Default::default()
+        });
+        failures.failed_approach(400, 156, 2, ability, neighbor);
+        assert!(failures.approach_deferred(ability, first));
+        assert!(failures.approach_deferred(ability, neighbor));
+        assert!(!failures.approach_deferred(other_ability, neighbor));
+        assert!(!failures.approach_deferred(ability, alternate));
+        let mut candidates = vec![first, neighbor, alternate];
+        failures.exclude(ability, &mut candidates);
+        assert_eq!(candidates, [alternate, first, neighbor]);
+        failures.advance(&World {
+            tick: 400 + SITE_RETRY_LOOPS,
+            ..Default::default()
+        });
+        assert!(!failures.approach_deferred(ability, first));
     }
 
     #[test]

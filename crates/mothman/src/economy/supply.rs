@@ -121,6 +121,38 @@ impl SupplyProduction {
         })
     }
 
+    // Only the accepted approach may reclaim its own worker while walking.
+    // A replacement order or even one queued task releases the claim.
+    pub fn resume_approach(&mut self, world: &World, builder: ProducerTag, point: (f32, f32)) {
+        if self.race == WorkerRace::Zerg || self.ordered {
+            return;
+        }
+        let Some(u) = world.allies.get(&builder.0) else {
+            return;
+        };
+        if u.kind == self.race.worker_type()
+            && u.health > 0.
+            && u.progress >= 1.
+            && !u.hallucination
+            && !u.flying
+            && !world.dead_units.contains(&u.tag)
+            && let [order] = u.orders.as_slice()
+            && matches!(order.ability, 16 | 3794)
+            && order.point == Some(point)
+            && let Err(at) = self
+                .producers
+                .binary_search_by_key(&builder.0, |s| s.producer.0)
+        {
+            self.producers.insert(
+                at,
+                ProductionSlot {
+                    producer: builder,
+                    index: 0,
+                },
+            );
+        }
+    }
+
     pub fn ability(&self) -> u32 {
         self.ability
     }
@@ -306,5 +338,53 @@ impl SupplyPhase {
             (Self::Started, SupplyEvent::CapacityGrew) => Self::Finished,
             _ => self,
         }
+    }
+}
+
+#[cfg(test)]
+mod approach_tests {
+    use super::*;
+    use crate::world::Order;
+
+    #[test]
+    fn reclaim_only_the_specific_workers_single_march() {
+        let mut world = World::default();
+        let builder = ProducerTag(7);
+        let target = (8., 11.);
+        let movement = Order {
+            ability: 16,
+            point: Some(target),
+            ..Default::default()
+        };
+        world.allies.insert(
+            7,
+            Unit {
+                kind: 45,
+                tag: 7,
+                health: 45.,
+                progress: 1.,
+                orders: vec![movement.clone()],
+                ..Default::default()
+            },
+        );
+        let mut supply = SupplyProduction {
+            race: WorkerRace::Terran,
+            kind: 19,
+            ability: 319,
+            capacity: 8,
+            price: Default::default(),
+            producers: vec![],
+            started: 0,
+            ordered: false,
+        };
+        supply.resume_approach(&world, builder, (8., 12.));
+        assert_eq!(supply.open_slots().count(), 0);
+        world.allies.get_mut(&7).unwrap().orders.push(movement);
+        supply.resume_approach(&world, builder, target);
+        assert_eq!(supply.open_slots().count(), 0);
+        world.allies.get_mut(&7).unwrap().orders.pop();
+        supply.resume_approach(&world, builder, target);
+        supply.resume_approach(&world, builder, target);
+        assert_eq!(supply.producer_tags().collect::<Vec<_>>(), [builder]);
     }
 }

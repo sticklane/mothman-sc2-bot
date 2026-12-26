@@ -1,4 +1,107 @@
-# Rehearse opening choices from pro replays
+# Building placement and wall control
+
+Start with the race in the replay, including Random starts. Pick an
+opposing race and both openings. Inspect the first site that differs,
+then check whether the difference affected passage, income or defense.
+An average distance from a town hall is a diagnostic, never a build target.
+
+## Review replays
+
+The production review service runs the layout comparison after it updates
+the replay index. The HTML report works offline. Run from the repository
+root with the same replay decoder environment as production review.
+
+```sh
+arena="$HOME/sc2-local-arena"
+python3 -B tools/eval-loop/layout_review.py
+google-chrome "$arena/replay-review-867078a6/situations/layouts.html"
+```
+
+The default view includes external standard and rush games since the first
+recorded rush account game. This is a time window across releases. Use
+the filters for individual accounts, wins, losses, openings, maps and
+later starts. A game link opens the surrounding replay interval.
+
+Each site uses up to eight distinct training games with the same matchup,
+building type, occurrence, game phase and half of the map. Both openings,
+map, patch and season determine order of preference. At least three games
+are needed to score a site. Check the opening and map counts before
+generalizing. A building by the future natural can be far from the only
+standing hall. A chain of touching buildings can still leave a bypass.
+
+The wall table pools full games. A Depot transition is an observed type
+change. The same Depot can switch many times. Guard and contact rates use
+simultaneous tracker samples. Missing positions hide some guards. Only
+the engine drills can confirm an order and a crossing by the same unit.
+See `layouts.json` for site coordinates, peer identities, samples and
+coverage errors. Cache entries are replaced when the extractor changes.
+
+## Compare quiet openings
+
+Use the same frozen split as the roster comparison. Placement considers
+both sides of each replay, including other production sequences. The
+roster comparison keeps its exact opening requirement. The command writes `layouts.md` and `layouts.json` alongside the usual pace report.
+
+```sh
+python3 -B tools/eval-loop/maxout_pace.py "$matrix" "$reference" "$output" --split validation
+```
+
+Here `matrix` is the named drill matrix JSON, `reference` is the pro
+reference JSON and `output` is a fresh directory outside the checkout.
+Keep the pro split fixed across variants. Quiet games exercise geometry
+and build execution. Use a live opponent to evaluate closure under pressure.
+
+## Exercise a packaged bot
+
+List cases with `python3 -B tools/eval-loop/wall_engine.py`. Use an immutable
+harness snapshot, a staged roster under `$roster/bots` and a new output
+directory per trial. Capture the starting position and pin it on repeats.
+
+```sh
+python3 -B tools/eval-loop/wall_engine.py --repo "$snapshot" \
+  --arena "$roster" --maps "$arena/maps" --case depot-cycle --bot Mothman-T \
+  --seed 789 --expected-spawn 142.5 33.5 --out "$run/depot-south"
+```
+
+Use `protoss-door` with Mothman-P for the Zealot door. Also run
+`depot-unblock`, `incomplete-wall` and `expansion-block`. Inspect the
+captured orders, replay and `non_combat_metrics` in `arena.json`.
+Require observed closure, no breach, release by the same actor and allied
+combat units leaving after release. A surviving blocker or a successful
+game result alone does not prove a deliberate denial. Record the army's
+objective before diagnosing a jam. Rush accounts can be waiting for a
+different wave size or unit type than the fixture provides.
+
+## Isolate the geometry in SC2
+
+Use a fresh path for each output. These controls issue scripted orders.
+They measure physical passage, placement and unit birth independently of
+the bot's decisions.
+
+```sh
+for race in Terran Protoss
+do
+  python3 -B tools/eval-loop/wall_passage_drill.py --sc2 "$arena/sc2-host" \
+    --race "$race" --out "$run/passage-$race"
+done
+python3 -B tools/eval-loop/wall_passage_drill.py --sc2 "$arena/sc2-host" \
+  --race Protoss --north --out "$run/pylon-approach"
+python3 -B tools/eval-loop/expansion_clear_drill.py --sc2 "$arena/sc2-host" --out "$run/pad"
+python3 -B tools/eval-loop/production_exit_drill.py --sc2 "$arena/sc2-host" --out "$run/birth"
+```
+
+The north test recreates a stalled Stalker. The original Pylon blocks
+access from inside even after the Zealot leaves. Moving the Pylon by
+one tile must restore paths to both the door and the objective while
+keeping the Gateways, Core and Battery powered. Confirm the Stalker
+crosses only after release. This test isolates a particular base layout.
+The planner reserves walkable cells along the open route within one
+production footprint of a planned wall. In a squad drill also check
+whether the first shooter stops at the mouth. Compare its movement and
+weapon cooldown, follower crossings and total damage to the target. A
+single unit crossing does not establish that an army can pass.
+
+## Rehearse opening choices from pro replays
 
 Run from the repository root with an existing replay archive and decision index.
 

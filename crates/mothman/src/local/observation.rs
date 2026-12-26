@@ -30,6 +30,7 @@ pub fn digest(world: &World) -> String {
         dead_units,
         action_errors,
         placement_failures: _, // Derived from past receipts, outside this SC2 observation.
+        wall: _,               // Derived from the initial terrain.
         score,
         visibility_map,
         upgrades,

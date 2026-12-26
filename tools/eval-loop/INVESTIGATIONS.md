@@ -24,6 +24,17 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, placement and passage.** See [wall drills](WALL-DRILLS.md)
+   and `foundation-1732/report.md`. Keep the Rust candidate local. Against
+   the same pro targets on both maps and both profiles, army composition
+   matches by seven minutes fell from 22 to 21 of 58. No quiet start
+   avoided every supply block. All 36 quiet starts have placement grades.
+   Moving a Pylon restored north door access. Making room while reloading
+   took exits from two to four and net target damage from 378 to 705 in
+   that layout. The original Pylon still blocks the approach. The next
+   question is whether the build plan can preserve access without delaying
+   production. Start with the first missed cycle in standard Terran.
+
    **Dec 26, army composition after the opening.** See
    `forecast-1645/report.md` and the [training instructions](SITUATION-TRAINING.md#teach-a-named-opening-what-to-produce-next).
    Retain the learned follow-up in the named drills only. Across both maps,

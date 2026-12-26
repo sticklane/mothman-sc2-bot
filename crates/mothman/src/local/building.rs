@@ -25,6 +25,7 @@ pub struct ExpansionSearch {
     pub reachable: usize,
     pub alternate: Option<u64>,
     pub blocked_home: Option<(f32, f32)>,
+    pub refused_pad: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -238,6 +239,18 @@ impl FirstBuilding {
         let Some(hall) = home_hall(world) else {
             return Ok(None);
         };
+        // Keep the first Pool at home. At a staffed expansion, ask the
+        // engine for legal tech footprints before ranking the open flanks.
+        if super::creep_layout::supports(building.kind())
+            && !exposed_home(world, data)
+            && let Some(outer) = completed_halls(world)
+                .filter(|u| u.tag != hall.tag && u.assigned_harvesters > 0)
+                .min_by_key(|u| u.tag)
+            && let Some(site) =
+                self.find_from(game, world, data, building, outer, compare_routes)?
+        {
+            return Ok(Some(site));
+        }
         self.find_from(game, world, data, building, hall, compare_routes)
     }
 
@@ -282,7 +295,11 @@ impl FirstBuilding {
             }
             groups
         } else {
-            vec![home_sites(hall, world, data)]
+            let mut sites = home_sites(hall, world, data);
+            if let Some(wall) = &world.wall {
+                wall.prefer(world, building.kind(), &mut sites);
+            }
+            vec![sites]
         };
         if !expansion {
             world
@@ -319,6 +336,14 @@ impl FirstBuilding {
             building.needs_addon_space(),
             &mut self.placements_checked,
         )?;
+        if let Some(search) = &mut self.search
+            && search.tick == world.tick
+            && expansion
+            && let Some(group) = site_groups.first()
+            && !answers[..group.len()].iter().any(|&ok| ok)
+        {
+            search.refused_pad = group.first().copied();
+        }
         if expansion {
             world.placement_failures.filter_placements(
                 building.ability(),
@@ -367,8 +392,28 @@ impl FirstBuilding {
             }
             if expansion {
                 shortest_reachable(&legal, &paths)
+            } else if super::creep_layout::supports(building.kind())
+                && home_hall(world).is_some_and(|main| main.tag != hall.tag)
+            {
+                super::creep_layout::rank(world, building.kind(), hall, &legal, &paths)
             } else {
-                home_route(hall, &legal, &paths)
+                let fresh = legal.partition_point(|&site| {
+                    !world
+                        .placement_failures
+                        .approach_deferred(building.ability(), site)
+                });
+                let preferred = legal[..fresh].iter().zip(&paths).find(|(site, length)| {
+                    **length > 0.
+                        && length.is_finite()
+                        && world
+                            .wall
+                            .as_ref()
+                            .is_some_and(|w| w.production.contains(site))
+                });
+                preferred
+                    .map(|(&p, _)| p)
+                    .or_else(|| home_route(hall, &legal[..fresh], &paths[..fresh]))
+                    .or_else(|| home_route(hall, &legal[fresh..], &paths[fresh..]))
             }
         };
         let Some((x, y)) = site else {
@@ -1051,6 +1096,7 @@ pub(super) fn home_grid(
             let y = cy + dy as f32;
             let d = (x - hall.x).hypot(y - hall.y);
             if ((3.5 + half)..=HOME_RADIUS as f32).contains(&d)
+                && world.wall.as_ref().is_none_or(|w| w.clear((x, y), half))
                 && clear_of_pads((x, y), half, &pads)
                 && exits.iter().all(|options| {
                     options
@@ -1074,7 +1120,11 @@ fn home_sites(hall: &Unit, world: &World, data: &UnitData) -> Vec<(f32, f32)> {
 // Home sites are ordered by radius, and the legal subset preserves that order.
 // Keep the compact opening when possible, then use any reachable outer site.
 fn home_route(hall: &Unit, legal: &[(f32, f32)], paths: &[f32]) -> Option<(f32, f32)> {
-    let inner = legal.partition_point(|&(x, y)| (x - hall.x).hypot(y - hall.y) <= 9.);
+    // A wall slot may precede the ordinary rings. Its route was already tried.
+    let inner = legal
+        .iter()
+        .rposition(|&(x, y)| (x - hall.x).hypot(y - hall.y) <= 9.)
+        .map_or(0, |i| i + 1);
     shortest_reachable(&legal[..inner], &paths[..inner])
         .or_else(|| shortest_reachable(&legal[inner..], &paths[inner..]))
 }

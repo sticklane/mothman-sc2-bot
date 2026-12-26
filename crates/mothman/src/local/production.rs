@@ -179,6 +179,9 @@ impl FirstSupply {
             return Ok(None);
         };
         let mut points = home_sites(hall, world, data);
+        if let Some(wall) = &world.wall {
+            wall.prefer(world, self.provider, &mut points);
+        }
         world
             .placement_failures
             .exclude(supply.ability(), &mut points);

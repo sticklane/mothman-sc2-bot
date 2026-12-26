@@ -5,6 +5,10 @@ use super::*;
 pub(crate) struct Routes {
     attempts: BTreeMap<u64, Attempt>,
     opened: BTreeSet<u64>,
+    closed: BTreeSet<u64>,
+    depot_commands: BTreeMap<u64, (u32, u32)>,
+    guard: Option<(u64, Point)>,
+    active_guard: Option<u64>,
 }
 
 // Retry at least once every ten game seconds. Discard old evidence.
@@ -27,6 +31,11 @@ impl Routes {
     pub(crate) fn filter(&mut self, world: &World, orders: &mut Vec<Candidate>) {
         self.opened
             .retain(|tag| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
+        self.closed
+            .retain(|tag| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
+        self.depot_commands.retain(|tag, (_, sent)| {
+            world.allies.contains_key(tag) && world.tick.saturating_sub(*sent) < DEPOT_CONFIRM_LOOPS
+        });
         self.attempts.retain(|tag, state| {
             world.allies.get(tag).is_some_and(|u| {
                 world.tick.saturating_sub(state.tick) <= 2 * MAX_DELAY
@@ -68,9 +77,13 @@ impl Routes {
             match *ability {
                 LOWER => {
                     self.opened.insert(*tag);
+                    self.closed.remove(tag);
+                    self.depot_commands.insert(*tag, (LOWER, world.tick));
                 }
                 RAISE => {
                     self.opened.remove(tag);
+                    self.closed.insert(*tag);
+                    self.depot_commands.insert(*tag, (RAISE, world.tick));
                 }
                 _ => {}
             }
@@ -110,6 +123,56 @@ const DEPOT: u32 = 19;
 const LOWERED: u32 = 47;
 const LOWER: u32 = 556;
 const RAISE: u32 = 558;
+const DEPOT_CONFIRM_LOOPS: u32 = 24;
+const DEPOT_RAISE_DISTANCE: f32 = 14.;
+const DEPOT_CLEAR_DISTANCE: f32 = 15.5;
+const IMMINENT_BREACH: f32 = 5.5;
+const TRANSIT_DISTANCE: f32 = 4.2;
+const DEPOT_HALF_WIDTH: f32 = 1.;
+
+// An order taking a nearby ground unit through the footprint is evidence of
+// passage. Standing near a Depot or mining along the wall does not open it.
+fn requests_passage(unit: &Unit, point: Point) -> bool {
+    unit.orders
+        .first()
+        .and_then(|order| order.point)
+        .is_some_and(|goal| route_near_gap(unit, goal, point))
+}
+
+fn route_near_gap(unit: &Unit, goal: Point, point: Point) -> bool {
+    if distance(xy(unit), point) > TRANSIT_DISTANCE {
+        return false;
+    }
+    let path = (goal.0 - unit.x, goal.1 - unit.y);
+    let toward = (point.0 - unit.x, point.1 - unit.y);
+    let squared = path.0 * path.0 + path.1 * path.1;
+    if squared <= f32::EPSILON {
+        return false;
+    }
+    let progress = (path.0 * toward.0 + path.1 * toward.1) / squared;
+    (0. ..=1.).contains(&progress)
+        && distance(
+            (unit.x + progress * path.0, unit.y + progress * path.1),
+            point,
+        ) <= DEPOT_HALF_WIDTH + unit.radius
+}
+
+fn ground_contact(world: &World, point: Point, threatening: impl Fn(&Unit) -> bool) -> f32 {
+    world
+        .enemies
+        .values()
+        .filter(|enemy| {
+            !enemy.flying
+                && !enemy.lifted()
+                && !enemy.hallucination
+                && enemy.health > 0.
+                && !world.dead_units.contains(&enemy.tag)
+                && threatening(enemy)
+                && enemy_visible(world, enemy)
+        })
+        .map(|enemy| distance(xy(enemy), point))
+        .fold(f32::INFINITY, f32::min)
+}
 
 impl Routes {
     pub(crate) fn near_exit(&self, world: &World, producer: &Unit) -> bool {
@@ -123,54 +186,106 @@ impl Routes {
     pub(crate) fn exits(
         &self,
         world: &World,
+        data: &UnitData,
         blocked_home: Option<Point>,
         orders: &mut Vec<Candidate>,
+        trapped: impl Iterator<Item = u64> + Clone,
     ) {
         // A finished unit without space to spawn has no tag yet, so it
         // cannot trigger the movement retries below.
-        let waiting: Vec<_> = world
-            .allies
-            .values()
-            .filter(|u| {
-                matches!(u.kind, 21 | 27)
-                    && u.health > 0.
-                    && !u.flying
-                    && !u.hallucination
-                    && !world.dead_units.contains(&u.tag)
-                    && !u.orders.is_empty()
-                    && u.order_progress >= 1.
-            })
-            .collect();
+        let waiting = world.allies.values().filter(|u| {
+            matches!(u.kind, 21 | 27)
+                && live_ground(world, u)
+                && !u.orders.is_empty()
+                && u.order_progress >= 1.
+        });
         let mut lower = Vec::new();
         let mut raise = Vec::new();
         for depot in world.allies.values().filter(|u| {
-            matches!(u.kind, DEPOT | LOWERED)
-                && u.progress >= 1.
-                && u.orders.is_empty()
-                && u.health > 0.
+            matches!(u.kind, DEPOT | LOWERED) && live_ground(world, u) && u.orders.is_empty()
         }) {
-            let under_attack = world.enemies.values().any(|enemy| {
-                !enemy.flying
-                    && enemy_visible(world, enemy)
-                    && distance(xy(enemy), xy(depot)) <= HOME_RADIUS
-            });
-            if under_attack && depot.kind == LOWERED && self.opened.contains(&depot.tag) {
-                raise.push(depot.tag);
-            } else if !under_attack
-                && depot.kind == DEPOT
-                && (blocked_home.is_some_and(|home| distance(home, xy(depot)) <= HOME_RADIUS)
-                    || waiting.iter().any(|site| {
-                        distance(xy(site), xy(depot)) <= site.radius + depot.radius + 1.
+            let point = xy(depot);
+            let ability = if depot.kind == LOWERED { RAISE } else { LOWER };
+            if self
+                .depot_commands
+                .get(&depot.tag)
+                .is_some_and(|&(sent, tick)| {
+                    sent == ability && world.tick.saturating_sub(tick) < DEPOT_CONFIRM_LOOPS
+                })
+            {
+                continue;
+            }
+            let danger = ground_contact(world, point, |_| true);
+            let closing = depot.kind == LOWERED && danger <= DEPOT_RAISE_DISTANCE;
+            let opening = depot.kind == DEPOT && danger > DEPOT_CLEAR_DISTANCE;
+            if !closing && !opening {
+                continue;
+            }
+            let mobile = |u: &Unit| {
+                live_ground(world, u) && data.units.get(&u.kind).is_none_or(|kind| !kind.structure)
+            };
+            let nearby_ground = world
+                .allies
+                .values()
+                .filter(|u| u.tag != depot.tag && mobile(u));
+            let transit = || {
+                nearby_ground.clone().any(|u| requests_passage(u, point))
+                    || orders.iter().any(|order| {
+                        if !matches!(order.ability, MOVE | ATTACK | 3674 | 3794) {
+                            return false;
+                        }
+                        let goal = match order.target {
+                            Target::Point { x, y } => (x, y),
+                            Target::Unit(tag) => {
+                                let Some(target) =
+                                    world.enemies.get(&tag).or_else(|| world.allies.get(&tag))
+                                else {
+                                    return false;
+                                };
+                                xy(target)
+                            }
+                            Target::None => return false,
+                        };
+                        order.tags.iter().any(|tag| {
+                            world
+                                .allies
+                                .get(tag)
+                                .is_some_and(|u| mobile(u) && route_near_gap(u, goal, point))
+                        })
                     })
-                    || self.attempts.iter().any(|(tag, a)| {
-                        a.delay > 0
-                            && world.allies.get(tag).is_some_and(|u| {
-                                !u.flying
-                                    && u.orders.is_empty()
-                                    && distance(xy(u), xy(depot))
-                                        <= depot.radius + 2. * u.radius + 1.
-                            })
-                    }))
+            };
+            if closing {
+                let occupied = nearby_ground.clone().any(|u| {
+                    let x = ((u.x - depot.x).abs() - DEPOT_HALF_WIDTH).max(0.);
+                    let y = ((u.y - depot.y).abs() - DEPOT_HALF_WIDTH).max(0.);
+                    x.hypot(y) < u.radius.max(0.01)
+                });
+                if !occupied && (danger <= IMMINENT_BREACH || !transit()) {
+                    raise.push(depot.tag);
+                }
+                continue;
+            }
+            let near_depot = |tag: u64| {
+                world.allies.get(&tag).is_some_and(|u| {
+                    mobile(u) && distance(xy(u), point) <= depot.radius + 2. * u.radius + 1.
+                })
+            };
+            if world
+                .wall
+                .as_ref()
+                .is_some_and(|wall| wall.supply.contains(&point))
+                || self.closed.contains(&depot.tag)
+                || blocked_home.is_some_and(|home| distance(home, point) <= HOME_RADIUS)
+                || waiting
+                    .clone()
+                    .any(|site| distance(xy(site), point) <= site.radius + depot.radius + 1.)
+                || trapped.clone().any(near_depot)
+                || self.attempts.iter().any(|(&tag, a)| {
+                    a.delay > 0
+                        && world.allies.get(&tag).is_some_and(|u| u.orders.is_empty())
+                        && near_depot(tag)
+                })
+                || transit()
             {
                 lower.push(depot.tag);
             }
@@ -190,6 +305,424 @@ impl Routes {
             }
         }
     }
+}
+
+pub(crate) const WALL_GUARD: u32 = 22;
+const ZEALOT: u32 = 73;
+const MOVE: u32 = 16;
+const HOLD: u32 = 18;
+const HOLD_POSITION: u32 = 3793;
+const MOVE_MOVE: u32 = 3794;
+const GUARD_DISTANCE: f32 = 6.;
+const HOLD_DISTANCE: f32 = 0.35;
+const PASSAGE_CLEARANCE: f32 = 1.25;
+
+// Only structures with known square ground footprints are used to infer
+// the gap. The observed building centers supply the wall orientation.
+fn wall_half_width(unit: &Unit) -> Option<f32> {
+    match unit.kind {
+        60 | 66 | 1910 => Some(1.0), // Pylon, Cannon, Battery
+        62 | 133 | 63 | 64 | 65 | 67 | 68 | 69 | 70 | 71 | 72 => Some(1.5),
+        _ => None,
+    }
+}
+
+fn live_ground(world: &World, unit: &Unit) -> bool {
+    unit.progress >= 1.
+        && unit.health > 0.
+        && !unit.flying
+        && !unit.lifted()
+        && !unit.hallucination
+        && !world.dead_units.contains(&unit.tag)
+}
+
+fn find_gap(
+    world: &World,
+    home: Point,
+    guard: Point,
+    pathable: impl Fn(Point) -> bool,
+) -> Option<Point> {
+    let mut walls: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| live_ground(world, u) && distance(xy(u), home) <= HOME_RADIUS)
+        .filter_map(|u| wall_half_width(u).map(|half_width| (u, half_width)))
+        .collect();
+    walls.sort_unstable_by_key(|(u, _)| u.tag);
+    let mut closest = None;
+    for (index, &(a, aw)) in walls.iter().enumerate() {
+        for &(b, bw) in &walls[index + 1..] {
+            for rotated in [false, true] {
+                let orient = |(x, y)| if rotated { (y, x) } else { (x, y) };
+                let (ax, ay) = orient(xy(a));
+                let (bx, by) = orient(xy(b));
+                let width = (ax - bx).abs() - aw - bw;
+                let low = (ay - aw).max(by - bw);
+                let high = (ay + aw).min(by + bw);
+                let home_side = orient(home).1;
+                if (width - 1.).abs() >= 0.1
+                    || high - low < 1.
+                    || (low - 1. ..=high + 1.).contains(&home_side)
+                {
+                    continue;
+                }
+                let x = ax + (aw + width * 0.5).copysign(bx - ax);
+                let y = ((low + high) * 0.5).floor() + 0.5;
+                let gap = orient((x, y));
+                if pathable(gap)
+                    && pathable(orient((x, y - 1.)))
+                    && pathable(orient((x, y + 1.)))
+                    && !walls.iter().any(|&(u, width)| {
+                        (u.x - gap.0).abs() < width && (u.y - gap.1).abs() < width
+                    })
+                    && closest.is_none_or(|prior| distance(gap, guard) < distance(prior, guard))
+                {
+                    closest = Some(gap);
+                }
+            }
+        }
+    }
+    closest
+}
+
+fn completed_nexuses(world: &World) -> impl Iterator<Item = &Unit> {
+    world
+        .allies
+        .values()
+        .filter(|u| u.kind == 59 && live_ground(world, u))
+}
+
+fn observed_door(world: &World, pathable: impl Fn(Point) -> bool) -> Option<(Point, Point)> {
+    let zealots = world
+        .allies
+        .values()
+        .filter(|u| u.kind == ZEALOT && live_ground(world, u));
+    completed_nexuses(world)
+        .filter_map(|nexus| {
+            let home = xy(nexus);
+            let guard = zealots
+                .clone()
+                .filter(|u| distance(xy(u), home) <= HOME_RADIUS + GUARD_DISTANCE)
+                .min_by(|a, b| {
+                    distance(xy(a), home)
+                        .total_cmp(&distance(xy(b), home))
+                        .then(a.tag.cmp(&b.tag))
+                })?;
+            let gap = find_gap(world, home, xy(guard), &pathable)?;
+            let walk = distance(xy(guard), gap);
+            (walk <= GUARD_DISTANCE).then_some((walk, nexus.tag, gap, home))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, _, gap, home)| (gap, home))
+}
+
+impl Routes {
+    pub(crate) fn guard_tag(&self) -> Option<u64> {
+        self.active_guard
+    }
+
+    pub(crate) fn guard_gap(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        verified_gap: Option<Point>,
+        orders: &mut Vec<Candidate>,
+    ) {
+        let pathable = |(x, y)| map.pathable(x, y);
+        let door = if let Some(gap) = verified_gap.filter(|&point| pathable(point)) {
+            completed_nexuses(world)
+                .min_by(|a, b| {
+                    distance(xy(a), gap)
+                        .total_cmp(&distance(xy(b), gap))
+                        .then(a.tag.cmp(&b.tag))
+                })
+                .map(|nexus| (gap, xy(nexus)))
+        } else {
+            observed_door(world, pathable)
+        };
+        let Some((gap, home)) = door else {
+            self.guard = None;
+            self.active_guard = None;
+            return;
+        };
+        self.guard_at(world, data, Some(gap), home, pathable, orders);
+    }
+
+    fn guard_at(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        gap: Option<Point>,
+        home: Point,
+        pathable: impl Fn(Point) -> bool,
+        orders: &mut Vec<Candidate>,
+    ) {
+        self.active_guard = None;
+        let Some(gap) = gap else {
+            self.guard = None;
+            return;
+        };
+        let old = self.guard.and_then(|(tag, point)| {
+            (point == gap)
+                .then(|| world.allies.get(&tag))
+                .flatten()
+                .filter(|u| live_ground(world, u) && distance(xy(u), gap) <= GUARD_DISTANCE)
+        });
+        let danger = ground_contact(world, gap, |enemy| {
+            // An unarmed building can stay visible after the last attacker
+            // dies. It does not need a Zealot holding the door indefinitely.
+            enemy.kind == 24 // A Bunker can shelter weapons of its passengers.
+                || data.units.get(&enemy.kind).is_none_or(|kind| {
+                    !kind.structure || kind.movement_speed > 0. || kind.ground_range > 0.
+                })
+        });
+        let transit = world.allies.values().any(|u| {
+            old.is_none_or(|guard| guard.tag != u.tag)
+                && live_ground(world, u)
+                && requests_passage(u, gap)
+        }) || orders.iter().any(|order| {
+            let Target::Point { x, y } = order.target else {
+                return false;
+            };
+            order.tags.iter().any(|tag| {
+                old.is_none_or(|guard| guard.tag != *tag)
+                    && world
+                        .allies
+                        .get(tag)
+                        .is_some_and(|u| live_ground(world, u) && route_near_gap(u, (x, y), gap))
+            })
+        });
+
+        if danger > DEPOT_RAISE_DISTANCE || danger > IMMINENT_BREACH && transit {
+            if danger > DEPOT_CLEAR_DISTANCE {
+                clear_firing_lane(world, data, gap, home, &pathable, orders);
+            }
+            let releasing = old.filter(|guard| {
+                distance(xy(guard), gap) <= PASSAGE_CLEARANCE
+                    || has_guard_order(guard, MOVE, Target::Point { x: gap.0, y: gap.1 })
+            });
+            if let Some(guard) = releasing
+                && let Some(dir) = direction_to(gap, home)
+                && let Some(inside) = [2., 2.5, 3.]
+                    .into_iter()
+                    .flat_map(|step| {
+                        [0., 0.75, -0.75].into_iter().map(move |side| {
+                            (
+                                gap.0 + step * dir.0 - side * dir.1,
+                                gap.1 + step * dir.1 + side * dir.0,
+                            )
+                        })
+                    })
+                    .find(|&point| {
+                        pathable(point)
+                            && world.allies.values().all(|unit| {
+                                let Some(half) = wall_half_width(unit) else {
+                                    return true;
+                                };
+                                !live_ground(world, unit)
+                                    || (unit.x - point.0).abs() >= half + guard.radius
+                                    || (unit.y - point.1).abs() >= half + guard.radius
+                            })
+                    })
+            {
+                self.request_guard(
+                    guard,
+                    MOVE,
+                    Target::Point {
+                        x: inside.0,
+                        y: inside.1,
+                    },
+                    orders,
+                );
+            }
+            self.guard = releasing.map(|guard| (guard.tag, gap));
+            return;
+        }
+        let guard = old.or_else(|| {
+            world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == ZEALOT
+                        && live_ground(world, u)
+                        && distance(xy(u), gap) <= GUARD_DISTANCE
+                })
+                .min_by(|a, b| {
+                    distance(xy(a), gap)
+                        .total_cmp(&distance(xy(b), gap))
+                        .then(a.tag.cmp(&b.tag))
+                })
+        });
+        let Some(guard) = guard else {
+            self.guard = None;
+            return;
+        };
+        self.guard = Some((guard.tag, gap));
+        let at_gap = distance(xy(guard), gap) <= HOLD_DISTANCE;
+        let (ability, target) = if at_gap {
+            (HOLD, Target::None)
+        } else {
+            (MOVE, Target::Point { x: gap.0, y: gap.1 })
+        };
+        self.request_guard(guard, ability, target, orders);
+    }
+
+    fn request_guard(
+        &mut self,
+        guard: &Unit,
+        ability: u32,
+        target: Target,
+        orders: &mut Vec<Candidate>,
+    ) {
+        if orders
+            .iter()
+            .any(|order| order.intent == Intent::Escape && order.tags.contains(&guard.tag))
+        {
+            return;
+        }
+        self.active_guard = Some(guard.tag);
+        if has_guard_order(guard, ability, target) {
+            claim_guard(orders, guard.tag);
+        } else {
+            guard_command(orders, guard.tag, ability, target);
+        }
+    }
+}
+
+// A ranged unit can stop at first contact just outside the door. When a
+// follower needs the same lane, spend the reload stepping toward a harmless
+// target. Never pull a ready shooter or interrupt a different queued task.
+fn clear_firing_lane(
+    world: &World,
+    data: &UnitData,
+    gap: Point,
+    home: Point,
+    pathable: impl Fn(Point) -> bool,
+    orders: &mut Vec<Candidate>,
+) {
+    for u in world.allies.values() {
+        if !live_ground(world, u) || u.cooldown <= 0. || distance(xy(u), gap) > TRANSIT_DISTANCE {
+            continue;
+        }
+        let Some(first) = u.orders.first() else {
+            continue;
+        };
+        let Some(target) = world.enemies.get(&first.target) else {
+            continue;
+        };
+        let Some(kind) = data.units.get(&u.kind) else {
+            continue;
+        };
+        // Spend at most the remaining reload, leaving room to stop outside
+        // the target footprint. A partial step can leave the lane occupied.
+        let step = (kind.movement_speed * u.cooldown / 16.)
+            .min(TRANSIT_DISTANCE)
+            .min(distance(xy(u), xy(target)) - target.radius - u.radius);
+        if kind.ground_range <= 2. * u.radius
+            || u.radius <= 0.
+            || step < 2. * u.radius
+            || distance(xy(u), home) <= distance(gap, home)
+            || !enemy_visible(world, target)
+            || !data
+                .units
+                .get(&target.kind)
+                .is_some_and(|k| k.structure && k.ground_range == 0.)
+            || u.orders.iter().any(|o| {
+                !matches!(o.ability, ATTACK | 3674)
+                    || (o.target != target.tag && o.point != Some(xy(target)))
+            })
+            || orders
+                .iter()
+                .any(|o| o.intent != Intent::Routine && o.tags.contains(&u.tag))
+        {
+            continue;
+        }
+        let Some(dir) = direction_to(xy(u), xy(target)) else {
+            continue;
+        };
+        let next = (u.x + dir.0 * step, u.y + dir.1 * step);
+        if !pathable(next)
+            || distance(next, gap) <= distance(xy(u), gap)
+            || !world.allies.values().any(|other| {
+                other.tag != u.tag
+                    && live_ground(world, other)
+                    && distance(xy(other), gap) < distance(xy(u), gap)
+                    && distance(xy(other), xy(u)) <= u.radius + other.radius + HOLD_DISTANCE
+                    && other
+                        .orders
+                        .iter()
+                        .any(|o| o.target == target.tag || o.point == Some(xy(target)))
+            })
+        {
+            continue;
+        }
+        guard_command(
+            orders,
+            u.tag,
+            MOVE,
+            Target::Point {
+                x: next.0,
+                y: next.1,
+            },
+        );
+        return;
+    }
+}
+
+fn direction_to(from: Point, to: Point) -> Option<Point> {
+    let distance = distance(from, to);
+    (distance >= 2.).then(|| ((to.0 - from.0) / distance, (to.1 - from.1) / distance))
+}
+
+fn has_guard_order(unit: &Unit, ability: u32, target: Target) -> bool {
+    if ability == HOLD {
+        // Under contact SC2 can report Attack first and our accepted Hold
+        // second. Preserve it unless the current order is taking the guard
+        // away from the door.
+        let leaving = unit.orders.first().is_some_and(|order| {
+            matches!(order.ability, MOVE | MOVE_MOVE)
+                && order
+                    .point
+                    .is_some_and(|p| distance(xy(unit), p) > HOLD_DISTANCE)
+        });
+        return !leaving
+            && unit
+                .orders
+                .iter()
+                .any(|o| matches!(o.ability, HOLD | HOLD_POSITION));
+    }
+    match (ability, target) {
+        (MOVE, Target::Point { x, y }) => unit.orders.first().is_some_and(|order| {
+            matches!(order.ability, MOVE | MOVE_MOVE)
+                && order
+                    .point
+                    .is_some_and(|p| distance(p, (x, y)) <= HOLD_DISTANCE)
+        }),
+        _ => false,
+    }
+}
+
+fn claim_guard(orders: &mut Vec<Candidate>, tag: u64) {
+    orders.retain_mut(|order| {
+        if order.intent == Intent::Routine {
+            order.tags.retain(|&other| other != tag);
+        }
+        !order.tags.is_empty()
+    });
+}
+
+fn guard_command(orders: &mut Vec<Candidate>, tag: u64, ability: u32, target: Target) {
+    claim_guard(orders, tag);
+    orders.push(Candidate {
+        source: WALL_GUARD,
+        ability,
+        tags: vec![tag],
+        target,
+        intent: Intent::Routine,
+        value: 2,
+        events: NonZeroU32::MIN,
+    });
 }
 
 #[cfg(test)]
@@ -218,6 +751,7 @@ mod tests {
                 tag: 1,
                 radius: 0.5,
                 health: 40.,
+                progress: 1.,
                 ..Unit::default()
             },
         );
@@ -320,9 +854,21 @@ mod tests {
             );
         }
         let mut orders = Vec::new();
-        routes.exits(&world, None, &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
-        routes.exits(&world, Some((0., 0.)), &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            Some((0., 0.)),
+            &mut orders,
+            std::iter::empty(),
+        );
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, LOWER);
         assert_eq!(orders[0].tags, [1]);
@@ -335,7 +881,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        routes.exits(&world, Some((0., 0.)), &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            Some((0., 0.)),
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
     }
 
@@ -374,7 +926,13 @@ mod tests {
                 },
             );
         }
-        routes.exits(&world, None, &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
         world.allies.get_mut(&1).unwrap().order_progress = 1.;
         world.enemies.insert(
@@ -385,16 +943,34 @@ mod tests {
                 ..Default::default()
             },
         );
-        routes.exits(&world, None, &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
         world.enemies.clear();
-        routes.exits(&world, None, &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, LOWER);
         assert_eq!(orders[0].tags, [2]);
         orders.clear();
         world.allies.get_mut(&1).unwrap().orders.clear();
-        routes.exits(&world, None, &mut orders);
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
     }
 
@@ -421,18 +997,38 @@ mod tests {
             },
         );
         let mut orders = vec![];
-        r.exits(&w, None, &mut orders);
+        r.exits(
+            &w,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert!(orders.is_empty());
         w.enemies.get_mut(&4).unwrap().flying = true;
-        r.exits(&w, None, &mut orders);
+        r.exits(
+            &w,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, LOWER);
         assert_eq!(orders[0].tags, [2]);
         orders.clear();
         w.allies.get_mut(&2).unwrap().kind = LOWERED;
+        w.allies.get_mut(&1).unwrap().x = -0.1;
         w.enemies.get_mut(&4).unwrap().flying = false;
-        r.exits(&w, None, &mut orders);
-        assert!(orders.is_empty());
+        r.exits(
+            &w,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert_eq!(orders[0].ability, RAISE);
+        orders.clear();
         r.accepted(
             &w,
             &Action::UnitCommand {
@@ -443,9 +1039,431 @@ mod tests {
             },
             false,
         );
-        r.exits(&w, None, &mut orders);
+        r.exits(
+            &w,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, RAISE);
         assert_eq!(orders[0].tags, [2]);
+    }
+
+    fn ground_unit(tag: u64, kind: u32, x: f32, y: f32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            x,
+            y,
+            health: 40.,
+            radius: 0.5,
+            progress: 1.,
+            ..Unit::default()
+        }
+    }
+
+    #[test]
+    fn a_reloading_shooter_can_make_room_for_a_blocked_follower() {
+        use mothman::world::{Order, UnitType};
+        let mut data = UnitData::default();
+        data.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.,
+                movement_speed: 3.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            90,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut w = World::default();
+        let mut leader = ground_unit(1, 74, 12., 10.);
+        leader.orders.push(Order {
+            ability: ATTACK,
+            target: 3,
+            point: None,
+        });
+        let mut follower = ground_unit(2, 74, 11., 10.);
+        follower.orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((18., 10.)),
+        });
+        w.enemies.insert(3, ground_unit(3, 90, 18., 10.));
+        w.allies.insert(1, leader);
+        w.allies.insert(2, follower);
+        let run = |world: &World, allowed: bool| {
+            let mut orders = Vec::new();
+            clear_firing_lane(
+                world,
+                &data,
+                (10., 10.),
+                (0., 10.),
+                |_| allowed,
+                &mut orders,
+            );
+            orders
+        };
+        assert!(run(&w, true).is_empty());
+        w.allies.get_mut(&1).unwrap().cooldown = 12.;
+        assert!(run(&w, false).is_empty());
+        let orders = run(&w, true);
+        assert_eq!(orders[0].tags, [1]);
+        assert_eq!(orders[0].target, Target::Point { x: 14.25, y: 10. });
+        w.allies.get_mut(&1).unwrap().orders.push(Order {
+            ability: HOLD,
+            ..Default::default()
+        });
+        assert!(run(&w, true).is_empty());
+        w.allies.get_mut(&1).unwrap().orders.pop();
+        w.allies.remove(&2);
+        assert!(run(&w, true).is_empty());
+    }
+
+    #[test]
+    fn depot_stays_open_for_transit_until_breach_and_never_raises_into_a_unit() {
+        let mut world = World::default();
+        let routes = Routes::default();
+        world.allies.insert(1, ground_unit(1, LOWERED, 0., 0.));
+        let mut passing = ground_unit(2, ZEALOT, -2., 0.);
+        passing.orders.push(mothman::world::Order {
+            ability: MOVE,
+            point: Some((3., 0.)),
+            ..Default::default()
+        });
+        world.allies.insert(2, passing);
+        world.enemies.insert(3, ground_unit(3, 105, 9., 0.));
+        let mut orders = Vec::new();
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert!(orders.is_empty());
+        world.enemies.get_mut(&3).unwrap().x = 4.;
+        world.allies.get_mut(&2).unwrap().x = 0.;
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert!(orders.is_empty());
+        world.allies.get_mut(&2).unwrap().x = 2.;
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert_eq!(orders[0].ability, RAISE);
+        orders.clear();
+        world.enemies.clear();
+        world.allies.get_mut(&1).unwrap().kind = DEPOT;
+        world.allies.get_mut(&2).unwrap().orders[0].point = Some((-3., 0.));
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert_eq!(orders[0].ability, LOWER);
+    }
+
+    #[test]
+    fn zealot_holds_the_observed_gap_under_contact_then_clears_passage() {
+        let mut world = World::default();
+        world.allies.insert(1, ground_unit(1, 62, 10.5, 10.5));
+        world.allies.insert(2, ground_unit(2, 60, 14., 10.));
+        world.allies.insert(3, ground_unit(3, ZEALOT, 12.5, 8.));
+        world.enemies.insert(4, ground_unit(4, 105, 12.5, 15.));
+        let home = (12.5, 5.);
+        let gap = find_gap(&world, home, (12.5, 8.), |_| true);
+        assert_eq!(gap, Some((12.5, 10.5)));
+        assert_eq!(find_gap(&world, home, (12.5, 8.), |p| Some(p) != gap), None);
+        let mut routes = Routes::default();
+        let mut orders = Vec::new();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(orders[0].ability, MOVE);
+        assert_eq!(orders[0].tags, [3]);
+        world.allies.get_mut(&3).unwrap().y = 10.5;
+        orders.clear();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(orders[0].ability, HOLD);
+        world.enemies.get_mut(&4).unwrap().flying = true;
+        orders.clear();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(orders[0].ability, MOVE);
+        assert_eq!(orders[0].target, Target::Point { x: 12.5, y: 8.5 });
+    }
+
+    #[test]
+    fn opens_only_the_safe_depot_near_trapped_units_or_a_proposed_march() {
+        let mut world = World::default();
+        let routes = Routes::default();
+        world.allies.insert(1, ground_unit(1, DEPOT, 0., 0.));
+        world.allies.insert(2, ground_unit(2, DEPOT, 7., 0.));
+        world.allies.insert(3, ground_unit(3, 48, -2., 0.));
+        let mut orders = Vec::new();
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            [3].into_iter(),
+        );
+        assert_eq!(orders[0].tags, [1]);
+        let march = Candidate {
+            source: ARMY,
+            tags: vec![3],
+            ability: ATTACK,
+            target: Target::Point { x: 4., y: 0. },
+            intent: Intent::Routine,
+            value: 1,
+            events: NonZeroU32::MIN,
+        };
+        orders.clear();
+        orders.push(march);
+        assert!(world.allies[&3].orders.is_empty());
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert_eq!(orders[1].tags, [1]);
+        orders.truncate(1);
+        world.enemies.insert(4, ground_unit(4, 105, 3., 0.));
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            [3].into_iter(),
+        );
+        assert_eq!(orders.len(), 1);
+    }
+
+    #[test]
+    fn natural_wall_door_remains_eligible_with_an_earlier_main_nexus() {
+        let mut world = World::default();
+        let units = [
+            (1, 59, 33.5, 138.5),
+            (2, 59, 32.5, 113.5),
+            (3, 62, 38.5, 104.5),
+            (4, 1910, 34., 104.),
+            (5, 60, 36., 106.),
+            (6, 62, 37.5, 101.5),
+            (7, 72, 33.5, 101.5),
+            (8, ZEALOT, 35.37, 101.95),
+        ];
+        for (tag, kind, x, y) in units {
+            world.allies.insert(tag, ground_unit(tag, kind, x, y));
+        }
+        assert_eq!(
+            observed_door(&world, |_| true),
+            Some(((35.5, 101.5), (32.5, 113.5)))
+        );
+    }
+
+    #[test]
+    fn neighboring_barracks_does_not_count_as_a_unit_inside_the_depot() {
+        let mut world = World::default();
+        let mut barracks = ground_unit(2, 21, -2.5, 0.5);
+        barracks.radius = 1.8125;
+        world.allies.insert(1, ground_unit(1, LOWERED, 0., 0.));
+        world.allies.insert(2, barracks);
+        world.enemies.insert(3, ground_unit(3, 105, 5., 0.));
+        let mut data = UnitData::default();
+        data.units.insert(
+            21,
+            mothman::world::UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut orders = Vec::new();
+        Routes::default().exits(&world, &data, None, &mut orders, std::iter::empty());
+        assert_eq!(orders[0].ability, RAISE);
+    }
+
+    #[test]
+    fn maintains_guard_ownership_without_duplicating_orders_or_displacing_escape() {
+        let mut world = World::default();
+        let mut routes = Routes::default();
+        let gap = Some((12.5, 10.5));
+        let home = (12.5, 5.);
+        let mut zealot = ground_unit(1, ZEALOT, 12.5, 10.5);
+        zealot.orders.push(mothman::world::Order {
+            ability: HOLD_POSITION,
+            ..Default::default()
+        });
+        world.allies.insert(1, zealot);
+        world.enemies.insert(2, ground_unit(2, 105, 12.5, 14.));
+        let mut orders = Vec::new();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(routes.guard_tag(), Some(1));
+        assert!(orders.is_empty());
+
+        let mut escape = order();
+        escape.intent = Intent::Escape;
+        orders.push(escape);
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(routes.guard_tag(), None);
+        assert_eq!(orders[0].intent, Intent::Escape);
+
+        world.enemies.clear();
+        world.allies.get_mut(&1).unwrap().orders[0] = mothman::world::Order {
+            ability: MOVE_MOVE,
+            point: Some((12.5, 8.55)),
+            ..Default::default()
+        };
+        orders.clear();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(routes.guard_tag(), Some(1));
+        assert!(orders.is_empty());
+
+        world.allies.get_mut(&1).unwrap().y = 8.7;
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            gap,
+            home,
+            |_| true,
+            &mut orders,
+        );
+        assert_eq!(routes.guard_tag(), None);
+    }
+
+    #[test]
+    fn queued_hold_survives_combat_and_unarmed_remnants_release_the_guard() {
+        let mut world = World::default();
+        let mut routes = Routes::default();
+        let gap = Some((12.5, 10.5));
+        let home = (12.5, 5.);
+        let mut zealot = ground_unit(1, ZEALOT, 12.5, 10.5);
+        zealot.orders = vec![
+            mothman::world::Order {
+                ability: ATTACK,
+                target: 2,
+                ..Default::default()
+            },
+            mothman::world::Order {
+                ability: HOLD,
+                ..Default::default()
+            },
+        ];
+        world.allies.insert(1, zealot);
+        world.enemies.insert(2, ground_unit(2, 105, 12.5, 14.));
+        world.enemies.insert(3, ground_unit(3, 90, 12.5, 20.));
+        let mut data = UnitData::default();
+        data.units.insert(
+            90,
+            mothman::world::UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        let mut orders = Vec::new();
+        routes.guard_at(&world, &data, gap, home, |_| true, &mut orders);
+        assert_eq!(routes.guard_tag(), Some(1));
+        assert!(orders.is_empty());
+
+        world.enemies.remove(&2);
+        routes.guard_at(&world, &data, gap, home, |_| true, &mut orders);
+        assert_eq!(orders[0].ability, MOVE);
+
+        // A new nearby enemy overrides the release order, even if the
+        // previous Hold still appears later in SC2's order list.
+        let zealot = world.allies.get_mut(&1).unwrap();
+        zealot.orders[0] = mothman::world::Order {
+            ability: MOVE,
+            point: Some((12.5, 8.5)),
+            ..Default::default()
+        };
+        world.enemies.insert(4, ground_unit(4, 105, 12.5, 14.));
+        orders.clear();
+        routes.guard_at(&world, &data, gap, home, |_| true, &mut orders);
+        assert_eq!(orders[0].ability, HOLD);
+    }
+
+    #[test]
+    fn release_can_step_laterally_around_a_building_on_the_home_side() {
+        let mut world = World::default();
+        let mut routes = Routes::default();
+        let gap = (35.5, 101.5);
+        let home = (32.5, 113.5);
+        world.allies.insert(1, ground_unit(1, ZEALOT, gap.0, gap.1));
+        world.allies.insert(2, ground_unit(2, 1910, 34., 104.));
+        routes.guard = Some((1, gap));
+        let mut orders = Vec::new();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            Some(gap),
+            home,
+            |_| true,
+            &mut orders,
+        );
+        let Target::Point { x, y } = orders[0].target else {
+            panic!("expected release point")
+        };
+        assert_eq!(orders[0].ability, MOVE);
+        assert!(x >= 35.5 && y > gap.1);
     }
 }

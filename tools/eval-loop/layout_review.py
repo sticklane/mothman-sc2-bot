@@ -1,0 +1,544 @@
+"""Compare ladder building sites and passage evidence with replay peers."""
+
+import argparse
+import hashlib
+import json
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from math import dist
+from pathlib import Path
+
+from maxout_manifest import manifest
+from play_review import BASE, FPS, clean, encode, norm_map, parse, profile, save
+from wall_drills import GROUND, GUARDS, SIZES, lanes, tiles, touches
+
+# Widths in build tiles. Unknown footprints stay in coverage counts.
+WIDTHS = (
+    SIZES
+    | dict.fromkeys(
+        [
+            "ExtractorRich",
+            "RefineryRich",
+            "AssimilatorRich",
+            "Armory",
+            "FusionCore",
+            "GhostAcademy",
+            "TemplarArchive",
+            "FleetBeacon",
+            "RoboticsBay",
+            "InfestationPit",
+            "HydraliskDen",
+            "BanelingNest",
+            "UltraliskCavern",
+            "NydusNetwork",
+            "LurkerDenMP",
+        ],
+        3,
+    )
+    | dict.fromkeys(
+        [
+            "SensorTower",
+            "AutoTurret",
+            "BarracksReactor",
+            "BarracksTechLab",
+            "FactoryTechLab",
+            "FactoryReactor",
+            "StarportTechLab",
+            "StarportReactor",
+        ],
+        2,
+    )
+    | {"NydusCanal": 3}
+)
+OPEN = round(360 * FPS)
+
+
+def decode(path):
+    moves = []
+
+    def observe(event):
+        if event["_event"].endswith("SUnitTypeChangeEvent"):
+            name = clean(event["m_unitTypeName"])
+            if name in {"SupplyDepot", "SupplyDepotLowered"} or name.endswith(
+                ("Flying", "Uprooted")
+            ):
+                moves.append([event["_gameloop"], event["m_unitTagIndex"], name])
+
+    game = parse(path, on_tracker_event=observe)
+    game["moves"] = moves
+    game["profiles"] = [profile(game, i) for i in (1, 2)]
+    return game
+
+
+def footprint(kind, x, y):
+    if kind in SIZES:
+        return tiles(kind, x, y)
+    width = WIDTHS[kind]
+    return {
+        (x + i - width // 2, y + j - width // 2)
+        for i in range(width)
+        for j in range(width)
+    }
+
+
+def links(now, pieces):
+    """Return touching neighbors and whether this site joins a chain of three."""
+    adjacent = [a for a in pieces if touches(now, a)]
+    return len(adjacent), len(adjacent) > 1 or any(
+        a != b and touches(a, b) for a in adjacent for b in pieces
+    )
+
+
+def building_history(game, side):
+    # A lift ends evidence for this site. A tracker type change alone does
+    # not supply the new coordinates after landing.
+    changes = defaultdict(list)
+    for tick, idx, name in game["moves"]:
+        changes[idx].append((tick, name))
+    for tick, owner, kind, x, y, done, lost, idx in game["buildings"]:
+        if owner != side:
+            continue
+        end = lost if lost is not None else game["end"]
+        switches = []
+        for t, name in changes[idx]:
+            if not tick <= t < end:
+                continue
+            if name.endswith(("Flying", "Uprooted")):
+                end = t
+                break
+            if (
+                kind == "SupplyDepot"
+                and done is not None
+                and t >= done
+                and name in {"SupplyDepotLowered", "SupplyDepot"}
+            ):
+                switches.append([t, name == "SupplyDepotLowered"])
+        yield tick, kind, x, y, done, end, switches
+
+
+def placement(game, side):
+    own = game["profiles"][side - 1]
+    other = game["profiles"][2 - side]
+    home, enemy = [[v + 0.5 for v in p["base"]] for p in (own, other)]
+    length = dist(home, enemy)
+    if not length:
+        raise ValueError("coincident starts")
+    ux, uy = [(b - a) / length for a, b in zip(home, enemy)]
+    locations, depots, placed = [], [], []
+    serial, missing = Counter(), Counter()
+    for t, kind, x, y, done, end, switches in building_history(game, side):
+        if kind not in WIDTHS:
+            missing[kind] += 1
+            continue
+        half = WIDTHS[kind] / 2
+        point = x + half % 1, y + half % 1
+        pad = footprint(kind, x, y)
+        prev = [z for z in placed if z[0] < t < z[1]]
+        if t:
+            halls = [z[3] for z in prev if z[2] in BASE]
+            anchor = min(halls or [home], key=lambda p: dist(p, point))
+            nearby = [
+                z[4]
+                for z in prev
+                if z[2] not in BASE
+                and max(abs(z[3][i] - point[i]) for i in (0, 1)) <= 9
+            ]
+            faces, chain = links(pad, nearby)
+            dx, dy = point[0] - anchor[0], point[1] - anchor[1]
+            serial[kind] += 1
+            locations.append(
+                {
+                    "kind": kind,
+                    "n": serial[kind],
+                    "tick": t,
+                    "point": point,
+                    "base": anchor,
+                    "forward_proxy": dist(point, enemy) < dist(point, home),
+                    "distance": round(dist(point, anchor), 2),
+                    "forward": round(dx * ux + dy * uy, 2),
+                    "lateral": round(abs(dx * uy - dy * ux), 2),
+                    "faces": faces,
+                    "chain": chain,
+                    "completed": done,
+                    "until": end,
+                }
+            )
+        if kind == "SupplyDepot" and done is not None and end > done:
+            depots.append(
+                {"point": point, "done": done, "end": end, "switches": switches}
+            )
+        placed.append((t, end, kind, point, pad, done, switches))
+    return dict(
+        matchup=own["match"],
+        opening=other["opening"],
+        against=own["opening"],
+        map=game["map"],
+        build=game["build"],
+        year=game["year"],
+        home=home,
+        end=game["end"],
+        locations=locations,
+        unknown=dict(missing),
+        depots=depots,
+        **passage(game, side, placed),
+    )
+
+
+def lowered(switches, t):
+    return next((down for tick, down in reversed(switches) if tick <= t), False)
+
+
+def passage(game, side, placed):
+    """Simultaneous tracker samples only. A missing defender is unobserved."""
+    frames = defaultdict(list)
+    for t, owner, kind, x, y, *_ in game["positions"]:
+        if kind in GROUND:
+            frames[t].append((owner, kind, (x, y)))
+    guards, contacts = [], []
+    for t, frame in frames.items():
+        foes = [p for s, _, p in frame if s == 3 - side]
+        if not foes:
+            continue
+        occupied = set()
+        for _, end, kind, point, pad, done, switches in placed:
+            if done is None or not done <= t < end or kind in BASE:
+                continue
+            down = lowered(switches, t)
+            if kind == "SupplyDepot" and any(dist(p, point) <= 10 for p in foes):
+                contacts.append([t, point, down])
+            if not down:
+                occupied.update(pad)
+        if not occupied:
+            continue
+        # Count a gap at most once per frame even if multiple foes are near.
+        ours = {p: k for s, k, p in frame if s == side and k in GUARDS}
+        for gap in lanes(occupied, 1):
+            point = next(iter(gap))
+            if any(dist(p, point) <= 10 for p in foes):
+                guards.append([t, point, ours.get(point)])
+    return {"guards": guards, "contacts": contacts}
+
+
+def extract(job):
+    path, sha, cache, revision = job
+    try:
+        target = cache / f"{sha}.json"
+        if target.is_file():
+            try:
+                saved = json.loads(target.read_bytes())
+                if saved["revision"] == revision:
+                    return sha, saved["profiles"], None
+            except (ValueError, TypeError, KeyError):
+                pass
+        game = decode(path)
+        sides = {game["names"][i - 1]: dict(placement(game, i), side=i) for i in (1, 2)}
+        if len(sides) != 2:
+            raise ValueError("ambiguous side names")
+        save(target, encode({"revision": revision, "profiles": sides}))
+        return sha, sides, None
+    except Exception as exc:  # noqa: BLE001 - isolate corrupt recordings
+        return sha, {}, str(exc) or type(exc).__name__
+
+
+def read_games(runtime, root, metadata, cache, jobs, revision):
+    pro = {p["sha"]: p for p in manifest(runtime)}
+    paths = {key: Path(p["path"]) for key, p in pro.items()}
+    files = {}
+    for src in [root, *sorted(root.parent.glob(root.name + "-*"))]:
+        for path in src.glob("[0-9]*.SC2Replay"):
+            files.setdefault(int(path.stem), path)
+    ladder = defaultdict(list)
+    errors = []
+    digests = {}
+    for row in metadata:
+        name, match = row["name"], row["id"]
+        if match not in files:
+            errors.append([match, name, "Missing replay"])
+            continue
+        if match not in digests:
+            digests[match] = hashlib.sha256(files[match].read_bytes()).hexdigest()
+        sha = digests[match]
+        if sha in pro:
+            raise ValueError("Ladder replay overlaps professional split")
+        ladder[sha].append(row)
+        paths[sha] = files[match]
+    cache.mkdir(parents=True, exist_ok=True)
+    sides = []
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        for sha, profiles, error in pool.map(
+            extract, [(p, k, cache, revision) for k, p in paths.items()], chunksize=5
+        ):
+            if error:
+                errors.append([sha, None, error])
+                continue
+            if sha in pro:
+                sides.extend(
+                    dict(g, sha=sha, name=n, split=pro[sha]["split"])
+                    for n, g in profiles.items()
+                )
+            for row in ladder[sha]:
+                name = row["name"]
+                g = profiles.get(name)
+                if g is None or g["matchup"] != row["matchup"]:
+                    errors.append([row["id"], name, "Side mismatch"])
+                    continue
+                info = {
+                    k: row.get(k)
+                    for k in (
+                        "id",
+                        "time",
+                        "name",
+                        "key",
+                        "enemy",
+                        "outcome",
+                        "build_tag",
+                    )
+                }
+                sides.append(dict(g, **info, sha=sha, split="ladder"))
+    return sides, errors
+
+
+def attach(sides, *, reference="train", subject="ladder"):
+    # Side-level matches are for passage summaries. Each building gets
+    # its own peers, since a different book can reach the same local task.
+    pools = defaultdict(list)
+    for g in sides:
+        if g["split"] == reference and (g["year"] or 0) >= 2024:
+            pools[g["matchup"]].append(g)
+    for g in sides:
+        if g["split"] != subject:
+            continue
+
+        def rank(p, g=g):
+            return (
+                p["opening"] != g["opening"],
+                p["against"] != g["against"],
+                norm_map(g["map"]) != norm_map(p["map"]),
+                p["build"] != g["build"],
+                p["year"] < 2025,
+                p["sha"],
+                p["side"],
+            )
+
+        pool = sorted(pools[g["matchup"]], key=rank)
+
+        def peers(candidates):
+            seen = set()
+            for p in candidates:
+                if p["sha"] not in seen:
+                    yield p
+                    seen.add(p["sha"])
+                    if len(seen) == 8:
+                        break
+
+        def ref(p):
+            return [p["sha"], p["side"]]
+
+        g["peers"] = [ref(p) for p in peers(pool)]
+        available = defaultdict(list)
+        for p in pool:
+            for b in p["locations"]:
+                available[b["kind"], b["n"]].append((p, b))
+        for b in g["locations"]:
+            # Require the same type, ordinal and deployment context. Keep
+            # sparse cohorts explicit instead of substituting another race.
+            candidates = available[b["kind"], b["n"]]
+            selected = []
+            seen = set()
+            for p, site in candidates:
+                if p["sha"] in seen or (b["tick"] <= OPEN) != (site["tick"] <= OPEN):
+                    continue
+                # A site at the future natural can be far from the only
+                # existing hall. Separate proxies by which start is closer.
+                if b["forward_proxy"] != site["forward_proxy"]:
+                    continue
+                selected.append((p, site))
+                seen.add(p["sha"])
+                if len(selected) == 8:
+                    break
+            b["peers"] = [ref(p) for p, _ in selected]
+            if len(selected) >= 3:
+                b["same_openings"] = sum(
+                    rank(p)[:2] == (False, False) for p, _ in selected
+                )
+                b["same_map"] = sum(not rank(p)[2] for p, _ in selected)
+                b["same_build"] = sum(not rank(p)[3] for p, _ in selected)
+                b["pro"] = {
+                    k: round(sum(site[k] for _, site in selected) / len(selected), 2)
+                    for k in ("distance", "forward", "lateral", "faces", "chain")
+                }
+
+
+def review(runtime, root, metadata, folder, jobs):
+    code = hashlib.sha256()
+    for name in ("layout_review", "wall_drills", "play_review"):
+        code.update(Path(__file__).with_name(name + ".py").read_bytes())
+    # Keep one replaceable summary per replay. A worker writes the
+    # extractor revision into its cache file, so old code never accumulates
+    # a separate copy of the whole corpus.
+    cache = folder / "layout-cache"
+    revision = code.hexdigest()[:16]
+    sides, errors = read_games(runtime, root, metadata, cache, jobs, revision)
+    attach(sides)
+    return {"games": sides, "errors": errors, "requested": len(metadata)}
+
+
+def activity(g):
+    switches = [down for depot in g["depots"] for _, down in depot["switches"]]
+    # Keep raw numerators and exposure denominators. Zero exposure is
+    # different from zero guards or zero toggles.
+    return [
+        len(g["depots"]),
+        sum(switches),
+        len(switches) - sum(switches),
+        len(g["contacts"]),
+        sum(not c[2] for c in g["contacts"]),
+        len(g["guards"]),
+        sum(bool(c[2]) for c in g["guards"]),
+    ]
+
+
+def cards(report):
+    by_side = {(g["sha"], g["side"]): g for g in report["games"]}
+    games = []
+    for g in report["games"]:
+        if g["split"] != "ladder":
+            continue
+        peers = [by_side[tuple(key)] for key in g["peers"]]
+        game = {
+            k: g[k]
+            for k in (
+                "name",
+                "enemy",
+                "matchup",
+                "time",
+                "key",
+                "id",
+                "outcome",
+                "map",
+                "opening",
+                "against",
+            )
+        }
+        game["us"] = activity(g)
+        game["them"] = [sum(c) / len(c) for c in zip(*(activity(p) for p in peers))]
+        game["sites"] = [
+            [
+                b["kind"],
+                b["n"],
+                b["tick"],
+                b["distance"],
+                b["forward"],
+                b["faces"],
+                int(b["chain"]),
+                *(
+                    b.get("pro", {}).get(k)
+                    for k in ("distance", "forward", "faces", "chain")
+                ),
+                b.get("same_openings"),
+                b.get("same_map"),
+                len(b["peers"]),
+            ]
+            for b in g["locations"]
+        ]
+        games.append(game)
+    return {
+        "games": games,
+        "errors": report["errors"],
+        "requested": report["requested"],
+        "training": len({g["sha"] for g in by_side.values() if g["split"] == "train"}),
+        "unknown": dict(
+            sum(
+                (
+                    Counter(g["unknown"])
+                    for g in report["games"]
+                    if g["split"] == "ladder"
+                ),
+                Counter(),
+            )
+        ),
+    }
+
+
+def publish(report, folder):
+    info = cards(report)
+    save(folder / "layouts.json", encode(report))
+    html = Path(__file__).with_suffix(".html").read_text()
+    save(folder / "layouts.html", html.replace("/*DATA*/", encode(info)))
+    print(
+        f"{len(info['games'])}/{info['requested']} ladder sides, {info['training']} training replays, {len(info['errors'])} errors"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path.home() / "sc2-local-arena/replay-review-867078a6",
+    )
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    folder = args.output or args.root / "situations"
+    runtime = args.root.parent / "eval-loop/runtime"
+    folder.mkdir(exist_ok=True, parents=True)
+    index = args.root / "situations/index.json"
+    # A rating refresh can leave the entire replay set unchanged.
+    rows = json.loads(index.read_bytes())["games"]
+    fingerprint = hashlib.sha256()
+    for name in (
+        "layout_review.py",
+        "layout_review.html",
+        "wall_drills.py",
+        "play_review.py",
+        "maxout_manifest.py",
+    ):
+        fingerprint.update(Path(__file__).with_name(name).read_bytes())
+    for split in ("train", "validation"):
+        fingerprint.update((runtime / "pro-advisor" / f"{split}.json").read_bytes())
+    for row in rows:
+        fingerprint.update(
+            encode(
+                [
+                    row.get(k)
+                    for k in (
+                        "stamp",
+                        "id",
+                        "name",
+                        "time",
+                        "key",
+                        "enemy",
+                        "outcome",
+                        "build_tag",
+                        "matchup",
+                    )
+                ]
+            ).encode()
+        )
+    expected = {
+        tuple(row)
+        for row in json.loads((args.root / "coverage.json").read_bytes())["expected"]
+    }
+    fingerprint.update(encode(sorted(expected)).encode())
+    receipt = folder / "layouts.sha256"
+    if (
+        receipt.is_file()
+        and receipt.read_text() == fingerprint.hexdigest()
+        and all((folder / f"layouts.{ext}").is_file() for ext in ("html", "json"))
+    ):
+        print("Layout review is current")
+        return 0
+    report = review(runtime, args.root, rows, folder, args.jobs)
+    absent = expected - {(g["id"], g["name"]) for g in rows}
+    report["errors"].extend(
+        [match, name, "Awaiting replay review"] for match, name in sorted(absent)
+    )
+    report["requested"] += len(absent)
+    publish(report, folder)
+    save(receipt, "" if report["errors"] else fingerprint.hexdigest())
+    return int(bool(report["errors"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

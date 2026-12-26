@@ -670,7 +670,7 @@ if(data.games){
  const playing=pending.filter(r=>r.status==='in_progress').length
  const problems=gaps.concat(games.filter(g=>g.command_error).map(g=>({...g,status:'Command error '+g.command_error})))
  main.innerHTML='<h1>Production games</h1><p>'+new Set(games.map(g=>g.id)).size+' matches reviewed · '+games.length+' of '+c.expected.length+' expected perspectives · '+esc(c.updated_at.slice(0,16).replace('T',' '))+' UTC</p><p class="LOSS" id="stale" hidden>This review is over 15 minutes old. Reload to check for a newer report.</p>'+
- '<p><a href="#histogram">Damage by matchup</a> · <a href="?side=offense&amp;metric=workers#histogram">Worker raids</a> · <a href="?metric=spells#histogram">Spell commands and targets</a></p>'+
+ '<p><a href="layouts.html">Building placement and wall control</a> · <a href="#histogram">Damage by matchup</a> · <a href="?side=offense&amp;metric=workers#histogram">Worker raids</a> · <a href="?metric=spells#histogram">Spell commands and targets</a></p>'+
  (problems.length?'<article class="LOSS">Incomplete reviews'+table(['Match','Bot','Issue'],problems.map(r=>[esc(r.id),esc(r.name),esc(r.status)]))+'</article>':'')+
  '<p>'+periods+' economy intervals across all perspectives · '+checked+' enemy-caused losses verified and assigned to encounters across both players, counted once per match.</p>'+
  '<p>Since '+esc(c.since)+'. Each bot in a mirror match has its own review. Build tags come from replay messages. Upload times alone cannot identify the build that played a match.</p>'+

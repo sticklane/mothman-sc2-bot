@@ -902,6 +902,12 @@ class OrderEvidence:
                 if code != 1:
                     state["ability_reject_codes"].setdefault(ability, code)
 
+            wall = (state.get("nc") or {}).get("wall_control")
+            if code == 1 and wall is not None and self.observation is not None:
+                if units is None:
+                    units = {u.tag: u for u in self.observation.raw_data.units}
+                wall.accepted(cmd, units)
+
             if code == 1 and state.get("concurrent") and self.observation is not None:
                 state["concurrent"].command(cmd, self.observation.game_loop, state.get("shroud_id", 4111))
             key = (ability, code)
@@ -7222,6 +7228,120 @@ class MapTerrainAnalyzer:
         return self.snap_pathable(wx, wy, max_rad=6, target_height=target_h)
 
 
+@dataclass
+class WallControlEvidence:
+    """Attribute wall operations and outward crossings to observed unit tags."""
+
+    variant: str
+    depot_phase: dict[int, str] = field(default_factory=dict)
+    hold_requested: set[int] = field(default_factory=set)
+    held: dict[int, tuple[float, float]] = field(default_factory=dict)
+    release_requested: set[int] = field(default_factory=set)
+    released: set[int] = field(default_factory=set)
+    approached: set[int] = field(default_factory=set)
+    door_approached: dict[int, set[int]] = field(default_factory=dict)
+    door_entered: dict[int, set[int]] = field(default_factory=dict)
+    exited: set[int] = field(default_factory=set)
+    exited_after_release: set[int] = field(default_factory=set)
+    breached: set[int] = field(default_factory=set)
+
+    def accepted(self, command, own):
+        ability = command.ability_id
+        if ability not in (16, 18, 556, 558, 3794):
+            return
+        for tag in command.unit_tags:
+            unit = own.get(tag)
+            if unit is None or unit.alliance != 1:
+                continue
+            if self.variant == "protoss-door":
+                if unit.unit_type == 73 and ability == 18:
+                    self.hold_requested.add(tag)
+                if (
+                    unit.unit_type == 73
+                    and ability in (16, 3794)
+                    and tag in self.held
+                    and not command.queue_command
+                    and command.WhichOneof("target") == "target_world_space_pos"
+                ):
+                    self.release_requested.add(tag)
+            elif ability == 558 and unit.unit_type == 47 and tag not in self.depot_phase:
+                self.depot_phase[tag] = "raise-issued"
+            elif (
+                ability == 556 and unit.unit_type == 19
+                and self.depot_phase.get(tag) == "raised"
+            ):
+                self.depot_phase[tag] = "lower-issued"
+
+    def observe(self, allies, enemies, site):
+        def projection(unit):
+            return (unit.pos.x - site.cx) * site.ux + (unit.pos.y - site.cy) * site.uy
+
+        for unit in allies:
+            tag = unit.tag
+            phase = self.depot_phase.get(tag)
+            if unit.unit_type == 19 and phase == "raise-issued":
+                self.depot_phase[tag] = "raised"
+            elif unit.unit_type == 47 and phase == "lower-issued":
+                self.depot_phase[tag] = "complete"
+                self.released.add(tag)
+            if unit.unit_type != 73:
+                continue
+            xy = (unit.pos.x, unit.pos.y)
+            holding = any(order.ability_id == 18 for order in unit.orders)
+            if holding and tag in self.hold_requested:
+                self.held.setdefault(tag, xy)
+            if (
+                tag in self.release_requested and not holding
+                and math.dist(xy, self.held[tag]) >= 1.5
+            ):
+                self.released.add(tag)
+
+        self.breached.update(u.tag for u in enemies if projection(u) <= -2.5)
+        for unit in allies:
+            if (
+                unit.is_flying or unit.is_hallucination or unit.health <= 0
+                or unit.unit_type not in COMBAT_IDS
+                or not _is_positioning_combat_uid(unit.unit_type)
+            ):
+                continue
+            if self.variant == "protoss-door":
+                self.observe_door_passage(unit, site)
+                continue
+            tag = unit.tag
+            projected = projection(unit)
+            if projected <= 0.0:
+                self.approached.add(tag)
+            elif projected >= 4.0 and tag in self.approached and tag not in self.exited:
+                self.exited.add(tag)
+                if self.released:
+                    self.exited_after_release.add(tag)
+
+
+    def observe_door_passage(self, unit, site):
+        # The natural's center lies behind the staged column. It is not the
+        # wall line. Anchor each crossing to the guard's observed hold point.
+        tag = unit.tag
+        for guard, (gx, gy) in self.held.items():
+            outward_x, outward_y = gx - site.cx, gy - site.cy
+            length = math.hypot(outward_x, outward_y)
+            if length > 0:
+                outward_x, outward_y = outward_x / length, outward_y / length
+            else:
+                outward_x, outward_y = site.ux, site.uy
+            dx, dy = unit.pos.x - gx, unit.pos.y - gy
+            forward = dx * outward_x + dy * outward_y
+            inside = self.door_approached.setdefault(guard, set())
+            entered = self.door_entered.setdefault(guard, set())
+            if forward <= -0.35:
+                inside.add(tag)
+            if tag in inside and math.hypot(dx, dy) <= 0.85:
+                entered.add(tag)
+            if tag in entered and forward >= 1.5 and tag not in self.exited:
+                self.exited.add(tag)
+                if guard in self.released:
+                    self.exited_after_release.add(tag)
+
+
 def evaluate_non_combat_objective(
     scen: SkirmishSpec,
     dstate: dict[str, Any],
@@ -7389,29 +7509,40 @@ def evaluate_non_combat_objective(
 
     elif obj == "deployable-wall-control":
         variant = str(params.get("variant", "depot-wall"))
-        breached = len(nc.get("enemies_breached_tags") or set())
-        exited = len(nc.get("allies_exited_tags") or set())
+        wall = nc.get("wall_control") or WallControlEvidence(variant)
+        breached = len(wall.breached)
+        exited = len(wall.exited)
+        post_release = len(wall.exited_after_release)
         target_exit = max(1, int(params.get("target_exit", 4)))
         raise_c = int(acc.get("558", 0))
         lower_c = int(acc.get("556", 0))
         hold_c = int(acc.get("18", 0))
         breach_pts = 40.0 if breached == 0 else max(0.0, 40.0 - 15.0 * breached)
-        exit_pts = 35.0 * min(1.0, exited / target_exit)
+        exit_pts = 35.0 * min(1.0, post_release / target_exit)
         if variant == "protoss-door":
-            toggle_pts = 25.0 if hold_c >= 1 else (12.0 if breached == 0 else 0.0)
+            toggle_pts = (12.0 if wall.held else 0.0) + (13.0 if wall.released else 0.0)
         else:
-            toggle_pts = (15.0 if lower_c >= 1 else 0.0) + (10.0 if (raise_c >= 1 or breached == 0) else 0.0)
+            raised = any(phase != "raise-issued" for phase in wall.depot_phase.values())
+            toggle_pts = (10.0 if raised else 0.0) + (15.0 if wall.released else 0.0)
         score = breach_pts + exit_pts + toggle_pts
-        hard_ok = (breached == 0)
+        hard_ok = breached == 0 and bool(wall.released) and post_release >= target_exit
         metrics = {
             "enemies_breached": breached,
             "allies_exited": exited,
             "target_exit": target_exit,
+            "allies_exited_after_release": post_release,
             "depot_raise_cmds": raise_c,
             "depot_lower_cmds": lower_c,
             "hold_pos_cmds": hold_c,
+            "depot_cycles_observed": len(wall.released) if variant != "protoss-door" else 0,
+            "zealot_holds_observed": len(wall.held),
+            "zealot_releases_observed": len(wall.released) if variant == "protoss-door" else 0,
         }
-        ctx = f" | NC[wall-ctrl] {score:.1f}/100 (breach={breached}, exited={exited}/{target_exit}, 558={raise_c}/556={lower_c}/18={hold_c})"
+        ctx = (
+            f" | NC[wall-ctrl] {score:.1f}/100 (breach={breached}, exited={exited}, "
+            f"target={target_exit}, after_release={post_release}, released={len(wall.released)}, "
+            f"558={raise_c}/556={lower_c}/18={hold_c})"
+        )
 
     elif obj == "worker-only-path":
         reach_loop = nc.get("worker_reached_goal_loop")
@@ -11117,8 +11248,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     "enemy_breached_before_seal": False,
                                                     "clear_loop": None,
                                                     "allies_crossed_tags": set(),
-                                                    "enemies_breached_tags": set(),
-                                                    "allies_exited_tags": set(),
+                                                    "wall_control": WallControlEvidence(
+                                                        str((scen.non_combat_params or {}).get("variant", "depot-wall"))
+                                                    ) if scen.non_combat_objective == "deployable-wall-control" else None,
                                                     "worker_crossed_seam": False,
                                                     "worker_reached_goal_loop": None,
                                                     "enemies_frozen_tags": dstate["p2_stasis"],
@@ -11360,15 +11492,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                             if dot_u >= 3.5 or math.hypot(float(u.pos.x) - gx_nc, float(u.pos.y) - gy_nc) <= 5.5:
                                                                 nc["allies_crossed_tags"].add(int(u.tag))
                                                 elif nc_obj == "deployable-wall-control":
-                                                    for e in p2u:
-                                                        dot_e = (float(e.pos.x) - site_nc.cx) * site_nc.ux + (float(e.pos.y) - site_nc.cy) * site_nc.uy
-                                                        if dot_e <= -2.5:
-                                                            nc["enemies_breached_tags"].add(int(e.tag))
-                                                    for u in p1u:
-                                                        if int(u.unit_type) not in STRUCTURE_IDS:
-                                                            dot_u = (float(u.pos.x) - site_nc.cx) * site_nc.ux + (float(u.pos.y) - site_nc.cy) * site_nc.uy
-                                                            if dot_u >= 4.0:
-                                                                nc["allies_exited_tags"].add(int(u.tag))
+                                                    nc["wall_control"].observe(p1u, p2u, site_nc)
                                                 elif nc_obj == "worker-only-path":
                                                     for u in cur_ws_nc:
                                                         if math.hypot(float(u.pos.x) - site_nc.cx, float(u.pos.y) - site_nc.cy) <= 3.8:

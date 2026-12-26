@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Building placement and wall control</title>
+<style>
+:root{color-scheme:dark;background:#101924;color:#eaf0f4;font:16px/1.5 system-ui}
+body{max-width:1210px;margin:auto;padding:2.4vw}h1{font-size:clamp(1.6em,4vw,2.6em);letter-spacing:-.04em;margin:.2em 0}h2{margin:1.4em 0 .2em}
+p,small,summary{color:#aebed0;max-width:84ch}a,summary,.peer{color:#6edbcc}header{color:#ffcb84;font-size:.82em;font-weight:650;letter-spacing:.1em}
+label{display:inline-flex;flex-direction:column;gap:.3em;margin:.3em .45em .3em 0;font-size:.85em}
+select{font:inherit;color:#eef5ff;background:#233449;border:1px solid #465b77;border-radius:.35em;padding:.6em;max-width:92vw}
+.scroll{overflow:auto;border:1px solid #30445a;border-radius:.55em;max-height:74vh}table{width:100%;font-size:.88em;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:.65em .82em;border-bottom:1px solid #293949;text-align:right}th:first-child,td:first-child{text-align:left}th{position:sticky;top:0;background:#25374c;font-weight:600}
+tbody tr:hover{background:#223244}tr.total{background:#19293d;font-weight:700}
+details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ffb57b}
+</style>
+<header>REPLAY REVIEW &nbsp; / &nbsp; BASE LAYOUTS</header>
+<h1>Where we build and when we open the wall</h1>
+<p id="summary"></p><div id="alert"></div>
+<div id="filters">
+<label>Accounts<select id="account"><option value="active">Standard and rush</option><option value="standard">Standard</option><option value="rush">Rush</option><option value="">All accounts</option></select></label>
+<label>Period<select id="period"><option value="recent">Since first Rust rush game</option><option value="">Full history</option></select></label>
+<label>Opponent<select id="pool"><option value="external">External</option><option value="">All games</option></select></label>
+<label>Result<select id="outcome"><option value="">Any</option></select></label>
+<label>Race or matchup<select id="match"><option value="">All</option><option value="P">Protoss</option><option value="T">Terran</option><option value="Z">Zerg</option></select></label>
+<label>Our opening<select id="opening"><option value="">All</option></select></label>
+<label>Opponent opening<select id="against"><option value="">All</option></select></label>
+<label>Map<select id="level"><option value="">All</option></select></label>
+</div>
+<h2>Where the first buildings go</h2>
+<p id="sample"></p>
+<label>Structure<select id="building"><option value="">First Barracks, Gateway or Pool</option><option value="all">All structures</option></select></label>
+<label>Occurrence<select id="ordinal"><option value="1">First start</option><option value="2">Second start</option><option value="">All starts</option></select></label>
+<label>Phase<select id="phase"><option value="early">Through six minutes</option><option value="later">After six minutes</option><option value="">Whole game</option></select></label>
+<p>Each pair shows <strong>our average</strong> and the <span class="peer">matched pro average</span>. Distance uses the nearest standing town hall site in tiles. Forward measures displacement toward the opposing spawn. Contacts count other buildings touching a face. A chain connects three or more buildings and does not establish a sealed route.</p>
+<div id="placement"></div>
+<h2>Door use during the game</h2>
+<p>Lower and raise counts are per 100 completed Depots. Closed counts a raised Depot near a sampled ground enemy. Occupied counts a sampled friendly guard in a one-tile building gap near a ground enemy. Counts in parentheses are our sample sizes. Missing samples show as a dash. Sparse tracker positions cannot establish intent, complete vision or a successful crossing.</p>
+<div id="doors"></div>
+<h2>Review individual placements</h2>
+<p>Largest differences in distance first. Follow a match number to review the surrounding 30 seconds. The evidence file includes every start, coordinates, pro replay IDs, individual Depot transitions and guard observations.</p>
+<div id="table"></div>
+<details><summary>How the matches work</summary><p>Race is resolved from starting structures, including Random. The account filter follows the current slots. Standard slots also held older engines before the Rust rollout. Placements require the same matchup, building, occurrence, opening or later phase, and side of the map. The closest eight distinct professional training games are prioritized by both openings, map and patch. Each start needs at least three peers. The table shows how often both openings matched. Passage rates pool observed events from the closest games for each bot side, with repeated references weighted by use. Rates describe our sample, including different game lengths. Validation games stay separate.</p><p id="unknown"></p><a href="layouts.json">Full replay evidence (large JSON)</a></details>
+<script>
+const data=/*DATA*/, games=data.games, $=id=>document.getElementById(id);
+const escapeText=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const standard=g=>/^Mothman-[ZPTX]$/.test(g.name),rush=g=>/^Mothman-[ZPTX]R$/.test(g.name);
+const since=games.filter(rush).map(g=>g.time).filter(Boolean).sort()[0];
+const matches=['T','P','Z'].flatMap(r=>['P','T','Z'].map(q=>r+'v'+q));
+for(const [id,key]of Object.entries({account:'name',level:'map',outcome:'outcome',opening:'opening',against:'against',match:'matchup'})){
+ for(const name of [...new Set(games.map(g=>g[key]))].sort())$(id).add(new Option(name,name));
+}
+for(const kind of [...new Set(games.flatMap(g=>g.sites.map(b=>b[0])))].sort())$('building').add(new Option(kind,kind));
+$('summary').textContent=games.length+' of '+data.requested+' ladder sides reviewed against '+data.training+' training replays. Latest game '+(games.map(g=>g.time).sort().at(-1)||'unavailable')+'.';
+$('unknown').textContent='Unscored tracker types '+JSON.stringify(data.unknown);
+if(data.errors.length)$('alert').textContent=data.errors.length+' unresolved sides or recordings. See the evidence file.';
+const num=n=>n==null||!Number.isFinite(n)?'-':n.toFixed(1);
+const pair=(a,b)=>num(a)+' / <span class="peer">'+num(b)+'</span>';
+function table(id,keys,values){
+ $(id).innerHTML='<div class="scroll"><table><thead><tr>'+keys.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+values.map(r=>'<tr class="'+(r[0].length===1?'total':'')+'">'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+function render(){
+ const val=id=>$(id).value,acct=val('account'),kind=val('building'),phase=val('phase');
+ const rows=games.filter(g=>(!acct||acct===g.name||acct==='active'&&(standard(g)||rush(g))||acct==='standard'&&standard(g)||acct==='rush'&&rush(g))&&
+ (!val('period')||!since||g.time>=since)&&(!val('pool')||!g.enemy?.startsWith('Mothman-'))&&
+ (!val('outcome')||g.outcome===val('outcome'))&&g.matchup.startsWith(val('match'))&&(!val('opening')||g.opening===val('opening'))&&
+ (!val('against')||g.against===val('against'))&&(!val('level')||g.map===val('level')));
+ const test=b=>(kind==='all'||(kind?kind===b[0]:['Gateway','Barracks','SpawningPool'].includes(b[0])))&&
+ (!val('ordinal')||b[1]===+val('ordinal'))&&(!phase||(phase==='early')===(b[2]<=8064));
+ const sites=rows.flatMap(g=>g.sites.filter(test).map(b=>[g,b])),p=[],d=[];
+ $('sample').textContent=rows.length+' sides in view. '+sites.filter(x=>x[1][7]!=null).length+' of '+sites.length+' selected starts have at least three peers.';
+ for(const race of ['T','P','Z'])for(const label of [race,...matches.filter(m=>m.startsWith(race))]){
+ if(!label.startsWith(val('match'))&&!val('match').startsWith(label))continue;
+ const all=sites.filter(([g])=>g.matchup.startsWith(label)),sc=all.filter(([,b])=>b[7]!=null);
+ const avg=i=>sc.reduce((s,[,b])=>s+b[i],0)/sc.length;
+ p.push([label,sc.length+'/'+all.length,pair(avg(3),avg(7)),pair(avg(4),avg(8)),pair(avg(5),avg(9)),pair(100*avg(6),100*avg(10)),num(100*sc.reduce((s,[,b])=>s+b[11],0)/sc.reduce((s,[,b])=>s+b[13],0))]);
+ const group=rows.filter(g=>g.matchup.startsWith(label)&&g.them.length);
+ const sum=(key,i)=>group.reduce((s,g)=>s+g[key][i],0);
+ const rate=(a,b)=>pair(...['us','them'].map(k=>100*sum(k,a)/sum(k,b)))+' ('+sum('us',b)+')';
+ d.push([label,group.length,rate(1,0),rate(2,0),rate(4,3),rate(6,5)]);
+ }
+ table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both openings %'],p);
+ table('doors',['Race','Sides','Lower / 100','Raise / 100','Closed %','Occupied %'],d);
+ table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same book pair','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
+ '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));
+}
+document.addEventListener('change',render);render()
+</script>

@@ -568,13 +568,16 @@ impl Frame {
             if save(self.supply.price()) {
                 return Ok(Some(Choice::Save));
             }
-            let target = FirstSupply::new(self.race, world.food_cap, &self.supply).target(
-                game,
-                world,
-                data,
-                self.race,
-                &self.supply,
-            )?;
+            let target = match self.prepared_supply {
+                Some(target) => Some(target),
+                None => FirstSupply::new(self.race, world.food_cap, &self.supply).target(
+                    game,
+                    world,
+                    data,
+                    self.race,
+                    &self.supply,
+                )?,
+            };
             return Ok(target.map(|t| Choice::Supply(&self.supply, t)));
         }
         // Let a second, independent hall train through a long research

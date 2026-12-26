@@ -8,7 +8,9 @@ mod battery;
 mod book_trace;
 #[path = "chrono.rs"]
 mod chrono;
+mod clear_pad;
 mod creep;
+mod egress;
 #[path = "inject.rs"]
 mod inject;
 #[path = "ladder.rs"]
@@ -66,6 +68,33 @@ use std::{collections::BTreeMap, env, error::Error, fs::File, io::Write};
 
 const SUPPORT: u32 = 7;
 
+// An army group owns its members exclusively. Release only the units
+// temporarily assigned a route task, including a guard already on Hold.
+fn release_route_claims(
+    groups: &mut [mothman::runtime::Group],
+    external: &[Candidate],
+    guard: Option<u64>,
+) {
+    let mut release = |tag| {
+        for group in groups.iter_mut() {
+            group.tags.retain(|&other| other != tag);
+        }
+    };
+    if let Some(tag) = guard {
+        release(tag);
+    }
+    for order in external {
+        if matches!(
+            order.source,
+            clear_pad::SOURCE | egress::SOURCE | operations::routes::WALL_GUARD
+        ) {
+            for &tag in &order.tags {
+                release(tag);
+            }
+        }
+    }
+}
+
 fn supply_placement_ability(data: &UnitData, ability: Option<u64>) -> bool {
     data.units.values().any(|unit| {
         unit.structure && unit.food_provided > 0. && Some(u64::from(unit.ability)) == ability
@@ -74,6 +103,8 @@ fn supply_placement_ability(data: &UnitData, ability: Option<u64>) -> bool {
 
 #[derive(Default, Serialize)]
 struct Stats {
+    peak_trapped: usize,
+    wall: Option<mothman::world::Wall>,
     capacity_frames: BTreeMap<&'static str, u32>,
     cheese_launch: Option<serde_json::Value>,
     pool_order: Option<serde_json::Value>,
@@ -374,6 +405,7 @@ pub fn play(
     let mut glial = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut script = macro_plan::book_order::Opening::new(shadow_book);
+    let mut egress = egress::Egress::default();
     let mut routes = route_recovery.then(operations::routes::Routes::default);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -500,8 +532,14 @@ pub fn play(
                 ));
             }
             rush = rush_goal.then(|| rush::State::new(own));
+            stats.wall = mothman::local::building::home_hall(&world)
+                .and_then(|home| mothman::local::wall::plan(&map, home, own))
+                // An opening that sends its entire army cannot staff a
+                // permanent door. A mechanical gate can still operate.
+                .filter(|wall| !rush_goal || wall.gap.is_none());
             race = Some(own);
         }
+        world.wall.clone_from(&stats.wall);
         let race = race.ok_or("missing initial race")?;
         let twelve_pool = pool.is_some();
         let rush_commit = rush.as_mut().and_then(|state| state.observe(world.tick));
@@ -521,6 +559,7 @@ pub fn play(
             .unwrap_or_default();
         sites.advance(&world);
         pending_sites.advance(&world, &data);
+        let mut refused_pad = None;
         for err in &world.action_errors {
             // Only the runtime's unambiguous dispatch may change placement.
             let failed = runtime
@@ -567,6 +606,9 @@ pub fn play(
                 }
                 _ => false,
             };
+            if recorded && expansion_error {
+                refused_pad = point;
+            }
             if (recorded || expansion_error) && stats.failed_sites.len() < 8 {
                 stats.failed_sites.push(json!({
                     "tick": world.tick, "last_sent":failed.map(|o|o.tick), "tag":err.unit_tag,
@@ -831,6 +873,9 @@ pub fn play(
                 first_supply_at_expansion.is_some(),
             )?;
         }
+        if stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data) {
+            approach.reclaim(&world, &mut frame.supply);
+        }
         let mut ledger = frame.ledger(&world);
         if expand && let Some(w) = previous.as_deref() {
             expansion.observe_losses(w, &world);
@@ -1092,15 +1137,54 @@ pub fn play(
                 s.tick == world.tick && !frame.threatened && !frame.shelter && !frame.worker_raid
             })
             .and_then(|s| s.blocked_home);
-        if blocked.is_some() || race == WorkerRace::Terran {
+        if let Some(pad) = refused_pad.or_else(|| {
+            expansion
+                .search
+                .as_ref()
+                .filter(|s| s.tick == world.tick && s.reachable == 0)
+                .and_then(|s| s.refused_pad)
+        }) && !frame.worker_raid
+            && !frame.shelter
+        {
+            clear_pad::propose(
+                &world,
+                &data,
+                pad,
+                !frame.threatened,
+                |tag, points| game.path_distances(tag, points),
+                &mut external,
+            )?;
+        }
+        egress.propose(
+            &world,
+            &data,
+            |tag, sites| game.path_distances(tag, sites),
+            &mut external,
+        )?;
+        stats.peak_trapped = stats.peak_trapped.max(egress.trapped().count());
+        if blocked.is_some() || race != WorkerRace::Zerg {
             routes.get_or_insert_with(operations::routes::Routes::default);
         }
         if let Some(routes) = &mut routes {
             if route_recovery {
                 routes.filter(&world, &mut external);
             }
-            routes.exits(&world, blocked, &mut external);
+            routes.exits(&world, &data, blocked, &mut external, egress.trapped());
+            if race == WorkerRace::Protoss {
+                routes.guard_gap(
+                    &world,
+                    &data,
+                    &map,
+                    world.wall.as_ref().and_then(|w| w.completed_gap(&world)),
+                    &mut external,
+                );
+            }
         }
+        release_route_claims(
+            &mut groups,
+            &external,
+            routes.as_ref().and_then(|r| r.guard_tag()),
+        );
         let input = FrameInput {
             world: &world,
             data: &data,
@@ -1218,6 +1302,7 @@ pub fn play(
                     {
                         expansion.record_expansion_route(&world, &data, site, action);
                     }
+                    egress.accepted(&world, action);
                     rallies.record(action);
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     if let Some(routes) = &mut routes {
