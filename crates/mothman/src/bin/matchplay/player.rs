@@ -228,6 +228,7 @@ fn starting_race(world: &World) -> Result<WorkerRace, &'static str> {
 
 #[derive(Default)]
 pub struct Experiment {
+    pub maxout: bool,
     pub shelter: bool,
     pub recall: bool,
     pub reserve: bool,
@@ -238,6 +239,7 @@ pub struct Experiment {
 pub fn play(
     args: Vec<String>,
     Experiment {
+        maxout,
         shelter,
         recall,
         reserve,
@@ -293,6 +295,17 @@ pub fn play(
         .transpose()?;
     let mut runtime = Runtime::new(caps)?;
     let mut game = mode.connect(port, requested)?;
+    if maxout && matches!(mode, launch::Mode::Join { .. }) {
+        // The two clients share one isolated container. A last lockstep advance
+        // after saving the replay releases the guest from its blocking step.
+        let mut tick = 0;
+        while tick < limit && !env::temp_dir().join(format!("maxout-{tick}")).exists() {
+            game.advance(4)?;
+            tick += 4;
+        }
+        game.close()?;
+        return Ok(json!({"mode":"idle", "requested":requested, "actions":0, "end_tick":tick}));
+    }
     let (map, data) = game.load()?;
     let opponent = game.opponent_requested();
     let mut pool = None;
@@ -304,6 +317,7 @@ pub fn play(
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
+    operations.stage_only = maxout;
     if reserve && guard_expansion {
         return Err("choose one reserve assignment".into());
     }
@@ -346,6 +360,8 @@ pub fn play(
     let mut expected = 0u32;
     let mut race = None;
     let mut checkpoints = vec![];
+    let mut purchases = vec![];
+    let mut deferred = vec![];
     let mut final_score = None;
     let mut last_buffs = std::collections::HashSet::new();
     let (result, end_tick, results) = loop {
@@ -432,6 +448,12 @@ pub fn play(
             .unwrap_or_default();
         sites.advance(world.tick);
         for err in &world.action_errors {
+            if maxout {
+                deferred.push(json!({
+                    "tick":world.tick, "actor":err.unit_tag, "ability":err.ability,
+                    "result":err.result.map(|r|r.0)
+                }));
+            }
             *stats
                 .delayed_errors
                 .entry(format!("{:?}/{:?}", err.ability, err.result))
@@ -616,7 +638,45 @@ pub fn play(
                 stats.expansion_complete.get_or_insert(world.tick);
             }
         }
-        if world.tick % 448 == 0 || world.tick == limit {
+        if maxout {
+            let mut halls = 0;
+            let mut idle_halls = 0;
+            let mut larva = 0;
+            for u in world
+                .allies
+                .values()
+                .filter(|u| u.progress >= 1. && u.health > 0. && !u.flying && !u.hallucination)
+            {
+                match u.kind {
+                    18 | 59 | 86 | 100 | 101 | 130 | 132 => {
+                        halls += 1;
+                        idle_halls += u32::from(u.orders.is_empty());
+                    }
+                    151 => larva += 1,
+                    _ => {}
+                }
+            }
+            checkpoints.push(json!({
+                "tick":world.tick, "used":world.food_used, "cap":world.food_cap,
+                "minerals":world.minerals, "gas":world.vespene, "gas_workers":occupancy.assigned,
+                "hidden_workers":occupancy.hidden,"advanced":frame.advanced.as_ref().map_or(0,|a|a.completed_units()),
+                "army":army.len(),"enemy":world.enemies.len(),
+                "workers":world.allies.values().filter(|u|matches!(u.kind,45|84|104) && u.progress>=1.0 && u.health>0.).count(),
+                "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86|100|101|130|132) && u.health>0.).count(),
+                "completed_halls":halls,"idle_halls":idle_halls,"worker_orders":stats.workers_ordered,
+                "worker_slots":frame.workers.open_slots().count(),
+                "workers_wanted":frame.workers_wanted,
+                "workers_committed":frame.workers.workers_including_orders(),
+                "idle_producers":frame.combat.open_slots().count(),
+                "army_ready":frame.combat.prerequisites_ready(),
+                "larva":larva,"army_orders":stats.army_orders,
+                "pending_supply":frame.supply.observed_pending(),"rush_active":rush_commit.is_some(),
+                "capacity":null
+            }));
+            if world.food_cap == 200 && world.food_used == 200 {
+                break ("Maxed".to_owned(), world.tick, vec![]);
+            }
+        } else if world.tick % 448 == 0 || world.tick == limit {
             checkpoints.push(json!({
                 "bases":expand.then(||mining.base_occupancy(&world,race)),
                 "advice":planner.last,
@@ -712,6 +772,9 @@ pub fn play(
             (build_natural, &mut expansion),
         )?;
         if let Some(reason) = frame.capacity(world.minerals, placement) {
+            if maxout && let Some(frame) = checkpoints.last_mut() {
+                frame["capacity"] = json!(reason);
+            }
             *stats.capacity_frames.entry(reason).or_default() += 1;
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
@@ -875,6 +938,25 @@ pub fn play(
                 .zip(batch.origins())
                 .zip(&ack.results)
             {
+                if maxout
+                    && origin.is_some_and(|o| o.source == 1)
+                    && let Action::UnitCommand {
+                        ability,
+                        tags,
+                        target,
+                        ..
+                    } = action
+                {
+                    let destination = match target {
+                        Target::Point { x, y } => json!([x, y]),
+                        Target::Unit(tag) => json!(tag),
+                        Target::None => serde_json::Value::Null,
+                    };
+                    purchases.push(json!({
+                        "tick":world.tick, "ability":ability, "actors":tags,
+                        "target":destination, "result":result.0
+                    }));
+                }
                 if let Some(trace) = &mut books {
                     trace.record(
                         &world,
@@ -1042,6 +1124,10 @@ pub fn play(
         let replay = game.save_replay()?;
         File::create_new(path)?.write_all(&replay)?;
     }
+    if maxout && end_tick < limit {
+        File::create_new(env::temp_dir().join(format!("maxout-{}", end_tick + 4)))?;
+        game.advance(4)?;
+    }
     game.close()?;
     let mut report = json!({
         "twelve_pool":pool.is_some(), "batch_waves":batch_waves,
@@ -1056,6 +1142,11 @@ pub fn play(
         "checkpoints":checkpoints,"score":final_score,
     });
     launch.annotate(&mut report);
+    if maxout {
+        report["maxout"] = json!(true);
+        report["purchases"] = purchases.into();
+        report["deferred"] = deferred.into();
+    }
     if let Some(state) = rush {
         report["rush"] = json!(state);
         if state.plan_factory(race, use_gas) && !support_tech {

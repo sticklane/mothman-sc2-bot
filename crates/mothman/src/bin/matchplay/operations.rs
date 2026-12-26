@@ -64,6 +64,7 @@ struct Structure {
 
 #[derive(Default)]
 pub struct Operations {
+    pub(super) stage_only: bool,
     pub(super) recall: bool,
     pub(super) reserve: bool,
     pub(super) guard_expansion: bool,
@@ -586,6 +587,17 @@ impl Operations {
                     .map(|u| xy(u))
             })
             .or_else(|| self.scout_target(world, map, &force, origin, ground_force));
+        // Max-out drills still launch real waves so rush goals release normally.
+        // Stage them on our side instead of killing the passive opponent.
+        let target = if self.stage_only {
+            map.start_locations
+                .iter()
+                .copied()
+                .find(|&point| distance(origin, point) > 2. * HOME_RADIUS)
+                .map(|(x, y)| ((2. * origin.0 + x) / 3., (2. * origin.1 + y) / 3.))
+        } else {
+            target
+        };
         self.objective = target;
         let Some((x, y)) = target.and_then(|point| approach(map, point, ground_force)) else {
             return groups;
@@ -638,7 +650,9 @@ impl Operations {
             let mut tags = force
                 .into_iter()
                 .filter(|unit| {
-                    ready_for_route(unit, goal) && !in_local_combat(unit, data, &visible)
+                    (!self.stage_only || distance(xy(unit), goal) > HOME_RADIUS)
+                        && ready_for_route(unit, goal)
+                        && !in_local_combat(unit, data, &visible)
                 })
                 .map(|unit| unit.tag)
                 .collect();

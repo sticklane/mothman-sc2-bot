@@ -1,0 +1,216 @@
+import unittest
+
+from maxout_review import analyze
+
+
+def host(*overrides):
+    frame = {
+        "used": 12,
+        "cap": 15,
+        "minerals": 50,
+        "gas": 0,
+        "pending_supply": False,
+        "idle_producers": 0,
+        "larva": 0,
+        "army_orders": 0,
+        "army_ready": True,
+        "worker_slots": 0,
+        "worker_orders": 0,
+        "workers_committed": 12,
+        "workers_wanted": 16,
+        "capacity": None,
+        "rush_active": False,
+    }
+    frames = [
+        frame | update | {"tick": 4 * index} for index, update in enumerate(overrides)
+    ]
+    return {"checkpoints": frames, "end_tick": frames[-1]["tick"], "stats": {}}
+
+
+class MaxoutReviewTest(unittest.TestCase):
+    def test_opening_wait_tracks_actual_staffing_and_prerequisites(self):
+        waiting = {
+            "minerals": 400,
+            "worker_slots": 1,
+            "army_ready": False,
+            "workers_wanted": 13,
+            "workers_committed": 13,
+        }
+        result = analyze(
+            host(
+                waiting | {"workers_committed": 12},
+                waiting,
+                waiting | {"minerals": 650},
+                waiting | {"army_ready": True},
+                waiting | {"army_orders": 1},
+                {},
+            )
+        )
+        self.assertEqual(
+            result["opening_idle_at_goal"],
+            {
+                "start": 4,
+                "end": 12,
+                "loops": 8,
+                "worker_goal": 13,
+                "peak_minerals": 650,
+            },
+        )
+
+    def test_milestones_include_final_observation_and_skipped_values(self):
+        result = analyze(
+            host(
+                {},
+                {"used": 59, "cap": 80},
+                {"used": 199, "cap": 200},
+                {"used": 200, "cap": 200},
+            )
+        )
+        self.assertEqual(result["first_cap_200"], 8)
+        self.assertEqual(result["first_used_200"], 12)
+        self.assertEqual(
+            [(m["supply"], m["tick"]) for m in result["supply_milestones"]],
+            [(20, 4), (40, 4), *((s, 8) for s in range(60, 181, 20)), (200, 12)],
+        )
+
+    def test_cap_exposure_survives_pending_provider_change(self):
+        result = analyze(
+            host(
+                {"used": 15},
+                {"used": 16, "pending_supply": True},
+                {"used": 20, "cap": 23},
+                {"used": 23, "cap": 23},
+                {"used": 200, "cap": 200},
+            )
+        )
+        self.assertEqual(
+            result["supply_at_cap"],
+            {
+                "total_loops": 12,
+                "longest": {"start": 0, "end": 8, "loops": 8},
+                "pending_provider_loops": 4,
+                "no_pending_provider_loops": 8,
+            },
+        )
+
+    def test_army_wait_requires_eligibility_proxies_and_no_new_receipt(self):
+        ready = {"minerals": 150, "idle_producers": 1}
+        result = analyze(
+            host(
+                ready,
+                ready | {"army_orders": 1},
+                {"minerals": 150, "larva": 1, "army_orders": 1},
+                {"minerals": 150, "larva": 1, "used": 14, "army_orders": 1},
+                {"minerals": 149, "idle_producers": 1, "army_orders": 1},
+                {
+                    "minerals": 150,
+                    "idle_producers": 1,
+                    "army_ready": False,
+                    "army_orders": 1,
+                },
+                ready | {"army_orders": 1},
+            )
+        )
+        self.assertEqual(
+            result["army_order_wait"],
+            {"total_loops": 8, "longest": {"start": 4, "end": 12, "loops": 8}},
+        )
+
+    def test_flat_supply_split_and_first_meaningful_wait(self):
+        plateau = {
+            "minerals": 600,
+            "capacity": "other_priority",
+            "rush_active": True,
+            "gas": 81,
+        }
+        result = analyze(
+            host(
+                {},
+                *([plateau] * 30),
+                {"used": 13, "minerals": 700},
+                {"used": 13, "minerals": 800},
+            )
+        )
+        self.assertEqual(
+            result["longest_banked_flat_supply"],
+            {"start": 4, "end": 124, "loops": 120, "used": 12, "peak_minerals": 600},
+        )
+        self.assertEqual(result["largest_bank"]["tick"], 128)
+        self.assertIsNone(result["first_used_200"])
+        wait = result["first_meaningful_wait"]
+        self.assertEqual(wait["kind"], "banked_flat_supply")
+        self.assertEqual(wait["context"]["gas"], 81)
+        self.assertEqual(wait["capacity_loops"], {"other_priority": 120})
+        self.assertEqual(wait["rush_active_loops"], 120)
+
+    def test_worker_goal_split_excludes_receipts_and_lack_of_room(self):
+        ready = {"worker_slots": 1, "minerals": 50, "worker_orders": 3}
+        met = ready | {"workers_committed": 16}
+        result = analyze(
+            host(
+                ready,
+                ready,
+                met,
+                met,
+                met | {"worker_orders": 4},
+                ready | {"worker_orders": 4, "used": 15},
+                ready | {"worker_orders": 4, "minerals": 49},
+                ready | {"worker_orders": 4, "worker_slots": 0},
+                ready | {"worker_orders": 4},
+            )
+        )
+        self.assertEqual(
+            result["worker_below_goal_wait"],
+            {"total_loops": 8, "longest": {"start": 0, "end": 8, "loops": 8}},
+        )
+        self.assertEqual(
+            result["worker_goal_met_wait"],
+            {"total_loops": 8, "longest": {"start": 8, "end": 12, "loops": 4}},
+        )
+
+    def test_last_slot_wait_includes_interval_with_final_worker_receipt(self):
+        stalled = {
+            "used": 199,
+            "cap": 200,
+            "minerals": 640,
+            "workers_committed": 16,
+            "worker_slots": 4,
+        }
+        final_order = stalled | {"workers_wanted": 17}
+        result = analyze(
+            host(
+                *([stalled] * 28),
+                final_order,
+                final_order | {"used": 200, "worker_orders": 1},
+            )
+        )
+        self.assertEqual(
+            result["last_slot_wait"],
+            {"total_loops": 116, "longest": {"start": 0, "end": 116, "loops": 116}},
+        )
+        self.assertEqual(result["worker_goal_met_wait"]["total_loops"], 112)
+        self.assertEqual(result["worker_below_goal_wait"]["total_loops"], 0)
+        self.assertEqual(result["army_order_wait"]["total_loops"], 0)
+        self.assertEqual(result["first_meaningful_wait"]["kind"], "last_slot_wait")
+        self.assertEqual(
+            result["first_meaningful_wait"]["context"]["workers_committed"], 16
+        )
+        self.assertEqual(
+            result["first_meaningful_wait"]["context"]["workers_wanted"], 16
+        )
+
+    def test_invalid_cadence_or_truncated_end(self):
+        report = host({}, {})
+        for end in (0, 8):
+            with (
+                self.subTest(end=end),
+                self.assertRaisesRegex(ValueError, "four loops"),
+            ):
+                analyze(report | {"end_tick": end})
+        report["checkpoints"][1]["tick"] = 8
+        with self.assertRaisesRegex(ValueError, "four loops"):
+            analyze(report | {"end_tick": 8})
+
+
+if __name__ == "__main__":
+    unittest.main()

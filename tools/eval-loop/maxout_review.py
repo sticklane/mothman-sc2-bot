@@ -1,0 +1,250 @@
+"""Summarize four-loop Rust macro observations from an unchallenged drill.
+
+Ticks and durations are SC2 game loops. Each interval is half-open and ends
+at the next observation. The final observation can establish a milestone,
+but has no subsequent interval to count. Waiting metrics describe exposure.
+They cannot determine affordability, policy intent, or preventability.
+"""
+
+from collections import Counter
+from itertools import pairwise
+
+STEP = 4
+MEANINGFUL_LOOPS = 112
+ARMY_WAIT_MINERALS = 150
+ARMY_WAIT_SUPPLY_ROOM = 2
+WORKER_WAIT_MINERALS = 50
+FLAT_SUPPLY_MINERALS = 400
+
+
+def _intervals(frames, matches, label):
+    """Collect adjacent qualifying sample pairs with the same label."""
+    spans = []
+    for first, second in pairwise(frames):
+        if not matches(first, second):
+            continue
+        start, end = first["tick"], second["tick"]
+        group = label(first)
+        if spans and spans[-1]["end"] == start and spans[-1]["group"] == group:
+            spans[-1]["end"] = end
+            spans[-1]["loops"] += STEP
+        else:
+            spans.append({"start": start, "end": end, "loops": STEP, "group": group})
+    return spans
+
+
+def _longest(spans):
+    return max(spans, key=lambda span: span["loops"], default=None)
+
+
+def _summary(spans):
+    longest = _longest(spans)
+    return {
+        "total_loops": sum(span["loops"] for span in spans),
+        "longest": {k: v for k, v in longest.items() if k != "group"}
+        if longest
+        else None,
+    }
+
+
+def _context(frame):
+    return {
+        key: frame.get(key)
+        for key in (
+            "used",
+            "cap",
+            "minerals",
+            "gas",
+            "pending_supply",
+            "rush_active",
+            "capacity",
+            "worker_slots",
+            "workers_wanted",
+            "workers_committed",
+        )
+    }
+
+
+def analyze(host):
+    """Return JSON-safe milestones and interval summaries for one host report.
+
+    `supply_milestones` records the first observed used supply at or above each
+    threshold. A null tick means the threshold was unobserved. `supply_at_cap`
+    covers used >= cap below the 200 supply cap. Its pending-provider split
+    uses the first observation of each interval. `army_order_wait` requires
+    mineral bank, supply room, basic combat prerequisites, an observed idle
+    basic site or Larva, and no increment in accepted army orders between
+    observations. It cannot certify affordability of any desired purchase.
+    `worker_goal_met_wait` and `worker_below_goal_wait` count potential worker
+    slots with no order receipt, split by the planner's committed worker
+    count and its current target. `last_slot_wait` separately counts 199/200.
+    Banked supply plateaus use the observed supply and mineral bank at the
+    start of each interval, including the interval before supply changes.
+    """
+    frames = host["checkpoints"]
+    if (
+        not frames
+        or frames[-1]["tick"] != host["end_tick"]
+        or any(frame["tick"] != index * STEP for index, frame in enumerate(frames))
+    ):
+        raise ValueError(
+            "expected checkpoints every four loops from zero through end_tick"
+        )
+
+    milestones = [
+        {
+            "supply": threshold,
+            "tick": next(
+                (frame["tick"] for frame in frames if frame["used"] >= threshold), None
+            ),
+        }
+        for threshold in range(20, 201, 20)
+    ]
+    at_cap = lambda frame: frame["used"] >= frame["cap"] and frame["cap"] < 200
+
+    cap_spans = _intervals(frames, lambda first, _: at_cap(first), lambda _: None)
+    cap_pending_loops = STEP * sum(
+        at_cap(frame) and frame["pending_supply"] for frame in frames[:-1]
+    )
+    army_wait = _intervals(
+        frames,
+        lambda first, second: (
+            first["army_ready"]
+            and first["minerals"] >= ARMY_WAIT_MINERALS
+            and first["cap"] - first["used"] >= ARMY_WAIT_SUPPLY_ROOM
+            and (first["idle_producers"] > 0 or first["larva"] > 0)
+            and first["army_orders"] == second["army_orders"]
+        ),
+        lambda _: None,
+    )
+
+    def worker_wait(first, second):
+        return (
+            first["worker_slots"] > 0
+            and first["minerals"] >= WORKER_WAIT_MINERALS
+            and first["cap"] > first["used"]
+            and first["worker_orders"] == second["worker_orders"]
+        )
+
+    worker_goal_met = _intervals(
+        frames,
+        lambda first, second: (
+            first["workers_committed"] >= first["workers_wanted"]
+            and worker_wait(first, second)
+        ),
+        lambda _: None,
+    )
+    worker_below_goal = _intervals(
+        frames,
+        lambda first, second: (
+            first["workers_committed"] < first["workers_wanted"]
+            and worker_wait(first, second)
+        ),
+        lambda _: None,
+    )
+    # A saturated mineral line can hide a long wait for the next eligible
+    # purchase. Use the actual staffing goal, including the rush worker cap.
+    opening_idle = _longest(
+        _intervals(
+            frames,
+            lambda first, second: (
+                first["army_orders"] == 0
+                and not first["army_ready"]
+                and first["minerals"] >= FLAT_SUPPLY_MINERALS
+                and first["workers_committed"] >= first["workers_wanted"]
+                and worker_wait(first, second)
+            ),
+            lambda first: first["workers_wanted"],
+        )
+    )
+    if opening_idle:
+        opening_idle["worker_goal"] = opening_idle.pop("group")
+        opening_idle["peak_minerals"] = max(
+            f["minerals"]
+            for f in frames[opening_idle["start"] // STEP : opening_idle["end"] // STEP]
+        )
+    last_slot = _intervals(
+        frames,
+        lambda first, _: first["used"] == 199 and first["cap"] == 200,
+        lambda _: None,
+    )
+    flat = _intervals(
+        frames,
+        lambda first, _: first["minerals"] >= FLAT_SUPPLY_MINERALS,
+        lambda frame: frame["used"],
+    )
+    longest_flat = _longest(flat)
+    if longest_flat:
+        longest_flat = {
+            **longest_flat,
+            "used": longest_flat["group"],
+            "peak_minerals": max(
+                frame["minerals"]
+                for frame in frames[
+                    longest_flat["start"] // STEP : longest_flat["end"] // STEP
+                ]
+            ),
+        }
+        del longest_flat["group"]
+
+    first_wait = min(
+        (
+            (span["start"], kind, span)
+            for kind, spans in (
+                ("supply_at_cap", cap_spans),
+                ("last_slot_wait", last_slot),
+                ("army_order_wait", army_wait),
+                ("worker_below_goal_wait", worker_below_goal),
+                ("banked_flat_supply", flat),
+            )
+            for span in spans
+            if span["loops"] >= MEANINGFUL_LOOPS
+        ),
+        key=lambda item: item[0],
+        default=None,
+    )
+    meaningful_wait = None
+    if first_wait:
+        start, kind, span = first_wait
+        waiting_frames = frames[start // STEP : span["end"] // STEP]
+        capacity_samples = Counter(
+            frame["capacity"]
+            for frame in waiting_frames
+            if frame.get("capacity") is not None
+        )
+        meaningful_wait = {
+            "kind": kind,
+            "start": start,
+            "end": span["end"],
+            "loops": span["loops"],
+            "context": _context(frames[start // STEP]),
+            "capacity_loops": {
+                reason: STEP * samples for reason, samples in capacity_samples.items()
+            },
+            "rush_active_loops": STEP
+            * sum(frame["rush_active"] for frame in waiting_frames),
+        }
+
+    cap_summary = _summary(cap_spans)
+    cap_summary["pending_provider_loops"] = cap_pending_loops
+    cap_summary["no_pending_provider_loops"] = (
+        cap_summary["total_loops"] - cap_pending_loops
+    )
+    army_summary = _summary(army_wait)
+    largest = max(frames, key=lambda frame: frame["minerals"])
+    return {
+        "supply_milestones": milestones,
+        "first_used_200": milestones[-1]["tick"],
+        "first_cap_200": next(
+            (frame["tick"] for frame in frames if frame["cap"] >= 200), None
+        ),
+        "supply_at_cap": cap_summary,
+        "army_order_wait": army_summary,
+        "last_slot_wait": _summary(last_slot),
+        "worker_goal_met_wait": _summary(worker_goal_met),
+        "worker_below_goal_wait": _summary(worker_below_goal),
+        "opening_idle_at_goal": opening_idle,
+        "largest_bank": {"tick": largest["tick"], **_context(largest)},
+        "longest_banked_flat_supply": longest_flat,
+        "first_meaningful_wait": meaningful_wait,
+    }

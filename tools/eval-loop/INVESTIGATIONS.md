@@ -37,9 +37,13 @@ decisions. Historical Racket experiments are outside the active queue.
    for each wait, including a deliberate save. Preserve the first defender
    and account for shared Larva, consumed Drones and Orbital morphs.
 
-   Test next against the actual book for each standard matchup. Then
-   exercise Random reveals and rush milestones. Keep safe and attacked
-   controls. Check workers and gas alongside initial defense, lost workers,
+   [Unchallenged max-out drills](SITUATION-TRAINING.md#test-unchallenged-macro-to-200-supply)
+   on Acropolis reached 200/200 in all 36 cases, including all 18 rush
+   launches and each pinned Random race. The 16-worker Terran and Protoss
+   wait occurs at the planner's staffing target. Gas and the natural both
+   require a finished first production structure. Check which purchase
+   can overlap construction while preserving the first defender.
+   Keep safe and attacked controls. Check workers and gas alongside initial defense, lost workers,
    army trades and completed expansions. A 16-Hatch opening and a Pool
    opening have different commitments. Use the prior Rust release and pro
    openings with the same intent as references. A command gap alone is
@@ -174,6 +178,16 @@ decisions. Historical Racket experiments are outside the active queue.
    is rejected. Site rejection memory and recovery from Contaminate
    already shipped. See `sequence-2001`, `flow-1755`, `ratio-2010`
    and `receipts-0531`.
+
+   In `maxout-1903/baseline`, every sampled cap below 200 already had a
+   pending provider. At the same tracker times from 2:01 to 5:57, standard
+   Terran was capped in 29.4% of samples versus 6.9% for pro Terran. Both
+   completed a median of six Depots by the end. The pro games were contested.
+   Reject the trial adding one purchase of headroom to projected demand.
+   Two of six reruns finished faster, three slower and one tied. Orders
+   diverged before treatment. Check the builder's travel and the first
+   changed order at a shared state before increasing the margin again.
+   See `maxout-1903/model/pro-supply.md` and `maxout-1903/margin`.
 
 ## Decisions already made
 

@@ -135,6 +135,52 @@ profiles before upload. This verifies coverage. Review changed outcomes
 and tactical drills before deciding to publish. Restoring the prior
 packages remains possible without the new comparison.
 
+### Test unchallenged macro to 200 supply
+
+Use the local Rust maxout binary and a trusted directory of eight Rust
+ladder ZIPs. The binary supplies the code under test. Verified archive
+manifests supply the release policies and action limits. The archive
+executables run their dry checks only. Keep builds and results under the
+arena. Use a new output directory when the binary, map, seed or limits
+change.
+
+```sh
+arena="$HOME/sc2-local-arena"
+checks="$arena/eval-loop/runtime/checks"
+ladder="$checks/gunnery-1830/checked/ladder"
+out="$checks/maxout-$(date +%Y%m%d-%H%M%S)"
+target=x86_64-unknown-linux-musl
+cargo +nightly-2026-08-15 build --offline --locked --release --bin maxout \
+  --manifest-path crates/mothman/Cargo.toml --target "$target" --target-dir "$out/build"
+cp "$out/build/$target/release/maxout" "$out/maxout"
+python3 -B tools/eval-loop/maxout.py "$out/maxout" "$ladder" \
+  "$arena/maps/AcropolisAIE.SC2Map" "$out" --seed 789 --jobs 4
+```
+
+The default matrix covers 36 cases. Each of the six fixed profiles faces
+all three opponent races. X and XR each run all nine pairings with the
+revealed race pinned so the draw cannot hide a build. The opponent issues
+zero commands. SC2 can start its miners automatically. No resources, units
+or upgrades are granted. The army stages toward the map interior on the
+home side so a rush can launch and return to ordinary production. Contact,
+guest disconnects and incomplete traces invalidate a drill.
+
+Open `matrix.md` for replay and trace links, or `matrix.json` for exact
+loops. A timeout at 20 game minutes retains its evidence and exits with
+status 1. Reuse the command to resume, or add `--review-only` to require
+existing captures. Repeat `--case T-v-Z --case XR-P-v-T` to produce a
+smaller `selection.md`. Change the horizon with `--minutes`.
+
+Compare time to 60, 100, 160 and 200 **used** supply alongside first army,
+expansions, rush launch, worker count and order errors. SC2 includes units
+in production. A 200 cap with less used supply is a separate milestone.
+The four-loop trace distinguishes pending supply, idle worker slots at
+or below the staffing goal, and 199/200 waits. Producer availability and
+a mineral bank alone cannot establish that an order should have fired.
+Reference books compare accepted orders in sequence. Check the first
+acceptance anywhere before calling a building missing. Validate any
+policy change under pressure before release.
+
 ### Diagnose an opening
 
 Use the previous and candidate Rust packages for each profile. Older

@@ -309,6 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reserve,
             steady,
             avoid_blocked_sites,
+            ..Default::default()
         },
         |game, world, data, map| {
             for receipt in receipts
