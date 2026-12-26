@@ -8,6 +8,7 @@ mod battery;
 mod book_trace;
 #[path = "chrono.rs"]
 mod chrono;
+mod creep;
 #[path = "inject.rs"]
 mod inject;
 #[path = "ladder.rs"]
@@ -395,6 +396,7 @@ pub fn play(
     let mut last_expansion_state = None;
     let mut planner = natural::Planner::default();
     let mut expansion = mothman::local::building::FirstBuilding::default();
+    let mut creep = creep::Creep::default();
     let mut starting_base = None;
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
@@ -922,6 +924,23 @@ pub fn play(
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
         external.extend(position);
+        if let Some(site) = &frame.natural
+            && let Some((tag, (x, y))) = expansion.expansion_retreat(&world, &data, site)
+            && game
+                .path_distances(tag, &[(x, y)])?
+                .into_iter()
+                .any(|length| length.is_finite() && length > 0.)
+        {
+            external.push(Candidate {
+                source: SUPPORT,
+                intent: mothman::arbitration::Intent::Escape,
+                ability: 16,
+                target: Target::Point { x, y },
+                tags: vec![tag],
+                value: 1,
+                events: std::num::NonZeroU32::MIN,
+            });
+        }
         if expand && let Some(before) = previous.as_deref() {
             planner.salvage(&world, before, &mut external);
         }
@@ -977,8 +996,18 @@ pub fn play(
         } else {
             mining.propose(&world, race, &slots, &mut external);
         }
-        if boost_pair {
-            chrono.propose(&world, &mut external);
+        // Speeding up the starting queue spends the first boost waiting
+        // for supply. Use the same observed delivery as the opening ledger.
+        let macro_boost = expand
+            && race == WorkerRace::Protoss
+            && !guard_expansion
+            && supply_opening.forecast_from.is_some();
+        if boost_pair || macro_boost {
+            chrono.propose(
+                &world,
+                macro_boost && (frame.threatened || frame.worker_raid || frame.shelter),
+                &mut external,
+            );
         }
         rallies.propose(&world, &data, &map, routes.as_ref(), &mut external);
         if support_tech && race == WorkerRace::Terran {
@@ -988,7 +1017,7 @@ pub fn play(
                 .max(stats.mules.last())
                 .is_none_or(|t| world.tick.saturating_sub(*t) > 4)
             {
-                scanner::propose(&world, &data, &mut external);
+                scanner::propose(&world, previous.as_deref(), &data, &mut external);
             }
             let excluded = siege.propose(&world, &data, &mut external);
             army.retain(|tag| excluded.binary_search(tag).is_err());
@@ -1014,6 +1043,11 @@ pub fn play(
                 value: 1,
                 tags: queens.to_vec(),
             });
+        }
+        if race == WorkerRace::Zerg {
+            let threatened =
+                danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+            creep.propose(&mut game, &world, &data, &map, threatened, &mut external)?;
         }
         let mut directives = Vec::new();
         if operations.divert(
@@ -1169,10 +1203,18 @@ pub fn play(
                     siege.accepted(world.tick, action);
                     tech_stats.transitions += 1;
                 }
-                if boost_pair && result.accepted() {
+                if result.accepted() && (boost_pair || macro_boost) {
+                    if macro_boost && origin.is_some_and(|o| o.source == 1) {
+                        chrono.production(&world, &data, action);
+                    }
                     chrono.accepted(world.tick, action);
                 }
                 if result.accepted() {
+                    if origin.is_some_and(|o| o.source == 1)
+                        && let Some(site) = &frame.natural
+                    {
+                        expansion.record_expansion_route(&world, &data, site, action);
+                    }
                     rallies.record(action);
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     if let Some(routes) = &mut routes {
@@ -1377,6 +1419,9 @@ pub fn play(
     }
     if trace_strategy {
         report["strategy"] = serde_json::Value::Array(strategy_rows);
+    }
+    if !guard_expansion && !chrono.casts.is_empty() {
+        report["chrono_casts"] = json!(chrono.casts);
     }
     if guard_expansion {
         if pylon_only || natural_battery {

@@ -15,7 +15,12 @@ const MULE: u32 = 268;
 const ORBITAL: u32 = 132;
 const ENERGY: f32 = 50.;
 
-pub(super) fn propose(world: &World, data: &UnitData, external: &mut Vec<Candidate>) {
+pub(super) fn propose(
+    world: &World,
+    previous: Option<&World>,
+    data: &UnitData,
+    external: &mut Vec<Candidate>,
+) {
     let Some(orbital) = world
         .allies
         .values()
@@ -34,7 +39,7 @@ pub(super) fn propose(world: &World, data: &UnitData, external: &mut Vec<Candida
     else {
         return;
     };
-    let (ability, target, value) = if let Some(enemy) = scan_target(world, data) {
+    let (ability, target, value) = if let Some(enemy) = scan_target(world, previous, data) {
         (
             SCAN,
             Target::Point {
@@ -59,11 +64,23 @@ pub(super) fn propose(world: &World, data: &UnitData, external: &mut Vec<Candida
     });
 }
 
-fn scan_target<'a>(world: &'a World, data: &UnitData) -> Option<&'a Unit> {
+fn scan_target<'a>(
+    world: &'a World,
+    previous: Option<&'a World>,
+    data: &UnitData,
+) -> Option<&'a Unit> {
     let artillery = data.units.get(&SIEGED)?;
+    // World only retains visible contacts. A gun that has just left
+    // vision can justify a point scan while our artillery can still fire.
+    // Never fire on the old tag or reuse an old position after a sighting.
+    let lost = previous
+        .into_iter()
+        .flat_map(|last| last.enemies.values())
+        .filter(|e| !world.enemies.contains_key(&e.tag));
     world
         .enemies
         .values()
+        .chain(lost)
         .filter(|e| {
             e.kind == SIEGED
                 && !e.flying
@@ -174,8 +191,8 @@ mod tests {
         let mut world = line();
         let mut external = Vec::new();
         let data = UnitData::default();
-        propose(&world, &data, &mut external);
-        propose(&world, &data, &mut external);
+        propose(&world, None, &data, &mut external);
+        propose(&world, None, &data, &mut external);
         assert_eq!(external.len(), 1);
         assert_eq!(external[0].ability, CALL_MULE);
         assert!(external[0].intent.metered());
@@ -197,8 +214,37 @@ mod tests {
         world.enemies.clear();
         world.allies.get_mut(&1).unwrap().energy = ENERGY - 1.;
         external.clear();
-        propose(&world, &data, &mut external);
+        propose(&world, None, &data, &mut external);
         assert!(external.is_empty());
+    }
+
+    #[test]
+    fn scan_only_at_a_lost_contact_that_our_guns_can_engage() {
+        let mut world = line();
+        let mut data = UnitData::default();
+        data.units.insert(
+            SIEGED,
+            UnitType {
+                ground_range: 13.,
+                ..UnitType::default()
+            },
+        );
+        let mut last = World::default();
+        last.enemies.insert(12, unit(12, SIEGED, 25.));
+        world.allies.insert(13, unit(13, SIEGED, 16.));
+        let mut orders = vec![];
+        propose(&world, Some(&last), &data, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 25., y: 0. });
+        world.dead_units.push(12);
+        assert!(scan_target(&world, Some(&last), &data).is_none());
+        world.dead_units.clear();
+        world.enemies.insert(12, unit(12, SIEGED, 24.));
+        assert!(scan_target(&world, Some(&last), &data).is_none());
+        world.enemies.clear();
+        world.allies.remove(&13);
+        assert!(scan_target(&world, Some(&last), &data).is_none());
     }
 
     #[test]
@@ -214,14 +260,14 @@ mod tests {
         );
         world.enemies.insert(12, unit(12, SIEGED, 25.));
         let mut orders = Vec::new();
-        propose(&world, &data, &mut orders);
+        propose(&world, None, &data, &mut orders);
         assert!(orders.is_empty());
         world.allies.get_mut(&1).unwrap().energy = 2. * ENERGY;
-        propose(&world, &data, &mut orders);
+        propose(&world, None, &data, &mut orders);
         assert_eq!(orders[0].ability, CALL_MULE);
         orders.clear();
         world.allies.insert(13, unit(13, SIEGED, 16.));
-        propose(&world, &data, &mut orders);
+        propose(&world, None, &data, &mut orders);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, SCAN);
         assert_eq!(orders[0].target, Target::Point { x: 25., y: 0. });

@@ -1,5 +1,6 @@
 //! Native exercise for the first production structure in each macro opening.
 use crate::{
+    actions::{Action, Target},
     economy::*,
     transport::game::LocalGame,
     world::{Unit, UnitData, World},
@@ -32,6 +33,8 @@ pub struct FirstBuilding {
     pub search: Option<ExpansionSearch>,
     #[serde(skip)]
     lost: Vec<(f32, f32)>,
+    #[serde(skip)]
+    route: Option<ExpansionRoute>,
     kind: u32,
     trigger_supply: u32,
     cost: (u32, u32),
@@ -43,6 +46,13 @@ pub struct FirstBuilding {
     placement: Option<(f32, f32)>,
     placements_checked: usize,
     pub builder: Option<u64>,
+}
+
+#[derive(Debug)]
+struct ExpansionRoute {
+    ability: u32,
+    placement: BuildingPlacement,
+    origin: (f32, f32),
 }
 
 fn clear_site(point: (f32, f32), visibility: Option<u8>, world: &World, data: &UnitData) -> bool {
@@ -60,6 +70,70 @@ fn clear_site(point: (f32, f32), visibility: Option<u8>, world: &World, data: &U
 }
 
 impl FirstBuilding {
+    /// Track only a safe, accepted build route so later changes can trigger
+    /// withdrawal without overriding a deliberately contested dispatch.
+    pub fn record_expansion_route(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+        action: &Action,
+    ) {
+        let Action::UnitCommand {
+            ability,
+            tags,
+            target: Target::Point { x, y },
+            queue: false,
+        } = action
+        else {
+            return;
+        };
+        let [tag] = tags.as_slice() else { return };
+        if !building.is_expansion() || *ability != building.ability() {
+            return;
+        }
+        self.route = world.allies.get(tag).and_then(|worker| {
+            safe_approach(worker, (*x, *y), &expansion_threats(world, data)).then_some(
+                ExpansionRoute {
+                    ability: *ability,
+                    placement: BuildingPlacement {
+                        builder: ProducerTag(*tag),
+                        x: *x,
+                        y: *y,
+                    },
+                    origin: (worker.x, worker.y),
+                },
+            )
+        });
+    }
+
+    /// Move only while SC2 still shows our exact build order at the head of
+    /// the queue and no foundation. The next observation owns reconciliation.
+    pub fn expansion_retreat(
+        &self,
+        world: &World,
+        data: &UnitData,
+        building: &ProductionBuilding,
+    ) -> Option<(u64, (f32, f32))> {
+        let route = self.route.as_ref()?;
+        let BuildingPlacement { builder, x, y } = route.placement;
+        let worker = world.allies.get(&builder.0)?;
+        let [order] = worker.orders.as_slice() else {
+            return None;
+        };
+        if building.ability() != route.ability
+            || order.ability != route.ability
+            || order.point != Some((x, y))
+            || building.progress(world, route.placement) != BuildingProgress::Ordered
+            || (worker.x, worker.y) == route.origin
+        {
+            return None;
+        }
+        let threats = expansion_threats(world, data);
+        (!safe_approach(worker, (x, y), &threats) && safe_approach(worker, route.origin, &threats))
+            .then_some((builder.0, route.origin))
+    }
+
     /// A placement query can succeed while the army that just destroyed
     /// the base is in fog. Check current vision at placement, even after a scout passed.
     pub fn observe_losses(&mut self, before: &World, world: &World) {
@@ -177,11 +251,16 @@ impl FirstBuilding {
         compare_routes: bool,
     ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
         let expansion = building.is_expansion();
-        if expansion
-            && compare_routes
-            && (building.completed_count() >= 2 || home_under_fire(world, data, false))
-        {
-            return self.find_repeat_expansion(game, world, data, building, hall);
+        if expansion && compare_routes {
+            let repeat = building.completed_count() >= 2 || home_under_fire(world, data, false);
+            if let Some(threats) = self.expansion_route_threats(world, data, repeat) {
+                let groups = if repeat {
+                    grouped_expansion_sites(hall, world, data, Some(&threats))
+                } else {
+                    expansion_sites(hall, world, data)
+                };
+                return self.find_screened_expansion(game, world, data, building, groups, &threats);
+            }
         }
         let route_expansion = expansion && compare_routes;
         if route_expansion {
@@ -298,16 +377,28 @@ impl FirstBuilding {
         Ok(Some(BuildingPlacement { builder, x, y }))
     }
 
-    fn find_repeat_expansion(
+    fn expansion_route_threats(
+        &self,
+        world: &World,
+        data: &UnitData,
+        repeat: bool,
+    ) -> Option<Vec<GroundThreat>> {
+        if !repeat && self.lost.is_empty() {
+            return None;
+        }
+        let threats = expansion_threats(world, data);
+        (repeat || !threats.is_empty()).then_some(threats)
+    }
+
+    fn find_screened_expansion(
         &mut self,
         game: &mut LocalGame,
         world: &World,
         data: &UnitData,
         building: &ProductionBuilding,
-        hall: &Unit,
+        groups: Vec<Vec<(f32, f32)>>,
+        threats: &[GroundThreat],
     ) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
-        let threats = expansion_threats(world, data);
-        let groups = grouped_expansion_sites(hall, world, data, Some(&threats));
         let builders: Vec<_> = building
             .producer_tags()
             .filter(|p| can_leave_line(world, &world.allies[&p.0]))
@@ -315,7 +406,7 @@ impl FirstBuilding {
         let mut batches = BTreeMap::<u64, Vec<_>>::new();
         for mut group in groups {
             group.retain(|p| !self.awaiting_clearance(*p, world, data));
-            if let Some((builder, sites)) = repeat_group(world, group, &builders, &threats) {
+            if let Some((builder, sites)) = repeat_group(world, group, &builders, threats) {
                 batches.entry(builder.0).or_default().push(sites);
             }
         }
@@ -1206,6 +1297,151 @@ mod tests {
         assert!(!clear_site(point, Some(2), &now, &data));
         now.dead_units.push(2);
         assert!(clear_site(point, Some(2), &now, &data));
+    }
+
+    #[test]
+    fn replacement_expansion_screens_the_builder_route_under_fire() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            110,
+            UnitType {
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 110,
+                x: 10.,
+                y: 0.,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                radius: 0.5,
+                ..Default::default()
+            },
+        );
+
+        let mut expansion = FirstBuilding::default();
+        assert!(
+            expansion
+                .expansion_route_threats(&world, &data, false)
+                .is_none()
+        );
+        expansion.lost.push((16., 0.));
+        let threats = expansion
+            .expansion_route_threats(&world, &data, false)
+            .unwrap();
+        let unsafe_site = (24., 0.);
+        let alternate = (0., 24.);
+        let (_, sites) = repeat_group(
+            &world,
+            vec![unsafe_site, alternate],
+            &[ProducerTag(1)],
+            &threats,
+        )
+        .unwrap();
+        assert_eq!(sites, [alternate]);
+
+        world.dead_units.push(5);
+        assert!(
+            expansion
+                .expansion_route_threats(&world, &data, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn accepted_expansion_retreats_only_while_the_same_unfounded_route_is_owned() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let building = OpeningBuilding::expansion(WorkerRace::Terran);
+        let ability = 318;
+        data.units.insert(
+            building.kind(),
+            UnitType {
+                ability,
+                mineral_cost: 400,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: WorkerRace::Terran.worker_type(),
+                health: 45.,
+                progress: 1.,
+                radius: 0.5,
+                ..Default::default()
+            },
+        );
+        let plan = ProductionBuilding::observe(&world, &data, building).unwrap();
+        let command = Action::UnitCommand {
+            ability,
+            tags: vec![1],
+            target: Target::Point { x: 20., y: 0. },
+            queue: false,
+        };
+        let mut expansion = FirstBuilding::default();
+        expansion.record_expansion_route(&world, &data, &plan, &command);
+        let order = crate::world::Order {
+            ability,
+            point: Some((20., 0.)),
+            ..Default::default()
+        };
+        let worker = world.allies.get_mut(&1).unwrap();
+        worker.x = 3.;
+        worker.orders.push(order.clone());
+        assert_eq!(expansion.expansion_retreat(&world, &data, &plan), None);
+
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                kind: 110,
+                x: 10.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            expansion.expansion_retreat(&world, &data, &plan),
+            Some((1, (0., 0.)))
+        );
+        let mut intentional = FirstBuilding::default();
+        intentional.record_expansion_route(&world, &data, &plan, &command);
+        assert_eq!(intentional.expansion_retreat(&world, &data, &plan), None);
+
+        world.allies.get_mut(&1).unwrap().orders[0].point = Some((21., 0.));
+        assert_eq!(expansion.expansion_retreat(&world, &data, &plan), None);
+        world.allies.get_mut(&1).unwrap().orders[0] = order;
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: building.kind(),
+                x: 20.,
+                health: 100.,
+                progress: 0.1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(expansion.expansion_retreat(&world, &data, &plan), None);
     }
 
     #[test]

@@ -1,14 +1,15 @@
-//! Boost only an observed training order that the opening plan requested.
+//! Boost a paid production order only while it is observed at the front of its queue.
 use mothman::{
     actions::{Action, Target},
     arbitration::Intent,
     scheduler::Candidate,
-    world::{Unit, World},
+    world::{Unit, UnitData, World},
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const NEXUS: u32 = 59;
+#[cfg(test)]
 const GATEWAY: u32 = 62;
 // SC2 4.10 ChronoBoostEnergyCost and its visible target buff.
 pub(super) const BOOST: u32 = 3755;
@@ -49,7 +50,28 @@ impl Chrono {
         self.requested.insert(producer, train);
     }
 
-    pub fn propose(&mut self, world: &World, external: &mut Vec<Candidate>) {
+    // Only the production ledger calls this, after SC2 accepts a command.
+    // Worker construction and warp-ins have targets and cannot be accelerated.
+    pub fn production(&mut self, world: &World, data: &UnitData, action: &Action) {
+        let Action::UnitCommand {
+            ability,
+            tags,
+            target: Target::None,
+            queue: false,
+        } = action
+        else {
+            return;
+        };
+        for tag in tags {
+            if let Some(u) = world.allies.get(tag)
+                && data.units.get(&u.kind).is_some_and(|t| t.structure)
+            {
+                self.request(*tag, *ability);
+            }
+        }
+    }
+
+    pub fn propose(&mut self, world: &World, reserve_recall: bool, external: &mut Vec<Candidate>) {
         for cast in &mut self.casts {
             if cast.buff_tick.is_none()
                 && world.tick == cast.tick.saturating_add(4)
@@ -65,11 +87,10 @@ impl Chrono {
         // to a later production cycle on a reused building.
         self.requested.retain(|tag, train| {
             world.allies.get(tag).is_some_and(|producer| {
-                producer.kind == GATEWAY
-                    && ready(world, producer)
+                ready(world, producer)
                     && may_boost(
                         producer.orders.first().is_some_and(|o| o.ability == *train),
-                        producer.powered,
+                        producer.kind == NEXUS || producer.powered,
                         producer.buffs.contains(&BUFF),
                         world.allies.values().any(|n| {
                             n.kind == NEXUS
@@ -90,13 +111,13 @@ impl Chrono {
                 u.kind == NEXUS
                     && ready(world, u)
                     && u.energy.is_finite()
-                    && u.energy >= ENERGY
+                    && u.energy >= if reserve_recall { 2. * ENERGY } else { ENERGY }
                     && !u.orders.iter().any(|o| o.ability == BOOST)
                     && !external.iter().any(|c| c.tags.contains(&u.tag))
             })
             .collect();
         sources.sort_by(|a, b| b.energy.total_cmp(&a.energy).then(a.tag.cmp(&b.tag)));
-        let targets: Vec<_> = self
+        let mut targets: Vec<_> = self
             .requested
             .keys()
             .filter(|&&tag| {
@@ -106,6 +127,13 @@ impl Chrono {
             })
             .copied()
             .collect();
+        // Prefer a fresh order when several queues can use the same energy.
+        targets.sort_by(|a, b| {
+            world.allies[a]
+                .order_progress
+                .total_cmp(&world.allies[b].order_progress)
+                .then(a.cmp(b))
+        });
         for (caster, tag) in sources.into_iter().zip(targets) {
             external.push(Candidate {
                 source: 3,
@@ -171,10 +199,40 @@ mod tests {
     }
 
     #[test]
+    fn boost_current_paid_work_without_spending_defensive_energy() {
+        let (mut w, _) = fixture();
+        let mut c = Chrono::default();
+        let nexus = w.allies.get_mut(&1).unwrap();
+        nexus.powered = false;
+        let mut data = UnitData::default();
+        data.units.entry(NEXUS).or_default().structure = true;
+        let train = Action::UnitCommand {
+            ability: 1006,
+            tags: vec![1],
+            target: Target::None,
+            queue: false,
+        };
+        c.production(&w, &data, &train);
+        let mut out = vec![];
+        c.propose(&w, true, &mut out);
+        assert!(out.is_empty());
+        w.allies.get_mut(&1).unwrap().energy = 2. * ENERGY;
+        c.propose(&w, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].tags, [1]);
+        assert_eq!(out[0].target, Target::Unit(1));
+        assert!(out[0].intent.metered());
+        w.allies.get_mut(&1).unwrap().orders.clear();
+        out.clear();
+        c.propose(&w, false, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn distinct_casts_preserve_worker_orders_and_record_the_observed_buff() {
         let (mut w, mut c) = fixture();
         let mut out = vec![];
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].tags, [1]);
         assert_eq!(out[0].target, Target::Unit(3));
@@ -193,11 +251,11 @@ mod tests {
         out.clear();
         w.tick = 4;
         w.allies.get_mut(&3).unwrap().buffs.push(BUFF);
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert_eq!(c.casts[0].buff_tick, Some(4));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].target, Target::Unit(4));
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert_eq!(out.len(), 1);
     }
 
@@ -214,11 +272,11 @@ mod tests {
         );
         w.allies.get_mut(&4).unwrap().buffs.push(BUFF);
         let mut out = vec![];
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert!(out.is_empty());
         w.allies.get_mut(&3).unwrap().orders.remove(0);
         w.allies.get_mut(&4).unwrap().buffs.clear();
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert!(out.is_empty());
         c.request(3, 917);
         c.request(4, 917);
@@ -228,7 +286,7 @@ mod tests {
             ..Default::default()
         });
         w.allies.get_mut(&4).unwrap().powered = false;
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert!(out.is_empty());
     }
 
@@ -237,15 +295,15 @@ mod tests {
         let (mut w, mut c) = fixture();
         w.allies.get_mut(&2).unwrap().energy = 49.;
         let mut out = vec![];
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert_eq!(out.len(), 1);
         out[0].ability = 1006;
         out[0].target = Target::None;
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert_eq!(out.len(), 1);
         w.dead_units.push(1);
         out.clear();
-        c.propose(&w, &mut out);
+        c.propose(&w, false, &mut out);
         assert!(out.is_empty());
     }
 }
