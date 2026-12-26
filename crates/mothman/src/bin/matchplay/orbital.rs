@@ -43,7 +43,14 @@ impl Frame {
             && pending_base(world, COMMAND_CENTER, data, |progress, hall, danger| {
                 !danger && (1. - progress) * hall.build_loops >= orbital.build_loops
             });
-        let reserve = if idle_window {
+        let booked = self.book_order.filter(|job| {
+            job.triggered
+                && job.ready
+                && mothman::books::symbols::command(&job.step.target_sym) == Some(orbital.ability)
+        });
+        let reserve = if booked.is_some() {
+            0
+        } else if idle_window {
             self.combat.price().minerals
         } else if (support.unit.observed_pending() || support.unit.completed_units() > 0)
             && world
@@ -67,14 +74,19 @@ impl Frame {
                 .allies
                 .values()
                 .any(|u| u.kind == BARRACKS && ready(u))
-            || world.allies.values().any(|u| {
-                live(u)
-                    && (matches!(u.kind, ORBITAL | ORBITAL_FLYING)
-                        || (u.kind == COMMAND_CENTER
-                            && u.orders
-                                .iter()
-                                .any(|order| order.ability == orbital.ability)))
-            })
+            || world
+                .allies
+                .values()
+                .filter(|u| {
+                    live(u)
+                        && (matches!(u.kind, ORBITAL | ORBITAL_FLYING)
+                            || (u.kind == COMMAND_CENTER
+                                && u.orders
+                                    .iter()
+                                    .any(|order| order.ability == orbital.ability)))
+                })
+                .count()
+                >= booked.map_or(1, |job| job.step.target_count as usize)
         {
             return None;
         }

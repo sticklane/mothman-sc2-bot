@@ -332,6 +332,17 @@ impl Catalog {
         &self.books
     }
 
+    /// The catalog exports standard openings as followups alongside reactive branches.
+    pub fn macro_books(&self) -> impl Iterator<Item = &Playbook> {
+        self.followups.iter().filter(|book| {
+            book.cheese_meta.is_none()
+                && matches!(
+                    book.source.split('/').nth(1),
+                    Some("terran" | "zerg" | "protoss")
+                )
+        })
+    }
+
     pub fn lookup(&self, id: &str) -> Option<&Playbook> {
         self.books
             .iter()

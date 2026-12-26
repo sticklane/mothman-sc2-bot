@@ -96,6 +96,10 @@ class PrefixTests(TestCase):
         run["harvest"] = {"samples": rows}
         verify(run, CASE, 789, 16, through_contact=True, through_limit=True)
         measured = outcome(run)
+        self.assertEqual(measured["opening"]["cutoff_tick"], 0)
+        self.assertIsNone(measured["opening"]["play_book"])
+        self.assertEqual(measured["opening"]["reference_book"], "PvT-19-NEXUS-BLINK-COLOSSUS")
+        self.assertNotIn("opening", outcome(dict(run, rush_goal=True)))
         self.assertEqual(measured["supply_ticks"]["199"], 8)
         self.assertEqual(measured["supply_ticks"]["200"], 8)
         self.assertEqual(measured["end_supply"], 198)
@@ -169,6 +173,9 @@ class PrefixTests(TestCase):
                     path, output, CASE, 789, 16, ("build", "map"), through_contact=False
                 )
 
+            with self.assertRaisesRegex(ValueError, "book trial"):
+                reuse(host=dict(host(), play_book="PvT-19-NEXUS-BLINK-COLOSSUS"))
+            self.assertFalse(output.exists())
             for change in (
                 {"binary_sha256": "other"}, {"map_sha256": "other"},
                 {"host": dict(host(), seed=12)}, {"start": [138, 33]},

@@ -10,9 +10,21 @@ from itertools import pairwise, zip_longest
 from pathlib import Path
 
 from maxout import LOOPS_PER_MINUTE, cases
-from maxout_compare import TEMPO_ORDERS, command_changed, production_tempo, start_position
+from maxout_books import compare as compare_book
+from maxout_compare import (
+    TEMPO_ORDERS,
+    command_changed,
+    production_tempo,
+    start_position,
+)
 from maxout_duel import CAPS, POLICY_FLAGS
-from maxout_review import collected, first_supply, harvest_windows, mineral_balance, production_readiness
+from maxout_review import (
+    collected,
+    first_supply,
+    harvest_windows,
+    mineral_balance,
+    production_readiness,
+)
 from native_match import BINARY, RUN_MATCH, publish_replay, replay_capture
 from native_opening import IMAGE, PORT, SC2, SC2_HOME, sha256
 
@@ -227,6 +239,14 @@ def outcome(host):
             "minerals": collected(samples, 5),
             "gas": collected(samples, 6),
         }
+        reference = compare_book(host, host.get("opponent_requested"))
+        if reference and reference["opening"]:
+            result["opening"] = {
+                "reference_book": reference["reference_book"],
+                "play_book": host.get("play_book"),
+                "release": host.get("book_release"),
+                **reference["opening"],
+            }
     return result
 
 
@@ -395,6 +415,7 @@ def run(
     *,
     through_contact=False,
     through_limit=False,
+    book=None,
 ):
     arena = map_path.parent.parent
     name = f"mothman-prefix-{uuid.uuid4().hex}"
@@ -435,6 +456,8 @@ def run(
         command.append("--through-contact")
     if through_limit:
         command.append("--through-limit")
+    if book:
+        command.extend(["--play-book", book, "--study-from", str(STEP)])
     with replay_capture(command, replay, arena) as capture:
         try:
             process = subprocess.run(
@@ -444,6 +467,8 @@ def run(
             subprocess.run(["podman", "rm", "--force", name], check=False, timeout=15)
             raise
         host = json.loads(process.stdout)
+        if (host.get("play_book") or "").lower() != (book or "").lower():
+            raise ValueError("opening book differs from requested setting")
         verify(host, case, seed, limit, through_contact=through_contact, through_limit=through_limit)
         if (sha256(binary), sha256(map_path)) != hashes:
             raise ValueError("executable or map changed during the prefix run")
@@ -460,6 +485,8 @@ def run(
 def reuse_baseline(path, replay, case, seed, limit, hashes, *, through_contact, through_limit=False):
     """Reuse an unchanged control after checking its inputs and starting position."""
     row = json.loads(path.read_bytes())
+    if row["host"].get("play_book"):
+        raise ValueError("a book trial cannot be reused as an ordinary baseline")
     verify(row["host"], case, seed, limit, through_contact=through_contact, through_limit=through_limit)
     source = path.with_suffix(".SC2Replay")
     # JSON turns the replay coordinate pair into a list. Keep the same
@@ -484,6 +511,7 @@ def main():
     cli.add_argument("out", type=Path)
     cli.add_argument("--case", required=True)
     cli.add_argument("--seed", type=int, default=789)
+    cli.add_argument("--candidate-book", help="test a named standard opening on the candidate only")
     cli.add_argument("--limit", type=int, default=26880, help="SC2 game loops")
     cli.add_argument(
         "--reuse-baseline", type=Path,
@@ -559,6 +587,7 @@ def main():
                 (digest, map_hash),
                 through_contact=args.through_contact,
                 through_limit=args.through_limit,
+                book=args.candidate_book if label == "candidate" else None,
             )
         (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
         results.append(result)

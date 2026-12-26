@@ -193,9 +193,10 @@ impl Stats {
             Admission::Research(id) if id.0 == research::GLIAL => {
                 self.glial_order.get_or_insert(tick);
             }
-            Admission::Research(_) => {
+            Admission::Research(id) if id.0 == research::METABOLIC_BOOST => {
                 self.speed_order.get_or_insert(tick);
             }
+            Admission::Research(_) => {}
             Admission::Army { kind: 37 | 39, .. } => self.buildings_ordered += 1,
             Admission::Army { kind: 126, .. } => self.queens_ordered += 1,
             Admission::Gas { .. } => {
@@ -298,6 +299,7 @@ pub fn play(
         research_stim,
         research_glial,
         book_gas,
+        play_book,
         shadow_book,
         shadow_models,
         reinforce_models,
@@ -336,6 +338,7 @@ pub fn play(
     let mut mobility = None;
     let mut glial = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
+    let mut script = macro_plan::book_order::Opening::new(shadow_book);
     let mut routes = route_recovery.then(operations::routes::Routes::default);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -656,6 +659,12 @@ pub fn play(
                 stats.first_gas_income.get_or_insert(world.tick);
             }
         }
+        if play_book && study_start.is_some_and(|start| world.tick >= start) {
+            let job = books.as_ref().and_then(|trace| trace.next);
+            let danger = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+            frame.book_order = script.observe(&world, job, danger);
+            frame.prepare_book_sites(&mut script, &mut game, &world, &data, &structures)?;
+        }
         let queens = frame.queen.as_ref().map_or(&[][..], |q| q.completed_tags());
         let buffs = world
             .allies
@@ -847,15 +856,18 @@ pub fn play(
             stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data),
         )?;
         frame.prepared_supply = prepared;
-        let mut placement = None;
+        let mut decision = macro_plan::Decision::default();
         let plan = frame.reserve(
             &mut game,
             &world,
             &data,
             &mut ledger,
-            &mut placement,
+            &mut decision,
             (build_natural, &mut expansion),
         )?;
+        if let (Some(trace), Some(kind)) = (&mut books, decision.book) {
+            trace.note_choice(world.tick, kind);
+        }
         if maxout && let Some(sample) = checkpoints.last_mut() {
             sample["expansion_action"] = json!(build_natural);
             if let Some(search) = &expansion.search
@@ -864,7 +876,7 @@ pub fn play(
                 sample["expansion_search"] = json!(search);
             }
         }
-        if let Some(reason) = frame.capacity(world.minerals, placement) {
+        if let Some(reason) = frame.capacity(world.minerals, decision.placement) {
             if maxout && let Some(frame) = checkpoints.last_mut() {
                 frame["capacity"] = json!(reason);
             }
@@ -1305,6 +1317,10 @@ pub fn play(
     }
     if let Some(trace) = books {
         report["book_trace"] = trace.finish();
+        if play_book {
+            report["play_book"] = json!(shadow_book.unwrap().id);
+            report["book_release"] = json!(script.release);
+        }
         if book_gas {
             report["book_gas"] = json!(true);
         }

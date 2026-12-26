@@ -181,10 +181,23 @@ class DrillTests(unittest.TestCase):
         self.assertIn("| 15 at 0 | 0 | 0 | - | 4 | yes |", report)
         self.assertIn("1 of 1 traced openings", report)
         self.assertIn("1 of 1 opening blocks", report)
+        game["checkpoints"][0].update(minerals=100, worker_slots=1, idle_producers=1)
+        self.assertIn("| worker + army at 0 | -4 | - |", markdown([self.review()]))
         game["purchases"] = []
         legacy = self.review()
         self.assertIsNone(legacy["first_supply"])
         self.assertIn("| unknown |", markdown([row, legacy]))
+
+    def test_opening_table_includes_late_purchases_and_missing_steps(self):
+        game = self.game["host"]
+        game["checkpoints"][0].update(used=15)
+        game["purchases"] = [{"tick": 0, "ability": 319, "result": 1}]
+        row = self.review()
+        report = markdown([row])
+        self.assertIn("Build orders through 50 supply", report)
+        self.assertIn("supply-depot #1 due at 14, observed 15", report)
+        row["reference"]["opening"] = None
+        self.assertNotIn("Build orders through 50 supply", markdown([row]))
 
     def test_reports_half_supply_loops_and_unknown_legacy_time(self):
         legacy = markdown([self.review()])

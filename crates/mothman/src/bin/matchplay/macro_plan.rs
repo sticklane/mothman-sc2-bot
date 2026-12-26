@@ -110,7 +110,11 @@ pub fn parallel_purchase(ready: bool, blocked: bool, funded: bool, pending: bool
     ready && blocked && funded && !pending
 }
 
-// The first delivery ends the scripted opening for the rest of this match.
+#[path = "book_order.rs"]
+pub(super) mod book_order;
+
+// First delivery releases the initial provider lock. A build order
+// can still control later purchases, including additional providers.
 // An accepted order or a foundation alone can still be cancelled.
 #[derive(Default)]
 pub(super) struct SupplyOpening {
@@ -129,8 +133,17 @@ impl SupplyOpening {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Decision {
+    pub placement: Option<bool>,
+    pub book: Option<&'static str>,
+}
+
 pub struct Frame {
     forecasting: bool,
+    pub(super) book_order: Option<book_order::Job>,
+    book_product: Option<CombatProduction>,
+    book_site: Option<(OpeningBuilding, ProductionBuilding)>,
     pub(super) prepared_supply: Option<SupplyTarget>,
     pub(super) gas_receipt: Option<u32>,
     pub(super) book_gas_due: bool,
@@ -425,6 +438,9 @@ impl Frame {
         };
         Ok(Self {
             forecasting: false,
+            book_order: None,
+            book_product: None,
+            book_site: None,
             prepared_supply: None,
             gas_receipt: None,
             support: None,
@@ -506,7 +522,13 @@ impl Frame {
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
+                .chain(self.book_site.iter().flat_map(|(_, b)| b.open_slots()))
                 .chain(self.advanced.iter().flat_map(CombatProduction::open_slots))
+                .chain(
+                    self.book_product
+                        .iter()
+                        .flat_map(CombatProduction::open_slots),
+                )
                 .chain(self.support.iter().flat_map(|s| s.building.open_slots()))
                 .chain(
                     self.support
@@ -519,6 +541,11 @@ impl Frame {
             self.workers
                 .occupied_producers()
                 .chain(self.combat.occupied_producers())
+                .chain(
+                    self.book_product
+                        .iter()
+                        .flat_map(CombatProduction::occupied_producers),
+                )
                 .chain(
                     self.support
                         .iter()
@@ -1122,7 +1149,7 @@ impl Frame {
         world: &World,
         data: &UnitData,
         ledger: &'a mut ResourceLedger,
-        placement: &mut Option<bool>,
+        decision: &mut Decision,
         (build_natural, expansion): (super::natural::Action, &mut FirstBuilding),
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
@@ -1176,6 +1203,15 @@ impl Frame {
         }
         let wave_due = self.opening.is_some_and(|o| o.started < o.book.first_lings);
         let opening = self.opening_supply(world);
+        if self.forecasting
+            && let Some(job) = self.book_order
+        {
+            if let Some(order) = self.book_purchase(game, world, data, bank, job, expansion)? {
+                decision.book = Some(order.name());
+                return Ok(order.reserve(ledger));
+            }
+            decision.book = Some("fallback");
+        }
         let goal = opening.map_or_else(
             || self.supply_goal(world, data, bank, demand, build_natural),
             u32::from,
@@ -1443,7 +1479,7 @@ impl Frame {
                     .map(|order| PurchasePlan::Building(self.tech, order)));
             }
             let site = state.find_sheltered(game, world, data, &self.building)?;
-            *placement = Some(site.is_some());
+            decision.placement = Some(site.is_some());
             if let Some(place) = site {
                 return Ok(self
                     .building

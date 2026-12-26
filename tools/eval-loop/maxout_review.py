@@ -159,6 +159,26 @@ def first_supply(host):
             ],
             "forecast_on_delivery": forecast == rise,
         }
+        # A full supply bar can precede the next open production slot.
+        # Keep the strict cap deadline and the funded opportunity separate.
+        capped = [f for f in opening if _at_cap(f)]
+        keys = {"workers_committed", "workers_wanted", "worker_slots", "army_ready", "idle_producers"}
+        if host["race"] == "Zerg":
+            keys.add("larva")
+        if all(keys <= f.keys() for f in capped):
+            result["first_ready"] = None
+            for frame in capped:
+                worker_ready, army_ready, _ = _production_availability(frame, host["race"])
+                if worker_ready or army_ready:
+                    latest = frame["tick"] - lead
+                    result["first_ready"] = {
+                        "tick": frame["tick"],
+                        "worker": worker_ready,
+                        "army": army_ready,
+                        "deadline": latest,
+                        "minerals_at_deadline": frames[latest // STEP]["minerals"] if latest >= 0 else None,
+                    }
+                    break
     return result
 
 

@@ -260,6 +260,36 @@ class LaterSupplyTest(unittest.TestCase):
 
 
 class FirstSupplyTest(unittest.TestCase):
+    def test_worker_opportunity_has_its_own_deadline_and_requires_a_slot(self):
+        g = host(
+            {"minerals": 30}, {"minerals": 70}, {"minerals": 100},
+            {"used": 15}, {"used": 15, "worker_slots": 1}, {"cap": 23},
+        )
+        g.update(race="Terran", purchases=[{"tick": 8, "ability": 319, "result": 1}],
+                 opening_supply={"due": 4, "funded_slot": 8, "forecast": 20})
+        result = first_supply(g)
+        self.assertEqual(result["deadline"], 0)
+        self.assertEqual(result["minerals_at_deadline"], 30)
+        self.assertEqual(result["first_ready"], {
+            "tick": 16, "worker": True, "army": False,
+            "deadline": 4, "minerals_at_deadline": 70,
+        })
+        g["checkpoints"][4]["worker_slots"] = 0
+        self.assertIsNone(first_supply(g)["first_ready"])
+        del g["checkpoints"][3]["worker_slots"]
+        self.assertNotIn("first_ready", first_supply(g))
+
+    def test_first_ready_requires_larva_and_preserves_a_negative_deadline(self):
+        g = host({"used": 14, "cap": 14, "worker_slots": 1},
+                 {"used": 14, "cap": 14, "larva": 1, "idle_producers": 1},
+                 {"cap": 22})
+        g.update(race="Zerg", purchases=[{"tick": 0, "ability": 1344, "result": 1}],
+                 opening_supply={"due": 0, "funded_slot": 0, "forecast": 8})
+        self.assertEqual(first_supply(g)["first_ready"], {
+            "tick": 4, "worker": False, "army": True,
+            "deadline": -4, "minerals_at_deadline": None,
+        })
+
     def test_book_distinguishes_money_or_slot_wait_from_dispatch(self):
         g = host({"used": 13}, {"used": 14}, {"used": 14}, {"used": 15}, {"cap": 23})
         g.update(race="Terran", purchases=[{"tick": 12, "result": 1, "ability": 319}])

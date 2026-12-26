@@ -8,6 +8,15 @@ def receipt(tick, ability, result=1):
     return {"tick": tick, "ability": ability, "result": result}
 
 
+def opening_host(race, samples, purchases, **flags):
+    return {
+        "race": race,
+        "checkpoints": [{"tick": tick, "used": used} for tick, used in samples],
+        "purchases": purchases,
+        **flags,
+    }
+
+
 class MaxoutBooksTest(unittest.TestCase):
     def test_selects_the_nine_resolved_macro_references(self):
         references = set()
@@ -88,3 +97,129 @@ class MaxoutBooksTest(unittest.TestCase):
         self.assertIsNone(compare({"race": "Protoss"}, "Random"))
         with patch("maxout_books._references", return_value=({}, {})):
             self.assertIsNone(compare({"race": "Zerg"}, "Terran"))
+
+    def test_opening_counts_initial_assets_and_keeps_actual_order_supply(self):
+        host = opening_host(
+            "Zerg",
+            [(0, 12), (4, 13), (8, 15), (12, 18), (16, 21), (20, 51)],
+            [
+                receipt(0, 1344, 3),
+                receipt(4, 1344),
+                receipt(8, 1152),
+                receipt(12, 1155),
+                receipt(16, 1344),
+                receipt(20, 1152),
+            ],
+        )
+        opening = compare(host, "Terran")["opening"]
+        self.assertEqual(opening["cutoff_tick"], 20)
+        self.assertEqual(opening["last_tick"], 16)
+        rows = {(row["target"], row["reference_count"]): row for row in opening["steps"]}
+        for key, tick, used, status in [
+            (("overlord", 2), 4, 13, "on-trigger"),
+            (("hatchery", 2), 8, 15, "early"),
+            (("spawning-pool", 1), 12, 18, "late"),
+            (("overlord", 3), 16, 21, "late"),
+            (("hatchery", 3), None, None, "missing"),
+        ]:
+            with self.subTest(key=key):
+                row = rows[key]
+                self.assertEqual(
+                    (row["accepted_tick"], row["used_at_order"], row["status"]),
+                    (tick, used, status),
+                )
+
+    def test_opening_includes_supply_50_and_counts_paired_units(self):
+        steps = [
+            {
+                "index": index,
+                "target_sym": "zergling",
+                "target_count": count,
+                "trigger": {"kind": "supply", "threshold": threshold},
+                "tech": {"spawn_count": 2},
+            }
+            for index, (count, threshold) in enumerate([(2, 20), (4, 50), (6, 50), (8, 52)])
+        ]
+        host = opening_host(
+            "Zerg",
+            [(0, 12), (8, 20), (12, 50), (16, 50), (20, 51), (24, 49)],
+            [receipt(tick, 1343) for tick in (8, 16, 20, 24)],
+        )
+        catalog = {"ZvT": {"id": "fixture", "matchup": "ZvT", "steps": steps}}
+        with patch("maxout_books._references", return_value=(catalog, {1343: "zergling"})):
+            opening = compare(host, "Terran")["opening"]
+        self.assertEqual(opening["supply_limit"], 50)
+        observed = opening["steps"]
+        self.assertEqual([row["index"] for row in observed], [0, 1, 2])
+        self.assertEqual([row["status"] for row in observed], ["on-trigger", "on-trigger", "missing"])
+        self.assertEqual([r["ordinal"] for r in observed[1]["orders"]], [3, 4])
+        self.assertEqual([r["accepted_tick"] for r in observed[1]["orders"]], [16, 16])
+
+    def test_opening_censors_truncated_or_unsampled_orders(self):
+        host = opening_host(
+            "Terran", [(0, 12), (8, 14), (12, 50)], [receipt(6, 319), receipt(16, 321)]
+        )
+        opening = compare(host, "Zerg")["opening"]
+        self.assertIsNone(opening["cutoff_tick"])
+        self.assertEqual(opening["steps"][0]["accepted_tick"], 6)
+        self.assertIsNone(opening["steps"][0]["used_at_order"])
+        self.assertEqual(opening["steps"][0]["status"], "censored")
+        self.assertEqual(opening["steps"][1]["status"], "censored")
+        self.assertIsNone(opening["steps"][1]["accepted_tick"])
+
+    def test_opening_frontier_distinguishes_receipts_from_ready_book_steps(self):
+        def trace(tick, steps, readiness, choice="fallback"):
+            return {
+                "world": {"frame": tick},
+                "front": {
+                    "steps": steps,
+                    "active_id": "TvZ-REAPER-FE-111-BIO-TANK",
+                    "handoff": False,
+                },
+                "readiness": readiness,
+                "choice": choice,
+            }
+
+        ready = [[True, True]] * 4
+        unready_reaper = [*ready[:3], [True, False]]
+        host = opening_host(
+            "Terran",
+            [(0, 12), (4, 14), (8, 16), (12, 18), (16, 50), (20, 51)],
+            [receipt(4, 319)],
+            book_trace=[
+                trace(4, [1, 3], unready_reaper),
+                trace(8, [1, 3], ready),
+                trace(12, [3], ready, "save"),
+                trace(16, [3], ready),
+                trace(20, [3], ready),
+            ],
+        )
+        opening = compare(host, "Zerg")["opening"]
+        self.assertEqual(opening["steps"][0]["status"], "on-trigger")
+        evidence = {row["index"]: row for row in opening["frontier"]}
+        self.assertIsNone(evidence[0]["first_frontier_tick"])
+        self.assertEqual(evidence[0]["ordinal_orders"], [{
+            "ordinal": 1,
+            "accepted_tick": 4,
+            "frontier_head": 1,
+            "ready_frontier": False,
+            "choice": "fallback",
+        }])
+        self.assertEqual(evidence[1]["ready_head_fallback_frames"], 2)
+        self.assertEqual(evidence[3]["trigger"], "milestone-ready")
+        self.assertEqual(evidence[3]["first_frontier_tick"], 4)
+        self.assertEqual(evidence[3]["first_ready_tick"], 8)
+        self.assertEqual(evidence[3]["ready_head_fallback_frames"], 1)
+        del host["book_trace"]
+        self.assertNotIn("frontier", compare(host, "Zerg")["opening"])
+
+    def test_nonstandard_openings_keep_legacy_overlay_without_opening_audit(self):
+        for flags in (
+            {"rush_goal": True}, {"rush": {"exit": "launched"}},
+            {"twelve_pool": True}, {"auto_opening": True}, {"guard_expansion": True},
+        ):
+            with self.subTest(flags=flags):
+                host = opening_host("Terran", [(0, 12), (8, 14)], [receipt(8, 319)], **flags)
+                result = compare(host, "Zerg")
+                self.assertIsNone(result["opening"])
+                self.assertEqual(result["matched_steps"], 1)

@@ -19,8 +19,15 @@ const SITE_TOLERANCE: f32 = 0.5;
 pub enum OpeningBuilding {
     Barracks,
     Factory,
+    Starport,
+    EngineeringBay,
     Gateway,
+    Forge,
+    Stargate,
+    RoboticsBay,
     Hatchery,
+    EvolutionChamber,
+    BanelingNest,
     SpawningPool,
     CyberneticsCore,
     RoboticsFacility,
@@ -65,6 +72,13 @@ impl OpeningBuilding {
         match self {
             Self::Barracks => 21,
             Self::Factory => 27,
+            Self::Starport => 28,
+            Self::EngineeringBay => 22,
+            Self::Forge => 63,
+            Self::Stargate => 67,
+            Self::RoboticsBay => 70,
+            Self::EvolutionChamber => 90,
+            Self::BanelingNest => 96,
             Self::Gateway => 62,
             Self::CyberneticsCore => 72,
             Self::RoboticsFacility => 71,
@@ -80,28 +94,37 @@ impl OpeningBuilding {
 
     fn builder_kind(self) -> u32 {
         match self {
-            Self::Barracks | Self::Factory | Self::CommandCenter => 45,
+            Self::Barracks
+            | Self::Factory
+            | Self::Starport
+            | Self::EngineeringBay
+            | Self::CommandCenter => 45,
             Self::Gateway
+            | Self::Forge
+            | Self::Stargate
+            | Self::RoboticsBay
             | Self::CyberneticsCore
             | Self::TwilightCouncil
             | Self::RoboticsFacility
             | Self::ShieldBattery
             | Self::Nexus => 84,
-            Self::Hatchery | Self::SpawningPool | Self::RoachWarren => 104,
+            Self::Hatchery
+            | Self::SpawningPool
+            | Self::RoachWarren
+            | Self::EvolutionChamber
+            | Self::BanelingNest => 104,
         }
     }
 
     pub fn consumes_worker(self) -> bool {
-        matches!(
-            self,
-            Self::Hatchery | Self::SpawningPool | Self::RoachWarren
-        )
+        self.builder_kind() == WorkerRace::Zerg.worker_type()
     }
 
     fn matches_structure(self, kind: u32) -> bool {
         match self {
             Self::Barracks => matches!(kind, 21 | 46), // Barracks and BarracksFlying
             Self::Factory => matches!(kind, 27 | 43),  // Factory and FactoryFlying
+            Self::Starport => matches!(kind, 28 | 44),
             Self::Gateway => matches!(kind, 62 | 133),
             Self::Hatchery => matches!(kind, 86 | 100 | 101),
             Self::CommandCenter => matches!(kind, 18 | 130 | 132),
@@ -123,14 +146,18 @@ impl OpeningBuilding {
         match self {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
             Self::Factory => unit.kind == 21,
-            Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
+            Self::Starport => unit.kind == 27,
+            Self::EngineeringBay => matches!(unit.kind, 18 | 130 | 132),
+            Self::Forge | Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
-            Self::RoachWarren => unit.kind == 89,
-            Self::RoboticsFacility | Self::TwilightCouncil | Self::ShieldBattery => {
-                unit.kind == 72 && unit.powered
-            }
-            Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
+            Self::RoboticsBay => unit.kind == 71 && unit.powered,
+            Self::BanelingNest | Self::RoachWarren => unit.kind == 89,
+            Self::Stargate
+            | Self::RoboticsFacility
+            | Self::TwilightCouncil
+            | Self::ShieldBattery => unit.kind == 72 && unit.powered,
+            Self::EvolutionChamber | Self::SpawningPool => matches!(unit.kind, 86 | 100 | 101),
         }
     }
 }
@@ -322,7 +349,10 @@ impl ProductionBuilding {
         self.building.is_expansion()
     }
     pub(crate) fn needs_addon_space(&self) -> bool {
-        self.building == OpeningBuilding::Factory
+        matches!(
+            self.building,
+            OpeningBuilding::Factory | OpeningBuilding::Starport
+        )
     }
     pub fn trigger_supply(&self) -> u32 {
         self.building.trigger_supply()

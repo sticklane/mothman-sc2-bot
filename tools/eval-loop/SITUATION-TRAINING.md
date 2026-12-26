@@ -176,6 +176,14 @@ status 1. Reuse the command to resume, or add `--review-only` to require
 existing captures and apply the same checks. Repeat `--case T-v-Z --case XR-P-v-T`
 to produce a smaller `selection.md`. Change the horizon with `--minutes`.
 
+The **Build orders through 50 supply** table checks the final required
+purchase count for each explicit supply milestone. Counts include the
+starting units and structures, batches and multi-unit spawns. The window ends
+at the first observation above 50, even if supply later falls. A run that
+ends earlier leaves unobserved orders unknown. An accepted command can
+still fail at the site. Review the [execution audit](RUST-PARITY.md)
+before interpreting matches as evidence of intent.
+
 Both the matrix and `maxout_compare.py` split cap time at the first
 observed increase over starting capacity. The opening includes time
 waiting for the first provider to finish. A later drop stays in the
@@ -446,11 +454,32 @@ triggers. A worker can move ahead while funding catches up. Movement
 uses the action budget. Construction still needs a free worker, a valid
 placement and the full cost in the ledger. Until capacity rises, a
 cancelled provider can be ordered again at the scripted trigger.
-The first rise switches to production forecasting for the remainder
-of the match, even if a provider is destroyed. The game and the
-opening report use the same transition. Verify the full unchallenged run and
+The first rise ends the initial provider lock permanently. It permits
+forecasting for supply the book leaves implicit. Later milestones can
+still control purchases. Verify the full unchallenged run and
 active opponents separately. A pre-contact result cannot pass the
 200/200 or zero-block checks.
+
+For a paired, five-minute test of a named macro opening, use a fresh
+directory and the normal difficulty-1 control.
+
+```sh
+python3 -B tools/eval-loop/maxout_prefix.py "$baseline/maxout" "$candidate/maxout" \
+  "$ladder" "$arena/maps/AcropolisAIE.SC2Map" "$out/book-ZvT" \
+  --case Z-v-T --seed 789 --limit 6720 --through-limit \
+  --candidate-book ZvT-16-HATCH-MACRO
+```
+
+The candidate must match both declared races. The local controller
+prioritizes the first pending step after the initial provider. It exits
+on pressure, an authored handoff, or used supply above the larger of 50
+and the book's last supply trigger. Read `opening.frontier` in the
+candidate outcome for the first frame each step appeared, readiness,
+accepted orders and fallback counts. A fallback means normal spending
+ran while the head step lacked an executable request. A selected request
+still needs ledger approval and an accepted dispatch. Inspect
+`host.book_trace` for that distinction. Keep first defenders, time to
+the next supply milestone and worker production alongside cap time.
 
 In the max-out report, compare **Opening supply decisions** with the
 accepted order and first four worker starts. The trigger comes from
@@ -501,7 +530,10 @@ PYTHONPATH=../pylibs PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
     "$out/first-TvP/baseline.json" "$out/first-TvP/candidate.json"
 ```
 
-Compare the first local gathering order, first probable drop-off interval
+Add `--single-loop` to inspect the builder and first probable return on
+each game loop. The mineral score change covers the whole player.
+Multiple deposits can happen together. Compare the first local gathering
+order, first probable drop-off interval
 and return count alongside total income and army production. A worker
 order alone cannot establish arrival. The drop-off proxy requires local
 mineral gathering, new cargo, a return order to that hall and cargo loss

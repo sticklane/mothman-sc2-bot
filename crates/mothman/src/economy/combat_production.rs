@@ -110,7 +110,9 @@ impl CombatProduction {
             .sort_by(|a, b| nearest(b).total_cmp(&nearest(a)));
     }
 
-    fn observe_unit(
+    /// Observe physical slots for a known recipe. The caller must validate
+    /// the unit/producer pair and any extra technology requirements.
+    pub fn observe_unit(
         world: &World,
         data: &UnitData,
         kind: u32,

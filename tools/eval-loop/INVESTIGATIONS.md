@@ -20,8 +20,18 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-1. **Build orders across all profiles.** Start with the first undeclared
-   wait. In eight six-minute games on Acropolis, every Rust entry had fewer
+1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
+   found that the live controller can reach the first supply goal without
+   following the rest of the authored opening. Keep the local book trial
+   out of releases. In 18 matched starts it raised exact supply matches
+   from 49 to 131 of 228 but took 21.84 seconds longer to exceed 50.
+   The next check is whether protecting the next committed producer and
+   its price still lets independent worker and combat jobs start. Begin
+   at the first lost unit order. Check the full opening, timing of the
+   first defenders and time capped before accepting a change. See
+   `jobs-0949/report.md` for both maps and replays.
+
+   In eight six-minute games on Acropolis, every Rust entry had fewer
    workers at two minutes than its paired Racket entry. Standard Rust got
    its first army unit earlier in all four games. Gas started later, with
    order gaps of 44 to 48 seconds before contact. Six controlled starts

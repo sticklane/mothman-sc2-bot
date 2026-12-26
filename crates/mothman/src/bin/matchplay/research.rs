@@ -46,7 +46,9 @@ impl Goal {
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
                     && match self.facility {
-                        Site::Structure(OpeningBuilding::TwilightCouncil) => u.powered,
+                        Site::Structure(
+                            OpeningBuilding::TwilightCouncil | OpeningBuilding::CyberneticsCore,
+                        ) => u.powered,
                         Site::BarracksLab => attached_to_barracks(world, u.tag),
                         _ => true,
                     }

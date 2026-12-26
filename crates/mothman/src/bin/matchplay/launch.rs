@@ -50,6 +50,7 @@ pub(super) struct Launch {
     pub pylon_only: bool,
     pub finish_site: bool,
     pub book_gas: bool,
+    pub play_book: bool,
     pub shadow_book: Option<&'static mothman::books::Playbook>,
     pub mineral_support: bool,
     pub support_tech: bool,
@@ -218,6 +219,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             pylon_only: opts.pylon_only,
             finish_site: false,
             book_gas: false,
+            play_book: false,
             shadow_book: None,
             mineral_support: false,
             support_tech: opts.support_tech,
@@ -253,20 +255,22 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         None
     };
     let book_gas = args.len() >= 2 && args[args.len() - 2] == "--book-gas";
-    let shadow_book = if book_gas || (args.len() >= 2 && args[args.len() - 2] == "--shadow-book") {
-        let id = args.pop().expect("book id present");
-        args.pop();
-        if study_start.is_none() {
-            return Err("book diagnostics require --study-from".into());
-        }
-        Some(
-            mothman::books::catalog()
-                .lookup(&id)
-                .ok_or("unknown shadow book")?,
-        )
-    } else {
-        None
-    };
+    let play_book = args.len() >= 2 && args[args.len() - 2] == "--play-book";
+    let shadow_book =
+        if play_book || book_gas || (args.len() >= 2 && args[args.len() - 2] == "--shadow-book") {
+            let id = args.pop().expect("book id present");
+            args.pop();
+            if study_start.is_none() {
+                return Err("book diagnostics require --study-from".into());
+            }
+            Some(
+                mothman::books::catalog()
+                    .lookup(&id)
+                    .ok_or("unknown shadow book")?,
+            )
+        } else {
+            None
+        };
     let mut flag = |name: &str| {
         if args.last().is_some_and(|s| s == name) {
             args.pop();
@@ -342,7 +346,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--route-recovery] [--shadow-book ID | --book-gas ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley | --blink-assault]"
+            "usage: matchplay PORT MAP RACE SEED APM EPM BURST_APM OPPONENT DIFFICULTY LOOP_LIMIT [--gas] [--expand] [--models | --shadow-models | --reinforce-models] [--cohesion | --twelve-pool [--batch-waves]] [--rush-goal] [--finish-site] [--guard-expansion [--early-pair | --boost-pair | --guard-step | --natural-battery [--escort-battery] [--pair-supply [--pair-budget]] [--split-fire] | --pylon-only]] [--mineral-support] [--support-tech [--research-stim]] [--research-glial] [--wait-for-support] [--route-recovery] [--shadow-book ID | --book-gas ID | --play-book ID] [--study-from TICK] [--counterattack | --detachment | --intercept | --pursue-worker | --yield-ground | --break-chase | --ranged-volley | --blink-assault]"
                 .into(),
         );
     };
@@ -367,6 +371,18 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         return Err("support tech requires gas".into());
     }
     if let Some(book) = shadow_book {
+        if play_book
+            && (!use_gas
+                || !expand
+                || rush_goal
+                || twelve_pool
+                || guard_expansion
+                || !mothman::books::catalog()
+                    .macro_books()
+                    .any(|b| b.id == book.id))
+        {
+            return Err("play-book requires a standard macro book, gas and expansion".into());
+        }
         if book_gas && (!use_gas || (twelve_pool && book.id != "zvp-12pool-ling-flood")) {
             return Err("book gas requires gas mining and a matching opening".into());
         }
@@ -454,6 +470,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         rush_goal,
         finish_site,
         book_gas,
+        play_book,
         shadow_book,
         mineral_support,
         support_tech,
@@ -508,6 +525,26 @@ mod tests {
             assert!(!options(base).rush_goal);
             let conflict = format!("{base} --rush-goal");
             assert!(parse(conflict.split_whitespace().map(String::from).collect()).is_err());
+        }
+    }
+
+    #[test]
+    fn book_trial_requires_a_matching_macro_opening_and_local_study() {
+        let trial = "5001 Map Zerg 789 540 260 900 Terran 1 6720 --gas --expand --play-book ZvT-16-HATCH-MACRO --study-from 4";
+        let flags = options(trial);
+        assert!(flags.play_book);
+        assert!(!flags.book_gas);
+        assert!(!options(&trial.replace("--play-book", "--shadow-book")).play_book);
+        for invalid in [
+            trial.replace("Terran", "Protoss"),
+            trial.replace("--expand ", ""),
+            trial.replace("--gas ", ""),
+            trial.replace(" --study-from 4", ""),
+            trial.replace("--play-book", "--rush-goal --play-book"),
+            trial.replace("ZvT-16-HATCH-MACRO", "zvt-26d-roach-ravager-bust"),
+            "--GamePort 5002 --StartPort 5100 --race Zerg --caps 540 260 900 --gas --expand --play-book ZvT-16-HATCH-MACRO --study-from 4".into(),
+        ] {
+            assert!(parse(invalid.split_whitespace().map(String::from).collect()).is_err());
         }
     }
 

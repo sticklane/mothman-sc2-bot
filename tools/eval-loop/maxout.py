@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -287,20 +288,22 @@ def placement_report(rows):
         "",
         "## Would a faster builder prevent the block?",
         "",
-        "Each row shows the longest block in that group. Times are game loops. "
-        "Start at the earliest order that preserves every recorded payment and hold. "
-        "The walk includes all time from order to foundation. A dash means even an "
-        "immediate foundation would be late. These estimates assume unchanged demand, "
-        "income and construction time. Verify the worker and route in the replay.",
+        (
+            "Each row shows the longest block in that group. Times are game loops. "
+            "Start at the earliest order that preserves every recorded payment and hold. "
+            "The walk includes all time from order to foundation. A dash means even an "
+            "immediate foundation would be late. These estimates assume unchanged demand, "
+            "income and construction time. Verify the worker and route in the replay."
+        ),
         "",
         "| What would be needed | Blocks | Replay | Cap | Order possible | Foundation due | Actual walk | Walk budget | Still late with no walk |",
         "|---|---:|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for label, cases in groups.items():
-        if cases:
-            name, span = max(cases, key=lambda item: item[1]["loops"])
+    for label, blocks in groups.items():
+        if blocks:
+            name, span = max(blocks, key=lambda item: item[1]["loops"])
             t = span["placement_timing"]
-            cells = [label, len(cases), f"[{name}]({name}.SC2Replay)", span["cap"],
+            cells = [label, len(blocks), f"[{name}]({name}.SC2Replay)", span["cap"],
                      t["affordable_order"], t["latest_foundation"], t["observed_walk"],
                      t["walk_budget"], t["zero_walk_shortfall"]]
             lines.append("| " + " | ".join("-" if v is None else str(v) for v in cells) + " |")
@@ -373,19 +376,32 @@ def markdown(rows):
             "",
             "Times are game loops. Order shows used supply at the accepted command. Delivery is the first observed capacity increase. The deadline holds demand and delivery time fixed and asks when the order would have had to start to prevent the opening block. A negative deadline precedes the game. The bank is gross minerals at that deadline. A dash means no opening block or no bank observation. An ambiguous first delivery is marked unknown.",
             "",
-            "| Case | First four worker orders | Order | Delivery | First block | Deadline | Bank |",
-            "|---|---|---|---:|---:|---:|---:|",
+            (
+                "First ready shows the first capped loop with a funded, open worker or army slot. "
+                "Its deadline and bank use that loop instead of the first full supply bar. "
+                "These are opportunities before reservations. A dash means no such opening opportunity. "
+                "All time at cap still counts."
+            ),
+            "",
+            "| Case | First four worker orders | Order | Delivery | First block | Deadline | Bank | First ready | Ready deadline | Bank |",
+            "|---|---|---|---:|---:|---:|---:|---|---:|---:|",
         ]
         for row in rows:
             label = f"[{row['id']}]({row['id']}.json)"
             first = row.get("first_supply")
             if first is None:
-                lines.append(f"| {label} | unknown | - | - | - | - | - |")
+                lines.append(f"| {label} | unknown | - | - | - | - | - | unknown | - | - |")
                 continue
             workers = ", ".join(map(str, first["worker_ticks"])) or "-"
             order = f"{first['used_at_order']} at {first['order_tick']}"
             fields = ("delivery_tick", "first_block_tick", "deadline", "minerals_at_deadline")
             cells = ["-" if first[k] is None else str(first[k]) for k in fields]
+            if ready := first.get("first_ready"):
+                slots = " + ".join(k for k in ("worker", "army") if ready[k])
+                cells.append(f"{slots} at {ready['tick']}")
+                cells.extend("-" if ready[k] is None else str(ready[k]) for k in ("deadline", "minerals_at_deadline"))
+            else:
+                cells.extend(["-" if "first_ready" in first else "unknown", "-", "-"])
             lines.append(f"| {label} | {workers} | {order} | " + " | ".join(cells) + " |")
     books = [r for r in rows if (r.get("first_supply") or {}).get("book")]
     if books:
@@ -401,8 +417,8 @@ def markdown(rows):
             "## Opening supply decisions",
             "",
             (
-                f"In {handoffs} of {len(books)} traced openings, the forecast took over "
-                "when the first provider delivered."
+                f"In {handoffs} of {len(books)} traced openings, the first provider lock ended "
+                "on delivery. Later build milestones can still govern purchases."
                 + (
                     f" In {early} of {len(deadlines)} opening blocks with a known trigger and "
                     "deadline, avoiding the cap at the recorded production pace would have "
@@ -541,6 +557,41 @@ def markdown(rows):
             )
             cells = [str(span[k]) if span.get(k) is not None else "-" for k in keys]
             lines.append(f"| [{row['id']}]({row['id']}.SC2Replay) | " + " | ".join(cells) + " |")
+    openings = [
+        (r, r["reference"]["opening"]) for r in rows
+        if (r.get("reference") or {}).get("opening")
+    ]
+    if openings:
+        lines += [
+            "",
+            "## Build orders through 50 supply",
+            "",
+            (
+                "Each standard opening uses the reference for its matchup. Compare the observed "
+                "supply when the requested count was ordered with the explicit supply trigger. "
+                "The window includes 50 and closes permanently above 50. Missing means the "
+                "order was absent by then. Unknown includes unfinished observations. "
+                "An explicit trigger is an earliest start. A later purchase can be appropriate. "
+                "This measures accepted orders only. Check prerequisites, parallel steps "
+                "and placement before diagnosing a mistake. Rush starts have separate goals."
+            ),
+            "",
+            "| Trace | Reference | On trigger | Early | Late | Missing | Unknown | First difference |",
+            "|---|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for row, opening in openings:
+            steps = opening["steps"]
+            counts = Counter(s["status"] for s in steps)
+            cells = [str(counts[k]) for k in ("on-trigger", "early", "late", "missing", "censored")]
+            first = next((s for s in steps if s["status"] not in ("on-trigger", "censored")), None)
+            note = "-"
+            if first:
+                actual = first["used_at_order"] if first["used_at_order"] is not None else "missing"
+                note = f"{first['target']} #{first['reference_count']} due at {first['threshold']:g}, observed {actual}"
+            lines.append(
+                f"| [{row['id']}]({row['id']}.json) | {row['reference']['reference_book']} | "
+                + " | ".join(cells) + f" | {note} |"
+            )
     lines += [
         "",
         "## First waits and reference differences",

@@ -2,9 +2,12 @@ import unittest
 
 from expansion_returns import (
     Hall,
+    builder_idle,
     comparison,
+    first_return_evidence,
     raw_key,
     receipt_window,
+    sample_ticks,
     staffing,
     tracker,
 )
@@ -158,6 +161,95 @@ class ExpansionReturnsTest(unittest.TestCase):
             ],
         )
         self.assertIsNone(receipt_window(None, self.hall))
+
+    def test_single_loop_sampling_is_opt_in(self):
+        self.assertEqual(sample_ticks(self.hall, 6)[-3:], [112, 116, 118])
+        self.assertEqual(sample_ticks(self.hall, 6, 1)[-3:], [116, 117, 118])
+
+    def test_builder_idle_requires_stationary_orderless_cargo_free_observations(self):
+        hall = Hall(10, (0, 0), 100, 108)
+        tag = (1 << 32) | 1
+        commands = [
+            {"ability": 880, "tick": 95, "target": [0, 0], "result": 1, "actors": [2]},
+            {
+                "ability": 880,
+                "tick": 97,
+                "target": [0, 0],
+                "result": 1,
+                "actors": [tag],
+            },
+            {"ability": 880, "tick": 99, "target": [0, 0], "result": 2, "actors": [2]},
+            {"ability": 880, "tick": 100, "target": [1, 0], "result": 1, "actors": [2]},
+        ]
+        samples = [
+            frame(99, worker(tag, 2, 880)),
+            frame(100, worker(tag, 2, 880)),
+            frame(101, worker(tag, 2)),
+            frame(102, worker(tag, 2)),
+            frame(103, worker(tag, 3)),
+            frame(104, worker(tag, 3, buffs=(273,))),
+            frame(105, worker(tag, 3, buffs=(271,))),
+            frame(106, worker(tag, 3, 298)),
+            frame(107, worker(tag, 3)),
+            frame(108, worker(tag, 3)),
+        ]
+        report = builder_idle(samples, commands, hall)
+        self.assertEqual(report["status"], "observed")
+        self.assertEqual(report["raw_worker_tag"], tag)
+        self.assertEqual(report["build_order_tick"], 97)
+        self.assertEqual(report["visible_builder_loops"], 8)
+        self.assertEqual(report["measured_builder_loops"], 8)
+        self.assertEqual(report["observed_idle_loops"], 3)
+        incomplete = builder_idle(samples[:3] + samples[4:], commands, hall)
+        self.assertEqual(incomplete["status"], "incomplete_observations")
+        self.assertEqual(incomplete["measured_builder_loops"], 6)
+        self.assertEqual(incomplete["observed_idle_loops"], 2)
+        self.assertEqual(
+            builder_idle(samples, [], hall)["status"], "builder_not_identified"
+        )
+        self.assertEqual(
+            builder_idle(samples, None, hall)["status"], "receipts_unavailable"
+        )
+        self.assertEqual(
+            builder_idle([frame(tick) for tick in range(100, 108)], commands, hall)[
+                "status"
+            ],
+            "builder_not_observed",
+        )
+        self.assertEqual(
+            builder_idle([], commands, hall)["status"], "incomplete_observations"
+        )
+
+    def test_first_return_evidence_keeps_raw_worker_tags_and_player_score(self):
+        tag = (1 << 32) | 1
+        samples = [
+            frame(112, worker(tag, 7, 298, 101), worker(2, 3, 299, 20, [271])),
+            frame(113, worker(tag, 3, 299, 10, [271]), worker(2, 3, 299, 20, [271])),
+            frame(114, worker(tag, 2), worker(2, 2)),
+        ]
+        report = staffing(samples, [112, 113, 114], self.hall, self.births)
+        self.assertEqual(report["first_local_return"], (113, 114))
+        evidence = first_return_evidence(samples, report, {113: 100, 114: 110})
+        self.assertEqual(
+            evidence["workers"],
+            [
+                {
+                    "tracker_tag": 1,
+                    "before": samples[1]["workers"][0],
+                    "after": samples[2]["workers"][0],
+                }
+            ],
+        )
+        self.assertEqual(evidence["player_collected_minerals_delta"], 10)
+        self.assertEqual(
+            evidence["same_loop_visible_worker_cargo_clear_tags"], [tag, 2]
+        )
+        self.assertIsNone(
+            first_return_evidence(samples, report, {113: 100})[
+                "player_collected_minerals_delta"
+            ]
+        )
+        self.assertIsNone(first_return_evidence(samples, {}, {}))
 
     def test_deltas_require_a_matched_site_and_preserve_sampling_bounds(self):
         baseline = {

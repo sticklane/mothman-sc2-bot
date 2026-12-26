@@ -5,6 +5,159 @@ const FOUNDATION: u64 = 2;
 const FIRST_WORKER: u64 = 10;
 const GEYSER: u64 = 100;
 
+#[test]
+fn book_releases_once_after_fifty_or_immediately_on_pressure() {
+    let book = mothman::books::catalog()
+        .lookup("ZvT-16-HATCH-MACRO")
+        .unwrap();
+    let job = book_order::Job {
+        step: &book.steps[9],
+        following: Some(&book.steps[10]),
+        triggered: false,
+        ready: true,
+    };
+    // The two upcoming Queen starts are at 31 and 34 supply.
+    assert!(job.needs_room(36));
+    assert!(!job.needs_room(37));
+    let provider = book_order::Job {
+        step: &book.steps[4],
+        ..job
+    };
+    assert!(!provider.needs_room(22));
+    for danger in [false, true] {
+        let mut opening = book_order::Opening::new(Some(book));
+        let mut w = World {
+            food_used: 50,
+            tick: 1200,
+            ..Default::default()
+        };
+        assert!(opening.observe(&w, Some(job), false).is_some());
+        w.tick += 4;
+        if !danger {
+            w.food_used += 1;
+        }
+        assert!(opening.observe(&w, Some(job), danger).is_none());
+        w.tick += 4;
+        w.food_used = 35;
+        assert!(opening.observe(&w, Some(job), false).is_none());
+        assert_eq!(
+            opening.release,
+            Some((1204, if danger { "pressure" } else { "past_opening" }))
+        );
+    }
+    let pvt = mothman::books::catalog()
+        .lookup("PvT-19-NEXUS-BLINK-COLOSSUS")
+        .unwrap();
+    let mut opening = book_order::Opening::new(Some(pvt));
+    let milestone = pvt
+        .steps
+        .iter()
+        .find(|step| step.trigger.threshold == 52.)
+        .unwrap();
+    let job = book_order::Job {
+        step: milestone,
+        following: None,
+        ..job
+    };
+    let mut w = World {
+        food_used: 52,
+        ..Default::default()
+    };
+    assert!(opening.observe(&w, Some(job), false).is_some());
+    w.food_used += 1;
+    assert!(opening.observe(&w, Some(job), false).is_none());
+}
+
+#[test]
+fn every_standard_structure_has_a_placement_path() {
+    use mothman::books::{StepKind, catalog, symbols};
+    let mut books = 0;
+    for book in catalog().macro_books() {
+        books += 1;
+        for step in book.steps.iter().filter(|s| s.kind == StepKind::Build) {
+            if matches!(
+                step.target_sym.as_str(),
+                "pylon" | "supply-depot" | "assimilator" | "refinery" | "extractor"
+            ) {
+                continue;
+            }
+            let job = book_order::Job {
+                step,
+                following: None,
+                triggered: true,
+                ready: true,
+            };
+            let kind = job
+                .building()
+                .unwrap_or_else(|| panic!("unhandled structure {}", step.target_sym));
+            assert_eq!(symbols::unit(kind.kind()), Some(step.target_sym.as_str()));
+            assert_eq!(
+                kind.consumes_worker(),
+                book.source.starts_with("builds/zerg/")
+            );
+        }
+    }
+    assert_eq!(books, 9);
+}
+
+#[test]
+fn book_uses_a_ready_powered_producer_and_checks_the_live_ability() {
+    let book = mothman::books::catalog()
+        .lookup("PvT-19-NEXUS-BLINK-COLOSSUS")
+        .unwrap();
+    let mut job = book_order::Job {
+        step: book.steps.iter().find(|s| s.target_sym == "adept").unwrap(),
+        following: None,
+        triggered: true,
+        ready: false,
+    };
+    let mut data = UnitData::default();
+    data.units.insert(
+        311,
+        UnitType {
+            ability: 922,
+            mineral_cost: 100,
+            vespene_cost: 25,
+            food_required: 2.,
+            ..Default::default()
+        },
+    );
+    let mut world = World::default();
+    world.allies.insert(7, unit(7, 62, 1.));
+    let race = WorkerRace::Protoss;
+    assert!(job.product(&world, &data, race).is_none());
+    job.ready = true;
+    assert_eq!(
+        job.product(&world, &data, race)
+            .unwrap()
+            .open_slots()
+            .count(),
+        0
+    );
+    world.allies.get_mut(&7).unwrap().powered = true;
+    let plan = job.product(&world, &data, race).unwrap();
+    assert_eq!(plan.open_slots().next().unwrap().producer, ProducerTag(7));
+    data.units.get_mut(&311).unwrap().ability += 1;
+    assert!(job.product(&world, &data, race).is_none());
+}
+
+#[test]
+fn book_worker_has_no_credit_against_an_earlier_reservation() {
+    let (mut world, data) = opening();
+    world.minerals = 100;
+    world.food_cap = 23;
+    let frame = observed(&world, &data);
+    let mut ledger = frame.ledger(&world);
+    ledger.protect(Resources {
+        minerals: 75,
+        ..Default::default()
+    });
+    let workers = &frame.workers;
+    let choice = book_order::Choice::Worker(workers, workers.workers_including_orders() + 1);
+    assert!(choice.reserve(&mut ledger).is_none());
+    assert_eq!(ledger.available().minerals, 25);
+}
+
 fn opening() -> (World, UnitData) {
     let mut data = UnitData::default();
     for (kind, ability, mineral_cost, build_loops, structure, food_required, food_provided) in [

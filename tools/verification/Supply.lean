@@ -1,5 +1,36 @@
 namespace Supply
 
+-- A provider delivery can unlock additional supply purchases while
+-- the matchup book still owns production. Only the latter is modeled here.
+structure BookSample where
+  used : Nat
+  lastTrigger : Nat
+  pressure : Bool
+  pending : Bool
+
+def keepBook (active : Bool) (sample : BookSample) : Bool :=
+  active && !sample.pressure && sample.pending && decide (sample.used ≤ max 50 sample.lastTrigger)
+
+theorem through_fifty (used lastTrigger : Nat) (within : used ≤ 50 ∨ used ≤ lastTrigger) :
+    keepBook true ⟨used, lastTrigger, false, true⟩ = true := by
+  simp only [keepBook, Bool.true_and, Bool.not_false, decide_eq_true_eq]
+  omega
+
+theorem release_is_final (sample : BookSample) (later : List BookSample)
+    (released : sample.pressure = true ∨ sample.pending = false ∨ max 50 sample.lastTrigger < sample.used) :
+    (sample :: later).foldl keepBook true = false := by
+  have stop : keepBook true sample = false := by
+    rcases released with pressure | done | past
+    · simp [keepBook, pressure]
+    · simp [keepBook, done]
+    · simp [keepBook, Nat.not_le_of_gt past]
+  rw [List.foldl_cons, stop]
+  induction later with
+  | nil => rfl
+  | cons next rest ih =>
+    rw [List.foldl_cons]
+    exact ih
+
 -- SupplyOpening::observe records the first rise over the initial cap.
 -- Later observations include lost providers as well as new deliveries.
 def observeCap (start : Nat) (first : Option Nat) (sample : Nat × Nat) : Option Nat :=

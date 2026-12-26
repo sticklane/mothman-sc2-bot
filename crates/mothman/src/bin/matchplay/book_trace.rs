@@ -19,6 +19,7 @@ pub struct Trace {
     receipts: Receipts,
     finished: bool,
     ready_orders: Vec<u32>,
+    pub next: Option<super::macro_plan::book_order::Job>,
     rows: Vec<Value>,
 }
 
@@ -30,6 +31,7 @@ impl Trace {
             receipts: Receipts::default(),
             finished: false,
             ready_orders: Vec::new(),
+            next: None,
             rows: Vec::new(),
         }
     }
@@ -54,6 +56,15 @@ impl Trace {
         let view = self.receipts.projected(&base);
         let book = self.active;
         let front = evaluate(book, &view, Some(&scouts), |id| catalog().lookup(id));
+        self.next = front
+            .frontier
+            .first()
+            .map(|step| super::macro_plan::book_order::Job {
+                step,
+                following: front.active_playbook.steps.get(step.index as usize + 1),
+                triggered: trigger_ready(step, &view),
+                ready: prereqs_ready(step, &view),
+            });
         self.active = front.active_playbook;
         self.finished = front.handoff_active;
         let ready: Vec<_> = self
@@ -81,6 +92,15 @@ impl Trace {
             },
             "readiness": ready, "orders": []
         }));
+    }
+
+    // A spending decision may still fail reservation or dispatch.
+    pub fn note_choice(&mut self, tick: u32, choice: &'static str) {
+        if let Some(row) = self.rows.last_mut()
+            && row["world"]["frame"] == tick
+        {
+            row["choice"] = json!(choice);
+        }
     }
 
     pub fn record(&mut self, world: &World, action: &Action, production: bool, code: i32) {
