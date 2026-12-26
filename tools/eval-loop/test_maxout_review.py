@@ -271,6 +271,10 @@ class MaxoutReviewTest(unittest.TestCase):
                         "cap_no_larva_loops": 0,
                         "room_no_larva_loops": 0,
                         "cap_ready_loops": 12,
+                        "opening_cap_loops": 20,
+                        "opening_cap_ready_loops": 12,
+                        "later_cap_loops": 0,
+                        "later_cap_ready_loops": 0,
                     },
                 )
 
@@ -295,8 +299,30 @@ class MaxoutReviewTest(unittest.TestCase):
                 "cap_no_larva_loops": 4,
                 "room_no_larva_loops": 12,
                 "cap_ready_loops": 4,
+                "opening_cap_loops": 8,
+                "opening_cap_ready_loops": 4,
+                "later_cap_loops": 0,
+                "later_cap_ready_loops": 0,
             },
         )
+
+    def test_first_capacity_gain_splits_blocks_even_if_supply_drops_again(self):
+        start = {"cap": 14, "used": 14, "worker_slots": 1}
+        report = host(
+            start | {"pending_supply": True},
+            start | {"larva": 1},
+            {"used": 22, "cap": 22, "larva": 1, "idle_producers": 1},
+            start,
+            start | {"larva": 1},
+            {"used": 200, "cap": 200},
+        )
+        counts = production_readiness(report | {"race": "Zerg"})
+        self.assertEqual(counts["opening_cap_loops"], 8)
+        self.assertEqual(counts["opening_cap_ready_loops"], 4)
+        self.assertEqual(counts["later_cap_loops"], 12)
+        self.assertEqual(counts["later_cap_ready_loops"], 8)
+        self.assertEqual(counts["cap_ready_loops"], 12)
+        self.assertEqual(analyze(report)["supply_at_cap"]["total_loops"], 20)
 
     def test_invalid_cadence_or_truncated_end(self):
         report = host({}, {})

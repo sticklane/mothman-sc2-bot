@@ -10,7 +10,7 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout import LOOPS_PER_MINUTE, capped_interval, elapsed
-from maxout_review import analyze, production_readiness
+from maxout_review import CAP_PHASES, analyze, production_readiness
 from native_opening import sha256
 
 from data.proto.ability_id import AbilityId
@@ -224,9 +224,12 @@ def paired_time(old, new):
     return f"{elapsed(old)} → {elapsed(new)} ({seconds:+.1f}s)"
 
 
-def mean_time(group, key):
+def mean_time(group, key, *, seconds=False):
     old = sum(pair["baseline"][key] for pair in group) / len(group)
     new = sum(pair["candidate"][key] for pair in group) / len(group)
+    if seconds:
+        scale = 60 / LOOPS_PER_MINUTE
+        return f"{old * scale:.2f} → {new * scale:.2f} ({(new - old) * scale:+.2f}s)"
     return paired_time(old, new)
 
 
@@ -298,6 +301,21 @@ def markdown(pairs):
             f"{paired_time(*totals['capped'])} | {paired_time(*totals['maxout'])} | {mean['one_slot']} | "
             f"{clean_old}/{size} → {clean_new}/{size} |"
         )
+    lines += [
+        "",
+        "## Supply blocks before and after the first capacity increase",
+        "",
+        "Mean seconds at cap per game. Opening ends when capacity first increases. Ready is the portion with enough minerals and a free producer for a worker below target or a basic army unit. This ignores other claims on the bank.",
+        "",
+        "| Group | " + " | ".join(label for _, label in CAP_PHASES) + " |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for label, group in summary_groups:
+        if group:
+            cells = [label] + [
+                mean_time(group, key, seconds=True) for key, _ in CAP_PHASES
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",
         "## Did production keep up?",

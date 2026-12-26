@@ -132,6 +132,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(pairs[0][side]["used_60"], 8)
             self.assertEqual(pairs[0][side]["used_200"], expected[1])
         rendered = markdown(pairs)
+        self.assertIn("| Opening | Opening ready | Later | Later ready |", rendered)
+        self.assertIn("| Terran standard | 0.36 → 0.18 (-0.18s) |", rendered)
         self.assertIn("| Same start | 1 |", rendered)
         self.assertIn("(33, 138) → (142, 33)", rendered)
         self.assertIn("| 60 supply | 100 supply | 160 supply | 200 supply |", rendered)

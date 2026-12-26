@@ -176,6 +176,15 @@ status 1. Reuse the command to resume, or add `--review-only` to require
 existing captures and apply the same checks. Repeat `--case T-v-Z --case XR-P-v-T`
 to produce a smaller `selection.md`. Change the horizon with `--minutes`.
 
+Both the matrix and `maxout_compare.py` split cap time at the first
+observed increase over starting capacity. The opening includes time
+waiting for the first provider to finish. A later drop stays in the
+later period. Each period has a ready column for the subset with funds
+and a free producer. A worker must be below target. Zerg needs Larva.
+An army slot and worker slot available together count once. Check the
+ledger before attributing a lost order to supply. Both periods count
+in full for the zero-block check.
+
 Compare time to 60, 100, 160 and 200 **used** supply alongside first army,
 expansions, rush launch, worker count and order errors. SC2 includes units
 in production. A 200 cap with less used supply is a separate milestone.

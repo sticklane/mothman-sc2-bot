@@ -168,6 +168,8 @@ class DrillTests(unittest.TestCase):
             "0 of 1 reached 200/200 without a supply block. 1 of 1 reached", report
         )
         self.assertIn("4 to 8 (4 loops)", report)
+        self.assertIn("| Opening | Opening ready | Later | Later ready |", report)
+        self.assertIn("| [T-v-Z](T-v-Z.json) | 0.18 |", report)
         self.assertEqual(run("--report-only"), 0)
         limit = player["loop_limit"]
         timeout = host(*([{"enemy": 0}] * (limit // 4 + 1)))

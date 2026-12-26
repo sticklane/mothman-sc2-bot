@@ -9,7 +9,7 @@ from pathlib import Path
 import maxout_duel
 from clips import _streams
 from maxout_books import compare
-from maxout_review import analyze, production_readiness
+from maxout_review import CAP_PHASES, analyze, production_readiness
 from native_opening import sha256
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -286,6 +286,19 @@ def markdown(rows):
             str(errors),
         ]
         lines.append("| " + " | ".join(line) + " |")
+    lines += [
+        "",
+        "## Supply blocks before and after the first capacity increase",
+        "",
+        "Seconds per game. Opening covers the starting cap until capacity first rises. Later covers the rest of the build. Ready is the portion with minerals and a free producer for a worker below target or a basic army unit. Other spending commitments can still prevent the purchase. Both periods count toward the zero-block check.",
+        "",
+        "| Case | " + " | ".join(label for _, label in CAP_PHASES) + " |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for row in rows:
+        ready = row["production_readiness"]
+        cells = [f"{ready[key] * 60 / LOOPS_PER_MINUTE:.2f}" for key, _ in CAP_PHASES]
+        lines.append(f"| [{row['id']}]({row['id']}.json) | " + " | ".join(cells) + " |")
     lines += [
         "",
         "## First waits and reference differences",

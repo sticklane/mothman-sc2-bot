@@ -122,6 +122,7 @@ decisions. Historical Racket experiments are outside the active queue.
    active pairs. Starts varied in the unchallenged drills. Use
    `maxout_compare.py` to check the same starting positions separately.
    Track actual worker counts and accepted expansion and army orders.
+
    **Opening supply and builder travel.** Keep the first provider on
    the build order. Give the production forecast control after capacity
    rises. In 12 [paired openings](SITUATION-TRAINING.md#reproduce-the-first-changed-opening-order),
@@ -132,6 +133,22 @@ decisions. Historical Racket experiments are outside the active queue.
    88.2 seconds versus 93.8 for the escrow build and 86.8 and 90.5 in
    two repeats of its predecessor. Keep the strict gate. See
    `paired-2253/pace.md` and `paired-2253/report.md`.
+
+   **Release decision for 7c00e39c45c6.** Keep df0d4f64c28b live.
+   In the rebuilt matrix, 36/36 reached 200 and 0/36 passed zero.
+   Mean capped time was 6.22 seconds before the first capacity increase
+   and 84.68 seconds later. A free producer with gross funds was present
+   for 1.80 and 57.38 seconds respectively. The matrix and comparison
+   now report both periods. Their totals match across 180 archived games.
+
+   In 24 six-minute pairs, eight changed and the candidate finished
+   down 17 supply and nine visible workers in aggregate. Two Terran
+   starts explain eight of the missing visible workers. Neither lost
+   a worker. Check the third Command Center alongside SCV starts and
+   later Depot deliveries. Saving one Marine at 395 minerals failed to
+   advance the third. An earlier hold improved expansion timing in one
+   case but hurt fighting in others. Reject both holds. See
+   `paired-2253/fights/TT-XP-workers.md` and `paired-2253/report.md`.
 
    Reject the provider-first purchase at 13 for standard T and P.
    It held the second worker. Forecasting the third base from queued

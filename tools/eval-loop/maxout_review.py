@@ -18,6 +18,12 @@ WORKER_WAIT_MINERALS = 50
 # normalizes the SC2 catalog's 25-mineral Zergling to a 50-mineral pair.
 BASIC_ARMY_MINERALS = {"Terran": 50, "Protoss": 100, "Zerg": 50}
 FLAT_SUPPLY_MINERALS = 400
+CAP_PHASES = (
+    ("opening_cap_loops", "Opening"),
+    ("opening_cap_ready_loops", "Opening ready"),
+    ("later_cap_loops", "Later"),
+    ("later_cap_ready_loops", "Later ready"),
+)
 
 
 def _intervals(frames, matches, label):
@@ -93,6 +99,8 @@ def production_readiness(host):
     Funded Zerg intervals with zero Larva are split between cap and room.
     Each interval is classified from its first sample and counted once.
     cap_ready_loops sums the three capped intervals with an open producer.
+    Opening ends on the first observed increase over starting capacity.
+    Pending supply alone does not end it. A later loss cannot reopen it.
     These counts use gross minerals and observed prerequisites. They do not
     model reservations, policy intent, or recoverable production time.
     """
@@ -109,13 +117,19 @@ def production_readiness(host):
         ),
         0,
     )
+    loops.update(dict.fromkeys((key for key, _ in CAP_PHASES), 0))
+    phase = "opening"
     for frame in frames[:-1]:
+        if frame["cap"] > frames[0]["cap"]:
+            phase = "later"
         worker_funded = (
             frame["workers_committed"] < frame["workers_wanted"]
             and frame["minerals"] >= WORKER_WAIT_MINERALS
         )
         army_funded = frame["army_ready"] and frame["minerals"] >= army_price
         capped = _at_cap(frame)
+        if capped:
+            loops[f"{phase}_cap_loops"] += STEP
         if race == "Zerg" and frame["larva"] == 0 and (worker_funded or army_funded):
             if capped:
                 loops["cap_no_larva_loops"] += STEP
@@ -124,6 +138,8 @@ def production_readiness(host):
         elif capped:
             worker = worker_funded and frame["worker_slots"] > 0
             army = army_funded and frame["idle_producers"] > 0
+            if worker or army:
+                loops[f"{phase}_cap_ready_loops"] += STEP
             if worker and army:
                 loops["cap_both_loops"] += STEP
             elif worker:
