@@ -89,6 +89,7 @@ pub struct WorkerPlan {
 #[derive(Clone, Copy, Debug)]
 struct WorkerProducer {
     slot: ProductionSlot,
+    available: bool,
     kind: u32,
     rank: u32,
 }
@@ -168,6 +169,7 @@ impl WorkerProduction {
             if is_producer && ready && !unit.flying {
                 if !unit.contaminated() && unit.orders.is_empty() && !unobserved.contains(&tag) {
                     producers.push(WorkerProducer {
+                        available: true,
                         slot: ProductionSlot {
                             producer: tag,
                             index: 0,
@@ -207,8 +209,21 @@ impl WorkerProduction {
 
     /// Include these slots in the shared frame ledger. Other macro requests
     /// must use the same slot IDs for these producers.
-    pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
+    pub fn physical_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
         self.producers.iter().map(|p| p.slot)
+    }
+
+    /// Restrict worker purchases for this observation. Other uses of the
+    /// same producer, including army morphs, still have a physical slot.
+    pub fn allow_workers(&mut self, allowed: impl Fn(ProducerTag) -> bool) {
+        for p in &mut self.producers {
+            p.available = allowed(p.slot.producer);
+        }
+    }
+
+    /// Worker capacity before reserving specific town halls for morphs.
+    pub fn open_slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {
+        self.eligible_slots(false)
     }
 
     /// Producer choices after reserving any Command Centers for upgrades.
@@ -219,7 +234,11 @@ impl WorkerProduction {
         self.producers
             .iter()
             .filter(move |p| {
-                !(preserve_bare_command_centers && self.race == WorkerRace::Terran && p.kind == 18)
+                worker_slot_allowed(
+                    p.available,
+                    preserve_bare_command_centers,
+                    self.race == WorkerRace::Terran && p.kind == 18,
+                )
             })
             .map(|p| p.slot)
     }
@@ -324,4 +343,9 @@ impl WorkerReservation<'_> {
         *count = count.saturating_add(admitted.len() as u32);
         Ok(())
     }
+}
+
+/// A safe producer must also respect a pending town hall upgrade.
+pub fn worker_slot_allowed(available: bool, preserve: bool, bare: bool) -> bool {
+    available && !(preserve && bare)
 }

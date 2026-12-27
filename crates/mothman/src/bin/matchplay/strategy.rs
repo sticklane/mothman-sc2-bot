@@ -163,7 +163,7 @@ impl Predictor {
         let workers = self.workers.observe(world, data);
         let mut scouting = OwmScouting::from_histories(workers, structures, &self.lines);
         let open = if frame.race == WorkerRace::Zerg {
-            frame.workers.open_slots().count()
+            frame.workers.physical_slots().count()
         } else {
             frame.combat.open_slots().count()
         };

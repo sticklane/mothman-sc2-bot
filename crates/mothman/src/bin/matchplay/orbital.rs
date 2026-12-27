@@ -100,7 +100,7 @@ impl Frame {
         }
         let candidates: Vec<_> = self
             .workers
-            .open_slots()
+            .physical_slots()
             .filter(|slot| {
                 world
                     .allies

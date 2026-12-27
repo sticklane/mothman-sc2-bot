@@ -87,6 +87,43 @@ fn pending_base(
         .any(|(progress, threatened)| check(progress, kind, threatened))
 }
 
+// If a safer base exists, let it finish its current job and replace the
+// miners. Keep the last base working and leave paid orders alone.
+fn protect_worker_starts(world: &World, data: &UnitData, workers: &mut WorkerProduction) {
+    use mothman::{
+        defense::mineral_line_overrun,
+        perception::{MINERAL_RADIUS, town_hall},
+    };
+    if world.enemies.len() < 2 || workers.open_slots().next().is_none() {
+        return;
+    }
+    let halls: Vec<_> = world
+        .allies
+        .values()
+        .filter(|h| h.progress >= 1. && town_hall(h, world))
+        .collect();
+    if halls.len() < 2 {
+        return;
+    }
+    let exposed: Vec<_> = halls
+        .iter()
+        .copied()
+        .filter(|h| mineral_line_overrun(world, data, h))
+        .collect();
+    if exposed.is_empty() || exposed.len() == halls.len() {
+        return;
+    }
+    workers.allow_workers(|tag| {
+        let producer = &world.allies[&tag.0];
+        // A Drone starts at the larva, which has its own producer tag.
+        !exposed.iter().any(|h| {
+            h.tag == tag.0
+                || (producer.kind == 151
+                    && f64::from((h.x - producer.x).hypot(h.y - producer.y)) <= MINERAL_RADIUS)
+        })
+    });
+}
+
 // A worker starting now will finish on a safe new mineral line.
 pub(super) fn worker_due(world: &World, data: &UnitData, race: WorkerRace) -> bool {
     let Some(worker) = data.units.get(&race.worker_type()) else {
@@ -395,9 +432,10 @@ impl Frame {
         hidden: u32,
         structures: &mothman::owm::EnemyStructureHistory,
     ) -> Result<Self, &'static str> {
-        let workers =
+        let mut workers =
             WorkerProduction::observe(world, data, race, WorkerObservation::default(), |_| 0)
                 .ok_or("missing worker data")?;
+        protect_worker_starts(world, data, &mut workers);
         let supply = SupplyProduction::observe(world, data, race).ok_or("missing supply data")?;
         let combat = CombatProduction::observe(world, data, race).ok_or("missing army data")?;
         let queen = if race == WorkerRace::Zerg {
@@ -644,7 +682,7 @@ impl Frame {
         ResourceLedger::new(
             Resources::opening_bank(world, Some(&self.combat)),
             self.workers
-                .open_slots()
+                .physical_slots()
                 .chain(
                     self.roach_tech
                         .iter()
@@ -2057,6 +2095,89 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn worker_orders_avoid_a_lost_line_without_consuming_other_production() {
+        use mothman::world::{Order, UnitType, Weapon};
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 40.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let gun = |damage| UnitType {
+            ground_range: 3.,
+            movement_speed: 2.,
+            weapons: vec![Weapon {
+                target_type: 1,
+                damage,
+                attacks: 1,
+                speed: 1.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (race, hall, ability) in [
+            (WorkerRace::Terran, 18, 524),
+            (WorkerRace::Protoss, 59, 1006),
+            (WorkerRace::Zerg, 86, 1342),
+        ] {
+            let mut world = World::default();
+            let mut data = UnitData::default();
+            data.units.insert(
+                race.worker_type(),
+                UnitType {
+                    mineral_cost: 50,
+                    ability,
+                    food_required: 1.,
+                    ..Default::default()
+                },
+            );
+            data.units.insert(105, gun(5.));
+            data.units.insert(48, gun(50.));
+            let slots = |w: &World| {
+                let mut workers =
+                    WorkerProduction::observe(w, &data, race, WorkerObservation::default(), |_| 0)
+                        .unwrap();
+                let before = workers.physical_slots().collect::<Vec<_>>();
+                protect_worker_starts(w, &data, &mut workers);
+                assert_eq!(before, workers.physical_slots().collect::<Vec<_>>());
+                workers
+                    .open_slots()
+                    .map(|s| s.producer.0)
+                    .collect::<Vec<_>>()
+            };
+            world.allies.insert(1, unit(1, hall, 10.));
+            world.allies.insert(2, unit(2, hall, 47.));
+            let (local, backup) = if race == WorkerRace::Zerg {
+                world.allies.insert(3, unit(3, 151, 12.));
+                world.allies.insert(4, unit(4, 151, 46.));
+                (3, 4)
+            } else {
+                (1, 2)
+            };
+            world.enemies.insert(5, unit(5, 105, 12.));
+            assert_eq!(slots(&world), [local, backup]);
+            world.enemies.insert(6, unit(6, 105, 15.));
+            assert_eq!(slots(&world), [backup]);
+            world.allies.insert(7, unit(7, 48, 11.));
+            assert_eq!(slots(&world), [local, backup]);
+            world.allies.remove(&7);
+            world.enemies.get_mut(&6).unwrap().hallucination = true;
+            assert_eq!(slots(&world), [local, backup]);
+            world.enemies.get_mut(&6).unwrap().hallucination = false;
+            // An occupied safe producer is still a viable alternative next cycle.
+            world.allies.get_mut(&backup).unwrap().orders.push(Order {
+                ability,
+                ..Default::default()
+            });
+            assert!(slots(&world).is_empty());
+            world.allies.get_mut(&2).unwrap().progress = 0.9;
+            assert_eq!(slots(&world), [local]);
+        }
+    }
 
     #[test]
     fn losing_the_last_site_reopens_the_goal_at_either_threshold() {

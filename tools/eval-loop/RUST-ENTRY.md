@@ -192,6 +192,34 @@ targeting that hall. Compare all SCV deaths and income separately.
 Extend the cutoff to 2016 to check for later losses, pairing each
 scenario again at that cutoff.
 
+### When is it safe to replace workers?
+
+Use the same frozen raider, map and limit in both arms. Supply paths
+to the two builds, the raider, the local arena and a fresh output
+directory. Repeat with `--race Protoss` or `--race Zerg`. Add `--rush`
+on both runs to test a rush profile.
+
+```bash
+args=(--race Terran --cases turn-58 turn-55 side --limit 1408 --jobs 3 --arena-dir "$arena")
+python3 -B tools/eval-loop/worker_replacements.py "$control/matchplay" \
+  "$guest/raider" "$out/control" "${args[@]}"
+python3 -B tools/eval-loop/worker_replacements.py "$candidate/matchplay" \
+  "$guest/raider" "$out/candidate" --shadow "$control/matchplay" "${args[@]}"
+```
+
+`threatened_train_commands` counts accepted worker orders with at least
+two scripted attackers within 11.5 units of the producer, including
+larvae for Drones. Use `threatened_train_evidence` to locate the order.
+Check births in the replay separately. The bot uses firing reach,
+movement and local defense to judge danger. It defers new workers
+there only while a safer completed base exists.
+
+Compare `worker_losses_by_site` with the original miners' survival,
+completed halls lost, mineral assignments and minerals collected.
+A replacement can lead attackers back to the main. Check the path
+of the attackers before the first changed command. The same raid
+can split differently before the bot changes any order.
+
 ### Where do the miners go when a Command Center lifts?
 
 Run the paired commands above at 1408 loops with the same two working

@@ -430,6 +430,29 @@ fn can_hold(world: &World, data: &UnitData, base: &Unit, raid: &[&Unit]) -> bool
     crate::engagement::exposure(raid, &guards, data).is_none_or(|(_, lost)| clear < lost)
 }
 
+/// A replacement worker can draw pursuers into another mineral line.
+/// Check for a group that can reach the hall within one movement
+/// second and that the local defenders cannot clear.
+pub fn mineral_line_overrun(world: &World, data: &UnitData, hall: &Unit) -> bool {
+    let mut raid: Vec<_> = world
+        .enemies
+        .values()
+        .filter(|e| e.progress >= 1. && !crate::perception::worker(e))
+        .filter(|e| {
+            reach(world, data, hall, e).is_some_and(|r| {
+                let k = &data.units[&e.kind];
+                (!k.structure || super::fort::active(e, data))
+                    && distance_sq(xy(hall), xy(e)) <= (r + f64::from(k.movement_speed)).powi(2)
+            })
+        })
+        .collect();
+    if raid.len() < 2 {
+        return false;
+    }
+    raid.sort_unstable_by_key(|e| e.tag);
+    !can_hold(world, data, hall, &raid)
+}
+
 // A cliff between bases can send a mineral walk back through the raid.
 // Allow a bend of one hall diameter, so a narrow ramp can still connect
 // the lines. Start pads can include a blocked town hall footprint.

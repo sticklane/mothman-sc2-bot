@@ -153,10 +153,27 @@ decisions. Historical Racket experiments are outside the active queue.
    [the approach drills](RUST-ENTRY.md#can-miners-escape-a-moving-ground-force)
    and `turns-0721/report.md`. These results compare source builds.
 
-   **Next, blocked routes and income.** In 5239784 neither surviving
+   **Dec 27, worker replacements.** A new SCV fled through the main
+   with Zerglings in pursuit. Defer worker purchases at an overrun
+   line if a safer base exists. Keep other production available.
+   In two short `turn-58` pairs SCV deaths fell from 59 to 34.
+   Across 40 standard pairs deaths fell from 548 to 483. Mineral
+   income stayed flat and six fewer original miners survived.
+   All nine rush pairs had unchanged orders on the same observations.
+   Keep in source. See [the drill](RUST-ENTRY.md#when-is-it-safe-to-replace-workers),
+   `pocket-0742/report.md` and `pocket-0742/pro/worker-births.md`.
+
+   **Next, first army engagement.** Across the eight live Rust profiles
+   a sustained early army deficit with close starting worker counts
+   occurred in 14 of 31 losses and one of 20 wins. Nine of those losses
+   had a large unfavorable exchange in that minute. Check whether the
+   first group commits before its reinforcements arrive. Start with
+   P against Bastok and PR against PylonPils. Compare to an earlier
+   production gap when no units died. See `pocket-0742/roster/report.md`.
+
+   **Blocked routes and income.** In 5239784 neither surviving
    base had a clear straight escape route for the remaining miners.
-   In two short `turn-58` pairs SCV deaths rose from 39 to 59.
-   The original `side` attack still varies widely. Track the pursuers
+   The `side` and `turn-54` attacks still vary widely. Track the pursuers
    at the receiving line and test a short move to safety when all
    mineral routes are blocked. See `turns-0721/ladder/torches-local-exits.md`.
    The nine earlier relief pairs collected 36,290 minerals against 37,275

@@ -8,6 +8,7 @@ mod mineral_escape;
 mod mineral_support;
 mod recall;
 use mineral_escape::escape_patch;
+pub use mineral_escape::mineral_line_overrun;
 pub use mineral_support::MineralSupport;
 pub use recall::recall_miners;
 #[cfg(feature = "formation")]

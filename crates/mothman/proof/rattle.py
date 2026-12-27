@@ -305,6 +305,11 @@ CONTRACTS = (
         "capped && saturated && deficit && below",
     ),
     (
+        "economy/workers.rs",
+        "worker_slot_allowed",
+        "(available && not preserve) || (available && not bare)",
+    ),
+    (
         "economy/larva.rs",
         "replace_drone_with_guard",
         "denied && affordable && deficit && below && staffed",
