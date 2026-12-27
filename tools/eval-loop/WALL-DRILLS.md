@@ -22,6 +22,20 @@ recorded rush account game. This is a time window across releases. Use
 the filters for individual accounts, wins, losses, openings, maps and
 later starts. A game link opens the surrounding replay interval.
 
+Use **Compare standard and rush** or **Compare accounts** to see the
+same placement and wall metrics for each played race and matchup.
+Random games count under the race drawn. Sides without a selected start
+stay in the side count. Missing wall evidence is shown separately from a
+measured zero. Depot measures only apply to Terran. The building filters
+change placement, while the wall phase changes door observations.
+
+Choose **Since each account's latest upload** to exclude old recordings.
+The window runs from each account's upload time through the most recent
+complete roster check in the local ratings archive. Unknown dates are
+excluded. Queued games can use an older build, so verify the release
+before attributing a change to it. Read the number of sides in this
+window before comparing an older cohort to current drills.
+
 Each site uses up to eight distinct training games with the same matchup,
 building type, occurrence, game phase, half of the map and nearest hall
 role (main or another base). Both openings,
@@ -170,6 +184,20 @@ completed expansions together.
 launch tags through the shared cutoff. It counts enemy-credited deaths.
 Reinforcements of the same type do not inherit the first wave's credit.
 Missing killer tags cannot establish a kill by that wave.
+
+Use `first_wave_targets` to check what each original attacker was
+directly ordered to hit. This requires an accepted, unqueued attack and
+a target visible to the attacker. For every directly targeted building,
+check nearby defenders, observed durability, foundation completion and
+removal, and exact kill credit separately. An attack-move can acquire
+and kill a building without any direct order. A durability drop alone
+does not identify who hit it. Keep summoned units such as Broodlings
+separate when counting the economic damage.
+
+Worker orders and proximity are separate observations. Proximity means
+the two units came within two tiles, regardless of whether a hit landed.
+The mineral-line subset uses the nearest grounded hall and known patch
+locations. Missing geometry leaves the line classification unknown.
 
 Record the first guard Move, Hold and shot, any path around the ends,
 and losses on **both** sides at the common cutoff. A unit occupying the

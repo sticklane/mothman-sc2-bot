@@ -6,6 +6,7 @@ from statistics import mean
 
 from defender_timing import LIVE_TAG_MASK
 from friendly_fire import Tracker
+from loss_sources import BUILDINGS
 from opening_resilience import mining
 from pair_events import tag as tracker_tag
 from play_review import FLYING_HALLS, HALLS, parse
@@ -15,8 +16,14 @@ from recovery_composition import ARMY_TYPES, UnitTypeId
 WORKER = {"Zerg": "Drone", "Protoss": "Probe", "Terran": "SCV"}
 WORKER_IDS = {race: UnitTypeId[name.upper()].value for race, name in WORKER.items()}
 HALL_IDS = {UnitTypeId[name.upper()].value for name in HALLS - FLYING_HALLS}
+BUILDING_IDS = {
+    UnitTypeId[name.upper()].value
+    for name in BUILDINGS
+    if name.upper() in UnitTypeId.__members__
+}
 HOME_RADIUS = 14.5  # matchplay operations.rs
 MINERAL_RADIUS = 11.5  # mothman perception.rs
+MELEE_PROXIMITY = 2.0  # positional band, matchplay operations.rs MELEE_RANGE
 ARMY = 2
 ATTACK = {23, 3674}
 MOVE = {16, 3794}
@@ -28,6 +35,7 @@ def replay_evidence(path):
     minerals = []
     stats = []
     deaths = []
+    foundations = {}
 
     def observe(event):
         tick = event["_gameloop"]
@@ -37,6 +45,24 @@ def replay_evidence(path):
         elif tick == 0 and b"MineralField" in (event.get("m_unitTypeName") or b""):
             minerals.append([event["m_x"] + 0.5, event["m_y"] + 0.5])
         tracker.observe(event)
+        tag = tracker_tag(event)
+        if kind == "SUnitInitEvent":
+            owner, name = tracker.live.get(
+                (event["m_unitTagIndex"], event["m_unitTagRecycle"]), (None, None)
+            )
+            if owner in (1, 2) and name in BUILDINGS:
+                foundations[tag] = {
+                    "side": owner,
+                    "kind": name,
+                    "started": tick,
+                    "completed": None,
+                    "removed": None,
+                }
+        elif tag in foundations:
+            if kind == "SUnitDoneEvent":
+                foundations[tag]["completed"] = tick
+            elif kind == "SUnitDiedEvent":
+                foundations[tag]["removed"] = tick
         if kind != "SUnitDiedEvent":
             return
         raw = event["m_unitTagIndex"], event["m_unitTagRecycle"]
@@ -70,6 +96,7 @@ def replay_evidence(path):
     game = parse(path, on_tracker_event=observe)
     game.update(
         minerals=minerals,
+        foundations=foundations,
         worker_deaths=[d for d in deaths if d["kind"] in WORKER.values()],
         unit_deaths=deaths,
         income_rates={side: rate_samples(stats, side) for side in (1, 2)},
@@ -338,6 +365,196 @@ def wave_exchange(game, tags, cutoff):
     return {"killed_by_type": dict(kills), "lost_to_type": dict(losses)}
 
 
+def worker_line(worker, halls, patches):
+    """Identify the patch side of the closest live, grounded hall."""
+    point = worker[3:5]
+    hall = min(halls, key=lambda h: (math.dist(point, h[3:5]), h[0]), default=None)
+    if hall is None:
+        return None
+    distance = math.dist(point, hall[3:5])
+    if distance <= MINERAL_RADIUS and any(
+        math.dist(patch, hall[3:5]) <= MINERAL_RADIUS
+        and math.dist(patch, point) < distance
+        for patch in patches
+    ):
+        return hall[0]
+    return None
+
+
+def wave_targets(attempt, cutoff):
+    """Accepted direct targets, observed worker proximity, and exact foundation tags."""
+    evidence, report, game, tags = attempt
+    if not tags or evidence["launch"]["tick"] > cutoff:
+        return None
+    start = evidence["launch"]["tick"]
+    guest = report["guest"]
+    worker_kind = WORKER_IDS[guest["race"]]
+    guest_frames = {f["tick"]: f for f in guest["study"]["frames"]}
+    patches = game.get("minerals", [])
+    foundations = game.get("foundations", {})
+    wave_tags = {tag & LIVE_TAG_MASK for tag in tags}
+    site_deaths = {
+        d["tag"]: d
+        for d in game.get("unit_deaths", [])
+        if d["side"] == guest["player_id"] and start <= d["loop"] <= cutoff
+    }
+    first_targets, sites, prior_durability = {}, {}, {}
+    worker_contact = mineral_contact = first_worker_order = first_mineral_order = None
+    for frame in report["host"]["study"]["frames"]:
+        tick = frame["tick"]
+        if not start <= tick <= cutoff:
+            continue
+        wave = {tag: u for tag, u in own_units(frame).items() if tag in tags}
+        visible = {t for t, status in frame.get("enemy_cells", []) if status == 2}
+        if not wave or not visible:
+            continue
+        enemies = {
+            u[0]: u for u in frame["units"] if u[1] and u[0] in visible and u[5] > 0
+        }
+        halls = [
+            u
+            for u in own_units(guest_frames.get(tick, {})).values()
+            if u[2] in HALL_IDS
+        ]
+        workers = {tag: u for tag, u in enemies.items() if u[2] == worker_kind}
+        line = {tag: worker_line(u, halls, patches) for tag, u in workers.items()}
+        if workers and (
+            worker_contact is None or (patches and mineral_contact is None)
+        ):
+            close = sorted(
+                (math.dist(worker[3:5], u[3:5]), tag, actor)
+                for tag, worker in workers.items()
+                for actor, u in wave.items()
+            )
+            for distance, tag, actor in close:
+                if distance > MELEE_PROXIMITY:
+                    break
+                contact = {
+                    "loop": tick,
+                    "worker_tag": tag,
+                    "worker_point": workers[tag][3:5],
+                    "actor_tag": actor,
+                    "actor_point": wave[actor][3:5],
+                    "distance": distance,
+                    "hall_tag": line[tag],
+                }
+                if worker_contact is None:
+                    worker_contact = contact
+                if mineral_contact is None and line[tag] is not None:
+                    mineral_contact = contact
+                    break
+        for tag, site in sites.items():
+            u = enemies.get(tag)
+            if u is None:
+                continue
+            previous = prior_durability[tag]
+            if (
+                site["first_observed_durability_drop_after_order"] is None
+                and previous is not None
+                and previous[0] == tick - 4
+                and u[5] < previous[1]
+            ):
+                site["first_observed_durability_drop_after_order"] = tick
+            prior_durability[tag] = (tick, u[5])
+        if tick == cutoff:
+            continue
+        for order in frame["commands"]:
+            tag = order.get("target")
+            if (
+                order["code"] != 1
+                or order.get("queue")
+                or order.get("ability") not in ATTACK
+                or tag not in enemies
+            ):
+                continue
+            actors = sorted(set(order["tags"]) & wave.keys())
+            if not actors:
+                continue
+            victim = enemies[tag]
+            kind = victim[2]
+            role = (
+                "worker"
+                if kind == worker_kind
+                else "building"
+                if kind in BUILDING_IDS
+                else "unit"
+            )
+            target = {
+                "loop": tick,
+                "target_tag": tag,
+                "kind": kind,
+                "role": role,
+                "point": victim[3:5],
+                "distance_to_target": {
+                    actor: math.dist(wave[actor][3:5], victim[3:5]) for actor in actors
+                },
+            }
+            for actor in actors:
+                first_targets.setdefault(actor, target)
+            if role == "worker":
+                if first_worker_order is None:
+                    first_worker_order = {**target, "hall_tag": line[tag]}
+                if first_mineral_order is None and line[tag] is not None:
+                    first_mineral_order = {**target, "hall_tag": line[tag]}
+            if role != "building":
+                continue
+            if tag in sites:
+                for actor in actors:
+                    sites[tag]["first_order_by_wave_tag"].setdefault(actor, tick)
+                continue
+            foundation = foundations.get(tag & LIVE_TAG_MASK)
+            if foundation and foundation["side"] == guest["player_id"]:
+                foundation = {
+                    k: value if value is not None and value <= cutoff else None
+                    for k, value in foundation.items()
+                    if k in ("started", "completed", "removed")
+                }
+            else:
+                foundation = None
+            death = site_deaths.get(tag & LIVE_TAG_MASK)
+            sites[tag] = {
+                **target,
+                "first_order_by_wave_tag": dict.fromkeys(actors, tick),
+                "durability_at_first_order": victim[5],
+                "visible_defenders_near_target": [
+                    {"tag": e[0], "kind": e[2], "point": e[3:5]}
+                    for e in enemies.values()
+                    if e[2] in ARMY_TYPES
+                    and math.dist(e[3:5], victim[3:5]) <= HOME_RADIUS
+                ],
+                "foundation": foundation,
+                "enemy_credited_death": (
+                    {
+                        **death,
+                        "killed_by_first_wave": (
+                            death["killer_tag"] in wave_tags
+                            if death["killer_tag"] is not None
+                            else None
+                        ),
+                    }
+                    if death is not None
+                    else None
+                ),
+                "unfinished_at_first_order": (
+                    foundation["completed"] is None or foundation["completed"] > tick
+                    if foundation is not None
+                    else None
+                ),
+                "first_observed_durability_drop_after_order": None,
+            }
+            prior_durability[tag] = (tick, victim[5])
+    return {
+        "first_direct_target_by_wave_tag": first_targets,
+        "direct_building_targets": list(sites.values()),
+        "first_direct_worker_target": first_worker_order,
+        "first_direct_mineral_line_worker_target": first_mineral_order,
+        "first_worker_proximity": worker_contact,
+        "first_mineral_line_worker_proximity": mineral_contact,
+        "mineral_geometry_available": bool(patches),
+        "worker_proximity_radius": MELEE_PROXIMITY,
+    }
+
+
 def pressure_evidence(attempt, cutoff):
     evidence, report, game, tags = attempt
     guest = report["guest"]
@@ -374,6 +591,7 @@ def pressure_evidence(attempt, cutoff):
         "first_wave_tags": sorted(tags),
         "first_wave_exchange": wave_exchange(game, tags, cutoff),
         "first_wave_routes": wave_routes(attempt, cutoff),
+        "first_wave_targets": wave_targets(attempt, cutoff),
         "routes_before_wave_sight": routes,
         "mineral_lines_at_wave_sight": mineral_lines(
             wave,

@@ -49,10 +49,34 @@ decisions. Historical Racket experiments are outside the active queue.
    Zerg rush policy. Its twelve Lings did reach the defender against
    the scout. On Pylon the deployed wave lost 36 Lings across three
    starts, killed 20 Lings and no Drones. Short melee assists still lost
-   all 36 and hurt worker kills on Ley Lines. Keep the current targeting.
-   Check whether the first reachable mineral line offers a better route
-   than attacking the defended foundation. Compare both openings and
-   the map, initial path, casualties and any resulting expansion delay.
+   all 36 and hurt worker kills on Ley Lines.
+
+   **Dec 26, defended foundations.** See `entry-2126/report.md`.
+   A forced move to the mineral line often stranded the wave among
+   defenders. A separate attack command kept fighting the focus orders.
+   Close both approaches. Keep melee units on their existing attack
+   when melee defenders approach an unarmed town hall under construction
+   and a direct volley cannot finish it. Keep focus against ranged units.
+   The change is shared across races. Pylon went from 62 to 80 defending
+   Lings killed and zero to two completed Hatcheries destroyed in ten
+   starts per arm. All 120 attackers died in both arms. No consistent
+   improvement on Ley Lines. Record the first direct target, actual
+   damage and original wave deaths separately.
+
+   The final Zerg rush profile won three of six ten-minute checks, like
+   the earlier source. The deployed archive won five. Keep it live.
+   Next isolate the two-Barracks opening on Persephone. The archived
+   attacker killed 42 SCVs against ten for both source builds. Reuse
+   `entry-2126/melee-transfer.json` and check the target assignments at
+   loop 3540 against a frozen defense. Also check the two-Gateway
+   response. Neither lost win began with the new foundation rule.
+
+   Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
+   by played race, matchup and profile. Only 20 of the 399 recent
+   external sides fall inside the upload windows through the roster check.
+   None of the 80 Terran rush sides does. The 640 completed early Depots
+   with zero observed lowers warrant a passage check. These older games
+   cannot grade the latest door policy.
 
    **Dec 26, first contact at the natural.** See `natural-1946/report.md`
    and the [12 Pool drill](WALL-DRILLS.md#exercise-a-wall-during-construction).

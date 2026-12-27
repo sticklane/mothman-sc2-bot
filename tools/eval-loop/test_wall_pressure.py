@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 import wall_pressure as pressure
-from wave_review import wave_exchange, wave_routes
+from wave_review import wave_exchange, wave_routes, wave_targets
 
 
 def receipt():
@@ -363,6 +363,71 @@ def test_wave_orders_distinguish_home_guarding_return_and_hall_arrival():
     host[2]["units"][2][3] = 30
     assert wave_routes(attempt, 20)["return_scope"] == "whole"
     assert wave_routes(attempt, 12)["return_scope"] == "none"
+
+
+def test_wave_targets_distinguish_foundation_focus_from_observed_worker_contact():
+    evidence, report, game, _ = receipt()
+    foundation = (1 << 32) | 21
+    turret = [foundation, True, 66, 50, 2.5, 600]
+    defender = [88, True, 73, 47, 2.5, 80]
+    worker = [94, True, 84, 64, 2.5, 20]
+    fogged = [95, True, 84, 44, 2.5, 20]
+    attack = {"code": 1, "ability": 23, "tags": [3, 77], "target": foundation}
+
+    def frame(tick, x, commands=(), hp=600):
+        return {
+            "tick": tick,
+            "units": [
+                [3, False, 105, x, 2.5, 35],
+                [77, False, 105, 51, 2.5, 35],
+                turret[:5] + [hp],
+                defender,
+                worker,
+                fogged,
+            ],
+            "enemy_cells": [[foundation, 2], [88, 2], [94, 2], [95, 1]],
+            "commands": list(commands),
+        }
+
+    report["host"]["study"]["frames"] = [
+        frame(8, 10),
+        frame(
+            12,
+            44,
+            [
+                {**attack, "target": 95},
+                {**attack, "code": 2, "target": 94},
+                attack,
+            ],
+        ),
+        frame(16, 59, [{**attack, "target": 94}], hp=500),
+        frame(20, 63, hp=490),
+    ]
+    report["guest"]["study"]["frames"] = [
+        {"tick": f["tick"], "units": [[61, False, 59, 60.5, 2.5, 100]]}
+        for f in report["host"]["study"]["frames"]
+    ]
+    game["minerals"] = [[65, 2.5]]
+    game["foundations"] = {
+        21: {"side": 2, "started": 9, "completed": 19, "removed": 21},
+        22: {"side": 2, "started": 7, "completed": None, "removed": 12},
+    }
+    result = wave_targets((evidence, report, game, {3}), 20)
+    (site,) = result["direct_building_targets"]
+    first = result["first_direct_target_by_wave_tag"][3]
+    assert (first["target_tag"], first["loop"], list(first["distance_to_target"])) == (
+        foundation,
+        12,
+        [3],
+    )
+    assert site["unfinished_at_first_order"]
+    assert site["foundation"] == {"started": 9, "completed": 19, "removed": None}
+    assert site["first_observed_durability_drop_after_order"] == 16
+    assert [u["tag"] for u in site["visible_defenders_near_target"]] == [88]
+    assert result["first_direct_worker_target"]["loop"] == 16
+    assert result["first_direct_mineral_line_worker_target"]["hall_tag"] == 61
+    assert result["first_mineral_line_worker_proximity"]["loop"] == 20
+    assert result["first_worker_proximity"]["distance"] == 1
 
 
 @pytest.mark.parametrize("vary_attacker", [True, False])

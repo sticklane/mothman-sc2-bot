@@ -11,13 +11,17 @@ select{font:inherit;color:#eef5ff;background:#233449;border:1px solid #465b77;bo
 th,td{padding:.65em .82em;border-bottom:1px solid #293949;text-align:right}th:first-child,td:first-child{text-align:left}th{position:sticky;top:0;background:#25374c;font-weight:600}
 tbody tr:hover{background:#223244}tr.total{background:#19293d;font-weight:700}
 details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ffb57b}
+nav{display:flex;flex-wrap:wrap;gap:.5em 1.3em;margin:1em 0}
+:is(#comparison-profiles,#comparison-accounts) :is(th,td):nth-child(2){position:sticky;left:0;background:#1e3144;z-index:1}
+:is(#comparison-profiles,#comparison-accounts) th:nth-child(2){z-index:2}
 </style>
 <header>REPLAY REVIEW &nbsp; / &nbsp; BASE LAYOUTS</header>
 <h1>Where we build and when we open the wall</h1>
 <p id="summary"></p><div id="alert"></div>
+<nav><a href="#profiles">Compare standard and rush</a><a href="#by-account">Compare accounts</a><a href="#wall-phase">Wall activity</a></nav>
 <div id="filters">
 <label>Accounts<select id="account"><option value="active">Standard and rush</option><option value="standard">Standard</option><option value="rush">Rush</option><option value="">All accounts</option></select></label>
-<label>Period<select id="period"><option value="recent">Since first Rust rush game</option><option value="">Full history</option></select></label>
+<label>Period<select id="period"><option value="recent">Since first Rust rush game</option><option value="upload">Since each account's latest upload</option><option value="">Full history</option></select></label>
 <label>Opponent<select id="pool"><option value="external">External</option><option value="">All games</option></select></label>
 <label>Result<select id="outcome"><option value="">Any</option></select></label>
 <label>Race or matchup<select id="match"><option value="">All</option><option value="P">Protoss</option><option value="T">Terran</option><option value="Z">Zerg</option></select></label>
@@ -27,6 +31,7 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 </div>
 <h2>Where the first buildings go</h2>
 <p id="sample"></p>
+<p id="versions"></p>
 <label>Structure<select id="building"><option value="">First Barracks, Gateway or Pool</option><option value="all">All structures</option></select></label>
 <label>Occurrence<select id="ordinal"><option value="1">First start</option><option value="2">Second start</option><option value="">All starts</option></select></label>
 <label>Phase<select id="phase"><option value="early">Through six minutes</option><option value="later">After six minutes</option><option value="">Whole game</option></select></label>
@@ -56,6 +61,10 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <details><summary>Door use by matchup and opening</summary>
 <p>Only rows with observations are shown. Changing the wall phase also updates this breakdown.</p>
 <div id="door-openings"></div></details>
+<h2 id="profiles">Placement and wall measures by played race</h2>
+<p>Compare Standard and Rush on the same filters. Random games appear under the race played. Placement uses the selected structure, occurrence and phase. Wall measures use the wall phase. Door cells show sampled sides, then comparisons with both openings matched or with wider matchup peers.</p>
+<div id="comparison-profiles"></div>
+<details open id="by-account"><summary>Placement and wall measures by individual account</summary><div id="comparison-accounts"></div></details>
 <h2>Review individual placements</h2>
 <p>Largest differences in distance first. Follow a match number to review the surrounding 30 seconds. The evidence file includes every start, coordinates, pro replay IDs, individual Depot transitions and guard observations.</p>
 <div id="table"></div>
@@ -84,7 +93,7 @@ const timingReasons={
 for(const [id,key]of Object.entries({account:'name',level:'map',outcome:'outcome',opening:'opening',against:'against',match:'matchup'})){
  for(const name of [...new Set(games.map(g=>g[key]))].sort())$(id).add(new Option(name,name));
 }
-for(const kind of [...new Set(games.flatMap(g=>g.sites.map(b=>b[0])))].sort())$('building').add(new Option(kind,kind));
+for(const kind of [...new Set(games.flatMap(g=>(g.sites??[]).map(b=>b[0])))].sort())$('building').add(new Option(kind,kind));
 $('summary').textContent=games.length+' of '+data.requested+' ladder sides reviewed against '+data.training+' training replays. Latest game '+(games.map(g=>g.time).sort().at(-1)||'unavailable')+'.';
 $('unknown').textContent='Unscored tracker types '+JSON.stringify(data.unknown);
 if(data.errors.length)$('alert').textContent=data.errors.length+' unresolved sides or recordings. See the evidence file.';
@@ -163,8 +172,8 @@ function renderTiming(rows,labels){
 }
 function wallRows(label,group,observedOnly=false){
  return wallMetrics.filter(([metric])=>(label.startsWith('T')||metric==='gap')&&
-  (!observedOnly||group.some(g=>g.metrics[metric].status!=='no_sample'))).map(([metric,title,a,b])=>{
-  const status=g=>g.metrics[metric].status;
+  (!observedOnly||group.some(g=>wallStatus(g,metric)!=='no_sample'))).map(([metric,title,a,b])=>{
+  const status=g=>wallStatus(g,metric);
   const compare=cohort=>{
    const sides=group.filter(g=>status(g)===cohort);
    if(!sides.length)return '-';
@@ -175,6 +184,9 @@ function wallRows(label,group,observedOnly=false){
   return [label,title,group.filter(g=>status(g)!=='no_sample').length+'/'+group.length,
    compare('same_openings'),compare('wider'),group.filter(g=>status(g)==='sparse').length];
  });
+}
+function wallStatus(row,metric){
+ return row?.metrics?.[metric]?.status??'no_sample';
 }
 function hallRow(labels,rows){
  const observed=rows.map(g=>g.second_hall).filter(Boolean);
@@ -190,15 +202,20 @@ function hallRow(labels,rows){
  const same=matched.map(h=>({...h,peers:h.peers.filter(p=>p.same)})).filter(h=>h.peers.length>=3);
  return [...labels,observed.length+'/'+rows.length,percent(matched),percent(same),observed.length-matched.length];
 }
-function openingGroups(rows){
+function groupSides(rows,dimensions){
  const groups=new Map();
  for(const g of rows){
-  const labels=[g.matchup,g.opening||'Unknown',g.against||'Unknown'];
-  const key=JSON.stringify(labels);
-  if(!groups.has(key))groups.set(key,{labels,sides:[]});
-  groups.get(key).sides.push(g);
+  for(const labels of dimensions(g)){
+   const key=JSON.stringify(labels);
+   if(!groups.has(key))groups.set(key,{labels,sides:[]});
+   groups.get(key).sides.push(g);
+  }
  }
- return [...groups.values()].sort((a,b)=>a.labels[0].localeCompare(b.labels[0])||
+ return [...groups.values()];
+}
+function openingGroups(rows){
+ return groupSides(rows,g=>[[g.matchup,g.opening||'Unknown',g.against||'Unknown']])
+ .sort((a,b)=>a.labels[0].localeCompare(b.labels[0])||
   a.labels[1].localeCompare(b.labels[1])||a.labels[2].localeCompare(b.labels[2]));
 }
 function placementRow(labels,all){
@@ -206,28 +223,67 @@ function placementRow(labels,all){
  const avg=i=>sc.reduce((s,b)=>s+b[i],0)/sc.length;
  return [...labels,sc.length+'/'+all.length,pair(avg(3),avg(7)),pair(avg(4),avg(8)),pair(avg(5),avg(9)),pair(100*avg(6),100*avg(10)),num(100*sc.reduce((s,b)=>s+b[11],0)/sc.reduce((s,b)=>s+b[13],0))];
 }
+function comparisonGroups(rows,byAccount){
+ const profiles=['Standard','Rush','Other'];
+ return groupSides(rows,g=>{
+  const profile=standard(g)?profiles[0]:rush(g)?profiles[1]:profiles[2];
+  const account=byAccount?[g.name]:[];
+  const race=g.matchup[0];
+  return [[race,'',profile,...account],[race,g.matchup,profile,...account]];
+ }).sort(({labels:a},{labels:b})=>a[0].localeCompare(b[0])||a[1].localeCompare(b[1])||
+  profiles.indexOf(a[2])-profiles.indexOf(b[2])||(a[3]??'').localeCompare(b[3]??''));
+}
+function comparisonRows(rows,selectSites,wallPhase,byAccount){
+ return comparisonGroups(rows,byAccount).map(({labels:[race,matchup,profile,...account],sides})=>{
+  const locations=sides.map(selectSites);
+  const walls=new Map(wallRows(race,sides.map(g=>g[wallPhase]))
+   .map(([,measure,...summary])=>[measure,summary]));
+  const wallCells=wallMetrics.map(([,measure])=>{
+   const summary=walls.get(measure);
+   if(!summary)return 'N/A';
+   const [sampled,same,wider,sparse]=summary;
+   if(sampled.startsWith('0/'))return 'Missing ('+sampled+')';
+   return sampled+' sampled'+(sparse?' · '+sparse+' sparse':'')+
+    '<br>Both openings '+same+'<br>Wider matchup '+wider;
+  });
+  return placementRow([
+   races[race]??escapeText(race),escapeText(matchup)||'All matchups',profile,...account.map(escapeText),
+   locations.filter(s=>s.length).length+'/'+sides.length,
+  ],locations.flat()).concat(wallCells);
+ });
+}
+function inPeriod(game,period){
+ if(period!=='upload')return !period||!since||game.time>=since;
+ const t=Date.parse(game.time);
+ return t>=Date.parse(data.uploads?.since?.[game.name])&&t<=Date.parse(data.uploads?.through);
+}
 function render(){
  const val=id=>$(id).value,acct=val('account'),kind=val('building'),phase=val('phase');
  const rows=games.filter(g=>(!acct||acct===g.name||acct==='active'&&(standard(g)||rush(g))||acct==='standard'&&standard(g)||acct==='rush'&&rush(g))&&
- (!val('period')||!since||g.time>=since)&&(!val('pool')||!g.enemy?.startsWith('Mothman-'))&&
+ inPeriod(g,val('period'))&&(!val('pool')||!g.enemy?.startsWith('Mothman-'))&&
  (!val('outcome')||g.outcome===val('outcome'))&&g.matchup.startsWith(val('match'))&&(!val('opening')||g.opening===val('opening'))&&
  (!val('against')||g.against===val('against'))&&(!val('level')||g.map===val('level')));
  const test=b=>(kind==='all'||(kind?kind===b[0]:['Gateway','Barracks','SpawningPool'].includes(b[0])))&&
  (!val('ordinal')||b[1]===+val('ordinal'))&&(!phase||(phase==='early')===(b[2]<=8064));
- const sites=rows.flatMap(g=>g.sites.filter(test).map(b=>[g,b])),p=[],d=[],h=[];
+ const selectSites=g=>(g.sites??[]).filter(test),wallPhase=val('wall-phase');
+ const sites=rows.flatMap(g=>selectSites(g).map(b=>[g,b])),p=[],d=[],h=[];
  $('sample').textContent=rows.length+' sides in view. '+sites.filter(x=>x[1][7]!=null).length+' of '+sites.length+' selected starts have at least three peers.';
+ const coverage=rows.filter(g=>inPeriod(g,'upload')).length;
+ $('versions').textContent=data.uploads?.through
+  ? coverage+' of these '+rows.length+' game sides fall between their account’s latest upload and the roster check on '+new Date(data.uploads.through).toUTCString()+'. Game time alone cannot confirm which build played.'
+  : 'Upload times unavailable. The latest upload filter excludes games with unknown dates.';
  for(const race of ['T','P','Z'])for(const label of [race,...matches.filter(m=>m.startsWith(race))]){
  if(!label.startsWith(val('match'))&&!val('match').startsWith(label))continue;
  const group=rows.filter(g=>g.matchup.startsWith(label));
- p.push(placementRow([label],group.flatMap(g=>g.sites.filter(test))));
+ p.push(placementRow([label],group.flatMap(selectSites)));
  h.push(hallRow([label],group));
- d.push(...wallRows(label,group.map(g=>g[val('wall-phase')])));
+ d.push(...wallRows(label,group.map(g=>g[wallPhase])));
  }
  const byOpening=openingGroups(rows),keys=['Matchup','Our opening','Opponent opening'];
  const placementColumns=['Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'];
  table('placement',['Race or matchup',...placementColumns],p);
  table('placement-openings',[...keys,...placementColumns],byOpening.flatMap(({labels,sides})=>{
-  const selected=sides.flatMap(g=>g.sites.filter(test));
+  const selected=sides.flatMap(selectSites);
   return selected.length?[placementRow(labels.map(escapeText),selected)]:[];
  }));
  const hallColumns=['Both sites / games','Closer %, all peers (us / pro)','Closer %, both openings match (us / pro)','Sparse sides'];
@@ -240,8 +296,12 @@ function render(){
  const doorColumns=['Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'];
  table('doors',['Race or matchup',...doorColumns],d);
  table('door-openings',[...keys,...doorColumns],byOpening.flatMap(({labels,sides})=>
-  wallRows(labels[0],sides.map(g=>g[val('wall-phase')]),true)
+  wallRows(labels[0],sides.map(g=>g[wallPhase]),true)
    .map(([, ...cells])=>[...labels.map(escapeText),...cells])));
+ const grouping=['Played race','Matchup','Profile'];
+ const measures=['Sides with starts / sides',...placementColumns,...wallMetrics.map(([,title])=>title)];
+ table('comparison-profiles',[...grouping,...measures],comparisonRows(rows,selectSites,wallPhase,false));
+ table('comparison-accounts',[...grouping,'Account',...measures],comparisonRows(rows,selectSites,wallPhase,true));
  table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same opening labels','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
  '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));
 }

@@ -1,5 +1,7 @@
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +14,15 @@ from layout_drills import (
     practice_layouts,
     timing_table,
 )
-from layout_review import OPEN, activity, attach, cards, opening_timing, placement
+from layout_review import (
+    OPEN,
+    activity,
+    attach,
+    cards,
+    opening_timing,
+    placement,
+    upload_window,
+)
 from wall_pressure import review_layouts
 
 
@@ -49,6 +59,132 @@ def scene():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_upload_window_uses_only_known_updates_before_readback(self):
+        info = {
+            "roster_size": 4,
+            "at": "2026-12-26T22:00:00Z",
+            "bots": [
+                {"name": "X", "updated": "2026-12-26T15:30:00-06:00"},
+                {"name": "T", "updated": "2026-12-26T22:00:01Z"},
+                {"name": "Z", "updated": "2026-12-26T10:00:00"},
+                {"name": "P"},
+            ],
+        }
+        with patch("scorecard.standings", return_value=info):
+            window = upload_window(Path("."))
+        self.assertEqual(window["since"], {"X": "2026-12-26T21:30:00+00:00"})
+        with patch("scorecard.standings", return_value=None):
+            self.assertEqual(upload_window(Path(".")), {})
+
+    @unittest.skipUnless(shutil.which("node"), "Node needed for dashboard tests")
+    def test_combined_comparison_uses_played_race_and_keeps_missing_sides(self):
+        template = Path(__file__).with_name("layout_review.html").read_text()
+        script = template.split("<script>", 1)[1].split("</script>", 1)[0]
+        sites = [["Gateway", 1, 1000, 4, 2, 0, 0, 3, 1, 2, 1, 3, 2, 3]]
+        wall = {
+            "us": [2, 4, 1, 2, 1, 5, 4],
+            "metrics": {
+                metric: {"status": "same_openings", "pro": [2, 1, 0, 2, 1, 5, 2]}
+                for metric in ("depot", "contact", "gap")
+            },
+        }
+
+        def game(name, matchup, **extra):
+            return {
+                "name": name,
+                "matchup": matchup,
+                "enemy": "Opp",
+                "map": "Pylon",
+                "time": "2026-12-26",
+                "outcome": "win",
+                "opening": "Standard",
+                "against": "Rush",
+                "id": "1",
+                "key": "1-1",
+                **extra,
+            }
+
+        payload = {
+            "games": [
+                game("Mothman-X", "PvZ", sites=sites, wall=wall),
+                game("Mothman-X", "PvZ"),
+                game("Mothman-XR", "PvZ", sites=sites, wall_opening=wall),
+                game("Mothman-XR", "TvZ", wall_opening=wall, map="Ley Lines"),
+                game("Mothman-P", "PvT", sites=sites),
+                game("Mothman-PR", "PvZ", sites=sites, enemy="Mothman-T"),
+                game("Mothman-XC", "PvZ"),
+            ],
+            "requested": 7,
+            "uploads": {
+                "since": {
+                    "Mothman-X": "2026-12-25T23:00:00Z",
+                    "Mothman-XR": "2026-12-26T01:00:00Z",
+                },
+                "through": "2026-12-27T00:00:00Z",
+            },
+            "training": 3,
+            "unknown": {},
+            "errors": [],
+        }
+        subprocess.run(
+            ["node"],
+            input="""
+const assert=require('node:assert/strict');
+const elements={};
+const defaults={account:'active',period:'recent',pool:'external',
+ ordinal:'1',phase:'early','wall-phase':'wall_opening'};
+const document={
+ getElementById(id){return elements[id]??={value:defaults[id]??'',add(){}};},
+ addEventListener(){}
+};
+const Option=function(){};
+"""
+            + script.replace("/*DATA*/", json.dumps(payload))
+            + r"""
+const rows=id=>Array.from(elements[id].innerHTML.matchAll(/<tr class=".*?">(.*?)<\/tr>/g),
+ x=>Array.from(x[1].matchAll(/<td>(.*?)<\/td>/g),m=>m[1]));
+const find=(id,race,matchup,profile,account)=>rows(id).find(
+ r=>r[0]===race&&r[1]===matchup&&r[2]===profile&&(!account||r[3]===account));
+const profiles='comparison-profiles',accounts='comparison-accounts';
+const filter=(id,value)=>{elements[id].value=value;render();};
+const standardRow=find(profiles,'Protoss','PvZ','Standard');
+const rushRow=find(profiles,'Protoss','PvZ','Rush');
+assert.deepEqual(standardRow.slice(3,5),['1/2','1/1']);
+assert.equal(standardRow.at(-1),'Missing (0/2)');
+assert.deepEqual(standardRow.slice(-4,-1),['N/A','N/A','N/A']);
+assert.equal(find(profiles,'Protoss','All matchups','Standard')[3],'2/3');
+assert.match(rushRow.at(-1),/1\/1 sampled.*80.0.*40.0/);
+assert.ok(find(accounts,'Protoss','PvZ','Standard','Mothman-X'));
+assert.ok(find(accounts,'Protoss','PvZ','Rush','Mothman-XR'));
+assert.ok(find(accounts,'Terran','TvZ','Rush','Mothman-XR'));
+assert.ok(!rows(accounts).some(r=>r[3]==='Mothman-PR'||r[3]==='Mothman-XC'));
+filter('wall-phase','wall');
+assert.match(find(profiles,'Protoss','PvZ','Standard').at(-1),/1\/2 sampled/);
+assert.equal(find(profiles,'Protoss','PvZ','Rush').at(-1),'Missing (0/1)');
+filter('building','Barracks');
+assert.deepEqual(find(profiles,'Protoss','PvZ','Standard').slice(3,5),['0/2','0/0']);
+assert.match(find(profiles,'Protoss','PvZ','Standard').at(-1),/1\/2 sampled/);
+filter('match','TvZ');
+assert.equal(rows(profiles).length,2);
+assert.ok(rows(profiles).every(r=>r[0]==='Terran'&&r[2]==='Rush'));
+filter('level','Pylon');
+assert.deepEqual(rows(profiles),[]);
+assert.deepEqual(rows(accounts),[]);
+filter('match','PvZ');
+filter('account','Mothman-X');
+assert.ok(rows(accounts).length&&rows(accounts).every(r=>r[3]==='Mothman-X'));
+filter('account','');
+const legacy=find(accounts,'Protoss','PvZ','Other','Mothman-XC');
+assert.equal(legacy[4],'0/1');
+assert.equal(legacy.at(-1),'Missing (0/1)');
+filter('period','upload');
+assert.deepEqual(rows(accounts).map(r=>r[3]),['Mothman-X','Mothman-X']);
+assert.equal(inPeriod({name:'Mothman-X',time:'2026-12-27T00:00:01Z'},'upload'),false);
+""",
+            text=True,
+            check=True,
+        )
+
     def test_first_producer_can_defend_a_later_expansion(self):
         def sample(sha, split="train", *, done=60, x=25):
             game = scene()

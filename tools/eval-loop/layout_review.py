@@ -698,6 +698,24 @@ def match_wall(game, ranked, distinct, observed, *, until):
     return result
 
 
+def upload_window(runtime):
+    """Bound game times by the last complete roster readback."""
+    from scorecard import standings, utc_time
+
+    snapshot = standings(runtime, snapshot={}) or {}
+    at = utc_time(snapshot.get("at"))
+    if not at or not snapshot.get("roster_size"):
+        return {}
+    return {
+        "through": at.isoformat(),
+        "since": {
+            bot["name"]: start.isoformat()
+            for bot in snapshot["bots"]
+            if (start := utc_time(bot.get("updated"))) and start <= at
+        },
+    }
+
+
 def cards(report):
     by_side = {(g["sha"], g["side"]): g for g in report["games"]}
     observed = {
@@ -768,6 +786,7 @@ def cards(report):
         games.append(game)
     return {
         "games": games,
+        "uploads": report.get("uploads", {}),
         "errors": report["errors"],
         "requested": report["requested"],
         "training": len({g["sha"] for g in by_side.values() if g["split"] == "train"}),
@@ -845,6 +864,8 @@ def main():
         for row in json.loads((args.root / "coverage.json").read_bytes())["expected"]
     }
     fingerprint.update(encode(sorted(expected)).encode())
+    uploads = upload_window(runtime)
+    fingerprint.update(encode(uploads).encode())
     receipt = folder / "layouts.sha256"
     if (
         receipt.is_file()
@@ -854,6 +875,7 @@ def main():
         print("Layout review is current")
         return 0
     report = review(runtime, args.root, rows, folder, args.jobs)
+    report["uploads"] = uploads
     absent = expected - {(g["id"], g["name"]) for g in rows}
     report["errors"].extend(
         [match, name, "Awaiting replay review"] for match, name in sorted(absent)

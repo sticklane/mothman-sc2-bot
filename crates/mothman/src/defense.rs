@@ -469,7 +469,7 @@ pub(crate) fn plan_orders(
         &shooters,
         &shared_blasts,
         &preferred,
-        |target| directive == Directive::Hold && working_hall(world, data, target, &enemies),
+        |target| directive == Directive::Hold && defer_hall_focus(world, data, target, &enemies),
     ) {
         // Assign shots against shared threats first. Recompute the next
         // volley if some of the remaining shooters can withdraw together.
@@ -1114,26 +1114,49 @@ pub fn defer_shot(armed: bool, minimum_only: bool, lethal: bool) -> bool {
     !armed && minimum_only && !lethal
 }
 
-// The caller supplies player-visible contacts. A single passing worker
-// is insufficient evidence of a mineral line.
-fn working_hall(world: &World, data: &UnitData, hall: &Unit, contacts: &[&Unit]) -> bool {
+fn mobile_melee(u: &Unit, kind: &UnitType) -> bool {
+    let range = ground_range(u, kind);
+    !u.flying
+        && !kind.structure
+        && !crate::perception::worker(u)
+        && kind.movement_speed > 0.
+        && range > 0.
+        && range <= 1.
+}
+
+// Melee defenders must close to hit the raiders. During construction
+// an attack-move keeps hitting the hall and can pick them up on contact.
+// Ranged defenders can stay out of reach, so keep the objective there.
+fn defer_hall_focus(world: &World, data: &UnitData, hall: &Unit, contacts: &[&Unit]) -> bool {
     use crate::perception::{MINERAL_RADIUS, town_hall, worker};
-    town_hall(hall, world)
-        && hall.progress >= 1.
-        && data
+    if !town_hall(hall, world)
+        || !data
             .units
             .get(&hall.kind)
             .is_some_and(|k| k.weapons.is_empty())
-        && contacts
-            .iter()
-            .filter(|u| {
-                worker(u)
-                    && !u.lifted()
-                    && !world.dead_units.contains(&u.tag)
-                    && distance_sq(xy(u), xy(hall)) <= MINERAL_RADIUS.powi(2)
-            })
-            .nth(1)
-            .is_some()
+    {
+        return false;
+    }
+    let mut workers = 0;
+    for u in contacts {
+        if u.health <= 0.
+            || u.hallucination
+            || u.flying
+            || u.lifted()
+            || world.dead_units.contains(&u.tag)
+            || distance_sq(xy(u), xy(hall)) > MINERAL_RADIUS.powi(2)
+        {
+            continue;
+        }
+        if worker(u) {
+            workers += 1;
+        } else if hall.progress < 1. && data.units.get(&u.kind).is_some_and(|k| mobile_melee(u, k))
+        {
+            return true;
+        }
+    }
+    // A single passing worker is insufficient evidence of a working line.
+    hall.progress >= 1. && workers >= 2
 }
 
 fn focus<'a>(
@@ -1142,7 +1165,7 @@ fn focus<'a>(
     shooters: &[(&'a Unit, &UnitType)],
     shared_blasts: &BTreeSet<u64>,
     preferred: &bonus_fire::Assignments,
-    working_line: impl Fn(&Unit) -> bool,
+    defer_melee: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
     struct Target<'a> {
         enemy: &'a Unit,
@@ -1173,18 +1196,11 @@ fn focus<'a>(
             if ready.is_empty() {
                 return None;
             }
-            // Let mobile melee units continue through the line instead of
-            // pinning them to the hall. Keep finishing and uncertain shots.
-            if working_line(enemy)
+            // Keep finishing and uncertain shots.
+            if defer_melee(enemy)
                 && split_fire::volley(data, enemy, &ready).is_some_and(|v| v.lethal.is_none())
             {
-                ready.retain(|u| {
-                    let kind = &data.units[&u.kind];
-                    u.flying
-                        || kind.movement_speed <= 0.
-                        || kind.ground_range > 1.
-                        || crate::perception::worker(u)
-                });
+                ready.retain(|u| !mobile_melee(u, &data.units[&u.kind]));
                 if ready.is_empty() {
                     return None;
                 }
@@ -3023,7 +3039,7 @@ mod raid_tests {
     }
 
     #[test]
-    fn bypass_requires_an_active_unarmed_hall_with_multiple_local_workers() {
+    fn workers_only_draw_melee_off_an_active_unarmed_hall_in_numbers() {
         let mut world = World::default();
         let mut data = UnitData::default();
         let mut hall = unit(10, 59);
@@ -3036,23 +3052,101 @@ mod raid_tests {
                 ..Default::default()
             },
         );
-        assert!(working_hall(&world, &data, &hall, &[&first, &second]));
-        assert!(!working_hall(&world, &data, &hall, &[&first]));
+        assert!(defer_hall_focus(&world, &data, &hall, &[&first, &second]));
+        assert!(!defer_hall_focus(&world, &data, &hall, &[&first]));
         second.x = crate::perception::MINERAL_RADIUS as f32 + 1.;
-        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        assert!(!defer_hall_focus(&world, &data, &hall, &[&first, &second]));
         second.x = 0.;
         world.dead_units.push(second.tag);
-        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        assert!(!defer_hall_focus(&world, &data, &hall, &[&first, &second]));
         world.dead_units.clear();
         hall.progress = 0.9;
-        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        assert!(!defer_hall_focus(&world, &data, &hall, &[&first, &second]));
         hall.progress = 1.;
         data.units
             .get_mut(&59)
             .unwrap()
             .weapons
             .push(Weapon::default());
-        assert!(!working_hall(&world, &data, &hall, &[&first, &second]));
+        assert!(!defer_hall_focus(&world, &data, &hall, &[&first, &second]));
+    }
+
+    #[test]
+    fn approaching_defenders_leave_auto_attack_free_to_choose_during_construction() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            86,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105,
+            UnitType {
+                movement_speed: 3.,
+                ground_range: 0.1,
+                weapons: vec![Weapon {
+                    damage: 5.,
+                    attacks: 1,
+                    target_type: 1,
+                    range: 0.1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let mut hall = unit(10, 86);
+        data.units.insert(
+            74,
+            UnitType {
+                ground_range: 6.,
+                movement_speed: 3.,
+                ..Default::default()
+            },
+        );
+        hall.x = 8.;
+        hall.radius = 2.5;
+        hall.progress = 0.8;
+        world.enemies.insert(10, hall);
+        let mut raider = unit(1, 105);
+        raider.x = 5.;
+        raider.radius = 0.5;
+        raider.orders.push(Order {
+            ability: ATTACK,
+            point: Some((14., 0.)),
+            ..Default::default()
+        });
+        world.allies.insert(1, raider);
+        let map = super::assault_tests::terrain(true);
+        let aims_at_hall = |world: &World| {
+            plan(world, &data, &map, &[1])
+                .iter()
+                .any(|p| p.order.target == 10)
+        };
+        assert!(aims_at_hall(&world));
+        let mut guard = unit(2, 105);
+        guard.x = 12.;
+        world.enemies.insert(2, guard);
+        assert!(!aims_at_hall(&world));
+        world.dead_units.push(2);
+        assert!(aims_at_hall(&world));
+        world.dead_units.clear();
+        world.enemies.get_mut(&2).unwrap().flying = true;
+        assert!(aims_at_hall(&world));
+        world.enemies.get_mut(&2).unwrap().flying = false;
+        world.enemies.get_mut(&2).unwrap().kind = 74;
+        assert!(aims_at_hall(&world), "ranged guards can stand off");
+        world.enemies.get_mut(&2).unwrap().kind = 105;
+        world.enemies.get_mut(&10).unwrap().progress = 1.;
+        assert!(
+            aims_at_hall(&world),
+            "keep pressure on a completed empty base"
+        );
+        world.enemies.get_mut(&10).unwrap().progress = 0.8;
+        world.enemies.get_mut(&10).unwrap().health = 1.;
+        assert!(aims_at_hall(&world));
     }
 
     #[test]
