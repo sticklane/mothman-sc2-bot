@@ -152,11 +152,19 @@ impl MineralSupport {
                         && !w.lifted()
                 })
                 .collect();
+            let fighting = |w: &Unit| {
+                w.orders
+                    .first()
+                    .is_some_and(|o| matches!(o.ability, ATTACK | 3674))
+            };
             // Pulling through a town hall splits the line into two streams.
             // Let the attackers come around it while the miners stay together.
             if workers >= 3
                 && !escorted
                 && !pressure.affects(&[hall.tag])
+                // Once defenders have committed, holding reinforcements
+                // would leave the first workers fighting alone.
+                && !local.iter().any(|w| fighting(w))
                 && behind_hall(hall, foe, &local)
                 && !contacts.iter().any(|e| {
                     local.iter().any(|w| {
@@ -201,14 +209,7 @@ impl MineralSupport {
             }
             // Count existing attacks before recruiting more miners. Idle workers
             // return through the normal mining allocator once the point clears.
-            let fighting = local
-                .iter()
-                .filter(|w| {
-                    w.orders
-                        .first()
-                        .is_some_and(|o| matches!(o.ability, ATTACK | 3674))
-                })
-                .count();
+            let fighting = local.iter().filter(|w| fighting(w)).count();
             // A worker dropping off minerals can defend with the others.
             // Leave queued jobs, builders and gas deliveries alone.
             local.retain(|w| {
@@ -322,6 +323,13 @@ mod tests {
             e.x = -8.;
         }
         assert!(respond(&world).is_empty());
+        let mut engaged = world.clone();
+        engaged.allies.get_mut(&10).unwrap().orders = vec![Order {
+            ability: ATTACK,
+            point: Some((-8., 0.)),
+            target: 0,
+        }];
+        assert_eq!(respond(&engaged)[0].tags, [11, 12, 13, 14, 15]);
         for e in world.enemies.values_mut() {
             e.x = 10.;
         }
