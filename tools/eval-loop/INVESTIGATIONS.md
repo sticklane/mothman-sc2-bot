@@ -20,6 +20,45 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
+**Dec 27. Can we keep the economy alive through a worker rush?** The
+current Rust build cleared all 18 direct attacks. In the nine side attacks
+with three attacker types, eight cleared by 2:30. Against Drones the Terran
+rush recovered from five SCVs to ten mining and three Marines. Six Drones
+stayed outside the wall for the last 75 seconds. One Barracks remained
+unfinished. Count this separately from a wipe or a clear.
+
+Use the earlier Zerg and Terran wipes to test whether the ledger can
+preserve a path to the next miner and first defender until income resumes.
+Zerg had 20 minerals left. Terran lost the builders on three Barracks.
+The private Terran spending test changed only one of three decisions.
+The Zerg reserve could disappear when the threat flag dropped. Neither
+experiment shipped. Require an actual changed purchase and track deposits
+and defender arrival. See `transition-1319/terran-foundation/report.md`,
+`transition-1319/defense.md` and `relief-1403/comparisons.md`.
+
+## Earlier decisions
+
+**Dec 27. Reinforce workers already fighting.** All eight Rust profiles
+received 260517d563e6. On Torches in the reconstruction of 5238463,
+four workers had committed when 8161cd5413c3 held reinforcements on the
+far side of the hall. The follow-up changed that order at loop 1648 in
+all six repeats. Clears rose from 5/6 to 6/6. Minerals collected by 3:00
+rose from 7,775 to 8,920. Worker losses fell from 54 to 36, still above
+23 on f93bbef02841. All 21 scripted Gather orders in the walking cases
+showed movement and a return to attack. All six timing and target variants
+cleared too. In the 18 direct attacks the previous policy issued identical
+orders on the same observations. Treat the observed 17 to 18 clears there
+as run variation. See `relief-1403/report.md`. The screen of 1,162 pro games
+found no group of eight workers near the opposing main before 3:00. The
+current tactical model has no worker role or mining action.
+
+**Dec 27. Pursue a lifted building over a cliff.** Both releases won
+all three race cases. All three fighters earned kills on 8161cd5413c3.
+The final Terran repeat recorded an owner-credited death after damage
+to the Orbital. A first sighting at full supply can still leave no room
+to produce a fighter. See `transition-1319/air.md` and
+`relief-1403/gate/outcomes.log`.
+
 **Dec 27, how many units reach the next fight together?** Start with
 [Protoss rush 5240524](https://aiarena.net/matches/5240524/) and
 [Zerg rush 5240038](https://aiarena.net/matches/5240038/) on 919a3ec3e8f7.
