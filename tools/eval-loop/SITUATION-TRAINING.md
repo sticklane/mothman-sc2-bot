@@ -2168,7 +2168,18 @@ The shadow uses the candidate's observations. Separate control games measure
 outcomes. Keep the default rush opening and repeat with `--standard`.
 Use `--attacker SCV` or `--attacker Probe` to replace the Drones in both mass
 waves. Use `--offset -112` or `--offset 112` to move those arrivals by five
-seconds. The single-scout and two-worker controls stay fixed.
+seconds. Set `--attackers` to 5 through 16 for mass attacks (default 13).
+The single-scout and two-worker controls stay fixed.
+
+Check `rush_economy` for the first fighter and each spell without a worker.
+Each entry in `zero_worker_spans` gives the first and last zero observation
+and the next positive observation, if any. The corresponding entry in
+`collection_after_worker_return` gives the first observed mineral increase
+after the worker returned and before another wipe. A null entry means no
+such deposit was seen. The counter covers the whole player, so check the
+specific base if more than one could mine. Older traces without cumulative
+score report sampled tracker rates instead. Leave deposit timing unknown
+for those runs.
 
 ```sh
 for race in Protoss Terran Zerg; do

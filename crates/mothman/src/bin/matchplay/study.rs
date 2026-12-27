@@ -18,6 +18,8 @@ pub(super) struct Study {
 #[derive(Serialize)]
 struct Frame {
     bank: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collected_minerals: Option<f32>,
     tick: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     production: Option<ProductionSample>,
@@ -196,6 +198,11 @@ impl Study {
         }
         self.frames.push(Frame {
             bank: world.minerals,
+            collected_minerals: world
+                .score
+                .as_ref()
+                .filter(|score| score.player_id.is_some())
+                .and_then(|score| score.collected_minerals),
             enemy_cells,
             zones,
             production: None,

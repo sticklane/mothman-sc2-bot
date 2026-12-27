@@ -555,6 +555,135 @@ fn extra_bases_do_not_spend_the_reinforcement_budget_on_workers() {
 }
 
 #[test]
+fn a_pulled_line_funds_the_first_marine_and_a_replacement_before_extra_capacity() {
+    let (mut world, data) = opening();
+    world.food_cap = 23;
+    world.food_used = 16;
+    world
+        .allies
+        .get_mut(&FIRST_WORKER)
+        .unwrap()
+        .orders
+        .push(Order {
+            ability: 321,
+            ..Default::default()
+        });
+    for minerals in 0..=300 {
+        world.minerals = minerals;
+        let mut frame = observed(&world, &data);
+        let mut ledger = frame.ledger(&world);
+        assert!(frame.recovery(&data, &mut ledger).is_none());
+        assert_eq!(ledger.available().minerals, minerals);
+        frame.worker_raid = true;
+        frame.observe_pull(&world, &mut None);
+        assert!(frame.recovery(&data, &mut ledger).is_none());
+        let free = ledger.available().minerals;
+        // The first 50 pays for a Marine. The second 50 restarts mining.
+        assert_eq!(free >= 50, minerals >= 150);
+        assert_eq!(free >= 150, minerals >= 250);
+    }
+    world.allies.get_mut(&FOUNDATION).unwrap().progress = 1.;
+    for minerals in [50, 85, 100, 150] {
+        world.minerals = minerals;
+        let mut frame = observed(&world, &data);
+        frame.worker_raid = true;
+        frame.observe_pull(&world, &mut None);
+        let mut ledger = frame.ledger(&world);
+        assert!(frame.recovery(&data, &mut ledger).is_none());
+        assert!(frame.combat.reserve_idle(&mut ledger).is_some());
+    }
+}
+
+#[test]
+fn the_first_marine_reserve_follows_the_live_builder() {
+    let (mut world, data) = opening();
+    world.minerals = 105;
+    world.food_cap = 23;
+    let available = |world: &World| {
+        let mut frame = observed(world, &data);
+        frame.worker_raid = true;
+        frame.observe_pull(world, &mut None);
+        let mut ledger = frame.ledger(world);
+        assert!(frame.recovery(&data, &mut ledger).is_none());
+        ledger.available().minerals
+    };
+    assert_eq!(available(&world), 55);
+    world
+        .allies
+        .get_mut(&FIRST_WORKER)
+        .unwrap()
+        .orders
+        .push(Order {
+            ability: 1,
+            target: FOUNDATION,
+            ..Default::default()
+        });
+    assert_eq!(available(&world), 5);
+    world.dead_units.push(FIRST_WORKER);
+    assert_eq!(available(&world), 55);
+}
+
+#[test]
+fn resuming_a_gather_order_does_not_release_the_last_workers_minerals() {
+    let (mut world, data) = opening();
+    world.score = Some(mothman::world::PlayerScore {
+        collected_minerals: Some(470.),
+        ..Default::default()
+    });
+    let mut last = None;
+    let mut frame = observed(&world, &data);
+    frame.worker_raid = true;
+    frame.observe_pull(&world, &mut last);
+    assert!(frame.income_stalled);
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 3;
+    let mut frame = observed(&world, &data);
+    frame.observe_pull(&world, &mut last);
+    assert!(frame.income_stalled);
+    world.score.as_mut().unwrap().collected_minerals = Some(475.);
+    frame.observe_pull(&world, &mut last);
+    assert!(!frame.income_stalled);
+    assert_eq!(last, None);
+}
+
+#[test]
+fn an_abandoned_barracks_cannot_protect_the_next_scv() {
+    let (mut world, data) = opening();
+    world.food_cap = 23;
+    world.minerals = 100;
+    world.allies.retain(|_, u| u.kind != 45);
+    world.enemies.insert(83, unit(83, 104, 1.));
+    let mut frame = observed(&world, &data);
+    frame.worker_raid = true;
+    frame.observe_pull(&world, &mut None);
+    assert_eq!(frame.line_blocker, Some(83));
+    let mut ledger = frame.ledger(&world);
+    assert!(matches!(
+        frame
+            .recovery(&data, &mut ledger)
+            .unwrap()
+            .reserve(&mut ledger),
+        Some(PurchasePlan::Workers(_))
+    ));
+}
+
+#[test]
+fn a_covered_depleted_line_replaces_miners_until_they_can_fund_a_worker_cycle() {
+    let (mut world, data) = opening();
+    world.food_cap = 23;
+    world.minerals = 50;
+    world.allies.retain(|_, u| u.kind != 45);
+    world.allies.insert(120, unit(120, 48, 1.));
+    for n in 1..=6 {
+        world.allies.insert(n + 10, unit(n + 10, 45, 1.));
+        let mut frame = observed(&world, &data);
+        let mut ledger = frame.ledger(&world);
+        assert_eq!(frame.recovery(&data, &mut ledger).is_some(), n < 5);
+        frame.worker_raid = true;
+        assert!(frame.recovery(&data, &mut ledger).is_none());
+    }
+}
+
+#[test]
 fn only_finished_fighters_cover_the_worker_budget_after_a_tech_switch() {
     let (mut world, data) = opening();
     world.allies.insert(61, unit(61, 48, 1.));
@@ -1327,6 +1456,62 @@ fn larva_line() -> (World, UnitData) {
         world.allies.insert(tag, unit(tag, kind, 1.));
     }
     (world, data)
+}
+
+#[test]
+fn a_wiped_line_can_finish_its_pool_clear_the_attack_and_then_hire() {
+    let (mut world, data) = larva_line();
+    world.allies.remove(&2);
+    world.allies.remove(&4);
+    world.food_used = 10;
+    world.food_cap = 22;
+    world.minerals = 115;
+    world.neutral.insert(
+        100,
+        Unit {
+            mineral_contents: 1500,
+            x: 4.,
+            ..unit(100, 341, 1.)
+        },
+    );
+    world.allies.get_mut(&3).unwrap().progress = 0.9;
+    world.enemies.insert(83, unit(83, 45, 1.));
+    world.score = Some(mothman::world::PlayerScore {
+        collected_minerals: Some(420.),
+        ..Default::default()
+    });
+    let mut last = None;
+    let mut step = |w: &World| {
+        let mut f = Frame::observe(
+            w,
+            &data,
+            WorkerRace::Zerg,
+            true,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        f.worker_raid = true;
+        f.observe_pull(w, &mut last);
+        let mut ledger = f.ledger(w);
+        match f.recovery(&data, &mut ledger).unwrap() {
+            book_order::Choice::Save => "wait",
+            order => match order.reserve(&mut ledger).unwrap() {
+                PurchasePlan::Workers(_) => "worker",
+                PurchasePlan::Army(_) => "defense",
+                _ => panic!("unrelated spending after a wipe"),
+            },
+        }
+    };
+    assert_eq!(step(&world), "wait");
+    world.allies.get_mut(&3).unwrap().progress = 1.;
+    assert_eq!(step(&world), "defense");
+    world.minerals -= 50;
+    world.allies.insert(90, unit(90, 105, 1.));
+    assert_eq!(step(&world), "wait");
+    world.enemies.clear();
+    assert_eq!(step(&world), "worker");
 }
 
 #[test]

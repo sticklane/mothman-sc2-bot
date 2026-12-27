@@ -79,6 +79,7 @@ pub struct Operations {
     pub wait_for_support: bool,
     pub(super) protect_growth: bool,
     pub(super) build_hall: Option<u32>,
+    pub(super) line_blocker: Option<u64>,
     reserve_formed: bool,
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
@@ -486,8 +487,11 @@ impl Operations {
         {
             return groups;
         }
-        if recall || (!self.departed && !self.first_departed) {
-            let threat = self.building_threat(world, data, &visible, &covered, recall);
+        if self.line_blocker.is_some() || recall || (!self.departed && !self.first_departed) {
+            let threat = self
+                .line_blocker
+                .and_then(|tag| visible.iter().copied().find(|e| e.tag == tag))
+                .or_else(|| self.building_threat(world, data, &visible, &covered, recall));
             if self.defend(threat, data, map, &force, &visible, external) || self.wave_aborted {
                 return groups;
             }
@@ -2933,6 +2937,33 @@ mod tests {
         ops.first_departed = true;
         ops.plan(&world, &data, &map, &[2, 3], &mut orders);
         assert!(orders.is_empty());
+    }
+
+    #[test]
+    fn forming_defenders_clear_the_last_mineral_line_before_the_wave() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            45,
+            UnitType {
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(20, unit(20, 45, 10., 1.));
+        let mut ops = Operations::default();
+        ops.set_wave(Some((48, 20, 0)));
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+        ops.line_blocker = super::super::threats::occupied_line(&world);
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(orders[0].tags, [2, 3]);
+        assert!(!ops.departed);
+        world.allies.insert(6, unit(6, 18, 2., 14.));
+        assert_eq!(super::super::threats::occupied_line(&world), None);
+        world.allies.remove(&6);
+        world.dead_units.push(20);
+        assert_eq!(super::super::threats::occupied_line(&world), None);
     }
 
     #[test]

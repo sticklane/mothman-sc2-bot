@@ -451,6 +451,7 @@ pub fn play(
         MineralSupport::line_defense()
     };
     let mut previous: Option<Box<World>> = None;
+    let mut pull_income = None;
     let mut stats = Stats::default();
     let mut pending_sites = PendingSites::default();
     let mut first_pair = Vec::new();
@@ -709,6 +710,7 @@ pub fn play(
             threats::observe(&world, &data, &map)
         };
         frame.worker_raid = danger.workers;
+        frame.observe_pull(&world, &mut pull_income);
         let threatened = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
         let research = mobility.as_mut().map(|s| s.observe(&world, &mut stats));
         if let Some(state) = pool.as_mut() {
@@ -1133,6 +1135,7 @@ pub fn play(
                 site.completed_count() >= 3
                     || (site.completed_count() == 2 && site.observed_pending())
             });
+        operations.line_blocker = frame.line_blocker;
         operations.build_hall = frame.natural.as_ref().map(|site| site.ability());
         operations.wait_for_support = wait_for_support
             && frame.expects_support(

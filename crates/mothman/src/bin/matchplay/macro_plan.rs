@@ -40,6 +40,12 @@ mod orbital;
 #[path = "roach_tech.rs"]
 pub(super) mod roach_tech;
 
+// With no workers, a self-finishing site is useful only if both the
+// defender and the next worker are funded. A stalled SCV site needs a hire.
+pub fn await_cover(occupied: bool, covered: bool, finishing: bool, funded: bool) -> bool {
+    occupied && (covered || (finishing && funded))
+}
+
 // The opening goal changes priority only. The ledger checks every purchase.
 pub fn prioritize_pair(capacity: bool, tech: bool, funded: bool) -> bool {
     capacity && tech && funded
@@ -253,6 +259,8 @@ pub struct Frame {
     hunt: bool,
     pub threatened: bool,
     pub worker_raid: bool,
+    income_stalled: bool,
+    pub(super) line_blocker: Option<u64>,
     pub advanced: Option<CombatProduction>,
     pub(super) race: WorkerRace,
     pub(super) workers: WorkerProduction,
@@ -576,6 +584,8 @@ impl Frame {
             hunt: false,
             threatened: false,
             worker_raid: false,
+            income_stalled: false,
+            line_blocker: None,
             book_gas_due: false,
             pair_due: false,
             pair_supply: false,
@@ -1520,19 +1530,101 @@ impl Frame {
             .any(|line| line.completed_units() > 0)
     }
 
+    // A retreat to a mineral patch counts as a mining assignment even when
+    // there is no income. After a pull wait for the next actual delivery.
+    pub(super) fn observe_pull(&mut self, world: &World, last: &mut Option<f32>) {
+        let collected = world.score.as_ref().and_then(|s| s.collected_minerals);
+        let exposed = self.worker_raid && !self.has_defender();
+        if exposed {
+            *last = collected;
+        } else if collected.is_none() || collected > *last {
+            *last = None;
+        }
+        self.income_stalled = exposed || last.is_some();
+        if self.income_stalled && self.workers.workers_including_orders() == 0 {
+            self.line_blocker = super::threats::occupied_line(world);
+        }
+    }
+
+    // A rush can spend every delivery on troops long after a wipe.
+    // Once covered, recover enough income for one hire per worker cycle.
+    fn needs_miners(&self, data: &UnitData) -> bool {
+        !self.income_stalled
+            && !self.worker_raid
+            && !self.shelter
+            && !self.threatened
+            && self.has_defender()
+            && self.workers.open_slots().next().is_some()
+            && data.units.get(&self.race.worker_type()).is_some_and(|w| {
+                w.build_loops > 0.
+                    && !income::can_fund_cycle(
+                        self.workers.workers_including_orders(),
+                        w.build_loops,
+                        w.mineral_cost,
+                    )
+            })
+    }
+
+    fn recovery(
+        &self,
+        data: &UnitData,
+        ledger: &mut ResourceLedger,
+    ) -> Option<book_order::Choice<'_>> {
+        use book_order::Choice;
+        if self.workers_wanted == 0 {
+            return None;
+        }
+        let bank = ledger.available();
+        let worker = self.workers.price();
+        let committed = self.workers.workers_including_orders();
+        let ready = self.has_defender();
+        let training = self.combat.observed_pending();
+        let defense = self.combat.price();
+        if committed == 0 {
+            let occupied = self.line_blocker.is_some();
+            let funded = Escrow::now(worker).permits(bank, defense);
+            if occupied && funded && self.combat.can_reserve_next(ledger) {
+                return Some(Choice::Army(&self.combat));
+            }
+            let finishing = self.building.construction_committed();
+            if await_cover(occupied, ready || training, finishing, funded) {
+                return Some(Choice::Save);
+            }
+        }
+        if committed < self.hire_target()
+            && bank.supply_halves >= worker.supply_halves
+            && (committed == 0 || self.needs_miners(data))
+        {
+            return Some(Choice::Worker(&self.workers, committed + 1));
+        }
+
+        if self.income_stalled && (self.sites > 0 || self.building.observed_pending()) {
+            // During a pull the first defender takes precedence. While its
+            // production site is finishing, protect it from all purchases.
+            let pending = self.building.construction_committed();
+            if !ready
+                && !training
+                && self.sites == 0
+                && pending
+                && bank.supply_halves >= defense.supply_halves
+            {
+                ledger.protect(Escrow::minerals(defense.minerals).required());
+            }
+            if ready
+                || training
+                || (!pending && self.sites == 0)
+                || bank.minerals >= defense.minerals + worker.minerals
+            {
+                ledger.protect(Escrow::minerals(worker.minerals).required());
+            }
+        }
+        None
+    }
+
     // A surviving ranged group can cover rebuilding the first mineral
     // line. Beyond that, a hire must leave both the cost and a producer
     // for reinforcements until the basic troops are back.
     fn worker_leaves_reinforcement(&self, line: &CombatProduction, bank: Resources) -> bool {
-        // A pulled mineral line may deliver nothing before the first
-        // combat producer finishes. Leave its opening order affordable.
-        if self.worker_raid
-            && !self.has_defender()
-            && self.building.observed_pending()
-            && !Escrow::now(self.combat.price()).permits(bank, self.workers.price())
-        {
-            return false;
-        }
         let mut slots = line.open_slots();
         let Some(first) = slots.next() else {
             return true;
@@ -1592,6 +1684,9 @@ impl Frame {
     ) -> Result<Option<PurchasePlan<'a>>, Box<dyn Error>> {
         if self.workers_wanted == 0 && self.combat.open_slots().next().is_none() {
             return Ok(None);
+        }
+        if let Some(restart) = self.recovery(data, ledger) {
+            return Ok(restart.reserve(ledger));
         }
         let bank = ledger.available();
         let first = FirstSupply::new(self.race, world.food_cap, &self.supply);

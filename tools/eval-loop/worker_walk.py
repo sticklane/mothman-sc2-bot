@@ -4,7 +4,9 @@ import json
 from collections import Counter
 
 import probe_defense
+from assault_study import frames, replay
 from front_drill import run_cases
+from worker_rush_economy import measure
 
 # Two Drones first appear at 1622 and 1649. Round their mineral and attack
 # commands up to the next sampled loop. Each cycle ends at the named Gateway
@@ -14,7 +16,12 @@ CYCLES = {
     1648: [(2028, 2044), (2056, 2068), (2080, 2092)],
 }
 CASES = (
-    "shared", "nearest", "mineral-walk", "mineral-walk-nearest", "contact", "mineral-walk-contact",
+    "shared",
+    "nearest",
+    "mineral-walk",
+    "mineral-walk-nearest",
+    "contact",
+    "mineral-walk-contact",
 )
 # Recorded attacker positions at the first Gather exchange. This pair
 # reconstructs the contact directly when the defender clears the earlier wave.
@@ -47,9 +54,12 @@ def scenario(case):
 def review(path, limit, hashes):
     result = probe_defense.review(path, limit, hashes, scenario_builder=scenario)
     match = json.loads(path.read_bytes())
+    host = match["host"]
     raid = match["guest"]["raid"]
-    orders = {(tick + 4, actor): (ability, target)
-              for tick, _, actor, ability, target in raid.get("worker_walk_orders", [])}
+    orders = {
+        (tick + 4, actor): (ability, target)
+        for tick, _, actor, ability, target in raid.get("worker_walk_orders", [])
+    }
     started = Counter(ability for ability, _ in orders.values())
     observed = Counter()
     moved = Counter()
@@ -61,6 +71,7 @@ def review(path, limit, hashes):
             if distance > 0:
                 moved[issued] += 1
     return result | {
+        "rush_economy": measure(host, replay(host), frames(host), scenario(path.stem)),
         "gather_orders": started[3666],
         "gather_observed": observed[3666],
         "gather_moved": moved[3666],
@@ -70,4 +81,11 @@ def review(path, limit, hashes):
 
 
 if __name__ == "__main__":
-    run_cases(__doc__, scenario, review, cases=CASES, limits=[4032, 4480], **probe_defense.SETTINGS)
+    run_cases(
+        __doc__,
+        scenario,
+        review,
+        cases=CASES,
+        limits=[4032, 4480],
+        **probe_defense.SETTINGS,
+    )

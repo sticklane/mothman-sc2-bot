@@ -204,6 +204,7 @@ pub struct ProductionBuilding {
     price: Resources,
     prerequisites_ready: bool,
     observed_pending: bool,
+    builder_assigned: bool,
     overlap: bool,
     goal: u32,
     completed_count: u32,
@@ -254,6 +255,7 @@ impl ProductionBuilding {
 
         let mut prerequisites_ready = building.is_expansion();
         let mut observed_pending = false;
+        let mut builder_assigned = false;
         let mut complete = 0;
         let mut producers = Vec::new();
         for (&tag, unit) in &world.allies {
@@ -274,11 +276,17 @@ impl ProductionBuilding {
             }
             if unit.kind == building.builder_kind() && ready {
                 let finished = finished_build(world, data, unit);
-                observed_pending |= !finished
-                    && unit
-                        .orders
-                        .iter()
-                        .any(|order| order.ability == kind.ability);
+                let ordered = !finished && unit.orders.iter().any(|o| o.ability == kind.ability);
+                observed_pending |= ordered;
+                builder_assigned |= ordered
+                    || unit.orders.first().is_some_and(|o| {
+                        o.ability == 1
+                            && world.allies.get(&o.target).is_some_and(|site| {
+                                building.matches_structure(site.kind)
+                                    && site.progress < COMPLETE_PROGRESS
+                                    && alive(world, site.tag, site)
+                            })
+                    });
                 if (finished || available_builder(world, unit)) && !retreating(world, data, unit) {
                     producers.push(ProductionSlot {
                         producer: ProducerTag(tag),
@@ -298,6 +306,7 @@ impl ProductionBuilding {
             },
             prerequisites_ready,
             observed_pending,
+            builder_assigned,
             overlap: false,
             goal,
             completed_count: complete,
@@ -391,6 +400,14 @@ impl ProductionBuilding {
     }
     pub fn observed_pending(&self) -> bool {
         self.observed_pending
+    }
+
+    /// A paid Terran foundation cannot provide a training slot if its
+    /// builder died. A replacement SCV can resume it with a Smart order.
+    pub fn construction_committed(&self) -> bool {
+        self.observed_pending
+            && (self.building.builder_kind() != WorkerRace::Terran.worker_type()
+                || self.builder_assigned)
     }
 
     /// Open builder slots share IDs with supply and other worker construction.

@@ -29,6 +29,11 @@ pub struct Income {
     pub missing_addon_fraction: f64,
 }
 
+/// Best case for a depleted line if every committed worker mines minerals.
+pub fn can_fund_cycle(workers: u32, loops: f32, cost: u32) -> bool {
+    f64::from(workers) * MINERALS_PER_WORKER * f64::from(loops) >= f64::from(cost) * 22.4
+}
+
 pub fn observe(world: &World, race: WorkerRace) -> Income {
     let (town_halls, gas_structures, rich_gas) = match race {
         WorkerRace::Zerg => (&[86, 100, 101][..], [88, 1995], 1995),

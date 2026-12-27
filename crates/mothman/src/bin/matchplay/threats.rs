@@ -34,6 +34,28 @@ type Point = (f32, f32);
 
 pub(super) use mothman::perception::air_attacker;
 
+// With no miners left, there may be nobody taking damage. The attackers
+// can still occupy the only mineral line where a worker could restart.
+pub(super) fn occupied_line(world: &World) -> Option<u64> {
+    use mothman::perception::{MINERAL_RADIUS, town_hall};
+    let mut halls = world
+        .allies
+        .values()
+        .filter(|h| h.progress >= 1. && town_hall(h, world));
+    let hall = halls.next()?;
+    if halls.next().is_some() {
+        return None;
+    }
+    let range = |e: &Unit| distance_sq(point(hall), point(e));
+    world
+        .enemies
+        .values()
+        .filter(|e| matches!(e.kind, 45 | 84 | 104) && live(world, e) && enemy_visible(world, e))
+        .filter(|e| f64::from(range(e)) <= MINERAL_RADIUS.powi(2))
+        .min_by(|a, b| range(a).total_cmp(&range(b)).then(a.tag.cmp(&b.tag)))
+        .map(|e| e.tag)
+}
+
 pub(super) fn air_warning(
     world: &World,
     data: &UnitData,

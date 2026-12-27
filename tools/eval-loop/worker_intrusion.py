@@ -4,6 +4,7 @@ import argparse
 from functools import partial
 
 from front_drill import checked_front, run_cases
+from worker_rush_economy import measure
 
 HOME = [38.5, 141.5]
 APPROACHES = {"line": -8, "main": -4, "side": 6}
@@ -12,7 +13,7 @@ ATTACKERS = {"Drone": 104, "Probe": 84, "SCV": 45}
 WORKERS = set(ATTACKERS.values())
 
 
-def scenario(case, *, attacker="Drone", offset=0):
+def scenario(case, *, attacker="Drone", offset=0, attackers=13):
     wave = {
         "tick": 1120,
         "dx": -3 if case == "near" else 2,
@@ -34,15 +35,20 @@ def scenario(case, *, attacker="Drone", offset=0):
     if case in APPROACHES:
         # Approximate first contact from 5237603 on a four-loop clock.
         # The guest focuses workers but does not mineral-walk out of combat.
-        wave.update(tick=976 + offset, count=12, dx=APPROACHES[case], dy=-8, kind=ATTACKERS[attacker])
+        wave.update(
+            tick=976 + offset,
+            count=attackers - 1,
+            dx=APPROACHES[case],
+            dy=-8,
+            kind=ATTACKERS[attacker],
+        )
         spec["front"].append(dict(wave, tick=1232 + offset, count=1))
     return spec
 
 
 def review(path, limit, hashes, *, settings, build=scenario):
-    host, game, frames, evidence = checked_front(
-        path, limit, hashes, build(path.stem), **settings
-    )
+    raid = build(path.stem)
+    host, game, frames, evidence = checked_front(path, limit, hashes, raid, **settings)
     last = host["checkpoints"][-1]
     if last["tick"] != limit:
         raise ValueError("missing final mining sample")
@@ -73,8 +79,11 @@ def review(path, limit, hashes, *, settings, build=scenario):
         "bank": frames[-1]["bank"],
         "mining": sum(b["assigned"] for b in last["bases"]),
         "minerals": host["score"]["collected_minerals"],
+        "rush_economy": measure(host, game, frames, raid),
         "charged": host["stats"]["charged_events"],
-        "change": ((host.get("shadow") or {}).get("first_difference") or {}).get("tick"),
+        "change": ((host.get("shadow") or {}).get("first_difference") or {}).get(
+            "tick"
+        ),
     }
 
 
@@ -82,12 +91,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--race", choices=["Protoss", "Terran", "Zerg"], required=True)
     parser.add_argument("--standard", action="store_true", help="Use the macro opening")
-    parser.add_argument("--attacker", choices=ATTACKERS, default="Drone", help="Mass pulls only")
-    parser.add_argument("--offset", type=int, default=0, help="Shift both mass waves by game loops")
+    parser.add_argument(
+        "--attacker", choices=ATTACKERS, default="Drone", help="Mass pulls only"
+    )
+    parser.add_argument(
+        "--offset", type=int, default=0, help="Shift both mass waves by game loops"
+    )
+    parser.add_argument(
+        "--attackers",
+        type=int,
+        choices=range(5, 17),
+        default=13,
+        help="Total workers in mass attacks including the final arrival",
+    )
     args, rest = parser.parse_known_args()
     if args.offset % 4 or not -448 <= args.offset <= 448:
         parser.error("use a four-loop offset within 20 seconds of the recorded entry")
-    build = partial(scenario, attacker=args.attacker, offset=args.offset)
+    build = partial(
+        scenario, attacker=args.attacker, offset=args.offset, attackers=args.attackers
+    )
     settings = {
         "race": args.race,
         "seed": 6791,

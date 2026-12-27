@@ -14,6 +14,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/macro_plan.rs",
+        "await_cover",
+        "(occupied && covered) || (occupied && finishing && funded)",
+    ),
+    (
         "bin/matchplay/operations.rs",
         "ready_for_wave",
         "not (engaged || (not idle && not assembling))",
