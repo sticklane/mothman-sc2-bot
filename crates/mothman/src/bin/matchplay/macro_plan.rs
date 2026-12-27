@@ -188,7 +188,7 @@ pub struct Frame {
     pub(super) pair_budget: bool,
     pub(super) orbital_pending: bool,
     pub(super) battery: Option<super::battery::Support>,
-    spore: Option<super::spore::Plan>,
+    air_site: Option<super::air_site::Plan>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
@@ -503,7 +503,7 @@ impl Frame {
             pair_budget: false,
             orbital_pending: false,
             battery: None,
-            spore: None,
+            air_site: None,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
@@ -549,38 +549,43 @@ impl Frame {
         structures: &mothman::owm::EnemyStructureHistory,
         contacts: &mothman::owm::OwmContactHistory,
     ) {
-        if self.race != WorkerRace::Zerg
-            || self.rush.is_some()
-            || self.opening.is_some()
-            || self.natural.is_none()
-            || !self.gas.as_ref().is_some_and(GasProduction::productive)
-        {
+        if self.rush.is_some() || self.opening.is_some() || self.natural.is_none() {
             return;
         }
-        let Some(spore) = data.units.get(&OpeningBuilding::SporeCrawler.kind()) else {
+        let defense = match self.race {
+            WorkerRace::Terran => OpeningBuilding::MissileTurret,
+            WorkerRace::Zerg if self.gas.as_ref().is_some_and(GasProduction::productive) => {
+                OpeningBuilding::SporeCrawler
+            }
+            _ => return,
+        };
+        let Some(weapon) = data.units.get(&defense.kind()).filter(|k| k.air_range > 0.) else {
             return;
         };
         // A local detector can cover a mineral line. Aircraft that
         // outrange that defense need a mobile response. Carrier attacks
         // come from Interceptors, outside the catalog weapon list.
-        let mut value = 0u32;
-        let mut raid = false;
-        for (kind, cost) in contacts.retained_air_attackers() {
-            if kind == 79
+        let outranges = |kind| {
+            kind == 79
                 || data
                     .units
                     .get(&kind)
-                    .is_some_and(|k| k.ground_range > spore.air_range)
-            {
+                    .is_some_and(|k| k.ground_range > weapon.air_range)
+        };
+        let mut value = 0u32;
+        let mut raid =
+            self.race == WorkerRace::Terran && contacts.recent_air_types().any(|k| !outranges(k));
+        for (kind, cost) in contacts.retained_air_attackers() {
+            if outranges(kind) {
                 value = value.saturating_add(cost);
             } else {
                 raid = true;
             }
         }
         if raid {
-            self.spore = super::spore::Plan::observe(world, data);
+            self.air_site = super::air_site::Plan::observe(world, data, defense);
         }
-        if value == 0 {
+        if value == 0 || self.race != WorkerRace::Zerg {
             return;
         }
         let Some(plan) = super::support_tech::Plan::observe(world, data, WorkerRace::Zerg) else {
@@ -649,7 +654,7 @@ impl Frame {
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
                 .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
-                .chain(self.spore.iter().flat_map(|s| s.building.open_slots()))
+                .chain(self.air_site.iter().flat_map(|s| s.building.open_slots()))
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
@@ -1679,14 +1684,14 @@ impl Frame {
                 }
             }
         }
-        if let Some(plan) = &self.spore
+        if let Some(plan) = &self.air_site
             && bank.minerals >= plan.building.price().minerals
             && let Some(site) = plan.target(game, world, data)?
         {
             return Ok(plan
                 .building
                 .reserve(ledger, site)
-                .map(|r| PurchasePlan::Building(OpeningBuilding::SporeCrawler, r)));
+                .map(|r| PurchasePlan::Building(plan.kind, r)));
         }
         if let Some(support) = &self.battery
             && bank.minerals >= support.building.price().minerals

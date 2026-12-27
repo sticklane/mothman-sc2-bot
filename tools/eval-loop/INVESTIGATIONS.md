@@ -24,6 +24,17 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 27, Terran worker defense.** Keep the overnight T and TR
+   packages in place. In [12 long raids](RUST-ENTRY.md#test-mineral-line-defense)
+   the new defense lost 238 SCVs against 288 for the control, but lost 14
+   Command Centers against 12 and collected 935 fewer minerals. In the
+   simultaneous attack the candidate lost 46 SCVs, then nine in a repeat.
+   Both times it lost two bases. The three Pylon air attacks cost 36 SCVs
+   to Banshees against 50, yet both builds lost six completed bases.
+   See `line-0216/report.md`. Before spending more on static defense, test
+   whether the nearest mobile defenders can reach the threatened hall
+   before lethal damage. Require repeatable gains in bases and mining.
+
    **Dec 27, Zerg air defense.** Keep Queen coverage and nearby response
    in source. Leave the live roster unchanged. Across [11 paired trials](RUST-ENTRY.md#test-zerg-air-defense)
    Drone losses fell from 101 to seven, with 92 of the difference in

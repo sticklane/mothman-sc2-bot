@@ -1,4 +1,4 @@
-"""Run or review paired Zerg natural-defense trials with frozen siege binaries."""
+"""Run or review paired air-defense trials with frozen siege binaries."""
 
 import argparse
 import json
@@ -25,6 +25,14 @@ FLYERS = {BANSHEE: "Banshee", TEMPEST: "Tempest", MUTALISK: "Mutalisk"}
 MOBILE_AA = ("Hydralisk", "Corruptor", "Mutalisk")
 READINESS = ("Lair", "HydraliskDen", "Spire", "SporeCrawler", *MOBILE_AA)
 TOWN_HALLS = ("Hatchery", "Lair", "Hive")
+TERRAN_HALLS = (
+    "CommandCenter",
+    "OrbitalCommand",
+    "PlanetaryFortress",
+    "CommandCenterFlying",
+    "OrbitalCommandFlying",
+)
+TERRAN_DEFENSES = ("EngineeringBay", "MissileTurret")
 INCOME_FIELDS = {
     "minerals_per_minute": "m_scoreValueMineralsCollectionRate",
     "vespene_per_minute": "m_scoreValueVespeneCollectionRate",
@@ -59,7 +67,40 @@ CASES = {
 }
 
 
-def setup(case):
+TERRAN_LIMIT = 13440
+WARNING = (6048, 1, -29.5, 9.5)
+NATURAL_RAID = (7888, 2, -24.5, -7.5)
+OUTER_RAIDS = (
+    (8768, 2, -16.5, 23.5),
+    (9648, 2, 7.5, 43.5),
+    (11408, 2, -53.5, -11.5),
+)
+TERRAN_CASES = {
+    # Siege requires a wave. This spawn is outside vision on the final step.
+    "quiet": ((TERRAN_LIMIT - 4, 1, -95, 75),),
+    "warn_natural": (WARNING, NATURAL_RAID, *OUTER_RAIDS[:2]),
+    "warn_outer": (WARNING, *OUTER_RAIDS),
+    "surprise_outer": OUTER_RAIDS,
+}
+
+
+def setup(case, race="Zerg"):
+    if race == "Terran":
+        return (
+            3,
+            TERRAN_LIMIT,
+            [
+                {
+                    "tick": tick,
+                    "kind": BANSHEE,
+                    "count": count,
+                    "dx": dx,
+                    "dy": dy,
+                    "ally": False,
+                }
+                for tick, count, dx, dy in TERRAN_CASES[case]
+            ],
+        )
     difficulty, limit, arrivals, kind, count, dx, dy = CASES[case]
     waves = [
         {"tick": tick, "kind": kind, "count": count, "dx": dx, "dy": dy, "ally": False}
@@ -107,16 +148,16 @@ def verify(path, expected, siege):
     return game
 
 
-def trial(arm, case, map_path, map_digest, review):
+def trial(arm, case, map_path, map_digest, review, race="Zerg"):
     directory, binary_digest = arm
-    difficulty, limit, waves = setup(case)
+    difficulty, limit, waves = setup(case, race)
     path = directory / case / "trial.json"
     if not review and not path.parent.exists():
         path.parent.mkdir()
         game = run_match(
             directory / "siege",
             map_path,
-            "Zerg",
+            race,
             SEED,
             CAPS,
             "Protoss",
@@ -136,8 +177,8 @@ def trial(arm, case, map_path, map_digest, review):
         "binary_sha256": binary_digest,
         "map": MAP,
         "map_sha256": map_digest,
-        "race": "Zerg",
-        "requested": "Zerg",
+        "race": race,
+        "requested": race,
         "opponent_requested": "Protoss",
         "opponent": "Protoss",
         "player_id": 1,
@@ -228,10 +269,13 @@ def evidence(game, outcome, until):
     }
 
 
-def air_tracker(events, unit_tag, side, until):
+def air_tracker(events, unit_tag, side, until, terran=None):
     """Get tech completions, full-tag deaths and sampled collection rates."""
     units, deaths, income = {}, {}, {}
-    completed = {name: {} for name in READINESS}
+    town_halls = TOWN_HALLS if terran is None else TERRAN_HALLS
+    readiness = READINESS if terran is None else TERRAN_DEFENSES
+    completed = {name: {} for name in readiness}
+    foundations, terran_unit_types = {}, {}
     finished_halls, hall_deaths = set(), []
     for event in events:
         tick = event["_gameloop"]
@@ -250,7 +294,21 @@ def air_tracker(events, unit_tag, side, until):
             killer = event.get("m_killerPlayerId")
             if owner == 3 - side and name in FLYERS.values():
                 deaths[tag] = (tick, killer)
-            if owner == side and name in TOWN_HALLS:
+            if (
+                terran is not None
+                and owner == side
+                and (name in town_halls or name == "SCV")
+            ):
+                index = event.get("m_killerUnitTagIndex")
+                recycle = event.get("m_killerUnitTagRecycle")
+                killer_type = (
+                    terran_unit_types.get(unit_tag(index, recycle))
+                    if (index is not None and recycle is not None)
+                    else None
+                )
+                if name == "SCV" and killer == 3 - side and killer_type == "Banshee":
+                    terran["banshee_scv_deaths"].append({"tag": tag, "tick": tick})
+            if owner == side and name in town_halls:
                 hall_deaths.append(
                     {
                         "tag": tag,
@@ -260,6 +318,8 @@ def air_tracker(events, unit_tag, side, until):
                         "enemy_credited": killer == 3 - side,
                     }
                 )
+                if terran is not None:
+                    hall_deaths[-1]["killer_type"] = killer_type
             finished_halls.discard(tag)
             units.pop(tag, None)
         elif kind in (
@@ -273,15 +333,37 @@ def air_tracker(events, unit_tag, side, until):
             if "m_unitTypeName" in event:
                 name = event["m_unitTypeName"].decode()
             units[tag] = (owner, name)
+            if terran is not None:
+                terran_unit_types[tag] = name
             if kind in ("SUnitBornEvent", "SUnitTypeChangeEvent", "SUnitDoneEvent"):
-                if name in TOWN_HALLS:
+                if name in town_halls:
                     finished_halls.add(tag)
                 if owner == side and name in completed and not hallucinated(event):
                     completed[name].setdefault(tag, tick)
+            if (
+                terran is not None
+                and owner == side
+                and name in TERRAN_DEFENSES
+                and kind in ("SUnitBornEvent", "SUnitInitEvent")
+            ):
+                foundations.setdefault(
+                    tag,
+                    {
+                        "tag": tag,
+                        "type": name,
+                        "start_tick": tick,
+                        "point": [event["m_x"], event["m_y"]],
+                    },
+                )
+    if terran is not None:
+        terran["construction"] = [
+            {**row, "complete_tick": completed[row["type"]].get(tag)}
+            for tag, row in foundations.items()
+        ]
     return completed, deaths, income, hall_deaths
 
 
-def read_air_tracker(game, until):
+def read_air_tracker(game, until, terran=None):
     with _streams(Path(game["replay_path"])) as (archive, _, protocol):
         raw = archive.read_file("replay.tracker.events")
         if not raw:
@@ -291,6 +373,7 @@ def read_air_tracker(game, until):
             protocol.unit_tag,
             game["player_id"],
             until,
+            terran,
         )
 
 
@@ -335,7 +418,7 @@ def air_evidence(game, completed, deaths, until):
         for name, tags in completed.items()
     }
     mobile = min(
-        (tick for name in MOBILE_AA for tick in completed[name].values()),
+        (tick for name in MOBILE_AA for tick in completed.get(name, {}).values()),
         default=None,
     )
     cleared = None
@@ -373,7 +456,7 @@ def paired_income(games, samples, until):
     return result
 
 
-def run(arena, base, staffed, cases, *, jobs, review):
+def run(arena, base, staffed, cases, *, jobs, review, race="Zerg"):
     directories = [path.resolve() for path in (base, staffed)]
     if directories[0] == directories[1]:
         raise ValueError("use separate arm directories")
@@ -385,13 +468,21 @@ def run(arena, base, staffed, cases, *, jobs, review):
 
     def pair(case):
         (before, base_receipt, baseline), (after, staffed_receipt, candidate) = [
-            trial(arm, case, map_path, map_digest, review) for arm in arms
+            trial(arm, case, map_path, map_digest, review, race) for arm in arms
         ]
         receipts = [base_receipt, staffed_receipt]
         result = compare_pair(before, after)
         until = result["comparison_tick"]
         games = [baseline, candidate]
-        trackers = [read_air_tracker(game, until) for game in games]
+        terran = (
+            [{"banshee_scv_deaths": []} for _ in games]
+            if race == "Terran"
+            else [None] * len(games)
+        )
+        trackers = [
+            read_air_tracker(game, until, details)
+            for game, details in zip(games, terran, strict=True)
+        ]
         if receipts != [sha256(path) for path in (before, after)]:
             raise ValueError(f"{case}: trial receipt changed during review")
         replays = [game["replay_sha256"] for game in (baseline, candidate)]
@@ -407,8 +498,8 @@ def run(arena, base, staffed, cases, *, jobs, review):
             "prefix_check": result["prefix_check"],
             "end_ticks": result["end_ticks"],
             "results": result["results"],
-            "before": evidence(baseline, result["before"], until),
-            "after": evidence(candidate, result["after"], until),
+            "before": None,
+            "after": None,
             "replay_sha256": replays,
             "trial_sha256": receipts,
             "mining_checkpoints": paired_income(games, [r[2] for r in trackers], until),
@@ -416,9 +507,25 @@ def run(arena, base, staffed, cases, *, jobs, review):
                 game["end_tick"] == until for game in games
             ),
         }
-        for arm, game, (completed, deaths, _, hall_deaths) in zip(
-            ("before", "after"), games, trackers, strict=True
+        for arm, game, (completed, deaths, _, hall_deaths), details in zip(
+            ("before", "after"), games, trackers, terran, strict=True
         ):
+            if details is None:
+                pair_result[arm] = evidence(game, result[arm], until)
+            else:
+                pair_result[arm] = {
+                    "enemy_credited_losses": {
+                        unit: result[arm]["ours"]["losses"].get(unit, 0)
+                        for unit in ("SCV", *TERRAN_HALLS)
+                    },
+                    "wave_flyer_kills": {
+                        "Banshee": result[arm]["enemy"]["losses"].get("Banshee", 0)
+                    },
+                    "trade": result[arm]["trade"],
+                    "worker_count": result["workers"][0 if arm == "before" else 1],
+                    "banshee_scv_losses": len(details["banshee_scv_deaths"]),
+                    **details,
+                }
             pair_result[arm]["air_transition"] = air_evidence(
                 game, completed, deaths, until
             )
@@ -429,6 +536,13 @@ def run(arena, base, staffed, cases, *, jobs, review):
                 "enemy_credited": sum(row["enemy_credited"] for row in hall_deaths),
                 "tracker_removals": hall_deaths,
             }
+            if details is not None:
+                pair_result[arm]["town_hall_losses"][
+                    "enemy_credited_completed_lost"
+                ] = sum(
+                    row["previously_completed"] and row["enemy_credited"]
+                    for row in hall_deaths
+                )
             pair_result[arm]["whole_trial_camera_free_charged_apm"] = result[arm][
                 "apm"
             ]["charged_events_per_minute"]
@@ -459,9 +573,14 @@ def main():
     parser.add_argument(
         "--review", action="store_true", help="review saved trials only"
     )
-    parser.add_argument("--cases", nargs="+", choices=tuple(CASES), default=list(CASES))
+    parser.add_argument("--race", choices=("Zerg", "Terran"), default="Zerg")
+    parser.add_argument("--cases", nargs="+")
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
+    available_cases = CASES if args.race == "Zerg" else TERRAN_CASES
+    cases = args.cases if args.cases is not None else list(available_cases)
+    if unknown := set(cases) - available_cases.keys():
+        parser.error(f"unknown {args.race} cases: {', '.join(sorted(unknown))}")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     # The replay decoder can also use the arena's local protocol packages.
@@ -472,9 +591,10 @@ def main():
         args.arena,
         args.base,
         args.staffed,
-        args.cases,
+        cases,
         jobs=args.jobs,
         review=args.review,
+        race=args.race,
     )
     print(json.dumps(result, indent=2))
 

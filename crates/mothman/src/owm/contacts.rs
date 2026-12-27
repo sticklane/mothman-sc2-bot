@@ -28,6 +28,8 @@ pub struct OwmContactHistory {
     #[serde(skip)]
     retained: HashMap<u64, RetainedCombat>,
     #[serde(skip)]
+    air_tech: HashMap<u32, u32>,
+    #[serde(skip)]
     dead: HashSet<u64>,
 }
 
@@ -41,6 +43,8 @@ impl OwmContactHistory {
         }
         self.last_observed_tick = Some(world.tick);
         self.dead.extend(world.dead_units.iter().copied());
+        self.air_tech
+            .retain(|_, tick| world.tick - *tick <= MAX_RETAINED_AGE_LOOPS);
         self.retained.retain(|tag, unit| {
             keep_contact(
                 world.tick - unit.last_seen_tick,
@@ -50,12 +54,16 @@ impl OwmContactHistory {
         });
         let (army, military) = OwmVisibleArmy::scan(world, data, &self.dead, |tag, cost| {
             if let Some((minerals, gas)) = cost {
+                let unit = &world.enemies[&tag];
+                let air_attacker = crate::perception::air_attacker(unit, data).then_some(unit.kind);
+                if let Some(kind) = air_attacker {
+                    self.air_tech.insert(kind, world.tick);
+                }
                 self.retained.insert(
                     tag,
                     RetainedCombat {
                         last_seen_tick: world.tick,
-                        air_attacker: crate::perception::air_attacker(&world.enemies[&tag], data)
-                            .then_some(world.enemies[&tag].kind),
+                        air_attacker,
                         minerals,
                         gas,
                     },
@@ -76,6 +84,12 @@ impl OwmContactHistory {
         self.retained
             .values()
             .filter_map(|u| Some((u.air_attacker?, u.minerals.saturating_add(u.gas))))
+    }
+
+    /// A destroyed aircraft still tells us what the opponent can produce.
+    /// Keep that evidence separate from the cost of surviving attackers.
+    pub fn recent_air_types(&self) -> impl Iterator<Item = u32> + '_ {
+        self.air_tech.keys().copied()
     }
 
     pub fn current(&self) -> OwmVisibleArmy {

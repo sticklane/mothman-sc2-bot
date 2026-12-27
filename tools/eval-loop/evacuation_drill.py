@@ -123,13 +123,13 @@ def scenario(key):
     }
 
 
-def line(samples, center):
+def line(samples, center, *, worker=84, hall=59):
     before = {u[0] for u in samples[3]["units"]}
     miners = {
         u[0]
         for u in samples[4]["units"]
         if not u[1]
-        and u[2] == 84
+        and u[2] == worker
         and u[0] not in before
         and math.dist(u[3:5], center) < 12
     }
@@ -137,7 +137,7 @@ def line(samples, center):
     halls = {
         u[0]
         for u in at_raid
-        if not u[1] and u[2] == 59 and math.dist(u[3:5], center) < 2
+        if not u[1] and u[2] == hall and math.dist(u[3:5], center) < 2
     }
     present = {u[0] for u in at_raid if math.dist(u[3:5], center) < 12}
     returning = {u[0] for s in samples[4:76] for u in s["units"] if u[7] in halls}
@@ -177,7 +177,7 @@ def line(samples, center):
         other = {
             u[0]: u
             for u in s["units"]
-            if not u[1] and u[2] == 59 and math.dist(u[3:5], center) > 15
+            if not u[1] and u[2] == hall and math.dist(u[3:5], center) > 15
         }
         for u in s["units"]:
             tag = u[0]

@@ -160,6 +160,7 @@ fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
         ORACLE
+            | 55 // Banshee, without cloak
             | 79 // Carrier
             | 60 // Pylon
             | 19 | 21 | 24 | 27 | 28 | 38 // Terran building screens

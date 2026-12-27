@@ -109,6 +109,56 @@ are the latest shared samples at or before each checkpoint. Compare
 collected resources separately from those rates. Compare charged APM
 only when `charged_apm_at_common_endpoint` is true.
 
+## Test mineral line defense
+
+Use the two frozen `siege` builds above. These Pylon trials compare a
+warning at the natural with a surprise attack on an outer line. The
+Protoss computer plays throughout. In `quiet` the last-step Banshee stays
+outside vision, so ground attacks can still cause losses. Check deaths
+credited to Banshees, total SCV deaths, completed bases lost, mining and
+estimated trade through the common cutoff. Add `--review` to use saved
+trials only.
+
+```bash
+export PYTHONPATH="$PWD/tools:$PWD/tools/eval-loop:$arena/pylibs"
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+mkdir -p "$out"
+python3 -B tools/eval-loop/queen_defense.py "$arena" "$control" "$candidate" \
+  --race Terran --jobs 3 > "$out/terran-air.json"
+```
+
+To isolate the evacuation decision, build `matchplay` in each checkout
+using the same Cargo command above with `--bin matchplay` in place of
+`--bin siege`. In the candidate checkout also add `--bin raider`. Copy
+each binary from the release directory beside its own `siege`. Both arms
+use the same candidate raider, which supports Banshees.
+
+```bash
+cases=(air solo pair flank mixed side thin guard both two screen reserve)
+python3 -B tools/eval-loop/line_pressure.py "$control/matchplay" \
+  "$candidate/raider" "$out/before" --arena-dir "$arena" --jobs 3 \
+  --limit 2016 --cases "${cases[@]}" > "$out/before.jsonl"
+python3 -B tools/eval-loop/line_pressure.py "$candidate/matchplay" \
+  "$candidate/raider" "$out/after" --arena-dir "$arena" --jobs 3 \
+  --limit 2016 --shadow "$control/matchplay" \
+  --cases "${cases[@]}" > "$out/after.jsonl"
+```
+
+Use new directories for repeats or add `--review` to score existing
+captures. The shorter cutoffs are 896 and 1408 loops. The full case list
+also includes `far` and `held`. Each SC2 trial adds three Command Centers
+on Persephone. The scorer verifies that 16 SCVs at each of two lines
+had return orders before the raid. The other base offers refuge. The
+simultaneous waves start near different lines and share a northern
+attack-move destination. The scenario has no cloak or upgrades.
+
+`first_change` compares orders on the candidate's observations. Follow
+the original 32 tags for survival. A return order near another hall
+does not confirm a deposit. Read collected minerals separately. Kill
+credit includes replacement SCVs. A low death count can mask lost
+bases or abandoned production, so compare the whole trial and repeat
+variable cases.
+
 ## Replay basis
 
 - Game 5232955 versus Tanuki on Persephone. Six Zealots received a point attack toward the enemy main at loop 3525. Two Bunkers at tracker coordinates (64, 35) and (69, 36) completed at 2707 and 2751. At 4560 four tracked Marines coincided with each Bunker and a ninth was nearby. Marine last hits killed all six opening Zealots between loops 4529 and 5522. They killed one enemy and zero workers in the first 45 seconds. The fixture supplies two four-Marine garrisons, one free Marine and four synthetic SCVs.

@@ -1,4 +1,4 @@
-//! Rank local Spore sites. SC2 checks creep, terrain and builder access.
+//! Cover working mineral lines with a Spore or Missile Turret. SC2 checks creep, terrain and builder access.
 use mothman::{
     economy::{BuildingPlacement, OpeningBuilding, ProductionBuilding},
     local::building::ranked_placement,
@@ -9,28 +9,41 @@ use mothman::{
 
 type Point = (f32, f32);
 
-const SPORE: u32 = 99;
 const HALF_WIDTH: f32 = 1.;
 const LINE_RADIUS: f32 = 10.;
 const LANE_CLEARANCE: f32 = 1.75;
 
 pub struct Plan {
     pub building: ProductionBuilding,
-    base: u64,
+    pub kind: OpeningBuilding,
+    base: Option<u64>,
 }
 
 impl Plan {
-    pub fn observe(world: &World, data: &UnitData) -> Option<Self> {
+    pub fn observe(world: &World, data: &UnitData, kind: OpeningBuilding) -> Option<Self> {
         let halls = world
             .allies
             .values()
             .filter(|u| town_hall(u, world) && u.progress >= 1.);
-        let building = ProductionBuilding::observe_goal(
-            world,
-            data,
-            OpeningBuilding::SporeCrawler,
-            halls.clone().count() as u32,
-        )?;
+        let count = halls.clone().count() as u32;
+        let building = ProductionBuilding::observe_goal(world, data, kind, count)?;
+        if !building.prerequisites_ready() && kind == OpeningBuilding::MissileTurret {
+            // A new Bay and a Turret cannot answer an attack already
+            // in progress. Invest when there is another line to cover.
+            if count < 2 || !halls.clone().any(|h| h.assigned_harvesters > 0) {
+                return None;
+            }
+            let kind = OpeningBuilding::EngineeringBay;
+            let building = ProductionBuilding::observe(world, data, kind)?;
+            return (building.needs_site()
+                && building.prerequisites_ready()
+                && building.open_slots().next().is_some())
+            .then_some(Self {
+                building,
+                kind,
+                base: None,
+            });
+        }
         if !building.needs_site()
             || !building.prerequisites_ready()
             || building.open_slots().next().is_none()
@@ -42,14 +55,14 @@ impl Plan {
                 .map(|u| distance(point(base), point(u)))
                 .fold(f32::INFINITY, f32::min)
         };
-        let local = |u: &Unit| nearest(u) <= LINE_RADIUS + data.units[&SPORE].air_range;
+        let local = |u: &Unit| nearest(u) <= LINE_RADIUS + data.units[&kind.kind()].air_range;
         let raid = halls.clone().any(local) || halls.clone().count() == 1;
         let base = halls
             .filter(|b| {
                 b.assigned_harvesters > 0
                     && (!raid || local(b))
                     && !world.allies.values().any(|s| {
-                        s.kind == SPORE
+                        s.kind == kind.kind()
                             && s.health > 0.
                             && !world.dead_units.contains(&s.tag)
                             && !s.hallucination
@@ -64,7 +77,8 @@ impl Plan {
             })?;
         Some(Self {
             building,
-            base: base.tag,
+            kind,
+            base: Some(base.tag),
         })
     }
 
@@ -74,7 +88,15 @@ impl Plan {
         world: &World,
         data: &UnitData,
     ) -> Result<Option<BuildingPlacement>, Box<dyn std::error::Error>> {
-        let base = &world.allies[&self.base];
+        let Some(tag) = self.base else {
+            return mothman::local::building::FirstBuilding::default().find_sheltered(
+                game,
+                world,
+                data,
+                &self.building,
+            );
+        };
+        let base = &world.allies[&tag];
         let Some(worker) = self
             .building
             .producer_tags()
@@ -88,7 +110,7 @@ impl Plan {
         else {
             return Ok(None);
         };
-        let mut points = sites(world, data, base);
+        let mut points = sites(world, data, base, self.kind);
         let ability = self.building.ability();
         world.placement_failures.exclude(ability, &mut points);
         if points.is_empty() {
@@ -118,8 +140,8 @@ fn lane_distance(site: Point, start: Point, end: Point) -> f32 {
     distance(site, (start.0 + t * dx, start.1 + t * dy))
 }
 
-pub fn sites(world: &World, data: &UnitData, base: &Unit) -> Vec<(f32, f32)> {
-    let Some(range) = data.units.get(&SPORE).map(|kind| kind.air_range) else {
+fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) -> Vec<(f32, f32)> {
+    let Some(range) = data.units.get(&defense.kind()).map(|kind| kind.air_range) else {
         return Vec::new();
     };
     let home = point(base);
@@ -219,6 +241,43 @@ mod tests {
     use mothman::world::{Order, UnitType};
 
     #[test]
+    fn cover_a_second_mining_line_in_prerequisite_order() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        for (kind, ability, mineral_cost) in [(22, 322, 125), (23, 323, 100)] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    mineral_cost,
+                    structure: true,
+                    air_range: if kind == 23 { 7. } else { 0. },
+                    ..Default::default()
+                },
+            );
+        }
+        let unit = |tag, kind, progress| Unit {
+            tag,
+            kind,
+            health: 45.,
+            progress,
+            assigned_harvesters: if kind == 18 { 8 } else { 0 },
+            ..Default::default()
+        };
+        let observe =
+            |w: &World| Plan::observe(w, &data, OpeningBuilding::MissileTurret).map(|p| p.kind);
+        world.allies.insert(1, unit(1, 18, 1.));
+        world.allies.insert(2, unit(2, 45, 1.));
+        assert_eq!(observe(&world), None);
+        world.allies.insert(3, unit(3, 18, 1.));
+        assert_eq!(observe(&world), Some(OpeningBuilding::EngineeringBay));
+        world.allies.insert(4, unit(4, 22, 0.5));
+        assert_eq!(observe(&world), None);
+        world.allies.get_mut(&4).unwrap().progress = 1.;
+        assert_eq!(observe(&world), Some(OpeningBuilding::MissileTurret));
+    }
+
+    #[test]
     fn sites_preserve_mining_lanes_and_favor_the_working_drones() {
         let base = Unit {
             tag: 1,
@@ -257,14 +316,14 @@ mod tests {
         );
         let mut data = UnitData::default();
         data.units.insert(
-            SPORE,
+            OpeningBuilding::SporeCrawler.kind(),
             UnitType {
                 air_range: 4.,
                 ..UnitType::default()
             },
         );
 
-        let ranked = sites(&world, &data, &base);
+        let ranked = sites(&world, &data, &base, OpeningBuilding::SporeCrawler);
         assert!(distance(ranked[0], point(&world.allies[&4])) <= 4.);
         assert!(ranked.iter().all(|&site| {
             world
@@ -275,11 +334,22 @@ mod tests {
                 && site.0.fract() == 0.
                 && site.1.fract() == 0.
         }));
-        assert_eq!(ranked, sites(&world, &data, &base));
+        assert_eq!(
+            ranked,
+            sites(&world, &data, &base, OpeningBuilding::SporeCrawler)
+        );
     }
 
     #[test]
     fn no_sites_without_the_catalog_weapon() {
-        assert!(sites(&World::default(), &UnitData::default(), &Unit::default()).is_empty());
+        assert!(
+            sites(
+                &World::default(),
+                &UnitData::default(),
+                &Unit::default(),
+                OpeningBuilding::SporeCrawler
+            )
+            .is_empty()
+        );
     }
 }

@@ -21,6 +21,7 @@ pub enum OpeningBuilding {
     Factory,
     Starport,
     EngineeringBay,
+    MissileTurret,
     Gateway,
     Forge,
     Stargate,
@@ -77,6 +78,7 @@ impl OpeningBuilding {
             Self::Factory => 27,
             Self::Starport => 28,
             Self::EngineeringBay => 22,
+            Self::MissileTurret => 23,
             Self::Forge => 63,
             Self::Stargate => 67,
             Self::RoboticsBay => 70,
@@ -104,6 +106,7 @@ impl OpeningBuilding {
             | Self::Factory
             | Self::Starport
             | Self::EngineeringBay
+            | Self::MissileTurret
             | Self::CommandCenter => 45,
             Self::Gateway
             | Self::Forge
@@ -158,6 +161,7 @@ impl OpeningBuilding {
             Self::Factory => unit.kind == 21,
             Self::Starport => unit.kind == 27,
             Self::EngineeringBay => matches!(unit.kind, 18 | 130 | 132),
+            Self::MissileTurret => unit.kind == 22,
             Self::Forge | Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
@@ -593,6 +597,53 @@ fn available_builder(world: &World, worker: &Unit) -> bool {
 mod tests {
     use super::*;
     use crate::world::{Order, UnitType};
+
+    #[test]
+    fn missile_turret_uses_a_completed_engineering_bay_and_an_scv() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            23,
+            UnitType {
+                ability: 323,
+                mineral_cost: 100,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        for (tag, kind, progress) in [(1, 22, 0.5), (2, 45, 1.), (3, 104, 1.)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    progress,
+                    health: 45.,
+                    ..Default::default()
+                },
+            );
+        }
+        let observe = |world: &World| {
+            ProductionBuilding::observe(world, &data, OpeningBuilding::MissileTurret).unwrap()
+        };
+        assert!(!observe(&world).prerequisites_ready());
+
+        world.allies.get_mut(&1).unwrap().progress = 1.;
+        let plan = observe(&world);
+        assert!(plan.prerequisites_ready());
+        assert!(plan.needs_site());
+        assert!(!plan.consumes_worker());
+        assert_eq!(plan.ability(), 323);
+        assert_eq!(
+            plan.price(),
+            Resources {
+                minerals: 100,
+                gas: 0,
+                supply_halves: 0,
+            }
+        );
+        assert!(plan.producer_tags().eq([ProducerTag(2)]));
+    }
 
     #[test]
     fn wounded_gatherer_stays_unavailable_until_out_of_fire() {

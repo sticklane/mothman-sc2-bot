@@ -71,8 +71,16 @@ fn air_investment_tracks_unique_airframes_in_fog_until_death_or_expiry() {
         history.retained_air_attackers().collect::<Vec<_>>(),
         [(496, 425)]
     );
+    fog.tick = 16;
+    fog.dead_units.push(2);
+    fog.dead_units.push(4);
+    history.observe(&fog, &data);
+    assert_eq!(history.retained_air_attackers().count(), 0);
+    assert_eq!(history.retained_unweighted(), 0.);
+    assert_eq!(history.recent_air_types().collect::<Vec<_>>(), [496]);
     history.observe(&world(3000, &[]), &data);
     assert_eq!(history.retained_air_attackers().count(), 0);
+    assert_eq!(history.recent_air_types().count(), 0);
 }
 
 #[test]

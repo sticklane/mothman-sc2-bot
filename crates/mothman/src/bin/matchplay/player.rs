@@ -1,5 +1,7 @@
 //! Native player-vision match against a computer or a second participant.
 //! Only the separate siege executable supplies a scenario setup callback.
+#[path = "air_site.rs"]
+mod air_site;
 #[path = "approach.rs"]
 mod approach;
 #[path = "battery.rs"]
@@ -37,8 +39,6 @@ mod scanner;
 mod siege_mode;
 #[path = "site_trace.rs"]
 mod site_trace;
-#[path = "spore.rs"]
-mod spore;
 use site_trace::PendingSites;
 #[path = "strategy.rs"]
 mod strategy;
@@ -640,7 +640,7 @@ pub fn play(
             mining.observe_gas(&world, race);
         }
         structures.observe(&world, &data);
-        if observer.is_some() || race == WorkerRace::Zerg {
+        if observer.is_some() || race != WorkerRace::Protoss {
             contacts.observe(&world, &data);
         }
         let occupancy = mining.gas_occupancy(&world);

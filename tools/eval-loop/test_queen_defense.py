@@ -249,3 +249,99 @@ class QueenDefenseTests(unittest.TestCase):
         self.assertEqual([row["checkpoint_tick"] for row in result], [8, 12, 16])
         self.assertEqual([row["tracker_sample_tick"] for row in result], [None, 12, 12])
         self.assertEqual(result[-1]["collected"]["minerals"]["collected"], [100, None])
+
+    def test_terran_cases_share_raids_but_only_warned_cases_get_early_contact(self):
+        cases = {case: drill.setup(case, "Terran") for case in drill.TERRAN_CASES}
+        self.assertTrue(all(f[:2] == (3, 13440) for f in cases.values()))
+        waves = {case: fixture[2] for case, fixture in cases.items()}
+        self.assertEqual(waves["warn_outer"][1:], waves["surprise_outer"])
+        self.assertEqual(waves["warn_natural"][0], waves["warn_outer"][0])
+        self.assertEqual(
+            [wave["tick"] for wave in waves["warn_natural"]], [6048, 7888, 8768, 9648]
+        )
+        self.assertEqual([wave["tick"] for wave in waves["quiet"]], [13436])
+        self.assertTrue(
+            all(
+                wave["kind"] == drill.BANSHEE and not wave["ally"]
+                for case in waves.values()
+                for wave in case
+            )
+        )
+
+    def test_terran_tracker_uses_foundations_and_full_killer_tags(self):
+        def tag(index, recycle):
+            return (index << 18) | recycle
+
+        events = []
+
+        def emit(kind, index, recycle=1, **fields):
+            events.append(
+                {
+                    "_event": f"NNet.Replay.Tracker.SUnit{kind}Event",
+                    "_gameloop": len(events) * 4,
+                    "m_unitTagIndex": index,
+                    "m_unitTagRecycle": recycle,
+                    **fields,
+                }
+            )
+
+        def spawn(kind, index, unit_type, owner=1, recycle=1):
+            emit(
+                kind,
+                index,
+                recycle,
+                m_unitTypeName=unit_type,
+                m_controlPlayerId=owner,
+                m_x=12,
+                m_y=20,
+            )
+
+        spawn("Init", 1, b"EngineeringBay")
+        emit("Done", 1)
+        spawn("Init", 2, b"MissileTurret")
+        spawn("Born", 3, b"Banshee", owner=2)
+        spawn("Born", 4, b"SCV")
+        emit(
+            "Died",
+            4,
+            m_killerPlayerId=2,
+            m_killerUnitTagIndex=3,
+            m_killerUnitTagRecycle=1,
+        )
+        spawn("Born", 5, b"SCV")
+        emit(
+            "Died",
+            5,
+            m_killerPlayerId=2,
+            m_killerUnitTagIndex=3,
+            m_killerUnitTagRecycle=2,
+        )
+        spawn("Born", 6, b"CommandCenter")
+        emit("TypeChange", 6, m_unitTypeName=b"OrbitalCommandFlying")
+        emit(
+            "Died",
+            6,
+            m_killerPlayerId=2,
+            m_killerUnitTagIndex=3,
+            m_killerUnitTagRecycle=1,
+        )
+        spawn("Init", 7, b"CommandCenter")
+        emit("Died", 7, m_killerPlayerId=2)
+        emit("Done", 2)
+        terran = {"banshee_scv_deaths": []}
+        completed, _, _, halls = drill.air_tracker(events, tag, 1, 48, terran)
+        self.assertEqual(
+            completed, {"EngineeringBay": {tag(1, 1): 4}, "MissileTurret": {}}
+        )
+        self.assertEqual(terran["banshee_scv_deaths"], [{"tag": tag(4, 1), "tick": 20}])
+        self.assertEqual(
+            [
+                (row["type"], row["start_tick"], row["complete_tick"])
+                for row in terran["construction"]
+            ],
+            [("EngineeringBay", 0, 4), ("MissileTurret", 8, None)],
+        )
+        self.assertEqual(
+            [(h["form"], h["previously_completed"], h["killer_type"]) for h in halls],
+            [("OrbitalCommandFlying", True, "Banshee"), ("CommandCenter", False, None)],
+        )
