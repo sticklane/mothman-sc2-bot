@@ -647,6 +647,73 @@ class NativeDuelTest(unittest.TestCase):
             ):
                 run_duel(binary, map_path, **options)
 
+    def test_tvt_reaper_raid_opts_in_to_host_support_without_a_zone(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path, options = self.raid_files(Path(directory))
+            options.update(host_race="Terran", host_support=True, guard_expansion=False)
+            raid = options["raid"]
+            spec = json.loads(raid.read_text())
+            spec["focus"] = True
+            spec["worker_first"] = True
+            raid.write_text(json.dumps(spec))
+
+            host, guest = self.raid_reports()
+            host.update(requested="Terran", race="Terran", guard_expansion=False)
+            guest["raid"].update(focus=True, worker_first=True)
+            with patch("native_duel.subprocess.run") as execute:
+                for changes, error in (
+                    ({"host_support": 1}, "support production"),
+                    ({"host_race": "Protoss"}, "support production"),
+                    ({"raid": None}, "support production"),
+                    ({"guard_expansion": True}, "support production"),
+                ):
+                    with (
+                        self.subTest(changes=changes),
+                        self.assertRaisesRegex(ValueError, error),
+                    ):
+                        run_duel(binary, map_path, **(options | changes))
+                raid.write_text(json.dumps(spec | {"worker_first": False}))
+                with self.assertRaisesRegex(ValueError, "Liberator drill"):
+                    run_duel(binary, map_path, **(options | {"host_support": False}))
+                raid.write_text(json.dumps(spec))
+                execute.assert_not_called()
+
+                for support in ({}, {"support_tech": {}}, {"wait_for_support": True}):
+                    execute.return_value.stdout = lines(host | support, guest)
+                    with (
+                        self.subTest(support=support),
+                        self.assertRaisesRegex(
+                            ValueError, "missing host support policy"
+                        ),
+                    ):
+                        run_duel(binary, map_path, **options)
+                host.update(support_tech={}, wait_for_support=True)
+
+                def launch(command, **kwargs):
+                    mount = next(
+                        arg for arg in command if arg.endswith(":/captures:rw")
+                    )
+                    (Path(mount.split(":")[0]) / "match.SC2Replay").write_bytes(
+                        b"MPQtest"
+                    )
+                    return subprocess.CompletedProcess(
+                        command, 0, stdout=lines(host, guest)
+                    )
+
+                execute.side_effect = launch
+                result = run_duel(binary, map_path, **options)
+
+            command = execute.call_args.args[0]
+            self.assertIn(f"{raid}:/raid.json:ro", command)
+            shell_args = command[command.index(RUN_DUEL) + 2 :]
+            self.assertEqual(
+                shell_args[3:8],
+                ["Terran", "Terran", "/guest", "--support-tech", ""],
+            )
+            self.assertEqual(options["replay"].read_bytes(), b"MPQtest")
+            self.assertTrue(result["guest"]["raid"]["worker_first"])
+            self.assertNotIn("zone_orders", result["guest"]["raid"])
+
     def test_local_raid_mounts_frozen_inputs_and_checks_host_guard(self):
         with TemporaryDirectory() as directory:
             binary, map_path, options = self.raid_files(Path(directory))

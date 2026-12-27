@@ -233,6 +233,48 @@ unloading. Add `--review` to recheck existing runs against original
 binary hashes and the replay tracker. Check both lines for worker
 losses, continued mining, guard survival and charged actions.
 
+### Protect the builder and keep the main accessible
+
+Use the frozen `matchplay` executables and candidate `raider` above.
+This TvT drill starts with the standard Terran economy, expansion and
+support policy. SC2 plays the entire opening. The guest adds Reapers
+without giving the defender any free units.
+
+```bash
+for seed in 789 790 791 792 793; do
+  mode=()
+  if [ "$seed" -ge 792 ]; then mode=(--reinforced); fi
+  python3 -B tools/eval-loop/builder_raid.py "$control/matchplay" \
+    "$candidate/raider" "$out/builder-before-$seed" --arena-dir "$arena" \
+    --jobs 3 --seed "$seed" "${mode[@]}" > "$out/builder-before-$seed.jsonl"
+  python3 -B tools/eval-loop/builder_raid.py "$candidate/matchplay" \
+    "$candidate/raider" "$out/builder-after-$seed" --arena-dir "$arena" \
+    --jobs 3 --seed "$seed" "${mode[@]}" --shadow "$control/matchplay" \
+    > "$out/builder-after-$seed.jsonl"
+done
+```
+
+In [5239402](https://aiarena.net/matches/5239402/), the first Reaper
+appeared near (106.26, 61.67) at loop 2884 on Torches. Two Marines
+had finished. Both were still out of range when the builder died at
+3025. The same Reaper killed a second SCV at 4099.
+
+The short cases run to loop 5000. The first contact varies between
+one Reaper, two together, two approaches, a main attack and a raid
+already inside the wall. The `auto` control leaves target choice to
+SC2. Other cases prioritize workers in range. The reinforced cases
+vary entry time and direction and send ten attackers by loop 5600.
+They end at 6800. The guest does not cast grenades or copy the
+opponent's retreats. Repeat both arms because identical requested
+seeds can still produce different openings.
+
+Use `--review` to recheck saved games. Look at the first action change
+on the same observations, actual Depot transitions, and whether
+defenders reached firing range. Check SCV losses alongside surviving
+workers, mineral collection and whether the completed expansion
+survived. A failed expansion can leave few workers exposed to the
+follow-up. Keep command errors in the evidence even if review fails.
+
 ### Defend against a second Reaper raid
 
 Use the same `line_pressure.py` commands with a cutoff of 2016 and this

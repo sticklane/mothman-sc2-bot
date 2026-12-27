@@ -226,7 +226,7 @@ impl Operations {
 
     // Keep a small part of the reserve with the next base. These units
     // remain in the tactical group, including during a fight en route.
-    fn escort_builder(
+    pub(super) fn escort_builder(
         &self,
         world: &World,
         data: &UnitData,
@@ -235,13 +235,35 @@ impl Operations {
         enemies: &[&Unit],
         external: &mut Vec<Candidate>,
     ) {
-        if enemies.is_empty() {
+        let Some(site) = self.construction_site(world) else {
+            return;
+        };
+        // While the opening force assembles, cover a builder that must
+        // stay at the site. A finished warp-in needs no worker escort.
+        let staging = !self.departed && enemies.is_empty();
+        if staging
+            && !world.allies.values().any(|u| {
+                mothman::perception::worker(u)
+                    && distance(xy(u), site) <= ARRIVAL_RADIUS
+                    && u.orders
+                        .first()
+                        .is_some_and(|o| Some(o.ability) == self.build_hall)
+            })
+        {
             return;
         }
-        let Some(goal) = self
-            .construction_site(world)
-            .and_then(|p| approach(map, p, true))
-        else {
+        let post = if staging && let Some(home) = self.home {
+            // Stay on the friendly side of the foundation so the same
+            // group can still turn back to cover the mineral line.
+            let scale = (super::ASSEMBLY_RADIUS / distance(site, home)).min(0.5);
+            (
+                site.0 + (home.0 - site.0) * scale,
+                site.1 + (home.1 - site.1) * scale,
+            )
+        } else {
+            site
+        };
+        let Some(goal) = approach(map, post, true) else {
             return;
         };
         // Ignore passing workers. Leave larger fights to the army.
@@ -261,7 +283,7 @@ impl Operations {
                 raid += k.food_required;
             }
         }
-        if raid <= 0. || raid > escort {
+        if (!staging && raid <= 0.) || raid > escort {
             return;
         }
         let mut free = Vec::new();

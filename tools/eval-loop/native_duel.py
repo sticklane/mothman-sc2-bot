@@ -727,17 +727,19 @@ def run_duel(
         guest_mount = []
         guest_command = "/matchplay"
     front_drill = raid is not None and guest_race in ("Zerg", "Protoss")
-    zone_drill = raid is not None and guest_race == "Terran" and host_race == "Terran"
+    # The Liberator scenario enables support production implicitly. An
+    # ordinary TvT Reaper raid explicitly requests the ladder opening.
+    zone_drill = (
+        raid is not None
+        and guest_race == "Terran"
+        and host_race == "Terran"
+        and not host_support
+    )
     if type(host_support) is not bool or (
         host_support
-        and (
-            not front_drill
-            or host_race != "Terran"
-            or guard_expansion
-            or host_rush_goal
-        )
+        and (raid is None or host_race != "Terran" or guard_expansion or host_rush_goal)
     ):
-        raise ValueError("support production requires a Terran front drill")
+        raise ValueError("support production requires a Terran host drill")
     if raid is not None:
         raid = Path(raid).resolve()
         if (
@@ -995,13 +997,13 @@ def run_duel(
                     withdraw=spec.get("withdraw"),
                     flight=spec.get("flight"),
                 )
-                if host_support and (
-                    not isinstance(report["host"].get("support_tech"), dict)
-                    or report["host"].get("wait_for_support") is not True
-                ):
-                    raise ValueError("missing host support policy")
             else:
                 validate_raid_evidence(evidence, spec, report["host"])
+            if host_support and (
+                not isinstance(report["host"].get("support_tech"), dict)
+                or report["host"].get("wait_for_support") is not True
+            ):
+                raise ValueError("missing host support policy")
             for side in ("host", "guest"):
                 report[side]["raid_sha256"] = raid_digest
         if report["host"].get("seed") != seed:

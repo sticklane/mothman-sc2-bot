@@ -105,6 +105,7 @@ def run_cases(
     limits,
     rush=False,
     guest_race="Zerg",
+    host_support=False,
     argv=None,
 ):
     parser = argparse.ArgumentParser(description=description)
@@ -143,6 +144,7 @@ def run_cases(
                 host_race=race,
                 host_rush_goal=rush,
                 guest_race=guest_race,
+                host_support=host_support,
                 seed=seed,
                 loop_limit=args.limit,
                 gas=True,

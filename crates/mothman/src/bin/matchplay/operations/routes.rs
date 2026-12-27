@@ -131,6 +131,13 @@ const IMMINENT_BREACH: f32 = 5.5;
 const TRANSIT_DISTANCE: f32 = 4.2;
 const DEPOT_HALF_WIDTH: f32 = 1.;
 
+/// A raid can already be inside the wall. Let allies cross with the
+/// same clearance used to keep a lowered gate open. Routine openings
+/// need the full safety margin.
+pub fn lower_depot(imminent: bool, clear: bool, transit: bool, requested: bool) -> bool {
+    !imminent && (transit || (clear && requested))
+}
+
 // An order taking a nearby ground unit through the footprint is evidence of
 // passage. Standing near a Depot or mining along the wall does not open it.
 fn requests_passage(unit: &Unit, point: Point) -> bool {
@@ -218,8 +225,7 @@ impl Routes {
             }
             let danger = ground_contact(world, point, |_| true);
             let closing = depot.kind == LOWERED && danger <= DEPOT_RAISE_DISTANCE;
-            let opening = depot.kind == DEPOT && danger > DEPOT_CLEAR_DISTANCE;
-            if !closing && !opening {
+            if !closing && depot.kind != DEPOT {
                 continue;
             }
             let mobile = |u: &Unit| {
@@ -277,7 +283,7 @@ impl Routes {
                     mobile(u) && distance(xy(u), point) <= depot.radius + 2. * u.radius + 1.
                 })
             };
-            if world
+            let requested = world
                 .wall
                 .as_ref()
                 .is_some_and(|wall| wall.supply.contains(&point))
@@ -291,9 +297,13 @@ impl Routes {
                     a.delay > 0
                         && world.allies.get(&tag).is_some_and(|u| u.orders.is_empty())
                         && near_depot(tag)
-                })
-                || transit()
-            {
+                });
+            if lower_depot(
+                danger <= IMMINENT_BREACH,
+                danger > DEPOT_CLEAR_DISTANCE,
+                transit(),
+                requested,
+            ) {
                 lower.push(depot.tag);
             }
         }
@@ -1182,6 +1192,40 @@ mod tests {
         w.allies.get_mut(&1).unwrap().orders.pop();
         w.allies.remove(&2);
         assert!(run(&w, true).is_empty());
+    }
+
+    #[test]
+    fn returning_defenders_can_pass_a_closed_gate_until_a_breach_is_imminent() {
+        let mut w = World::default();
+        w.allies.insert(1, ground_unit(1, DEPOT, 0., 0.));
+        w.allies.insert(2, ground_unit(2, 48, -2., 0.));
+        w.enemies.insert(3, ground_unit(3, 49, 9., 0.));
+        let opens = |world: &World| {
+            let mut orders = Vec::new();
+            Routes::default().exits(
+                world,
+                &UnitData::default(),
+                None,
+                &mut orders,
+                [2].into_iter(),
+            );
+            orders
+                .iter()
+                .any(|order| order.ability == LOWER && order.tags == [1])
+        };
+        assert!(!opens(&w));
+        w.allies
+            .get_mut(&2)
+            .unwrap()
+            .orders
+            .push(mothman::world::Order {
+                ability: ATTACK,
+                point: Some((9., 0.)),
+                ..Default::default()
+            });
+        assert!(opens(&w));
+        w.enemies.get_mut(&3).unwrap().x = IMMINENT_BREACH;
+        assert!(!opens(&w));
     }
 
     #[test]

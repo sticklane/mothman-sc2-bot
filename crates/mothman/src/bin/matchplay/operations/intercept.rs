@@ -270,7 +270,18 @@ impl Operations {
                         } else if air {
                             base.assigned_harvesters > 0 || under_fire(e)
                         } else {
-                            self.wave_aborted || under_fire(e)
+                            self.wave_aborted
+                                || under_fire(e)
+                                || (base.assigned_harvesters > 0
+                                    && world.allies.values().any(|u| {
+                                        worker(u)
+                                            && local(u)
+                                            && mothman::defense::in_reach(
+                                                e,
+                                                &data.units[&e.kind],
+                                                u,
+                                            )
+                                    }))
                         }
                     })
                     .collect();

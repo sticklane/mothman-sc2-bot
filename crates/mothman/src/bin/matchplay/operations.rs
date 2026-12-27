@@ -483,6 +483,9 @@ impl Operations {
             contact::reinforce(&force, data, map, &visible, external);
         }
         if !self.departed && self.wave.is_none() {
+            if !self.first_departed && !waiting_for_support && visible.is_empty() {
+                self.escort_builder(world, data, map, &mut force, &visible, external);
+            }
             return groups;
         }
         let mut post = None;
@@ -1596,6 +1599,40 @@ mod tests {
     }
 
     #[test]
+    fn assembling_defenders_cover_an_active_builder_from_the_home_side() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        let mut site = unit(6, 18, 15., 1.);
+        site.progress = 0.5;
+        world.allies.insert(6, site);
+        let mut builder = unit(7, 45, 13., 1.);
+        builder.orders.push(Order {
+            ability: 318,
+            point: Some((15., 1.)),
+            ..Order::default()
+        });
+        world.allies.insert(7, builder);
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 16,
+            point: Some((8., 8.)),
+            ..Order::default()
+        });
+        let mut ops = Operations {
+            build_hall: Some(318),
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(route_for(&orders, 2), Some((8., 1.)));
+        assert_eq!(route_for(&orders, 3), None);
+        assert!(!ops.departed);
+        orders.clear();
+        world.allies.get_mut(&7).unwrap().orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    #[test]
     fn a_small_raid_can_draw_idle_guards_to_an_expansion_under_construction() {
         let (mut world, mut data, map) = fixture();
         world.allies.insert(9, unit(9, 18, 8., 7.));
@@ -2305,6 +2342,34 @@ mod tests {
         assert_eq!(orders.len(), 2);
         assert!(orders[0].tags.iter().all(|t| !orders[1].tags.contains(t)));
         assert!(force.is_empty());
+    }
+
+    #[test]
+    fn a_ground_raider_can_reach_miners_without_firing_on_the_hall() {
+        let (mut w, mut d, map) = fixture();
+        d.units.get_mut(&48).unwrap().movement_speed = 3.;
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 8;
+        w.allies.insert(6, unit(6, 45, 7., 1.));
+        w.enemies.insert(10, unit(10, 48, 12., 1.));
+        let response = |w: &World| {
+            let mut orders = vec![];
+            let mut force = vec![&w.allies[&2], &w.allies[&3]];
+            Operations::default().intercept(
+                w,
+                &d,
+                &map,
+                &[&w.enemies[&10]],
+                &mut force,
+                &mut orders,
+            );
+            route_for(&orders, 2)
+        };
+        assert_eq!(response(&w), Some((12., 1.)));
+        w.allies.get_mut(&6).unwrap().x = 6.;
+        assert_eq!(response(&w), None);
+        w.allies.get_mut(&6).unwrap().x = 7.;
+        w.allies.get_mut(&1).unwrap().assigned_harvesters = 0;
+        assert_eq!(response(&w), None);
     }
 
     #[test]

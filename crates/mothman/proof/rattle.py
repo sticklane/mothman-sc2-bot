@@ -14,6 +14,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations/routes.rs",
+        "lower_depot",
+        "not (imminent || (not transit && (not clear || not requested)))",
+    ),
+    (
         "bin/matchplay/flight.rs",
         "may_lift",
         "not (anti_air || not backup || not losing || not hit || not idle)",

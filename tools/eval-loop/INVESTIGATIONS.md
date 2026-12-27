@@ -95,11 +95,24 @@ decisions. Historical Racket experiments are outside the active queue.
    flight changed an order against the control on the same observations.
    See `lift-0532/report.md`. Preserve the current ladder trial.
 
-   **Next, early Reapers.** In [5239402](https://aiarena.net/matches/5239402/)
-   Reapers killed all 39 SCVs and both halls. No transport was involved.
-   Trace available defenders and purchases before the first loss at
-   loop 3025. Reproduce the first raid with the real opening before
-   testing the second wave that killed 24 workers in 30 game seconds.
+   **Dec 27, early Reapers.** In [5239402](https://aiarena.net/matches/5239402/)
+   two Marines were idle at first contact. Both were still out of
+   range at the builder's death. Keep the builder escort, response to
+   exposed miners and Depot crossing change in source. Leave the
+   overnight accounts fixed. In 18 paired [opening raids](RUST-ENTRY.md#protect-the-builder-and-keep-the-main-accessible),
+   completed naturals rose from 9 to 17. SCV losses fell from 27 to
+   21, including one failed path in the control. Inside the main they
+   rose from four to 12. In eight longer pairs the bot kept seven
+   completed expansions versus zero, ending with 273 observed SCVs
+   versus 195. SCV deaths rose from 21 to 39. Only one of six existing
+   second-raid controls changed commands on the same observations.
+   See `reaper-0603/report.md`.
+
+   **Next, pressure inside the main.** Check the trip back through
+   the wall and worker escape while help is still outside. Keep both
+   early builder survival and the longer reinforcement cases in the
+   comparison. Staging at the doorway alone kept just four of eight
+   naturals in the long trials.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

@@ -522,7 +522,7 @@ impl Raid {
                 .filter_map(|unit| {
                     let priority = match unit.kind {
                         60 if self.worker_first => 2,
-                        84 if self.worker_first => 0,
+                        _ if self.worker_first && worker(unit) => 0,
                         60 => 0,
                         59 => 1,
                         84 => 2,
@@ -1624,6 +1624,8 @@ mod tests {
         }
         assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(4)));
         raid.worker_first = true;
+        assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(1)));
+        world.enemies.get_mut(&1).unwrap().kind = 45;
         assert_eq!(raid.target(&actor, &world, 5.), Some(Target::Unit(1)));
         raid.worker_first = false;
         world.enemies.remove(&4);
