@@ -65,7 +65,7 @@ fn propose(data: &UnitData, candidates: &[VolleyTarget<'_>], best: usize) -> Opt
         || !candidates
             .iter()
             .any(|c| c.armed && c.enemy.kind != current.enemy.kind)
-        || candidates.iter().any(|c| c.shared || c.active != 0)
+        || candidates.iter().any(|c| c.shared)
     {
         return None;
     }
@@ -85,7 +85,12 @@ fn propose(data: &UnitData, candidates: &[VolleyTarget<'_>], best: usize) -> Opt
         }
     }
     let proposed = &candidates[choice];
-    if proposed.enemy.kind == current.enemy.kind {
+    // Observing the selected attack must not disable its own ranking
+    // during windup. Continue it only if all proposed shooters are already
+    // aiming here. A new threat or finishing shot may still take priority.
+    if (candidates.iter().any(|c| c.active != 0) && proposed.active != proposed.ready.len())
+        || proposed.enemy.kind == current.enemy.kind
+    {
         return None;
     }
     Some(choice)
@@ -206,8 +211,11 @@ mod tests {
         let supported = allowed.is_none_or(|a| a.contains(&[48, 105, 688]));
         assert_eq!(choose(&data, &targets, 0), supported.then_some(1));
         targets[1].active = 1;
-        assert_eq!(propose(&data, &targets, 0), None);
+        assert_eq!(propose(&data, &targets, 0), Some(1));
         targets[1].active = 0;
+        targets[0].active = 1;
+        assert_eq!(propose(&data, &targets, 0), None);
+        targets[0].active = 0;
         targets[1].shared = true;
         assert_eq!(propose(&data, &targets, 0), None);
         targets[1].shared = false;

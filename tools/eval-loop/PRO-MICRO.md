@@ -285,8 +285,14 @@ teaching sets are intentionally separate from the exam.
 
 Each preference requires the reverse switch on the other recording at the
 same elapsed loop, base, shooter type and nearest enemy type. Both targets
-must be visible near that base. The accepted shooter must be ready. Score
-only the affected base and exclude unreconciled losses and deposits.
+must be visible near that base. The shooter must be ready. Within 36 loops the
+first observed weapon cooldown rise must coincide with the selected
+enemy in the shooter's engaged target field. Discard replacements before
+that shot, missing units and ambiguous fire. A discharge can still miss or
+hit after the target dies. Check the per-arm `shots` in
+`report.json`. Keep an active choice eligible through windup only if
+every proposed shooter already aims there and the same choice still wins.
+Score only the affected base and exclude unreconciled losses and deposits.
 The two sides provide separate observations of one choice. One replay
 origin has a total training weight of one across all repetitions.
 `policy.json` proposes shots. `student.json` also requires a positive mean

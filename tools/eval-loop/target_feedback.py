@@ -3,7 +3,8 @@
 from collections import defaultdict
 
 from micro_contrast import families, paired_reports
-from micro_receipts import capture_games, load, receipts
+from micro_imitation import WINDOW
+from micro_receipts import ATTACK, capture_games, load, observation, receipts
 from micro_transfer import front
 from target_samples import AIRBORNE, alternatives, vocabulary, weapons
 
@@ -21,7 +22,49 @@ def shots(request):
     }
 
 
-def switches(report, scene, records, ranges, flying):
+def first_shot(window, tag, target):
+    """Require a discharge at the intended target before any replacement order."""
+    for elapsed, units, orders in window:
+        unit = units.get(tag)
+        if unit is None or not unit.HasField("weapon_cooldown"):
+            return "unknown", elapsed
+        # The observation precedes the command sent at this same loop.
+        if unit.weapon_cooldown > 0:
+            return (
+                "fired" if unit.engaged_target_tag == target else "unconfirmed_target"
+            ), elapsed
+        if any(
+            tag in order["units"]
+            and order.get("result") == 1
+            and not order.get("queued")
+            and (order.get("target") != target or order["ability"] not in ATTACK)
+            for order in orders
+        ):
+            return "replaced", elapsed
+    return "no_discharge", None
+
+
+def firing_window(report, game, frames):
+    tick = (report["runs"][1]["first_difference"] or {}).get("tick")
+    if tick is None or tick < report["start"]:
+        return []
+    sent = load(frames / "sent.json")
+    return [
+        (
+            t - tick,
+            {
+                u.tag: u
+                for u in observation(frames / f"{t}.pb", t).raw_data.units
+                if u.alliance == 1
+            },
+            sent.get(str(t), []),
+        )
+        for t in game["wire_ticks"]
+        if tick < t <= tick + WINDOW
+    ]
+
+
+def switches(report, scene, records, ranges, flying, window, evidence):
     change = report["runs"][1]["first_difference"]
     if not change or change["tick"] is None or change["tick"] < report["start"]:
         return {}
@@ -65,6 +108,18 @@ def switches(report, scene, records, ranges, flying):
             opts[a[tag]][0],
             opts[b[tag]][0],
         )
+        status, elapsed = first_shot(window, tag, a[tag])
+        evidence.append(
+            {
+                "context": key,
+                "tag": tag,
+                "target": a[tag],
+                "status": status,
+                "elapsed": elapsed,
+            }
+        )
+        if status != "fired":
+            continue
         result[key].append([opts[a[tag]], opts[b[tag]]])
     return result
 
@@ -94,11 +149,19 @@ def feedback(pairs, splits, audit):
         if [r["sha"] for r in reports] != note["replays"]:
             raise ValueError("replay and capture disagree")
         sides = []
+        note["shots"] = []
         for d, report, scene in zip(dirs, reports, scenes, strict=True):
-            ((_, _, _, frames),) = capture_games(d)
+            ((_, _, game, frames),) = capture_games(d)
+            note["shots"].append([])
             sides.append(
                 switches(
-                    report, scene, receipts(d), weapons(frames / "data.pb"), flying
+                    report,
+                    scene,
+                    receipts(d),
+                    weapons(frames / "data.pb"),
+                    flying,
+                    firing_window(report, game, frames),
+                    note["shots"][-1],
                 )
             )
         rewards = [o["line_rewards"] for o in outcomes]

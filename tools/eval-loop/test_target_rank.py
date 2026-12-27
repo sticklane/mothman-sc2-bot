@@ -3,8 +3,9 @@
 import unittest
 from collections import Counter
 from importlib.util import find_spec
+from unittest.mock import Mock
 
-from target_feedback import local_preferences, shots, switches
+from target_feedback import first_shot, local_preferences, shots, switches
 from target_samples import alternatives, samples
 
 RANGES = {48: (5.0, 5.0), 105: (0.1, 0.0), 688: (6.0, 0.0)}
@@ -142,7 +143,10 @@ class TargetFeedback(unittest.TestCase):
         }
 
         def votes():
-            return switches(report, scene, [row], RANGES, set())
+            fired = Mock(weapon_cooldown=2, engaged_target_tag=2)
+            return switches(
+                report, scene, [row], RANGES, set(), [(4, {1: fired}, [])], []
+            )
 
         a = votes()
         key = ("TvZ", 4, "main", 48, 105, 105, 688)
@@ -186,6 +190,22 @@ class TargetFeedback(unittest.TestCase):
         self.assertTrue(immortal["supported"])
         for x, y in ((0, 5), (10, -5)):
             self.assertFalse(supported_switches([drill("d", 74, x, y)])[0]["supported"])
+
+    def test_credit_first_discharge_only_if_not_replaced(self):
+        waiting = Mock(weapon_cooldown=0, engaged_target_tag=2)
+        fired = Mock(weapon_cooldown=22, engaged_target_tag=2)
+        replace = {"units": [1], "target": 3, "ability": 23, "result": 1}
+        shot = (8, {1: fired}, [replace])
+        self.assertEqual(
+            first_shot([(4, {1: waiting}, [replace]), shot], 1, 2), ("replaced", 4)
+        )
+        self.assertEqual(first_shot([shot], 1, 2), ("fired", 8))
+        self.assertEqual(first_shot([shot], 1, 3), ("unconfirmed_target", 8))
+        self.assertEqual(
+            first_shot([(4, {1: waiting}, [replace | {"queued": True}]), shot], 1, 2),
+            ("fired", 8),
+        )
+        self.assertEqual(first_shot([], 1, 2), ("no_discharge", None))
 
     def test_ambiguous_switch_is_excluded(self):
         req = target(2)

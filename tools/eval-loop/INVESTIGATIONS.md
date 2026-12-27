@@ -20,23 +20,22 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Can we measure a volley before the next order changes it?**
-The current training signal loses eight of seventeen paired comparisons
-when deposits or worker deaths cannot be reconciled by mining line.
-Check whether the accepted shot actually fires, what it hits and the
-next incoming damage on that front. Keep the full defense score as the
-transfer check. Use training origins for any new fits.
+**Dec 27. Which worker losses follow a confirmed shot?** The training
+pipeline now distinguishes requested targets from those actually engaged
+at discharge. Use the local worker hits and cooldown history alongside
+the full defense result. Keep unreconciled transfers out of training.
 
 ## Earlier decisions
 
-**Dec 27. Keep the current target controller.** The new
-[learning loop](PRO-MICRO.md#learning-which-enemy-to-shoot) completed
-three updates on eight training origins. The Stalker switch lost its
-initial advantage on new layouts. The Roach switch transferred to two
-field probes with unchanged losses. The final student reproduced all
-nine reserved recordings unchanged. The separate Adept experiment
-split the shade and body orders but improved neither worker kills nor
-survival. See `choice-1629/report.md` and `choice-1629/validated/report.json`.
+**Dec 27. Keep the current target controller.** In the first
+[training runs](PRO-MICRO.md#learning-which-enemy-to-shoot), the
+experimental ranker withdrew its own choice during windup for ten of
+twelve credited challenger recipients. Discard those labels. Repeating
+eight training cases with the handoff fixed produced ten local
+comparisons where both policies fired. The Roach switch lost its
+initial advantage. The separate Adept experiment split the shade and
+body orders but improved neither worker kills nor survival. See
+`choice-1629/report.md` and `choice-1629/fired/report.json`.
 
 **Dec 27. Keep the current controller.** The third update reused 38 older
 preferences and added five verified local preferences. Its commands
