@@ -8,10 +8,11 @@ from front_drill import checked_front, run_cases
 HOME = [38.5, 141.5]
 APPROACHES = {"line": -8, "main": -4, "side": 6}
 CASES = ["drone", "near", "probe", "pair", "pass", "scv", *APPROACHES]
-WORKERS = {45, 84, 104}
+ATTACKERS = {"Drone": 104, "Probe": 84, "SCV": 45}
+WORKERS = set(ATTACKERS.values())
 
 
-def scenario(case):
+def scenario(case, *, attacker="Drone", offset=0):
     wave = {
         "tick": 1120,
         "dx": -3 if case == "near" else 2,
@@ -33,15 +34,18 @@ def scenario(case):
     if case in APPROACHES:
         # Approximate first contact from 5237603 on a four-loop clock.
         # The guest focuses workers but does not mineral-walk out of combat.
-        wave.update(tick=976, count=12, dx=APPROACHES[case], dy=-8)
-        spec["front"].append(dict(wave, tick=1232, count=1))
+        wave.update(tick=976 + offset, count=12, dx=APPROACHES[case], dy=-8, kind=ATTACKERS[attacker])
+        spec["front"].append(dict(wave, tick=1232 + offset, count=1))
     return spec
 
 
-def review(path, limit, hashes, *, settings):
+def review(path, limit, hashes, *, settings, build=scenario):
     host, game, frames, evidence = checked_front(
-        path, limit, hashes, scenario(path.stem), **settings
+        path, limit, hashes, build(path.stem), **settings
     )
+    last = host["checkpoints"][-1]
+    if last["tick"] != limit:
+        raise ValueError("missing final mining sample")
     side = host["player_id"]
     deaths = [
         (tick, owner, name)
@@ -67,23 +71,33 @@ def review(path, limit, hashes, *, settings):
         "targets": len(evidence.get("worker_targets", [])),
         "workers": sum(not u[1] and u[2] in WORKERS for u in frames[-1]["units"]),
         "bank": frames[-1]["bank"],
+        "mining": sum(b["assigned"] for b in last["bases"]),
+        "minerals": host["score"]["collected_minerals"],
+        "charged": host["stats"]["charged_events"],
+        "change": ((host.get("shadow") or {}).get("first_difference") or {}).get("tick"),
     }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--race", choices=["Protoss", "Terran", "Zerg"], required=True)
+    parser.add_argument("--standard", action="store_true", help="Use the macro opening")
+    parser.add_argument("--attacker", choices=ATTACKERS, default="Drone", help="Mass pulls only")
+    parser.add_argument("--offset", type=int, default=0, help="Shift both mass waves by game loops")
     args, rest = parser.parse_known_args()
+    if args.offset % 4 or not -448 <= args.offset <= 448:
+        parser.error("use a four-loop offset within 20 seconds of the recorded entry")
+    build = partial(scenario, attacker=args.attacker, offset=args.offset)
     settings = {
         "race": args.race,
         "seed": 6791,
         "arena": "MagannathaAIE_v2.SC2Map",
-        "rush": True,
+        "rush": not args.standard,
     }
     run_cases(
         __doc__,
-        scenario,
-        partial(review, settings=settings),
+        build,
+        partial(review, settings=settings, build=build),
         cases=CASES,
         limits=[2688, 3360],
         argv=rest,

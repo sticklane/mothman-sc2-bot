@@ -388,7 +388,7 @@ def validate_worker_walk(evidence, plan):
     }
     orders = evidence.get("worker_walk_orders", [])
     observations = evidence.get("worker_walk_observed", [])
-    if not isinstance(orders, list) or not isinstance(observations, list):
+    if not all(isinstance(rows, list) for rows in (orders, observations)):
         raise ValueError("invalid worker walk evidence")
     actors = {}
     due = set()

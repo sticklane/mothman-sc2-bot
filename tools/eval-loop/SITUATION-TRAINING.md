@@ -2160,6 +2160,36 @@ unit type, measured from the post. It may be on a different assignment.
 The next 30 seconds count deaths across the game. A missing return
 does not rule out continued combat, pursuit or a direct target order.
 
+## Can the mineral line survive a worker rush?
+
+Use a frozen matchplay control, candidate and raider. Set the same map, race,
+opening and arrival offset in both arms. Run each arm into a fresh directory.
+The shadow uses the candidate's observations. Separate control games measure
+outcomes. Keep the default rush opening and repeat with `--standard`.
+Use `--attacker SCV` or `--attacker Probe` to replace the Drones in both mass
+waves. Use `--offset -112` or `--offset 112` to move those arrivals by five
+seconds. The single-scout and two-worker controls stay fixed.
+
+```sh
+for race in Protoss Terran Zerg; do
+  python3 -B tools/eval-loop/worker_intrusion.py "$candidate" "$raider" \
+    "$trial/$race-pull" --arena-dir "$arena" --race "$race" --shadow "$live" \
+    --jobs 3 --cases line main side pair pass
+done
+python3 -B tools/eval-loop/worker_walk.py "$candidate" "$raider" \
+  "$trial/contact" --arena-dir "$arena" --shadow "$live" --limit 4032 \
+  --jobs 2 --cases contact mineral-walk-contact
+```
+
+Check workers killed, workers still mining, minerals collected, and charged
+events. A defensive clear requires removal of the whole wave with income
+still active. These drills end on a clock. Repeat both arms on marginal
+defenses and retain wipes. One accepted Gather may take several observations
+to become active. In the contact reconstruction of 5238463, check movement
+to the scheduled patch and the following attack. The two Drones may die before
+their scheduled walk in the original arrival variant. Record those as zero
+exposure. Only compare walking if it was observed.
+
 ## Does the army keep clearing a map after a building lifts?
 
 Use frozen matchplay binaries and one raider built with support for
@@ -2171,8 +2201,11 @@ on the candidate's observations so the first changed order is visible.
 for arm in live candidate; do
   extra=()
   if [ "$arm" = candidate ]; then extra+=(--shadow "$live"); fi
-  python3 -B tools/eval-loop/cleanup_drill.py "${!arm}" "$raider" "$trial/$arm-cliff" \
-    --arena-dir "$arena" --limit 6048 --jobs 3 "${extra[@]}"
+  for race in Protoss Terran Zerg; do
+    python3 -B tools/eval-loop/cleanup_drill.py "${!arm}" "$raider" "$trial/$arm-$race-cliff" \
+      --arena-dir "$arena" --race "$race" --limit 16128 --jobs 3 "${extra[@]}" \
+      --cases unreachable reachable absent
+  done
   for front in spine battery cannon; do
     python3 -B tools/eval-loop/regroup_drill.py "${!arm}" "$raider" "$trial/$arm-$front" \
       --front "$front" --arena-dir "$arena" --limit 9856 --jobs 3 "${extra[@]}"
@@ -2187,7 +2220,9 @@ investigation. Keep it and use a fresh directory for any rerun.
 The cliff drill adapts game 5239143. A stationary Zerg base and a
 Depot give the army ground targets while an Orbital starts over a
 cliff, above reachable ground, or absent. Check the first sighting,
-orders and actual building deaths separately. The Orbital can move
+orders and actual building deaths separately. Distinguish a credited kill
+from a self-removal. Check that no fighter is bought in the absent case.
+The Orbital can move
 after the reveal. The pocket variant places a Marine near a cliff
 instead of the approach. Compare repeated orders and proposals
 omitted for the effective action budget against time to victory.
