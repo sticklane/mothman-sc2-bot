@@ -91,6 +91,29 @@ decisions. Historical Racket experiments are outside the active queue.
    control its win. The pro tracker samples cannot establish a stall
    this short. Use the tagged SC2 observations for motion.
 
+   **Dec 26, expansion choices.** See `passage-2217/context.md`, the
+   [opening choices view](WALL-DRILLS.md#review-replays) and
+   `passage-2217/ledger.md`. All 142 recent external Zerg sides opened
+   Pool first. None had a strict sequence and placement match. Of 65
+   standard sides, 50 started Pool, Extractor, Hatchery. Compare each
+   choice before requiring the whole sequence to agree.
+
+   Keep Pool first. On the same six maps the deployed Zerg build won
+   six by ten minutes. Hatchery first followed by Pool or by Extractor
+   and Pool each won five. Both missed the Acropolis win despite more
+   workers. The control killed 45 Probes by seven minutes and each
+   alternative killed one. Early expansion improved defense in one
+   matched 12 Pool group and hurt it in another. Close both versions.
+   Allowing expansion during Pool construction with a reserve for one
+   army order spent a larva on the replacement Drone. Adding the Queen
+   cost restored eight early Lings but lost worker damage in ZvT.
+
+   Next check the fourth Protoss start after Pylon, Gateway, Assimilator.
+   Against Terran the standard profiles chose no Cybernetics Core in
+   31 starts. Pros chose it in 172 of 257 sides. Trace the gas receipt,
+   projected supply and eligibility for the Core before changing which
+   purchase wins. Keep PvZ expansion and PvP second gas separate.
+
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent
    external sides fall inside the upload windows through the roster check.
