@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       native_action:
-        description: "Rust refresh-<revision> or restore-<revision> uses 12 hex digits. Also accepts register-rush, deploy-v1, rollback-v1 or a single v1 ID."
+        description: "Use refresh-<revision> or restore-<revision> with 12 hex digits. Insert selected Rust profiles before the hash for a partial release, e.g. refresh-pr-xr-<revision>. Also accepts register-rush, deploy-v1, rollback-v1 or a single v1 ID."
         required: false
         default: ""
       bots:

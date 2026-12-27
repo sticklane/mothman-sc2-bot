@@ -191,11 +191,19 @@ def stage(source, ratings, before, after, results, destination):
 def select(folder, action, *, smoke=False):
     plan = json.loads((folder / "plan.json").read_bytes())
     source = plan["source"]
-    if not re.fullmatch("[0-9a-f]{40}", source) or action not in {
-        "refresh-" + source[:12],
-        "restore-" + source[:12],
-    }:
+    # Unselected accounts must still match the previous release. Both
+    # complete sets of archives and all profile evidence remain mandatory.
+    request = re.fullmatch(r"(refresh|restore)-((?:[a-z]+-)*)([0-9a-f]{12})", action)
+    if (
+        not re.fullmatch("[0-9a-f]{40}", source)
+        or not request
+        or request[3] != source[:12]
+    ):
         raise ValueError("Expected the staged Rust release revision")
+    profiles = request[2].split("-")[:-1]
+    selected = ["Mothman-" + key.upper() for key in profiles] or list(RUST)
+    if len(set(selected)) != len(selected) or not set(selected) <= RUST.keys():
+        raise ValueError("Expected distinct Rust profiles")
     previous, candidate = plan["previous"], plan["candidate"]
     for group in (previous, candidate):
         if group.keys() != SLOTS.keys() or any(
@@ -225,11 +233,13 @@ def select(folder, action, *, smoke=False):
             raise ValueError(f"Refresh changed the profile of {name}")
     if len(binaries) != 1:
         raise ValueError("Expected one shared candidate executable")
-    rollback = action.startswith("restore-")
+    rollback = request[1] == "restore"
     paths = {
-        n: folder / ("previous" if rollback else "candidate") / f"{n}.zip" for n in RUST
+        n: folder / ("previous" if rollback else "candidate") / f"{n}.zip"
+        for n in selected
     }
-    old, new = ({n: group[n]["md5"] for n in SLOTS} for group in (previous, candidate))
+    old = {n: previous[n]["md5"] for n in SLOTS}
+    new = old | {n: candidate[n]["md5"] for n in selected}
     return (new, old, paths) if rollback else (old, new, paths)
 
 
@@ -337,7 +347,7 @@ def publish(folder, action, get, upload):
 
 
 def sync(folder, action, ratings, state):
-    old, new, _ = select(folder, action)
+    old, new, paths = select(folder, action)
     observed = snapshot(ratings)
     if any(observed[n]["md5"] != new[n] for n in SLOTS):
         raise ValueError("Readback does not match the requested release")
@@ -353,9 +363,9 @@ def sync(folder, action, ratings, state):
             {n: hashes[n] for n in ROSTER} for hashes in (old, new)
         ]:
             raise ValueError("Unexpected reference state")
-        for n in CONTROLS:
+        for n in ROSTER.keys() - paths.keys():
             if observed[n]["updated"] != current["uploads"][n]:
-                raise ValueError(f"Reuploaded Racket control {n}")
+                raise ValueError(f"Reuploaded control {n}")
         for n in ROSTER:
             current["md5"][n] = new[n]
             current["uploads"][n] = observed[n]["updated"]

@@ -173,6 +173,44 @@ class RefreshTest(unittest.TestCase):
         for name, bot in self.bots.items():
             self.assertEqual(bot["bot_zip_md5hash"], self.plan["previous"][name]["md5"])
 
+    def test_rush_release_resumes_and_restores_without_touching_standard_bots(self):
+        names = ("Mothman-PR", "Mothman-XR")
+        ids = [refresh.RUST[name] for name in names]
+        trial = self.action.replace("refresh-", "refresh-pr-xr-")
+        undo = trial.replace("refresh-", "restore-")
+        with patch.object(refresh, "check_openings", side_effect=ValueError("missing")):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.publish(trial)
+            self.assertFalse(self.calls)
+        self.publish(trial)
+        self.publish(trial)
+        self.assertCountEqual(self.calls, ids)
+        for name, bot in self.bots.items():
+            if name not in names:
+                self.assertEqual(bot["bot_zip_updated"], "initial")
+        self.publish(undo)
+        self.assertCountEqual(self.calls, ids * 2)
+        for name, bot in self.bots.items():
+            self.assertEqual(bot["bot_zip_md5hash"], self.plan["previous"][name]["md5"])
+
+    def test_rush_release_rejects_changed_standard_packages_and_bad_scopes(self):
+        trial = self.action.replace("refresh-", "refresh-pr-xr-")
+        for bad in (
+            trial[:-1],
+            trial + "0",
+            trial.replace("pr-", "xr-"),
+            trial.replace("pr-", "pc-"),
+            trial.replace("pr-", "p2-"),
+        ):
+            with self.assertRaises(ValueError):
+                self.publish(bad)
+        self.bots["Mothman-P"]["bot_zip_md5hash"] = self.plan["candidate"]["Mothman-P"][
+            "md5"
+        ]
+        with self.assertRaisesRegex(ValueError, "Unknown live version"):
+            self.publish(trial)
+        self.assertFalse(self.calls)
+
     def test_preflight_refuses_unknown_versions_and_inactive_rush(self):
         self.inactive.add(1605)
         with self.assertRaises(ValueError):

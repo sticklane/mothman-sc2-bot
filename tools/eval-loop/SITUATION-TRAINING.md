@@ -135,6 +135,15 @@ profiles before upload. This verifies coverage. Review changed outcomes
 and tactical drills before deciding to publish. Restoring the prior
 packages remains possible without the new comparison.
 
+For a partial release list the Rust profiles before the first 12 digits
+of the source hash. For example, `refresh-pr-xr-<revision>` selects only
+Protoss rush and Random rush. Use `restore-pr-xr-<revision>` to undo it.
+The other accounts must match the previous release. Keep the full
+eight-profile evidence and smoke the proposed mixed lineup. Verify all
+16 account hashes and the unchanged timestamps on controls. Use the
+actual mixed roster as the next baseline. The full candidate directory
+also contains experimental packages that remain offline.
+
 ### Replay a rush with a moving defender
 
 Use the Random rush Terran draw against Protoss on Magannatha to test
