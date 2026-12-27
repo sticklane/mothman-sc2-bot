@@ -6,12 +6,15 @@ from unittest.mock import patch
 
 from evacuation_drill import NORTH, SOUTH, line, scenario
 from line_pressure import (
+    GROUND_RAIDS,
     HOME,
     MARINE_POSTS,
     MOBILE,
     RECLAIM_CASES,
     RESCUE_CASES,
     check_rescue,
+    ground_raiders,
+    ground_response,
     hall_recovery,
     mobile_response,
     raid_groups,
@@ -28,6 +31,132 @@ from line_pressure import scenario as pressure
 
 
 class EvacuationTests(unittest.TestCase):
+    def test_ground_raid_controls_keep_mining_and_routes_fixed(self):
+        north, south, both, bane, mixed = (
+            pressure(key)
+            for key in (
+                "roach-north",
+                "roach-south",
+                "roach-both",
+                "bane-north",
+                "bane-roach",
+            )
+        )
+
+        def allies(spec):
+            return [wave for wave in spec["front"] if wave["ally"]]
+
+        def attackers(spec):
+            return [wave for wave in spec["front"] if not wave["ally"]]
+
+        for key in GROUND_RAIDS:
+            small = pressure(key.removesuffix("-24"))
+            self.assertEqual(allies(small), allies(north))
+            expected = small["front"].copy()
+            if key.endswith("-24"):
+                index = len(allies(north)) - 1
+                expected[index] = {**expected[index], "count": 24}
+            self.assertEqual(pressure(key), {**small, "front": expected})
+        x, y = MARINE_POSTS["north"]
+        self.assertEqual(
+            allies(north)[-1],
+            {
+                "tick": 80,
+                "ally": True,
+                "kind": 48,
+                "count": 13,
+                "dx": x - HOME[0],
+                "dy": y - HOME[1],
+            },
+        )
+        self.assertEqual(
+            [wave["count"] for wave in allies(north) if wave["kind"] == 45], [16, 16]
+        )
+        self.assertEqual(attackers(both), attackers(north) + attackers(south))
+        self.assertEqual(attackers(bane) + attackers(south), attackers(mixed))
+        self.assertEqual(
+            attackers(mixed),
+            [{**attackers(north)[0], "kind": 9, "count": 6}, *attackers(south)],
+        )
+        self.assertEqual(
+            [(wave["tick"], wave["kind"], wave["count"]) for wave in attackers(both)],
+            [(300, 110, 3), (300, 110, 3)],
+        )
+        for spec in (north, south, both, bane, mixed):
+            self.assertEqual(spec["natural"], [57, 53])
+            self.assertEqual(spec["advance_points"], [[64, 33]])
+
+    def test_ground_raids_are_opt_in_at_existing_limits(self):
+        with patch("line_pressure.run_cases") as run:
+            pressure_main([])
+            self.assertTrue(
+                GROUND_RAIDS.keys().isdisjoint(run.call_args.kwargs["argv"])
+            )
+            pressure_main(["--cases", "roach-both", "--limit", "1408"])
+            self.assertEqual(
+                run.call_args.kwargs["argv"],
+                ["--cases", "roach-both", "--limit", "1408"],
+            )
+            self.assertTrue(GROUND_RAIDS.keys() <= set(run.call_args.kwargs["cases"]))
+
+    def test_ground_raid_records_prepositioned_reserve_and_each_front(self):
+        samples = [{"units": [], "commands": [], "tick": t} for t in range(0, 313, 4)]
+        north_hall = [41, False, 18, *NORTH, 1500, 0, None]
+        south_hall = [42, False, 18, *SOUTH, 1500, 0, None]
+        squad = [
+            [t, False, 48, *MARINE_POSTS["north"], 45, 0, None] for t in range(1, 14)
+        ]
+        sent = [1, False, 48, *SOUTH, 45, 0, None]
+        north_roach = [51, True, 110, 70, 56, 145, 0, None]
+        south_roach = [54, True, 110, 75, 29, 145, 0, None]
+        for sample in samples[20:]:
+            sample["units"] = [north_hall, south_hall]
+        samples[20]["units"] += [[99, False, 48, *SOUTH, 45, 0, None]]
+        for sample in samples[21:]:
+            sample["units"] += squad
+        samples[25]["commands"] = [
+            {"code": 1, "ability": 16, "point": SOUTH, "tags": [1]}
+        ]
+        for sample in samples[50:]:
+            sample["units"][2] = sent
+        samples[76]["units"] += [[t, *south_roach[1:]] for t in (54, 55, 56)]
+        samples[77]["units"] += [
+            north_roach,
+            [52, *north_roach[1:]],
+            [53, *north_roach[1:]],
+            south_roach,
+        ]
+        orders = [[304, tag, (57, 53)] for tag in range(51, 54)] + [
+            [304, tag, (64, 33)] for tag in range(54, 57)
+        ]
+
+        result = ground_response(samples, "roach-both", orders)
+        self.assertEqual(result["north"]["reserve_at_raid_spawn"], 12)
+        self.assertEqual(result["north"]["first_visible_raider"], 308)
+        self.assertEqual(result["north"]["first_raider_presence"], 308)
+        self.assertEqual(result["south"]["reserve_at_raid_spawn"], 1)
+        self.assertEqual(result["south"]["first_reserve_order"], 100)
+        self.assertEqual(result["south"]["first_reserve_presence"], 200)
+        self.assertEqual(result["south"]["first_raider_presence"], 304)
+        self.assertEqual(result["south"]["scripted_raiders"], 3)
+
+        orders[0][2], orders[3][2] = orders[3][2], orders[0][2]
+        with self.assertRaisesRegex(ValueError, "disagrees with initial sighting"):
+            ground_raiders(samples, "roach-both", orders)
+        orders[0][2], orders[3][2] = orders[3][2], orders[0][2]
+        with self.assertRaisesRegex(ValueError, "missing ground raid destinations"):
+            ground_raiders(samples, "roach-both", orders[:-1])
+        north_roach[3:5] = [47, 54]
+        with self.assertRaisesRegex(ValueError, "did not appear near the north line"):
+            ground_response(samples, "roach-both", orders)
+        north_roach[3:5] = [70, 56]
+        north_roach[2] = 9
+        with self.assertRaisesRegex(ValueError, "disagrees with initial sighting"):
+            ground_raiders(samples, "roach-both", orders)
+        samples[21]["units"][2] = sent
+        with self.assertRaisesRegex(ValueError, "displaced ground reserve"):
+            ground_response(samples, "roach-both", orders)
+
     def test_terran_raids_keep_the_mining_setup_fixed(self):
         def lineup(key, ally):
             return [w for w in pressure(key)["front"] if w["ally"] == ally]
@@ -332,6 +461,14 @@ class EvacuationTests(unittest.TestCase):
         self.assertFalse(
             hall_recovery(samples, SOUTH, host, game)["operating_at_cutoff"]
         )
+        host["checkpoints"] = []
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous cutoff"):
+            hall_recovery(samples, SOUTH, host, game)
+        row = hall_recovery(samples, SOUTH, host, game, allow_missing_checkpoint=True)
+        self.assertEqual(row["state_at_cutoff"], "grounded")
+        self.assertIsNone(row["assigned_at_cutoff"])
+        self.assertIsNone(row["operating_at_cutoff"])
+        host["checkpoints"] = [checkpoint]
 
         samples[-1]["units"] = [flying]
         checkpoint["bases"] = []
@@ -402,7 +539,7 @@ class EvacuationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "displaced mobile reserve"):
             mobile_response(samples, "mobile-north", [])
 
-    def test_only_mobile_reviews_accept_and_report_early_endpoints(self):
+    def test_mobile_and_ground_reviews_accept_and_report_early_endpoints(self):
         host = {
             "player_id": 1,
             "score": {"collected_minerals": 0},
@@ -425,6 +562,8 @@ class EvacuationTests(unittest.TestCase):
             ) as checked,
             patch("line_pressure.line"),
             patch("line_pressure.mobile_response"),
+            patch("line_pressure.ground_response"),
+            patch("line_pressure.hall_recovery"),
         ):
             row = review(Path("mobile-both-24.json"), 2016, {})
             self.assertEqual(row["completed_halls_lost"], 1)
@@ -433,6 +572,10 @@ class EvacuationTests(unittest.TestCase):
             self.assertEqual(
                 (row["result"], row["end_tick"], row["limit"]), ("Victory", 1672, 2016)
             )
+            ground = review(Path("roach-both.json"), 2016, {})
+            self.assertEqual(ground["end_tick"], 1672)
+            self.assertTrue(checked.call_args.kwargs["allow_terminal"])
+            self.assertEqual(set(ground["hall_recovery"]), {"north", "south"})
             legacy = review(Path("both.json"), 2016, {})
             self.assertFalse(checked.call_args.kwargs["allow_terminal"])
             self.assertNotIn("end_tick", legacy)

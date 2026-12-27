@@ -48,6 +48,11 @@ pub(super) fn kite(
     }
     let wounded = unit.health + unit.shield < unit.health_max + unit.shield_max;
     let start = xy(unit);
+    let busy = |target: &Unit| {
+        unit.orders
+            .first()
+            .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag)
+    };
     let target = enemies
         .iter()
         .copied()
@@ -56,18 +61,22 @@ pub(super) fn kite(
                 && e.health > 0.
                 && !crate::perception::worker(e)
                 && in_reach(unit, kind, e)
-                && data
-                    .units
-                    .get(&e.kind)
-                    .is_some_and(|foe| ground_range(e, foe) > 0. && !foe.structure)
+                && data.units.get(&e.kind).is_some_and(|foe| {
+                    !foe.structure
+                        && (ground_range(e, foe) > 0.
+                            || (kind.ground_range > splash::BLAST
+                                && !busy(e)
+                                && contact_threat(frame.world, e)))
+                })
         })
         .min_by(|a, b| by_distance(start, a, b))?;
     let foe = &data.units[&target.kind];
-    let busy = unit
-        .orders
-        .first()
-        .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != target.tag);
     let range = weapon_range(kind, target);
+    // A contact explosive has no ordinary weapon range in the catalog.
+    // Open space during reload without changing a ready unit's shot.
+    if contact_threat(frame.world, target) && !busy(target) && range > splash::BLAST {
+        return contact::reload_step(unit, kind, target, map, hazards);
+    }
     let incoming = ground_range(target, foe);
     let keeps_pace = !target.flying && kind.movement_speed >= foe.movement_speed;
     let exposed = in_reach(target, foe, unit);
@@ -96,7 +105,7 @@ pub(super) fn kite(
         keeps_pace,
         covered,
         losing_alone,
-        busy,
+        busy(target),
         unit.cooldown > READY_COOLDOWN,
     ) {
         return None;

@@ -329,6 +329,78 @@ impl Operations {
             })
     }
 
+    // Outside weapon range the ordinary fire controller waits. Move
+    // posted guards out to meet the blast before it reaches the miners.
+    // Stop the march at the edge of the base if the attackers turn away.
+    fn screen_miners(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        enemies: &[&Unit],
+        force: &mut Vec<&Unit>,
+        external: &mut Vec<Candidate>,
+    ) {
+        let threats: Vec<_> = enemies
+            .iter()
+            .copied()
+            .filter(|e| mothman::defense::contact_threat(world, e))
+            .collect();
+        if threats.is_empty() {
+            return;
+        }
+        let mut sites: Vec<_> = super::watch::working_bases(world).collect();
+        sites.sort_by_key(|b| b.tag);
+        for &base in &sites {
+            let gap = |e: &Unit| distance(xy(base), xy(e));
+            let Some(enemy) = threats
+                .iter()
+                .copied()
+                .filter(|e| gap(e) <= super::HOME_RADIUS)
+                .min_by(|a, b| gap(a).total_cmp(&gap(b)).then(a.tag.cmp(&b.tag)))
+            else {
+                continue;
+            };
+            if gap(enemy) <= base.radius {
+                continue;
+            }
+            let t = ((base.radius + ARRIVAL_RADIUS) / gap(enemy)).min(1.);
+            let post = (
+                base.x + t * (enemy.x - base.x),
+                base.y + t * (enemy.y - base.y),
+            );
+            let Some(goal) = approach(map, post, true) else {
+                continue;
+            };
+            let mut tags = vec![];
+            force.retain(|u| {
+                let k = &data.units[&u.kind];
+                if self.guards.contains(&u.tag)
+                    && gap(u) <= super::HOME_RADIUS
+                    // Overlapping perimeters still have separate guards.
+                    && !sites.iter().any(|other| {
+                        (distance(xy(u), xy(other)), other.tag) < (gap(u), base.tag)
+                    })
+                    && stage_guard(
+                        u.orders.is_empty(),
+                        in_local_combat(u, data, enemies),
+                        k.ground_range >= ARRIVAL_RADIUS && k.movement_speed > 0. && !u.lifted(),
+                        distance(xy(u), goal) <= u.radius,
+                    )
+                    && world.allies.values().any(|worker| {
+                        gap(worker) <= super::HOME_RADIUS
+                            && mothman::defense::shares_blast(u, worker)
+                    })
+                {
+                    tags.push(u.tag);
+                    return false;
+                }
+                true
+            });
+            attack_route(external, goal, tags);
+        }
+    }
+
     pub(super) fn stage_guards(
         &mut self,
         world: &World,
@@ -359,6 +431,9 @@ impl Operations {
             .filter(|a| self.guards.contains(&a.tag))
             .map(|a| data.units[&a.kind].food_required)
             .sum::<f32>();
+        if self.protect_growth && !self.guards.is_empty() {
+            self.screen_miners(world, data, map, enemies, force, external);
+        }
         // Reinforce a full reserve before a vacancy opens. Leave a lone
         // replacement without cover on the ordinary assignment path.
         if self.escort_battery

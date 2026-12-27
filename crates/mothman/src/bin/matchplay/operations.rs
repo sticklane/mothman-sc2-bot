@@ -1753,6 +1753,56 @@ mod tests {
     }
 
     #[test]
+    fn only_free_posted_guards_meet_a_visible_charge_at_a_working_base() {
+        let (mut world, mut data, map) = fixture();
+        data.units.get_mut(&48).unwrap().movement_speed = 3.;
+        let mut base = unit(9, 18, 8., 7.);
+        base.radius = 2.;
+        base.assigned_harvesters = 12;
+        world.allies.insert(9, base);
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 16,
+            point: Some((4., 4.)),
+            ..Default::default()
+        });
+        // One guard already has a shot. The last unit is a reinforcement
+        // that has yet to be posted.
+        world.allies.insert(4, unit(4, 48, 12., 7.));
+        let screen = |w: &World, enemy: &Unit| {
+            let mut ops = Operations {
+                home: Some((1., 1.)),
+                protect_growth: true,
+                guards: [2, 3, 4].into(),
+                ..Default::default()
+            };
+            let mut force = (2..=5).map(|tag| &w.allies[&tag]).collect();
+            let mut out = vec![];
+            ops.stage_guards(w, &data, &map, &mut force, &[enemy], &mut out);
+            assert!(ops.guards.contains(&2));
+            out.into_iter()
+                .filter(|c| c.target == Target::Point { x: 14., y: 7. })
+                .flat_map(|c| c.tags)
+                .collect::<Vec<_>>()
+        };
+        let mut bane = unit(100, 9, 15., 7.);
+        assert!(screen(&world, &bane).is_empty());
+        world.allies.insert(11, unit(11, 45, 2., 3.));
+        assert_eq!(screen(&world, &bane), [2]);
+        // Tag 2 is inside both perimeters. Its own mineral line
+        // must not lose cover to the earlier hall in tag order.
+        let mut adjacent = unit(10, 18, 2., 2.);
+        adjacent.assigned_harvesters = 10;
+        world.allies.insert(10, adjacent);
+        assert!(screen(&world, &bane).is_empty());
+        world.allies.remove(&10);
+        bane.hallucination = true;
+        assert!(screen(&world, &bane).is_empty());
+        bane.hallucination = false;
+        world.allies.get_mut(&9).unwrap().assigned_harvesters = 0;
+        assert!(screen(&world, &bane).is_empty());
+    }
+
+    #[test]
     fn an_idle_guard_stays_at_a_working_line_until_outnumbered() {
         let (mut world, mut data, map) = fixture();
         data.units.get_mut(&48).unwrap().movement_speed = 3.;

@@ -76,6 +76,15 @@ decisions. Historical Racket experiments are outside the active queue.
    worker dispersion against a drop and a simultaneous ground attack.
    Treat the short warning separately from the longer caster warning.
 
+   **Dec 27, guarding miners.** Keep the local intercept and reload
+   movement in source. Leave the overnight ladder builds fixed. In 18
+   [ground raids](RUST-ENTRY.md#can-guards-protect-miners-while-the-other-base-is-fighting)
+   SCV deaths fell from 45 to 17 and Marine deaths from 138 to 109.
+   The four reversed starts already saved every worker and lost four
+   more Marines. Charged actions rose from 122 to 148 per minute.
+   Next, compare loaded drops with flybys and check safe transfers
+   when miners crowd the last patch. See `posts-0459/report.md`.
+
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five
    Zealots against four for live PR. The full and light garrison controls

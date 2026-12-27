@@ -21,6 +21,7 @@ mod approach;
 pub(crate) mod blink;
 mod bonus_fire;
 mod contact;
+pub use contact::{shares_blast, visible as contact_threat};
 mod split_fire;
 mod stim;
 use crate::arbitration::Intent;

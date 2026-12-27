@@ -60,6 +60,22 @@ RECLAIM_CASES = {
     for variant in ("free", "busy")
 }
 RECLAIM_APPROACHES = {"north": (47, 54), "south": (75, 29)}
+# Torches 5239785, loop 17540. One working line had 13 Marines and
+# the other had none. Recreate that initial imbalance on Persephone
+# with time for the bot to move defenders before either ground raid.
+GROUND_RESERVE_TICK = 80
+GROUND_FRONTS = {"north": ((57, 53), NORTH), "south": ((64, 33), SOUTH)}
+# Approach north from the east plateau. The western approach paths
+# around the cliff and through the south line on the way north.
+GROUND_APPROACHES = {"north": (70, 56), "south": (75, 29)}
+GROUND_RAIDS = {
+    "roach-north": {"north": (110, 3)},
+    "roach-south": {"south": (110, 3)},
+    "roach-both": {"north": (110, 3), "south": (110, 3)},
+    "bane-north": {"north": (9, 6)},
+    "bane-roach": {"north": (9, 6), "south": (110, 3)},
+}
+GROUND_RAIDS.update({f"{key}-24": raids for key, raids in GROUND_RAIDS.items()})
 LIMITED_CASES = RESCUE_CASES | RECLAIM_CASES
 LIMITS = (896, 1408, 2016, RESCUE_LIMIT)
 CASES = {
@@ -81,11 +97,19 @@ CASES = {
     "both": [front[0] for front in AIR_FRONTS.values()],
     **{key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *LIMITED_CASES)},
     **{key: [AIR_FRONTS[site][0] for site in sites] for key, sites in MOBILE.items()},
+    **{
+        key: [(*wave, *GROUND_APPROACHES[site]) for site, wave in raids.items()]
+        for key, raids in GROUND_RAIDS.items()
+    },
 }
 
 
 def reserve_scale(key):
     return 2 if key == "mobile-both-24" else 1
+
+
+def ground_marine_count(key):
+    return 24 if key.endswith("-24") else 13
 
 
 def scenario(key):
@@ -114,6 +138,14 @@ def scenario(key):
     if sites:
         for kind, count, x, y in RESERVE:
             add(RESERVE_TICK, True, kind, count * reserve_scale(key), x, y)
+    if key in GROUND_RAIDS:
+        add(
+            GROUND_RESERVE_TICK,
+            True,
+            48,
+            ground_marine_count(key),
+            *MARINE_POSTS["north"],
+        )
     for wave in CASES[key]:
         add(RAID_TICK, False, *wave)
     raid = LIMITED_CASES.get(key, key)
@@ -150,6 +182,9 @@ def scenario(key):
         spec["natural"] = AIR_FRONTS[sites[0]][1]
         if len(sites) > 1:
             spec["advance_points"] = [AIR_FRONTS[site][1] for site in sites[1:]]
+    if key in GROUND_RAIDS:
+        spec["natural"] = list(GROUND_FRONTS["north"][0])
+        spec["advance_points"] = [list(GROUND_FRONTS["south"][0])]
     if (raid in REAPER_RAIDS and REAPER_RAIDS[raid][0] == "south") or (
         key in RECLAIM_CASES and key.endswith("-busy")
     ):
@@ -217,6 +252,97 @@ def mobile_response(samples, key, orders):
         )
         for site, tags in groups.items()
     }
+
+
+def ground_raiders(samples, key, orders):
+    raids = GROUND_RAIDS[key]
+    destinations = {point: site for site, (point, _) in GROUND_FRONTS.items()}
+    first_seen = {}
+    for sample in samples[RAID_TICK // 4 :]:
+        for u in sample["units"]:
+            if u[1] and u[2] in (9, 110):
+                first_seen.setdefault(u[0], (sample["tick"], u[2], u[3:5]))
+
+    groups = {site: set() for site in GROUND_FRONTS}
+    seen = set()
+    for tick, tag, point in orders:
+        point = tuple(point)
+        site = destinations.get(point)
+        if tick != RAID_TICK + 4 or tag <= 0 or tag in seen or site not in raids:
+            raise ValueError("unexpected ground raid destination")
+        if tag in first_seen:
+            visible_tick, kind, xy = first_seen[tag]
+            if (
+                visible_tick < tick
+                or kind != raids[site][0]
+                or (
+                    visible_tick == tick
+                    and point != min(destinations, key=lambda p: dist(xy, p))
+                )
+            ):
+                raise ValueError(
+                    "ground raid destination disagrees with initial sighting"
+                )
+        seen.add(tag)
+        groups[site].add(tag)
+    if not first_seen.keys() <= seen or any(
+        len(groups[site]) != count for site, (_, count) in raids.items()
+    ):
+        raise ValueError("missing ground raid destinations")
+    # A command aimed at north can path through the south line. Check
+    # every original attacker, including stragglers hidden by the cliff.
+    for site, tags in groups.items():
+        center = GROUND_FRONTS[site][1]
+        for tag in tags:
+            sighting = first_seen.get(tag)
+            if (
+                sighting is None
+                or sighting[0] > RAID_TICK + 12
+                or dist(sighting[2], center) >= 12
+            ):
+                raise ValueError(
+                    f"ground raid did not appear near the {site} line at spawn"
+                )
+    return groups
+
+
+def ground_response(samples, key, orders):
+    reserve = GROUND_RESERVE_TICK // 4
+    before = {u[0] for u in samples[reserve]["units"]}
+    initial = {
+        u[0]: u
+        for u in samples[reserve + 1]["units"]
+        if not u[1] and u[2] == 48 and u[0] not in before and u[5] > 0
+    }
+    if len(initial) != ground_marine_count(key) or any(
+        dist(u[3:5], MARINE_POSTS["north"]) > 4 for u in initial.values()
+    ):
+        raise ValueError("missing or displaced ground reserve Marines")
+    actors = set(initial)
+    groups = ground_raiders(samples, key, orders)
+    pre_raid = samples[RAID_TICK // 4]
+    response = {}
+    for site, (_, center) in GROUND_FRONTS.items():
+        raiders = groups[site]
+        first_visible = next(
+            (
+                sample["tick"]
+                for sample in samples[RAID_TICK // 4 + 1 :]
+                if any(u[1] and u[0] in raiders for u in sample["units"])
+            ),
+            None,
+        )
+        local = response_at_hall(samples[reserve + 1 :], center, actors, raiders)
+        response[site] = {
+            "scripted_raiders": len(raiders),
+            "first_visible_raider": first_visible,
+            "reserve_at_raid_spawn": sum(
+                u[0] in actors and u[5] > 0 and dist(u[3:5], center) < 10
+                for u in pre_raid["units"]
+            ),
+            **local,
+        }
+    return response
 
 
 def response_at_hall(samples, center, actors, raiders):
@@ -471,7 +597,7 @@ def reclaim_response(samples, key, orders):
     }
 
 
-def hall_recovery(samples, center, host, game):
+def hall_recovery(samples, center, host, game, *, allow_missing_checkpoint=False):
     # The initial debug spawn is observed four loops after its request.
     initial = samples[3]
     halls = [
@@ -554,23 +680,30 @@ def hall_recovery(samples, center, host, game):
             "tracker death disagrees with original Command Center observations"
         )
     checkpoints = [c for c in host["checkpoints"] if c["tick"] == cutoff]
-    if len(checkpoints) != 1:
+    if not checkpoints and allow_missing_checkpoint:
+        assigned = None
+    elif len(checkpoints) != 1:
         raise ValueError("missing or ambiguous cutoff mining checkpoint")
-    assignment = [b["assigned"] for b in checkpoints[0]["bases"] if b["base"] == tag]
-    if len(assignment) != (state == "grounded") or any(
-        type(n) is not int or n < 0 for n in assignment
-    ):
-        raise ValueError(
-            "cutoff mining checkpoint disagrees with original Command Center"
-        )
-    assigned = sum(assignment)
+    else:
+        assignment = [
+            b["assigned"] for b in checkpoints[0]["bases"] if b["base"] == tag
+        ]
+        if len(assignment) != (state == "grounded") or any(
+            type(n) is not int or n < 0 for n in assignment
+        ):
+            raise ValueError(
+                "cutoff mining checkpoint disagrees with original Command Center"
+            )
+        assigned = sum(assignment)
     return {
         "tag": tag,
         "flights": flights,
         "death": death,
         "state_at_cutoff": state,
         "assigned_at_cutoff": assigned,
-        "operating_at_cutoff": state == "grounded" and assigned > 0,
+        "operating_at_cutoff": (
+            None if assigned is None else state == "grounded" and assigned > 0
+        ),
     }
 
 
@@ -580,6 +713,7 @@ def review(path, limit, hashes):
         raise ValueError(f"rescue cases require --limit {RESCUE_LIMIT}")
     raid = LIMITED_CASES.get(key, key)
     mobile = key in MOBILE
+    ground = key in GROUND_RAIDS
     h, game, samples, evidence = checked_front(
         path,
         limit,
@@ -588,7 +722,7 @@ def review(path, limit, hashes):
         arena=MAP,
         seed=SEED,
         race="Terran",
-        allow_terminal=mobile,
+        allow_terminal=mobile or ground,
     )
     result = {
         "case": path.stem,
@@ -603,12 +737,27 @@ def review(path, limit, hashes):
         "first_change": (h.get("shadow", {}).get("first_difference") or {}).get("tick"),
     }
 
-    if mobile:
+    if mobile or ground:
         result["end_tick"] = h["end_tick"]
         result["result"] = h["result"]
+    if mobile:
         result["mobile_response"] = mobile_response(
             samples, path.stem, evidence.get("advance_targets", [])
         )
+    if ground:
+        result["ground_response"] = ground_response(
+            samples, key, evidence.get("advance_targets", [])
+        )
+        result["hall_recovery"] = {
+            site: hall_recovery(
+                samples,
+                center,
+                h,
+                game,
+                allow_missing_checkpoint=h["result"] != "Limit",
+            )
+            for site, (_, center) in GROUND_FRONTS.items()
+        }
     if raid in REAPER_RAIDS:
         site = REAPER_RAIDS[raid][0]
         if key in RESCUE_CASES:
@@ -631,7 +780,16 @@ def main(argv=None):
     selector.add_argument("--limit", type=int, default=LIMITS[0])
     args, _ = selector.parse_known_args(argv)
     if args.cases is None:
-        argv.extend(["--cases", *(key for key in CASES if key not in LIMITED_CASES)])
+        argv.extend(
+            [
+                "--cases",
+                *(
+                    key
+                    for key in CASES
+                    if key not in LIMITED_CASES and key not in GROUND_RAIDS
+                ),
+            ]
+        )
     elif any(key in LIMITED_CASES for key in args.cases) and args.limit != RESCUE_LIMIT:
         selector.error(f"rescue cases require --limit {RESCUE_LIMIT}")
     run_cases(

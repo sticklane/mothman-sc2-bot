@@ -120,10 +120,19 @@ pub(super) fn reload_step(
     })
 }
 
-fn visible(world: &World, u: &Unit) -> bool {
+/// A hit at the guard's position could also catch a nearby miner.
+pub fn shares_blast(guard: &Unit, miner: &Unit) -> bool {
+    crate::perception::worker(miner)
+        && !miner.flying
+        && !miner.lifted()
+        && distance_sq(xy(guard), xy(miner)) <= f64::from(splash::BLAST + miner.radius).powi(2)
+}
+
+pub fn visible(world: &World, u: &Unit) -> bool {
     u.kind == splash::BANELING
         && u.health > 0.
         && !u.flying
+        && !u.lifted()
         && !u.hallucination
         && u.cloak != 1
         && !world.dead_units.contains(&u.tag)
@@ -179,6 +188,54 @@ mod tests {
             &[1, 2],
             Directive::InterceptBanelings,
         )
+    }
+
+    #[test]
+    fn a_nearer_explosive_does_not_mask_the_guards_existing_kite() {
+        let (mut world, data, map) = encounter();
+        let guard = world.allies.get_mut(&1).unwrap();
+        guard.cooldown = 10.;
+        guard.orders.push(Order {
+            ability: ATTACK,
+            target: 5,
+            ..Default::default()
+        });
+        let actions = |w: &World| {
+            Memory::default().plan(&FramePerception::new(w), &data, &map, &[1], Directive::Hold)
+        };
+        let original = actions(&world);
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].order.ability, MOVE);
+        world.enemies.get_mut(&3).unwrap().x = 6.;
+        let mixed = actions(&world);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].order, original[0].order);
+    }
+
+    #[test]
+    fn a_reloading_guard_can_step_away_from_a_weaponless_contact_threat() {
+        let (mut world, data, map) = encounter();
+        world.enemies.retain(|&tag, _| tag == 3);
+        world.enemies.get_mut(&3).unwrap().x = 7.;
+        let actions = |w: &World| {
+            Memory::default().plan(&FramePerception::new(w), &data, &map, &[1], Directive::Hold)
+        };
+        let ready = actions(&world);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].order.ability, ready[0].order.target), (ATTACK, 3));
+        let guard = world.allies.get_mut(&1).unwrap();
+        guard.orders.push(ready[0].order.clone());
+        guard.cooldown = 10.;
+        let step = actions(&world);
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0].order.ability, MOVE);
+        assert!(step[0].order.point.unwrap().0 < 3.);
+        assert_eq!(step[0].intent, Intent::Routine);
+        world.allies.get_mut(&1).unwrap().orders[0].target = 77;
+        assert!(actions(&world).is_empty());
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        world.dead_units.push(3);
+        assert!(actions(&world).is_empty());
     }
 
     #[test]

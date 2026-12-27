@@ -168,6 +168,36 @@ credit includes replacement SCVs. A low death count can mask lost
 bases or abandoned production, so compare the whole trial and repeat
 variable cases.
 
+### Can guards protect miners while the other base is fighting?
+
+Use the same two `line_pressure.py` commands above with a cutoff of
+896 loops and these opt-in cases. Keep the original raider constant.
+
+```bash
+cases=(roach-north roach-south roach-both bane-north bane-roach)
+cases+=("${cases[@]/%/-24}")
+```
+
+The script adds 13 Marines at the north line at loop 80. The suffix
+changes this to 24. They have 220 loops to move before the attack.
+Both lines start with 16 working SCVs. These are later expansion
+defenses with the original base and a refuge also present. The
+Banelings start on the ground. There is no transport or cargo.
+
+Read `ground_response` alongside `hall_recovery`. A valid raid needs
+an accepted destination for each attacker and a sighting near the
+intended line within 12 loops of spawning. Sending attackers around
+the west cliff can route both groups through the southern base.
+Check the original reserve tags at spawn, the first accepted command
+and the first weapon cooldown increase near each group. That increase
+cannot identify the target. A missing final assignment after an early
+game end stays unknown. Compare income and APM at equal cutoffs.
+
+For a new candidate, test the single raid before adding the second
+front. Compare which guards actually leave, including troops shared by
+two perimeters. A faster arrival can still cost more defenders. Keep
+the Roach-only control to catch changes unrelated to explosive contact.
+
 ### Defend against a second Reaper raid
 
 Use the same `line_pressure.py` commands with a cutoff of 2016 and this
