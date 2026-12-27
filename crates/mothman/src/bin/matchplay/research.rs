@@ -8,6 +8,7 @@ use mothman::{
 
 pub const STIM: u32 = Upgrade::STIM;
 pub const CHARGE: u32 = 86;
+pub const BLINK: u32 = 87;
 pub const METABOLIC_BOOST: u32 = 66;
 pub const GLIAL: u32 = 2;
 
@@ -80,6 +81,51 @@ impl Goal {
             })
             .map(|r| PurchasePlan::Research(r, self.upgrade))
     }
+}
+
+/// A quiet two-base force may spend surplus on an upgrade for its existing
+/// Stalkers. Keep enough resources for a replacement, and cover the research
+/// cost in the bank before adding a council solely for Blink.
+pub fn blink_step(
+    goal: Goal,
+    world: &World,
+    data: &UnitData,
+    stalkers: &CombatProduction,
+) -> Option<(Step, Resources)> {
+    // Compare the research gas with the surviving force beyond one replacement.
+    let investment = stalkers
+        .completed_units()
+        .saturating_sub(1)
+        .saturating_mul(stalkers.price().gas);
+    if stalkers.kind() != 74 || investment < goal.upgrade.gas {
+        return None;
+    }
+    let mut halls = world.allies.values().filter(|hall| {
+        hall.kind == OpeningBuilding::Nexus.kind()
+            && hall.health > 0.
+            && hall.progress >= 1.
+            && !world.dead_units.contains(&hall.tag)
+    });
+    halls.nth(1)?;
+    let step = Step::observe(goal, world, data, stalkers)?;
+    let replacement = stalkers.price();
+    let preserve = match &step {
+        Step::Build(_, _) => Resources {
+            minerals: replacement.minerals.saturating_add(goal.upgrade.minerals),
+            gas: replacement.gas.saturating_add(goal.upgrade.gas),
+            ..Resources::default()
+        },
+        _ => replacement,
+    };
+    Some((step, preserve))
+}
+
+pub fn surplus(bank: Resources, preserve: Resources) -> Option<Resources> {
+    Some(Resources {
+        minerals: bank.minerals.checked_sub(preserve.minerals)?,
+        gas: bank.gas.checked_sub(preserve.gas)?,
+        ..bank
+    })
 }
 
 /// Only expose a real producer or a legal prerequisite to the frame ledger.
@@ -183,6 +229,7 @@ impl Project {
             match self.goal.upgrade.id {
                 STIM => stats.stim_complete.get_or_insert(w.tick),
                 CHARGE => stats.charge_complete.get_or_insert(w.tick),
+                BLINK => stats.blink_complete.get_or_insert(w.tick),
                 GLIAL => stats.glial_complete.get_or_insert(w.tick),
                 _ => stats.speed_complete.get_or_insert(w.tick),
             };
@@ -310,6 +357,76 @@ mod tests {
         assert_eq!(project.observe(&w, &mut stats), Status::Complete);
         assert_eq!(stats.stim_complete, Some(w.tick));
         assert_eq!(stats.speed_complete, None);
+    }
+
+    #[test]
+    fn blink_requires_two_finished_bases_four_stalkers_and_replacement_money() {
+        use mothman::world::UnitType;
+        let data = UnitData {
+            units: [(
+                74,
+                UnitType {
+                    ability: 917,
+                    mineral_cost: 125,
+                    vespene_cost: 50,
+                    food_required: 2.,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+        let goal = Goal {
+            facility: Site::Structure(OpeningBuilding::TwilightCouncil),
+            upgrade: Upgrade {
+                id: BLINK,
+                ability: 1593,
+                minerals: 150,
+                gas: 150,
+            },
+        };
+        let unit = |tag, kind| Unit {
+            tag,
+            kind,
+            health: 50.,
+            progress: 1.,
+            powered: true,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        world
+            .allies
+            .extend([(1, unit(1, 59)), (2, unit(2, 59)), (3, unit(3, 65))]);
+        for tag in 4..=7 {
+            world.allies.insert(tag, unit(tag, 74));
+        }
+        let bank = Resources {
+            minerals: 275,
+            gas: 200,
+            ..Resources::default()
+        };
+        let offer = |w: &World, bank| {
+            let stalkers =
+                CombatProduction::observe_advanced(w, &data, WorkerRace::Protoss).unwrap();
+            let (step, keep) = blink_step(goal, w, &data, &stalkers)?;
+            step.funded(surplus(bank, keep)?).then_some(step)
+        };
+        let Some(Step::Study(candidate, slot)) = offer(&world, bank) else {
+            panic!("expected the idle Twilight Council");
+        };
+        let mut ledger = ResourceLedger::new(bank, [slot], [], []);
+        candidate
+            .reserve(slot, &mut ledger)
+            .unwrap()
+            .settle(&[slot])
+            .unwrap();
+        assert_eq!(ledger.available().minerals, 125);
+        assert_eq!(ledger.available().gas, 50);
+        assert!(offer(&world, Resources { gas: 199, ..bank }).is_none());
+        world.allies.get_mut(&2).unwrap().progress = 0.99;
+        assert!(offer(&world, bank).is_none());
+        world.allies.get_mut(&2).unwrap().progress = 1.;
+        world.allies.remove(&7);
+        assert!(offer(&world, bank).is_none());
     }
 
     #[test]

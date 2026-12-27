@@ -118,6 +118,8 @@ struct Stats {
     glial_complete: Option<u32>,
     charge_order: Option<u32>,
     charge_complete: Option<u32>,
+    blink_order: Option<u32>,
+    blink_complete: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stim_order: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +226,9 @@ impl Stats {
             }
             Admission::Research(id) if id.0 == research::CHARGE => {
                 self.charge_order.get_or_insert(tick);
+            }
+            Admission::Research(id) if id.0 == research::BLINK => {
+                self.blink_order.get_or_insert(tick);
             }
             Admission::Research(id) if id.0 == research::GLIAL => {
                 self.glial_order.get_or_insert(tick);
@@ -406,6 +411,7 @@ pub fn play(
     let mut rush = None;
     let mut mobility = None;
     let mut glial = None;
+    let mut blink = None;
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut script = macro_plan::book_order::Opening::new(shadow_book);
     let mut egress = egress::Egress::default();
@@ -534,6 +540,12 @@ pub fn play(
                 mobility = Some(research::Project::new(
                     research::Site::Structure(OpeningBuilding::TwilightCouncil),
                     game.upgrade(research::CHARGE)?,
+                ));
+            }
+            if own == WorkerRace::Protoss && (support_tech || rush_goal) {
+                blink = Some(research::Project::new(
+                    research::Site::Structure(OpeningBuilding::TwilightCouncil),
+                    game.upgrade(research::BLINK)?,
                 ));
             }
             rush = rush_goal.then(|| rush::State::new(own));
@@ -731,6 +743,14 @@ pub fn play(
             frame.mobility = mobility
                 .as_ref()
                 .and_then(|p| research::Step::observe(p.goal, &world, &data, &frame.combat));
+        }
+        if let Some(project) = blink.as_mut()
+            && project.observe(&world, &mut stats) == research::Status::Available
+            && rush_commit.is_none()
+            && !threatened
+            && let Some(stalkers) = &frame.advanced
+        {
+            frame.blink = research::blink_step(project.goal, &world, &data, stalkers);
         }
         if let Some(project) = glial.as_mut()
             && project.observe(&world, &mut stats) == research::Status::Available
@@ -1431,6 +1451,7 @@ pub fn play(
                 && let Some(state) = mobility
                     .iter_mut()
                     .chain(glial.iter_mut())
+                    .chain(blink.iter_mut())
                     .find(|p| p.goal.upgrade.id == id.0)
             {
                 state.research_accepted(admitted[0].producer.0, world.tick);

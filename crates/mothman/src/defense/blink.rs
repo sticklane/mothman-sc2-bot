@@ -1,15 +1,15 @@
-//! Local experiment for an assigned group under siege fire. Estimate the
-//! first volley from projected landings, then aim from actual observations.
+//! Spend Blink on an exposed, wounded Stalker that can keep firing from
+//! cover. The separate assault experiment also supports offensive casts.
 use super::*;
 use std::collections::HashMap;
 
 const BLINK: u32 = 3687;
-const BLINK_TECH: u32 = 87;
+pub(super) const BLINK_TECH: u32 = 87;
 const STALKER: u32 = 74;
 const SIEGED: u32 = 32;
 const RANGE: f32 = 8.;
-// Reserve the caster for ten game seconds after acknowledgement. A later
-// move or attack can replace the primary order without restoring Blink.
+// Orders take effect after the decision loop. A new order exactly 160
+// loops after the previous decision can still reach SC2 during cooldown.
 const RESERVE: u32 = 160;
 
 #[derive(Default)]
@@ -24,7 +24,7 @@ impl Casts {
 
     pub(crate) fn expire(&mut self, tick: u32) {
         self.0
-            .retain(|_, last| tick.saturating_sub(*last) < RESERVE);
+            .retain(|_, last| tick.saturating_sub(*last) <= RESERVE);
     }
 
     // Only the committed Stalkers prefer guns. Unreachable guns must
@@ -46,6 +46,132 @@ impl Casts {
             }
         }
         result
+    }
+
+    pub(super) fn rescue(
+        &self,
+        frame: &FramePerception<'_>,
+        data: &UnitData,
+        map: &MapInfo,
+        allies: &[&Unit],
+        enemies: &[&Unit],
+        hazards: &[Hazard],
+    ) -> Option<Proposal> {
+        let world = frame.world;
+        let stalker = data.units.get(&STALKER)?;
+        let mut wounded: Vec<_> = allies
+            .iter()
+            .copied()
+            .filter(|actor| {
+                actor.kind == STALKER
+                    && !actor.hallucination
+                    && !actor.flying
+                    && !actor.lifted()
+                    && actor.health > 0.
+                    && actor.health + actor.shield <= actor.health_max
+                    && !self.0.contains_key(&actor.tag)
+                    && actor.ready.as_ref().is_none_or(|abilities| {
+                        abilities.iter().any(|&a| matches!(a, 1442 | BLINK))
+                    })
+                    && spacing::available(actor, false)
+                    && actor
+                        .orders
+                        .first()
+                        .is_none_or(|o| matches!(o.ability, MOVE | ATTACK | 3674))
+            })
+            .collect();
+        wounded.sort_unstable_by(|a, b| {
+            (a.health + a.shield)
+                .total_cmp(&(b.health + b.shield))
+                .then(a.tag.cmp(&b.tag))
+        });
+        if wounded.is_empty() {
+            return None;
+        }
+        let threats: Vec<_> = enemies
+            .iter()
+            .copied()
+            .filter_map(|enemy| {
+                if enemy.health <= 0. || enemy.lifted() || world.dead_units.contains(&enemy.tag) {
+                    return None;
+                }
+                let kind = data.units.get(&enemy.kind)?;
+                (ground_range(enemy, kind) > 0.).then_some((enemy, kind))
+            })
+            .collect();
+        let exposed = |unit: &Unit| {
+            threats
+                .iter()
+                .any(|&(enemy, kind)| in_reach(enemy, kind, unit))
+        };
+        for actor in wounded {
+            if !(exposed(actor) || overlapping(actor, hazards))
+                || (actor.cooldown <= READY_COOLDOWN
+                    && !overlapping(actor, hazards)
+                    && survives_volley(world, data, actor))
+            {
+                continue;
+            }
+            // Stay on the same front. A living, healthier group member must
+            // already be able to shoot the target from its observed position.
+            let targets: Vec<_> = threats
+                .iter()
+                .map(|&(enemy, _)| enemy)
+                .filter(|enemy| {
+                    targetable(enemy)
+                        && in_reach(actor, stalker, enemy)
+                        && allies.iter().any(|ally| {
+                            ally.tag != actor.tag
+                                && ally.progress >= 1.
+                                && ally.health > 0.
+                                && ally.health + ally.shield > actor.health + actor.shield
+                                && !ally.hallucination
+                                && !ally.lifted()
+                                && !overlapping(ally, hazards)
+                                && data.units.get(&ally.kind).is_some_and(|kind| {
+                                    !kind.structure && in_reach(ally, kind, enemy)
+                                })
+                        })
+                })
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let safe = |landing: &Unit| {
+                !exposed(landing)
+                    && !overlapping(landing, hazards)
+                    && targets
+                        .iter()
+                        .any(|&enemy| in_reach(landing, stalker, enemy))
+            };
+            let start = xy(actor);
+            if let Some(order) = actor.orders.first().filter(|o| o.ability == MOVE)
+                && let Some((x, y)) = order.point
+                && distance_sq(start, (x.into(), y.into())) <= STRIDE.powi(2)
+                && map.walkable(start, (x.into(), y.into()))
+                && !overlapping(actor, hazards)
+                && safe(&Unit {
+                    x,
+                    y,
+                    ..actor.clone()
+                })
+            {
+                continue;
+            }
+            let Some(point) = rescue_point(frame, data, map, actor, safe) else {
+                continue;
+            };
+            return Some(Proposal {
+                tags: vec![actor.tag],
+                order: Order {
+                    ability: BLINK,
+                    point: Some(point),
+                    target: 0,
+                },
+                intent: Intent::Escape,
+            });
+        }
+        None
     }
 
     pub(super) fn approach(
@@ -117,6 +243,64 @@ impl Casts {
     }
 }
 
+fn rescue_point(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    map: &MapInfo,
+    actor: &Unit,
+    safe: impl Fn(&Unit) -> bool,
+) -> Option<(f32, f32)> {
+    let start = xy(actor);
+    let world = frame.world;
+    let mut landing = actor.clone();
+    let mut found = None;
+    let mut room = 0.;
+    // Nearby points win ties. A clear firing angle takes precedence.
+    for stride in [STRIDE, 1.5 * STRIDE, 2. * STRIDE, 2.5 * STRIDE, 3. * STRIDE] {
+        for index in 0..16 {
+            let point = step(start, f64::from(index) * FRAC_PI_8, stride);
+            landing.x = point.0 as f32;
+            landing.y = point.1 as f32;
+            if map.pathable(landing.x, landing.y)
+                && world.visibility(landing.x, landing.y) == Some(2)
+                && safe(&landing)
+                && clear_footprint(world, data, point)
+                && !world
+                    .allies
+                    .values()
+                    .chain(
+                        world
+                            .enemies
+                            .values()
+                            .filter(|u| crate::perception::enemy_visible(world, u)),
+                    )
+                    .chain(world.neutral.values())
+                    .any(|other| {
+                        other.tag != actor.tag
+                            && !other.flying
+                            && other.health > 0.
+                            && distance_sq(point, xy(other))
+                                < f64::from(other.radius + actor.radius).powi(2)
+                    })
+            {
+                // Prefer space to the side of the firing line over a crowded
+                // landing at its back. Keep the shorter jump on equal clearance.
+                let free = world
+                    .allies
+                    .values()
+                    .filter(|u| u.tag != actor.tag && !u.flying && u.health > 0.)
+                    .map(|u| distance_sq(point, xy(u)))
+                    .fold((2. * STRIDE).powi(2), f64::min);
+                if free > room {
+                    found = Some((landing.x, landing.y));
+                    room = free;
+                }
+            }
+        }
+    }
+    found
+}
+
 fn project(actor: &Unit, gun: &Unit) -> Unit {
     let mut landing = actor.clone();
     let dx = gun.x - actor.x;
@@ -133,6 +317,117 @@ fn project(actor: &Unit, gun: &Unit) -> Unit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_rescues_only_a_wounded_stalker_with_clear_cover() {
+        // A 16-by-4 visibility image from player one.
+        let mut image = vec![8, 8, 18, 4, 8, 16, 16, 4, 26, 64];
+        image.extend([2; 64]);
+        for field in [1, 3, 5, 3, 10] {
+            image.splice(0..0, [field << 3 | 2, image.len() as u8]);
+        }
+        let mut world = World::decode(&image, 1).unwrap();
+        let mut memory = Memory::default();
+        let actor = Unit {
+            tag: 1,
+            kind: STALKER,
+            x: 10.,
+            y: 2.,
+            radius: 0.5,
+            health: 25.,
+            health_max: 80.,
+            shield_max: 80.,
+            progress: 1.,
+            cooldown: 15.,
+            ..Default::default()
+        };
+        let ally = Unit {
+            tag: 2,
+            x: 11.,
+            y: 3.,
+            health: 80.,
+            shield: 80.,
+            ..actor.clone()
+        };
+        let enemy = Unit {
+            tag: 3,
+            kind: 110,
+            x: 13.,
+            health: 145.,
+            ..actor.clone()
+        };
+        world.allies.extend([(1, actor), (2, ally)]);
+        world.enemies.insert(3, enemy);
+        let mut data = UnitData::default();
+        data.units.insert(
+            STALKER,
+            UnitType {
+                ground_range: 6.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        let open = crate::defense::assault_tests::terrain(true);
+        let blocked = crate::defense::assault_tests::terrain(false);
+        let empty = std::collections::HashSet::new();
+        let queued = std::collections::HashSet::from([1]);
+        let run = |world: &World,
+                   memory: &Memory,
+                   map: &MapInfo,
+                   queued: &std::collections::HashSet<u64>,
+                   tags: &[u64],
+                   directive: Directive| {
+            plan_orders(
+                &FramePerception::new(world),
+                Some(queued),
+                Some(memory),
+                &data,
+                map,
+                tags,
+                directive,
+            )
+            .into_iter()
+            .find(|p| p.order.ability == BLINK)
+        };
+
+        assert!(run(&world, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
+        world.upgrades.push(BLINK_TECH);
+        let proposal = run(&world, &memory, &open, &empty, &[1, 2], Directive::Hold).unwrap();
+        assert_eq!(proposal.intent, Intent::Escape);
+        assert_eq!(proposal.tags, [1]);
+        let (x, y) = proposal.order.point.unwrap();
+        let landing = Unit {
+            x,
+            y,
+            ..world.allies[&1].clone()
+        };
+        assert!(in_reach(
+            &landing,
+            &data.units[&STALKER],
+            &world.enemies[&3]
+        ));
+        assert!(!in_reach(&world.enemies[&3], &data.units[&110], &landing));
+        assert!(run(&world, &memory, &blocked, &empty, &[1, 2], Directive::Hold).is_none());
+        assert!(run(&world, &memory, &open, &queued, &[1, 2], Directive::Hold).is_none());
+        assert!(run(&world, &memory, &open, &empty, &[1], Directive::Hold).is_none());
+        assert!(run(&world, &memory, &open, &empty, &[1, 2], Directive::Assault).is_none());
+        let mut changed = world.clone();
+        changed.allies.get_mut(&1).unwrap().ready = Some(vec![MOVE, ATTACK]);
+        assert!(run(&changed, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
+        let unit = changed.allies.get_mut(&1).unwrap();
+        unit.ready = Some(vec![1442]);
+        unit.health = unit.health_max;
+        unit.shield = unit.shield_max;
+        assert!(run(&changed, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
+        memory.blink.accepted(BLINK, world.tick, &[1]);
+        assert!(run(&world, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
+    }
 
     #[test]
     fn only_recent_casters_prefer_guns_within_observed_range() {
@@ -165,12 +460,12 @@ mod tests {
         let mut casts = Casts::default();
         casts.accepted(BLINK, 12, &[7]);
         casts.accepted(ATTACK, 16, &[7, 8]);
-        casts.expire(12 + RESERVE - 1);
+        casts.expire(12 + RESERVE);
         assert!(casts.targets(&shooters, &[&distant]).is_empty());
         let selected = casts.targets(&shooters, &[&gun, &distant]);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[&7], BTreeSet::from([1]));
-        casts.expire(12 + RESERVE);
+        casts.expire(13 + RESERVE);
         assert!(casts.targets(&shooters, &[&gun]).is_empty());
     }
 }

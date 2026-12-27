@@ -195,6 +195,9 @@ pub(crate) fn plan_orders(
     // A stateless observation cannot establish Blink availability.
     #[cfg(feature = "formation")]
     let formation = memory.filter(|_| directive == Directive::Hold);
+    let rescue = memory
+        .filter(|_| directive == Directive::Hold)
+        .map(|m| &m.blink);
     let dive = memory
         .filter(|_| directive == Directive::BlinkAssault)
         .map(|m| &m.blink);
@@ -260,6 +263,19 @@ pub(crate) fn plan_orders(
             remaining.remove(tag);
         }
         proposals.push(cast);
+    }
+    if let Some(blink) = rescue
+        && world.upgrades.contains(&blink::BLINK_TECH)
+    {
+        let available: Vec<_> = tags
+            .iter()
+            .filter_map(|t| world.allies.get(t))
+            .filter(|u| queued.map_or(u.orders.len() <= 1, |q| !q.contains(&u.tag)))
+            .collect();
+        if let Some(cast) = blink.rescue(frame, data, map, &available, &enemies, &hazards) {
+            remaining.remove(&cast.tags[0]);
+            proposals.push(cast);
+        }
     }
     #[cfg(feature = "screened-assault")]
     if directive == Directive::Hold {

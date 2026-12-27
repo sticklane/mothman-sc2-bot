@@ -242,6 +242,7 @@ pub struct Frame {
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
+    pub(super) blink: Option<(Step, Resources)>,
     pub(super) roach_tech: Option<roach_tech::Plan>,
     pub(super) opening: Option<super::pool::Opening>,
     rush: Option<super::rush::Goal>,
@@ -585,6 +586,7 @@ impl Frame {
             opening: None,
             rush: None,
             mobility: None,
+            blink: None,
             roach_tech: None,
             natural,
             gas,
@@ -727,6 +729,7 @@ impl Frame {
                         .filter_map(roach_tech::Plan::research_slot),
                 )
                 .chain(self.mobility.iter().flat_map(Step::slots))
+                .chain(self.blink.iter().flat_map(|(step, _)| step.slots()))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
                 .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
@@ -2093,6 +2096,24 @@ impl Frame {
         // Reassess next observation. No synthetic ledger credit is created.
         if build_natural == super::natural::Action::Save {
             return Ok(None);
+        }
+        if let Some((step, preserve)) = &self.blink
+            && !counter_air
+            && build_natural == super::natural::Action::Wait
+            && super::research::surplus(ledger.available(), *preserve)
+                .is_some_and(|available| step.funded(available))
+        {
+            match step {
+                Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                Step::Build(kind, council) => {
+                    if let Some(site) = production_site(game, world, data, council, self.shelter)? {
+                        return Ok(council
+                            .reserve(ledger, site)
+                            .map(|r| PurchasePlan::Building(*kind, r)));
+                    }
+                }
+                Step::Attach(_) => {}
+            }
         }
         if let Some(step) = &self.roach_tech
             && build_natural == super::natural::Action::Wait
