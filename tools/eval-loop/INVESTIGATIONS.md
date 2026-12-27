@@ -177,6 +177,33 @@ decisions. Historical Racket experiments are outside the active queue.
    deficit persisted for a minute with no tracked army losses. Trace
    earlier purchases there. See `commit-0805/roster-pilot/report.md`.
 
+   **Dec 27, reinforcements against air.** In 5239439 the first raid
+   put ZR ahead in workers. Banshees then killed replacement Roaches
+   crossing the map. Keep the [route change](RUST-ENTRY.md#when-air-units-block-a-ground-attack)
+   for a slower ground unit with no shot, cover or air weapon. Its own
+   accepted march must still be active. At loop 3316, a Roach took a
+   clear side path and resumed the attack at 3384. In 15 pairs across
+   five variations, 54 of 75 injected Roaches survived before and 62
+   after. Arrivals rose from 24 to 31 and enemy building losses from
+   38 to 43. Two more Zerglings died. Charges rose from 594 to 701.
+   Three additional controls had unchanged requests. Repeats share a
+   single map and the Banshees cannot cloak. See `reach-0946/report.md`.
+
+   Reject the separate rule to avoid chasing a defender based on
+   maximum speed. Marine target recipients fell from 46 to 11 across
+   seven Tempest cases. Neither build killed a Tempest. Six of seven
+   recipients at the first changed orders saw the flyer approaching.
+   The win gained and the win lost came on different trials, including
+   one with unchanged orders. Do not infer movement direction from
+   a named target or a broad movement prediction.
+
+   The next air question is how to cover the approach to a mineral
+   line. In 5238095 XR saw the Stargate at 2:30. The Spore started
+   3.2 seconds after the first visible Void Ray. It covered eight
+   patches but never fired during the sampled losses. The Queens
+   fought roughly 12 map units away. Test the Queen and Spore firing
+   areas together. See `reach-0946/economy/fresh.md`.
+
    **Dec 27, defending against a worker rush.** In 5238463 two scouts
    preceded 13 Drones. Twelve picked the same Probe, then some used
    gather orders in combat. Fourteen Probes died without a return kill.

@@ -16,6 +16,8 @@ use std::{
 mod artillery;
 #[path = "operations/barrage.rs"]
 mod barrage;
+#[path = "operations/bypass.rs"]
+mod bypass;
 #[path = "operations/cohesion.rs"]
 mod cohesion;
 #[path = "operations/contact.rs"]
@@ -688,6 +690,7 @@ impl Operations {
         let goal = (x, y);
         self.zones
             .screen(world, data, &self.retreat, &mut force, goal, external);
+        self.bypass(world, data, map, &visible, &mut force, external);
         if force.is_empty() {
             return groups;
         }
@@ -2129,6 +2132,92 @@ mod tests {
         w.enemies.get_mut(&9).unwrap().health = 20.;
         d.units.get_mut(&84).unwrap().weapons.clear();
         assert!(!objective::Progress::default().assign(&w, &d, &mut groups.clone(), &[]));
+    }
+
+    #[test]
+    fn only_detour_an_outbound_unit_under_unanswered_air_fire() {
+        let (mut w, mut data, map) = fixture();
+        w.allies.clear();
+        let mut runner = unit(9, 110, 0.5, 8.);
+        runner.radius = 0.5;
+        data.units.insert(
+            110,
+            UnitType {
+                movement_speed: 2.,
+                ground_range: 4.,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            55,
+            UnitType {
+                movement_speed: 3.,
+                ground_range: 2.,
+                ..Default::default()
+            },
+        );
+        let mut air = unit(11, 55, 7., 8.);
+        air.flying = true;
+        w.enemies.insert(11, air);
+        let goal = (15.5, 8.);
+        let mut ops = Operations {
+            proposed: Some(goal),
+            ..Default::default()
+        };
+        let route = |(x, y)| Action::UnitCommand {
+            ability: ATTACK,
+            target: Target::Point { x, y },
+            tags: vec![9],
+            queue: false,
+        };
+        let plan = |ops: &Operations, world: &World, data: &UnitData| {
+            let mut force = vec![&runner];
+            let mut orders = Vec::new();
+            ops.bypass(
+                world,
+                data,
+                &map,
+                &world.enemies.values().collect::<Vec<_>>(),
+                &mut force,
+                &mut orders,
+            );
+            assert_eq!(orders.len() + force.len(), 1);
+            orders.pop().map(|order| {
+                assert_eq!(order.tags, [9]);
+                assert_eq!(order.ability, ATTACK);
+                let Target::Point { x, y } = order.target else {
+                    panic!("expected a waypoint")
+                };
+                (x, y)
+            })
+        };
+        assert!(plan(&ops, &w, &data).is_none());
+        ops.record(&route(goal), true);
+        let bend = plan(&ops, &w, &data).unwrap();
+        for (a, b) in [(xy(&runner), bend), (bend, goal)] {
+            assert!(flank::clearance(a, b, (7., 8.)) > 2.5);
+        }
+        w.allies.insert(7, unit(7, 48, 6., 8.));
+        assert!(plan(&ops, &w, &data).is_none());
+        w.allies.clear();
+        w.enemies.insert(12, unit(12, 18, 2., 8.));
+        assert!(plan(&ops, &w, &data).is_none());
+        w.enemies.remove(&12);
+        data.units.get_mut(&110).unwrap().movement_speed = 4.;
+        assert!(plan(&ops, &w, &data).is_none());
+        data.units.get_mut(&110).unwrap().movement_speed = 2.;
+        w.effects.push(mothman::world::Effect {
+            id: 1,
+            positions: vec![bend],
+            ..Default::default()
+        });
+        let other = plan(&ops, &w, &data).unwrap();
+        assert_ne!(other, bend);
+        w.effects[0].positions.push(other);
+        assert!(plan(&ops, &w, &data).is_none());
+        w.effects.clear();
+        ops.record(&route(other), true);
+        assert!(plan(&ops, &w, &data).is_none());
     }
 
     fn air_fixture() -> (World, UnitData, MapInfo) {

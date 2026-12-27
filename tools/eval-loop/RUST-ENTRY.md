@@ -118,6 +118,44 @@ are the latest shared samples at or before each checkpoint. Compare
 collected resources separately from those rates. Compare charged APM
 only when `charged_apm_at_common_endpoint` is true.
 
+## When air units block a ground attack
+
+Freeze two matchplay binaries and use the same raider for both. Set
+`arena` to the local arena directory, `out` to a fresh check directory,
+and `before`, `after`, and `raider` to absolute binary paths.
+
+```bash
+python3 -B tools/eval-loop/air_route.py "$before" "$raider" "$out/base" \
+  --arena-dir "$arena" --limit 4300 --jobs 4
+python3 -B tools/eval-loop/air_route.py "$after" "$raider" "$out/route" \
+  --arena-dir "$arena" --limit 4300 --jobs 4 --shadow "$before"
+python3 -B tools/eval-loop/air_pursuit.py "$before" "$raider" "$out/marine-base" \
+  --arena-dir "$arena" --limit 6720 --jobs 4
+python3 -B tools/eval-loop/air_pursuit.py "$after" "$raider" "$out/marine" \
+  --arena-dir "$arena" --limit 6720 --jobs 4 --shadow "$before"
+```
+
+Add `--review` to reuse completed trials without starting SC2. The shadow
+gets the same observations as the candidate. Use it to locate the first
+changed order. Compare the independent runs for losses, damage and actions.
+Keep repeats and different limits in separate directories.
+
+* **Roach reinforcements.** Match [5239439](https://aiarena.net/matches/5239439/)
+  supplied five positions and a Banshee interception on Incorporeal. The
+  fixture shifts the encounter 5,080 loops earlier. The Banshees start
+  uncloaked and use automatic targeting. Count the five new Roaches
+  separately. Two often defend at home. Arrival means coming within five
+  map units of the ground objective at least once. Check both Starports
+  and the whole team's losses. An unseen Starport has unknown health.
+  Use `--limit 4048` for early damage and `--limit 4704` for follow-through.
+  Only the longer trial accepts a confirmed early game result.
+* **Marine pursuit.** Match [5238099](https://aiarena.net/matches/5238099/)
+  inspired the Torches front. The city, timing and kiting are scripted.
+  Compare `cross`, `double`, `release` and `still` with the ground controls.
+  An accepted target order gives the recipient and distance. It does not
+  establish a shot. Check sampled health plus shields, Marine losses and
+  which production buildings survived. Neither fixture recreates a rated game.
+
 ## Test mineral line defense
 
 Use the two frozen `siege` builds above. These Pylon trials compare a

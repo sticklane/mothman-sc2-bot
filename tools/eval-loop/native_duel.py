@@ -430,7 +430,13 @@ def validate_front_evidence(
         if tick % 4 or tick <= prior or ability != (16 if action == 4 else 4):
             raise ValueError("invalid kiting sequence")
         last[actor] = tick, ability
-    if len(last) > planned:
+    # Only the ranged defenders can kite. A mixed front can also contain
+    # stationary buildings and melee escorts (see raider::can_kite).
+    if last and len(last) > sum(
+        wave["count"]
+        for wave in defenders
+        if wave["kind"] in (48, 49, 53, 74, 110, 496)
+    ):
         raise ValueError("unexpected kiting actor")
     base = evidence.get("base_targets", []) if isinstance(evidence, dict) else []
     if (

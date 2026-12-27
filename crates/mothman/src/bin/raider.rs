@@ -186,13 +186,19 @@ impl Wave {
     }
 }
 
+fn can_kite(kind: u32) -> bool {
+    matches!(kind, 48 | REAPER | 53 | 74 | 110 | 496)
+}
+
 fn is_front_defender(kind: u32) -> bool {
     matches!(
         kind,
         ORACLE
             | 55 // Banshee, without cloak
+            | 496 // Tempest
             | 79 // Carrier
             | 60 // Pylon
+            | 62 | 67 | 72 // Production and tech buildings
             | 19 | 21 | 24 | 27 | 28 | 38 // Terran building screens
             | 45 | 104 // Worker harassing miners
             | 63 | 84 // Forge and Probe for construction drills
@@ -247,13 +253,15 @@ impl Raid {
                 || self.attack_base
                 || self.focus
                 || self.front.as_ref().is_none_or(|front| {
-                    !front.iter().any(|w| !w.ally)
-                        || front
-                            .iter()
-                            .any(|w| !w.ally && !matches!(w.kind, 48 | REAPER | 53 | 74 | 110))
+                    !front.iter().any(|w| !w.ally && can_kite(w.kind))
+                        || front.iter().any(|w| {
+                            !w.ally
+                                && !can_kite(w.kind)
+                                && !matches!(w.kind, 60 | 62 | 67 | 72 | 73 | 1910)
+                        })
                 }))
         {
-            return Err("kiting requires a ranged ground front");
+            return Err("kiting requires a ranged defender");
         }
         if self.attack_base
             && (!self.advance || self.focus || self.front.is_none() || race != "Zerg")
@@ -392,7 +400,16 @@ impl Raid {
                             !w.ally
                                 && (matches!(
                                     w.kind,
-                                    32 | 60 | 66 | 1910 | 86 | 98 | 137 | BURROWED_LURKER
+                                    32 | 60
+                                        | 62
+                                        | 66
+                                        | 67
+                                        | 72
+                                        | 1910
+                                        | 86
+                                        | 98
+                                        | 137
+                                        | BURROWED_LURKER
                                 ) || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
@@ -1078,6 +1095,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
             if raid.kite {
+                // Static objectives and melee escorts use SC2's own targeting.
+                if !can_kite(actor.kind) {
+                    continue;
+                }
                 // Let auto-acquisition choose the first shot. After moving
                 // during reload, stop to fire again if still pursued.
                 let moving = ordered
@@ -1638,6 +1659,8 @@ mod tests {
         assert!(raid.validate(12, "Zerg").is_err());
         raid.kite = true;
         assert!(raid.validate(16, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[0].kind = 496;
+        assert!(raid.validate(16, "Zerg").is_ok());
         raid.front.as_mut().unwrap()[0].kind = 53;
         assert!(raid.validate(16, "Zerg").is_ok());
         raid.advance = true;
@@ -1738,13 +1761,29 @@ mod tests {
         raid.withdraw = None;
         raid.front.as_mut().unwrap()[2].kind = 9;
         assert!(raid.validate(20, "Zerg").is_ok());
-        for kind in [32, 60, 66, 98, 137, 1910] {
+        for kind in [32, 60, 62, 66, 67, 72, 98, 137, 1910] {
             raid.front.as_mut().unwrap()[2].kind = kind;
             raid.advance = true;
             assert!(raid.validate(20, "Zerg").is_err());
             raid.advance = false;
             assert!(raid.validate(20, "Zerg").is_ok());
         }
+    }
+
+    #[test]
+    fn mixed_front_only_kites_with_a_ranged_defender() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "waves":[], "focus":false, "kite":true,
+            "front":[
+                {"tick":4,"dx":8.,"dy":7.,"kind":67,"count":1,"ally":false},
+                {"tick":4,"dx":6.,"dy":4.,"kind":73,"count":3,"ally":false},
+                {"tick":8,"dx":7.,"dy":6.,"kind":496,"count":1,"ally":false}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(20, "Zerg").is_ok());
+        raid.front.as_mut().unwrap().pop();
+        assert!(raid.validate(20, "Zerg").is_err());
     }
 
     #[test]

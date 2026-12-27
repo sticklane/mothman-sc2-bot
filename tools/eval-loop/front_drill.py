@@ -3,13 +3,26 @@
 import argparse
 import json
 import math
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from assault_study import frames, replay
+from loss_sources import BUILDINGS
 from native_duel import run_duel, validate_front_evidence, validate_raid_evidence
 from native_match import resolve_map
 from native_opening import sha256
+
+
+def losses(kills, side):
+    result = {
+        team: {"units": Counter(), "structures": Counter()} for team in ("own", "enemy")
+    }
+    for _, owner, kind, _, _, _, structure in kills:
+        team = "own" if owner == side else "enemy"
+        category = "structures" if structure or kind in BUILDINGS else "units"
+        result[team][category][kind] += 1
+    return result
 
 
 def check_finish(host, guest, limit, *, allow_terminal=False):

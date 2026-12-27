@@ -110,6 +110,22 @@ class NativeDuelTest(unittest.TestCase):
                     dict(evidence, kite_orders=steps), front, kite=True
                 )
 
+    def test_kiting_does_not_count_buildings_or_melee_escorts_as_shooters(self):
+        front = [{"kind": k, "ally": False, "count": 1} for k in (496, 73, 67)]
+        evidence = {
+            "spawned": 3,
+            "observed": 3,
+            "focus": False,
+            "issued": 2,
+            "front_spawned": 3,
+            "burrowed_frames": 0,
+            "kite_orders": [[60, 11, 16], [96, 11, 4]],
+        }
+        validate_front_evidence(evidence, front, kite=True)
+        evidence["kite_orders"][1] = [96, 12, 16]
+        with self.assertRaisesRegex(ValueError, "unexpected kiting actor"):
+            validate_front_evidence(evidence, front, kite=True)
+
     def test_base_attack_requires_one_confirmed_order_per_attacker(self):
         front = [{"kind": 105, "ally": False, "count": 2}]
         evidence = {
