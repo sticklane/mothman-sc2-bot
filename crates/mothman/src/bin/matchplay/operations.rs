@@ -548,6 +548,13 @@ impl Operations {
         }
         let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
         let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
+        let can_engage = |flying| {
+            if flying {
+                can_attack_air
+            } else {
+                can_attack_ground
+            }
+        };
         let ground_force = force.iter().any(|u| !u.flying);
         let origin = self.home.unwrap_or_else(|| xy(force[0]));
         let melee_only = !recall
@@ -558,13 +565,7 @@ impl Operations {
         let target = self
             .structures
             .iter()
-            .filter(|(_, site)| {
-                if site.flying {
-                    can_attack_air
-                } else {
-                    can_attack_ground
-                }
-            })
+            .filter(|(_, site)| can_engage(site.flying))
             .min_by(|(atag, a), (btag, b)| {
                 let before = self.objective;
                 (before == Some(b.position))
@@ -576,17 +577,29 @@ impl Operations {
             })
             .map(|(_, site)| site.position)
             .or_else(|| {
+                // SC2 can reveal a building without lighting its center tile.
+                // World excludes snapshots and blips. Approach this sighting
+                // by position only, after clearing known building objectives.
+                world
+                    .enemies
+                    .values()
+                    .filter(|u| {
+                        u.health > 0.
+                            && !u.hallucination
+                            && u.cloak != 1
+                            && !world.dead_units.contains(&u.tag)
+                            && can_engage(u.flying)
+                            && data.units.get(&u.kind).is_some_and(|k| k.structure)
+                    })
+                    .min_by_key(|u| (self.objective != Some(xy(u)), u.tag))
+                    .map(xy)
+            })
+            .or_else(|| {
                 visible
                     .iter()
                     .filter(|u| !covered.contains(&u.tag))
                     .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
-                    .filter(|u| {
-                        if u.flying {
-                            can_attack_air
-                        } else {
-                            can_attack_ground
-                        }
-                    })
+                    .filter(|u| can_engage(u.flying))
                     .min_by(|a, b| {
                         distance(origin, xy(a))
                             .total_cmp(&distance(origin, xy(b)))
@@ -2636,6 +2649,37 @@ mod tests {
         assert_eq!(next(&mut ops, &world), ops.objective);
         world.allies.get_mut(&2).unwrap().y = 9.;
         assert_eq!(next(&mut ops, &world), Some((2., 11.)));
+    }
+
+    #[test]
+    fn approach_a_reported_building_after_known_sites_clear_without_targeting_its_tag() {
+        let (mut world, data, map) = fixture();
+        // A visibility row with the reported building at x=11 in shroud.
+        let mut image = vec![8, 8, 18, 4, 8, 16, 16, 1, 26, 16];
+        image.extend([0; 16]);
+        for field in [1, 3, 5, 3, 10] {
+            image.splice(0..0, [field << 3 | 2, image.len() as u8]);
+        }
+        world.visibility_map = World::decode(&image, 1).unwrap().visibility_map;
+        world.enemies.insert(10, unit(10, 18, 14., 12.));
+        world.enemies.insert(11, unit(11, 18, 11., 0.));
+        assert_eq!(world.visibility(11., 0.), Some(0));
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(ops.objective, Some((14., 12.)));
+        world.enemies.remove(&10);
+        world.dead_units.push(10);
+        orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_eq!(ops.objective, Some((11., 0.)));
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].target, Target::Point { x: 11., y: 0. });
+        assert!(!ops.structures.contains_key(&11));
+        world.enemies.clear();
+        orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        assert_ne!(ops.objective, Some((11., 0.)));
     }
 
     #[test]

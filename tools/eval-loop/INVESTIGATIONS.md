@@ -185,9 +185,24 @@ decisions. Historical Racket experiments are outside the active queue.
    By twelve and a half minutes both had five. Both won the remaining
    Ley Lines game at 17:05 and 12:34 respectively. See the order traces,
    ten column drills and longer games in `commitment-0024/report.md`.
-   Compare the two slower TvP approaches next. In Ley Lines the Tank
-   that deployed at 9264 still died within five seconds. Keep that
-   decision separate from the later recovery.
+   The first changed orders in both slower TvP wins led to the same
+   initial deployment. On Acropolis the next advance put the Tank
+   nearly four tiles farther forward. On Magannatha the infantry
+   losses diverged first. In the two starts, 29 of 51 deployments
+   reversed within ten seconds versus 218 of 1,055 in pro TvP over
+   similar game clocks. Keep the extra deployment filters out. They
+   cost too much against other responses. Check support at the next
+   firing site, including the Ley Lines Tank lost just after loop 9264.
+
+   **Dec 27, finishing attacks.** When no known building objective
+   remains, approach a building SC2 currently reports to the player
+   even when its center tile is dark. In 29 matched local comparisons
+   across all eight profiles, this kept ten wins and finished one more
+   before cutoff. A Terran rush win took seven seconds longer. A 30th
+   pair on Ley Lines had different automatic targeting despite identical
+   commands. See `advance-0042/report.md` for the exclusion, 14 advance
+   drills and the missed Extractor. Check for the same stall in external
+   replays before estimating its ladder impact.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent

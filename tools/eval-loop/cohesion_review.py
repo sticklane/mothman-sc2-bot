@@ -38,19 +38,29 @@ COOLDOWN_RISE = 0.5
 
 def actor_orders(frame, source=ARMY_SOURCE):
     # The rendered action keeps point coordinates that are absent from target.
-    return {
-        tag: {
-            "ability": c["ability"],
-            "target": c["target"],
-            "action": c["action"].split(", tags:", 1)[0],
-        }
-        for c in frame["commands"]
-        if c["source"] == source
-        for tag in c["tags"]
-    }
+    sources = source if isinstance(source, tuple) else (source,)
+    orders = {}
+    for c in frame["commands"]:
+        if c["source"] not in sources:
+            continue
+        for tag in c["tags"]:
+            order = {
+                "ability": c["ability"],
+                "target": c["target"],
+                "action": c["action"].split(", tags:", 1)[0],
+            }
+            if len(sources) > 1:
+                if tag in orders or c.get("queue"):
+                    raise ValueError(
+                        f"ambiguous intervention for {tag} at {frame['tick']}"
+                    )
+                order.update(source=c["source"], point=c.get("point"))
+            orders[tag] = order
+    return orders
 
 
 def first_change(solo, group, start, *, source=ARMY_SOURCE):
+    sources = source if isinstance(source, tuple) else (source,)
     churn = 0
     for a, b in zip(solo, group, strict=True):
         tick = a["tick"]
@@ -63,11 +73,11 @@ def first_change(solo, group, start, *, source=ARMY_SOURCE):
             c["code"] != 1
             for f in (a, b)
             for c in f["commands"]
-            if c["source"] == source
+            if c["source"] in sources
         ):
             raise ValueError(f"premature or rejected intervention at {tick}")
-        if [c for c in a["commands"] if c["source"] != source] != [
-            c for c in b["commands"] if c["source"] != source
+        if [c for c in a["commands"] if c["source"] not in sources] != [
+            c for c in b["commands"] if c["source"] not in sources
         ]:
             raise ValueError(
                 f"first change also changed commands outside source {source} at {tick}"

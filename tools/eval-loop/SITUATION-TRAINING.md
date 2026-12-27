@@ -6567,6 +6567,7 @@ python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ambush" "$BASE_SIEGE" "$TE
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/ramp" "$BASE_SIEGE" "$TEST_SIEGE" --ramp
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/rally" "$BASE_SIEGE" "$TEST_SIEGE" --rally
 python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/column" "$BASE_SIEGE" "$TEST_SIEGE" --column-guard
+python3 -B tools/eval-loop/screen_drill.py "$A" "$OUT/advance" "$BASE_SIEGE" "$TEST_SIEGE" --advance
 ```
 
 The Acropolis column drill uses two extra Command Centers to activate the
@@ -6586,6 +6587,32 @@ nearby infantry and the first cooldown increase while deployed. A missing
 increase can mean a lost Tank, lost contact or a short observation window.
 A cooldown increase does not establish a hit. Check losses on both sides
 through the cutoff, including the simultaneous fight at home.
+
+The 14 Acropolis TvP advance cases use the two Tank positions and the
+defenders seen at loop 7960 in seed 5271857. Units start at full health.
+The first Tank starts mobile and the computer controls the defenders.
+Start enemies together so delayed enemy spawns cannot land on the Tank.
+Compare level, ahead and behind with the same eight Marines. The exposed
+case moves only the lead Tank. Early, late and alone vary its support.
+Scouts and heavy change the opposition. In the five follow cases the
+infantry get three observations before their Tank arrives.
+
+Read the first changed recipients in `difference.actors`. A
+`tank_handoff` changes only the participating Tanks between Siege and
+a point route. A `joint` result includes changes across both controllers.
+Keep it separate when attributing gains to one action. Other command
+sources, differing observations before the intervention, rejected orders
+and ambiguous queues disqualify the comparison. Use `--review` with the
+same paths to rescore saved games.
+
+Compare `unsiege_order` with `first_mobile_again`. The first is an
+accepted command and the second is a sampled unit type. The transition
+can still occupy the Tank after that sample. Count a reversal without a
+firing cue only after seeing both forms. Check `shot_cues` and
+`distance_from_last_site` alongside friendly and enemy losses. A
+deployment near the cutoff may lack time to fire. For professional
+replays, compare type changes and killing blows over the same game clock.
+Sparse tracker positions cannot establish vision or every shot.
 
 Incorporeal uses the separation observed in the blocked third-base drill
 at loop 6916 of seed 7233542. Put a lead Roach ahead of two others, vary

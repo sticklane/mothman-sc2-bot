@@ -3,12 +3,15 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from screen_drill import (
+    ADVANCE,
     AMBUSH,
     ASSAULT,
     CASES,
     COLUMN_GUARD,
     END,
     START,
+    advance,
+    advance_change,
     ambush,
     approach,
     check_positions,
@@ -25,6 +28,81 @@ from screen_drill import (
 
 
 class ScreenTest(unittest.TestCase):
+    def test_advance_varies_the_screen_and_support_independently(self):
+        base = advance("level")
+        for key in ADVANCE.cases:
+            waves = advance(key)
+            self.assertTrue(
+                all(w["tick"] == ADVANCE.start for w in waves if not w["ally"])
+            )
+            self.assertEqual(sum(w["count"] for w in waves if w["kind"] == 48), 8)
+        for key in ("ahead", "behind"):
+            waves = advance(key)
+            self.assertEqual(
+                [i for i, wave in enumerate(waves) if wave != base[i]], [1]
+            )
+        self.assertLess(advance("ahead")[1]["dx"], base[0]["dx"])
+        self.assertGreater(advance("behind")[1]["dx"], base[0]["dx"])
+        self.assertEqual(advance("alone"), base[:-1])
+        for key, delay in (("early", 0), ("late", 132)):
+            self.assertEqual(
+                advance(key), base[:-1] + [base[-1] | {"tick": ADVANCE.start + delay}]
+            )
+        with self.assertRaises(ValueError):
+            advance("unknown")
+        follow = advance("follow-ahead")
+        self.assertEqual(
+            [w for w in follow if w["kind"] != 33],
+            [w for w in advance("ahead") if w["kind"] != 33],
+        )
+        self.assertEqual([w["tick"] for w in follow if w["kind"] == 33], [412, 464])
+
+    def test_advance_distinguishes_a_tank_switch_from_a_joint_change(self):
+        frame = {
+            "tick": 416,
+            "digest": "same",
+            "neutral_tags": [],
+            "units": [[1, False, 33], [2, False, 48]],
+        }
+        route = {
+            "source": 2,
+            "ability": 23,
+            "point": [9, 2],
+            "action": "Attack",
+            "target": None,
+            "tags": [2],
+            "code": 1,
+        }
+        deploy = {
+            "source": 8,
+            "ability": 388,
+            "action": "Siege",
+            "target": None,
+            "tags": [1],
+            "code": 1,
+        }
+        before = [frame | {"commands": [deploy, route]}]
+        together = [frame | {"commands": [route | {"tags": [1, 2]}]}]
+        result = advance_change(before, together, 400)
+        self.assertEqual(result["decision"], "tank_handoff")
+        self.assertEqual([a["tag"] for a in result["actors"]], [1])
+        self.assertEqual(result["actors"][0]["group"]["source"], 2)
+        self.assertEqual(
+            advance_change(together, before, 400)["decision"], "tank_handoff"
+        )
+
+        diverted = [frame | {"commands": [route | {"tags": [1, 2], "point": [4, 7]}]}]
+        self.assertEqual(advance_change(before, diverted, 400)["decision"], "joint")
+        self.assertIsNone(advance_change(before, before, 400)["decision"])
+        for commands in (
+            [route | {"tags": [1, 2], "queue": True}],
+            [route, route, deploy],
+            [route | {"code": 2}],
+            [route | {"source": 1}],
+        ):
+            with self.assertRaises(ValueError):
+                advance_change(before, [frame | {"commands": commands}], 400)
+
     def test_column_change_accepts_one_source_and_rejects_unrelated_commands(self):
         base = {
             "tick": 500,
@@ -120,14 +198,53 @@ class ScreenTest(unittest.TestCase):
             {
                 "tag": 1,
                 "siege_order": 4,
+                "position": [0, 0],
+                "distance_from_last_site": None,
                 "first_sieged": 12,
                 "first_sieged_shot": 16,
+                "shot_cues": 1,
+                "unsiege_order": None,
+                "first_mobile_again": 20,
                 "infantry_at_siege_order": 1,
                 "infantry_at_first_sieged_shot": 0,
             },
         )
         self.assertEqual(second["first_sieged"], 28)
         self.assertIsNone(second["first_sieged_shot"])
+        self.assertEqual(second["distance_from_last_site"], 0)
+        self.assertIsNone(second["first_mobile_again"])
+
+    def test_advance_tracks_redeployments_per_tank_and_separates_orders_from_forms(
+        self,
+    ):
+        def sample(tick, kind, x, cooldown, ability=0, code=1):
+            return {
+                "tick": tick,
+                "commands": [{"ability": ability, "code": code, "tags": [1, 2]}],
+                "units": [
+                    [1, False, kind, x, 0, 175, cooldown],
+                    [2, False, kind, 10, 0, 175, 0],
+                ],
+            }
+
+        rows = tank_deployments(
+            [
+                sample(4, 33, 1, 0, 388),
+                sample(8, 32, 1, 44),
+                sample(12, 32, 1, 40, 390, code=3),
+                sample(16, 32, 1, 49),
+                sample(20, 32, 1, 0),
+                sample(24, 32, 1, 49, 390),
+                sample(28, 33, 1, 0),
+                sample(32, 33, 4, 0, 388),
+            ]
+        )
+        self.assertEqual(rows[0]["first_sieged_shot"], 16)
+        self.assertEqual(rows[0]["shot_cues"], 2)
+        self.assertEqual(rows[0]["unsiege_order"], 24)
+        self.assertEqual(rows[0]["first_mobile_again"], 28)
+        self.assertEqual(rows[1]["shot_cues"], 0)
+        self.assertEqual([r["distance_from_last_site"] for r in rows[2:]], [3, 0])
 
     def test_rally_separates_support_changes_from_the_following_wave(self):
         late = rally("late")

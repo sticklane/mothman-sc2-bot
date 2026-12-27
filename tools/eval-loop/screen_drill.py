@@ -224,6 +224,73 @@ COLUMN_GUARD = Drill(
 )
 
 
+def advance(key):
+    """Recreate the TvP approach after packing on Acropolis, seed 5271857."""
+    if key not in ADVANCE.cases:
+        raise ValueError("unknown advance case")
+    # Use the two observed forward Tank positions and the defenders seen
+    # at loop 7960. Start mobile so the controller chooses where to deploy.
+    following = key.startswith("follow-")
+    key = key.removeprefix("follow-")
+    tank = (57.57, 97) if key == "exposed" else (61.38, 96.03)
+    screen = {"ahead": (54.5, 96), "behind": (68, 93)}.get(key, (61.4, 95))
+    start = ADVANCE.start
+    waves = [
+        _wave(ADVANCE, start, True, 48, 3, *screen),
+        _wave(ADVANCE, start, True, 48, 5, 66, 95.5),
+        _wave(ADVANCE, start, False, 73, 1, 50.9, 98),
+        _wave(ADVANCE, start, False, 311, 1, 49.9, 99.1),
+    ]
+    if key != "scouts":
+        waves.extend(
+            [
+                _wave(ADVANCE, start, False, 311, 1, 49.6, 100.1),
+                _wave(ADVANCE, start, False, 77, 1, 48.8, 98.5),
+                _wave(
+                    ADVANCE, start, False, 74, 5 if key == "heavy" else 3, 46.8, 99.7
+                ),
+            ]
+        )
+    # Give the infantry three observations before the first Tank arrives.
+    if following:
+        waves.append(_wave(ADVANCE, start + 12, True, 33, 1, *tank))
+    else:
+        waves.insert(0, _wave(ADVANCE, start, True, 33, 1, *tank))
+    if key != "alone":
+        delay = {"early": 0, "late": 132}.get(key, 64)
+        waves.append(_wave(ADVANCE, start + delay, True, 33, 1, 68.4, 94))
+    return waves
+
+
+ADVANCE = Drill(
+    "AcropolisAIE.SC2Map",
+    5271857,
+    "Terran",
+    "Protoss",
+    (142, 33),
+    400,
+    1120,
+    (
+        "level",
+        "ahead",
+        "behind",
+        "exposed",
+        "early",
+        "late",
+        "alone",
+        "scouts",
+        "heavy",
+        "follow-level",
+        "follow-ahead",
+        "follow-heavy",
+        "follow-alone",
+        "follow-late",
+    ),
+    advance,
+    support=True,
+)
+
+
 def ambush(key):
     """Vary support arrival and the second line of defenders in ZvZ seed 5229046."""
     if key not in AMBUSH.cases:
@@ -323,6 +390,7 @@ NAMES = {
     55: "Banshee",
     311: "Adept",
     74: "Stalker",
+    77: "Sentry",
     73: "Zealot",
     105: "Zergling",
     107: "Hydralisk",
@@ -421,14 +489,52 @@ def column_change(before, after, start):
     return result | {"source": source if result["tick"] is not None else None}
 
 
+def advance_change(before, after, start):
+    """Separate a Tank's choice of route or Siege from a joint formation change."""
+    result = first_change(before, after, start, source=(ARMY_SOURCE, SIEGE_SOURCE))
+    actors = result["actors"]
+    sources = sorted(
+        {
+            actor[arm]["source"]
+            for actor in actors
+            for arm in ("solo", "group")
+            if actor[arm] is not None
+        }
+    )
+    if not actors:
+        decision = None
+    elif len(sources) == 1:
+        decision = "deployment" if sources == [SIEGE_SOURCE] else "army"
+    elif all(is_tank_handoff(actor) for actor in actors):
+        decision = "tank_handoff"
+    else:
+        decision = "joint"
+    return result | {"sources": sources, "decision": decision}
+
+
+def is_tank_handoff(actor):
+    if actor["unit"][2] != 33 or not actor["solo"] or not actor["group"]:
+        return False
+    old, new = actor["solo"], actor["group"]
+    route, siege = (old, new) if old["source"] == ARMY_SOURCE else (new, old)
+    return (
+        siege["source"] == SIEGE_SOURCE
+        and siege["ability"] == 388
+        and route["source"] == ARMY_SOURCE
+        and route["ability"] in (16, 23)
+        and route["point"] is not None
+    )
+
+
 def tank_deployments(observations):
-    """Summarize sampled Siege cooldown rises and friendly infantry within 12."""
+    """Track accepted orders, sampled forms, shot cues and site changes by tag."""
 
     def support(tank, infantry):
         return sum(math.dist(tank[3:5], pos) <= 12 for pos in infantry)
 
     rows = []
     active = {}
+    packed = {}
     previous = {}
     previous_tick = None
     for frame in observations:
@@ -441,33 +547,51 @@ def tank_deployments(observations):
 
         for tag in list(active):
             tank = tanks.get(tag)
-            if not tank or (tank[2] == 33 and active[tag]["first_sieged"] is not None):
+            if not tank:
                 del active[tag]
                 continue
-            if tank[2] != 32:
-                continue
             row = active[tag]
+            if tank[2] == 33:
+                if row["first_sieged"] is not None:
+                    row["first_mobile_again"] = tick
+                    packed[tag] = active.pop(tag)
+                continue
             if row["first_sieged"] is None:
                 row["first_sieged"] = tick
             if (
-                row["first_sieged_shot"] is None
-                and previous_tick == tick - 4
+                previous_tick == tick - 4
                 and tag in previous
+                and previous[tag][2] == 32
                 and tank[6] > previous[tag][6] + COOLDOWN_RISE
             ):
-                row["first_sieged_shot"] = tick
-                row["infantry_at_first_sieged_shot"] = support(tank, infantry)
+                row["shot_cues"] += 1
+                if row["first_sieged_shot"] is None:
+                    row["first_sieged_shot"] = tick
+                    row["infantry_at_first_sieged_shot"] = support(tank, infantry)
         for command in frame["commands"]:
-            if command["ability"] != 388 or command["code"] != 1:
+            if command["ability"] not in (388, 390) or command["code"] != 1:
                 continue
             for tag in command["tags"]:
                 if tag not in tanks:
                     continue
+                if command["ability"] == 390:
+                    if tag in active and active[tag]["unsiege_order"] is None:
+                        active[tag]["unsiege_order"] = tick
+                    continue
+                position = tanks[tag][3:5]
+                last = packed.pop(tag, None)
                 row = {
                     "tag": tag,
                     "siege_order": tick,
+                    "position": position,
+                    "distance_from_last_site": (
+                        math.dist(last["position"], position) if last else None
+                    ),
                     "first_sieged": None,
                     "first_sieged_shot": None,
+                    "shot_cues": 0,
+                    "unsiege_order": None,
+                    "first_mobile_again": None,
                     "infantry_at_siege_order": support(tanks[tag], infantry),
                     "infantry_at_first_sieged_shot": None,
                 }
@@ -506,7 +630,7 @@ def review(h, key, binary, level, drill=COVER):
         scores["contact"] = support_contact(h["study"]["frames"], game["kills"])
     if drill.waves is rally:
         scores["contact"] = rally_contact(h["study"]["frames"], game["kills"])
-    if drill is COLUMN_GUARD:
+    if drill is COLUMN_GUARD or drill is ADVANCE:
         scores["tank_deployments"] = tank_deployments(h["study"]["frames"])
     if construction:
         scores["construction"] = builder_drill.measure(game, frames(h), errors)
@@ -529,6 +653,7 @@ def main():
         ("--ambush", AMBUSH, "Reinforce a fight on Ultralove"),
         ("--rally", RALLY, "Regroup against a moving screen on Incorporeal"),
         ("--column-guard", COLUMN_GUARD, "Guard an advancing Tank column on Acropolis"),
+        ("--advance", ADVANCE, "Vary infantry position and Tank support in TvP"),
     ):
         mode.add_argument(
             option, dest="suite", action="store_const", const=drill, help=help_text
@@ -577,7 +702,11 @@ def main():
                 path.write_text(json.dumps(h))
             rows[name] = review(h, key, binary, level, drill)
             arms.append(h["study"]["frames"][1:])
-        compare = column_change if suite is COLUMN_GUARD else first_change
+        compare = first_change
+        if suite is COLUMN_GUARD:
+            compare = column_change
+        elif suite is ADVANCE:
+            compare = advance_change
         rows["difference"] = compare(*arms, drill.start)
         return key, rows
 
