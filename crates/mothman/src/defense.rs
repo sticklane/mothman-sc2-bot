@@ -1513,6 +1513,11 @@ fn hazards(world: &World) -> Vec<Hazard> {
     zones.chain(novas).chain(charges).collect()
 }
 
+/// A unit leaving a dangerous position should not be held to cover a teammate.
+pub fn in_ground_hazard(world: &World, unit: &Unit) -> bool {
+    overlapping(unit, &hazards(world))
+}
+
 fn overlapping(unit: &Unit, hazards: &[Hazard]) -> bool {
     hazards.iter().any(|hazard| {
         distance_sq(xy(unit), hazard.point) < (hazard.radius + f64::from(unit.radius)).powi(2)

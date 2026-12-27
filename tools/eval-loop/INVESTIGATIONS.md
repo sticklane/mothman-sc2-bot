@@ -170,14 +170,24 @@ decisions. Historical Racket experiments are outside the active queue.
    cutoff. Only two cancellations beat the existing damage trigger.
    Track repeat rebuilds, worker deaths and natural uptime together.
 
-   **Next reproducer.** Check the deployment decision itself.
-   In Ley Lines TvT a Tank started Siege at 9264 and two nearby
-   Marines retreated at 9280. Keeping them in the fight bought the
-   Tank 12 loops and both Marines died earlier. Reverted all three
-   escort experiments. In Torches TvZ the screen had already died
-   when two Tanks repeatedly deployed. Evaluate friendly support
-   after the transition before committing to it. See the longer
-   comparisons in `relief-2345/report.md`.
+   **Dec 27, Tank coordination.** SC2 reports the new Tank type
+   before the transition order clears. Wait for the order to clear
+   before counting the gun as cover or giving it a new role. Keep a
+   nearby gun deployed during a group move unless it is in danger.
+   Keep the three forced Marine escort variants out. Pros also get
+   kills without a nearby infantry screen.
+
+   In six matched starts through common cutoffs up to ten minutes,
+   overlapping pairs of pack orders fell from 98 to nine and sampled
+   deployed cooldown rises increased from 302 to 325. Overlap ends at
+   the tracker type change. A cooldown rise does not establish a hit.
+   At ten minutes the control had four wins and the candidate three.
+   By twelve and a half minutes both had five. Both won the remaining
+   Ley Lines game at 17:05 and 12:34 respectively. See the order traces,
+   ten column drills and longer games in `commitment-0024/report.md`.
+   Compare the two slower TvP approaches next. In Ley Lines the Tank
+   that deployed at 9264 still died within five seconds. Keep that
+   decision separate from the later recovery.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent

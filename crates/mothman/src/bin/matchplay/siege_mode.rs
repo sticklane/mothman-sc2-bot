@@ -83,6 +83,7 @@ impl SiegeMode {
         let mut excluded = Vec::new();
         let mut siege = Vec::new();
         let mut unsiege = Vec::new();
+        let mut packing = Vec::new();
 
         for tank in tanks {
             let state = self.tanks.entry(tank.tag).or_default();
@@ -102,9 +103,11 @@ impl SiegeMode {
                     state.retry_at = world.tick.saturating_add(RETRY_LOOPS);
                 }
             }
-            if state.pending.is_some()
-                || tank.orders.iter().any(|order| order.ability == transition)
-            {
+            // SC2 can change the unit type while the morph order still owns it.
+            if let Some(ability) = morph_order(tank).or(state.pending.map(|(ability, _)| ability)) {
+                if ability == UNSIEGE {
+                    packing.push(tank);
+                }
                 excluded.push(tank.tag);
                 continue;
             }
@@ -156,6 +159,22 @@ impl SiegeMode {
             }
         }
 
+        // Keep one gun covering each local group while the others pack.
+        // Distant groups and Tanks leaving hazards move independently.
+        let mut cover = Vec::new();
+        unsiege.retain(|tag| {
+            let tank = &world.allies[tag];
+            let nearby = |other: &&Unit| edges(tank, other) <= range;
+            if packing.iter().any(nearby)
+                && !cover.iter().any(nearby)
+                && !mothman::defense::in_ground_hazard(world, tank)
+            {
+                cover.push(tank);
+                return false;
+            }
+            packing.push(tank);
+            true
+        });
         for (ability, tags) in [(SIEGE, siege), (UNSIEGE, unsiege)] {
             if !tags.is_empty() {
                 external.push(Candidate {
@@ -188,6 +207,13 @@ impl SiegeMode {
             }
         }
     }
+}
+
+fn morph_order(tank: &Unit) -> Option<u32> {
+    tank.orders
+        .iter()
+        .map(|order| order.ability)
+        .find(|a| matches!(*a, SIEGE | UNSIEGE))
 }
 
 fn edges(tank: &Unit, enemy: &Unit) -> f32 {
@@ -248,7 +274,7 @@ pub(super) fn covers(world: &World, data: &UnitData, enemy: &Unit) -> bool {
             && ready(world, tank)
             && can_hit(tank, enemy, gun.ground_range)
             && !world.in_defender_zone(tank)
-            && !tank.orders.iter().any(|order| order.ability == UNSIEGE)
+            && morph_order(tank).is_none()
     })
 }
 
@@ -364,6 +390,8 @@ mod tests {
             ability: UNSIEGE,
             ..Order::default()
         });
+        assert!(!covers(&world, &data, &target));
+        world.allies.get_mut(&1).unwrap().orders[0].ability = SIEGE;
         assert!(!covers(&world, &data, &target));
         world.allies.get_mut(&1).unwrap().orders.clear();
         world.dead_units.push(1);
@@ -492,6 +520,84 @@ mod tests {
         world.tick += RETRY_LOOPS;
         assert_eq!(controller.propose(&world, &data, &mut external), [1]);
         assert_eq!(external[0].ability, SIEGE);
+    }
+
+    #[test]
+    fn a_new_unit_type_does_not_release_an_unfinished_morph() {
+        let (mut world, data) = fixture();
+        let mut controller = SiegeMode::default();
+        let mut external = Vec::new();
+        for (kind, ability) in [(SIEGED_TANK, SIEGE), (TANK, UNSIEGE)] {
+            if kind == TANK {
+                world.enemies.insert(4, unit(4, 48, 8.));
+            }
+            let tank = world.allies.get_mut(&1).unwrap();
+            tank.kind = kind;
+            tank.orders = vec![Order {
+                ability,
+                ..Order::default()
+            }];
+            assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+            assert!(external.is_empty());
+        }
+        world.allies.get_mut(&1).unwrap().orders.clear();
+        controller.propose(&world, &data, &mut external);
+        assert_eq!(external[0].ability, SIEGE);
+    }
+
+    #[test]
+    fn keeps_one_gun_until_nearby_tanks_finish_packing() {
+        let (mut world, data) = fixture();
+        for (tag, x) in [(1, 0.), (3, 30.), (4, 2.), (5, 4.)] {
+            world.allies.insert(tag, unit(tag, SIEGED_TANK, x));
+        }
+        let mut controller = SiegeMode::default();
+        let mut external = Vec::new();
+        assert_eq!(
+            controller.propose(&world, &data, &mut external),
+            [1, 3, 4, 5]
+        );
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].ability, UNSIEGE);
+        assert_eq!(external[0].tags, [1, 3, 5]);
+        controller.accepted(world.tick, &morph(UNSIEGE, vec![1, 3, 5]));
+        external.clear();
+        world.tick += 4;
+        controller.propose(&world, &data, &mut external);
+        assert!(external.is_empty());
+
+        // The distant Tank is still packing when the local group finishes.
+        for tag in [1, 5] {
+            world.allies.get_mut(&tag).unwrap().kind = TANK;
+        }
+        world.allies.get_mut(&5).unwrap().orders.push(Order {
+            ability: UNSIEGE,
+            ..Order::default()
+        });
+        world.tick += 4;
+        assert_eq!(controller.propose(&world, &data, &mut external), [3, 4, 5]);
+        assert!(external.is_empty());
+        world.allies.get_mut(&5).unwrap().orders.clear();
+        world.tick += 4;
+        controller.propose(&world, &data, &mut external);
+        assert_eq!(external[0].tags, [4]);
+    }
+
+    #[test]
+    fn overlapping_hazards_do_not_leave_a_rear_guard_behind() {
+        let (mut world, data) = fixture();
+        world.allies.insert(1, unit(1, SIEGED_TANK, 0.));
+        world.allies.insert(3, unit(3, SIEGED_TANK, 2.));
+        world.effects.push(mothman::world::Effect {
+            id: 7,
+            alliance: 4,
+            positions: vec![(1., 0.)],
+            ..Default::default()
+        });
+        let mut external = Vec::new();
+        SiegeMode::default().propose(&world, &data, &mut external);
+        assert_eq!(external[0].ability, UNSIEGE);
+        assert_eq!(external[0].tags, [1, 3]);
     }
 
     #[test]
