@@ -445,12 +445,12 @@ def nearer_second_hall(game, site):
     return None
 
 
-def attach(sides, *, reference="train", subject="ladder"):
+def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WINDOWS):
     # Each building and passage metric gets its own context and peers.
     pools = defaultdict(list)
     reference_sites = {}
     timing_pools = defaultdict(list)
-    observed = {key: {} for key in WALL_WINDOWS}
+    observed = {key: {} for key in wall_windows}
     compare_timing_and_walls = subject in {"ladder", "practice"}
     for g in sides:
         if g["split"] == reference and (g["year"] or 0) >= 2024:
@@ -459,7 +459,7 @@ def attach(sides, *, reference="train", subject="ladder"):
                 (placement_key(g, b), b) for b in g["locations"]
             ]
             if compare_timing_and_walls:
-                for key, until in WALL_WINDOWS.items():
+                for key, until in wall_windows.items():
                     observed[key][g["sha"], g["side"]] = activity(g, until=until)
                 opening = opening_timing(g)
                 key = timing_key(g, opening)
@@ -497,7 +497,7 @@ def attach(sides, *, reference="train", subject="ladder"):
         g["peers"] = [ref(p) for p in peers(pool)]
         g["second_hall"] = None
         if compare_timing_and_walls:
-            for key, until in WALL_WINDOWS.items():
+            for key, until in wall_windows.items():
                 g[key] = match_wall(g, pool, peers, observed[key], until=until)
             g["timing"], g["timing_status"] = match_timing(g, timing_pools, peers)
         available = defaultdict(list)

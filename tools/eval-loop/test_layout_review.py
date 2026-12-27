@@ -13,6 +13,7 @@ from layout_drills import (
     timing_table,
 )
 from layout_review import OPEN, activity, attach, cards, opening_timing, placement
+from wall_pressure import review_layouts
 
 
 def scene():
@@ -123,6 +124,30 @@ class LayoutTests(unittest.TestCase):
                 self.assertNotIn("wall", g)
                 for pro in report["opening_peers"]:
                     self.assertEqual(pro["activity"], g["activity"])
+            pressure = [{"excluded": "TimeoutExpired"}]
+            for arm, key in (("previous", "baseline"), ("candidate", "candidate")):
+                path = directory / f"{arm}.json"
+                guest = json.loads(path.read_text())
+                path.write_text(json.dumps({"guest": guest, "host": {"player_id": 2}}))
+                pressure.append(
+                    {
+                        "arm": key,
+                        "attempt": 1,
+                        "replay": str(path.with_suffix(".SC2Replay")),
+                        "replay_sha256": guest["replay_sha256"],
+                    }
+                )
+            short = review_layouts(pressure, "TvZ", reference, 6)
+            self.assertEqual(short["until"], 6)
+            self.assertEqual(
+                [g["arm"] for g in short["games"]], ["baseline", "candidate"]
+            )
+            self.assertEqual(len(short["opening_peers"]), 3)
+            for item in short["games"] + short["opening_peers"]:
+                self.assertEqual(item["activity"], activity(training, until=6))
+            for arm in ("previous", "candidate"):
+                path = directory / f"{arm}.json"
+                path.write_text(json.dumps(json.loads(path.read_text())["guest"]))
             with self.assertRaisesRegex(ValueError, "Unexpected matchup"):
                 practice_layouts(root, [dict(pair, race="Zerg")], reference)
             (directory / "candidate.SC2Replay").write_text("changed")

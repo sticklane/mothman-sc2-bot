@@ -21,9 +21,11 @@ def reference_sides(row):
     ]
 
 
-def practice_side(path, sha, matchup):
+def practice_side(path, sha, matchup, *, participant=None):
     """Use the observed side and race, even for mirrors and Random profiles."""
     row = json.loads(path.read_bytes())
+    if participant:
+        row = row[participant]
     replay = path.with_suffix(".SC2Replay")
     side = row["player_id"]
     if (
@@ -57,6 +59,11 @@ def practice_layouts(out, pairs, reference):
                     directory / f"{arm}.json", pair[receipt]["replay"], matchup
                 )
             )
+    return compare_practice(games, reference)
+
+
+def compare_practice(games, reference, *, until=OPEN):
+    """Measure door use over the same window in practice and professional games."""
     matchups = {g["matchup"] for g in games}
     training = [
         g
@@ -67,7 +74,7 @@ def practice_layouts(out, pairs, reference):
         raise ValueError("No professional training sides for these matchups")
     if {g["sha"] for g in games} & {p["sha"] for p in training}:
         raise ValueError("Practice replay in training data")
-    attach(training + games, subject="practice")
+    attach(training + games, subject="practice", wall_windows={"wall_opening": until})
     # Keep the denominators and reference identities used for every rate.
     used = {
         tuple(key)
@@ -76,14 +83,13 @@ def practice_layouts(out, pairs, reference):
         for key in sample["peers"]
     }
     peers = [
-        {"sha": p["sha"], "side": p["side"], "activity": activity(p, until=OPEN)}
+        {"sha": p["sha"], "side": p["side"], "activity": activity(p, until=until)}
         for p in training
         if (p["sha"], p["side"]) in used
     ]
     for g in games:
-        g["activity"] = activity(g, until=OPEN)
-        del g["wall"]  # Full pro replays would overstate exposure in short drills.
-    return {"games": games, "opening_peers": peers, "until": OPEN}
+        g["activity"] = activity(g, until=until)
+    return {"games": games, "opening_peers": peers, "until": until}
 
 
 def layout_cohort(records, quiet, split):

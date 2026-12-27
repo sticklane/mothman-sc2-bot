@@ -61,7 +61,10 @@ later contact. Each metric needs an observation in the selected window
 on our side and in three distinct pro replays of that matchup. Opening
 labels must be known on both sides to count as a match. Wider comparisons
 are marked. A Depot transition is an observed type change. The same
-Depot can switch many times. Guard and contact rates use simultaneous
+Depot can switch many times. Expand the placement and door tables by
+opening to separate the same matchup's different plans. A row without
+door observations stays in the matchup denominator and is omitted from
+the breakdown. Guard and contact rates use simultaneous
 tracker samples. Missing positions hide some guards. The engine drills
 can confirm an order and a crossing by the same unit.
 See `layouts.json` for site coordinates, peer identities, samples and
@@ -84,29 +87,47 @@ first Barracks on different elevations even against the same opening.
 
 ## Exercise a wall during construction
 
-Freeze a Zerg host and compare two local guest binaries. This command
-uses the standard guest's gas, expansion, support tech and departure
-settings. Set `host`, `previous`, `candidate` to the three executable
-paths. Use a fresh output directory and rerun with Terran as the guest
-to test a Depot wall.
+Freeze a Zerg host and compare two local guest binaries. Set `host`,
+`previous` and `candidate` to the three executable paths. Run one
+comparison per defender spawn. Use a fresh directory for each change
+of binaries, map, race, seed or cutoff. The defender uses standard gas,
+expansion and coordinated departure. Terran and Protoss also request
+support tech. Use `--race Terran` for a Depot wall and `--race Zerg`
+for a mirror.
 
 ```sh
 run=$(mktemp -d "$HOME/sc2-local-arena/eval-loop/runtime/checks/wall-XXXXXXXX")
-for side in previous candidate
-do
-  guest=$previous
-  if [ "$side" = candidate ]; then guest=$candidate; fi
-  python3 -B tools/eval-loop/native_duel.py "$host" --guest-binary "$guest" \
-    --host-race Zerg --guest-race Protoss --host-twelve-pool \
-    --guest-standard-opening --gas --expand --map TorchesAIE_v4.SC2Map \
-    --seed 5233450 --study-from 4 --loop-limit 5104 \
-    --replay "$run/$side.SC2Replay" > "$run/$side.json" || exit 1
-done
+python3 -B tools/eval-loop/wall_pressure.py --opponent "$host" \
+  --baseline "$previous" --candidate "$candidate" --race Protoss \
+  --map LeyLinesAIE_v3.SC2Map --seed 5233450 --spawn 155.5 133.5 \
+  --until 5104 --attempts 8 --out "$run" > "$run/review.json"
 ```
 
-Verify the starting halls in the first study frames. A shared seed can
-give opposite spawns. Match the launch loop and number of Lings, then
-separate pairs that also match the Pool start and every first-wave birth.
+The script checks the two starting halls, initial banks and rosters,
+Pool receipt, first-wave births and accepted launch against the home
+position. A seed alone can produce opposite spawns or different birth
+loops. Unpaired attempts are retained. A missing strict pair exits 1.
+Read the first observed differences even for a strict pair. Early unit
+positions and commands can differ. Repeat the control to estimate noise.
+
+The paired report includes worker and unit losses, cumulative income at
+the shared cutoff, guard orders, Depot toggles and the first accepted
+army attack targeting the opponent's start. In `layouts`, every saved
+defender in the attempt list is compared to pro training sides in the
+played matchup, even if the wave timings differ. Use replay hashes to
+find the strict pair. Door activity on both sides ends at the earlier
+of the drill limit and six minutes. Wider comparisons and sparse evidence
+are labeled. Pass `--saved-only` to regrade the same receipts, including
+after repairing a missing layout index or supplying `--reference`.
+
+The live run stops on the first strict pair at the requested spawn.
+Use `--saved-only` to score all existing attempts through the specified
+attempt limit. Read `matched_results` for both spawns, grouped first by
+start, then launch loop and composition, then the complete wave receipt.
+Each shared group has equal weight. Repeated replay hashes within an arm
+count once. Missing groups have no loss estimate. Check for reversals
+between these comparisons before making a release decision.
+
 Record the first guard Move, Hold and shot, any path around the ends,
 and losses on **both** sides at the common cutoff. A unit occupying the
 door can still watch attackers bypass it. Keep the completed-wall movement

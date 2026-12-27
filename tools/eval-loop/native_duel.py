@@ -13,12 +13,13 @@ from native_match import RACES, RESULTS, publish_replay, replay_capture
 from native_opening import IMAGE, MAP, SC2, SC2_HOME, resolve_map, sha256
 
 STANDARD_GUEST = "MOTHMAN_NATIVE_DUEL_STANDARD_GUEST=1"
-STANDARD_GUEST_POLICY = {
-    "gas": True,
-    "expand": True,
-    "support_tech": True,
-    "wait_for_support": True,
-}
+STANDARD_ZERG_GUEST_POLICY = {"gas": True, "expand": True, "wait_for_support": True}
+STANDARD_GUEST_POLICY = {**STANDARD_ZERG_GUEST_POLICY, "support_tech": True}
+
+
+def standard_guest_policy(race):
+    return STANDARD_ZERG_GUEST_POLICY if race == "Zerg" else STANDARD_GUEST_POLICY
+
 
 RUN_DUEL = """
 set -eu
@@ -90,7 +91,8 @@ if [ -n "$archive_loop_limit" ]; then
     "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --OpponentId local-smoke --loop-limit "$archive_loop_limit" >"$scratch/guest.json" &
 else
     if [ "${MOTHMAN_NATIVE_DUEL_STANDARD_GUEST:-}" = 1 ]; then
-        set -- --support-tech --wait-for-support "$@"
+        set -- --wait-for-support "$@"
+        if [ "$guest_race" != Zerg ]; then set -- --support-tech "$@"; fi
     fi
     "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
 fi
@@ -475,7 +477,7 @@ def run_duel(
     if type(guest_standard_opening) is not bool or (
         guest_standard_opening
         and (
-            guest_race not in ("Protoss", "Terran")
+            guest_race not in ("Protoss", "Terran", "Zerg")
             or guest_archive_entry is not None
             or not gas
             or not expand
@@ -483,10 +485,12 @@ def run_duel(
         )
     ):
         raise ValueError(
-            "standard opening requires a local Protoss or Terran guest with gas and expansion without cohesion"
+            "standard opening requires a local fixed-race guest with gas and expansion without cohesion"
         )
     guest_policy = (
-        STANDARD_GUEST_POLICY if guest_standard_opening else guest_archive_policy
+        standard_guest_policy(guest_race)
+        if guest_standard_opening
+        else guest_archive_policy
     )
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
         raise ValueError("escort battery requires natural battery")
@@ -569,7 +573,8 @@ def run_duel(
             host_twelve_pool
             and (
                 host_race != "Zerg"
-                or guest_race not in ("Protoss", "Terran")
+                or guest_race not in ("Protoss", "Terran", "Zerg")
+                or (guest_race == "Zerg" and not guest_standard_opening)
                 or not gas
                 or not expand
                 or cohesion
@@ -974,12 +979,12 @@ def main():
     parser.add_argument(
         "--host-twelve-pool",
         action="store_true",
-        help="Use the native Zerg 12 Pool against a Protoss or Terran guest.",
+        help="Use the native Zerg 12 Pool against Protoss, Terran or a standard Zerg guest.",
     )
     parser.add_argument(
         "--guest-standard-opening",
         action="store_true",
-        help="Add support tech and coordinated departure for a local Protoss or Terran guest with --gas --expand.",
+        help="Use standard support and departure policy for a local fixed-race guest with --gas --expand.",
     )
     parser.add_argument("--host-batch-waves", action="store_true")
     parser.add_argument("--guard-expansion", action="store_true")

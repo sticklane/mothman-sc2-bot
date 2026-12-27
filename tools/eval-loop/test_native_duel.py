@@ -280,9 +280,11 @@ class NativeDuelTest(unittest.TestCase):
                 "expand": True,
             }
             with patch("native_duel.subprocess.run") as execute:
-                for race in ("Protoss", "Terran"):
+                for race in ("Protoss", "Terran", "Zerg"):
                     with self.subTest(race=race):
                         guest.update(requested=race, race=race)
+                        if race == "Zerg":
+                            del guest["support_tech"]
                         execute.return_value.stdout = lines(host, guest)
                         run_duel(binary, map_path, guest_race=race, **options)
                         command = execute.call_args.args[0]
@@ -291,7 +293,15 @@ class NativeDuelTest(unittest.TestCase):
                             command[command.index("--env") + 1],
                             "MOTHMAN_NATIVE_DUEL_STANDARD_GUEST=1",
                         )
-                        for missing in ("support_tech", "wait_for_support"):
+                        required = (
+                            ("wait_for_support",)
+                            if race == "Zerg"
+                            else (
+                                "support_tech",
+                                "wait_for_support",
+                            )
+                        )
+                        for missing in required:
                             incomplete = {
                                 key: value
                                 for key, value in guest.items()
@@ -299,6 +309,12 @@ class NativeDuelTest(unittest.TestCase):
                             }
                             execute.return_value.stdout = lines(host, incomplete)
                             with self.assertRaisesRegex(ValueError, "join report"):
+                                run_duel(binary, map_path, guest_race=race, **options)
+                        if race == "Zerg":
+                            execute.return_value.stdout = lines(
+                                host, guest | {"support_tech": {}}
+                            )
+                            with self.assertRaisesRegex(ValueError, "support tech"):
                                 run_duel(binary, map_path, guest_race=race, **options)
 
     def test_host_batch_waves_requires_twelve_pool_and_matching_host_report(self):
@@ -447,6 +463,15 @@ class NativeDuelTest(unittest.TestCase):
                 ["--support-tech", "--wait-for-support", "--gas", "--expand"],
             )
             (Path(root) / "joined").unlink()
+            command[8] = "Zerg"
+            result = subprocess.run(command, check=True, **standard_guest)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertEqual(host[-3:], ["--twelve-pool", "--gas", "--expand"])
+            self.assertEqual(guest[-3:], ["--wait-for-support", "--gas", "--expand"])
+            self.assertNotIn("--support-tech", guest)
+            self.assertNotIn("--twelve-pool", guest)
+            (Path(root) / "joined").unlink()
+            command[8] = "Protoss"
             command[-4:-2] = ["", "1024"]
             result = subprocess.run(command, check=True, **run_options)
             guest = result.stdout.splitlines()[1].split()

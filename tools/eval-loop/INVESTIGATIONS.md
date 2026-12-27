@@ -24,6 +24,24 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, early reinforcements.** See `cover-2024/report.md` and
+   [the paired pressure drill](WALL-DRILLS.md#exercise-a-wall-during-construction).
+   Keep the current live and source policies. Restricting idle support
+   to opponents already in weapon reach saved defenders in two ten-start
+   runs. The rebuild lost 27 combat units against 29 and 23 in controls.
+   Across seven groups with the same spawn, Pool receipt, Ling births
+   and launch the candidate averaged 3.00 combat deaths against 2.64
+   and took Probe losses. An inside rally alone also failed. Close both
+   changes. Reuse all saved starts, including the opposite spawn.
+
+   Next address the decision to commit the whole first force before
+   scouting. In ZvZ on Pylon, eight Lings left before the first sighting
+   and the ten-Ling raid killed eight Drones. Waiting for the expansion
+   cost supply in ZvT and ZvZ. Staging outside instead lost 21 Drones
+   to a bypass on Ley Lines. Test whether splitting the initial force
+   keeps a path to the mineral lines while confirming the threat. Check
+   the control's first departure and both mineral lines in each spawn.
+
    **Dec 26, first contact at the natural.** See `natural-1946/report.md`
    and the [12 Pool drill](WALL-DRILLS.md#exercise-a-wall-during-construction).
    Use the checked expansion site for standard PvZ. Keep main-ramp
@@ -37,10 +55,9 @@ decisions. Historical Racket experiments are outside the active queue.
    wins in eight longer PvZ starts, with two needing more than ten
    minutes. Keep the existing ladder package pending stronger evidence.
 
-   Next test whether the *other* melee defenders can fight near the
-   occupied door without pursuing into a surround. Measure lost army,
-   worker exposure, repeated guard orders, power loss and the first
-   counterattack. Keep pressure and quiet comparisons separate. A broader
+   The reinforcement study above followed the other melee defenders
+   through the door and around the ends. Keep pressure and quiet
+   comparisons separate. A broader
    rule that preserved unqueued local swings lost four Probes and a
    Nexus and did little to reduce total guard orders.
 
