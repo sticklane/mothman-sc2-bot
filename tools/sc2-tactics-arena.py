@@ -57,6 +57,8 @@ DEFAULT_ARENA_DIR = Path("/home/sjaconette/sc2-local-arena")
 DEFAULT_REPO_DIR = Path("/home/sjaconette/repos/mothman-sc2-bot")
 DEFAULT_MAP = "AcropolisAIE.SC2Map"
 DEFAULT_SCENARIOS_FILE = Path(__file__).resolve().parent / "arena-scenarios.json"
+CORROSIVE_BILE = 2338
+CORROSIVE_BILE_EFFECT = 11
 
 VALID_TERRAINS = (
     "open",
@@ -3632,6 +3634,46 @@ def sample_mining(state, workers, loop):
     state["econ_worker_total_ticks"] += slots
 
 
+async def dummy_bile_cast(ours, enemies, rpc, ws, protocol):
+    """Return a legal-range point and a ready caster, plus any casts in progress."""
+    ravagers = [u for u in ours if u.unit_type == UNIT_IDS["ravager"]]
+    casting = {u.tag for u in ravagers if any(o.ability_id == CORROSIVE_BILE for o in u.orders)}
+
+    def center_distance(a, b):
+        return math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y)
+
+    in_range = {}
+    for u in ravagers:
+        if u.tag not in casting:
+            targets = [(e, distance) for e in enemies if (distance := center_distance(u, e)) <= 9.0]
+            if targets:
+                in_range[u.tag] = targets
+    if not in_range:
+        return None, casting
+
+    query = protocol.Request()
+    for tag in in_range:
+        query.query.abilities.add(unit_tag=tag)
+
+    response = await rpc(ws, query)
+    ready = {row.unit_tag for row in response.query.abilities
+             if any(a.ability_id == CORROSIVE_BILE for a in row.abilities)}
+    coverage = {
+        e.tag: sum(center_distance(e, other) <= 0.25 + other.radius for other in enemies)
+        for e in enemies
+    }
+    choices = [
+        (-coverage[e.tag], distance, tag, e.tag, e.pos.x, e.pos.y)
+        for tag, targets in in_range.items() if tag in ready
+        for e, distance in targets
+    ]
+    if not choices:
+        return None, casting
+    _, _, tag, target, x, y = min(choices)
+    casting.add(tag)
+    return (tag, target, x, y), casting
+
+
 def breach_order(path, visible, cx, cy):
     """The second player knows the route and only targets a visible defender."""
     mode, dx, dy = path
@@ -5186,6 +5228,8 @@ def format_stream_jsonl_record(
             payload[key] = rec.get(key)
     if "raid_orders" in rec:
         payload["raid_orders"] = rec["raid_orders"]
+    if "p2_ravager_bile" in rec:
+        payload["p2_ravager_bile"] = rec["p2_ravager_bile"]
     if "mining_line" in rec:
         payload["start_loop"] = rec.get("start_loop")
         payload["mining_line"] = rec["mining_line"]
@@ -5473,6 +5517,8 @@ def run_single_container(
         "--race", race,
         "--step-size", str(args.step_size),
     ]
+    if getattr(args, "dummy_ravager_bile", False):
+        inner_cmd.append("--dummy-ravager-bile")
     seed = getattr(args, "duel_seed", None)
     if seed is not None:
         inner_cmd.extend(["--duel-seed", str(seed)])
@@ -8686,6 +8732,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 # MicroDummy Widow Mine burrow (`2095`), Oracle Pulsar Beam (`2375`), Liberator AG (`2558`)
                                 special_p2_tags: set[int] = set()
+                                bile_cast = None
+                                if args.dummy_ravager_bile:
+                                    bile_cast, casting = await dummy_bile_cast(
+                                        my_u, en_targets, rpc, sc2_ws2, sc2api_pb2)
+                                    special_p2_tags.update(casting)
+                                    if bile_cast:
+                                        tag, target, x, y = bile_cast
+                                        bile_action_index = len(acts_p2)
+                                        acts_p2.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(
+                                            unit_command=raw_pb2.ActionRawUnitCommand(
+                                                ability_id=CORROSIVE_BILE, unit_tags=[tag],
+                                                target_world_space_pos=common_pb2.Point2D(x=x, y=y)))))
                                 if en_targets:
                                     wm_burrow_tags = [
                                         u.tag for u in my_u
@@ -8915,6 +8973,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     response = await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts_p2)))
                                     for group, result in zip(exit_groups, response.action.result):
                                         group["result"] = int(result)
+                                    if bile_cast:
+                                        tag, target, x, y = bile_cast
+                                        results = response.action.result
+                                        code = int(results[bile_action_index]) if len(results) > bile_action_index else None
+                                        dstate["p2_bile_casts"].append({
+                                            "loop": int(obs.game_loop), "tag": tag, "target": target,
+                                            "point": [x, y], "result": code,
+                                        })
                             await duel_step(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)), obs.game_loop)
 
                     async def duel_ws_handler_p2(http_req: web.Request) -> web.WebSocketResponse:
@@ -9408,6 +9474,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             )
                         if (scen.p2_raid_target or scen.p2_breach) and opp_mode == "dummy":
                             rec["raid_orders"] = {"target": scen.p2_raid_target, **dstate["raid_orders"]}
+                        if args.dummy_ravager_bile:
+                            rec["p2_ravager_bile"] = {
+                                "casts": dstate.get("p2_bile_casts", []),
+                                # Keep the first P1 observation at each distinct point.
+                                # Several accepted casts can share the same impact point.
+                                "effects": list(dstate.get("p2_bile_effects", {}).values()),
+                            }
                         if "fight_snapshots" in dstate:
                             rec["fight_snapshots"] = dstate["fight_snapshots"].report()
                             if "opening_trial" in dstate:
@@ -10811,6 +10884,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["last_forces"] = ([], [])
                                         dstate["start_hp"] = {}
                                         dstate["raid_orders"] = {}
+                                        dstate["p2_bile_casts"] = []
+                                        dstate["p2_bile_effects"] = {}
                                         dstate.pop("fight_snapshots", None)
                                         dstate.pop("opening_trial", None)
                                         dstate["cover_observation"] = {}
@@ -10903,6 +10978,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             raise ValueError("Missed scheduled combat spawn")
                                     elif dstate["phase"] == "fighting":
                                         scen = scenarios[dstate["scen_idx"]]
+                                        if args.dummy_ravager_bile:
+                                            for effect in obs.raw_data.effects:
+                                                if effect.effect_id == CORROSIVE_BILE_EFFECT and (effect.owner == 2 or effect.alliance == 4):
+                                                    for p in effect.pos:
+                                                        dstate["p2_bile_effects"].setdefault((p.x, p.y), {
+                                                            "first_loop": gl, "point": [p.x, p.y],
+                                                            "radius": effect.radius,
+                                                        })
                                         cx, cy = dstate["arena_cx"], dstate["arena_cy"]
                                         want_workers = bool(
                                             {UNIT_IDS[u] for u, _, _, _ in (scen.p1_units + scen.p2_units)} & WORKER_IDS
@@ -12007,6 +12090,9 @@ def main() -> int:
     parser.add_argument("--validate", action="store_true", help="Validate entire scenario catalog (IDs, units, upgrades, transports, categories) and exit")
     parser.add_argument("--mode", choices=["probe", "duel"], default="duel")
     parser.add_argument("--opponent", choices=["dummy", "self"], default="dummy", help="P2 opponent: dummy (MicroDummy, default) or self (live Mothman-vs-Mothman)")
+    parser.add_argument("--dummy-ravager-bile", action="store_true",
+                        help="Let the focus-fire dummy cast Corrosive Bile at visible targets. "
+                             "Report cast receipts and distinct effect positions seen by player one.")
     parser.add_argument("--suite", choices=["core", "all", ""], default="", help="Scenario suite: core (~65 flagships across all categories, default for unfiltered runs) or all (all 200+ scenarios)")
     parser.add_argument("--category", default="", help=f"Optional comma-separated filter on scenario category ({', '.join(VALID_CATEGORIES)})")
     parser.add_argument("--race", default="all", help="Protoss | Terran | Zerg | all")
@@ -12043,6 +12129,8 @@ def main() -> int:
     parser.add_argument("--commit-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--rev-label", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dummy_ravager_bile and (args.mode != "duel" or args.opponent != "dummy"):
+        parser.error("--dummy-ravager-bile requires a dummy duel")
     if args.capture_inputs and (args.mode != "duel" or not (
             args.save_replay_path if args.in_container else args.save_replays_dir)):
         parser.error("--capture-inputs requires duel mode and --save-replays-dir")
