@@ -74,6 +74,19 @@ pub fn defer_supply(finishing: bool, sufficient: bool, threatened: bool) -> bool
     finishing && sufficient && !threatened
 }
 
+// With only one injector a single raid can remove both larva production
+// support and the entire mobile air defense. Count a second Queen once,
+// even when several air buildings are visible.
+fn queen_goal(bases: u32, pretrain: bool, air_warning: bool) -> u32 {
+    if pretrain {
+        bases + 2
+    } else if air_warning {
+        bases.max(2)
+    } else {
+        bases
+    }
+}
+
 fn pending_base(
     world: &World,
     base_kind: u32,
@@ -1958,10 +1971,9 @@ impl Frame {
                 && self.current_lines_staffed
                 && expanding;
             let warning = homes.is_some() && self.air_warning;
-            // While the next base builds, prepare its injector and one
-            // mobile guard. A sighting speeds up missing base coverage
-            // without continually adding Queens to a losing fight.
-            let target = if pretrain { bases + 2 } else { bases };
+            // Training stays behind opening and supply commitments. Only
+            // a post-opening warning may protect future mineral income.
+            let target = queen_goal(bases, pretrain, self.air_warning);
             let pending = world
                 .allies
                 .values()
@@ -2441,6 +2453,16 @@ mod tests {
         assert!(!parallel_purchase(false, true, true, false));
         assert!(!parallel_purchase(true, false, true, false));
         assert!(!parallel_purchase(true, true, false, false));
+    }
+
+    #[test]
+    fn an_air_warning_fills_the_first_pair_without_stacking_extra_guards() {
+        assert_eq!(queen_goal(1, false, false), 1);
+        assert_eq!(queen_goal(1, false, true), 2);
+        assert_eq!(queen_goal(2, false, true), 2);
+        assert_eq!(queen_goal(3, false, true), 3);
+        assert_eq!(queen_goal(3, true, true), 5);
+        assert_eq!(queen_goal(3, true, false), 5);
     }
 
     #[test]

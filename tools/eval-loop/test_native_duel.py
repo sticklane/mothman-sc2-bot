@@ -126,6 +126,23 @@ class NativeDuelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected kiting actor"):
             validate_front_evidence(evidence, front, kite=True)
 
+    def test_mixed_front_counts_unordered_scouting_structures(self):
+        front = [{"kind": k, "ally": False, "count": 1} for k in (67, 80)]
+        evidence = {
+            "spawned": 2,
+            "observed": 2,
+            "focus": False,
+            "issued": 1,
+            "front_spawned": 2,
+            "burrowed_frames": 0,
+        }
+        validate_front_evidence(evidence, front, advance=True)
+        for field in ("observed", "issued"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_front_evidence({**evidence, field: 0}, front, advance=True)
+        with self.assertRaisesRegex(ValueError, "mobile attacker"):
+            validate_front_evidence(evidence, front[:1], advance=True)
+
     def test_base_attack_requires_one_confirmed_order_per_attacker(self):
         front = [{"kind": 105, "ally": False, "count": 2}]
         evidence = {

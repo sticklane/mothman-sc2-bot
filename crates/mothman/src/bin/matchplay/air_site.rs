@@ -52,7 +52,7 @@ impl Plan {
         }
         let nearest = |base: &Unit| {
             super::threats::attacking_air(world, data)
-                .map(|u| distance(point(base), point(u)))
+                .map(|u| distance(point(base), point(u)) - u.radius)
                 .fold(f32::INFINITY, f32::min)
         };
         let local = |u: &Unit| nearest(u) <= LINE_RADIUS + data.units[&kind.kind()].air_range;
@@ -97,25 +97,33 @@ impl Plan {
             );
         };
         let base = &world.allies[&tag];
+        let mut points = sites(world, data, base, self.kind);
+        let ability = self.building.ability();
+        world.placement_failures.exclude(ability, &mut points);
+        let Some(&site) = points.first() else {
+            return Ok(None);
+        };
+        // A Drone morphs on the pad. Minimize its trip through traffic.
+        // An SCV stays exposed through construction, so keep the existing
+        // local assignment for sustained builds.
+        let origin = if self.kind == OpeningBuilding::SporeCrawler {
+            site
+        } else {
+            point(base)
+        };
         let Some(worker) = self
             .building
             .producer_tags()
             .map(|t| &world.allies[&t.0])
             .filter(|u| distance(point(u), point(base)) <= LINE_RADIUS && u.orders.len() <= 1)
             .min_by(|a, b| {
-                distance(point(a), point(base))
-                    .total_cmp(&distance(point(b), point(base)))
+                distance(point(a), origin)
+                    .total_cmp(&distance(point(b), origin))
                     .then(a.tag.cmp(&b.tag))
             })
         else {
             return Ok(None);
         };
-        let mut points = sites(world, data, base, self.kind);
-        let ability = self.building.ability();
-        world.placement_failures.exclude(ability, &mut points);
-        if points.is_empty() {
-            return Ok(None);
-        }
         let answers = game.placements(ability, worker.tag, &points)?;
         ranked_placement(game, worker, &points, answers)
     }
@@ -167,6 +175,26 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
                 .is_some_and(|o| o.target == base.tag || minerals.iter().any(|m| m.tag == o.target))
         })
         .map(point)
+        .collect();
+    // Estimate where a visible attacker could start firing at the hall.
+    // A turret behind the mineral line can leave that entire arc exposed.
+    let posts: Vec<_> = super::threats::attacking_air(world, data)
+        .filter_map(|e| {
+            let reach = data.units.get(&e.kind)?.ground_range;
+            let d = distance(home, point(e));
+            if d - e.radius > LINE_RADIUS + range || reach > range || d <= 0. {
+                return None;
+            }
+            // Some beam attacks have no weapon record. Assume equal
+            // reach for positioning rather than treating them as melee.
+            let reach = if reach > 0. { reach } else { range };
+            let scale = ((base.radius + reach + e.radius) / d).min(1.);
+            let post = (
+                home.0 + (e.x - home.0) * scale,
+                home.1 + (e.y - home.1) * scale,
+            );
+            Some((post, range + e.radius))
+        })
         .collect();
     let lanes = world
         .neutral
@@ -224,7 +252,14 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
             if !minerals.is_empty() && patches_covered == 0 && miners_covered == 0 {
                 continue;
             }
-            ranked.push((site, (miners_covered, patches_covered, approaches_covered)));
+            let covered = posts
+                .iter()
+                .filter(|&&(p, r)| distance(site, p) <= r)
+                .count();
+            ranked.push((
+                site,
+                (covered, miners_covered, patches_covered, approaches_covered),
+            ));
         }
     }
     ranked.sort_by(|(a, coverage_a), (b, coverage_b)| {
@@ -338,6 +373,83 @@ mod tests {
             ranked,
             sites(&world, &data, &base, OpeningBuilding::SporeCrawler)
         );
+    }
+
+    #[test]
+    fn cover_a_visible_firing_approach_without_abandoning_the_line() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let site = OpeningBuilding::SporeCrawler;
+        let base = Unit {
+            x: 20.5,
+            y: 20.5,
+            radius: 2.75,
+            ..Default::default()
+        };
+        data.units.insert(
+            site.kind(),
+            UnitType {
+                air_range: 7.,
+                ..Default::default()
+            },
+        );
+        // A beam attacker can be present even when its weapon is missing.
+        data.units.insert(80, UnitType::default());
+        let mut ray = Unit {
+            tag: 7,
+            kind: 80,
+            health: 150.,
+            flying: true,
+            x: 20.5,
+            y: 6.,
+            radius: 1.,
+            ..Default::default()
+        };
+        for (tag, x, y) in [
+            (2, 21., 26.5),
+            (3, 25., 26.5),
+            (4, 27., 20.5),
+            (5, 28., 21.5),
+        ] {
+            world.neutral.insert(
+                tag,
+                Unit {
+                    tag,
+                    x,
+                    y,
+                    mineral_contents: 500,
+                    ..Default::default()
+                },
+            );
+        }
+        let quiet = sites(&world, &data, &base, site);
+        let post = (20.5, 9.75);
+        assert!(distance(quiet[0], post) > 8.);
+        world.enemies.insert(ray.tag, ray.clone());
+        let defended = sites(&world, &data, &base, site);
+        assert!(distance(defended[0], post) <= 8.);
+        assert!(
+            world
+                .neutral
+                .values()
+                .any(|m| distance(defended[0], point(m)) <= 7.)
+        );
+        assert_eq!(quiet.len(), defended.len());
+        ray.hallucination = true;
+        world.enemies.insert(ray.tag, ray.clone());
+        assert_eq!(sites(&world, &data, &base, site), quiet);
+        ray.hallucination = false;
+        // A shot need only reach the edge of the aircraft.
+        ray.y = base.y - (LINE_RADIUS + 7. + ray.radius / 2.);
+        world.enemies.insert(ray.tag, ray.clone());
+        assert_eq!(sites(&world, &data, &base, site), defended);
+        ray.y = 0.5;
+        world.enemies.insert(ray.tag, ray.clone());
+        assert_eq!(sites(&world, &data, &base, site), quiet);
+        ray.y = 6.;
+        world.enemies.insert(ray.tag, ray);
+        data.units.get_mut(&80).unwrap().ground_range = 10.;
+        assert_eq!(sites(&world, &data, &base, site), quiet);
     }
 
     #[test]

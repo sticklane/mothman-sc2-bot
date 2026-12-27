@@ -186,6 +186,12 @@ impl Wave {
     }
 }
 
+// Scouting evidence on a front with separate attack destinations.
+// The guest observes these structures but only orders mobile attackers.
+fn production_site(kind: u32) -> bool {
+    matches!(kind, 62 | 67 | 72)
+}
+
 fn can_kite(kind: u32) -> bool {
     matches!(kind, 48 | REAPER | 53 | 74 | 110 | 496)
 }
@@ -195,6 +201,7 @@ fn is_front_defender(kind: u32) -> bool {
         kind,
         ORACLE
             | 55 // Banshee, without cloak
+            | 80 // Void Ray
             | 496 // Tempest
             | 79 // Carrier
             | 60 // Pylon
@@ -395,22 +402,15 @@ impl Raid {
                     && !worker_raid
                     && (!air_raid || front.iter().any(|w| !w.ally && w.kind != ORACLE)))
                 || (self.advance
-                    && (!front.iter().any(|w| !w.ally)
+                    && (!front.iter().any(|w| !w.ally && !production_site(w.kind))
                         || front.iter().any(|w| {
                             !w.ally
                                 && (matches!(
                                     w.kind,
-                                    32 | 60
-                                        | 62
-                                        | 66
-                                        | 67
-                                        | 72
-                                        | 1910
-                                        | 86
-                                        | 98
-                                        | 137
-                                        | BURROWED_LURKER
-                                ) || w.tick.saturating_add(4) >= limit)
+                                    32 | 60 | 66 | 1910 | 86 | 98 | 137 | BURROWED_LURKER
+                                ) || (production_site(w.kind)
+                                    && self.advance_points.is_empty())
+                                    || w.tick.saturating_add(4) >= limit)
                         })))
                 || self.zone.is_some()
                 || !self.waves.is_empty()
@@ -1069,7 +1069,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             stats.issued += actions.len() - prior;
         }
         for actor in actors {
-            if raid.flight.is_some() && actor.kind != 110 {
+            if production_site(actor.kind) || (raid.flight.is_some() && actor.kind != 110) {
                 continue;
             }
             if actor.health <= 0.
@@ -1262,7 +1262,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 != if raid.breach_at.is_some() {
                     base_orders + stats.advance_targets.len()
                 } else {
-                    stats.observed
+                    planned
+                        .iter()
+                        .filter(|w| !w.ally && !production_site(w.kind))
+                        .map(|w| w.count as usize)
+                        .sum::<usize>()
                         + stats.worker_targets.len()
                         + stats.worker_focus_targets.len()
                         + stats.flight.as_ref().map_or(0, |f| f.landed.len())
@@ -1778,6 +1782,22 @@ mod tests {
                 {"tick":4,"dx":8.,"dy":7.,"kind":67,"count":1,"ally":false},
                 {"tick":4,"dx":6.,"dy":4.,"kind":73,"count":3,"ally":false},
                 {"tick":8,"dx":7.,"dy":6.,"kind":496,"count":1,"ally":false}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(20, "Zerg").is_ok());
+        raid.front.as_mut().unwrap().pop();
+        assert!(raid.validate(20, "Zerg").is_err());
+    }
+
+    #[test]
+    fn stationary_tech_can_accompany_separate_advances_but_cannot_advance() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "waves":[], "advance":true,"focus":false,
+            "advance_points":[[80.,90.]],
+            "front":[
+                {"tick":4,"dx":60.,"dy":70.,"kind":67,"count":1,"ally":false},
+                {"tick":8,"dx":7.,"dy":6.,"kind":80,"count":1,"ally":false}
             ]
         }))
         .unwrap();

@@ -18,7 +18,7 @@ const QUEEN_TUMOR: u32 = 1694;
 const SPREAD_TUMOR: u32 = 1733;
 const TUMOR_ENERGY: f32 = 25.;
 const INJECT_RESERVE: f32 = 25.;
-// Stay inside cast range so an opportunistic Queen cast cannot become a walk.
+// Limit the walk to an opportunistic Queen cast.
 const QUEEN_REACH: f32 = 6.5;
 const TUMOR_REACH: f32 = 9.;
 const HALL_AND_TUMOR_HALF_WIDTHS: f32 = 3.;
@@ -75,6 +75,12 @@ fn ability(world: &World, data: &UnitData, unit: &Unit, threatened: bool) -> Opt
         }
         _ => None,
     }
+}
+
+// SC2 may approve a tumor placement even when another unit blocks
+// the Queen's approach. A mature tumor spreads without walking.
+fn blocks_tile(unit: &Unit, site: Point) -> bool {
+    (unit.x - site.0).abs().max((unit.y - site.1).abs()) < unit.radius + 0.5
 }
 
 fn candidates(origin: Point, goal: Point, reach: f32) -> Vec<(Tile, Point)> {
@@ -185,9 +191,12 @@ impl Creep {
                                 || (y - hy).abs() >= HALL_AND_TUMOR_HALF_WIDTHS
                         })
                         && !world.allies.values().any(|other| {
-                            matches!(other.kind, 87 | 137 | 138)
-                                && alive(world, other)
-                                && distance((x, y), point(other)) < reach / 2.
+                            alive(world, other)
+                                && ((matches!(other.kind, 87 | 137 | 138)
+                                    && distance((x, y), point(other)) < reach / 2.)
+                                    || (cast == QUEEN_TUMOR
+                                        && other.tag != unit.tag
+                                        && blocks_tile(other, (x, y))))
                         })
                 })
                 .collect();
@@ -216,6 +225,18 @@ impl Creep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queen_can_block_an_adjacent_tumor_tile() {
+        let unit = Unit {
+            x: 2.75,
+            y: 3.28,
+            radius: 0.75,
+            ..Default::default()
+        };
+        assert!(blocks_tile(&unit, (2.5, 2.5)));
+        assert!(!blocks_tile(&unit, (2.5, 1.5)));
+    }
 
     #[test]
     fn queens_preserve_an_inject_and_tumors_require_maturity() {

@@ -197,12 +197,26 @@ decisions. Historical Racket experiments are outside the active queue.
    one with unchanged orders. Do not infer movement direction from
    a named target or a broad movement prediction.
 
-   The next air question is how to cover the approach to a mineral
-   line. In 5238095 XR saw the Stargate at 2:30. The Spore started
-   3.2 seconds after the first visible Void Ray. It covered eight
-   patches but never fired during the sampled losses. The Queens
-   fought roughly 12 map units away. Test the Queen and Spore firing
-   areas together. See `reach-0946/economy/fresh.md`.
+   **Dec 27, overlapping anti-air fire.** In 5238095 XR saw the
+   Stargate at 2:30. The Spore covered eight patches and never fired.
+   Queens fought roughly 12 map units away. The closest professional
+   example on Torches had a Queen and Spore covering the same Oracle.
+   Only one professional training contact paired a Queen with a Void
+   Ray. The order model cannot tell where to put the Spore.
+
+   Cover reachable firing positions on visible approaches, keep mining
+   lanes clear and prepare a second Queen on an air warning. In eight
+   six-minute Torches raids, Drone losses fell from 116 to 28 and flyer
+   kills rose from 9 to 15. In three five-minute raids with a scouted
+   Stargate, both Queens survived and killed all six Void Rays. On Pylon,
+   choosing the nearest SCV to the proposed pad lost a base. Keep that
+   shortcut only for the Drone that morphs into the defense.
+
+   The second line still collapsed under Mutalisks after the Spawning
+   Pool died, even when a Spore started in time. Test whether mobile
+   defenders can stay in supporting range while miners escape. Keep
+   outranging enemies and attacks from behind the patches separate.
+   See `arc-1021/report.md` and the `air_cover.py` drills in RUST-ENTRY.
 
    **Dec 27, defending against a worker rush.** In 5238463 two scouts
    preceded 13 Drones. Twelve picked the same Probe, then some used

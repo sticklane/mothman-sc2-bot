@@ -453,7 +453,11 @@ def validate_front_evidence(
         or len({row[1] for row in base}) != len(base)
     ):
         raise ValueError("missing or unexpected town hall attack evidence")
-    issued = planned
+    # Production buildings on a mixed front supply scouting information.
+    # They are observed but receive no attack orders.
+    issued = sum(w["count"] for w in defenders if w["kind"] not in (62, 67, 72))
+    if advance and not issued:
+        raise ValueError("expected a mobile attacker")
     if breach_at is not None:
         advances = evidence.get("advance_targets", [])
         validate_breach_orders(base, advances, first, breach_at, later, home)

@@ -133,12 +133,28 @@ python3 -B tools/eval-loop/air_pursuit.py "$before" "$raider" "$out/marine-base"
   --arena-dir "$arena" --limit 6720 --jobs 4
 python3 -B tools/eval-loop/air_pursuit.py "$after" "$raider" "$out/marine" \
   --arena-dir "$arena" --limit 6720 --jobs 4 --shadow "$before"
+python3 -B tools/eval-loop/air_cover.py "$before" "$raider" "$out/cover-base" \
+  --arena-dir "$arena" --limit 8064 --jobs 4
+python3 -B tools/eval-loop/air_cover.py "$after" "$raider" "$out/cover" \
+  --arena-dir "$arena" --limit 8064 --jobs 4 --shadow "$before"
 ```
 
 Add `--review` to reuse completed trials without starting SC2. The shadow
 gets the same observations as the candidate. Use it to locate the first
 changed order. Compare the independent runs for losses, damage and actions.
 Keep repeats and different limits in separate directories.
+
+* **Air defense on Torches.** [5238095](https://aiarena.net/matches/5238095/)
+  supplies the two Void Ray approaches in `south`. The drill uses injected
+  Protoss units and attack moves with a scripted guest. Check the first
+  Spore cooldown, the Queen's named targets, worker deaths, completed
+  bases lost and miners still assigned. A construction order alone cannot
+  establish that the Spore helped. `scouted` adds a visible Stargate and
+  `scouted_quiet` omits the aircraft to measure the cost of a warning.
+  Compare the time of first sight before attributing a response to the
+  warning. Early victories can end between economy samples. Their missing
+  final worker counts are null. Keep these games separate from fixed-time
+  economy comparisons. Check other maps and Terran with `queen_defense.py`.
 
 * **Roach reinforcements.** Match [5239439](https://aiarena.net/matches/5239439/)
   supplied five positions and a Banshee interception on Incorporeal. The
