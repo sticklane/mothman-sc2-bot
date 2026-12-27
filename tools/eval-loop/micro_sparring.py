@@ -48,7 +48,7 @@ def composition(armies, site=None):
     }
 
 
-def priorities(rounds, splits):
+def priorities(rounds, splits, *, local_only=False):
     """Revisit costly decisions in each matchup on new replay origins."""
     previous = {}
     gaps = defaultdict(list)
@@ -80,7 +80,7 @@ def priorities(rounds, splits):
                     gaps[pair["case"], site].append(
                         baseline[site]["score"] - candidate[site]["score"]
                     )
-            else:
+            elif not local_only:
                 baseline, candidate = pair["scores"]
                 gaps[pair["case"], None].append(baseline - candidate)
     goals = {}
@@ -111,13 +111,53 @@ def target_front(forces, ranged, site=None):
     )
 
 
-def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=(), ranged=None):
+def decision_contexts(rounds):
+    """Which defenders and threats actually changed a credited decision together?"""
+    contexts = defaultdict(set)
+    for _, report in rounds:
+        for pair in report["pairs"]:
+            if "skip" in pair:
+                continue
+            for switch in pair.get("switches", ()):
+                site = switch["front"]
+                if site in pair.get("credited_fronts", ()):
+                    contexts[pair["case"], site].add(
+                        (switch["actor"], switch["nearest"])
+                    )
+    return contexts
+
+
+def repeats_contact(forces, site, contexts):
+    if not contexts or site not in ("main", "natural"):
+        return False
+    from micro_imitation import vocabulary
+
+    ids = vocabulary()
+    defenders, enemies = forces[:2] if site == "main" else forces[2:]
+    return any(
+        (ids.get(a[0].replace("-", "")), ids.get(b[0].replace("-", ""))) in contexts
+        for a in defenders
+        for b in enemies
+    )
+
+
+def fixtures(
+    players,
+    splits,
+    per_matchup=2,
+    *,
+    fold="train",
+    rounds=(),
+    ranged=None,
+    local_only=False,
+):
     if fold not in ("train", "test") or per_matchup < 1:
         raise ValueError("require a positive number of cases and a pro replay split")
     prefix = "practice" if fold == "train" else "exam"
     if fold != "train" and (rounds or ranged is not None):
         raise ValueError("feedback must never select test cases")
-    seen, goals = priorities(rounds, splits)
+    seen, goals = priorities(rounds, splits, local_only=local_only)
+    contexts = decision_contexts(rounds)
     options = defaultdict(list)
     for p in players:
         if p["cohort"] != "pro" or splits.get(p["sha"]) != fold:
@@ -145,10 +185,11 @@ def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=(), ranged=
                     continue
                 rank = (-min(a[5], b[5]), abs(a[0] - b[0]), p["sha"], a[0], b[0])
                 if mu in goals:
-                    _, _, target, site = goals[mu]
+                    _, prior, target, site = goals[mu]
                     candidate = composition(forces, site)
                     overlap = len(target & candidate) / max(1, len(target | candidate))
-                    rank = (-overlap, *rank)
+                    repeat = repeats_contact(forces, site, contexts[prior, site])
+                    rank = (not repeat, -overlap, *rank)
                 options[mu].append((rank, p, a, b, forces))
     used = {
         row["origin_match_id"]
@@ -191,7 +232,8 @@ def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=(), ranged=
                             "practice_gap": goals[mu][0],
                             "prior_case": goals[mu][1],
                             "prior_front": goals[mu][3],
-                            "roster_overlap": -rank[0],
+                            "roster_overlap": -rank[1],
+                            "repeated_contact_types": not rank[0],
                         }
                         if mu in goals
                         else {}
@@ -212,6 +254,11 @@ if __name__ == "__main__":
     cli.add_argument("battles", type=Path)
     cli.add_argument("splits", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Use credited base decisions and worker comparisons for practice priorities",
+    )
     cli.add_argument("--per-matchup", type=int, default=2)
     cli.add_argument("--fold", choices=("train", "test"), default="train")
     cli.add_argument(
@@ -247,6 +294,7 @@ if __name__ == "__main__":
             args.per_matchup,
             fold=args.fold,
             ranged=ranged,
+            local_only=args.local_only,
             rounds=[
                 (json.loads(cases.read_bytes()), json.loads(report.read_bytes()))
                 for cases, report in args.round

@@ -94,10 +94,17 @@ struct WorkerWalk {
     mineral: [f32; 2],
     approach: [f32; 2],
     cycles: Vec<(u32, u32)>,
+    after_hit: Option<u32>,
 }
 
 impl WorkerWalk {
     fn valid(&self, limit: u32) -> bool {
+        if let Some(duration) = self.after_hit {
+            return self.cycles.is_empty()
+                && duration > 0
+                && duration % 4 == 0
+                && self.spawn.saturating_add(4).saturating_add(duration) < limit;
+        }
         !self.cycles.is_empty()
             && self.cycles.iter().all(|&(gather, attack)| {
                 gather % 4 == 0 && attack % 4 == 0 && gather < attack && attack < limit
@@ -106,25 +113,65 @@ impl WorkerWalk {
             && self.cycles.windows(2).all(|pair| pair[0].1 < pair[1].0)
     }
 
-    fn target(&self, world: &World, data: &UnitData) -> Option<(u32, u64)> {
-        if self.cycles.iter().any(|&(gather, _)| gather == world.tick) {
-            let [x, y] = self.mineral;
-            return world
-                .neutral
-                .values()
-                .find(|u| {
-                    (x - u.x).hypot(y - u.y) < 0.25
-                        && (u.mineral_contents > 0
-                            || data
-                                .units
-                                .get(&u.kind)
-                                .is_some_and(|kind| kind.has_minerals))
-                })
-                .map(|u| (GATHER, u.tag));
+    fn gather_target(&self, world: &World, data: &UnitData) -> Option<u64> {
+        let [x, y] = self.mineral;
+        world
+            .neutral
+            .values()
+            .find(|u| {
+                (x - u.x).hypot(y - u.y) < 0.25
+                    && (u.mineral_contents > 0
+                        || data
+                            .units
+                            .get(&u.kind)
+                            .is_some_and(|kind| kind.has_minerals))
+            })
+            .map(|u| u.tag)
+    }
+
+    fn next_attack(
+        &self,
+        world: &World,
+        actor: &Unit,
+        previous_cooldown: f32,
+        attack_at: Option<u32>,
+        limit: u32,
+    ) -> Option<u32> {
+        if self.after_hit.is_none() {
+            return self
+                .cycles
+                .iter()
+                .find_map(|&(gather, attack)| (gather == world.tick).then_some(attack));
         }
-        if !self.cycles.iter().any(|&(_, attack)| attack == world.tick) {
+        if attack_at.is_some() {
             return None;
         }
+        self.resume_after_hit(world, actor, previous_cooldown, limit)
+    }
+
+    fn resume_after_hit(
+        &self,
+        world: &World,
+        actor: &Unit,
+        previous_cooldown: f32,
+        limit: u32,
+    ) -> Option<u32> {
+        let duration = self.after_hit?;
+        let resume = world.tick.checked_add(duration)?;
+        (resume < limit
+            && actor.cooldown > previous_cooldown
+            && actor.orders.first().is_some_and(|order| {
+                matches!(order.ability, ATTACK | 3674)
+                    && world.enemies.get(&order.target).is_some_and(|target| {
+                        worker(target)
+                            && enemy_visible(world, target)
+                            && (actor.x - target.x).hypot(actor.y - target.y) <= 1.
+                    })
+            }))
+        .then_some(resume)
+    }
+
+    fn attack_target(&self, world: &World, data: &UnitData) -> Option<u64> {
         let [x, y] = self.approach;
         let distance = |u: &Unit| (x - u.x).hypot(y - u.y);
         world
@@ -139,11 +186,12 @@ impl WorkerWalk {
             })
             .filter(|u| {
                 worker(u)
-                    || (distance(u) < 2.
+                    || (self.after_hit.is_none()
+                        && distance(u) < 2.
                         && data.units.get(&u.kind).is_some_and(|kind| kind.structure))
             })
             .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.tag.cmp(&b.tag)))
-            .map(|u| (ATTACK, u.tag))
+            .map(|u| u.tag)
     }
 }
 
@@ -954,6 +1002,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut walkers = BTreeMap::new();
     let mut observe_walk = BTreeMap::<u64, (f32, f32)>::new();
     let mut walking_until = BTreeMap::<u64, u32>::new();
+    let mut walk_cooldowns = BTreeMap::<u64, f32>::new();
     let mut toggled = BTreeSet::new();
     let mut breach_survivors = None;
     let (result, end_tick) = loop {
@@ -1201,27 +1250,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
             if let Some(walk) = walkers.get(&actor.tag) {
-                let attack_at = walking_until.get(&actor.tag).copied().unwrap_or(0);
-                if world.tick < attack_at {
+                let attack_at = walking_until.get(&actor.tag).copied();
+                let previous_cooldown = walk_cooldowns
+                    .insert(actor.tag, actor.cooldown)
+                    .unwrap_or(0.);
+                if attack_at.is_some_and(|attack| world.tick < attack) {
                     continue;
                 }
-                if let Some((ability, tag)) = walk.target(&world, &data)
-                    && (ability == GATHER || world.tick == attack_at)
-                {
+                let next_attack =
+                    walk.next_attack(&world, actor, previous_cooldown, attack_at, opts.limit);
+                let order = if let Some(resume) = next_attack {
+                    walk.gather_target(&world, &data)
+                        .map(|tag| (GATHER, tag, Some(resume)))
+                } else if attack_at == Some(world.tick) {
+                    walk.attack_target(&world, &data)
+                        .map(|tag| (ATTACK, tag, None))
+                } else {
+                    None
+                };
+                if let Some((ability, tag, resume)) = order {
                     actions.push(Action::UnitCommand {
                         ability,
                         target: Target::Unit(tag),
                         tags: vec![actor.tag],
                         queue: false,
                     });
-                    if ability == GATHER {
-                        let attack = walk
-                            .cycles
-                            .iter()
-                            .find(|&&(gather, _)| gather == world.tick)
-                            .unwrap()
-                            .1;
-                        walking_until.insert(actor.tag, attack);
+                    if let Some(resume) = resume {
+                        walking_until.insert(actor.tag, resume);
                     } else {
                         ordered.insert(actor.tag, Target::Unit(tag));
                     }
@@ -1724,6 +1779,7 @@ mod tests {
             mineral: [131., 159.5],
             approach: [124.5, 154.5],
             cycles: vec![(2016, 2028), (2040, 2052)],
+            after_hit: None,
         };
         assert!(plan.valid(4032));
         plan.cycles.push((2048, 2060));
@@ -1756,11 +1812,84 @@ mod tests {
             },
         );
         let data = UnitData::default();
-        assert_eq!(plan.target(&world, &data), Some((GATHER, 1)));
+        assert_eq!(plan.gather_target(&world, &data), Some(1));
         world.tick = 2020;
-        assert_eq!(plan.target(&world, &data), None);
+        assert_eq!(
+            plan.next_attack(&world, &Unit::default(), 0., Some(2028), 4032),
+            None
+        );
         world.tick = 2028;
-        assert_eq!(plan.target(&world, &data), Some((ATTACK, 2)));
+        assert_eq!(plan.attack_target(&world, &data), Some(2));
+    }
+
+    #[test]
+    fn worker_walk_after_hit_triggers_once_on_a_worker_attack_cooldown_rise() {
+        let mut plan: WorkerWalk = serde_json::from_value(json!({
+            "spawn": 16, "mineral": [12., 14.], "approach": [8., 14.],
+            "cycles": [], "after_hit": 12,
+        }))
+        .unwrap();
+        assert!(plan.valid(100));
+        plan.cycles.push((40, 52));
+        assert!(!plan.valid(100));
+        plan.cycles.clear();
+        for duration in [0, 5, 84] {
+            plan.after_hit = Some(duration);
+            assert!(!plan.valid(100));
+        }
+        plan.after_hit = Some(12);
+
+        let mut world = World {
+            tick: 44,
+            ..Default::default()
+        };
+        let mut actor = Unit {
+            x: 8.,
+            y: 14.,
+            cooldown: 18.,
+            ..Default::default()
+        };
+        world.enemies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 84,
+                x: 9.,
+                y: 14.,
+                health: 20.,
+                ..Default::default()
+            },
+        );
+        world.enemies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 60,
+                x: 8.,
+                y: 14.,
+                health: 20.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.next_attack(&world, &actor, 0., None, 100), None);
+        actor.orders.push(mothman::world::Order {
+            ability: ATTACK,
+            target: 3,
+            ..Default::default()
+        });
+        assert_eq!(plan.next_attack(&world, &actor, 0., None, 100), None);
+        actor.orders[0].target = 2;
+        actor.x = 3.;
+        assert_eq!(plan.next_attack(&world, &actor, 2., None, 100), None);
+        actor.x = 8.;
+        assert_eq!(plan.next_attack(&world, &actor, 18., None, 100), None);
+        assert_eq!(plan.next_attack(&world, &actor, 20., None, 100), None);
+        assert_eq!(plan.next_attack(&world, &actor, 2., None, 100), Some(56));
+        assert_eq!(plan.next_attack(&world, &actor, 0., None, 56), None);
+        assert_eq!(plan.next_attack(&world, &actor, 0., None, 100), Some(56));
+        world.tick = 64;
+        assert_eq!(plan.next_attack(&world, &actor, 0., Some(56), 100), None);
+        assert_eq!(plan.attack_target(&world, &UnitData::default()), Some(2));
     }
 
     #[test]

@@ -215,9 +215,11 @@ def prepare_case(args, row, own, rivals):
     return target, case, start, command
 
 
-def validate_capture(target, case, result):
+def validate_capture(target, case, result, *, requested_start=None):
     if result.get("error"):
         raise ValueError(str(result["error"]))
+    if requested_start is not None and result.get("p1_start_xy") != requested_start:
+        raise ValueError("arena did not reproduce the requested starting position")
     replays = list((target / "replays").glob("*.SC2Replay"))
     if len(replays) != 1 or not replays[0].stat().st_size:
         raise ValueError("expected one saved replay")
@@ -285,7 +287,7 @@ def run_case(plan):
                 )
             }
         )
-        validate_capture(target, case, result)
+        validate_capture(target, case, result, requested_start=start)
     except (KeyError, OSError, TypeError, ValueError) as error:
         return dict(report, status="failed", error=str(error))
     return dict(report, status="ok")

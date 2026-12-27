@@ -5,7 +5,7 @@ import unittest
 from importlib.util import find_spec
 
 from micro_imitation import ACTIONS, PREVIOUS
-from micro_sparring import fixtures
+from micro_sparring import fixtures, repeats_contact
 
 
 class FeedbackTests(unittest.TestCase):
@@ -108,6 +108,13 @@ class FeedbackTests(unittest.TestCase):
             )
         )
 
+    def test_contact_requires_the_same_sides_at_the_same_base(self):
+        forces = [[["marine"]], [["roach"]], [["marauder"]], [["zergling"]]]
+        self.assertTrue(repeats_contact(forces, "main", {(48, 110)}))
+        self.assertFalse(repeats_contact(forces, "main", {(110, 48)}))
+        self.assertFalse(repeats_contact(forces, "main", {(48, 105)}))
+        self.assertFalse(repeats_contact(forces, "natural", {(48, 110)}))
+
     def test_curriculum_selects_new_contacts_matching_training_shortfalls(self):
         def player(sha, unit):
             return {
@@ -160,6 +167,25 @@ class FeedbackTests(unittest.TestCase):
             list(fixtures(players, splits, 1, fold="test", rounds=history))
         with self.assertRaises(ValueError):
             list(fixtures(players, splits | {"prior": "test"}, 1, rounds=history))
+
+        # A large historical whole-game loss should not displace a verified
+        # local preference. Prefer the switched actor even when a different
+        # roster has more of the original army.
+        old["p1_units"].append(["queen", 1])
+        old["p1_units"].append(["zergling", 1])
+        players[2]["rows"][0][6] = ["Roach", "Zergling"]
+        history[0][1]["pairs"].append(
+            score
+            | {
+                "credited_fronts": ["main"],
+                "line_rewards": [{"main": {"score": 25}}, {"main": {"score": 5}}],
+                "switches": [{"actor": 126, "nearest": 48, "front": "main"}],
+            }
+        )
+        (case,) = fixtures(players, splits, 1, rounds=history, local_only=True)
+        self.assertEqual(case["origin_match_id"], "a")
+        self.assertEqual(case["evidence"]["practice_gap"], 20)
+        self.assertTrue(case["evidence"]["repeated_contact_types"])
 
     @unittest.skipUnless(find_spec("torch"), "training requires PyTorch")
     def test_update_favors_winning_actions_without_learning_from_test(self):

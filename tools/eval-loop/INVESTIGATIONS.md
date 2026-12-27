@@ -20,13 +20,30 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Can a local mineral walk preserve enough workers to defend
-the hall?** Use the guards' survival and remaining melee attackers to
-check when miners can help finish the raid. Compare against the original
-policy. Measure returning miners, kills, guard and worker deaths, both
-town halls and team score. Separate unchanged command streams.
+**Dec 27. Can a threatened builder survive without losing the expansion?**
+Use the Torches [contact drills](RUST-ENTRY.md#did-the-intruder-actually-hit-a-worker-and-move-away)
+with standard goals. An SCV and a Probe each took damage after the
+foundation appeared. The route check ends at that point. Confirm
+outward clearance, construction progress and completion, including
+Terran reassignment. Keep the passing scout and working main as controls.
+See `slide-1734/pro/late.md`.
 
 ## Earlier decisions
+
+**Dec 27. Keep the current line defense.** Scoring the worker's stop
+position at the edge of a patch changed seven of 23 fresh pairs on at
+least one stream. Both policies passed 19, both saved every hall, and the
+trial lost five more workers. In the strongest apparent gain, casualties
+had diverged before the trial's first changed order. On Torches a lone
+attacking Drone killed five Probes with no defense, one with a single
+responder and zero with two. Passing scouts drew no worker attacks.
+
+**Dec 27. Keep the trained updates experimental.** A frozen pro-trained
+opponent supplied 12 new training pairs. Six supplied seven preferences.
+The additional direct-target correction moved the intended initial
+attack in two held-out scenarios. Six matched runs lost 75 Probes versus
+48 with neural predictions alone. See `slide-1734/report.md` and the
+[training procedure](PRO-MICRO.md#learn-from-the-fight-where-an-order-changed).
 
 **Dec 27. Reject the earlier whole-line transfer.** The guards had fired
 before miners came under attack. In nine held-out pairs where replaying
@@ -1602,13 +1619,9 @@ upgrade finished only 40 loops before the limit. See
    unit makes progress, then compare an alternate path with keeping the
    order. Check worker losses, unit trades and time to first shot together.
    See `spend-1331/report.md` and [drills](SITUATION-TRAINING.md#compare-orders-under-the-release-limits).
-3. **Worker response to a lone scout.** The damage-triggered pair prevented
-   38 worker deaths in eight attacks, with no pulls for three benign scouts.
-   All used one map and seed. Compare zero, one and two healthy responders
-   in the same attacks on a second map. Keep the smallest response that
-   preserves the workers and mining, returns to work and leaves passing
-   scouts alone. Check the deployed source independently of the copy on
-   main. See `commitments-1027/report.md`.
+3. **Worker response to a lone scout.** Closed on the second map.
+   Retain the damage-triggered pair. See `commitments-1027/report.md`
+   and `slide-1734/report.md`. Expansion builders are a separate case.
 4. **Threats covered by other units.** Resolve whether enough weapons can
    reach the dangerous target before the screen kills the attackers.
    The isolated gun improved, the two-gun trial lost up to 50 Marines vs

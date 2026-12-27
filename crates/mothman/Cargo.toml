@@ -12,6 +12,7 @@ formation = []
 target-rank = []
 pro-micro = []
 drill-feedback = ["pro-micro"]
+drill-choices = ["drill-feedback"]
 
 [dependencies]
 prost = "0.14"

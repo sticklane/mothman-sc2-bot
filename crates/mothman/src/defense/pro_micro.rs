@@ -77,6 +77,28 @@ impl Policy {
     }
 }
 
+// A paired drill only establishes a preference between the two tested
+// actions. Preserve every other prediction and any ongoing engagement.
+#[cfg(feature = "drill-choices")]
+fn first_attack(
+    choice: Choice,
+    prior: usize,
+    actor: u32,
+    nearest: u32,
+    votes: &[[u32; 3]],
+) -> Choice {
+    if prior == 0
+        && choice == Choice::Attack
+        && votes
+            .iter()
+            .any(|&[a, e, count]| a == actor && e == nearest && count > 0)
+    {
+        Choice::Target
+    } else {
+        choice
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History(HashMap<u64, (u32, usize)>);
 impl History {
@@ -141,7 +163,16 @@ impl History {
             shape,
         )?;
         let i = (0..logits.len()).max_by(|a, b| logits[*a].total_cmp(&logits[*b]))?;
-        Some((ACTIONS[i], nearest))
+        let choice = ACTIONS[i];
+        #[cfg(feature = "drill-choices")]
+        let choice = {
+            static VOTES: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+            let votes = VOTES.get_or_init(|| {
+                serde_json::from_str(include_str!("pro_choices.json")).expect("drill choices")
+            });
+            first_attack(choice, prior, unit.kind, nearest.kind, votes)
+        };
+        Some((choice, nearest))
     }
 
     pub(super) fn attack_move(&self, frame: &FramePerception<'_>, unit: &Unit) -> bool {
@@ -250,6 +281,21 @@ fn geometry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "drill-choices")]
+    #[test]
+    fn local_evidence_only_changes_the_supported_first_attack() {
+        let votes = [[1, 2, 3]];
+        let attack = |a, e| first_attack(Choice::Attack, 0, a, e, &votes);
+        assert_eq!(attack(1, 2), Choice::Target);
+        assert_eq!(attack(2, 1), Choice::Attack);
+        assert_eq!(
+            first_attack(Choice::Attack, 1, 1, 2, &votes),
+            Choice::Attack
+        );
+        assert_eq!(first_attack(Choice::Back, 0, 1, 2, &votes), Choice::Back);
+        assert_eq!(first_attack(Choice::Attack, 0, 1, 2, &[]), Choice::Attack);
+    }
 
     #[test]
     fn history_tracks_recipients_and_forgets_stale_and_future_commands() {

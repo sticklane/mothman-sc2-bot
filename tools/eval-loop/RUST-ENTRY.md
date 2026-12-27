@@ -278,6 +278,31 @@ losses. For a different map and each defending race use
 then repeat with Terran and Zerg. The cases `line main side` vary the
 approach. The remaining cases check small attacks and scouting.
 
+### Did the intruder actually hit a worker and move away?
+
+```sh
+python3 -B tools/eval-loop/worker_intrusion.py "$base" "$raider" "$out/contact" \
+  --arena-dir "$arena" --race Protoss --torches --limit 2688 --jobs 2 \
+  --cases drone pass contact hit-walk
+```
+
+Repeat with `--standard` and each race in fresh directories. The last
+two cases isolate one Drone from 5238463. Both keep targeting workers.
+In `hit-walk` a cooldown rise in melee triggers a mineral order and a
+return attack 12 loops later. The replay switched to a Gateway. This
+variant isolates the movement. Require a nearby drop in the targeted
+worker's health plus shields, movement toward the patch, and both
+orders active on their intended targets. Treat the drop as correlated
+evidence within four loops. The separate step-away measurement checks
+separation from the victim.
+
+Inspect `contact.first_hit.site` before comparing pulls. A matching
+`victim_build_order` links the victim to the nearby hall's placement.
+Compare those builders separately from workers at an established base.
+For defenders, check recovery by worker tag. Seeing a Gather target
+and then a hall target suggests a return trip. Only credit actual
+deposits from the economy measurements.
+
 ### Can the first wave fight together at home?
 
 Replay starts [pylon](https://aiarena.net/matches/5238528/),

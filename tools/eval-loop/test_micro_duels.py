@@ -186,6 +186,7 @@ class MicroDuelsTest(TestCase):
                     "scenarios": [
                         {
                             "id": self.case["id"],
+                            "p1_start_xy": [10.5, 20.5],
                             "start_loop": 8,
                             "end_loop": 12,
                             "duel_inputs": capture.name,
@@ -202,6 +203,10 @@ class MicroDuelsTest(TestCase):
             self.assertEqual(micro_duels.run_case(plan)["status"], "failed")
         self.assertEqual(runner.call_count, 1)
         result = micro_duels.read_json(target / "arena.json")["scenarios"][0]
+        with self.assertRaisesRegex(ValueError, "requested starting position"):
+            micro_duels.validate_capture(
+                target, self.case, result, requested_start=[20.5, 10.5]
+            )
         with self.assertRaisesRegex(ValueError, "two-base validation failed"):
             micro_duels.validate_capture(
                 target, self.case, dict(result, two_base_valid=False)

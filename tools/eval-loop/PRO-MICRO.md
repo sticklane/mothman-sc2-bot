@@ -4,6 +4,9 @@ The default Rust bots keep their current combat policy. The Cargo feature
 `pro-micro` runs a frozen imitation policy. The feature `drill-feedback`
 uses the same encoder and the three heads fitted to drill outcomes. Both
 use the normal command scheduler, targeting checks and APM limits.
+The optional `drill-choices` feature tests an additional direct attack
+preference. Leave this feature off for ladder games. It lost more workers
+in the first repeated evaluation.
 Training needs Python, NumPy and PyTorch. Rust inference runs without Python.
 
 ## What the models decide
@@ -216,6 +219,47 @@ halls separately. Match the exact opening with `micro_transfer.py` where
 possible. Same seed and spawn can still produce different facing and release
 timing. Repeat unstable outcomes and audit the receipt before attributing a
 gain. Only training cases can select new practice or update weights.
+
+### Learn from the fight where an order changed
+
+Pass `--local-only` to the training sampler to ignore old whole-game
+preferences when selecting the next fights. It still excludes every
+previous training origin. For the largest shortfall in each matchup,
+prefer a new formation with the same defender and nearest enemy types at
+the affected base. Use roster overlap to break ties. The evidence field
+`repeated_contact_types` describes the roster. Verify actual proximity
+and orders separately. A new opponent composition can change the answer.
+
+```bash
+python3 -B "$scripts/micro_sparring.py" "$battles" "$work/pro/splits.json" \
+  "$work/next-local.json" --round "$work/practice.json" "$work/learner/feedback.json" \
+  --local-only --per-matchup 1
+```
+
+Each `micro_feedback.py` fit also writes `choices.json`. A comparison can
+vote only for an accepted opening switch between a target and a point on
+a credited base. Skip mixed actor and nearest-enemy pairs at that base.
+Count one vote per source replay and unit pairing. Conflicting repeats
+abstain. Keep at least two net independent votes for direct attacks.
+An empty list leaves every neural decision alone.
+
+For an isolated trial, copy the learner's `heads.json` and `choices.json`
+to `crates/mothman/src/defense/pro_feedback.json` and
+`crates/mothman/src/defense/pro_choices.json` together. Build
+`drill-feedback` and `drill-choices` against that same source. The latter
+can keep the controller's direct target when the model proposes an
+attack at a point and the actor has no recent recorded command.
+This condition can recur later in a game. Test whether the orders change
+on both recorded streams. The runner rejects reversed starting sides
+even if the map and seed agree. Retain these failures in the run log.
+
+In the Dec 27 practice round, 12 training pairs gave seven additional
+base preferences. The refit changed probabilities without changing
+commands on 11 valid learner recordings. The extra preference changed
+six of them. In two separate PvZ test scenarios repeated three times,
+it lost 75 Probes versus 48. In two repeats the natural's score fell
+while the team score rose. Keep test outcomes out of the next fit.
+See `slide-1734/report.md` under the arena checks directory.
 
 ## Learning which enemy to shoot
 

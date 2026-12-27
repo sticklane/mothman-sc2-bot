@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from micro_contrast import contrast, line_preferences
 from micro_imitation import ACTIONS
+from micro_preferences import fit as fit_preferences
 from micro_receipts import load, receipts
 from micro_transfer import INTERRUPTED_ENDS, front, read_run
 from torch import nn
@@ -332,6 +333,8 @@ def train(source, out, samples, pairs, reserve):
     (out / "heads.json").write_text(
         json.dumps(updated["heads"], separators=(",", ":"), allow_nan=False) + "\n"
     )
+    choices = fit_preferences(report["pairs"], splits)
+    (out / "choices.json").write_text(json.dumps(choices) + "\n")
     (out / "splits.json").write_bytes((source / "splits.json").read_bytes())
     (out / "feedback.json").write_text(json.dumps(report, indent=1, allow_nan=False))
 

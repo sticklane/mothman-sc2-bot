@@ -2,13 +2,17 @@
 
 import argparse
 from functools import partial
+from math import dist
 
 from front_drill import checked_front, run_cases
+from probe_defense import START
+from worker_contact import contact
 from worker_rush_economy import measure
 
 HOME = [38.5, 141.5]
 APPROACHES = {"line": -8, "main": -4, "side": 6}
 CASES = ["drone", "near", "probe", "pair", "pass", "scv", *APPROACHES]
+TORCHES = ["drone", "near", "probe", "pair", "pass", "scv", "contact", "hit-walk"]
 ATTACKERS = {"Drone": 104, "Probe": 84, "SCV": 45}
 WORKERS = set(ATTACKERS.values())
 
@@ -46,6 +50,81 @@ def scenario(case, *, attacker="Drone", offset=0, attackers=13):
     return spec
 
 
+def torches(case):
+    """Mirror early scouts and isolate one Drone from match 5238463."""
+    if case not in TORCHES:
+        raise ValueError("unknown Torches case")
+    spec = scenario(case)
+    spec["home"] = START["home"]
+    spec["natural"] = [130.5, 159.5]
+    wave = spec["front"][0]
+    wave.update(dx=5, dy=-3 if case == "near" else 2)
+    if case == "pass":
+        spec["withdraw"] = [113.0, 151.0]
+    if case in ("contact", "hit-walk"):
+        wave.update(tick=2000, dx=-0.61, dy=-3.09)
+        spec["natural"] = [123.172607421875, 156.1806640625]
+    if case == "hit-walk":
+        # The replay's mineral click at 2013 preceded a Gateway click at 2027.
+        # Here both arms keep targeting workers to isolate the movement.
+        spec["worker_walk"] = [
+            {
+                "spawn": wave["tick"],
+                "mineral": [131.0, 159.5],
+                "approach": spec["natural"],
+                "cycles": [],
+                "after_hit": 12,
+            }
+        ]
+    return spec
+
+
+def reactive_walk(frames, evidence, report, plan):
+    """Require the observed hit, actual mineral movement and a resumed worker attack."""
+    orders = evidence.get("worker_walk_orders", [])
+    samples = evidence.get("worker_walk_observed", [])
+    if len(orders) != 2 or len(samples) != 2:
+        raise ValueError("incomplete mineral walk")
+    gather, attack = orders
+    actor = report["actor_tag"]
+    hit = report["first_hit"]
+    if (
+        not hit
+        or abs(hit["tick"] - gather[0]) > 4
+        or gather[1:4] != [plan["spawn"], actor, 3666]
+        or attack[:4] != [gather[0] + plan["after_hit"], plan["spawn"], actor, 23]
+    ):
+        raise ValueError("walk did not follow worker contact")
+    for order, sample, abilities in zip(
+        orders, samples, ((1, 1183, 3666), (23, 3674)), strict=True
+    ):
+        if (
+            sample[:2] != [order[0] + 4, actor]
+            or sample[2] not in abilities
+            or sample[3] != order[4]
+        ):
+            raise ValueError("walk command was not observed on its target")
+    positions = {
+        f["tick"]: {u[0]: u for u in f.get("units", [])}
+        for f in frames
+        if f["tick"] in (gather[0], attack[0])
+    }
+    start = positions.get(gather[0], {}).get(actor)
+    end = positions.get(attack[0], {}).get(actor)
+    victim = positions.get(attack[0], {}).get(attack[4])
+    if not start or not end or not victim or victim[1] or victim[2] not in WORKERS:
+        raise ValueError("missing Drone or worker target")
+    progress = dist(start[3:5], plan["mineral"]) - dist(end[3:5], plan["mineral"])
+    if progress <= 0:
+        raise ValueError("no progress toward mineral")
+    return {
+        "gather": gather[0],
+        "attack": attack[0],
+        "progress": progress,
+        "worker_tag": victim[0],
+    }
+
+
 def review(path, limit, hashes, *, settings, build=scenario):
     raid = build(path.stem)
     host, game, frames, evidence = checked_front(path, limit, hashes, raid, **settings)
@@ -68,7 +147,22 @@ def review(path, limit, hashes, *, settings, build=scenario):
             u[0] for u in f.get("units", []) if not u[1] and u[2] in WORKERS
         }.intersection(c["tags"])
     ]
+    details = {}
+    if (
+        len(raid["front"]) == 1
+        and raid["front"][0]["count"] == 1
+        and raid["front"][0]["kind"] == ATTACKERS["Drone"]
+    ):
+        report = contact(frames, evidence, start=raid["front"][0]["tick"], end=limit)
+        details["contact"] = report
+        if path.stem == "contact" and not report["first_hit"]:
+            raise ValueError("no worker contact in control")
+        if raid.get("worker_walk"):
+            details["walk"] = reactive_walk(
+                frames, evidence, report, raid["worker_walk"][0]
+            )
     return {
+        **details,
         "case": path.stem,
         "deaths": deaths,
         "lost": sum(o == side for _, o, _ in deaths),
@@ -90,6 +184,9 @@ def review(path, limit, hashes, *, settings, build=scenario):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--race", choices=["Protoss", "Terran", "Zerg"], required=True)
+    parser.add_argument(
+        "--torches", action="store_true", help="Use the Torches scout and contact cases"
+    )
     parser.add_argument("--standard", action="store_true", help="Use the macro opening")
     parser.add_argument(
         "--attacker", choices=ATTACKERS, default="Drone", help="Mass pulls only"
@@ -116,11 +213,16 @@ if __name__ == "__main__":
         "arena": "MagannathaAIE_v2.SC2Map",
         "rush": not args.standard,
     }
+    if args.torches:
+        if args.offset or args.attackers != 13 or args.attacker != "Drone":
+            parser.error("mass attacks require the default map")
+        settings.update(seed=START["replay"], arena=START["map"])
+        build = torches
     run_cases(
         __doc__,
         build,
         partial(review, settings=settings, build=build),
-        cases=CASES,
+        cases=TORCHES if args.torches else CASES,
         limits=[2688, 3360],
         argv=rest,
         **settings,

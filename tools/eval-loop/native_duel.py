@@ -386,6 +386,14 @@ def validate_worker_walk(evidence, plan):
         for gather, attack in walk["cycles"]
         for tick, ability in ((gather, 3666), (attack, 23))
     }
+    # The first shot may land on a different observation in each run.
+    # A reactive plan permits a single Gather and fixes the return offset.
+    reactive = {w["spawn"]: w["after_hit"] for w in plan if "after_hit" in w}
+    if any(
+        type(duration) is not int or duration <= 0 or duration % 4
+        for duration in reactive.values()
+    ) or any(w["cycles"] for w in plan if w["spawn"] in reactive):
+        raise ValueError("invalid reactive worker walk")
     orders = evidence.get("worker_walk_orders", [])
     observations = evidence.get("worker_walk_observed", [])
     if not all(isinstance(rows, list) for rows in (orders, observations)):
@@ -401,6 +409,11 @@ def validate_worker_walk(evidence, plan):
             raise ValueError("invalid worker walk order")
         tick, spawn, actor, ability, _ = row
         key = (tick, spawn, ability)
+        if spawn in reactive and ability == 3666:
+            if tick % 4 or tick <= spawn + 4:
+                raise ValueError("worker walk before attack")
+            expected.add(key)
+            expected.add((tick + reactive.pop(spawn), spawn, 23))
         if key not in expected or actors.setdefault(spawn, actor) != actor:
             raise ValueError("unexpected worker walk order")
         expected.remove(key)
