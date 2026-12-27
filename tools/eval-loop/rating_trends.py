@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from string import Template
@@ -22,6 +23,29 @@ bots(userId:"$owner",first:50){edges{node{
     }}}
   }
 }}}""")
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def fetch_page(session, selection):
+    from requests.exceptions import ConnectionError, HTTPError, SSLError, Timeout
+
+    # Retry the same offset without advancing the roster or yielding any rows.
+    for delay in (1, 2, None):
+        try:
+            return query(session, selection)
+        except HTTPError as exc:
+            if (
+                delay is None
+                or exc.response is None
+                or exc.response.status_code not in RETRY_STATUSES
+            ):
+                raise
+        except SSLError:
+            raise
+        except (ConnectionError, Timeout):
+            if delay is None:
+                raise
+        time.sleep(delay)
 
 
 def fetch(session, since):
@@ -33,7 +57,7 @@ def fetch(session, since):
             since=since.isoformat(),
             offset=offset,
         )
-        nodes = [e["node"] for e in query(session, selection)["bots"]["edges"]]
+        nodes = [e["node"] for e in fetch_page(session, selection)["bots"]["edges"]]
         page = [n for n in nodes if n["name"] in pending]
         if sorted(n["name"] for n in page) != sorted(pending):
             raise ValueError("Roster changed or incomplete")

@@ -1,6 +1,9 @@
 import unittest
+from unittest.mock import Mock, call, patch
 
-from rating_trends import series, utc_time
+from rating_trends import fetch, fetch_page, series, utc_time
+from requests import Response
+from requests.exceptions import HTTPError, SSLError, Timeout
 from target_choices import summary
 
 BOT = {
@@ -52,6 +55,60 @@ def page(*rows, more=False):
 
 
 class RatingTests(unittest.TestCase):
+    def test_retries_the_failed_offset_without_restarting_pagination(self):
+        def response(bot):
+            reply = Mock()
+            reply.json.return_value = {"data": {"bots": {"edges": [{"node": bot}]}}}
+            return reply
+
+        bad_gateway = Response()
+        bad_gateway.status_code = 502
+        first, second = page(more=True), page(event(3, 31, 40, 4))
+        session = Mock()
+        session.get.side_effect = [
+            response(first),
+            bad_gateway,
+            Timeout(),
+            response(second),
+        ]
+        with (
+            patch("rating_trends.ENGINES", {"Mothman-P"}),
+            patch("rating_trends.time.sleep") as sleep,
+        ):
+            pages = list(fetch(session, CAPTURE))
+        self.assertEqual([p["bots"] for p in pages], [[first], [second]])
+        queries = [c.kwargs["params"]["query"] for c in session.get.call_args_list]
+        self.assertIn("offset:0,", queries[0])
+        self.assertIn("offset:100,", queries[1])
+        self.assertEqual(queries[1:], [queries[1]] * 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_stops_after_three_transient_failures(self):
+        session = Mock()
+        session.get.side_effect = Timeout()
+        with patch("rating_trends.time.sleep") as sleep, self.assertRaises(Timeout):
+            fetch_page(session, "bots")
+        self.assertEqual(session.get.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_propagates_permanent_request_and_graphql_errors(self):
+        bad_request = Response()
+        bad_request.status_code = 400
+        graphql_error = Mock()
+        graphql_error.json.return_value = {"errors": [{"message": "Invalid query"}]}
+        for result, error in (
+            (bad_request, HTTPError),
+            (SSLError(), SSLError),
+            (graphql_error, ValueError),
+        ):
+            with self.subTest(error=error), patch("rating_trends.time.sleep") as sleep:
+                session = Mock()
+                session.get.side_effect = [result]
+                with self.assertRaises(error):
+                    fetch_page(session, "bots")
+                self.assertEqual(session.get.call_count, 1)
+                sleep.assert_not_called()
+
     def test_inherited_games_and_simultaneous_starts(self):
         rows = [
             page(event(1, 2, 3, 4), event(2, 12, 43, 0), more=True),
