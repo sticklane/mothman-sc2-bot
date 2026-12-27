@@ -177,6 +177,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pulled_line_can_still_train_the_first_marine_when_the_barracks_finishes() {
+        let (mut world, data) = setup();
+        world.allies.get_mut(&2).unwrap().progress = 0.75;
+        let mut frame = Frame::observe(
+            &world,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        let allowed = |f: &Frame, minerals| {
+            f.worker_leaves_reinforcement(
+                &f.combat,
+                Resources {
+                    minerals,
+                    supply_halves: 4,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(allowed(&frame, 85));
+        frame.worker_raid = true;
+        assert!(!allowed(&frame, 85));
+        assert!(allowed(&frame, 100));
+    }
+
+    #[test]
     fn follow_up_needs_an_explicit_shortfall_and_funding_for_a_worker_and_defender() {
         let (mut world, data) = setup();
         world.allies.get_mut(&1).unwrap().kind = ORBITAL;

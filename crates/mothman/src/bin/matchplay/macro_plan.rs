@@ -1524,6 +1524,15 @@ impl Frame {
     // line. Beyond that, a hire must leave both the cost and a producer
     // for reinforcements until the basic troops are back.
     fn worker_leaves_reinforcement(&self, line: &CombatProduction, bank: Resources) -> bool {
+        // A pulled mineral line may deliver nothing before the first
+        // combat producer finishes. Leave its opening order affordable.
+        if self.worker_raid
+            && !self.has_defender()
+            && self.building.observed_pending()
+            && !Escrow::now(self.combat.price()).permits(bank, self.workers.price())
+        {
+            return false;
+        }
         let mut slots = line.open_slots();
         let Some(first) = slots.next() else {
             return true;

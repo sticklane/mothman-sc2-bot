@@ -3,6 +3,73 @@
 use super::*;
 use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, ground_reach, town_hall, worker};
 
+// Project the workers toward the threat. If most are beyond the back
+// edge of the hall, the direct approach crosses its footprint.
+fn behind_hall(hall: &Unit, foe: &Unit, local: &[&Unit]) -> bool {
+    let (dx, dy) = (foe.x - hall.x, foe.y - hall.y);
+    let edge = -hall.radius * dx.hypot(dy);
+    local
+        .iter()
+        .filter(|w| (w.x - hall.x) * dx + (w.y - hall.y) * dy < edge)
+        .count()
+        * 2
+        > local.len()
+}
+
+// A loaded worker can replace a Gather with a trip back to its hall.
+// SC2 can insert an acquired victim ahead of the original attack point.
+// Preserve other queues, including explicit gathering after an attack.
+fn can_withdraw(world: &World, w: &Unit, hall: &Unit, contacts: &[&Unit]) -> bool {
+    if w.buffs.iter().any(|b| matches!(b, 271..=275)) {
+        return false;
+    }
+    let attack = |o: &Order| matches!(o.ability, ATTACK | 3674);
+    match w.orders.as_slice() {
+        [] => true,
+        [order] => attack(order) || harvesting(world, w).is_some(),
+        [target, point] => {
+            attack(target)
+                && attack(point)
+                && target.target != 0
+                && point.target == 0
+                && point.point.is_some_and(|(x, y)| {
+                    distance_sq(xy(hall), (x.into(), y.into())) <= MINERAL_RADIUS.powi(2)
+                })
+                && contacts.iter().any(|e| e.tag == target.target)
+        }
+        _ => false,
+    }
+}
+
+fn escape_patch(
+    world: &World,
+    w: &Unit,
+    hall: &Unit,
+    contacts: &[&Unit],
+    hazards: &[Hazard],
+) -> Option<u64> {
+    let clearance = |u: &Unit| {
+        contacts
+            .iter()
+            .map(|foe| distance_sq(xy(foe), xy(u)))
+            .min_by(f64::total_cmp)
+            .unwrap_or_default()
+    };
+    let start = clearance(w);
+    world
+        .neutral
+        .values()
+        .filter(|p| {
+            p.mineral_contents > 0
+                && Some(p.tag) != harvesting(world, w)
+                && distance_sq(xy(hall), xy(p)) <= MINERAL_RADIUS.powi(2)
+                && clearance(p) > start + f64::from(w.radius).powi(2)
+                && opens_hazards(xy(w), xy(p), w, hazards)
+        })
+        .min_by(|a, b| by_distance(xy(w), a, b))
+        .map(|p| p.tag)
+}
+
 impl MineralSupport {
     pub(super) fn worker_defense(
         &self,
@@ -85,6 +152,53 @@ impl MineralSupport {
                         && !w.lifted()
                 })
                 .collect();
+            // Pulling through a town hall splits the line into two streams.
+            // Let the attackers come around it while the miners stay together.
+            if workers >= 3
+                && !escorted
+                && !pressure.affects(&[hall.tag])
+                && behind_hall(hall, foe, &local)
+                && !contacts.iter().any(|e| {
+                    local.iter().any(|w| {
+                        let reach = f64::from(hall.radius + w.radius + e.radius);
+                        distance_sq(xy(e), xy(w)) <= reach * reach
+                    })
+                })
+            {
+                continue;
+            }
+            // A wounded worker taking concentrated melee fire can mineral-walk
+            // out of the surround while the rest of the line keeps fighting.
+            if workers >= 3 {
+                let retreat = local
+                    .iter()
+                    .copied()
+                    .filter(|w| can_withdraw(world, w, hall, &contacts))
+                    .filter(|w| {
+                        let health = w.health + w.shield;
+                        let maximum = w.health_max + w.shield_max;
+                        pressure.affects(&[w.tag]) || health * 4. <= maximum * 3.
+                    })
+                    .filter(|w| {
+                        contacts
+                            .iter()
+                            .filter(|e| intercept(e, &data.units[&e.kind], w, hazards))
+                            .nth(1)
+                            .is_some()
+                    })
+                    .min_by(|a, b| {
+                        (a.health + a.shield)
+                            .total_cmp(&(b.health + b.shield))
+                            .then_with(|| a.tag.cmp(&b.tag))
+                    });
+                if let Some(w) = retreat
+                    && let Some(patch) = escape_patch(world, w, hall, &contacts, hazards)
+                {
+                    out.push(harvest(w.tag, patch, Intent::Escape));
+                    claimed.insert(w.tag);
+                    local.retain(|u| u.tag != w.tag);
+                }
+            }
             // Count existing attacks before recruiting more miners. Idle workers
             // return through the normal mining allocator once the point clears.
             let fighting = local
@@ -102,6 +216,16 @@ impl MineralSupport {
                     || harvesting(world, w).is_some()
                     || (w.orders.len() == 1 && crate::perception::returning_minerals(w))
             });
+            // Keep hurt miners at work until recovered. If the enemy
+            // can reach them they still have to fight.
+            if workers >= 3 {
+                local.retain(|w| {
+                    2. * (w.health + w.shield) > w.health_max + w.shield_max
+                        || contacts
+                            .iter()
+                            .any(|foe| intercept(foe, &data.units[&foe.kind], w, hazards))
+                });
+            }
             local.sort_by(|a, b| by_distance(xy(foe), a, b));
             let tags: Vec<_> = local
                 .into_iter()
@@ -166,7 +290,7 @@ mod tests {
 
     fn respond_under_pressure(world: &World, pressure: &Pressure) -> Vec<Proposal> {
         let mut data = UnitData::default();
-        for kind in [45, 84, 48] {
+        for kind in [45, 84, 48, 104] {
             data.units.insert(
                 kind,
                 UnitType {
@@ -180,6 +304,141 @@ mod tests {
 
     fn respond(world: &World) -> Vec<Proposal> {
         respond_under_pressure(world, &Pressure::default())
+    }
+
+    #[test]
+    fn miners_let_a_mass_pull_round_the_hall_but_engage_at_the_line() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        world.allies.get_mut(&1).unwrap().radius = 2.5;
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                ..world.enemies[&4].clone()
+            },
+        );
+        for e in world.enemies.values_mut() {
+            e.x = -8.;
+        }
+        assert!(respond(&world).is_empty());
+        for e in world.enemies.values_mut() {
+            e.x = 10.;
+        }
+        assert_eq!(respond(&world)[0].tags.len(), 6);
+    }
+
+    #[test]
+    fn a_wounded_miner_only_rejoins_when_cornered_or_recovered() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                ..world.enemies[&4].clone()
+            },
+        );
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.health = 10.;
+        miner.health_max = 40.;
+        assert!(respond(&world).iter().all(|p| !p.tags.contains(&10)));
+        world.allies.get_mut(&10).unwrap().health = 40.;
+        assert!(respond(&world).iter().any(|p| p.tags.contains(&10)));
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.health = 10.;
+        miner.x = 8.;
+        world.neutral.clear();
+        miner.orders.clear();
+        assert!(respond(&world).iter().any(|p| p.tags.contains(&10)));
+    }
+
+    #[test]
+    fn a_focus_victim_withdraws_while_the_line_fights() {
+        for kind in [45, 84, 104] {
+            let mut world = World::default();
+            line(&mut world, 0);
+            world.enemies.insert(
+                5,
+                Unit {
+                    tag: 5,
+                    ..world.enemies[&4].clone()
+                },
+            );
+            world.neutral.insert(
+                6,
+                Unit {
+                    tag: 6,
+                    x: 4.,
+                    ..world.neutral[&2].clone()
+                },
+            );
+            let victim = world.allies.get_mut(&10).unwrap();
+            victim.kind = kind;
+            victim.x = 7.9;
+            victim.health = 8.;
+            victim.health_max = 40.;
+            let proposals = respond(&world);
+            assert_eq!(proposals[0], harvest(10, 6, Intent::Escape));
+            assert_eq!(proposals[1].order.ability, ATTACK);
+            assert_eq!(proposals[1].tags.len(), 6);
+            assert!(!proposals[1].tags.contains(&10));
+        }
+    }
+
+    #[test]
+    fn an_acquired_target_can_yield_to_escape_if_the_worker_has_no_cargo() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        world.enemies.insert(
+            5,
+            Unit {
+                tag: 5,
+                ..world.enemies[&4].clone()
+            },
+        );
+        world.neutral.insert(
+            6,
+            Unit {
+                tag: 6,
+                x: 4.,
+                ..world.neutral[&2].clone()
+            },
+        );
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.x = 7.9;
+        miner.health = 8.;
+        miner.health_max = 40.;
+        miner.orders = vec![
+            Order {
+                ability: ATTACK,
+                target: 3,
+                point: None,
+            },
+            Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some((8., 0.)),
+            },
+        ];
+        assert_eq!(respond(&world)[0], harvest(10, 2, Intent::Escape));
+
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.buffs.push(271);
+        assert!(respond(&world).iter().all(|p| p.intent != Intent::Escape));
+
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.buffs.clear();
+        miner.orders[1].point = Some((90., 120.));
+        assert!(respond(&world).iter().all(|p| p.intent != Intent::Escape));
+
+        let miner = world.allies.get_mut(&10).unwrap();
+        miner.orders[1] = Order {
+            ability: GATHER,
+            target: 2,
+            point: None,
+        };
+        assert!(respond(&world).iter().all(|p| p.intent != Intent::Escape));
     }
 
     #[test]

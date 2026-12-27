@@ -705,10 +705,8 @@ pub fn play(
                         .is_some_and(|gas| trace.ready(gas.ability()));
             }
             danger
-        } else if pool.is_some() || ((support_tech || expand) && race != WorkerRace::Zerg) {
-            threats::observe(&world, &data, &map)
         } else {
-            threats::Threats::default()
+            threats::observe(&world, &data, &map)
         };
         frame.worker_raid = danger.workers;
         let threatened = danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
