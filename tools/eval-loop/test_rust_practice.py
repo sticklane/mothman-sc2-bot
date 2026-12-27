@@ -25,6 +25,32 @@ class PracticeTests(unittest.TestCase):
             rust_practice.practice(root, root, rust_practice.ENTRY_BATCH, {}, jobs=3)
             self.assertEqual(run.call_args.kwargs, {"jobs": 3})
 
+    def test_entry_name_does_not_also_launch_its_variants(self):
+        catalog = json.loads(rust_entry.CATALOG.read_bytes())
+        name = "entry-tanuki"
+        case = next(c for c in catalog["scenarios"] if c["id"] == name)
+        with tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            path = root / "fixture.json"
+            path.write_text(json.dumps({"scenarios": [case]}))
+            (root / "maps").mkdir()
+            (root / "maps" / case["map"]).touch()
+            archives = {p: {"previous": "hash"} for p in rust_entry.PROFILES.values()}
+            for profile in archives:
+                (root / profile / "bots").mkdir(parents=True)
+            with (
+                patch.object(rust_entry, "CATALOG", path),
+                patch.object(rust_entry, "CASES", {name: rust_entry.CASES[name]}),
+                patch.object(
+                    rust_entry, "play_side", side_effect=InterruptedError
+                ) as play,
+                self.assertRaises(InterruptedError),
+            ):
+                rust_entry.run(root, root, archives)
+            command = play.call_args.args[1]
+            self.assertNotIn("--scenario", command)
+            self.assertEqual(command[command.index("--scenario-ids") + 1], name)
+
     def test_duplicate_entry_paths_fail_before_any_game_starts(self):
         catalog = json.loads(rust_entry.CATALOG.read_bytes())
         catalog["scenarios"][-1] = catalog["scenarios"][0]

@@ -171,7 +171,7 @@ def run(out, arena, archives, *, jobs=1):
                     str(out / "starts.json"),
                     "--scenarios",
                     str(catalog),
-                    "--scenario",
+                    "--scenario-ids",
                     name,
                     "--out",
                     str(directory / "arena.json"),
