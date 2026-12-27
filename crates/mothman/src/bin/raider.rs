@@ -310,10 +310,9 @@ impl Raid {
                 || self.withdraw.is_some()
                 || self.flight.is_some()
                 || !self.advance_points.is_empty()
-                || !guests.clone().any(|w| matches!(w.kind, 45 | 84 | 104))
-                || !guests.clone().any(|w| !matches!(w.kind, 45 | 84 | 104)))
+                || !guests.clone().any(|w| matches!(w.kind, 45 | 84 | 104)))
         {
-            return Err("worker focus requires an advancing mixed ground front");
+            return Err("worker focus requires an advancing worker group");
         }
         let mut ships = guests.clone().filter(|w| payload(w.kind).is_some());
         let ship = ships.next();
@@ -536,7 +535,7 @@ impl Raid {
             .map(|(_, _, tag)| Target::Unit(tag))
     }
 
-    fn mixed_worker_target(
+    fn shared_worker_target(
         &self,
         focus: WorkerFocus,
         world: &World,
@@ -1123,7 +1122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let worker_focus = raid.worker_focus.filter(|_| worker(actor));
             let next =
                 if let (Some(focus), Some(previous)) = (worker_focus, ordered.get(&actor.tag)) {
-                    raid.mixed_worker_target(focus, &world, &data, previous)
+                    raid.shared_worker_target(focus, &world, &data, previous)
                 } else if let Some(tick) = raid.breach_at {
                     raid.breach_target(actor, &world, tick, ordered.get(&actor.tag))
                 } else if raid.focus
@@ -1482,6 +1481,9 @@ mod tests {
         assert!(raid.validate(100, "Zerg").is_err());
         raid.advance = true;
         raid.front.as_mut().unwrap().remove(1);
+        raid.worker_focus = Some(WorkerFocus::Worker);
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.front.as_mut().unwrap()[0].kind = 73;
         assert!(raid.validate(100, "Zerg").is_err());
 
         let mut world = World::default();
@@ -1520,15 +1522,15 @@ mod tests {
             );
         }
         assert_eq!(
-            raid.mixed_worker_target(WorkerFocus::Combat, &world, &data, &Target::None),
+            raid.shared_worker_target(WorkerFocus::Combat, &world, &data, &Target::None),
             Some(Target::Unit(3))
         );
         assert_eq!(
-            raid.mixed_worker_target(WorkerFocus::Combat, &world, &data, &Target::Unit(1)),
+            raid.shared_worker_target(WorkerFocus::Combat, &world, &data, &Target::Unit(1)),
             Some(Target::Unit(1))
         );
         assert_eq!(
-            raid.mixed_worker_target(WorkerFocus::Worker, &world, &data, &Target::None),
+            raid.shared_worker_target(WorkerFocus::Worker, &world, &data, &Target::None),
             Some(Target::Unit(2))
         );
     }

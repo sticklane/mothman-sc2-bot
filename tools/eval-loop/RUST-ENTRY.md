@@ -192,6 +192,38 @@ targeting that hall. Compare all SCV deaths and income separately.
 Extend the cutoff to 2016 to check for later losses, pairing each
 scenario again at that cutoff.
 
+### Can workers defend the line against a concentrated attack?
+
+In [5238463](https://aiarena.net/matches/5238463/) two Drones appeared
+first. A second group of 13 then killed 14 Probes before the first Zealot
+finished. Start each Drone near its first visible position in the Protoss
+view. The two groups are independent so removing the scouts leaves the
+main attack on its original schedule.
+
+```sh
+python3 -B tools/eval-loop/probe_defense.py "$base" "$raider" "$out/base" \
+  --arena-dir "$arena" --jobs 3
+python3 -B tools/eval-loop/probe_defense.py "$candidate" "$raider" "$out/new" \
+  --arena-dir "$arena" --shadow "$base" --jobs 3
+```
+
+Use the same raider on both sides. Add `--review` to check saved runs.
+The shared group chooses a visible worker near the destination. In the
+nearest group each Drone chooses a nearby worker. Both keep an acquired
+target until it is lost. Compare these attacks with scouts alone and an
+attack-move. Both groups can concentrate on one target even when that
+target is hard to reach. The score `peak_focus` counts distinct attackers
+ordered onto the same unit in one observation. It cannot measure hits or
+how long the target stayed selected. The recorded opponent also switched
+between gathering and attacking. That movement is absent from this drill.
+
+Repeat in fresh directories with `--limit 4032` to check mining at three
+minutes. Report assigned workers, minerals, first Zealot and both sides'
+losses. For a different map and each defending race use
+`worker_intrusion.py --race Protoss` with the same positional arguments,
+then repeat with Terran and Zerg. The cases `line main side` vary the
+approach. The remaining cases check small attacks and scouting.
+
 ### Can the first wave fight together at home?
 
 Replay starts [pylon](https://aiarena.net/matches/5238528/),

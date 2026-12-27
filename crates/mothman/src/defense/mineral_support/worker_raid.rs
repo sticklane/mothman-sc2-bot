@@ -95,10 +95,12 @@ impl MineralSupport {
                         .is_some_and(|o| matches!(o.ability, ATTACK | 3674))
                 })
                 .count();
+            // A worker dropping off minerals can defend with the others.
+            // Leave queued jobs, builders and gas deliveries alone.
             local.retain(|w| {
                 w.orders.is_empty()
                     || harvesting(world, w).is_some()
-                    || (escorted && w.orders.len() == 1 && crate::perception::returning_minerals(w))
+                    || (w.orders.len() == 1 && crate::perception::returning_minerals(w))
             });
             local.sort_by(|a, b| by_distance(xy(foe), a, b));
             let tags: Vec<_> = local
@@ -233,6 +235,26 @@ mod tests {
         let orders = MineralSupport::available_orders(defense.clone(), |tag| tag == 13);
         assert_eq!(orders[0].tags, [12, 14, 15]);
         assert!(MineralSupport::available_orders(defense, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_worker_pull_recruits_nearby_mineral_carriers_and_preserves_other_jobs() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        for tag in 10..13 {
+            let w = world.allies.get_mut(&tag).unwrap();
+            w.orders[0].ability = 299;
+            w.orders[0].target = 1;
+            w.buffs = vec![if tag == 11 { 273 } else { 271 }];
+        }
+        world
+            .allies
+            .get_mut(&12)
+            .unwrap()
+            .orders
+            .push(Order::default());
+        // The nearest eligible mineral carrier can join immediately.
+        assert_eq!(respond(&world)[0].tags, [10, 13, 14, 15]);
     }
 
     #[test]

@@ -177,6 +177,25 @@ decisions. Historical Racket experiments are outside the active queue.
    deficit persisted for a minute with no tracked army losses. Trace
    earlier purchases there. See `commit-0805/roster-pilot/report.md`.
 
+   **Dec 27, defending against a worker rush.** In 5238463 two scouts
+   preceded 13 Drones. Twelve picked the same Probe, then some used
+   gather orders in combat. Fourteen Probes died without a return kill.
+   In [two reconstructed attacks](RUST-ENTRY.md#can-workers-defend-the-line-against-a-concentrated-attack)
+   12 Drones were ordered onto one Probe in a single observation. The
+   live build lost three Probes against a group aiming near the Nexus
+   and 15 when each Drone chose the closest worker. Keep both controls.
+   The guest cannot yet replicate the alternating gather orders.
+
+   Letting nearby mineral carriers defend immediately reduced Probe
+   deaths from 83 to 58 over ten two-minute pairs. In five longer pairs,
+   assigned workers at three minutes rose from 12 to 28. Across nine
+   mass attacks on Magannatha, worker losses fell from 78 to 57 with
+   Protoss flat. Against the two scouts alone on Torches, the change
+   cost one Probe twice. Two additional shared-target control runs hit
+   delayed Gateway errors with units on the site. Exclude those pairs.
+   Check mineral income, return to work, and construction under pressure
+   alongside kills. See `focus-0906/report.md`.
+
    **Dec 27, assembling the first wave.** In 5238528 three of nine
    Marines waited at a separate Barracks until after the first death.
    Changing aim alone saved none in a reconstruction. Gathering waiting

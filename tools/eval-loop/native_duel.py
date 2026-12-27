@@ -495,47 +495,53 @@ def validate_front_evidence(
     if worker_raid and len({row[1] for row in targets}) > planned:
         raise ValueError("unexpected worker raiders")
     worker_waves = [wave for wave in defenders if wave["kind"] in (45, 84, 104)]
-    mixed_targets = (
+    group_targets = (
         evidence.get("worker_focus_targets", []) if isinstance(evidence, dict) else []
     )
     recorded_focus = (
         evidence.get("worker_focus") if isinstance(evidence, dict) else None
     )
-    if recorded_focus != worker_focus or not isinstance(mixed_targets, list):
-        raise ValueError("missing or unexpected mixed worker focus evidence")
+    if recorded_focus != worker_focus or not isinstance(group_targets, list):
+        raise ValueError("missing or unexpected worker group focus evidence")
     if worker_focus is not None:
         if (
             worker_focus not in ("combat", "worker")
             or not advance
             or focus
             or not worker_waves
-            or len(worker_waves) == len(defenders)
-            or not mixed_targets
+            or not group_targets
         ):
-            raise ValueError("missing or unexpected mixed worker focus evidence")
-        first_worker_tick = min(wave["tick"] for wave in worker_waves)
+            raise ValueError("missing or unexpected worker group focus evidence")
+        # A worker gets its advance order on the first observation after
+        # spawning. It can take a named target on the observation after that.
+        ready = sorted(
+            wave["tick"] + 8 for wave in worker_waves for _ in range(wave["count"])
+        )
         last = {}
-        for row in mixed_targets:
+        prior_event = 0
+        for row in group_targets:
             if (
                 not isinstance(row, list)
                 or len(row) != 4
                 or any(type(value) is not int or value <= 0 for value in row)
             ):
-                raise ValueError("invalid mixed worker focus order")
+                raise ValueError("invalid worker group focus order")
             tick, actor, target, kind = row
-            prior_tick, prior_target = last.get(actor, (first_worker_tick + 4, None))
+            prior_tick, prior_target = last.get(actor, (0, None))
             if (
                 tick % 4
+                or tick < prior_event
                 or tick <= prior_tick
                 or target == prior_target
                 or ((kind in (45, 84, 104, 268)) != (worker_focus == "worker"))
             ):
-                raise ValueError("invalid mixed worker focus order")
+                raise ValueError("invalid worker group focus order")
+            prior_event = tick
             last[actor] = tick, target
-        if len(last) > sum(wave["count"] for wave in worker_waves):
-            raise ValueError("unexpected mixed worker focus actor")
-    elif mixed_targets:
-        raise ValueError("unexpected mixed worker focus evidence")
+            if len(last) > len(ready) or tick < ready[len(last) - 1]:
+                raise ValueError("unexpected worker group focus actor")
+    elif group_targets:
+        raise ValueError("unexpected worker group focus evidence")
     moves = evidence.get("withdrawals", []) if isinstance(evidence, dict) else []
     if withdraw is not None:
         if (
@@ -578,7 +584,7 @@ def validate_front_evidence(
                 ("front_spawned", total),
                 (
                     "issued",
-                    issued + len(targets) + len(mixed_targets) + extra
+                    issued + len(targets) + len(group_targets) + extra
                     if advance
                     else len(steps),
                 ),
@@ -968,11 +974,8 @@ def run_duel(
                 or spec.get("advance_points")
                 or any(spec.get(key) is not None for key in ("withdraw", "flight"))
                 or not guest_kinds.intersection((45, 84, 104))
-                or not guest_kinds.difference((45, 84, 104))
             ):
-                raise ValueError(
-                    "worker focus requires an advancing mixed ground front"
-                )
+                raise ValueError("worker focus requires an advancing worker group")
         breach_at = spec.get("breach_at")
         if breach_at is not None:
             if not front_drill or guest_race != "Zerg":
