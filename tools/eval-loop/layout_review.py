@@ -9,6 +9,7 @@ from math import dist
 from pathlib import Path
 
 from layout_choices import TIMING_BUILDINGS, match_choices
+from layout_geometry import home_geometry
 from maxout_manifest import manifest
 from play_review import BASE, FPS, clean, encode, norm_map, parse, profile, save
 from wall_drills import GROUND, GUARDS, SIZES, lanes, tiles, touches
@@ -506,13 +507,21 @@ def nearer_second_hall(game, site):
 def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WINDOWS):
     # Each building and passage metric gets its own context and peers.
     cutoff = wall_windows.get("wall_opening")
-    match_choices(sides, subject, OPEN if cutoff is None else min(cutoff, OPEN))
+    horizon = OPEN if cutoff is None else min(cutoff, OPEN)
+    match_choices(sides, subject, horizon)
     pools = defaultdict(list)
     reference_sites = {}
     timing_pools = defaultdict(list)
     producer_timing_pools = defaultdict(list)
     observed = {key: {} for key in wall_windows}
     compare_timing_and_walls = subject in {"ladder", "practice"}
+    geometry = {
+        (g["sha"], g["side"]): home_geometry(g, WIDTHS, horizon)
+        for g in sides
+        if compare_timing_and_walls
+        and g["split"] in (reference, subject)
+        and g.get("end", 0) >= horizon
+    }
     for g in sides:
         if (g["year"] or 0) < 2024:
             continue
@@ -566,6 +575,7 @@ def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WIND
         g["peers"] = [ref(p) for p in peers(pool)]
         g["second_hall"] = None
         if compare_timing_and_walls:
+            g["geometry"] = match_geometry(g, pool, peers, geometry)
             for key, until in wall_windows.items():
                 g[key] = match_wall(g, pool, peers, observed[key], until=until)
             g["timing"], g["timing_status"] = match_timing(g, timing_pools, peers)
@@ -671,24 +681,59 @@ def activity(g, *, until=None):
     ]
 
 
+def exposed_peers(game, available, distinct):
+    same = list(distinct(p for p in available if same_openings(game, p)))
+    if len(same) >= 3:
+        return same, "same_openings"
+    selected = list(distinct(available))
+    return selected, "wider" if len(selected) >= 3 else "sparse"
+
+
+def match_geometry(game, ranked, distinct, geometry):
+    """Compare the same observation window, even without enemy contact."""
+
+    def summary(p):
+        return geometry.get((p["sha"], p["side"]), {})
+
+    result = {}
+    for group, fields in (
+        ("layout", ("touching_pair", "chain", "one_tile_gap")),
+        ("depot", ("first_lower_adjacent",)),
+    ):
+        if summary(game).get(fields[0]) is None:
+            continue
+        available = [p for p in ranked if summary(p).get(fields[0]) is not None]
+        selected, status = exposed_peers(game, available, distinct)
+        result[group] = {
+            "status": status,
+            "us": {k: summary(game)[k] for k in fields},
+            "peers": [[p["sha"], p["side"]] for p in selected],
+            "pro": {
+                k: sum(summary(p)[k] for p in selected) / len(selected) for k in fields
+            }
+            if status != "sparse"
+            else {},
+        }
+        if group == "layout" and status != "sparse":
+            # A repeated pair counts once per replay side. Keep the first
+            # time our sites coexisted for a direct link into the replay.
+            counts = Counter(key for p in selected for key in summary(p)["contacts"])
+            result[group]["contacts"] = summary(game)["contacts"]
+            result[group]["pro_contacts"] = {
+                key: n / len(selected) for key, n in counts.items()
+            }
+    return result
+
+
 def match_wall(game, ranked, distinct, observed, *, until):
     own = activity(game, until=until)
     result = {}
-    exact = [p for p in ranked if same_openings(game, p)]
     for metric, exposure in WALL_EXPOSURE.items():
         if not own[exposure]:
             result[metric] = {"status": "no_sample", "peers": []}
             continue
-        same = list(
-            distinct(p for p in exact if observed[p["sha"], p["side"]][exposure])
-        )
-        if len(same) >= 3:
-            selected, status = same, "same_openings"
-        else:
-            selected = list(
-                distinct(p for p in ranked if observed[p["sha"], p["side"]][exposure])
-            )
-            status = "wider" if len(selected) >= 3 else "sparse"
+        sampled = [p for p in ranked if observed[p["sha"], p["side"]][exposure]]
+        selected, status = exposed_peers(game, sampled, distinct)
         result[metric] = {
             "status": status,
             "peers": [[p["sha"], p["side"]] for p in selected],
@@ -750,6 +795,10 @@ def cards(report):
                 metrics[metric] = {"status": status, "pro": means}
             game[window] = {"us": observations[g["sha"], g["side"]], "metrics": metrics}
         game["choices"] = g.get("choices", [])
+        game["geometry"] = {
+            group: {k: v for k, v in row.items() if k != "peers"}
+            for group, row in g.get("geometry", {}).items()
+        }
         game["timing"] = g.get("timing")
         game["second_hall"] = g.get("second_hall")
         game["timing_status"] = g.get("timing_status")
@@ -832,6 +881,7 @@ def main():
     for name in (
         "layout_review.py",
         "layout_choices.py",
+        "layout_geometry.py",
         "layout_review.html",
         "wall_drills.py",
         "play_review.py",

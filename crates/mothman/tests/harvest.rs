@@ -51,6 +51,54 @@ fn gather(tag: u64, mineral: u64) -> Action {
 }
 
 #[test]
+fn remote_wall_builder_yields_the_lowered_door_without_stealing_other_jobs() {
+    let scv = |tag, x| Unit {
+        radius: 0.375,
+        ..unit(tag, 45, x, 0.)
+    };
+    let mut w = world(
+        [
+            unit(1, 18, 0., 0.),
+            unit(2, 47, 16., 0.),
+            scv(3, 17.05),
+            scv(4, 17.375),
+            Unit {
+                orders: vec![order(16, 0)],
+                ..scv(5, 16.)
+            },
+            scv(6, 16.),
+        ],
+        [patch(8, -5., 0.)],
+    );
+    let jobs = |w: &World| idle_mining_orders(w, WorkerRace::Terran, &HashSet::from([6]));
+    assert!(jobs(&w).is_empty());
+    w.wall = Some(mothman::world::Wall {
+        supply: vec![(16., 0.)],
+        production: vec![],
+        gap: None,
+        passage: vec![(19.5, 0.5), (12.5, 0.5)],
+    });
+    assert_eq!(jobs(&w), [gather(3, 8)]);
+    w.allies.get_mut(&2).unwrap().kind = 19;
+    assert!(jobs(&w).is_empty());
+    w.allies.get_mut(&2).unwrap().kind = 47;
+    let mut full = w.clone();
+    for tag in 9..12 {
+        full.allies.insert(
+            tag,
+            Unit {
+                orders: vec![order(3666, 8)],
+                ..scv(tag, 2.)
+            },
+        );
+    }
+    assert!(jobs(&full).is_empty());
+    w.allies.insert(1, unit(1, 18, 80., 80.));
+    w.neutral.insert(8, patch(8, 75., 80.));
+    assert!(jobs(&w).is_empty());
+}
+
+#[test]
 fn completed_builders_and_new_workers_return_to_owned_lines_across_races() {
     for (race, worker, hall) in [
         (WorkerRace::Terran, 45, 132),

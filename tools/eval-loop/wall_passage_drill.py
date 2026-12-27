@@ -7,6 +7,7 @@ with the arena so --packaged-result can verify the Depot and Marine tags.
 """
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -279,12 +280,15 @@ def run(rpc, args, case, release, restart):
         frames.append([elapsed, point(actor)])
         if elapsed == 64:
             if release:
+                if args.plan:
+                    opened_at = elapsed
                 if depot_tags:
                     receipts.extend(
                         must(u, LOWER) for u in own(obs, 19) if u.tag in release_tags
                     )
                 else:
-                    receipts.append(must(guard, MOVE, case["release"]))
+                    destination = case.get("release") or point(own_hall)
+                    receipts.append(must(guard, MOVE, destination))
             gate = {
                 "depots": [
                     [u.tag, u.unit_type]
@@ -349,11 +353,47 @@ def run(rpc, args, case, release, restart):
     }, replay
 
 
+def planned_wall(game):
+    """Exercise the planned footprints from outside the wall toward home."""
+    wall = game["stats"].get("wall")
+    race = game["race"]
+    if race not in ("Terran", "Protoss") or not wall or len(wall["passage"]) < 2:
+        raise ValueError("expected a Terran or Protoss plan with a passage")
+    outer, inner = wall["passage"][0], wall["passage"][-1]
+    if math.dist(outer, inner) <= 1:
+        raise ValueError("passage endpoints do not span a wall")
+    terran = race == "Terran"
+    gap = wall["gap"]
+    if not wall["supply"] or not wall["production"] or (gap is None) != terran:
+        raise ValueError("incomplete wall plan")
+    first = next((f for f in game["study"]["frames"] if f.get("units")), None)
+    homes = [
+        (x, y)
+        for _, enemy, kind, x, y, *_ in (first or {}).get("units", [])
+        if not enemy and kind == (18 if terran else 59)
+    ]
+    if len(homes) != 1 or math.dist(homes[0], inner) >= math.dist(homes[0], outer):
+        raise ValueError("need a recorded home and an inward passage")
+    return {
+        "home": homes[0],
+        "buildings": [(47 if terran else 60, *p) for p in wall["supply"]]
+        + [(21 if terran else 62, *p) for p in wall["production"]],
+        "marcher": (105, *outer),
+        "guard": None if terran else (73, *gap),
+        "goal": inner,
+        "gap": wall["supply"][0] if terran else gap,
+        "axis": max((0, 1), key=lambda i: abs(outer[i] - inner[i])),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sc2", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--race", choices=("Terran", "Protoss"))
+    parser.add_argument(
+        "--plan", type=Path, help="Use a native matchplay opening receipt"
+    )
     parser.add_argument(
         "--packaged-result", type=Path, help="Score a captured raised-ramp drill"
     )
@@ -366,21 +406,34 @@ def main():
         help="Test the north Protoss door with a blocked and a clear approach",
     )
     args = parser.parse_args()
+    if args.plan and (args.race or args.packaged_result or args.unblock or args.north):
+        parser.error("--plan supplies its own race and layout")
     if args.packaged_result:
         evidence = packaged_unblock(args.packaged_result)
         args.out.mkdir(parents=True)
         (args.out / "result.json").write_text(json.dumps(evidence, indent=2) + "\n")
         print(json.dumps(evidence))
         return 0 if evidence["passed"] else 1
-    if args.sc2 is None or args.race is None:
-        parser.error("scripted trials require --sc2 and --race")
+    if args.sc2 is None or (args.race is None and args.plan is None):
+        parser.error("scripted trials require --sc2 and either --race or --plan")
     if args.unblock and args.race != "Terran":
         parser.error("--unblock requires --race Terran")
     if args.north and args.race != "Protoss":
         parser.error("--north requires --race Protoss")
     args.map, args.seed = "AcropolisAIE.SC2Map", 789
+    if args.plan:
+        game = json.loads(args.plan.read_bytes())
+        args.race, args.map, args.seed = game["race"], game["map"], game["seed"]
+        args.opponent_race = game["opponent"]
+        if Path(args.map).name != args.map or not args.map.endswith(".SC2Map"):
+            raise ValueError("expected a local map name")
+        path = args.sc2 / "maps" / args.map
+        if hashlib.sha256(path.read_bytes()).hexdigest() != game["map_sha256"]:
+            raise ValueError("map differs from the recorded plan")
     args.out.mkdir(parents=True)
     case = TERRAN if args.race == "Terran" else PROTOSS
+    if args.plan:
+        case = planned_wall(game)
     if args.unblock:
         case = TERRAN_UNBLOCK
     if args.north:
@@ -423,6 +476,25 @@ def main():
         "opened_clears_gap": (opened["passage"]["crossed_gap"] or 0) > 64
         and opened["passage"]["reached_goal"] is not None,
     }
+    if args.plan:
+        # An attacker can walk around a wall without touching a door.
+        # Check arrival at the destination and the actual release separately.
+        checks["recorded_spawn"] = closed["spawn"] == opened["spawn"] == case["home"]
+        checks["closed_denies_gap"] = closed["passage"]["reached_goal"] is None
+        checks["opened_clears_gap"] = (opened["passage"]["reached_goal"] or 0) > 64
+        if args.race == "Terran":
+            count = len(game["stats"]["wall"]["supply"])
+            checks["depots_switched"] = all(
+                len(arm["after_types"]) == count
+                and all(t == kind for _, t in arm["after_types"])
+                for arm, kind in ((closed, 19), (opened, 47))
+            )
+        else:
+            checks["powered"] = closed["powered"] and opened["powered"]
+            checks["guard_released"] = (
+                math.dist(closed["after_guard"], case["gap"]) < 0.5
+                and math.dist(opened["after_guard"], case["gap"]) > 1
+            )
     if args.north:
         tight = results["obstructed"]
         checks.update(

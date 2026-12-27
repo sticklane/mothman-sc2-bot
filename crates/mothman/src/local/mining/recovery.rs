@@ -1,10 +1,54 @@
-//! Resume paid construction and send an SCV to a burning Terran structure.
+//! Resume paid construction and repair damaged walls or burning structures.
 use super::{Candidate, Intent, Mining, NonZeroU32, ProductionSlot, Target, World, expansion};
 use crate::world::{Unit, UnitData};
 
 const RECOVERY: u32 = u32::MAX - 2;
 const SMART: u32 = 1;
 const REPAIR: u32 = 316;
+
+fn wall_hit(world: &World, before: &World, site: &Unit) -> bool {
+    before.tick < world.tick
+        && before
+            .allies
+            .get(&site.tag)
+            .is_some_and(|u| u.health > site.health)
+        && world.wall.as_ref().is_some_and(|wall| {
+            wall.supply.contains(&(site.x, site.y)) || wall.production.contains(&(site.x, site.y))
+        })
+}
+
+// Repair from the home side. A melee attacker on the far face of a
+// building can damage it without reaching the SCV on the near face.
+fn sheltered(world: &World, data: &UnitData, worker: &Unit, site: &Unit) -> bool {
+    use crate::perception::{LOCAL_WORKER_RADIUS, clears, ground_range};
+    let Some(&(x, y)) = world.wall.as_ref().and_then(|wall| wall.passage.last()) else {
+        return false;
+    };
+    let (dx, dy) = (worker.x - site.x, worker.y - site.y);
+    if (x - site.x) * dx + (y - site.y) * dy <= 0.
+        || f64::from((x - worker.x).hypot(y - worker.y)) > LOCAL_WORKER_RADIUS
+    {
+        return false;
+    }
+    let scale = ((site.radius + worker.radius) / dx.hypot(dy)).min(1.);
+    let start = (f64::from(worker.x), f64::from(worker.y));
+    let end = (
+        f64::from(site.x + dx * scale),
+        f64::from(site.y + dy * scale),
+    );
+    world.enemies.values().all(|enemy| {
+        if enemy.health <= 0. || enemy.hallucination || world.dead_units.contains(&enemy.tag) {
+            return true;
+        }
+        let reach = data
+            .units
+            .get(&enemy.kind)
+            .map_or(LOCAL_WORKER_RADIUS, |kind| {
+                f64::from(ground_range(enemy, kind) + enemy.radius + worker.radius)
+            });
+        clears(start, end, (f64::from(enemy.x), f64::from(enemy.y)), reach)
+    })
+}
 
 fn job(world: &World, before: &World, data: &UnitData, site: &Unit) -> Option<u32> {
     let kind = data.units.get(&site.kind)?;
@@ -19,7 +63,7 @@ fn job(world: &World, before: &World, data: &UnitData, site: &Unit) -> Option<u3
         return None;
     }
     if site.progress >= 1. {
-        return (site.health * 3. < site.health_max
+        return ((site.health * 3. < site.health_max || wall_hit(world, before, site))
             && world.minerals > 0
             && (kind.vespene_cost == 0 || world.vespene > 0))
             .then_some(REPAIR);
@@ -98,7 +142,10 @@ impl Mining {
                 .filter(|u| {
                     !excluded.contains(&u.tag)
                         && free(world, u)
-                        && expansion::safe_route(world, u, site)
+                        && (expansion::safe_route(world, u, site)
+                            || (ability == REPAIR
+                                && wall_hit(world, before, site)
+                                && sheltered(world, data, u, site)))
                 })
                 .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.tag.cmp(&b.tag)))
             else {
@@ -178,6 +225,71 @@ mod tests {
         assert_eq!(job(&w, &prior, &data, site), None);
         prior.allies.clear();
         assert_eq!(job(&w, &prior, &data, site), None);
+    }
+
+    #[test]
+    fn repair_an_attacked_wall_from_inside_before_it_burns() {
+        let (mut w, mut before, mut data) = fixture();
+        let site = Unit {
+            health: 96.,
+            radius: 1.,
+            ..unit(1, 19, 10.)
+        };
+        w.minerals = 100;
+        w.allies.insert(1, site.clone());
+        before.allies.insert(1, unit(1, 19, 10.));
+        w.wall = Some(crate::world::Wall {
+            supply: vec![(10., 2.)],
+            production: vec![],
+            passage: vec![(14., 2.), (6., 2.)],
+            gap: None,
+        });
+        data.units.insert(
+            19,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105,
+            UnitType {
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        w.enemies.insert(
+            3,
+            Unit {
+                radius: 0.375,
+                ..unit(3, 105, 11.4)
+            },
+        );
+        w.allies.insert(4, unit(4, 45, 13.));
+        w.allies.insert(5, unit(5, 45, -22.));
+        let recover = |w: &World, data: &UnitData| {
+            let mut orders = vec![];
+            Mining::default().recover(w, &before, data, &[], &mut orders);
+            orders
+        };
+        let orders = recover(&w, &data);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, REPAIR);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].target, Target::Unit(1));
+        assert!(!sheltered(&w, &data, &w.allies[&4], &site));
+        assert!(!sheltered(&w, &data, &w.allies[&5], &site));
+        assert_eq!(job(&w, &w, &data, &site), None);
+        w.minerals = 0;
+        assert!(recover(&w, &data).is_empty());
+        w.minerals = 100;
+        data.units.get_mut(&105).unwrap().ground_range = 5.;
+        assert!(recover(&w, &data).is_empty());
+        data.units.get_mut(&105).unwrap().ground_range = 0.1;
+        w.enemies.get_mut(&3).unwrap().x = 5.;
+        assert!(recover(&w, &data).is_empty());
+        w.wall = None;
+        assert_eq!(job(&w, &before, &data, &site), None);
     }
 
     #[test]

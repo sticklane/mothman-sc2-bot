@@ -145,17 +145,36 @@ impl Terrain {
         self.index(cell).map(|index| self.elevation[index])
     }
 
-    fn fits(&self, pad: Pad, hall: Pad, high: u8) -> bool {
-        !pad.overlaps(hall)
-            && pad.cells().all(|cell| {
-                self.buildable(cell)
-                    && self
-                        .height_at(cell)
-                        .is_some_and(|h| h.abs_diff(high) < RAMP_DROP)
-            })
+    fn level(&self, pad: Pad, high: u8) -> bool {
+        pad.cells().all(|c| {
+            self.height_at(c)
+                .is_some_and(|h| h.abs_diff(high) < RAMP_DROP)
+        })
     }
 
-    fn candidate_pads(&self, lip: Cell, size: i32, hall: Pad, high: u8) -> Vec<Pad> {
+    fn fits(&self, pad: Pad, hall: Pad, high: u8) -> bool {
+        self.level(pad, high) && self.buildable_pad(pad, hall, high)
+    }
+
+    fn buildable_pad(&self, pad: Pad, hall: Pad, high: u8) -> bool {
+        // A legal pad at the ramp lip can have a low corner. Use the
+        // center for elevation and the entire footprint for buildability.
+        let (x, y) = pad.center();
+        !pad.overlaps(hall)
+            && self
+                .height_at((x.floor() as i32, y.floor() as i32))
+                .is_some_and(|h| h.abs_diff(high) < RAMP_DROP)
+            && pad.cells().all(|cell| self.buildable(cell))
+    }
+
+    fn candidate_pads(
+        &self,
+        lip: Cell,
+        size: i32,
+        hall: Pad,
+        high: u8,
+        race: WorkerRace,
+    ) -> Vec<Pad> {
         let (x, y) = lip;
         let mut pads = Vec::new();
         for i in x - LIP_RADIUS..=x + LIP_RADIUS {
@@ -164,7 +183,9 @@ impl Terrain {
                     corner: (i, j),
                     size,
                 };
-                if self.fits(pad, hall, high) {
+                if self.buildable_pad(pad, hall, high)
+                    && (race == WorkerRace::Terran || self.level(pad, high))
+                {
                     pads.push(pad);
                 }
             }
@@ -229,6 +250,21 @@ impl<'a> Flood<'a> {
     }
 
     fn reachable(&mut self, inside: Cell, outside: Cell, blockers: &[Pad]) -> bool {
+        self.search(inside, outside, blockers, false)
+    }
+
+    // Small ground units can squeeze past the corner of a raised Depot
+    // on a slope. Give attackers diagonal steps and every walkable ramp
+    // tile. Still require the ordinary exit path with the add-on in place.
+    fn bypass(&mut self, inside: Cell, outside: Cell, blockers: &[Pad]) -> bool {
+        let elevation = self.check_elevation;
+        self.check_elevation = false;
+        let open = self.search(inside, outside, blockers, true);
+        self.check_elevation = elevation;
+        open
+    }
+
+    fn search(&mut self, inside: Cell, outside: Cell, blockers: &[Pad], diagonals: bool) -> bool {
         if blockers
             .iter()
             .any(|p| p.contains(inside) || p.contains(outside))
@@ -242,6 +278,11 @@ impl<'a> Flood<'a> {
             }
             for next in neighbors(cell) {
                 self.visit(next, cell, blockers);
+            }
+            if diagonals {
+                for (x, y) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                    self.visit((cell.0 + x, cell.1 + y), cell, blockers);
+                }
             }
         }
         false
@@ -328,8 +369,8 @@ fn solve(terrain: &Terrain, home: Point, high: u8, race: WorkerRace) -> Option<W
         return None;
     }
     let original = flood.trace(inside, outside);
-    let supply = terrain.candidate_pads(lip, 2, hall, high);
-    let production = terrain.candidate_pads(lip, 3, hall, high);
+    let supply = terrain.candidate_pads(lip, 2, hall, high, race);
+    let production = terrain.candidate_pads(lip, 3, hall, high, race);
     match race {
         WorkerRace::Terran => terran(
             &mut flood,
@@ -355,6 +396,7 @@ fn terran(
     high: u8,
 ) -> Option<Wall> {
     let mut checks = 0;
+    let mut fallback = None;
     for &rax in production {
         let addon = rax.addon();
         if !flood.terrain.fits(addon, flood.hall, high) {
@@ -381,24 +423,36 @@ fn terran(
                     continue;
                 }
                 if checks == MAX_FLOOD_CHECKS {
-                    return None;
+                    return fallback;
                 }
                 checks += 1;
-                if flood.reachable(inside, outside, &closed)
+                if flood.reachable(inside, outside, &closed) {
+                    continue;
+                }
+                let bypass = flood.bypass(inside, outside, &closed);
+                // Only use a sloped footprint if we can rule out a bypass.
+                if bypass
+                    && (fallback.is_some() || !closed.iter().all(|&p| flood.terrain.level(p, high)))
                     || !flood.reachable(inside, outside, &[rax, addon])
                 {
                     continue;
                 }
-                return Some(Wall {
+                let wall = Wall {
                     supply: vec![first.center(), second.center()],
                     production: vec![rax.center()],
                     gap: None,
                     passage: passage(&flood.trace(inside, outside), &closed),
-                });
+                };
+                if !bypass {
+                    return Some(wall);
+                }
+                // The diagonal test can also cross cliff corners. Keep a
+                // working gate on the ordinary route if all candidates fail it.
+                fallback = Some(wall);
             }
         }
     }
-    None
+    fallback
 }
 
 fn protoss(
@@ -630,6 +684,22 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_corner_is_legal_only_when_buildable() {
+        let mut terrain = ramp(7);
+        let pad = Pad {
+            corner: (13, 11),
+            size: 2,
+        };
+        let corner = terrain.index(pad.corner).unwrap();
+        terrain.elevation[corner] = 84;
+        assert!(!terrain.level(pad, 100));
+        assert!(!terrain.fits(pad, HALL, 100));
+        assert!(terrain.buildable_pad(pad, HALL, 100));
+        terrain.buildable[corner] = false;
+        assert!(!terrain.buildable_pad(pad, HALL, 100));
+    }
+
+    #[test]
     fn flood_cannot_leap_a_corner_or_an_abrupt_height_change() {
         let mut terrain = Terrain {
             width: 2,
@@ -642,7 +712,9 @@ mod tests {
             corner: (0, 0),
             size: 0,
         };
-        assert!(!Flood::new(&terrain, absent).reachable((0, 0), (1, 1), &[]));
+        let mut flood = Flood::new(&terrain, absent);
+        assert!(flood.bypass((0, 0), (1, 1), &[]));
+        assert!(!flood.reachable((0, 0), (1, 1), &[]));
         terrain.walkable[1] = true;
         assert!(Flood::new(&terrain, absent).reachable((0, 0), (1, 1), &[]));
         terrain.elevation[3] = 84;

@@ -111,13 +111,32 @@ class LayoutTests(unittest.TestCase):
             "all": {"games": 5, "counts": {"Gateway": 5}, "finished": {"Gateway": 4}},
             "same": {"games": 0, "counts": {}, "finished": {}},
         }
+
+        def shape(status):
+            return {
+                "layout": {
+                    "status": status,
+                    "contacts": {"Gateway + Pylon": 1344},
+                    "pro_contacts": {"Gateway + Pylon": 0.25, "Pylon + Pylon": 0.5},
+                    "us": {"touching_pair": True, "chain": False, "one_tile_gap": True},
+                    "pro": {"touching_pair": 0.75, "chain": 0.25, "one_tile_gap": 0},
+                }
+            }
+
         payload = {
             "games": [
-                game("Mothman-X", "PvZ", sites=sites, wall=wall, choices=[gateway]),
+                game(
+                    "Mothman-X",
+                    "PvZ",
+                    sites=sites,
+                    wall=wall,
+                    choices=[gateway],
+                    geometry=shape("same_openings"),
+                ),
                 game("Mothman-X", "PvZ"),
                 game("Mothman-XR", "PvZ", sites=sites, wall_opening=wall),
                 game("Mothman-XR", "TvZ", wall_opening=wall, map="Ley Lines"),
-                game("Mothman-P", "PvT", sites=sites),
+                game("Mothman-P", "PvT", sites=sites, geometry=shape("wider")),
                 game("Mothman-PR", "PvZ", sites=sites, enemy="Mothman-T"),
                 game("Mothman-XC", "PvZ"),
             ],
@@ -154,6 +173,28 @@ const find=(id,race,matchup,profile,account)=>rows(id).find(
  r=>r[0]===race&&r[1]===matchup&&r[2]===profile&&(!account||r[3]===account));
 const profiles='comparison-profiles',accounts='comparison-accounts';
 const filter=(id,value)=>{elements[id].value=value;render();};
+// Weight the pro rates by our exposure, even when their observations
+// are concentrated in the other matchup of this race.
+const guard=(ours,n,pro,m)=>({us:[0,0,0,0,0,n,ours],
+ metrics:{gap:{status:'same_openings',pro:[0,0,0,0,0,m,pro]}}});
+assert.match(wallRows('P',[guard(1,1,90,90),guard(0,9,0,1)])[0][3],
+ /^10.0 .*10.0.*2 sides, 10 obs/);
+const shapeRow=m=>find('geometry-table','Protoss',m,'Standard');
+assert.equal(shapeRow('All matchups')[3],'1/3');
+assert.equal(shapeRow('PvZ')[3],'1/2');
+assert.match(shapeRow('PvZ')[5],/^0.0 .*25.0/);
+assert.equal(shapeRow('PvZ').at(-1),'N/A');
+assert.equal(shapeRow('PvT')[5],'-');
+const types=()=>rows('contact-pairs').filter(r=>r[1]==='PvZ');
+assert.equal(types()[0][3],'Gateway + Pylon');
+assert.match(types()[0][5],/^100.0 .*25.0/);
+assert.match(types()[0].at(-1),/1-1.html#t60/);
+assert.equal(types()[1][4],'0/1');
+filter('geometry-context','wider');
+assert.equal(types().length,0);
+assert.equal(shapeRow('PvT')[3],'1/1');
+assert.equal(shapeRow('PvZ')[3],'0/2');
+filter('geometry-context','same_openings');
 const opening=()=>find('choice-table','Protoss','PvZ','Standard');
 assert.match(opening()[5],/Gateway.*0 finished/);
 assert.match(opening()[6],/Gateway.*4 finished/);
@@ -599,6 +640,49 @@ assert.equal(inPeriod({name:'Mothman-X',time:'2026-12-27T00:00:01Z'},'upload'),f
         self.assertEqual(
             [row for row in observed if row[1] == (12, 10)], [[6, (12, 10), "Zealot"]]
         )
+
+    def test_geometry_matches_full_windows_and_distinct_exposed_games(self):
+        def side(sha, **extra):
+            replay = scene()
+            replay["end"] = OPEN
+            return {
+                **placement(replay, 1),
+                "sha": sha,
+                "side": 1,
+                "split": "train",
+                **extra,
+            }
+
+        trial = side("us", split="ladder")
+        # Only two eligible peers despite another side, matchup and shorter game.
+        games = [
+            trial,
+            side("a"),
+            side("b"),
+            side("b", side=2),
+            side("c", matchup="TvP"),
+            side("early", end=OPEN - 1),
+            side("empty", locations=[]),
+        ]
+        attach(games)
+        self.assertEqual(trial["geometry"]["layout"]["status"], "sparse")
+        games.append(side("other", against="Another opening"))
+        attach(games)
+        layout = trial["geometry"]["layout"]
+        self.assertEqual(layout["status"], "wider")
+        self.assertEqual(len(layout["peers"]), 3)
+        self.assertTrue(layout["us"]["chain"])
+        self.assertEqual(layout["contacts"], {"Barracks + SupplyDepot": 5})
+        self.assertEqual(layout["pro_contacts"], {"Barracks + SupplyDepot": 1.0})
+        games.append(side("third", depots=[]))
+        attach(games)
+        self.assertEqual(trial["geometry"]["layout"]["status"], "same_openings")
+        self.assertAlmostEqual(
+            trial["geometry"]["depot"]["pro"]["first_lower_adjacent"], 2 / 3
+        )
+        attach(games, wall_windows={"wall_opening": 5})
+        self.assertFalse(trial["geometry"]["layout"]["us"]["chain"])
+        self.assertFalse(trial["geometry"]["depot"]["us"]["first_lower_adjacent"])
 
     def test_comparison_never_crosses_race_split_or_replay(self):
         g = placement(scene(), 1)

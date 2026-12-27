@@ -29,6 +29,7 @@ HALL = {"Zerg": 86, "Protoss": 59, "Terran": 18}
 WALL_GUARD = 22  # matchplay operations/routes.rs
 DEPOT_TOGGLE = {556, 558}
 LING = 105
+MAIN_APPROACH = (14.5, 11.5, 8.0)
 OPTIONS = {"gas": True, "expand": True, "cohesion": False}
 
 
@@ -182,6 +183,101 @@ def first_differences(a, b, through):
     return {field: differences.get(field) for field in fields}
 
 
+def terran_approaches(attempt, cutoff):
+    """First sampled CC proximity for each launch tag with same-loop wall evidence."""
+    evidence, report, game, tags = attempt
+    if not tags:
+        return None
+    guest = report["guest"]
+    if guest["race"] != "Terran":
+        return None
+    home = evidence["starts"]["guest"]["home"]
+    wall = guest["stats"].get("wall") or {}
+    sites = [
+        (kind, point, forms)
+        for field, kind, forms in (
+            ("supply", "SupplyDepot", {19: "raised", 47: "lowered"}),
+            ("production", "Barracks", {21: "standing"}),
+        )
+        for point in wall.get(field, [])
+    ]
+    buildings = defaultdict(list)
+    for start, owner, kind, x, y, done, lost, *_ in game["buildings"]:
+        if owner == guest["player_id"]:
+            buildings[kind, x, y].append((start, done, lost))
+    frames = {f["tick"]: f for f in guest["study"]["frames"]}
+
+    def wall_at(tick):
+        frame = frames.get(tick, {})
+        units = {
+            tuple(u[3:5]): u for u in own_units(frame).values() if u[2] in (19, 47, 21)
+        }
+        pieces = []
+        for kind, point, forms in sites:
+            unit = units.get(tuple(point))
+            site = max(
+                (b for b in buildings[kind, *map(math.floor, point)] if b[0] <= tick),
+                key=lambda b: b[0],
+                default=None,
+            )
+            state = "unknown"
+            if site and site[2] is not None and site[2] <= tick:
+                state = "disrupted"
+            elif (
+                unit
+                and unit[2] in forms
+                and site
+                and site[1] is not None
+                and site[1] <= tick
+            ):
+                state = forms[unit[2]]
+            pieces.append({"kind": kind, "point": point, "state": state})
+        states = [piece["state"] for piece in pieces]
+        if "disrupted" in states:
+            status = "disrupted"
+        elif (
+            states.count("raised") + states.count("lowered") != 2
+            or "standing" not in states
+            or "unknown" in states
+        ):
+            status = "unknown"
+        else:
+            status = "lowered_depot" if "lowered" in states else "raised_depots"
+        return {"status": status, "pieces": pieces}
+
+    entries = {radius: {} for radius in MAIN_APPROACH}
+    launch_tick = evidence["launch"]["tick"]
+    for frame in report["host"]["study"]["frames"]:
+        tick = frame["tick"]
+        if not launch_tick <= tick <= cutoff:
+            continue
+        for tag, unit in own_units(frame).items():
+            if tag not in tags:
+                continue
+            point = unit[3:5]
+            distance = math.dist(point, home)
+            for radius, by_tag in entries.items():
+                if distance <= radius and tag not in by_tag:
+                    by_tag[tag] = {"loop": tick, "point": point, "distance": distance}
+    walls = {
+        tick: wall_at(tick)
+        for tick in {row["loop"] for band in entries.values() for row in band.values()}
+    }
+    return {
+        f"{radius:g}": {
+            tag: {**row, "wall": walls[row["loop"]]} for tag, row in by_tag.items()
+        }
+        for radius, by_tag in entries.items()
+    }
+
+
+def score_pressure(attempt, cutoff):
+    result = pressure_evidence(attempt, cutoff)
+    if (approaches := terran_approaches(attempt, cutoff)) is not None:
+        result["terran_main_approaches"] = approaches
+    return result
+
+
 def outcome(attempt, cutoff):
     evidence, report, game, tags = attempt
     guest = report["guest"]
@@ -213,7 +309,7 @@ def outcome(attempt, cutoff):
             ),
             "enemy_credited_deaths": killed,
         }
-    pressure = pressure_evidence(attempt, cutoff)
+    pressure = score_pressure(attempt, cutoff)
     return {
         **evidence,
         "pressure": pressure,
@@ -297,6 +393,8 @@ def attempt_totals(row):
         "mineral_lines_at_wave_sight": len(lines) if lines is not None else None,
     }
     exchange = study.get("first_wave_exchange")
+    for radius, entries in study.get("terran_main_approaches", {}).items():
+        totals[f"first_wave_within_{radius}_of_main"] = len(entries)
     if exchange is not None:
         totals["first_wave_kills"] = sum(exchange["killed_by_type"].values())
         totals["first_wave_losses"] = sum(exchange["lost_to_type"].values())
@@ -534,7 +632,7 @@ def compare(args, level):
                     attempt[0]["native_end_loop"],
                     attempt[0]["replay_end_loop"],
                 )
-                log[-1]["pressure"] = pressure_evidence(attempt, through)
+                log[-1]["pressure"] = score_pressure(attempt, through)
             if reason or selected is not None:
                 continue
             key = match_key(attempt[0])

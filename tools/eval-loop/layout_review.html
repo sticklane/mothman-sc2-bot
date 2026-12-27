@@ -21,7 +21,7 @@ nav{display:flex;flex-wrap:wrap;gap:.5em 1.3em;margin:1em 0}
 <header>REPLAY REVIEW &nbsp; / &nbsp; BASE LAYOUTS</header>
 <h1>Where we build and when we open the wall</h1>
 <p id="summary"></p><div id="alert"></div>
-<nav><a href="#profiles">Compare standard and rush</a><a href="#by-account">Compare accounts</a><a href="#choices">Opening choices</a><a href="#wall-phase">Wall activity</a></nav>
+<nav><a href="#geometry">Wall geometry</a><a href="#wall-phase">Wall activity</a><a href="#profiles">Compare standard and rush</a><a href="#by-account">Compare accounts</a><a href="#choices">Opening choices</a></nav>
 <div id="filters">
 <label>Accounts<select id="account"><option value="active">Standard and rush</option><option value="standard">Standard</option><option value="rush">Rush</option><option value="">All accounts</option></select></label>
 <label>Period<select id="period"><option value="recent">Since first Rust rush game</option><option value="upload">Since each account's latest upload</option><option value="">Full history</option></select></label>
@@ -64,10 +64,19 @@ nav{display:flex;flex-wrap:wrap;gap:.5em 1.3em;margin:1em 0}
 <div id="timing"></div>
 <details><summary>Timing by account and played matchup</summary><div id="timing-accounts"></div></details>
 <details><summary>Review individual timing comparisons</summary><p>Both buildings finished by six minutes. Sites must agree on map half and whether the nearest town hall site is the main, fit within five tiles of each other in base-relative coordinates, and differ by at most five tiles in separation. We prefer the same map family. Simultaneous construction starts can leave the order ambiguous. This sequence tracks foundations.</p><div id="timing-games"></div></details>
+<h2 id="geometry">What we built by six minutes</h2>
+<p>Each percentage compares <strong>our sides</strong> with their <span class="peer">matched pro sides</span>. Each side gets one vote. The comparison uses games that reached six minutes and two completed buildings standing together on the home half. Town halls are excluded. The Depot column requires a completed home Depot and counts sides where a Depot first lowered beside another building.</p>
+<p>Touching pairs, connected groups of three or more, and one-tile gaps can occur at different times. Lowered Depots keep their footprint for layout comparisons. These shapes can occur anywhere on the home half. Confirm an actual wall or a blocked exit in the replay or a drill.</p>
+<label>Comparison group<select id="geometry-context"><option value="same_openings">Both openings match</option><option value="wider">Wider matchup when opening examples are sparse</option></select></label>
+<p>Each comparison needs three distinct pro replays in the played matchup. Counts show compared sides out of all selected sides. A dash means there is no comparison. Building and wall phase filters do not change this six-minute view.</p>
+<div id="geometry-table"></div>
+<details id="pairs"><summary>Which buildings touch?</summary>
+<p>Each row counts sides where these buildings shared an edge at least once. Gas buildings have fixed geyser locations. Compare the building choices as well as their placement. Select a match number to see when the pair first stood together.</p>
+<div id="contact-pairs"></div></details>
 <h2>Door use during the game</h2>
 <label>Wall phase<select id="wall-phase"><option value="wall_opening">Through six minutes</option><option value="wall">Whole game</option></select></label>
 <p>Depot transitions count each lower or raise. Near enemy means a sampled ground unit near a Depot or one-tile building gap. Gap occupancy counts a sampled friendly guard at that same loop and tile. Tracker samples are sparse and terrain is unavailable. Confirm a seal or crossing in the engine.</p>
-<p>Each comparison requires at least three distinct pro replays with the same played matchup and evidence for that row. The wider column allows different opening labels when the two known labels have fewer than three peers. Each cell shows <strong>our rate</strong> and the <span class="peer">matched pro rate</span>, followed by the number of ladder sides and our observations in the denominator. Sparse sides had observations and fewer than three pro peers.</p>
+<p>Each comparison requires at least three distinct pro replays with the same played matchup and evidence for that row. The wider column allows different opening labels when the two known labels have fewer than three peers. Each cell shows <strong>our rate</strong> and the <span class="peer">matched pro rate</span>, followed by ladder sides and our observations. Each game's pro rate gets the same weight as our number of Depots or contact samples in that game. Sparse sides had observations and fewer than three pro peers.</p>
 <div id="doors"></div>
 <details><summary>Door use by matchup and opening</summary>
 <p>Only rows with observations are shown. Changing the wall phase also updates this breakdown.</p>
@@ -217,8 +226,11 @@ function wallRows(label,group,observedOnly=false){
    const sides=group.filter(g=>status(g)===cohort);
    if(!sides.length)return '-';
    const us=i=>sides.reduce((s,g)=>s+g.us[i],0);
-   const pro=i=>sides.reduce((s,g)=>s+g.metrics[metric].pro[i],0);
-   return pair(100*us(a)/us(b),100*pro(a)/pro(b))+' ('+sides.length+' sides, '+us(b)+' obs.)';
+   const expected=sides.reduce((s,g)=>{
+    const pro=g.metrics[metric].pro;
+    return s+g.us[b]*pro[a]/pro[b];
+   },0);
+   return pair(100*us(a)/us(b),100*expected/us(b))+' ('+sides.length+' sides, '+us(b)+' obs.)';
   };
   return [label,title,group.filter(g=>status(g)!=='no_sample').length+'/'+group.length,
    compare('same_openings'),compare('wider'),group.filter(g=>status(g)==='sparse').length];
@@ -291,6 +303,36 @@ function comparisonRows(rows,selectSites,wallPhase,byAccount){
   ],locations.flat()).concat(wallCells);
  });
 }
+function renderGeometry(rows){
+ const cohort=$('geometry-context').value||'same_openings';
+ const pairs=[];
+ const values=comparisonGroups(rows,false).map(({labels:[race,matchup,profile],sides})=>{
+  const matched=key=>sides.map(g=>g.geometry?.[key]).filter(row=>row?.status===cohort);
+  const sites=matched('layout'),depots=matched('depot');
+  const labels=[races[race]??escapeText(race),escapeText(matchup)||'All matchups',profile];
+  const examples=sides.filter(g=>g.geometry?.layout?.status===cohort);
+  const types=new Set(sites.flatMap(s=>[...Object.keys(s.contacts??{}),...Object.keys(s.pro_contacts??{})]));
+  for(const type of types){
+   const played=examples.filter(g=>g.geometry.layout.contacts?.[type]!=null);
+   const ours=100*played.length/sites.length;
+   const pro=100*sites.reduce((sum,g)=>sum+(g.pro_contacts?.[type]??0),0)/sites.length;
+   pairs.push({gap:Math.abs(ours-pro),cells:[...labels,escapeText(type),
+    played.length+'/'+sites.length,pair(ours,pro),num(ours-pro),
+    played.slice(0,3).map(g=>link(g,g.geometry.layout.contacts[type])).join(' · ')||'-']});
+  }
+  const rate=(sample,key)=>{
+   if(!sample.length)return '-';
+   const mean=arm=>100*sample.reduce((sum,g)=>sum+g[arm][key],0)/sample.length;
+   return pair(mean('us'),mean('pro'));
+  };
+  return [...labels,
+   sites.length+'/'+sides.length,rate(sites,'touching_pair'),rate(sites,'chain'),rate(sites,'one_tile_gap'),
+   ...(race==='T'?[depots.length+'/'+sides.length,rate(depots,'first_lower_adjacent')]:['N/A','N/A'])];
+ });
+ table('geometry-table',['Played race','Matchup','Profile','Compared','Touching %','Chain %','Gap %','Depot sides','Lowered beside a building %'],values);
+ table('contact-pairs',['Played race','Matchup','Profile','Touching buildings','Our sides','Ours / pros %','Difference (pp)','Examples'],
+  pairs.sort((a,b)=>b.gap-a.gap).map(p=>p.cells));
+}
 function inPeriod(game,period){
  if(period!=='upload')return !period||!since||game.time>=since;
  const t=Date.parse(game.time);
@@ -332,6 +374,7 @@ function render(){
  const labels=p.map(row=>row[0]);
  renderProducers(rows,labels,byOpening,keys);
  renderChoices(rows);
+ renderGeometry(rows);
  renderTiming(rows,labels);
  const doorColumns=['Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'];
  table('doors',['Race or matchup',...doorColumns],d);

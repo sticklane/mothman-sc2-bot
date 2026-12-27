@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wall_drills import extract, mine, prompt, report, score, tiles
-from wall_passage_drill import depot_passage
+from wall_passage_drill import depot_passage, planned_wall
 
 
 def game(*rows):
@@ -27,6 +27,40 @@ def cases(g, task):
 
 
 class WallDrillsTest(unittest.TestCase):
+    def test_planned_wall_checks_spawn_orientation_and_stages_each_slot(self):
+        wall = {
+            "passage": [[18.5, 10.5], [12.5, 10.5]],
+            "supply": [[15, 10], [15, 12]],
+            "production": [[15.5, 7.5]],
+            "gap": None,
+        }
+        hall = [1, False, 18, 8.5, 10.5]
+        receipt = {
+            "race": "Terran",
+            "stats": {"wall": wall},
+            "study": {"frames": [{}, {"units": [hall, [2, True, 18, 30, 30]]}]},
+        }
+        case = planned_wall(receipt)
+        self.assertEqual(case["home"], (8.5, 10.5))
+        self.assertEqual(case["marcher"], (105, 18.5, 10.5))
+        self.assertEqual(
+            case["buildings"], [(47, 15, 10), (47, 15, 12), (21, 15.5, 7.5)]
+        )
+        self.assertIsNone(case["guard"])
+        wall["passage"].reverse()
+        with self.assertRaisesRegex(ValueError, "inward"):
+            planned_wall(receipt)
+        wall["passage"].reverse()
+        receipt["race"] = "Protoss"
+        hall[2] = 59
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            planned_wall(receipt)
+        wall.update(gap=[15.5, 10.5], supply=[[17, 6]])
+        guard = planned_wall(receipt)
+        self.assertEqual(guard["guard"], (73, 15.5, 10.5))
+        self.assertEqual(guard["buildings"], [(60, 17, 6), (62, 15.5, 7.5)])
+        self.assertEqual(guard["goal"], [12.5, 10.5])
+
     def test_depot_passage_requires_approach_both_sides_of_gap_and_exit(self):
         gap = (133.0, 50.0)
         crossing = [

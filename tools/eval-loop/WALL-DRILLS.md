@@ -40,6 +40,24 @@ building can reflect a cancellation, damage or the end of the window.
 Keep it as an attempt. The sequence timing table still requires both
 sites to finish and pass the geometry checks.
 
+Use **Wall geometry** for the first six minutes of games that reach
+six minutes. Random is grouped by the race played. Match both openings
+first. Select the wider group for sides with fewer than three such pro
+games. Each side gets one vote against its own pro peers. Earlier finishes
+remain in the activity and placement views. Shorter pressure drills use
+the same observation cutoff for both sides.
+
+Expand **Which buildings touch?** to compare specific building pairs.
+The links open the interval when both buildings first stood together.
+Two completed home-half buildings must coexist to grade layout. Gas
+sites have fixed positions. Lifted and uprooted buildings stop counting
+at departure. A chain needs three buildings connected by shared edges.
+A gap is a single open tile between opposing faces. Both can occur away
+from the entrance. The separate Depot comparison needs a completed
+home Depot. It measures whether any Depot first lowered while touching
+another building. Check actual paths, closure, enemy penetration and
+reinforcement travel before concluding the wall worked.
+
 Use **Compare standard and rush** or **Compare accounts** to see the
 same placement and wall metrics for each played race and matchup.
 Random games count under the race drawn. Sides without a selected start
@@ -104,7 +122,9 @@ The wall table defaults to six minutes. Select the whole game to include
 later contact. Each metric needs an observation in the selected window
 on our side and in three distinct pro replays of that matchup. Opening
 labels must be known on both sides to count as a match. Wider comparisons
-are marked. A Depot transition is an observed type change. The same
+are marked. Weight each matched pro rate by the number of observations
+on our side so both rates have the same matchup mix. A Depot transition
+is an observed type change. The same
 Depot can switch many times. Expand the placement and door tables by
 opening to separate the same matchup's different plans. A row without
 door observations stays in the matchup denominator and is omitted from
@@ -191,6 +211,14 @@ current order and distance to the minerals. Worker counts from the
 observation omit workers hidden in gas buildings. Tracker deaths with a
 known killer distinguish the original attackers from reinforcements.
 Use the per-metric coverage alongside averages.
+
+For Terran, `terran_main_approaches` records the first sample for each
+launched tag within 14.5, 11.5 and 8 tiles of the original Command
+Center. These are nested distance bands. A unit beside a ramp can
+enter the widest band while still outside the wall. The same-loop
+building observations and replay lifetimes distinguish an intact
+raised or lowered wall from a removed piece. Missing evidence stays
+unknown. Inspect the path before calling a close approach a breach.
 
 In `first_wave_routes`, compare a return order with the observed path.
 A return means an accepted, unqueued attack or move from outside the
@@ -316,6 +344,23 @@ python3 -B tools/eval-loop/wall_passage_drill.py --sc2 "$arena/sc2-host" \
 python3 -B tools/eval-loop/expansion_clear_drill.py --sc2 "$arena/sc2-host" --out "$run/pad"
 python3 -B tools/eval-loop/production_exit_drill.py --sc2 "$arena/sc2-host" --out "$run/birth"
 ```
+
+To test a Rust plan, set `trial` to a native opening receipt with the
+initial home in its study frames. Use the same map file and SC2 build.
+
+```sh
+python3 -B tools/eval-loop/wall_passage_drill.py --sc2 "$arena/sc2-host" \
+  --plan "$trial" --out "$run/plan"
+```
+
+The drill checks the map hash and spawn, places completed buildings
+on the planned slots and orders one tagged Zergling from the outside
+end of the passage toward home. It uses Gateways for Protoss production
+footprints. One arm keeps the Depots raised or the Zealot in place.
+The other orders a release at loop 64. Check arrival at the inside end
+even when the unit went around the designated gap. The result measures
+that route through a staged wall. Check real openings separately for
+missing buildings, damage, repairs and delayed commands.
 
 The north test recreates a stalled Stalker. The original Pylon blocks
 access from inside even after the Zealot leaves. Moving the Pylon by

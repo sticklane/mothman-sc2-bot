@@ -578,6 +578,13 @@ impl VisibilityMap {
 }
 
 impl Unit {
+    /// Test the mobile unit's collision disk against a square footprint.
+    pub fn overlaps_square(&self, center: (f32, f32), half: f32) -> bool {
+        let dx = ((self.x - center.0).abs() - half).max(0.);
+        let dy = ((self.y - center.1).abs() - half).max(0.);
+        dx.hypot(dy) < self.radius.max(0.01)
+    }
+
     /// Contaminate pauses production and research until the buff disappears.
     /// Existing orders and completed prerequisites still count.
     pub fn contaminated(&self) -> bool {

@@ -34,11 +34,20 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
     let dead: HashSet<_> = world.dead_units.iter().copied().collect();
     let mut lines = Vec::new();
     let mut workers = Vec::new();
+    let mut doors = Vec::new();
     for (&tag, unit) in &world.allies {
         if tag != unit.tag || !ready_ground_unit(unit) || dead.contains(&tag) {
             continue;
         }
         match (race, unit.kind) {
+            (WorkerRace::Terran, 47)
+                if world
+                    .wall
+                    .as_ref()
+                    .is_some_and(|wall| wall.supply.contains(&(unit.x, unit.y))) =>
+            {
+                doors.push((unit.x, unit.y));
+            }
             (WorkerRace::Terran, 18 | 130 | 132)
             | (WorkerRace::Protoss, 59)
             | (WorkerRace::Zerg, 86 | 100 | 101) => lines.push(MineralLine {
@@ -65,7 +74,9 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         {
             continue;
         }
-        if let Some((index, base_distance)) = nearest_line(&lines, patch, MINERAL_RADIUS) {
+        if let Some((index, base_distance)) =
+            nearest_line(&lines, (patch.x, patch.y), MINERAL_RADIUS)
+        {
             lines[index].patches.push(Patch {
                 unit: patch,
                 base_distance,
@@ -110,7 +121,17 @@ pub fn idle_mining_orders(world: &World, race: WorkerRace, excluded: &HashSet<u6
         if !worker.orders.is_empty() || excluded.contains(&worker.tag) {
             continue;
         }
-        let Some((index, _)) = nearest_line(&lines, worker, LOCAL_WORKER_RADIUS) else {
+        // A wall builder can finish beyond the mineral line's normal radius.
+        // Return an idle blocker to work before the Depot needs to close.
+        let local = nearest_line(&lines, (worker.x, worker.y), LOCAL_WORKER_RADIUS);
+        let Some((index, _)) = local.or_else(|| {
+            // The inside end of the passage still needs a nearby live base.
+            let inside = *world.wall.as_ref()?.passage.last()?;
+            if !doors.iter().any(|&p| worker.overlaps_square(p, 1.)) {
+                return None;
+            }
+            nearest_line(&lines, inside, LOCAL_WORKER_RADIUS)
+        }) else {
             continue;
         };
         // The worker may just have escaped a raid. Check both mining legs
@@ -163,11 +184,15 @@ fn ready_ground_unit(unit: &Unit) -> bool {
         && !unit.hallucination
 }
 
-fn nearest_line(lines: &[MineralLine<'_>], unit: &Unit, radius: f64) -> Option<(usize, f64)> {
+fn nearest_line(
+    lines: &[MineralLine<'_>],
+    (x, y): (f32, f32),
+    radius: f64,
+) -> Option<(usize, f64)> {
     lines
         .iter()
         .enumerate()
-        .map(|(index, line)| (index, distance_squared(line.base, unit)))
+        .map(|(index, line)| (index, distance_to_point(line.base, x, y)))
         .filter(|&(_, distance)| distance <= radius * radius)
         .min_by(|&(a, d1), &(b, d2)| {
             d1.total_cmp(&d2)
@@ -176,8 +201,12 @@ fn nearest_line(lines: &[MineralLine<'_>], unit: &Unit, radius: f64) -> Option<(
 }
 
 fn distance_squared(a: &Unit, b: &Unit) -> f64 {
-    let dx = f64::from(a.x) - f64::from(b.x);
-    let dy = f64::from(a.y) - f64::from(b.y);
+    distance_to_point(a, b.x, b.y)
+}
+
+fn distance_to_point(a: &Unit, x: f32, y: f32) -> f64 {
+    let dx = f64::from(a.x) - f64::from(x);
+    let dy = f64::from(a.y) - f64::from(y);
     dx * dx + dy * dy
 }
 

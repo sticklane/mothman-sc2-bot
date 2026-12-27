@@ -16,6 +16,23 @@ use std::error::Error;
 const COMMAND_CENTER: u32 = 18;
 const ORBITAL: u32 = 132;
 
+// Save for an unfunded purchase in the plan. Once funded, a missing site
+// leaves the bank available for other orders, including the first defender.
+fn production_site(
+    game: &mut LocalGame,
+    world: &World,
+    data: &UnitData,
+    building: &ProductionBuilding,
+    sheltered: bool,
+) -> Result<Option<BuildingPlacement>, Box<dyn Error>> {
+    let mut search = FirstBuilding::default();
+    if sheltered {
+        search.find_sheltered(game, world, data, building)
+    } else {
+        search.find_placement(game, world, data, building, false)
+    }
+}
+
 #[path = "continuation.rs"]
 mod continuation;
 #[path = "orbital.rs"]
@@ -1567,13 +1584,10 @@ impl Frame {
                 && structure.producer_tags().next().is_some()
                 && self.combat.completed_units() > 0
             {
-                let mut state = FirstBuilding::default();
-                if !self.shelter || bank.minerals < structure.price().minerals {
-                    return Ok(state
-                        .reserve(game, world, data, structure, trigger, ledger)?
-                        .map(|r| PurchasePlan::Building(*tech, r)));
+                if bank.minerals < structure.price().minerals {
+                    return Ok(None);
                 }
-                if let Some(place) = state.find_sheltered(game, world, data, structure)? {
+                if let Some(place) = production_site(game, world, data, structure, self.shelter)? {
                     return Ok(structure
                         .reserve(ledger, place)
                         .map(|r| PurchasePlan::Building(*tech, r)));
@@ -1665,13 +1679,7 @@ impl Frame {
                         }
                     }
                     Step::Build(kind, lab) => {
-                        let mut builder = FirstBuilding::default();
-                        let site = if self.shelter {
-                            builder.find_sheltered(game, world, data, lab)?
-                        } else {
-                            builder.find_placement(game, world, data, lab, false)?
-                        };
-                        if let Some(site) = site {
+                        if let Some(site) = production_site(game, world, data, lab, self.shelter)? {
                             return Ok(lab
                                 .reserve(ledger, site)
                                 .map(|r| PurchasePlan::Building(*kind, r)));
@@ -1735,13 +1743,16 @@ impl Frame {
             && self.building.prerequisites_ready()
             && self.building.producer_tags().next().is_some()
         {
-            let mut state = FirstBuilding::default();
-            if (!self.shelter && self.sites < 3) || bank.minerals < self.building.price().minerals {
-                return Ok(state
-                    .reserve(game, world, data, &self.building, trigger, ledger)?
-                    .map(|order| PurchasePlan::Building(self.tech, order)));
+            if bank.minerals < self.building.price().minerals {
+                return Ok(None);
             }
-            let site = state.find_sheltered(game, world, data, &self.building)?;
+            let site = production_site(
+                game,
+                world,
+                data,
+                &self.building,
+                self.shelter || self.sites >= 3,
+            )?;
             decision.placement = Some(site.is_some());
             if let Some(place) = site {
                 return Ok(self

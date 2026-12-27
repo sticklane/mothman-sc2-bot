@@ -6,6 +6,65 @@ import wall_pressure as pressure
 from wave_review import wave_exchange, wave_routes, wave_targets
 
 
+def test_terran_approach_links_launch_tags_to_observed_wall_state():
+    wall = {"supply": [[20, 31], [22, 31]], "production": [[25.5, 31.5]]}
+    depots = [[11, False, 19, 20, 31, 400], [12, False, 19, 22, 31, 400]]
+    barracks = [13, False, 21, 25.5, 31.5, 1000]
+    guest = {
+        "race": "Terran",
+        "player_id": 2,
+        "stats": {"wall": wall},
+        "study": {
+            "frames": [
+                {"tick": 4, "units": [*depots, barracks]},
+                {
+                    "tick": 8,
+                    "units": [depots[0], [12, False, 47, 22, 31, 400], barracks],
+                },
+                {"tick": 12, "units": [depots[0], barracks]},
+            ],
+        },
+    }
+    host = {
+        "study": {
+            "frames": [
+                {
+                    "tick": tick,
+                    "units": [
+                        [4, False, 105, x, 20.5, 35],
+                        [5, False, 105, 25, 20.5, 35],
+                    ],
+                }
+                for tick, x in ((4, 34), (8, 31), (12, 27), (16, 26))
+            ]
+        }
+    }
+    evidence = {"launch": {"tick": 4}, "starts": {"guest": {"home": [20.5, 20.5]}}}
+    game = {
+        "buildings": [
+            [1, 2, "SupplyDepot", 20, 31, 4, None],
+            [1, 2, "SupplyDepot", 22, 31, 4, 11],
+            [1, 2, "Barracks", 25, 31, 4, None],
+        ]
+    }
+    result = pressure.terran_approaches(
+        (evidence, {"host": host, "guest": guest}, game, {4}), 12
+    )
+    assert all(list(entries) == [4] for entries in result.values())
+    assert [result[key][4]["loop"] for key in ("14.5", "11.5", "8")] == [4, 8, 12]
+    assert [result[key][4]["wall"]["status"] for key in ("14.5", "11.5", "8")] == [
+        "raised_depots",
+        "lowered_depot",
+        "disrupted",
+    ]
+    assert result["8"][4]["wall"]["pieces"][1]["state"] == "disrupted"
+    game["buildings"][1][-1] = None
+    result = pressure.terran_approaches(
+        (evidence, {"host": host, "guest": guest}, game, {4}), 12
+    )
+    assert result["8"][4]["wall"]["status"] == "unknown"
+
+
 def receipt():
     def side(slot, race, kind, home):
         return {

@@ -108,11 +108,57 @@ decisions. Historical Racket experiments are outside the active queue.
    army order spent a larva on the replacement Drone. Adding the Queen
    cost restored eight early Lings but lost worker damage in ZvT.
 
-   Next check the fourth Protoss start after Pylon, Gateway, Assimilator.
-   Against Terran the standard profiles chose no Cybernetics Core in
-   31 starts. Pros chose it in 172 of 257 sides. Trace the gas receipt,
-   projected supply and eligibility for the Core before changing which
-   purchase wins. Keep PvZ expansion and PvP second gas separate.
+   **Dec 26, blocked production sites.** See `priority-2250/report.md`.
+   No Core was fourth in 31 standard PvT starts after Pylon, Gateway,
+   Assimilator. Pros chose it in 172 of 257. Close the earlier gas and
+   Core policy. It moved the first Stalker up but left fewer workers.
+   Keep the shared spending fix. An unavailable site for a funded
+   building lets the ledger consider training. In five forced PvT
+   starts the Zealot order moved up 376 to 396 loops. This also delayed
+   the Nexus in those experiments. All 24 ordinary paired starts
+   preserved the observed orders and outcomes.
+
+   The six-minute layout view compares coexisting sites even without
+   contact. Keep door activity separate. A Depot first lowered beside
+   a building in zero of 46 matched archived Terran sides versus a
+   69.6% pro average. Only 12 were TvT. The local control and candidate
+   lowered beside a building on all eight Terran starts, with no
+   sampled enemy contact at those Depots. Use pressure drills to test
+   closure and allied movement. In ZvT our 17 touching layouts in 21
+   sides joined a Pool and Warren. All matched pro contacts involved
+   an Extractor. Check the units using a route before moving a building.
+
+   **Dec 26, Terran doors and repair.** Keep the placement and repair
+   changes. In SC2 the Magannatha wall leaked with both Depots raised.
+   The new plan held and let the tagged Ling through after release.
+   Six staged Terran and Protoss plans passed both checks. The bounded
+   search can still fall back to a level layout without proving a seal.
+   An idle builder on a lowered Depot can return to work via a nearby
+   mineral line. Waiting for enemy contact before moving it was worse.
+
+   Early repair had the largest effect. Against one frozen Zerg rush
+   on four maps and two seeds, 32 attempts per arm lost 38 versus
+   three completed wall buildings, 54 versus 27 SCVs and four versus
+   zero completed town halls. The same placement and worker changes
+   were present in both arms. Across 13 matched starting states and
+   launches, mean wall losses fell from 1.42 to 0.19 and minerals
+   collected averaged 3495 versus 3504. See `priority-2250/report.md`.
+   The final retry check was tested separately. Keep the distinction
+   between accepted orders, observed raises and actual passage.
+
+   **Next reproducer.** In `retest-mend/pressure/Torches/attempt-04`
+   a Marine occupied the lowered Depot before a Ling entered it.
+   Fifteen accepted raises had no effect. The final 16 trials had one
+   deep entry. Torches `retest-steady/pressure/Torches/attempt-01`
+   lost 24 SCVs and all three wall pieces. The Lings stayed just
+   outside the open Depot, so the center check never fired. Do not
+   infer safety from the absence of a footprint crossing. Check the
+   approach to both Depots and why no repair was issued. The 24
+   opening outcomes held but total trade fell 225 in the shared
+   intervals. Keep this build off ladder pending transfer tests.
+   Test rally positions and
+   clearing an idle defender toward the inside while preserving fire
+   and transit. Retest against a ranged attack before inferring transfer.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent

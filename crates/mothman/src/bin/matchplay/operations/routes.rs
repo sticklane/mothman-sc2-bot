@@ -256,11 +256,17 @@ impl Routes {
                     })
             };
             if closing {
-                let occupied = nearby_ground.clone().any(|u| {
-                    let x = ((u.x - depot.x).abs() - DEPOT_HALF_WIDTH).max(0.);
-                    let y = ((u.y - depot.y).abs() - DEPOT_HALF_WIDTH).max(0.);
-                    x.hypot(y) < u.radius.max(0.01)
-                });
+                let occupied = nearby_ground
+                    .clone()
+                    .any(|u| u.overlaps_square(point, DEPOT_HALF_WIDTH))
+                    || world.enemies.values().any(|u| {
+                        // An enemy at the edge may move clear as the Depot
+                        // rises. Do not keep retrying under its center.
+                        (u.x - point.0).abs() < DEPOT_HALF_WIDTH
+                            && (u.y - point.1).abs() < DEPOT_HALF_WIDTH
+                            && mobile(u)
+                            && enemy_visible(world, u)
+                    });
                 if !occupied && (danger <= IMMINENT_BREACH || !transit()) {
                     raise.push(depot.tag);
                 }
@@ -1211,6 +1217,16 @@ mod tests {
         );
         assert!(orders.is_empty());
         world.allies.get_mut(&2).unwrap().x = 2.;
+        world.enemies.get_mut(&3).unwrap().x = 0.75;
+        routes.exits(
+            &world,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert!(orders.is_empty());
+        world.enemies.get_mut(&3).unwrap().x = 1.25;
         routes.exits(
             &world,
             &UnitData::default(),
