@@ -741,6 +741,35 @@ fn detach(
     proposals
 }
 
+// A ranged unit can cover a neighbor in a single step. For melee,
+// avoid chasing a kiting defender with every healthy front-line unit.
+fn ranged_ally_exposed(
+    frame: &FramePerception<'_>,
+    data: &UnitData,
+    enemy: &Unit,
+    foe: &UnitType,
+) -> bool {
+    frame
+        .nearest_with(
+            Units::Allies,
+            enemy.x,
+            enemy.y,
+            foe.ground_range + enemy.radius + frame.max_ally_radius,
+            |ally| {
+                !ally.flying
+                    && !ally.hallucination
+                    && !ally.lifted()
+                    && ally.health > 0.
+                    && data
+                        .units
+                        .get(&ally.kind)
+                        .is_some_and(|k| !k.structure && k.ground_range > 1.)
+                    && in_reach(enemy, foe, ally)
+            },
+        )
+        .is_some()
+}
+
 fn counterattack(
     data: &UnitData,
     map: &MapInfo,
@@ -775,14 +804,13 @@ fn counterattack(
         return None;
     }
     let radius = crate::perception::LOCAL_WORKER_RADIUS;
-    let defense = if let Some(frame) = home {
-        let hall = frame.nearest_with(Units::Allies, unit.x, unit.y, radius as f32, |u| {
-            crate::perception::town_hall(u, frame.world)
-        })?;
-        Some((hall, frame))
-    } else {
-        None
-    };
+    let defense = home.and_then(|frame| {
+        frame
+            .nearest_with(Units::Allies, unit.x, unit.y, radius as f32, |u| {
+                crate::perception::town_hall(u, frame.world)
+            })
+            .map(|hall| (hall, frame))
+    });
     let start = xy(unit);
     enemies
         .iter()
@@ -816,9 +844,6 @@ fn counterattack(
                 }
                 return opens_hazards(start, xy(enemy), unit, hazards);
             }
-            if !in_reach(enemy, foe, unit) {
-                return false;
-            }
             // Tiny differences in melee reach can flip the choice every
             // step. Require a range advantage beyond a ready unit's closing
             // distance during the normal attack window.
@@ -827,6 +852,19 @@ fn counterattack(
             }
             let gap = distance_sq(start, xy(enemy)).sqrt()
                 - f64::from(unit.radius + enemy.radius + reach);
+            let threatened = in_reach(enemy, foe, unit);
+            let contest = match home {
+                None => threatened,
+                Some(frame) if reach > 1. => {
+                    threatened || gap <= STRIDE && ranged_ally_exposed(frame, data, enemy, foe)
+                }
+                Some(_) => {
+                    threatened && unit.health + unit.shield < unit.health_max + unit.shield_max
+                }
+            };
+            if !contest {
+                return false;
+            }
             let end = step(start, direction(start, xy(enemy)), gap);
             gap > 0.
                 && gap <= 2. * STRIDE
@@ -1787,6 +1825,56 @@ mod assault_tests {
         assert_eq!(target(&w), Some(5));
         w.allies.remove(&1);
         assert_eq!(target(&w), Some(4));
+        w.allies.get_mut(&3).unwrap().health_max = 50.;
+        assert_eq!(target(&w), Some(5));
+    }
+
+    #[test]
+    fn raider_takes_one_clear_step_to_cover_an_exposed_ranged_neighbor() {
+        let unit = |tag, kind, x, y| Unit {
+            tag,
+            kind,
+            x,
+            y,
+            health: 40.,
+            health_max: 40.,
+            progress: 1.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let mut w = World::default();
+        let mut d = UnitData::default();
+        for (id, range) in [(48, 5.), (74, 6.), (60, 0.)] {
+            d.units.insert(
+                id,
+                UnitType {
+                    ground_range: range,
+                    structure: id == 60,
+                    movement_speed: 2.25,
+                    ..Default::default()
+                },
+            );
+        }
+        w.allies.insert(3, unit(3, 48, 2., 5.));
+        w.enemies.insert(4, unit(4, 60, 3., 7.));
+        w.enemies.insert(5, unit(5, 74, 9.5, 5.));
+        let target = |w: &World, open| {
+            plan(w, &d, &terrain(open), &[3])
+                .first()
+                .map(|p| p.order.target)
+        };
+        assert_eq!(target(&w, true), Some(4));
+        w.allies.insert(6, unit(6, 48, 3.5, 5.));
+        assert_eq!(target(&w, true), Some(5));
+        assert_eq!(target(&w, false), Some(4));
+        w.allies.get_mut(&6).unwrap().hallucination = true;
+        assert_eq!(target(&w, true), Some(4));
+        w.allies.get_mut(&6).unwrap().hallucination = false;
+        w.enemies.get_mut(&5).unwrap().x = 10.5;
+        assert_eq!(target(&w, true), Some(4));
+        w.enemies.get_mut(&5).unwrap().x = 9.;
+        w.allies.remove(&6);
+        assert_eq!(target(&w, true), Some(5));
     }
 
     #[test]

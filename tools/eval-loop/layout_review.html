@@ -32,6 +32,11 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <label>Phase<select id="phase"><option value="early">Through six minutes</option><option value="later">After six minutes</option><option value="">Whole game</option></select></label>
 <p>Each pair shows <strong>our average</strong> and the <span class="peer">matched pro average</span>. Distance uses the nearest standing town hall site in tiles. Forward measures displacement toward the opposing spawn. Contacts count other buildings touching a face. A chain connects three or more buildings and does not establish a sealed route.</p>
 <div id="placement"></div>
+<h2>First production in matching openings</h2>
+<p>Compare the first Depot completion to Barracks start, Pylon completion to Gateway start, or first expansion Hatchery start to Pool start. A negative interval means production started first. This section uses the account, matchup and other game filters above.</p>
+<p>Each comparison requires the same played matchup and construction order through the two starts. Both buildings must serve the same role and be similarly placed. We require at least three distinct professional replays per benchmark. If fewer than three peers share the known opponent opening, the wider comparison is reported separately. Differences average each side’s gap from its own peers, in game seconds. Positive means later.</p>
+<div id="timing"></div>
+<details><summary>Review individual timing comparisons</summary><p>Both buildings finished by six minutes. Sites must agree on map half and whether the nearest town hall site is the main, fit within five tiles of each other in base-relative coordinates, and differ by at most five tiles in separation. We prefer the same map family. Simultaneous construction starts can leave the order ambiguous. This sequence tracks foundations.</p><div id="timing-games"></div></details>
 <h2>Door use during the game</h2>
 <p>Lower and raise counts are per 100 completed Depots. Closed counts a raised Depot near a sampled ground enemy. Occupied counts a sampled friendly guard in a one-tile building gap near a ground enemy. Counts in parentheses are our sample sizes. Missing samples show as a dash. Sparse tracker positions cannot establish intent, complete vision or a successful crossing.</p>
 <div id="doors"></div>
@@ -45,6 +50,15 @@ const escapeText=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'
 const standard=g=>/^Mothman-[ZPTX]$/.test(g.name),rush=g=>/^Mothman-[ZPTX]R$/.test(g.name);
 const since=games.filter(rush).map(g=>g.time).filter(Boolean).sort()[0];
 const matches=['T','P','Z'].flatMap(r=>['P','T','Z'].map(q=>r+'v'+q));
+const races={T:'Terran',P:'Protoss',Z:'Zerg'};
+const timingReasons={
+ incomplete_pair:'Incomplete first pair',
+ unverified_prefix:'Unverified order',
+ unseen_prefix:'No matching construction order',
+ different_role:'Different site roles',
+ different_sites:'Different site geometry',
+ sparse:'Only 1–2 replays',
+};
 for(const [id,key]of Object.entries({account:'name',level:'map',outcome:'outcome',opening:'opening',against:'against',match:'matchup'})){
  for(const name of [...new Set(games.map(g=>g[key]))].sort())$(id).add(new Option(name,name));
 }
@@ -56,6 +70,46 @@ const num=n=>n==null||!Number.isFinite(n)?'-':n.toFixed(1);
 const pair=(a,b)=>num(a)+' / <span class="peer">'+num(b)+'</span>';
 function table(id,keys,values){
  $(id).innerHTML='<div class="scroll"><table><thead><tr>'+keys.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+values.map(r=>'<tr class="'+(r[0].length===1?'total':'')+'">'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+function link(g,t){
+ return '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(t/672)*30+'">'+escapeText(g.id)+'</a>';
+}
+function renderTiming(rows){
+ const groups=new Map(), examples=[];
+ const mean=(rows, f)=>rows.reduce((sum,row)=>sum+f(row),0)/rows.length;
+ for(const g of rows){
+  const key=g.name+'|'+g.matchup;
+  if(!groups.has(key))groups.set(key,{name:g.name,match:g.matchup,sides:0,pairs:0,comparisons:[],reasons:{}});
+  const group=groups.get(key),t=g.timing;
+  group.sides++;
+  if(t)group.pairs++;
+  if(g.timing_status!=='matched'&&g.timing_status!=='matched_mixed'){
+   const reason=g.timing_status;
+   group.reasons[reason]=(group.reasons[reason]||0)+1;
+   continue;
+  }
+  const production=mean(t.peers,p=>p.production),interval=mean(t.peers,p=>p.interval);
+  const comparison={g,t,production,interval,same:g.timing_status==='matched'};
+  group.comparisons.push(comparison);
+  examples.push(comparison);
+ }
+ const stat=(samples,f)=>num(mean(samples,f)/22.4);
+ table('timing',['Account','Played race','Matchup','Completed pairs / sides','Same opening / wider / sides','Distinct pro replays','Start Δ (s), same / wider','Interval Δ (s), same / wider','Unmatched sides'],
+  [...groups.values()].sort((a,b)=>a.name.localeCompare(b.name)||a.match.localeCompare(b.match)).map(({name,match,sides,pairs,comparisons,reasons})=>{
+   const same=comparisons.filter(c=>c.same), wider=comparisons.filter(c=>!c.same);
+   return [
+    escapeText(name),races[match[0]],escapeText(match),pairs+'/'+sides,same.length+'/'+wider.length+'/'+sides,
+    new Set(comparisons.flatMap(c=>c.t.peers.map(p=>p.sha))).size,
+    stat(same,c=>c.t.production-c.production)+' / '+stat(wider,c=>c.t.production-c.production),
+    stat(same,c=>c.t.interval-c.interval)+' / '+stat(wider,c=>c.t.interval-c.interval),
+    Object.entries(timingReasons).filter(([k])=>reasons[k]).map(([k,label])=>label+' ('+reasons[k]+')').join('<br>')||'-',
+   ];
+  }));
+ table('timing-games',['Game','Account','Matchup','Construction starts','Same opponent opening / peers','Production start (s)','Interval (s)'],
+  examples.sort((a,b)=>(b.t.production-b.production)-(a.t.production-a.production)).slice(0,120).map(({g,t,production,interval})=>[
+   link(g,t.production),escapeText(g.name),escapeText(g.matchup),t.prefix.map(escapeText).join(' → '),t.same_opponent_peers+'/'+t.peers.length,
+   pair(t.production/22.4,production/22.4),pair(t.interval/22.4,interval/22.4),
+  ]));
 }
 function render(){
  const val=id=>$(id).value,acct=val('account'),kind=val('building'),phase=val('phase');
@@ -78,6 +132,7 @@ function render(){
  d.push([label,group.length,rate(1,0),rate(2,0),rate(4,3),rate(6,5)]);
  }
  table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'],p);
+ renderTiming(rows);
  table('doors',['Race','Sides','Lower / 100','Raise / 100','Closed %','Occupied %'],d);
  table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same opening labels','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
  '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));

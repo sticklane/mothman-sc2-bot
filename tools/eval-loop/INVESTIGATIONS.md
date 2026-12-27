@@ -24,6 +24,23 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, counterattacks and staffing.** See `wave-1844/report.md`
+   and the [reinforcement drill](SITUATION-TRAINING.md#replay-a-rush-with-a-moving-defender).
+   A ranged unit shooting an unarmed building can now step into range to
+   cover an exposed neighbor. Healthy melee units keep their target.
+   Losing the last basic fighter also stopped replacement workers even
+   with a finished advanced army. Count either line and retain the
+   emergency and opening reservations. The experiment giving credit for
+   unfinished replacements lost ground on both sets of maps.
+
+   At matched cutoffs in 48 starts, the new build won seven early games,
+   up from four deployed. The remaining 41 ended at the limit. All four
+   rush accounts improved their estimated trades. Standard Zerg gained
+   17 workers across six starts and lost 3,175 in estimated trades.
+   Check the later fights and the cost of defending an additional base.
+   Keep the first production timing cohort separate from site comparisons
+   when wall geometry or build order differs.
+
    **Dec 26, wall builders.** See `tempo-1822/report.md` and the
    [timing comparison](WALL-DRILLS.md#compare-quiet-openings). Releasing
    the SCV on confirmed completion advanced the Barracks foundation by
@@ -32,12 +49,13 @@ decisions. Historical Racket experiments are outside the active queue.
    this correction in source. Discard choosing by wall distance alone
    and sending rush builders ahead of payment. No start avoided all caps.
 
-   Keep the candidate off the ladder. In 24 short pressure pairs it won
+   That earlier candidate stayed local. In 24 short pressure pairs it won
    five early games against four, but total estimated trades fell from
-   21,725 to 17,850. Reproduce the first Stalker exchange in Random
-   Terran rush against Protoss on Magannatha. Vary the arrival of one
-   reinforcing Marine. Check how many can shoot the same target, what
-   interrupts fire and who survives before changing launch timing.
+   21,725 to 17,850. The reinforcement experiment above reproduces
+   the first Stalker exchange in Random Terran rush against Protoss
+   on Magannatha. The original surviving Stalker now dies in the
+   unmodified and late-arrival scenarios. The unmodified scenario still
+   loses two more Marines over six minutes than the previous source.
    See `tempo-1822/access/rush-follow-through.md`.
 
    **Dec 26, placement and passage.** See [wall drills](WALL-DRILLS.md)

@@ -1252,6 +1252,14 @@ impl Frame {
                 .is_some_and(|site| Escrow::minerals(site.price().minerals).permits(bank, price))
     }
 
+    // After a tech switch the last basic unit can die while the army grows.
+    // Only finished fighters satisfy the first-defender requirement.
+    fn has_defender(&self) -> bool {
+        std::iter::once(&self.combat)
+            .chain(&self.advanced)
+            .any(|line| line.completed_units() > 0)
+    }
+
     // Extra capacity and speculative hires must leave the same defender
     // affordable. An occupied producer can become free during an order.
     fn next_defender(&self, bank: Resources) -> &CombatProduction {
@@ -1764,7 +1772,7 @@ impl Frame {
             && self.workers.eligible_slots(hold_for_morph).next().is_some()
             && reserve.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
-            && ((self.rush.is_none() && self.combat.completed_units() > 0)
+            && ((self.rush.is_none() && self.has_defender())
                 || !self.combat.prerequisites_ready()
                 || self.combat.open_slots().next().is_none())
         {

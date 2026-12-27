@@ -430,6 +430,20 @@ fn observed(world: &World, data: &UnitData) -> Frame {
     .unwrap()
 }
 
+#[test]
+fn only_finished_fighters_cover_the_worker_budget_after_a_tech_switch() {
+    let (mut world, data) = opening();
+    world.allies.insert(61, unit(61, 48, 1.));
+    world.allies.insert(62, unit(62, 49, 0.9));
+    assert!(observed(&world, &data).has_defender());
+    world.allies.remove(&61);
+    assert!(!observed(&world, &data).has_defender());
+    world.allies.get_mut(&62).unwrap().progress = 1.;
+    assert!(observed(&world, &data).has_defender());
+    world.allies.remove(&62);
+    assert!(!observed(&world, &data).has_defender());
+}
+
 fn bank(minerals: u32, supply_halves: u32) -> Resources {
     Resources {
         minerals,

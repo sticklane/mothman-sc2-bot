@@ -51,6 +51,12 @@ WIDTHS = (
     | {"NydusCanal": 3}
 )
 OPEN = round(360 * FPS)
+TIMING_SITE_TOLERANCE = 5
+TIMING_BUILDINGS = {
+    "T": ("SupplyDepot", "Barracks"),
+    "P": ("Pylon", "Gateway"),
+    "Z": ("Hatchery", "SpawningPool"),
+}
 
 
 def decode(path):
@@ -298,13 +304,134 @@ def read_games(runtime, root, metadata, cache, jobs, revision):
     return sides, errors
 
 
+def opening_timing(game):
+    """Read an observed construction prefix and first production pair."""
+    race = game["matchup"][0]
+    anchor, producer = TIMING_BUILDINGS[race]
+    starts = sorted(
+        (b for b in game["locations"] if 0 < b["tick"] <= OPEN),
+        key=lambda b: (b["tick"], b["kind"]),
+    )
+    sites = {b["kind"]: b for b in starts if b["n"] == 1}
+    if anchor not in sites or producer not in sites:
+        return None
+    a, b = sites[anchor], sites[producer]
+    if any(z["completed"] is None or z["completed"] > OPEN for z in (a, b)):
+        return None
+    prefix_starts = [s for s in starts if s["tick"] <= max(a["tick"], b["tick"])]
+    # Simultaneous foundations leave the construction order ambiguous.
+    times = {s["tick"] for s in prefix_starts}
+    prefix = ()
+    if len(times) == len(prefix_starts):
+        prefix = tuple(s["kind"] for s in prefix_starts)
+    baseline = a["tick"] if race == "Z" else a["completed"]
+    return {
+        "prefix": prefix,
+        "stages": (starts.index(a), starts.index(b)),
+        "roles": tuple(
+            (z["forward_proxy"], tuple(z["base"]) == tuple(game["home"]))
+            for z in (a, b)
+        ),
+        "sites": [(z["forward"], z["lateral"]) for z in (a, b)],
+        "separation": dist(a["point"], b["point"]),
+        "anchor": baseline,
+        "production": b["tick"],
+        "interval": b["tick"] - baseline,
+    }
+
+
+def timing_key(game, opening):
+    if opening is None or not opening["prefix"]:
+        return None
+    return (
+        game["matchup"],
+        opening["prefix"],
+        opening["stages"],
+    )
+
+
+def comparable_sites(a, b):
+    return abs(a["separation"] - b["separation"]) <= TIMING_SITE_TOLERANCE and all(
+        dist(p, q) <= TIMING_SITE_TOLERANCE
+        for p, q in zip(a["sites"], b["sites"], strict=True)
+    )
+
+
+def match_timing(game, pools, distinct):
+    opening = opening_timing(game)
+    if opening is None:
+        return None, "incomplete_pair"
+    opening["peers"] = []
+    if not opening["prefix"]:
+        return opening, "unverified_prefix"
+    candidates = pools.get(timing_key(game, opening), [])
+    if not candidates:
+        return opening, "unseen_prefix"
+    same_role = [(p, t) for p, t in candidates if t["roles"] == opening["roles"]]
+    if not same_role:
+        return opening, "different_role"
+    comparable = {
+        (p["sha"], p["side"]): t for p, t in same_role if comparable_sites(opening, t)
+    }
+    if not comparable:
+        return opening, "different_sites"
+
+    def same_opponent(p):
+        return game["against"] not in (None, "", "Unknown") and (
+            p["against"] == game["against"]
+        )
+
+    def rank(p):
+        record = comparable[p["sha"], p["side"]]
+        return (
+            not same_opponent(p),
+            norm_map(game["map"]) != norm_map(p["map"]),
+            sum(
+                dist(a, b)
+                for a, b in zip(opening["sites"], record["sites"], strict=True)
+            ),
+            p["build"] != game["build"],
+            -p["year"],
+            p["sha"],
+            p["side"],
+        )
+
+    ranked = sorted(
+        (p for p, _ in same_role if (p["sha"], p["side"]) in comparable),
+        key=rank,
+    )
+    same = list(distinct(p for p in ranked if same_opponent(p)))
+    opening["same_opponent_peers"] = len(same)
+    selected = same if len(same) >= 3 else list(distinct(ranked))
+    for p in selected:
+        t = comparable[p["sha"], p["side"]]
+        opening["peers"].append(
+            {
+                "sha": p["sha"],
+                "side": p["side"],
+                "map": p["map"],
+                "against": p["against"],
+                **{k: t[k] for k in ("anchor", "production", "interval")},
+            }
+        )
+    if len(selected) < 3:
+        return opening, "sparse"
+    return opening, "matched" if len(same) >= 3 else "matched_mixed"
+
+
 def attach(sides, *, reference="train", subject="ladder"):
     # Side-level matches are for passage summaries. Each building gets
     # its own peers, since a different book can reach the same local task.
     pools = defaultdict(list)
+    timing_pools = defaultdict(list)
     for g in sides:
         if g["split"] == reference and (g["year"] or 0) >= 2024:
             pools[g["matchup"]].append(g)
+            if subject == "ladder":
+                opening = opening_timing(g)
+                key = timing_key(g, opening)
+                if key is not None:
+                    timing_pools[key].append((g, opening))
     for g in sides:
         if g["split"] != subject:
             continue
@@ -335,6 +462,8 @@ def attach(sides, *, reference="train", subject="ladder"):
             return [p["sha"], p["side"]]
 
         g["peers"] = [ref(p) for p in peers(pool)]
+        if subject == "ladder":
+            g["timing"], g["timing_status"] = match_timing(g, timing_pools, peers)
         available = defaultdict(list)
         for p in pool:
             for b in p["locations"]:
@@ -422,6 +551,8 @@ def cards(report):
         }
         game["us"] = activity(g)
         game["them"] = [sum(c) / len(c) for c in zip(*(activity(p) for p in peers))]
+        game["timing"] = g.get("timing")
+        game["timing_status"] = g.get("timing_status")
         game["sites"] = [
             [
                 b["kind"],

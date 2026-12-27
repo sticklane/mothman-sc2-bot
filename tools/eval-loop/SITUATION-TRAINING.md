@@ -135,6 +135,35 @@ profiles before upload. This verifies coverage. Review changed outcomes
 and tactical drills before deciding to publish. Restoring the prior
 packages remains possible without the new comparison.
 
+### Replay a rush with a moving defender
+
+Use the Random rush Terran draw against Protoss on Magannatha to test
+how the attack handles a Stalker retreating behind buildings. Build
+`matchplay` and `siege` from the same revision with the same release
+settings. Keep their binaries with the evidence for each revision.
+
+```bash
+arena="$HOME/sc2-local-arena"
+out="$arena/eval-loop/runtime/checks/$study"
+python3 -B tools/eval-loop/wave_drill.py "$out/siege" "$out/matchplay" \
+  "$out/waves" --arena-dir "$arena" --jobs 3
+```
+
+The unchanged game uses the normal host. The two interventions add one
+Marine to the same lane at loop 4512 or 4688 with the opponent playing.
+Run all three together to check the setup. The command fails if observed
+units, commands or observation digests differ before the intervention
+or if the extra Marine fails to appear at the next observation. Add
+`--review` to check saved runs and replay hashes without launching SC2.
+
+Inspect the surviving Stalker's tracker identity, the nearest ready
+shooters and their orders. A unit disappearing into fog can still be
+alive. Count kills at the same contact interval and again at the end,
+including lost Marines and missed workers. The extra Marine is synthetic.
+Only the unchanged game can measure the actual production schedule.
+Compare a candidate against its parent and the deployed packages at the
+same checkpoint in each matchup. A six-minute timeout is unresolved.
+
 ### Test unchallenged macro to 200 supply
 
 Use the local Rust maxout binary and a trusted directory of eight Rust

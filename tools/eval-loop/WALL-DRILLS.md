@@ -29,6 +29,23 @@ are needed to score a site. Check the opening and map counts before
 generalizing. A building by the future natural can be far from the only
 standing hall. A chain of touching buildings can still leave a bypass.
 
+First production timing is grouped by account and played matchup. For
+Terran and Protoss compare the time from first Depot or Pylon completion
+to the first Barracks or Gateway start. For Zerg compare the first new
+Hatchery start to the first Pool start. A negative Zerg interval means
+Pool first. A side needs both structures complete through six minutes.
+Match the tracked order through the later start, each site's role, the
+distance between sites and each position relative to its nearest base.
+The spatial tolerance is five tiles. Later starts cannot change this
+prefix. Simultaneous foundations leave the prefix ambiguous.
+
+The first timing column requires three different pro replays with the
+same opposing opening label. The wider column keeps the same own sequence
+and site checks but allows other opposing openings. Each comparison
+uses up to eight replays. Positive start differences mean our building
+started later. When the report gives a reason for missing coverage,
+check the individual placement view before drawing a timing conclusion.
+
 The wall table pools full games. A Depot transition is an observed type
 change. The same Depot can switch many times. Guard and contact rates use
 simultaneous tracker samples. Missing positions hide some guards. Only
