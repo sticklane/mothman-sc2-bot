@@ -121,6 +121,24 @@ decisions. Historical Racket experiments are outside the active queue.
    command changes against the control on the same observations.
    Keep the live trial fixed. See `miners-0627/report.md`.
 
+   **Dec 27, repeated Refinery failures.** In one `reaper-away` run
+   three SCVs died building on the same geyser under two Hellions.
+   The game returned 15 invalid location errors. Resolve stationary
+   geyser targets at dispatch, reuse the placement retry history
+   and check visible weapons before assigning builders. In six paired
+   [covered-gas drills](RUST-ENTRY.md#defend-against-a-second-reaper-raid),
+   errors fell from 47 to zero and SCV losses from 30 to 18.
+   Foundations started in six runs versus three. Eight more ordinary
+   repeats per build all started a Refinery with one order each.
+   See `miners-0627/ladder/gas.md` and `miners-0627/gate/gas-check.log`.
+
+   **Next, evacuation destinations.** In 5238696 thirteen of 16
+   transferred SCVs reached the main, which had only 325 minerals
+   near the start of the transfer. In 5239784 the main fell with
+   46 SCVs on harvest orders while two distant bases still had room.
+   Compare journey safety, free jobs and time back to productive
+   mining under simultaneous pressure. See `miners-0627/ladder/report.md`.
+
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five
    Zealots against four for live PR. The full and light garrison controls

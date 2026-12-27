@@ -755,6 +755,51 @@ fn failed_placement_can_be_read_before_planning_without_clearing_live_orders() {
 }
 
 #[test]
+fn a_refused_geyser_keeps_its_dispatch_center_but_not_an_ambiguous_one() {
+    let mut rt = runtime();
+    let mut order = world(4);
+    let geyser = crate::world::Unit {
+        tag: 9,
+        kind: 342,
+        x: 8.5,
+        y: 9.5,
+        vespene_contents: 2250,
+        ..Default::default()
+    };
+    order.neutral.insert(9, geyser.clone());
+    assert_eq!(order.placement_point(Target::Unit(1)), None);
+    assert_eq!(order.placement_point(Target::Unit(9)), Some((8.5, 9.5)));
+    step(&mut rt, &order, &[candidate(320, 9, &[1], Intent::Routine)]).unwrap();
+    let mut error = failure(1, 320);
+    error.result = Some(ActionResult(44));
+    let mut failed = world(8);
+    assert_eq!(
+        rt.failed_site(&failed, &error).unwrap().target,
+        Target::Point { x: 8.5, y: 9.5 }
+    );
+    assert_eq!(rt.last_primary(1).unwrap().target, Target::Unit(9));
+    failed.action_errors.push(error.clone());
+    step(&mut rt, &failed, &[]).unwrap();
+    order.tick = 12;
+    order.neutral.insert(
+        10,
+        crate::world::Unit {
+            tag: 10,
+            x: 18.5,
+            ..geyser
+        },
+    );
+    step(
+        &mut rt,
+        &order,
+        &[candidate(320, 10, &[1], Intent::Routine)],
+    )
+    .unwrap();
+    assert_eq!(rt.last_primary(1).unwrap().target, Target::Unit(10));
+    assert!(rt.failed_site(&world(16), &error).is_none());
+}
+
+#[test]
 fn repeated_attempts_can_identify_a_site_without_revoking_a_new_command() {
     for (x, same_site) in [(20.5, true), (21.5, false)] {
         let mut rt = runtime();

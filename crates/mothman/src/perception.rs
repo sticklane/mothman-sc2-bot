@@ -317,11 +317,11 @@ fn positioned(unit: &Unit) -> bool {
     unit.x.is_finite() && unit.y.is_finite()
 }
 
-pub(crate) fn gas_structure(kind: u32) -> bool {
+pub fn gas_structure(kind: u32) -> bool {
     matches!(kind, 20 | 61 | 88 | 1943 | 1994 | 1995)
 }
 
-// Smart and the race-specific Gather abilities require a resource target.
+// Interpret Smart as Gather only when its target is a resource.
 pub(crate) fn gather(ability: u32) -> bool {
     matches!(ability, 1 | 295 | 298 | 1183 | 3666)
 }

@@ -294,10 +294,7 @@ impl Runtime {
                 ..
             } = action
             {
-                let point = match *target {
-                    Target::Point { x, y } => Some((x, y)),
-                    _ => None,
-                };
+                let point = world.placement_point(*target);
                 for &tag in tags {
                     self.attempts
                         .entry(tag)
@@ -405,7 +402,12 @@ impl Runtime {
         error: &crate::actions::ActionError,
     ) -> Option<Primary> {
         let (primary, history) = self.failed_attempt(world, error)?;
-        history.common_point.map(|_| primary)
+        let (x, y) = history.common_point?;
+        // Report the common center without rewriting the actual unit order.
+        Some(Primary {
+            target: Target::Point { x, y },
+            ..primary
+        })
     }
 
     fn failed_attempt(

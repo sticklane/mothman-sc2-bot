@@ -46,6 +46,11 @@ REAPER_RAIDS = {
     for variant, post in (("alone", None), ("near", site), ("away", other))
 }
 REAPER_RAIDS.update(dict.fromkeys(LIGHT_RAIDS, ("south", None)))
+# In reaper-away, two Hellions covered the north geyser while three
+# successive builders died trying it. Cover the west choice as well.
+GAS_RAID = "covered-gas"
+GAS_TICK = 1696
+REAPER_RAIDS[GAS_RAID] = REAPER_RAIDS["reaper-away"]
 RESCUE_TICK = 1416
 RESCUE_COUNT = 30
 RESCUE_LIMIT = 2464
@@ -164,6 +169,14 @@ def scenario(key):
             add(RETURN_TICK, False, 53, 2, 73, 30)
         if key in RESCUE_CASES:
             add(RESCUE_TICK, True, 48, RESCUE_COUNT, *MARINE_POSTS[site])
+        if key == GAS_RAID:
+            for x, y in [
+                (54.18, 60.23),
+                (55.47, 59.10),
+                (24.18, 61.23),
+                (25.47, 60.10),
+            ]:
+                add(GAS_TICK, False, 53, 1, x, y)
         if key in RECLAIM_CASES:
             other = "south" if site == "north" else "north"
             add(RESCUE_TICK, True, 48, RECLAIM_COUNT, *MARINE_POSTS[other])
@@ -707,8 +720,33 @@ def hall_recovery(samples, center, host, game, *, allow_missing_checkpoint=False
     }
 
 
+def refinery_orders(samples, game, side):
+    orders = [
+        (frame["tick"], c)
+        for frame in samples
+        for c in frame["commands"]
+        if c["ability"] == 320 and c["code"] == 1
+    ]
+    return {
+        "orders": len(orders),
+        "builders": len({tag for _, c in orders for tag in c["tags"]}),
+        "geysers": len({c["target"] for _, c in orders}),
+        "first_order": orders[0][0] if orders else None,
+        "first_foundation": min(
+            (
+                tick
+                for tick, owner, kind, *_ in game["buildings"]
+                if owner == side and kind == "Refinery" and tick
+            ),
+            default=None,
+        ),
+    }
+
+
 def review(path, limit, hashes):
     key = path.stem
+    if key == GAS_RAID and limit <= GAS_TICK:
+        raise ValueError("covered-gas requires at least 2016 loops")
     if key in LIMITED_CASES and limit != RESCUE_LIMIT:
         raise ValueError(f"rescue cases require --limit {RESCUE_LIMIT}")
     raid = LIMITED_CASES.get(key, key)
@@ -760,6 +798,8 @@ def review(path, limit, hashes):
         }
     if raid in REAPER_RAIDS:
         site = REAPER_RAIDS[raid][0]
+        if key == GAS_RAID:
+            result["refinery"] = refinery_orders(samples, game, h["player_id"])
         if key in RESCUE_CASES:
             check_rescue(samples, site)
         center = NORTH if site == "north" else SOUTH
@@ -786,12 +826,16 @@ def main(argv=None):
                 *(
                     key
                     for key in CASES
-                    if key not in LIMITED_CASES and key not in GROUND_RAIDS
+                    if key not in LIMITED_CASES
+                    and key not in GROUND_RAIDS
+                    and key != GAS_RAID
                 ),
             ]
         )
     elif any(key in LIMITED_CASES for key in args.cases) and args.limit != RESCUE_LIMIT:
         selector.error(f"rescue cases require --limit {RESCUE_LIMIT}")
+    elif GAS_RAID in args.cases and args.limit <= GAS_TICK:
+        selector.error("covered-gas requires at least 2016 loops")
     run_cases(
         __doc__,
         scenario,

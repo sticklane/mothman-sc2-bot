@@ -20,6 +20,7 @@ from line_pressure import (
     raid_groups,
     reclaim_response,
     reclaim_routes,
+    refinery_orders,
     response_at_hall,
     return_raid,
     review,
@@ -31,6 +32,39 @@ from line_pressure import scenario as pressure
 
 
 class EvacuationTests(unittest.TestCase):
+    def test_covered_gas_adds_two_hellions_at_each_site_and_needs_the_late_wave(self):
+        control, covered = pressure("reaper-away"), pressure("covered-gas")
+        added = covered["front"][-4:]
+        self.assertEqual(covered | {"front": covered["front"][:-4]}, control)
+        self.assertTrue(
+            all(not u["ally"] and u["kind"] == 53 and u["tick"] == 1696 for u in added)
+        )
+        self.assertEqual(sum(u["dx"] < 0 for u in added), 2)
+        with patch("line_pressure.run_cases") as run, redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                pressure_main(["host", "guest", "out", "--cases", "covered-gas"])
+            run.assert_not_called()
+
+    def test_refinery_orders_and_observed_foundations_are_distinct(self):
+        gas = {"code": 1, "ability": 320, "target": 9, "tags": [2]}
+        samples = [
+            {"tick": 4, "commands": [gas, gas | {"code": 0}]},
+            {"tick": 8, "commands": [gas | {"tags": [3]}]},
+            {"tick": 12, "commands": [gas | {"target": 10}]},
+        ]
+        game = {"buildings": [(3, 2, "Refinery"), (22, 1, "Refinery")]}
+        self.assertEqual(
+            refinery_orders(samples, game, 1),
+            {
+                "orders": 3,
+                "builders": 2,
+                "geysers": 2,
+                "first_order": 4,
+                "first_foundation": 22,
+            },
+        )
+        self.assertIsNone(refinery_orders([], {"buildings": []}, 1)["first_foundation"])
+
     def test_ground_raid_controls_keep_mining_and_routes_fixed(self):
         north, south, both, bane, mixed = (
             pressure(key)

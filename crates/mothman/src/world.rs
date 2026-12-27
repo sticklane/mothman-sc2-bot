@@ -11,7 +11,7 @@ pub(crate) mod recall {
     pub const COOLDOWN: u32 = 2912;
 }
 
-use crate::actions::{ActionError, ActionResult};
+use crate::actions::{ActionError, ActionResult, Target};
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -164,23 +164,16 @@ impl PlacementFailures {
         });
     }
 
-    pub fn record(&mut self, tick: u32, order: &crate::actions::Action, result: ActionResult) {
-        if let crate::actions::Action::UnitCommand {
-            ability,
-            target: crate::actions::Target::Point { x, y },
-            ..
-        } = order
-        {
-            self.remember(
-                FailedSite {
-                    tick,
-                    ability: *ability,
-                    point: (*x, *y),
-                    delayed: false,
-                },
-                result,
-            );
-        }
+    pub fn record(&mut self, tick: u32, ability: u32, point: (f32, f32), result: ActionResult) {
+        self.remember(
+            FailedSite {
+                tick,
+                ability,
+                point,
+                delayed: false,
+            },
+            result,
+        );
     }
 
     pub fn record_deferred(
@@ -240,13 +233,14 @@ impl PlacementFailures {
         });
     }
 
+    pub(crate) fn rejected(&self, ability: u32, point: (f32, f32)) -> bool {
+        self.blocked
+            .iter()
+            .any(|s| s.ability == ability && s.point == point)
+    }
+
     pub fn exclude(&self, ability: u32, sites: &mut Vec<(f32, f32)>) {
-        sites.retain(|p| {
-            !self
-                .blocked
-                .iter()
-                .any(|s| s.ability == ability && s.point == *p)
-        });
+        sites.retain(|p| !self.rejected(ability, *p));
         // Keep the original pad available if no alternative is legal.
         if self
             .approaches
@@ -300,6 +294,22 @@ impl PlacementFailures {
 }
 
 impl World {
+    /// Resolve the build site at dispatch. A neutral geyser has a fixed
+    /// center even when a later observation no longer includes its tag.
+    pub fn placement_point(&self, target: Target) -> Option<(f32, f32)> {
+        match target {
+            Target::Point { x, y } => Some((x, y)),
+            Target::Unit(tag) => self
+                .neutral
+                .get(&tag)
+                .filter(|u| {
+                    u.tag == tag && u.vespene_contents > 0 && u.x.is_finite() && u.y.is_finite()
+                })
+                .map(|u| (u.x, u.y)),
+            Target::None => None,
+        }
+    }
+
     pub fn in_defender_zone(&self, unit: &Unit) -> bool {
         !unit.flying
             && self.effects.iter().any(|effect| {
@@ -959,22 +969,18 @@ mod tests {
 
     #[test]
     fn placement_feedback_is_specific_to_the_site_and_ability_and_expires() {
-        use crate::actions::{Action, Target};
         let mut failures = PlacementFailures::default();
-        let action = Action::UnitCommand {
-            tags: vec![7],
-            ability: 321,
-            queue: false,
-            target: Target::Point { x: 8.5, y: 9.5 },
-        };
+        let point = World::default()
+            .placement_point(Target::Point { x: 8.5, y: 9.5 })
+            .unwrap();
         let original = vec![(8.5, 9.5), (9.5, 9.5)];
         let mut sites = original.clone();
         for result in [1, 2, 9, 45] {
-            failures.record(100, &action, ActionResult(result));
+            failures.record(100, 321, point, ActionResult(result));
         }
         failures.exclude(321, &mut sites);
         assert_eq!(sites, original);
-        failures.record(100, &action, ActionResult(41));
+        failures.record(100, 321, point, ActionResult(41));
         failures.advance(&World {
             tick: 104,
             ..Default::default()

@@ -308,6 +308,24 @@ and two Hellions attack the north again in `reaper` or the south in
 condition adds no help. The other conditions add six Marines 12 loops
 before the second raid, near its target or at the opposite line.
 
+Use `covered-gas` with `reaper-away` to check the next construction
+decision. Four additional Hellions approach two likely gas sites at
+loop 1696. Keep the guest and starting side fixed. Repeat with a
+fresh output directory because the earlier fights vary.
+
+```bash
+python3 -B tools/eval-loop/line_pressure.py "$candidate/matchplay" \
+  "$candidate/raider" "$out/gas" --arena-dir "$arena" --jobs 2 \
+  --limit 2016 --shadow "$control/matchplay" --cases reaper-away covered-gas
+```
+
+Check the `refinery` fields for accepted orders, builders, distinct
+geysers and the first foundation seen in the tracker. Compare worker
+losses and when building starts. An acknowledged order can still
+fail on arrival. The review rejects games with command errors.
+Keep the saved JSON and replay for those games. Check the host's
+`stats.delayed_errors` and the target of each ability 320 command.
+
 Read `return_raid` for survivors at the second spawn, each squad's
 response and enemy kill credit before and after that observation.
 Contact estimates firing from cooldown and proximity. Consult

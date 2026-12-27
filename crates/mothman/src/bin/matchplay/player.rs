@@ -604,7 +604,13 @@ pub fn play(
                 .is_some_and(|hall| Some(u64::from(hall.ability)) == err.ability);
             let supply_error = supply_placement_ability(&data, err.ability);
             let warp_error = failed.is_some_and(|o| mothman::books::symbols::is_warp_in(o.ability));
-            if !(expansion_error || supply_error || warp_error || avoid_blocked_sites) {
+            let gas_error = failed.is_some_and(|order| {
+                data.units.iter().any(|(&kind, ty)| {
+                    mothman::perception::gas_structure(kind) && ty.ability == order.ability
+                })
+            });
+            if !(expansion_error || supply_error || warp_error || gas_error || avoid_blocked_sites)
+            {
                 continue;
             }
             let point = failed.and_then(|order| match order.target {
@@ -1352,10 +1358,18 @@ pub fn play(
                 if !result.accepted() {
                     stats.rejection(&world, action, origin.map(|o| o.source), result.0);
                     if origin.is_some_and(|o| o.source == 1)
-                        && let Action::UnitCommand { tags, .. } = action
+                        && let Action::UnitCommand {
+                            tags,
+                            ability,
+                            target,
+                            ..
+                        } = action
                     {
-                        let tick = world.tick;
-                        world.placement_failures.record(tick, action, *result);
+                        if let Some(point) = world.placement_point(*target) {
+                            world
+                                .placement_failures
+                                .record(world.tick, *ability, point, *result);
+                        }
                         admitted.retain(|s| !tags.contains(&s.producer.0));
                     }
                 } else if origin.is_none() {

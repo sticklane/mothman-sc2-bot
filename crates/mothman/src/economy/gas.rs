@@ -15,7 +15,6 @@ use super::{
 
 // Raw unit types for standard Vespene geysers across map tilesets.
 const STANDARD_GEYSERS: &[u32] = &[342, 343, 608, 880, 881];
-const GAS_STRUCTURES: &[u32] = &[20, 61, 88, 1943, 1994, 1995];
 const MATCH_SITE_DISTANCE: f64 = 0.5;
 
 #[derive(Debug)]
@@ -128,7 +127,7 @@ impl GasProduction {
             .allies
             .values()
             .chain(world.enemies.values())
-            .filter(|u| GAS_STRUCTURES.contains(&u.kind) && living(world, u))
+            .filter(|u| crate::perception::gas_structure(u.kind) && living(world, u))
             .collect();
         let sites: Vec<_> = world
             .neutral
@@ -150,8 +149,23 @@ impl GasProduction {
                 }
                 let base = nearest_base(geyser, &bases)?;
                 let distance = distance_sq(geyser, base);
-                (distance <= MINERAL_RADIUS.powi(2) && eligible(geyser))
-                    .then_some((geyser, base, distance))
+                // A visible raider can cover the geyser even though no static
+                // weapon is known there. Filter before assigning one site per worker.
+                (distance <= MINERAL_RADIUS.powi(2)
+                    && eligible(geyser)
+                    && !world
+                        .placement_failures
+                        .rejected(plan.ability, (geyser.x, geyser.y))
+                    && !world.enemies.values().any(|enemy| {
+                        enemy.progress >= 1.
+                            && crate::perception::ground_reach(world, data, enemy).is_some_and(
+                                |r| {
+                                    distance_sq(geyser, enemy)
+                                        <= (r + f64::from(geyser.radius)).powi(2)
+                                },
+                            )
+                    }))
+                .then_some((geyser, base, distance))
             })
             .collect();
 
@@ -451,6 +465,53 @@ mod tests {
             world.allies.get_mut(&1).unwrap().progress = 0.9;
             let plan = GasProduction::observe(&world, &data, race).unwrap();
             assert_eq!(plan.open_slots().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_visible_raider_or_a_refused_site_changes_the_geyser_before_builder_selection() {
+        let mut data = catalog();
+        data.units.insert(
+            53,
+            UnitType {
+                ground_range: 5.,
+                ..Default::default()
+            },
+        );
+        for (race, hall, worker, ability) in [
+            (WorkerRace::Terran, 18, 45, 320),
+            (WorkerRace::Protoss, 59, 84, 882),
+            (WorkerRace::Zerg, 86, 104, 1154),
+        ] {
+            let mut w = World::default();
+            w.allies.insert(1, unit(1, hall, 10., 10.));
+            w.allies.insert(2, unit(2, worker, 11., 10.));
+            w.neutral.insert(10, geyser(10, 342, 16., 10.));
+            w.neutral.insert(11, geyser(11, 342, 3., 10.));
+            let sites = |world: &World| GasProduction::observe(world, &data, race).unwrap().geysers;
+            assert_eq!(sites(&w), [10]);
+            w.enemies.insert(3, unit(3, 53, 18., 10.));
+            assert_eq!(sites(&w), [11]);
+            w.enemies.clear();
+            assert_eq!(sites(&w), [10]);
+            let p = w.placement_point(Target::Unit(10)).unwrap();
+            w.placement_failures
+                .record(4, ability, p, crate::actions::ActionResult(44));
+            assert_eq!(sites(&w), [11]);
+            w.neutral.remove(&11);
+            assert!(sites(&w).is_empty());
+            w.placement_failures.advance(&World {
+                tick: 228,
+                ..Default::default()
+            });
+            assert_eq!(sites(&w), [10]);
+            assert!(w.placement_failures.record_deferred(
+                232,
+                ability,
+                p,
+                crate::actions::ActionResult(44)
+            ));
+            assert!(sites(&w).is_empty());
         }
     }
 
