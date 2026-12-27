@@ -103,7 +103,7 @@ def prepare(snapshot, arena, plan_path, catalog_path, shard, image, ids_path=Non
             "catalog_sha256": digest(data),
             "plan_sha256": object_digest(plan),
             "image": image,
-            "opponent_mode": "dummy",
+            "opponent_mode": "self",
             "step_size": 4,
             "map_sha256": map_digests,
             "requested_shard": shard if ids_path is None else None,
@@ -172,6 +172,79 @@ def repeat_starts(path, manifest):
     return starts
 
 
+def qualification_helper(runner):
+    path = runner.resolve()
+    folder = HERE if path == HERE / "live-arena.py" else path.parent / "eval-loop"
+    helper = folder / "drill_decision_audit.py"
+    if helper.is_symlink():
+        raise ValueError("Redirected decision auditor")
+    return helper
+
+
+def qualification_tool_digest(helper, source):
+    if b'"--runner-sha256"' not in source:
+        return digest(source)
+    folder = helper.parent
+    paths = [folder / f"{name}.py" for name in (
+        "choice_contacts", "clips", "drill_comparison", "interactions", "league_practice",
+        "mine_fights", "pair_events", "play_review", "replay_archive", "replay_fronts",
+        "situations", "spell_timeline", "volley_timing",
+    )]
+    commands = folder / "replay_commands.py"
+    paths.append(commands if commands.is_file() else folder.parent / commands.name)
+    return object_digest({helper.name: digest(source), **{p.name: digest(p.read_bytes()) for p in paths}})
+
+
+def qualify_combat_fronts(result, selected, runner, raw_report, catalog, manifest):
+    rows = {
+        row["id"]: row for row in result["scenarios"]
+        if row.get("rival_sha256") and row.get("scoring_mode") != "non-combat"
+        and (selected[row["id"]].get("fights") or row.get("concurrent"))
+    }
+    if not rows:
+        return
+    receipt = raw_report.with_name("decision-training.json")
+    try:
+        helper = qualification_helper(runner)
+        source = helper.read_bytes()
+        helper_hash = qualification_tool_digest(helper, source)
+        runner_hash = digest(runner.read_bytes())
+        if manifest.get("runner_sha256") not in (None, runner_hash):
+            raise ValueError("Arena runner changed before qualification")
+        command = [
+            sys.executable, "-B", str(helper), "--arena-report", str(raw_report),
+            "--catalog", str(catalog), "--out", str(receipt),
+        ]
+        if b'"--runner-sha256"' in source:
+            command.extend(["--runner", str(runner), "--runner-sha256", runner_hash])
+        elif runner.name != "sc2-tactics-arena.py":
+            raise ValueError("Qualification tool does not identify the installed arena runner")
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=75)
+        if digest(runner.read_bytes()) != runner_hash:
+            raise ValueError("Arena runner changed during qualification")
+        if qualification_tool_digest(helper, helper.read_bytes()) != helper_hash:
+            raise ValueError("Qualification tool changed during the audit")
+        qualifications = load(receipt)
+        if (
+            not isinstance(qualifications, dict) or qualifications.keys() != rows.keys()
+            or not all(isinstance(item, dict) for item in qualifications.values())
+        ):
+            raise ValueError("Qualification receipt does not match the combat scenarios")
+        manifest["decision_training_sha256"] = digest(receipt.read_bytes())
+        manifest["decision_auditor_sha256"] = helper_hash
+        result["decision_auditor_sha256"] = helper_hash
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        manifest["decision_training_error"] = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError):
+            manifest["decision_training_error"] += " " + (exc.stderr or "")[-500:]
+        qualifications = {
+            sid: {"status": "excluded", "eligible": False, "reasons": ["qualification_unavailable"]}
+            for sid in rows
+        }
+    for sid, row in rows.items():
+        row["decision_training"] = qualifications[sid]
+
+
 def run(
     snapshot, out, arena, manifest, selected, catalog_data, reference=None, repeat=None
 ):
@@ -203,15 +276,28 @@ def run(
         runner = Path(
             manifest.get("paired_runner", snapshot / "tools" / "sc2-tactics-arena.py")
         )
+        benchmark = runner.with_name("fight_benchmark.py")
         if digest(runner.read_bytes()) != manifest["runner_sha256"]:
             raise ValueError("arena runner changed before launch")
+        if '"--rival-arena"' not in runner.read_text():
+            # Archived gameplay snapshots predate two-slot support. Pin one
+            # installed live harness for both arms and record its actual hash.
+            runner = HERE / "live-arena.py"
+            if not runner.is_file():
+                runner = HERE.parent / "sc2-tactics-arena.py"
+            if not runner.is_file():
+                raise ValueError("This snapshot requires the live arena runner")
+            manifest["paired_runner"] = str(runner)
+            manifest["runner_sha256"] = digest(runner.read_bytes())
         command = [
             sys.executable,
             str(runner),
             "--mode",
             "duel",
             "--opponent",
-            "dummy",
+            "self",
+            "--rival",
+            "rotate",
             "--suite",
             "all",
             "--scenario-ids",
@@ -239,6 +325,12 @@ def run(
             "--save-replays-dir",
             str(out / "replays"),
         ]
+        bank = arena / "live-rivals"
+        if (bank / "live-rivals.json").is_file():
+            manifest["live_pool_sha256"] = digest((bank / "live-rivals.json").read_bytes())
+            command.extend(["--rival-arena", str(bank.resolve())])
+        if "duel_seed" not in manifest:
+            manifest["duel_seed"] = int(manifest["plan_sha256"][:7], 16) or 1
         if "duel_seed" in manifest:
             command.extend(["--duel-seed", str(manifest["duel_seed"])])
         if "opening_trial" in manifest:
@@ -305,6 +397,8 @@ def run(
                 raise ValueError(
                     f"missing or inconsistent starting conditions for {sid}"
                 )
+            if not row.get("rival_sha256") or row.get("p2_bot") in (None, "", "MicroDummy"):
+                raise ValueError("Missing live rival identity")
             spec = selected[sid]
             for field, expected in (
                 ("race", spec["our_race"]),
@@ -324,13 +418,13 @@ def run(
                 and not spec.get("p2_loaded_transports")
             )
             row["scenario_sha256"] = scenario_digest(manifest, spec)
+        qualify_combat_fronts(result, selected, runner, raw_report, catalog, manifest)
         write_json(report, result)
         from squad_outcomes import publish as publish_contacts
 
         publish_contacts(report)
         # Both arms use the same frozen forecaster. Keep failures and model
         # discrepancies out of game scoring and promotion decisions.
-        benchmark = runner.with_name("fight_benchmark.py")
         if benchmark.is_file() and any(r.get("fight_snapshots") for r in result["scenarios"]):
             try:
                 audit = subprocess.run(

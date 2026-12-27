@@ -53,6 +53,8 @@ class RetestTests(unittest.TestCase):
         def row(sid):
             return scenario(
                 sid,
+                winner="Mothman-P2", p2_bot="live", rival_sha256="a" * 64,
+                rival_accepted=3, p1_ability_accepted={"23": 2},
                 duel_seed=self.seed,
                 p1_start_xy=[9.5, 12.5],
                 scenario_sha256=scenario_digest(manifest, {"id": sid}),
@@ -82,7 +84,7 @@ class RetestTests(unittest.TestCase):
             d.mkdir(exist_ok=True)
             save(
                 d / "arena.json",
-                report(*rows, rev_id=meta[arm], commit_id=meta[arm], **self.pins),
+                report(*rows, opponent_mode="self", rev_id=meta[arm], commit_id=meta[arm], **self.pins),
             )
             pin = {
                 "selection": "targeted",
@@ -212,7 +214,7 @@ class RetestTests(unittest.TestCase):
         plan = self.plan_retest()
         win = dict(
             self.a,
-            winner="Mothman",
+            winner="Mothman-P1",
             win_type="econ_pass",
             workers_lost=1,
             net_econ_score=510,

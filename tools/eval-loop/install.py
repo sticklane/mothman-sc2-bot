@@ -23,6 +23,16 @@ FILES = (
     "clips_test.py",
     "compile_snapshot.py",
     "drill_worker.py",
+    "drill_decision_audit.py",
+    "replay_fronts.py",
+    "choice_contacts.py",
+    "drill_comparison.py",
+    "interactions.py",
+    "mine_fights.py",
+    "pair_events.py",
+    "replay_commands.py",
+    "spell_timeline.py",
+    "volley_timing.py",
     "order_pairs.py",
     "order_score.py",
     "test_order_pairs.py",
@@ -145,7 +155,10 @@ def install(source, dest, *, update=False):
     pending = {}
     conflicts = []
     for name in FILES:
-        original, target = source / name, dest / name
+        original = source / name
+        if name == "replay_commands.py" and not (original.exists() or original.is_symlink()):
+            original = source.parent / name
+        target = dest / name
         if original.is_symlink() or not original.is_file():
             raise ValueError(f"Missing regular file in the source package: {original}")
         if target.is_symlink() or (target.exists() and not target.is_file()):

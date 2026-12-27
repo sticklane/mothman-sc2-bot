@@ -3,133 +3,127 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mothman film room</title>
 <style>
-:root{color-scheme:dark;--ink:#e9eeef;--sub:#9eafb8;--line:#30404a;--green:#a9efba;--bg:#10171d;--panel:#152028;--red:#ff9686;--blue:#93caff}
+:root{--ink:#212526;--sub:#5d656b;--line:#dfdfda;--accent:#244e79;--paper:#f7f7f4}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}
-button,input,select,textarea,a{color:inherit;font:inherit}
-button,select,input,textarea{border:1px solid var(--line);border-radius:7px;background:#0e161c;padding:8px 11px;min-width:0}
-button,a,select,input[type=range]{cursor:pointer}
-button:hover,select:hover{border-color:var(--green);color:var(--green)}button:disabled{opacity:.5;cursor:default}
-a{color:var(--green);text-underline-offset:3px}
-header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-header{padding:15px 23px;border-bottom:1px solid var(--line);justify-content:space-between}
-header strong{font:700 20px system-ui;letter-spacing:-.6px}
-header svg{color:var(--green);width:33px}
-main{display:grid;grid-template-columns:minmax(276px,23%) minmax(430px,1fr) minmax(280px,23%);max-width:2050px;margin:auto}
-aside,article,section{height:calc(100dvh - 68px);min-height:540px;overflow:auto}
-aside,section{background:var(--panel);border-right:1px solid var(--line)}
-aside{display:flex;flex-direction:column}
-section{border-left:1px solid var(--line);padding:18px}
-article{padding:18px 24px;min-width:0}
-h1,h2,p{margin:0}h1{font-size:clamp(19px,1.55vw,26px);line-height:1.22;letter-spacing:-.6px;margin:7px 0 13px}h2{font-size:16px}
-small,.dim{color:var(--sub);font-size:13px}
-.eyebrow{letter-spacing:1.35px;font-size:11px;font-weight:700;text-transform:uppercase}
-.label{font:600 12px ui-monospace,monospace}
-.space{justify-content:space-between}.good,.Win{color:var(--green)}.Loss{color:var(--red)}.Draw{color:#f1ca80}
-.filters{padding:15px;display:grid;gap:9px;grid-template-columns:1fr 1fr}.filters>*{width:100%}.wide{grid-column:1/-1}
-#list{overflow-y:auto;flex:1}
-.item{display:flex;width:100%;gap:11px;text-align:left;background:none;border:0;border-top:1px solid var(--line);border-radius:0;padding:14px;align-items:center}
-.item.selected{background:#22362e;box-shadow:inset 3px 0 var(--green)}.item img,.thumb{width:80px;height:60px;border-radius:5px;background:#0d181e;flex-shrink:0;display:grid;place-items:center;font-size:11px;color:var(--sub)}
-.item b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:13px;margin-top:3px;font-weight:580;line-height:1.35}
-.item span{font-size:12px}.item .label{font-size:11px}
-#screen{position:relative;background:#05080a;border-radius:8px 8px 0 0;overflow:hidden;aspect-ratio:4/3;margin:auto;max-height:62vh}
-#screen canvas,#screen img{display:block;width:100%;height:100%;object-fit:contain}
-#placeholder{position:absolute;inset:0;display:grid;place-content:center;text-align:center;color:#bed0d9;padding:30px;background:#091319}
-#placeholder:empty{display:none}
-#player{max-width:calc(62vh * 4 / 3);margin:auto;background:#070d10;border-radius:8px;overflow:hidden}
-.controls{padding:10px 12px}.controls button,.controls select{padding:5px 9px}
-#seek{width:100%;margin:0 0 4px;padding:0;accent-color:var(--green)}
-#clock{font:13px ui-monospace,monospace;white-space:nowrap}
-#play,.primary{background:var(--green);color:#112016;border-color:transparent;font-weight:700}
-#play{min-width:65px}
-#desc{color:#d6e0e5;margin:15px 0 10px;overflow-wrap:anywhere}
-#details{overflow-wrap:anywhere;padding:11px 0}
-.actions{border-top:1px solid var(--line);padding-top:15px;margin:12px 0}
-#reason{margin-left:auto}
-#forms{margin:16px 0 22px}
-textarea{width:100%;resize:vertical;padding:12px;margin:8px 0 5px}
-#notes{margin-top:16px}.note{border-top:1px solid var(--line);padding:13px 0}.note p{white-space:pre-wrap;overflow-wrap:anywhere;margin:7px 0}
-.time{color:var(--green);padding:4px 7px;font:13px ui-monospace,monospace}
-#message{margin-top:6px;color:var(--green)}
-#fronts{display:flex;gap:6px;flex-wrap:wrap}.front{padding:3px 6px;border:1px solid var(--line);border-radius:4px;font-size:12px}
-#tip{padding:13px 0;border-top:1px solid var(--line);margin-top:16px}
-@media(max-width:1090px){main{grid-template-columns:275px 1fr}aside{grid-row:span 2;height:calc(100dvh - 68px);position:sticky;top:0}article,section{height:auto;min-height:0}section{border-top:1px solid var(--line)}}
-@media(max-width:730px){main{display:flex;flex-direction:column}article{order:1;padding:14px}section{order:2}aside{order:3;position:static;height:650px}header{padding:12px 14px}header .dim{font-size:12px}#player{max-width:100%}#screen{max-height:none}.controls .row{gap:6px}}
-body{font-size:16px}button,input,select,textarea,.item b{font-size:14px}.label,.eyebrow,.item .label{font-size:12px}
-select{appearance:none;padding-right:26px!important;background-image:linear-gradient(45deg,transparent 50%,#9eafb8 50%),linear-gradient(135deg,#9eafb8 50%,transparent 50%);background-position:calc(100% - 15px) center,calc(100% - 10px) center;background-size:5px 5px;background-repeat:no-repeat}
-@media(max-width:730px){
- header{gap:5px}header strong{font-size:18px}header a{font-size:14px}input,select,textarea,button{font-size:16px}
- .controls .row{gap:4px}.controls button,.controls select{font-size:14px;padding:8px}.controls #clock{font-size:12px}
- .actions{margin:6px 0;gap:6px}.actions button{min-height:42px}
- aside{height:86dvh}.filters{padding:10px}.item{padding:10px}
- #browse{display:block;text-align:center;padding:12px;font-size:16px;border:1px solid #577283;background:#192a33;border-radius:8px}
- #tip{margin:0;padding:8px 0}#notes{margin-top:10px}
-}
+body{margin:0;color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+button,select,input,textarea{font:inherit;font-size:14px;color:inherit;background:white;border:1px solid #cdd0cf;border-radius:5px;padding:7px 10px;min-width:0}
+button,select,summary,input[type=range]{cursor:pointer}
+button:hover,select:hover{background:#f0f2f3;border-color:#9ba2a5}
+:focus-visible{outline:2px solid #397bc1;outline-offset:2px}
+button:disabled{cursor:default;opacity:.6}
+a,.time{color:var(--accent);text-underline-offset:3px}
+.row,header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.space,header{justify-content:space-between}
+header{min-height:54px;padding:10px 22px;border-bottom:1px solid var(--line);font-size:13px}
+header strong{font:600 19px Georgia,serif}
+header svg{width:25px}
+main{display:grid;grid-template-columns:clamp(264px,22vw,345px) minmax(0,1fr) clamp(288px,22vw,355px);max-width:1940px;margin:auto}
+aside,article,section{height:calc(100dvh - 55px);overflow:auto;min-width:0}
+aside{display:flex;flex-direction:column;background:var(--paper);border-right:1px solid var(--line)}
+article{padding:22px clamp(16px,2.3vw,38px)}
+section{border-left:1px solid var(--line);padding:22px}
+h1,h2,p{margin:0}h1{font-size:clamp(21px,2vw,30px);line-height:1.2;letter-spacing:-.65px;margin:7px 0 10px}h2{font-size:17px}
+.dim,small,summary,.eyebrow,.label,#reason,.decision{font-size:13px;color:var(--sub)}
+.Win,#reason.Win{color:#266646}.Loss,#reason.Loss{color:#983b2d}
+#reason{margin-left:auto;font-weight:600}
+.filters,.options{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.filters{padding:0 14px 9px}.options{margin-top:8px;grid-template-columns:1fr}
+.filters>*{width:100%}.wide{grid-column:1/-1}
+#kind{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);margin-bottom:5px}
+#kind button,#clear{padding:12px 4px;background:none;border:0;border-radius:0;color:var(--sub);font-size:13px}
+#kind [aria-pressed=true]{box-shadow:inset 0 -2px var(--ink);color:var(--ink);font-weight:650}
+#clear{padding:2px 0;text-decoration:underline}
+#list{overflow:auto;flex:1}
+.item{display:flex;align-items:center;width:100%;text-align:left;border:0;border-top:1px solid var(--line);background:transparent;border-radius:0;padding:13px 14px;gap:11px}
+.item:hover{background:#edede8}.item.selected{background:#e2e9ef;box-shadow:inset 3px 0 var(--accent)}
+.item img,.thumb{width:74px;height:56px;border-radius:3px;flex-shrink:0;object-fit:cover}
+.item b{display:block;margin-top:2px;font-size:13px;line-height:1.35;font-weight:600;overflow-wrap:anywhere}
+.item span{font-size:12px}
+#player{margin:auto;max-width:calc(62vh * 4/3);background:#17191b;color:#fff;border-radius:5px;overflow:hidden}
 #player.multiple{max-width:none}
-#fronts{padding:9px;align-items:center;justify-content:center}
-#fronts:empty,.tile[hidden],.waiting:empty{display:none}
-#fronts button{font-size:14px;min-width:38px;padding:7px 10px}
-#fronts [aria-pressed=true]{color:var(--green);border-color:var(--green);background:#1d342a}
-#screen.grid{aspect-ratio:auto;max-height:none}
-#tiles{height:100%}
-.grid #tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;height:auto}
-.tile{position:relative;display:block;width:100%;height:100%;padding:0;border:0;background:#060c10;overflow:hidden}
-.grid .tile{height:auto;aspect-ratio:4/3}
-.tile:focus-visible,button.tile:hover{outline:2px solid var(--green);outline-offset:-2px}
-.viewTip{align-self:center;color:var(--sub);font-size:14px;padding:12px;line-height:1.4}
-#screen:not(.grid) .viewTip{display:none}
-#screen.grid .tile canvas{object-fit:contain}
-@media(min-width:1250px){.five .viewTip{font-size:14px}}
-.tile:disabled{opacity:1}
-.caption{display:flex;justify-content:space-between;align-items:center;gap:8px;position:absolute;top:0;left:0;padding:4px 8px;font-size:14px;background:#091319eb;border-radius:0 0 6px 0;color:var(--ink)}
-.waiting{position:absolute;inset:0;display:grid;place-items:center;font-size:14px;color:var(--sub);background:#111d25}
-@media(min-width:1250px){.grid #tiles.five{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(max-width:730px){.multiple .controls{padding:8px}.multiple .controls button{min-height:40px}#fronts{gap:5px;padding:6px 0}.grid #tiles{gap:3px}}
-#screen video{width:100%;height:100%;object-fit:contain;display:block}
-#screen.movie{aspect-ratio:4/3}#player.movie{max-width:calc(62vh * 4 / 3)}
-#route{width:100%;text-overflow:ellipsis;margin:5px 0}
-summary{font-size:13px;color:var(--sub);cursor:pointer}
-.note .decision{font-size:13px;color:var(--green);margin:8px 0}
-.note button.dim{padding:4px 9px;font-size:12px}
-#forms .primary{width:100%;padding:10px}
-#forms details{margin-bottom:10px}
-#kind{display:flex;background:var(--bg);border-radius:8px;padding:3px}
-#kind button{flex:1;padding:8px 4px;border-color:transparent;background:none;color:var(--sub);font-weight:600}
-#kind [aria-pressed=true]{background:#27433e;color:var(--green)}
-#message,.decision{overflow-wrap:anywhere}
-#stamp{font-variant-numeric:tabular-nums}
-@media(max-width:730px){#forms textarea{font-size:16px}#screen.movie{max-height:none}#details{font-size:12px}}
+#screen{position:relative;aspect-ratio:4/3;background:#090909}
+#tiles,.tile,#screen canvas,#screen video{display:block;height:100%;width:100%;object-fit:contain}
+.tile{position:relative;padding:0;background:#090909;border:0;border-radius:0;overflow:hidden}
+#placeholder,.waiting{position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#191919}
+#placeholder:empty,.waiting:empty,#fronts:empty,.tile[hidden],#screen:not(.grid) .viewTip,[hidden]{display:none!important}
+#fronts,.controls{padding:8px 12px}
+#fronts{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap}
+#player button:not(.tile),#player select{background:#282b2d;border-color:#42464a;color:white;padding:5px 9px;font-size:13px}
+#player button:not(.tile):hover,#player #fronts [aria-pressed=true],#player #play{background:white;color:#17191b}
+#play{min-width:62px}
+#seek{margin:0;padding:0;width:100%;accent-color:white}
+#clock,#stamp{font-variant-numeric:tabular-nums;white-space:nowrap}
+#clock{font-size:13px}
+#screen.grid{aspect-ratio:auto}
+.grid #tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));height:auto;gap:3px}
+.grid .tile{aspect-ratio:4/3;height:auto}
+.caption{display:flex;gap:8px;position:absolute;top:0;left:0;padding:3px 7px;background:#151515e8;font-size:12px}
+.caption .Win{color:#b6e6c5}.caption .Loss{color:#ffc7c1}
+.viewTip{align-self:center;font-size:13px;padding:14px;color:#ddd}
+#player:is(:fullscreen,.expanded){position:fixed;inset:0;z-index:10;width:100%;height:100dvh;max-width:none;display:flex;flex-direction:column;border-radius:0;background:black}
+#player:is(:fullscreen,.expanded) #screen{flex:1;min-height:0;width:100%;aspect-ratio:auto}
+#player:is(:fullscreen,.expanded) .grid #tiles{height:100%;grid-auto-rows:minmax(0,1fr)}
+#player:is(:fullscreen,.expanded) .grid .tile{aspect-ratio:auto}
+#player:is(:fullscreen,.expanded) .five{grid-template-columns:repeat(3,minmax(0,1fr))}
+#player:is(:fullscreen,.expanded) .controls{padding:10px 4vw 15px}
+body:has(.expanded){overflow:hidden}
+#teams{display:flex;gap:6px 20px;flex-wrap:wrap;margin-bottom:14px;font-size:14px}
+#teams span:before{content:"";display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:50%;background:var(--color)}
+#teams span:first-child{font-weight:650}
+#desc{margin:15px 0 10px;line-height:1.55}
+#armies{font-size:14px;display:grid;gap:6px}
+#armies b{margin-right:8px}
+#alternate{padding:8px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:14px}#alternate button{padding:6px 10px}#placeholder button{margin:10px auto;color:#202825;background:white}#warning{margin:12px 0;background:#fcf6e9;border-left:3px solid #ad7835;padding:10px 14px;color:#664617;font-size:14px}
+#warning:empty,#armies:empty{display:none}
+#details{margin-top:12px;overflow-wrap:anywhere}
+.actions{border-top:1px solid var(--line);padding-top:12px;margin:12px 0;font-size:14px}
+#forms{margin-top:14px}textarea{display:block;width:100%;margin:6px 0 10px;resize:vertical;line-height:1.5}
+.primary{width:100%;margin:14px 0 6px;background:var(--accent);color:white;border:0;font-weight:600;padding:10px}
+.primary:hover{background:#193956}
+#route{width:100%;margin-top:6px}#message{font-size:14px}
+#notes{margin-top:10px}.note,#tip{margin-top:14px;border-top:1px solid var(--line);padding:14px 0}
+.note p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+.time{padding:3px 6px}#browse{display:none}
+@media(min-width:1300px){.grid #tiles.five{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1150px){main{grid-template-columns:265px minmax(0,1fr);grid-template-rows:auto 1fr}aside{grid-row:span 2;position:sticky;top:0}article,section{height:auto}article{padding-bottom:4px}section{border:0;border-top:1px solid var(--line)}}
+@media(max-width:730px){main{display:flex;flex-direction:column}article{order:1;padding:14px}section{order:2;padding:14px}aside{order:3;position:static;height:85dvh}header{padding:10px 14px;gap:4px}#browse{display:block}#teams{font-size:13px}input,textarea,select{font-size:16px}}
+@media(max-width:560px){.controls .row{gap:5px}.controls .space>.row:first-child{width:100%;justify-content:space-between}.controls .space>.row:last-child{width:100%;justify-content:space-between}#clock{font-size:12px}#fronts{padding:4px}.caption{font-size:10px}.viewTip{font-size:11px}}
+#fullTeams{text-align:center;background:#17191b;color:white;font-size:13px;padding:6px}
+.observed{margin:10px 0;font-size:14px;color:var(--sub)}
 </style>
 <header><div class="row"><svg viewBox="0 0 40 32" aria-hidden="true"><path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/></svg><strong>Mothman film room</strong></div>
 <div class="row"><span id="counter" class="dim">Loading recordings…</span><a href="/comments.json" download="drill-comments.json">Export comments</a></div></header>
 <main>
 <aside id="library"><div class="filters">
-<div class="wide" id="kind"><button aria-pressed="false" hidden id="curated">Review</button><button aria-pressed="true">All</button><button aria-pressed="false">Games</button><button aria-pressed="false">Drills</button></div>
-<input id="search" type="search" class="wide" aria-label="Search games and drills" placeholder="Unit, player, map or tactic…">
+<div class="wide" id="kind"><button aria-pressed="false" id="live" hidden>Live</button><button aria-pressed="false" hidden id="curated">Review</button><button aria-pressed="true">All</button><button aria-pressed="false">Games</button><button aria-pressed="false">Drills</button></div>
+<input id="search" type="search" class="wide" aria-label="Search games and drills" placeholder="Search clips, units or maps">
+<details class="wide"><summary id="filterLabel">Filter clips</summary><div class="options">
+<select id="setup" aria-label="Starting conditions"><option value="">All starting conditions</option><option value="Priority">Priority checks</option><option value="local">Nearby Broodlings</option><option value="camera">Camera misses fight</option><option value="contact">Close spawns</option><option value="late">Late spawns</option><option value="line">Staged formations</option><option value="remote">Distant Broodlings</option><option value="invalid">Invalid setup</option><option value="power">Check power</option></select>
 <select id="race" aria-label="Our race"><option value="">All races</option></select>
 <select id="result" aria-label="Outcome"><option value="">All outcomes</option><option>Loss</option><option>Win</option><option>Draw</option></select>
-<select id="category" class="wide" aria-label="Category"><option value="">All categories</option></select>
-<select id="scope" aria-label="Collection"><option value="">All collections</option><option>Featured drills</option><option value="Ladder">Full games</option><option value="Review follow-up">Follow-up</option><option>Catalog</option><option>Additional</option><option>Concurrent</option></select>
-<select id="show" aria-label="Review status"><option>Ready</option><option>All clips</option><option>In queue</option><option>Commented</option><option>Unreviewed</option><option>Rendering</option></select>
+<select id="category" class="wide" aria-label="Category"><option value="">All tactics</option></select>
+<select id="scope" aria-label="Collection"><option value="">All collections</option><option>Live duels</option><option>Featured drills</option><option value="Ladder">Game highlights</option><option value="Review follow-up">Follow-up</option><option>Catalog</option><option>Additional</option><option>Concurrent</option></select>
+<select id="show" aria-label="Review status"><option>Ready</option><option>All clips</option><option>Two-sided control</option><option>Diagnostics</option><option>Adept tests</option><option>Noncombat</option><option>Archived setups</option><option>In queue</option><option>Commented</option><option>Unreviewed</option><option>Replay only</option></select></div></details>
 <div class="row space wide"><small id="count"></small><button id="clear">Reset</button></div>
 </div><div id="list"></div></aside>
 <article>
 <div class="row"><span class="eyebrow good" id="group"></span><span class="label" id="match"></span><b id="reason"></b></div>
 <h1 id="title">Choose a clip</h1>
-<div id="player"><div id="fronts"></div><div id="screen"><div id="tiles"></div><div id="placeholder">Loading…</div></div>
+<div id="alternate" hidden></div><div id="teams"></div><div id="player"><div id="fullTeams" hidden></div><div id="fronts"></div><div id="screen"><div id="tiles"></div><div id="placeholder">Loading…</div></div>
 <div class="controls"><input id="seek" aria-label="Game time" type="range" min="0" value="0" step="1">
 <div class="row space"><div class="row"><button id="play">Play</button><button id="back" title="Previous frame">−1</button><button id="next" title="Next frame">+1</button><span id="clock"></span></div>
-<select aria-label="Playback speed" id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div></div></div>
-<p id="desc"></p><div id="details" class="dim"></div>
+<div class="row"><select aria-label="Playback speed" id="speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="0.7142857142857143">Normal</option><option value="1" selected>Faster (1×)</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="4">4×</option></select>
+<button id="full" title="Toggle fullscreen (F)">Fullscreen</button></div></div></div></div>
+<p id="desc"></p><div id="armies"></div><div id="warning"></div><div id="details" class="dim"></div>
 <div class="row space actions"><div class="row"><a id="webp">WebP</a><a id="replay">SC2 replay</a></div><div class="row"><button id="prevClip">Previous</button><button id="nextClip">Next clip</button></div></div>
 </article>
-<section><div class="row space"><h2>What should change?</h2><small id="nCount"></small></div>
-<form id="forms"><label class="dim" for="draft">Feedback at <b class="good" id="stamp"></b></label>
+<section><div class="row space"><h2>Review notes</h2><small id="nCount"></small></div>
+<form id="forms"><label class="dim" for="draft">Add a note at <b class="good" id="stamp"></b></label>
 <textarea id="draft" rows="4" maxlength="4000" placeholder="The injured Probe should keep mining. Send a healthy one to chase the Drone."></textarea>
-<details><summary>Choose a practice drill (optional)</summary>
+<details><summary>Link a practice drill</summary>
 <select id="route" aria-label="Practice drill"><option value="auto">Find a drill automatically</option><option value="">Review only</option></select></details>
-<button class="primary" id="post">Queue feedback</button><p id="message" role="status"></p></form>
-<div id="notes"></div><p id="tip" class="dim">Notes go straight to the next review. Matched drills enter paired testing. Click a timestamp to revisit the play. Space pauses the clip. Use ← and → to step through frames.</p>
+<button class="primary" id="post">Save for review</button><p id="message" role="status"></p></form>
+<div id="notes"></div><p id="tip" class="dim">Saved notes go to the review queue. Select a timestamp to return to that frame. Space pauses playback. Use ← and → to step through frames or F for fullscreen.</p>
 <a href="#library" id="browse">Browse all clips</a>
 </section></main>
 <script>
@@ -163,7 +157,7 @@ function framesFromWebp(data){
 }
 const match=g=>g.race[0]+'v'+g.enemy[0];
 const units=a=>Object.entries(a||{}).map(([k,n])=>n+' '+pretty(k)).join(', ');
-const title=g=>{if(g.arm)return (g.arm==="baseline"?"Control":"Candidate")+" · "+pretty(g.name);if(g.format||g.collection==="Featured drills")return g.name;if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
+const title=g=>{if(g.review)return g.review.title;if(g.arm)return (g.arm==="baseline"?"Control":"Candidate")+" · "+pretty(g.name);if(g.format||g.collection==="Featured drills")return g.name;if(g.fronts.length&&g.name.startsWith('sc2-fronts-')){
  const prefix=g.fronts.length===1?'Solo':'Fights at '+g.fronts.length+' sites';
  return prefix+' · '+units(g.p1).split(', ').slice(0,3).join(', ');
  }
@@ -188,34 +182,84 @@ if(hosted){
  $('replay').hidden=true
 }
 const drafts=new Map();
-let kind='All',movie=null,scenarios={};
+let kind='All',movie=null,scenarios={},renders={};
+const contaminated=g=>!!(g.legacy_broodlings||g.review?.flags?.local||g.review?.flags?.remote);
+function alternate(g){
+ const box=$('alternate');box.replaceChildren();
+ const fresh=all.find(x=>x.checked&&x.archive===g.key);
+ const other=fresh||all.find(x=>x.key===g.archive);
+ const partner=g.partner&&all.find(x=>x.key===g.partner);
+ if(partner){
+  const b=el('button','',g.arm==='baseline'?'Watch the shade test':'Watch the control');
+  b.onclick=()=>{list();select(partner)};
+  box.append(b)
+ }
+ if(contaminated(g))box.append(el('b','','Archived setup · extra Broodlings'));
+ if(other){
+  const b=el('button','',fresh?'Open live rerun':'View original and notes');
+  b.onclick=()=>{chooseKind(fresh?'Live':'All');$('show').value=contaminated(other)?'Archived setups':'All clips';list();select(other)};
+  box.append(b)
+ }
+ box.hidden=!box.childNodes.length
+}
+function replayOnly(g){
+ const key=g.key;
+ if(!g.checked){text('placeholder','Queued for rendering.');return}
+ const pending=renders[key]==='pending';
+ text('placeholder',pending?'Preparing film. Playback will appear here.':renders[key]==='failed'?'Render failed. The SC2 replay is available below.':'SC2 replay available');
+ if(pending)return;
+ const b=el('button','','Prepare film');
+ b.onclick=async()=>{
+  b.disabled=true;
+  try{
+   const resp=await fetch('/render',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clip:key})});
+   if(!resp.ok)throw Error();
+   renders[key]='pending';if(current===g)replayOnly(g)
+  }catch{b.disabled=false;b.textContent='Could not queue film. Retry'}
+ };
+ $('placeholder').append(b)
+}
 function chooseKind(k){
  kind=k;
  for(const b of $('kind').children)b.setAttribute('aria-pressed',String(b.textContent===k))
 }
 for(const b of $('kind').children)b.onclick=()=>{
- $('clear').click();chooseKind(b.textContent);list();if(visible.length)select(visible[0])
+ $('clear').click();chooseKind(b.textContent);if(kind==='Live')$('show').value='All clips';list();if(visible.length)select(visible[0])
 };
 function comments(){return notes.filter(n=>n.clip===current?.key)}
 function list(){
+ const setup=$('setup').value;
+ const filters=[...document.querySelectorAll('.options select')].filter(x=>x.selectedIndex>0);
+ text('filterLabel',filters.length?'Filters · '+filters.map(x=>x.selectedOptions[0].text).join(', '):'Filter clips');
  const q=$('search').value.toLowerCase().trim().split(/\s+/), mode=$('show').value, marked=new Set(notes.map(n=>n.clip));
  visible=all.filter(g=>{const ok=ready[g.key],has=marked.has(g.key);
+ if(setup && !(setup==='Priority'?g.review?.status==='Priority':g.review?.flags?.[setup]))return false;
+ if(mode==='Archived setups'&&!contaminated(g))return false;
+ if(mode==='Two-sided control'&&g.quality!=='qualified')return false;
+ if(mode==='Diagnostics'&&g.quality!=='excluded')return false;
+ if(mode==='Adept tests'&&g.quality!=='experiment')return false;
+ if(mode==='Noncombat'&&g.quality!=='noncombat')return false;
+ if(!setup&&contaminated(g)&&!['Archived setups','In queue','Commented'].includes(mode))return false;
+ if(kind==='Live'&&!g.controllers&&mode!=='Archived setups')return false;
  if(kind==='Review'&&!g.position)return false;
  if(kind==='Games'&&!g.format||kind==='Drills'&&g.format)return false;
  if(mode==='In queue'&&!notes.some(n=>n.clip===g.key&&!n.resolution))return false;
- if(mode==='Ready'&&!ok||mode==='Rendering'&&ok||mode==='Commented'&&!has||mode==='Unreviewed'&&(!ok||has))return false;
+ if(mode==='Ready'&&!ok||mode==='Replay only'&&ok||mode==='Commented'&&!has||mode==='Unreviewed'&&(!ok||has))return false;
  for(const k of ['race','category','result'])if($(k).value && $(k).value!==g[k])return false;
  const f=$('scope').value;if(f && (f==='Concurrent'?g.fronts.length<2:g.collection!==f))return false;
  return q.every(w=>g.terms.includes(w))});
  visible.sort((a,b)=>Number(!!ready[b.key])-Number(!!ready[a.key]));
  const area=$('list'),scroll=area.scrollTop;area.replaceChildren();
- text('count',visible.length+' clips');
+ text('count',visible.length+(visible.length===1?' clip':' clips'));
  for(const g of visible){
  const item=el('button','item'+(g===current?' selected':''));item.dataset.key=g.key;
  if(ready[g.key]){
- let im=el('img');im.loading='lazy';im.src='/media/'+g.key+'.jpg';im.alt='';item.append(im)
- }else item.append(el('div','thumb','Queued'));
- const block=el('div');block.append(el('span','label',(g.format?'Game':'Drill')+' · '+match(g)+'  '),el('span',g.result,g.result),el('span','dim',marked.has(g.key)?'  • Noted':''),el('b','',title(g)));item.append(block);
+ let im=el('img');im.loading='lazy';im.src='/media/'+g.key+'.jpg?v='+ready[g.key].bytes;im.alt='';item.append(im)
+ }else item.append(el('div','thumb',g.checked?'Replay':'Queued'));
+ const block=el('div');block.append(el('span','label',(g.format?'Game':'Drill')+' · '+match(g)+'  '),el('span',g.result,g.quality==='experiment'?'Test':g.quality==='excluded'?'Diagnostic':g.quality==='noncombat'?'Noncombat':g.controllers?'Live':g.reason==='invalid_setup'?'Invalid':g.result),el('span','dim',marked.has(g.key)?'  • Noted':''),el('b','',g.controllers?g.controllers.join(' vs '):title(g)));
+ if(g.controllers)block.append(el('small','',title(g)));
+ if(contaminated(g))block.append(el('small','','Archive · extra Broodlings'));else if(g.review?.status==='Priority')block.append(el('small','','Check setup'));
+ item.append(block);
  item.onclick=()=>select(g);area.append(item)
  }
  if(!visible.length)area.append(el('p','filters dim','No matches'));
@@ -255,7 +299,7 @@ function showNotes(){
  }
  box.append(a)
  }
- if(!ns.length)box.append(el('p','dim','Typing pauses the clip. Press Ctrl + Enter to save.'));
+ if(!ns.length)box.append(el('p','dim','Click the text box to pause. Ctrl + Enter saves your note.'));
 }
 function pause(){movie?.pause();clearTimeout(timer);if(playing)serial++;playing=false;run++;text('play','Play')}
 let views={},tracks=[],selected=null,loader,clock,loading=false;
@@ -268,7 +312,17 @@ function stamp(){
  text('stamp',fmt(loop())+(selected===null?'':' · Front '+(selected+1)));
  text('clock',fmt(loop())+' / '+fmt(clock.first+lastFrame*clock.step));$('seek').value=frame
 }
+function showArmies(g,site){
+ const box=$('armies');box.replaceChildren();
+ const sides=g.review?.lines?.[site]||g.review?.armies;
+ if(!sides)return;
+ sides.forEach((value,i)=>{
+  if(!value)return;
+  const row=el('div');row.append(el('b','',g.controllers?.[i]||(i?'Opponent':'Mothman')),document.createTextNode(' '+value));box.append(row)
+ })
+}
 function zoom(site){
+ showArmies(current,site);
  selected=site;
  const split=multi();
  $('screen').classList.toggle('grid',split&&site===null);
@@ -289,7 +343,26 @@ function zoom(site){
 function setRate(){
  if(movie)movie.playbackRate=Number($('speed').value)*22.4/(current.video_fps*clock.step)
 }
-$('speed').onchange=setRate;
+$('speed').onchange=()=>{
+ setRate();
+ if(playing&&!movie){pause();play()}
+};
+const expanded=()=>document.fullscreenElement===$('player')||$('player').classList.contains('expanded');
+function fullState(){
+ text('full',expanded()?'Exit fullscreen':'Fullscreen');
+ $('fullTeams').hidden=!expanded();
+}
+async function fullscreen(){
+ const p=$('player');
+ if(document.fullscreenElement)await document.exitFullscreen();
+ else if(p.classList.contains('expanded'))p.classList.remove('expanded');
+ else try{await p.requestFullscreen()}catch{p.classList.add('expanded')}
+ fullState();$('full').blur()
+}
+document.addEventListener('fullscreenchange',fullState);
+$('full').onclick=fullscreen;
+$('screen').ondblclick=()=>{if(!multi())fullscreen()};
+
 function loadMovie(g,signal){
  const v=movie=el('video');v.muted=true;v.playsInline=true;v.preload='auto';
  v.poster='/media/'+g.key+'.jpg';
@@ -333,14 +406,17 @@ function play(){
   }
   setRate();v.play().then(update).catch(()=>{if(order===run)pause()});return
  }
- const interval=()=>1000*clock.step/22.4/Number($('speed').value);
+ // Anchor to the game clock so a delayed decode cannot slow the entire clip.
+ const interval=1000*clock.step/22.4/Number($('speed').value);
+ const first=frame,started=performance.now();
  async function tick(){
   if(!playing||order!==run)return;
-  const start=performance.now();
-  await draw(frame===lastFrame?0:frame+1);
-  if(playing&&order===run)timer=setTimeout(tick,Math.max(0,interval()-(performance.now()-start)));
+  const elapsed=performance.now()-started,steps=Math.floor(elapsed/interval);
+  const target=(first+steps)%(lastFrame+1);
+  if(target!==frame)await draw(target);
+  if(playing&&order===run)timer=setTimeout(tick,Math.max(0,started+(steps+1)*interval-performance.now()))
  }
- timer=setTimeout(tick,interval())
+ timer=setTimeout(tick,interval)
 }
 function changeView(site){
  if(!decoder||loading)return;
@@ -395,8 +471,31 @@ async function select(g,autoplay=true,resumeLoop){
  history.replaceState(null,'','#'+key);
  document.querySelector('.selected')?.classList.remove('selected');
  document.querySelector('[data-key="'+key+'"]')?.classList.add('selected');
- text('title',title(g));
- $('draft').placeholder=g.fronts.length>1?'Which front needs attention? What would you do here?':'What happened here? What would you try instead?';text('group',(g.position?'Review '+g.position+' · ':'')+pretty(g.category));text('match',match(g)+' · Our '+g.race+' · '+(g.player_slot===2?'Right':'Left')+' scoreboard');text('reason',g.result+' · '+pretty(g.reason));$('reason').className=g.result;
+ text('title',title(g));alternate(g);
+ $('draft').placeholder=multi()?'Which front and which units need attention?':'What should Mothman do differently?';
+ text('group',(g.controllers?'Live duel · ':'')+(g.position?'Review '+g.position+' · ':'')+category(g.category));
+ text('match',match(g));
+ text('reason',g.reason==='invalid_setup'?'Invalid setup':g.controllers?(g.result==='Draw'?'Draw':g.controllers[g.result==='Win'?0:1]+' won'):(g.format?'Game ':'Drill ')+g.result.toLowerCase());
+ if(g.quality==='excluded')text('reason','Diagnostic');
+ else if(g.review?.title?.startsWith('Escape with one '))text('reason',g.result==='Loss'?'Unit lost':'Check survival');
+ $('reason').className=g.result;
+ const right=g.player_slot===2;
+ const teams=$('teams');teams.replaceChildren();
+ const names=g.controllers||(g.format?g.name.split(' vs '):['Mothman',g.collection==='Featured drills'?'Opponent':'MicroDummy (scripted)']);
+ const focusSide=g.controllers?names.findIndex(n=>n.startsWith('Mothman')):0;
+ for(const i of [0,1]){
+  const side=Boolean(i)!==right?'right':'left';
+  const name=names[i]||(g.controllers?.[i]||(i?'Opponent':'Mothman'));
+  const tag=el('span','',(i===focusSide?'Our side · ':'')+name+' · '+(i?g.enemy:g.race)+' · '+(g.format?'':(i?'blue ':'red '))+'('+side+' scoreboard)');
+  tag.style.setProperty('--color',g.format?'transparent':(i?'#275cb9':'#bd2936'));
+  teams.append(tag)
+ }
+ text('fullTeams',[...teams.children].map(t=>t.textContent).join('     /     '));
+ if(g.controllers)$('draft').placeholder='Which player and which decision should we review?';
+ text('warning',Object.values(g.review?.flags||{}).join(' '));
+ showArmies(g,null);
+ text('desc',g.review?.summary||g.description);
+ if(g.observed)$('desc').append(el('p','observed',g.observed));
  const parent=g.job&&notes.find(n=>n.report?.job===g.job&&n.scenario===g.name);
  if(parent){
   const original=all.find(x=>x.key===parent.clip);
@@ -405,8 +504,8 @@ async function select(g,autoplay=true,resumeLoop){
    link.onclick=()=>select(original,false,parent.loop);
    $('desc').replaceChildren(link,document.createTextNode(' '+parent.body))
   }
- }else text('desc',g.description+(g.fronts.length?' '+units(g.p1)+' vs '+units(g.p2):''));
- text('details',[g.name,g.map.replace('.SC2Map',''),g.match_id?'Match '+g.match_id:'',g.rev?.slice(0,20),new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
+ }
+ text('details',[g.map.replace(/(?:AIE)?(?:_v[0-9]+)?(?:[.]SC2Map)?$/i,''),g.match_id?'Match '+g.match_id:'',new Date(g.recorded*1000).toLocaleDateString()].filter(Boolean).join('  ·  '));
  $('fronts').replaceChildren();$('tiles').replaceChildren();
  $('player').classList.toggle('multiple',multi());
  $('screen').classList.toggle('grid',multi());
@@ -427,7 +526,7 @@ async function select(g,autoplay=true,resumeLoop){
   document.querySelector('article').scrollTop=0;
   if(innerWidth<=730)document.querySelector('article').scrollIntoView()
  }
- if(!r){loading=false;return}
+ if(!r){loading=false;replayOnly(g);return}
  const sites=multi()?g.fronts.map((_,i)=>i):[r.site];
  const requests=g.format?[loadMovie(g,signal)]:sites.map(site=>track(g,site,signal));
  if(multi()&&sites.length%2)$('tiles').append(el('span','viewTip','Tap a front to enlarge it. Tap again to see all fronts.'));
@@ -436,7 +535,7 @@ async function select(g,autoplay=true,resumeLoop){
  loading=false;
  const loaded=tracks.filter(t=>t.decoder);
  decoder=loaded[0]?.decoder;
- if(!decoder){text('placeholder','Could not load the footage. Try the WebP link below.');return}
+ if(!decoder){text('placeholder','Could not load this clip. Reload the page to try again.');return}
  lastFrame=Math.min(...loaded.map(t=>t.last));$('seek').max=lastFrame;
  const start=resumeLoop??(draft?.body?draft.loop:r.first);
  frame=Math.min(lastFrame,Math.max(0,Math.round((start-r.first)/r.step)));
@@ -448,15 +547,16 @@ async function select(g,autoplay=true,resumeLoop){
  if(autoplay&&!draft?.body)play()
 }
 function searchable(g){
- g.terms=[g.description,g.name,g.rev,g.map,g.match_id,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
+ g.terms=[...(g.controllers||[]),g.review?.title,g.review?.summary,...(g.review?.armies||[]),g.description,g.name,g.rev,g.map,g.match_id,g.category,match(g),g.race,g.enemy,units(g.p1),units(g.p2)].join(' ').toLowerCase();
  return g
 }
 async function sync(){
  const previous=ready,oldViews=views,state=await url('/state');ready=state.ready;views=state.views||{};notes=state.notes;
+ renders=state.renders||{};if(current?.checked&&!ready[current.key])replayOnly(current);
  const known=new Set(all.map(g=>g.key));
  for(const row of state.followup||[])if(!known.has(row.key))all.push(searchable(row));
  const n=all.filter(g=>ready[g.key]).length;
- text('counter',n+' of '+all.length+' clips ready  ·  '+notes.length+' comments');
+ text('counter',n.toLocaleString()+' clips ready · '+notes.length+(notes.length===1?' note':' notes'));
  if(shown!==n || $('show').value==='In queue'|| $('show').value==='Commented'|| $('show').value==='Unreviewed'){list();shown=n}
  if(current && !loading && ready[current.key]){
   const r=ready[current.key];
@@ -481,7 +581,7 @@ $('forms').onsubmit=async e=>{
  try{const r=await fetch('/comment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
  if(!r.ok)throw Error();notes=await r.json();drafts.delete(key);$('forms').fingerprint=null;
  if(current.key===key){$('draft').value='';$('route').value='auto';text('message','Saved at '+fmt(payload.loop)+' · Added to review queue');showNotes()}
- list();text('counter',shown+' of '+all.length+' clips ready  ·  '+notes.length+' comments')
+ list();text('counter',shown.toLocaleString()+' clips ready · '+notes.length+(notes.length===1?' note':' notes'))
  }catch{if(current.key===key)text('message','Save failed. Your text is still here.')}finally{if(current.key===key)$('post').disabled=false}
 };
 $('draft').onfocus=pause;
@@ -498,29 +598,39 @@ document.onkeydown=e=>{
  if(e.target===$('draft')&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){
   e.preventDefault();$('post').click();return
  }
- if(/INPUT|TEXTAREA|SELECT|BUTTON/.test(e.target.tagName)||!decoder)return;
+ if(e.key==='Escape'&&$('player').classList.contains('expanded')){fullscreen();return}
+ if(/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||!decoder||e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.code==='KeyF'){e.preventDefault();fullscreen();return}
+ if(e.target.tagName==='BUTTON'&&e.code==='Space')return;
  if(e.code==='Space'){e.preventDefault();$('play').onclick()}
  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();seek(frame+(e.key==='ArrowLeft'?-1:1))}
 };
 for(const f of document.querySelectorAll('.filters input,.filters select')) f.oninput=()=>{
- if(kind==='Review'||f.id==='scope')chooseKind('All');
+ if(kind==='Review'||kind==='Live'||f.id==='scope')chooseKind('All');
  list()
 };
 $('clear').onclick=()=>{chooseKind('All');for(const f of document.querySelectorAll('.filters select'))f.selectedIndex=0;$('search').value='';list()};
 $('browse').onclick=e=>{e.preventDefault();$('library').scrollIntoView();$('search').focus()};
+const category=s=>({'regression':'Combat drills','runby-defense':'Mineral line defense','runby-offense':'Worker harassment','non-combat':'Base management','kiting-concave':'Army positioning','transport-nydus':'Drops and Nydus Worms','capital-endgame':'Late-game fleets','detection-snipe':'Removing detection','high-ground-ramp':'High ground','yamato-jump':'Battlecruiser control','burrow-micro':'Burrow','flank-surround':'Flanking','ability-mastery':'Unit abilities','stalker-blink':'Stalker Blink','stasis-ward':'Stasis Ward','match-highlight':'Game highlight'}[s]||pretty(s));
 async function init(){
  const data=await url('/index');all=data.clips;scenarios=data.scenarios||{};
  for(const [id,label] of Object.entries(scenarios))$('route').add(new Option(label,id));
  all.forEach(searchable);
- for(const id of ['race','category'])for(const opt of [...new Set(all.map(g=>g[id]))].sort())$(id).add(new Option(pretty(opt),opt));
+ for(const id of ['race','category'])for(const opt of [...new Set(all.map(g=>g[id]))].sort())$(id).add(new Option(category(opt),opt));
+ const hasLive=all.some(g=>g.controllers);
+ if(hasLive){
+  $('live').hidden=false;
+  if(!location.hash||all.some(g=>g.controllers&&location.hash.slice(1).split('/')[0]===g.key))chooseKind('Live')
+ }
  if(all.some(g=>g.position)){
   $('curated').hidden=false;
-  if(!location.hash||all.some(g=>g.position&&location.hash.slice(1).split('/')[0]===g.key))chooseKind('Review')
+  if((!location.hash&&!hasLive)||all.some(g=>g.position&&location.hash.slice(1).split('/')[0]===g.key))chooseKind('Review')
  }
+ if(kind==='Live')$('show').value='All clips';
  await sync();
  const [key,at]=location.hash.slice(1).split('/');
  const g=all.find(g=>g.key===key)||visible[0]||all[0];
- await select(g,!at,at&&/^\d+$/.test(at)?Number(at):undefined);
+ if(!at&&contaminated(g)){const fresh=all.find(x=>x.checked&&x.archive===g.key);if(fresh){chooseKind('Live');list();await select(fresh,true)}else await select(g,false)}else await select(g,!at,at&&/^\d+$/.test(at)?Number(at):undefined);
  setInterval(()=>!document.hidden&&sync().catch(()=>text('counter','Connection lost · retrying')),18000);
 }
 init().catch(()=>text('placeholder','Could not open the local review library. Reload to retry.'));

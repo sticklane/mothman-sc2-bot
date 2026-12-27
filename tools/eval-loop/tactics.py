@@ -106,6 +106,7 @@ METRICS = (
     "p1_ability_unconfirmed",
     "spell_verified",
     "spell_patch_gated",
+    "decision_training",
 )
 INFRA_ENDINGS = {"timeout", "wall_timeout", "sc2_game_ended", "crash", "error"}
 
@@ -266,16 +267,45 @@ def _verdict(report, row):
         or win_type in ("timeout", "error")
     ):
         return "fault", "arena scenario ended with a runner fault"
+    if row.get("rival_sha256") and row.get("scoring_mode") != "non-combat":
+        if not row.get("rival_accepted") or not sum((row.get("p1_ability_accepted") or {}).values()):
+            return "excluded", "both live controllers must issue accepted commands"
+        if ending == "no_damage_stalemate":
+            return "excluded", "live duel ended after a period without damage"
+        if row.get("concurrent") or "decision_training" in row:
+            qualification = row.get("decision_training") or {}
+            if not qualification:
+                return "excluded", "live concurrent duel requires a replay qualification"
+            if qualification.get("eligible") is not True:
+                fronts = qualification.get("fronts_failing_gate") or []
+                if fronts:
+                    return "excluded", "front order gate failed at " + ", ".join(map(str, fronts))
+                reasons = qualification.get("reasons") or ["unverified qualification"]
+                return "excluded", "replay qualification " + ", ".join(reasons)
+            if (
+                qualification.get("audit_status") != "audited"
+                or not row.get("fight_replay_sha256")
+                or qualification.get("replay_sha256") != row["fight_replay_sha256"]
+                or not (row.get("concurrent") or {}).get("fights")
+                or qualification.get("qualified_fronts") != len(row["concurrent"]["fights"])
+            ):
+                return "excluded", "qualification does not bind the arena replay"
     winner = row.get("winner")
     result = (
         WINNERS[report["opponent_mode"]].get(winner)
         if isinstance(winner, str)
         else None
     )
-    if not result or win_type not in WIN_TYPES or not _label(ending):
+    concurrent_verdict = (
+        win_type == "all_fronts"
+        and row.get("rival_sha256")
+        and (row.get("concurrent") or {}).get("valid") is True
+    )
+    if not result or not (win_type in WIN_TYPES or concurrent_verdict) or not _label(ending):
         return "fault", "missing or unrecognized arena verdict"
     if (
-        (win_type == "draw") != (result == "draw")
+        (win_type == "draw" and result != "draw")
+        or (result == "draw" and win_type not in ("draw", "all_fronts"))
         or (win_type.endswith("_pass") and result != "win")
         or (win_type.endswith("_fail") and result != "loss")
     ):
@@ -388,10 +418,20 @@ def _difference(report, row, base_report, base_row):
     ):
         if report.get(key) != base_report.get(key):
             return f"report {key} differs"
+    if row.get("concurrent") and (
+        report.get("decision_auditor_sha256") != base_report.get("decision_auditor_sha256")
+    ):
+        return "front qualification tool differs"
     for arm, doc in (("candidate", report), ("baseline", base_report)):
         if not any(_label(doc.get(key)) for key in ("commit_id", "rev_id")):
             return f"{arm} revision provenance missing"
-    if report["opponent_mode"] == "self" and (
+    if row.get("rival_sha256") or base_row.get("rival_sha256"):
+        rival = row.get("rival_sha256")
+        if (not isinstance(rival, str) or len(rival) != 64 or rival != base_row.get("rival_sha256")
+                or not row.get("p2_bot") or row["p2_bot"] != base_row.get("p2_bot")
+                or report["opponent_mode"] != "self"):
+            return "live opponent differs"
+    elif report["opponent_mode"] == "self" and (
         report.get("commit_id") or report.get("rev_id")
     ) != (base_report.get("commit_id") or base_report.get("rev_id")):
         return "self-play opponent changes with revision"

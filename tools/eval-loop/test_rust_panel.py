@@ -40,6 +40,15 @@ class RustPanelTests(unittest.TestCase):
         self.assertNotIn("Test schedule", page)
         self.assertNotIn("Building legacy packages", page)
 
+    def test_excluded_entries_do_not_display_outcomes(self):
+        from rust_panel import _evidence
+
+        trial = {"id": "test", "rival": "bot", "excluded": ["no orders"]}
+        page = _evidence({"entries": [], "excluded_entries": [trial]}, "review.json")
+        self.assertIn("test vs bot", page)
+        self.assertIn("Excluded. no orders", page)
+        self.assertNotIn("Survivors", page)
+
     def test_disabled_and_queued(self):
         self.assertEqual(panel({}, self.root), "")
         self.assertIn("0 of 3 batches complete · Queued", panel(self.state, self.root))

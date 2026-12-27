@@ -14445,7 +14445,7 @@
       "expected_abilities": [
         2324
       ],
-      "description": "Ability-Mastery ZvP (Corruptor Caustic Spray): 8 Corruptors melting an unguarded enemy Nexus + Robotics Facility + 6 Probes (0 AA) via Caustic Spray (2324)",
+      "description": "Ability-Mastery ZvP (Corruptor Caustic Spray): Use Caustic Spray against a Nexus and a powered Robotics Facility. Six Probes defend the base without anti-air support.",
       "p1_units": [
         [
           "corruptor",
@@ -14465,6 +14465,12 @@
           "robotics-facility",
           1,
           8.5,
+          3.0
+        ],
+        [
+          "pylon",
+          1,
+          12.0,
           3.0
         ],
         [

@@ -13,7 +13,7 @@ from choice_report import complete_window
 from drill_choices import group, local_file, review
 from drill_gallery import describe
 from drill_league import BASE, digest, load, write
-from league_practice import comparable, displaced_start, status, verdict
+from league_practice import comparable, displaced_start, front_qualification_problem, status, verdict
 
 
 def opening_orders(row, deaths):
@@ -63,6 +63,9 @@ def extract(directory, index):
             "enemy_race",
             "category",
             "p1_start_xy",
+            "p2_bot",
+            "rival_sha256",
+            "rival_accepted",
             "arena_cx",
             "arena_cy",
             "duel_seed",
@@ -80,6 +83,8 @@ def extract(directory, index):
             "end_loop",
             "runby_window",
             "concurrent",
+            "two_base_valid",
+            "fight_replay_sha256",
             "enemy_workers_killed",
             "enemy_minerals_gathered",
             "minerals_gathered",
@@ -100,11 +105,15 @@ def extract(directory, index):
             "p2_alive_cnt",
         )
     }
+    if "decision_training" in row:
+        summary["decision_training"] = row["decision_training"]
+    summary["decision_auditor_sha256"] = report.get("decision_auditor_sha256")
     summary["windows"] = []
     try:
+        [plan] = load(directory.parent / "case.json")["scenarios"]
+        summary["planned_fronts"] = len(plan.get("fights") or [])
         [replay] = (directory / "replays").glob("*.SC2Replay")
         clip = describe(path, report, row, replay, {})
-        [plan] = load(directory.parent / "case.json")["scenarios"]
         if displaced_start(row, plan):
             summary["win_type"] = "invalid_setup"
             summary["setup_error"] = "displaced formation"
@@ -333,21 +342,32 @@ def report(roots, out, index, version):
                     tally["matched"] += any(p["games"] >= 3 for p in w["peers"])
                 if status(row) in ("incomplete", "unscored"):
                     tally["failed"] += 1
+                training = row.get("decision_training")
+                qualifications = (training.get("fronts") or []) if isinstance(training, dict) else []
                 for site, fight in enumerate(
                     (row.get("concurrent") or {}).get("fights", [])
                 ):
+                    qualification = qualifications[site] if site < len(qualifications) else {}
+                    side_orders = {
+                        v["side"]: v.get("tactical_orders") for v in qualification.get("sides", [])
+                    }
                     fronts.append(
                         {
                             "id": item["id"],
                             "bot": name,
                             "site": site,
                             "status": status(row),
+                            "qualification": qualification.get("status"),
+                            "p1_tactical_orders": side_orders.get(1),
+                            "p2_tactical_orders": side_orders.get(2),
                             **{key: fight.get(key) for key in FRONT_FIELDS},
                             "directory": str(directory),
                         }
                     )
                 if status(row) in ("no accepted orders", "no army orders"):
                     tally["passive"] += 1
+                if front_qualification_problem(row):
+                    tally["front_excluded"] += 1
                 if window := row.get("runby_window"):
                     raids.append(
                         {
@@ -371,7 +391,7 @@ def report(roots, out, index, version):
                 seen[reason] += 1
 
                 def score(game):
-                    return {"Mothman": 1, "MicroDummy": -1, "Draw": 0}[game["winner"]]
+                    return {"Mothman-P1": 1, "Mothman-P2": -1, "Mothman": 1, "MicroDummy": -1, "Draw": 0}[game["winner"]]
 
                 def trade(game):
                     return game["p2_lost_val"] - game["p1_lost_val"]
@@ -434,7 +454,8 @@ def report(roots, out, index, version):
     write_csv(
         out / "fronts.csv",
         fronts,
-        "id bot site status " + " ".join(FRONT_FIELDS) + " directory",
+        "id bot site status qualification p1_tactical_orders p2_tactical_orders "
+        + " ".join(FRONT_FIELDS) + " directory",
     )
     write_csv(
         out / "runbys.csv",
@@ -471,18 +492,18 @@ def report(roots, out, index, version):
     lines = [
         "# Tactical drill comparisons",
         "",
-        "Each row compares a bot with Mothman against the same scripted opponent. Better and worse count changes in the drill verdict. The same seed and spawn can still give different unit positions.",
+        "Each row compares a bot with Mothman against the same opponent. Better and worse count changes in the drill verdict. The same seed and spawn can still give different unit positions.",
         "",
-        "Passive includes games without accepted orders and fixed combat drills where no starting army received an order. See fronts.csv for local commands, survivors and whether the site was conceded.",
+        "Passive includes games without accepted orders and fixed combat drills where no starting army received an order. Live concurrent comparisons require replay qualification for every front in both arms. See fronts.csv for qualification, local commands, and survivors.",
         "",
         "Pro windows count complete local decisions with at least three aligned games on one patch. orders.csv compares the same opening front and pro examples. The ungraded later-review.csv matches the same front, tick and pro examples, but positions can be missing and the battles can diverge. Closer and farther count differing opening actions that agree with or diverge from a pro majority, excluding ties. They do not establish optimal play. For attack_order, pro_shared_attack_only counts the games in pro_seen where every counted attack also selected units outside this group. Blanks indicate other actions or unavailable selection data.",
         "",
-        "| Bot | Finished / scheduled | Failed | Passive | Paired | Better | Same | Worse | Pro windows / complete | Closer / farther |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Bot | Finished / scheduled | Failed | Passive | Front excluded | Paired | Better | Same | Worse | Pro windows / complete | Closer / farther |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, c in sorted(stats.items()):
         lines.append(
-            f"| {name} | {c['finished']} / {c['scheduled']} | {c['failed']} | {c['passive']} | {c['pairs']} | {c['better']} | {c['same']} | {c['worse']} | {c['matched']} / {c['complete']} | {c['closer']} / {c['farther']} |"
+            f"| {name} | {c['finished']} / {c['scheduled']} | {c['failed']} | {c['passive']} | {c['front_excluded']} | {c['pairs']} | {c['better']} | {c['same']} | {c['worse']} | {c['matched']} / {c['complete']} | {c['closer']} / {c['farther']} |"
         )
     if raids:
         lines.extend(

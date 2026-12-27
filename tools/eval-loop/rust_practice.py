@@ -84,7 +84,15 @@ def practice(out, folder, number, expected, jobs):
             for name in rust_entry.PROFILES.values()
         }
         entries = rust_entry.run(out, ARENA, archives, jobs=jobs)
-        save(out / "comparison.json", dict(expected, number=number, entries=entries))
+        save(
+            out / "comparison.json",
+            dict(
+                expected,
+                number=number,
+                entries=[row for row in entries if "excluded" not in row],
+                excluded_entries=[row for row in entries if "excluded" in row],
+            ),
+        )
         return
     level, opponent, seed = STARTS[number]
     fixture = (resolve_map(ARENA, level), opponent, seed)

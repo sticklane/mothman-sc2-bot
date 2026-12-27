@@ -18,12 +18,21 @@ class PracticeTests(unittest.TestCase):
         }
         with (
             patch.object(rust_practice, "freeze", return_value=archives),
-            patch.object(rust_entry, "run", return_value=[]) as run,
+            patch.object(
+                rust_entry,
+                "run",
+                return_value=[{"id": "a"}, {"id": "b", "excluded": ["idle"]}],
+            ) as run,
             tempfile.TemporaryDirectory() as out,
         ):
             root = Path(out)
             rust_practice.practice(root, root, rust_practice.ENTRY_BATCH, {}, jobs=3)
             self.assertEqual(run.call_args.kwargs, {"jobs": 3})
+            report = json.loads((root / "comparison.json").read_bytes())
+            self.assertEqual(report["entries"], [{"id": "a"}])
+            self.assertEqual(
+                [entry["id"] for entry in report["excluded_entries"]], ["b"]
+            )
 
     def test_entry_name_does_not_also_launch_its_variants(self):
         catalog = json.loads(rust_entry.CATALOG.read_bytes())
@@ -35,7 +44,14 @@ class PracticeTests(unittest.TestCase):
             path.write_text(json.dumps({"scenarios": [case]}))
             (root / "maps").mkdir()
             (root / "maps" / case["map"]).touch()
-            archives = {p: {"previous": "hash"} for p in rust_entry.PROFILES.values()}
+            archives = {
+                p: {"previous": "a", "candidate": "b"}
+                for p in rust_entry.PROFILES.values()
+            }
+            (root / "live-rivals").mkdir()
+            (root / "live-rivals/live-rivals.json").write_text(
+                json.dumps({"by_race": {"Terran": ["LiveBot"]}})
+            )
             for profile in archives:
                 (root / profile / "bots").mkdir(parents=True)
             with (
@@ -49,6 +65,11 @@ class PracticeTests(unittest.TestCase):
                 rust_entry.run(root, root, archives)
             command = play.call_args.args[1]
             self.assertNotIn("--scenario", command)
+            self.assertEqual(command[command.index("--opponent") + 1], "self")
+            self.assertEqual(command[command.index("--rival") + 1], "LiveBot")
+            self.assertEqual(
+                command[command.index("--rival-arena") + 1], str(root / "live-rivals")
+            )
             self.assertEqual(command[command.index("--scenario-ids") + 1], name)
 
     def test_duplicate_entry_paths_fail_before_any_game_starts(self):

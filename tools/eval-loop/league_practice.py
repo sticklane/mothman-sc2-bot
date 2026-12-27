@@ -60,10 +60,42 @@ def combat_sites(row):
     ]
 
 
+def requires_front_qualification(row):
+    return bool(
+        row.get("scoring_mode") != "non-combat" and row.get("rival_sha256")
+        and (row.get("concurrent") or row.get("planned_fronts") or "decision_training" in row)
+    )
+
+
+def front_qualification_problem(row):
+    if not requires_front_qualification(row):
+        return None
+    training = row.get("decision_training")
+    if not isinstance(training, dict) or not training:
+        return "missing front qualification"
+    if training.get("eligible") is not True:
+        sites = training.get("fronts_failing_gate") or []
+        if sites:
+            return "front order gate failed at " + ", ".join(map(str, sites))
+        return "excluded front qualification"
+    fronts = (row.get("concurrent") or {}).get("fights")
+    if (
+        training.get("audit_status") != "audited"
+        or not row.get("fight_replay_sha256")
+        or not row.get("decision_auditor_sha256")
+        or training.get("replay_sha256") != row["fight_replay_sha256"]
+        or not fronts
+        or training.get("qualified_fronts") != len(fronts)
+    ):
+        return "unverified front qualification"
+    return None
+
+
 def status(row):
     if (
         row["end_reason"] in ("early_match_end", "error")
         or row["win_type"] == "invalid_setup"
+        or row.get("two_base_valid") is False
         or (row.get("concurrent") or {}).get("valid") is False
         or (
             row.get("runby_window") is not None
@@ -72,7 +104,7 @@ def status(row):
         or (row.get("formation_check") or {}).get("displaced")
     ):
         return "incomplete"
-    if row["winner"] not in ("Mothman", "MicroDummy", "Draw"):
+    if row["winner"] not in ("Mothman", "MicroDummy", "Mothman-P1", "Mothman-P2", "Draw"):
         return "unscored"
     if not row["allow_macro"] and (
         row["macro_buildings_built"] or row["macro_workers_trained"]
@@ -80,6 +112,8 @@ def status(row):
         return "extra production"
     if not sum((row["p1_ability_accepted"] or {}).values()):
         return "no accepted orders"
+    if problem := front_qualification_problem(row):
+        return problem
     sites = combat_sites(row)
     if sites and all(f.get("orders") == 0 for f in sites) and not row["allow_macro"]:
         return "no army orders"
@@ -88,16 +122,31 @@ def status(row):
 
 def verdict(row):
     # The legacy duel wire format calls player one "Mothman" for all controllers.
-    if status(row) in ("incomplete", "unscored"):
+    if status(row) in ("incomplete", "unscored") or front_qualification_problem(row):
         return ""
-    return {"Mothman": "win", "MicroDummy": "loss", "Draw": "draw"}[row["winner"]]
+    return {"Mothman": "win", "MicroDummy": "loss", "Mothman-P1": "win", "Mothman-P2": "loss", "Draw": "draw"}[row["winner"]]
 
 
 def comparable(a, b):
+    if a.get("rival_sha256") or b.get("rival_sha256"):
+        if a.get("rival_sha256") != b.get("rival_sha256") or a.get("p2_bot") != b.get("p2_bot"):
+            return "different live rival"
+        if any(
+            not r.get("rival_accepted")
+            or not sum((r.get("p1_ability_accepted") or {}).values())
+            or r["end_reason"] == "no_damage_stalemate"
+            for r in (a, b)
+        ):
+            return "inactive live rival"
     if status(a) != "played":
         return "control " + status(a)
     if status(b) != "played":
         return status(b)
+    concurrent = requires_front_qualification(a)
+    if concurrent != requires_front_qualification(b):
+        return "different front qualification scope"
+    if concurrent and a.get("decision_auditor_sha256") != b.get("decision_auditor_sha256"):
+        return "different front qualification tools"
     if a.get("runby_window") or b.get("runby_window"):
         if not a.get("runby_window") or not b.get("runby_window"):
             return "different runby windows"
@@ -152,7 +201,7 @@ def entry(root, fixture, bot, now):
         meta["id"] == row["id"] == fixture["id"]
         and meta["bot"] == row.get("challenger", "Mothman") == bot
         and report["mode"] == "duel"
-        and report["opponent_mode"] == "dummy"
+        and report["opponent_mode"] in ("self", "dummy")
         and report["engine"].startswith("SC2_x64_")
         and report["map"] == fixture["map"]
         and row["duel_seed"] == fixture["seed"]
@@ -163,10 +212,17 @@ def entry(root, fixture, bot, now):
         and 0 < duration <= end - start + 0.001
     ):
         return None
-    if row.get("fight_snapshots") and not row.get("formation_check"):
-        [plan] = load(root / "case.json")["scenarios"]
-        if displaced_start(row, plan):
-            return None
+    case = root / "case.json"
+    plan = None
+    if case.is_file():
+        [plan] = load(case)["scenarios"]
+        row["planned_fronts"] = len(plan.get("fights") or [])
+    if (
+        row.get("fight_snapshots") and not row.get("formation_check")
+        and (plan is None or displaced_start(row, plan))
+    ):
+        return None
+    row["decision_auditor_sha256"] = report.get("decision_auditor_sha256")
     # The arena timer excludes worker startup and teardown. Conservatively
     # allow for the entire overhead at either end when merging workers.
     return row, (max(start, end - duration), min(end, start + duration))

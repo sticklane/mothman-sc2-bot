@@ -1,6 +1,6 @@
 # Compare tactical decisions across ladder bots
 
-Use a frozen gameplay snapshot, a frozen copy of tools and a private arena copy of the bot packages. Each match is a fresh SC2 drill against the scripted opponent. The downloaded bot plays the same side as Mothman. A fixed-race bot only plays its own race. A Random bot gets each scenario's actual race. This does not test its choice of race.
+Use a frozen gameplay snapshot, a frozen copy of tools and a private arena copy of the bot packages. Each match runs two live controllers in a fresh SC2 game. The scenario and seed select a race-compatible opponent. The comparison requires matching opponent package hashes. The downloaded bot plays the same side as Mothman. A fixed-race bot only plays its own race. A Random bot gets each scenario's actual race. This does not test its choice of race.
 
 ## Run
 
@@ -32,7 +32,7 @@ One controller writes each output directory. Repeat its command to resume missin
 * Player one is called Mothman in the legacy arena winner field. Use challenger and p1_bot for identity. The CSV translates the field to win, loss or draw. Crashes, incomplete battles, extra production in a no-macro drill and passive fights are excluded from paired verdicts. Inspect runner.log when a bot fails. Some ladder bots assume they raised their army from workers.
 * Matching a start, seed, unit mix and applied upgrades does not guarantee identical formation or timing. Confirm promising differences over repeats and against alternate responses. The proxy keeps the ladder client's opening observation and advances through empty setup frames internally. It normalizes game steps and map coordinates, ignores debug requests and blocks production commands in no-macro drills. This tests downloaded micro with each bot's normal strategic context and action budget. Check whether an action can be reproduced under Mothman's selection and camera rules.
 * orders.csv counts differences on the same opening front with at least three shared pro game perspectives from one patch. Matching uses local armies, technology, distance and simultaneous activity. An empty file means insufficient shared evidence or no observed difference. later-review.csv shows same-tick differences for review only. The armies may already have diverged and some positions may be missing. The analysis files retain replay references, accepted orders and local consequences. A common choice is a hypothesis to test.
-* For isolated follow-ups pass --command-control passive or --command-control no-move-after-attack to sc2-tactics-arena.py on a selected, seeded dummy duel. The first suppresses all player-one unit commands. The second suppresses Move after the first attack request, even for other units. These interventions preserve automatic fire and are for diagnosis only. Use an unmodified control with the same seed and --start-file pointing at the control's starts.json from the league case directory. Check p1_start_xy and suppressed_orders.
+* Keep archived scripted runs separate from live comparisons. The Live tab shows names in scoreboard order. A recorded spell order does not prove the spell landed.
 
 ## Read Blink comparisons
 
@@ -65,7 +65,7 @@ The initial Acropolis comparison used public AI Arena packages. The 12PoolBot mi
 
 ## How quickly does a raid pay off?
 
-The extended runbys use a second building so a town hall loss need not end the game. Both sides continue to the requested deadline, even if one group dies. The dummy supplies its own roster, town hall health plus shields and collected minerals. The measured economy starts on the first playable frame. Town hall and worker clearance times are the first observed game loop offsets. The replay tracker can record a death earlier within the preceding step.
+The extended runbys use a second building so a town hall loss need not end the game. Both sides continue to the requested deadline, even if one group dies. The opposing client supplies its own roster, town hall health plus shields and collected minerals. The measured economy starts on the first playable frame. Town hall and worker clearance times are the first observed game loop offsets. The replay tracker can record a death earlier within the preceding step.
 
 * Use secondp and secondt to compare a guarded mineral line over 960 loops.
 * Use screen, marines, flanking and detour to test stronger guards and alternate approaches over 672 loops. Chargez and charget check transfer to Charge Zealots over the same duration.
@@ -99,3 +99,13 @@ the drill start. When the starting group takes no losses, first_loss_loop
 is blank and orders count through the end. Missing order logs or incomplete
 starting rosters leave all three fields blank. Check the duration, outcome
 and trade before treating more orders as an improvement.
+
+## Rotate the two slots
+
+Use a private copy of the bot packages under the arena checks directory. The runner takes a compiled snapshot, the map directory, the frozen arena script and the scenario catalog. To retry a failed pairing, give a separate output folder and a JSON plan with case, seed, first, second and code for each duel.
+
+```bash
+python3 -B live_roles.py --snapshot "$SNAPSHOT" --runner "$RUNNER" --arena "$ARENA" --maps "$MAPS" --catalog "$CATALOG" --out "$OUT" --workers 4
+```
+
+The optional live-rivals directory under the arena root contains a frozen bots folder and live-rivals.json. The by_scenario lists override the by_race lists for tested roles. Each list contains package names. A missing compatible opponent stops the run. Paired scoring excludes games without accepted orders on both sides and quiet stalemates. A different rival hash invalidates the comparison. Rebuild the pool when packages change.

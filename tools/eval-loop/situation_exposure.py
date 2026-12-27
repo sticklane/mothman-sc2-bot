@@ -695,7 +695,7 @@ def paired_drills(job, expected):
         return
     report = read(right)
     if (
-        report["opponent_mode"] != "dummy"
+        report["opponent_mode"] not in ("dummy", "self")
         or not report["engine"]
         or not report["runner_sha256"]
     ):

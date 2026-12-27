@@ -22,11 +22,12 @@ from choice_contacts import (
 from choice_coverage import Coverage, signals
 from choice_report import write_report
 from clips import _streams
-from drill_comparison import UPGRADES, dice, role, unit
+from drill_comparison import dice, role, unit
 from drill_gallery import TOOLS, arena, digest, save
 from interactions import form
 from league_practice import displaced_start
 from pair_events import extract, tag
+from replay_fronts import actors as replay_actors, compatible, decision_loop, front_end
 
 
 @lru_cache(maxsize=2)
@@ -58,28 +59,6 @@ def kinds():
     return {value: unit(name) for name, value in arena().UNIT_IDS.items()}
 
 
-def decision_loop(row, fallback):
-    """Delayed setup samples can identify a decision only from their own tick."""
-    t = row.get("start_loop")
-    if t is None:
-        return fallback
-    sample = (row.get("fight_snapshots") or {}).get("start") or {}
-    if (
-        row.get("concurrent")
-        or sample.get("p2_source") != "owner"
-        or sample.get("loop", t) <= t
-    ):
-        return t
-    for key in ("p1", "p2"):
-        observed = Counter(unit(u["type"]) for u in sample.get(key, []))
-        planned = Counter(
-            {unit(k): v for k, v in (row.get(key + "_start_types") or {}).items()}
-        )
-        if not planned or observed != planned:
-            return t
-    return sample["loop"]
-
-
 def roster_tags(data, tick, side, army):
     """Recover membership only. A worker born before the attack may have moved."""
     matched = {
@@ -94,27 +73,7 @@ def roster_tags(data, tick, side, army):
 
 
 def actors(row, fight, side, tick):
-    """Only bind an API tag to a replay tag at the exact initial snapshot."""
-    if fight:
-        positions = fight["positions"][side - 1]
-        tags = (fight.get("starting_tags") or [[], []])[side - 1]
-        army = Counter(kinds().get(i, str(i)) for i, *_ in positions)
-        if len(tags) != len(positions):
-            return army, {}
-        return army, {
-            t & 0xFFFFFFFF: (kinds().get(i, str(i)), x, y)
-            for t, (i, x, y) in zip(tags, positions)
-        }
-    key = f"p{side}"
-    start = (row.get("fight_snapshots") or {}).get("start") or {}
-    team = {
-        u["tag"] & 0xFFFFFFFF: (unit(u["type"]), u["x"], u["y"])
-        for u in start.get(key, [])
-        if start.get("loop") == tick and start.get("p2_source") != "stale"
-    }
-    return Counter(
-        {unit(k): v for k, v in (row.get(key + "_start_types") or {}).items()}
-    ), team
+    return replay_actors(row, fight, side, tick, kinds() if fight else {})
 
 
 def ability(row, fight):
@@ -138,16 +97,6 @@ def ability(row, fight):
         "passed": passed,
         "patch_gate": bool(row.get("spell_patch_gated")),
     }
-
-
-def front_end(row, fight, end):
-    if (
-        fight
-        and fight.get("end_loop") is not None
-        and row.get("start_loop") is not None
-    ):
-        return min(end, row["start_loop"] + fight["end_loop"])
-    return end
 
 
 def availability(row, fight=None):
@@ -404,23 +353,6 @@ def local_index(gallery, output, jobs):
                 (later if r.get("phase") else f).write(json.dumps(r) + "\n")
             if i % 100 == 0:
                 print("drills", i, flush=True)
-
-
-def compatible(drill, scene):
-    """Do not borrow a charged Zealot's decision for an uncharged Zealot."""
-    for p, field in [("own", "upgrades"), ("enemy", "opposing")]:
-        for actors, uid, name in TECH:
-            if actors.intersection(drill[p]):
-                ids = drill[p + "_ids"]
-                if ids is None or (uid in ids) != (name in scene[field]):
-                    return False
-        requested = drill[p + "_upgrades"]
-        if requested is None:
-            return False
-        for u in requested:
-            if UPGRADES.get(u, u) not in scene[field]:
-                return False
-    return True
 
 
 def group(rows):

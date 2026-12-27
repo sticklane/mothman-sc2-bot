@@ -13,7 +13,9 @@ def library(root, index):
     ladder = highlights(root.parent)
     for g in ladder:
         g["format"] = "mp4"
-    clips = experiments + ladder + index["clips"]
+    live_path = root / "live-duels/index.json"
+    live = json.loads(live_path.read_bytes())["clips"] if live_path.is_file() else []
+    clips = live + experiments + ladder + index["clips"]
     rows = {g["key"]: g for g in clips}
     if len(rows) != len(clips):
         raise ValueError("Duplicate clip key")

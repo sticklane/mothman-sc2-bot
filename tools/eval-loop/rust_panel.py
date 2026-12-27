@@ -90,7 +90,7 @@ def panel(state, root: Path):
         paths = sorted((root / "runs").glob("*-rust"), reverse=True)
         for directory in [latest, *paths]:
             result, href = _batch_result(root, directory)
-            if result.get("entries") and result.get("entry_revision") != plan.get(
+            if "entries" in result and result.get("entry_revision") != plan.get(
                 "entry_revision"
             ):
                 continue
@@ -147,14 +147,20 @@ def _defenders(prev, new):
 
 
 def _evidence(result, href):
-    if result.get("entries"):
+    if "entries" in result:
         rows = []
         for entry in result["entries"]:
             prev, new = entry["previous"], entry["candidate"]
             case = f"{escape(entry['id'])} · " if entry.get("id") else ""
+            rival = f" vs {escape(entry['rival'])}" if entry.get("rival") else ""
             rows.append(
-                f"<li>{case}{escape(entry['map'])} · {escape(entry['profile'])} · "
+                f"<li>{case}{escape(entry['map'])} · {escape(entry['profile'])}{rival} · "
                 f"Survivors {prev['p1_alive_cnt']} → {new['p1_alive_cnt']} · {_defenders(prev, new)}</li>"
+            )
+        for entry in result.get("excluded_entries", []):
+            reasons = escape(". ".join(entry["excluded"]))
+            rows.append(
+                f"<li>{escape(entry['id'])} vs {escape(entry['rival'])} · Excluded. {reasons}</li>"
             )
         return (
             f"<h3>Attacking defended bases</h3><p>Previous Rust → tested Rust. "

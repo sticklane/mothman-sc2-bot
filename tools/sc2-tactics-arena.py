@@ -10,8 +10,9 @@ between scenarios WITHOUT rebooting SC2_x64.
 Modes:
   --mode probe             : Standalone 1-SC2 RequestDebug feasibility check.
   --mode duel              : 2-Participant real-SC2_x64 physics skirmish arena:
-      --opponent dummy     : (Default) P1 = LIVE Mothman vs P2 = Focus-Firing MicroDummy.
-      --opponent self      : Mothman-vs-Mothman Self-Play (LIVE Mothman on BOTH P1 & P2,
+      --opponent dummy     : Legacy scripted diagnostic fixtures only.
+      --opponent self      : Default live duel. Use --rival rotate for a seeded roster opponent.
+                             Without a roster this is self-play (LIVE Mothman on BOTH P1 & P2,
                              matching each scenario's `our_race` and `enemy_race`!).
 
 Terrain Modes (computed directly from real SC2 map grids & mineral patches):
@@ -501,6 +502,21 @@ def stage_carriers(scen, commands, loop, step):
     return CombatSetup(owners.pop(), sum(c.quantity for c in ships), loop, deferred)
 
 
+def stage_carrier_opening(scen, commands, loop, step):
+    if scen.fights:
+        # Refilling in one front leaves the other fronts active before
+        # release. Spawn every front together on native Interceptors.
+        return stage_combat(commands, loop) if step == 4 else None
+    return stage_carriers(scen, commands, loop, step)
+
+
+def opening_roster_shortfall(entries, observed):
+    expected = Counter()
+    for name, count, *_ in entries:
+        expected[CANONICAL_UNIT_NAMES[UNIT_IDS[name]]] += count
+    return dict(expected - Counter(units_type_counts(observed)))
+
+
 def opening_roster(units):
     """Compare owner observations before the first attack, ignoring game-local tags."""
     return sorted([
@@ -522,17 +538,39 @@ def duel_playable(state):
     return state["phase"] == "fighting" and state["p1_start_cnt"] > 0
 
 
+BROODLING_ID = 289
+
+
 def hide_setup_contacts(state, observation):
     """Keep setup targets and debug kills out of each bot's combat history."""
-    if duel_playable(state):
+    playable = duel_playable(state)
+    raw = observation.raw_data
+    if state["phase"] == "clearing":
+        # SC2 briefly spawns these when debug cleanup kills Zerg structures.
+        # Own units are visible even to clients consuming every setup frame.
+        broodlings = [u.tag for u in raw.units if u.unit_type == BROODLING_ID]
+        if broodlings:
+            state.setdefault("setup_broodling_tags", set()).update(broodlings)
+    hidden = state.get("setup_broodling_tags", ())
+    if playable and not hidden:
         return
-    # Debug cleanup removes workers, tech and the previous drill's survivors.
-    # Forwarding those tags can trigger a retreat before the first real loss.
-    del observation.raw_data.event.dead_units[:]
-    units = observation.raw_data.units
-    for i in reversed(range(len(units))):
-        if units[i].alliance == 4:  # Enemy, including snapshots.
-            del units[i]
+    if not playable:
+        # Debug cleanup removes workers, tech and the previous drill's survivors.
+        # Forwarding those tags can trigger a retreat before the first real loss.
+        del raw.event.dead_units[:]
+    else:
+        # Tags can persist as fog snapshots or arrive in a delayed death event.
+        for i in reversed(range(len(raw.event.dead_units))):
+            if raw.event.dead_units[i] in hidden:
+                del raw.event.dead_units[i]
+    for i in reversed(range(len(raw.units))):
+        unit = raw.units[i]
+        if unit.tag in hidden or (not playable and unit.alliance == 4):
+            del raw.units[i]
+        elif hidden:
+            for j in reversed(range(len(unit.orders))):
+                if unit.orders[j].target_unit_tag in hidden:
+                    del unit.orders[j]
 
 
 def set_squad_playable(marker: Path, state: dict[str, Any]) -> None:
@@ -1118,7 +1156,40 @@ def control_orders(actions, mode, state):
     return blocked
 
 
-def challenger_mount(arena, name, race):
+def live_rival(arena, race, seed, scenario):
+    """Both arms must draw the same race-compatible package without using outcomes."""
+    pool = json.loads((arena / "bots" / "roster.json").read_text())
+    names = sorted(b["name"] for b in pool if b["race"] in ("R", RACE_CODES[race]))
+    # Optional local qualification from two-sided replay evidence. Never substitute
+    # a scripted controller if a configured pool becomes empty.
+    path = arena / "live-rivals.json"
+    if path.is_file():
+        evidence = json.loads(path.read_text())
+        allowed = evidence["by_scenario"].get(scenario, evidence["by_race"][race])
+        names = [name for name in names if name in allowed]
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"Missing or ambiguous live opponent pool for {race}")
+    token = hashlib.sha256(f"{seed}/{scenario}/{race}".encode()).digest()
+    return names[int.from_bytes(token[:8], "big") % len(names)]
+
+
+def rival_digest(arena, name):
+    """Pin the launcher, configuration, model files and all bundled code."""
+    folder = arena / "bots" / name
+    roster = json.loads((folder.parent / "roster.json").read_text())
+    [config] = [b for b in roster if b["name"] == name]
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode())
+    for path in sorted(folder.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Live packages must be self-contained")
+        if path.is_file():
+            digest.update(str(path.relative_to(folder)).encode() + b"\0")
+            with path.open("rb") as f:
+                digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
+def challenger_mount(arena, name, race, second=False):
     bots = arena / "bots"
     roster = json.loads((bots / "roster.json").read_text())
     [bot] = [row for row in roster if row["name"] == name]
@@ -1130,22 +1201,23 @@ def challenger_mount(arena, name, race):
         raise ValueError("Invalid ladder bot package")
     if bot["race"] not in (RACE_CODES[race], "R"):
         raise ValueError(f"{name} cannot play {race}")
-    mounts = ["-v", f"{directory}:/challenger:ro", "-e",
-              "DRILL_CHALLENGER=" + json.dumps([name, bot["type"], entry])]
+    suffix = "2" if second else ""
+    mounts = ["-v", f"{directory}:/challenger{suffix}:ro", "-e",
+              f"DRILL_CHALLENGER{suffix}=" + json.dumps([name, bot["type"], entry])]
     if bot.get("continuous_clock"):
-        mounts.extend(["-e", "DRILL_CONTINUOUS_CLOCK=1"])
+        mounts.extend(["-e", f"DRILL_CONTINUOUS_CLOCK{suffix}=1"])
     return mounts
 
 
-def challenger_command(config, directory, proxy, opponent):
+def challenger_command(config, directory, proxy, opponent, second=False):
     import shutil
     name, kind, entry = json.loads(config)
     # Give the ladder package its own disposable writable working directory.
-    shutil.copytree("/challenger", directory, symlinks=True, dirs_exist_ok=True)
+    shutil.copytree("/challenger2" if second else "/challenger", directory, symlinks=True, dirs_exist_ok=True)
     if kind == "cpplinux":
         (directory / entry).chmod(0o755)
     return [*BOT_LAUNCHERS[kind], "./" + entry, "--GamePort", str(proxy),
-            "--LadderServer", "127.0.0.1", "--StartPort", "8090", "--OpponentId", opponent]
+            "--LadderServer", "127.0.0.1", "--StartPort", "8190" if second else "8090", "--OpponentId", opponent]
 
 
 def build_mothman_bot_cmd(
@@ -2696,7 +2768,7 @@ def parse_fights(sc):
             if not entries and home and side == "p1_units":
                 sides.append([])
                 continue
-            allowed = COMBAT_IDS - STRUCTURE_IDS - WORKER_IDS - STATIC_TRAP_IDS
+            allowed = COMBAT_IDS - STRUCTURE_IDS - WORKER_IDS
             if not legacy:
                 allowed -= PURE_UNARMED_IDS
             # A mineral-line approach can start farther out. The actual
@@ -2758,6 +2830,28 @@ def fight_sites(terrain, count, home=None, *, formations=()):
     return sites
 
 
+def concurrent_fight_sites(spec, terrain, home):
+    if worker_raid(spec) and home is None:
+        raise ValueError("no home mineral line for defense")
+    layout = spec.placement_prefix + spec.fights
+    return fight_sites(terrain, len(layout), home, formations=layout)[len(spec.placement_prefix):]
+
+
+def front_creep_tumors(spec, terrain, sites):
+    for site, (_, own, enemy) in zip(sites, spec.fights, strict=True):
+        for owner, entries in ((1, own), (2, enemy)):
+            for name, count, dx, dy in entries:
+                if name == "creep-tumor-burrowed":
+                    pos = terrain.resolve_spawn_point(spec, name, dx, dy, site_override=site)
+                    yield owner, count, pos
+
+
+def drill_trade_value(spec, units):
+    if spec.fights:
+        units = [unit for unit in units if unit.unit_type not in STATIC_TRAP_IDS]
+    return units_total_value(units)
+
+
 HOME_PRODUCTION = {
     "Terran": {"supply-depot", "barracks", "factory", "starport"},
     "Protoss": {"pylon", "gateway", "cybernetics-core", "robotics-facility", "stargate"},
@@ -2784,6 +2878,7 @@ class ConcurrentFights:
 
     def __init__(self, spec, sites):
         self.spec = spec
+        self.sites = sites
         self.centers = [(s.cx, s.cy) for s in sites]
         self.teams = []
         self.rows = []
@@ -2900,6 +2995,26 @@ class ConcurrentFights:
                     math.dist((u.pos.x, u.pos.y), self.centers[i]) > 11 for u in local
                 ):
                     self.errors.add(f"fight {i+1} {side} spawn mismatch")
+                static = [u for u in local if u.unit_type in STATIC_TRAP_IDS]
+                placed = [(u.unit_type, u.pos.x, u.pos.y, u.tag) for u in static]
+                if placed:
+                    row.setdefault("static_support", [[], []])[len(teams)] = sorted(placed)
+                site = self.sites[i]
+                available = static.copy()
+                for name, count, dx, dy in plan:
+                    uid = UNIT_IDS[name]
+                    if uid not in STATIC_TRAP_IDS:
+                        continue
+                    x = site.cx + dx * site.ux + dy * site.px
+                    y = site.cy + dx * site.uy + dy * site.py
+                    for _ in range(count):
+                        match = min((u for u in available if u.unit_type == uid),
+                                    key=lambda u: math.dist((x, y), (u.pos.x, u.pos.y)), default=None)
+                        if match is None or math.dist((x, y), (match.pos.x, match.pos.y)) > 1.5:
+                            self.errors.add(f"fight {i+1} {side} static support displaced")
+                        if match is not None:
+                            available.remove(match)
+                local = [u for u in local if u.unit_type not in STATIC_TRAP_IDS]
                 if i == 0 and side == "ours":
                     local.extend(workers)
                 for u in local:
@@ -3430,6 +3545,49 @@ class TwoBaseDefense:
                 target = "worker" if tag else "search"
             self.target_counts[key][target] += 1
 
+    def accepted_rival_command(self, cmd, elapsed, visible):
+        """Credit accepted live pressure on the intended line using the rival's view."""
+        target_kind = cmd.WhichOneof("target")
+        target = None
+        if target_kind == "target_unit_tag":
+            target = visible.get(cmd.target_unit_tag)
+            if target is None:
+                return
+            xy = (target.pos.x, target.pos.y)
+        elif target_kind == "target_world_space_pos":
+            xy = (cmd.target_world_space_pos.x, cmd.target_world_space_pos.y)
+        else:
+            return
+
+        groups = {self.assignment[tag] for tag in cmd.unit_tags if tag in self.assignment}
+        for key in groups:
+            phase = self.phase(key, elapsed)
+            if cmd.ability_id in (16, 3794) and phase == "withdraw":
+                if target is None and math.dist(xy, self.destination) <= 5:
+                    self.accepted["withdraw"] += 1
+                continue
+            if cmd.ability_id not in (23, 3674):
+                continue
+            if math.dist(xy, self.centers[key]) > 12:
+                continue
+            if key != min(self.centers, key=lambda site: math.dist(xy, self.centers[site])):
+                continue
+
+            self.orders[key] += 1
+            self.setup[key].setdefault("first_attack_loop", elapsed)
+            if key == "natural" and phase != "withdraw":
+                self.accepted[phase] += 1
+            if self.hall_focus is not None:
+                if target is not None and target.unit_type in TOWNHALL_IDS:
+                    label = "hall"
+                elif target is not None and target.unit_type in WORKER_IDS:
+                    label = "worker"
+                elif target is not None:
+                    label = "other"
+                else:
+                    label = "approach" if self.focus_hall(elapsed) else "search"
+                self.target_counts[key][label] += 1
+
     def observe_worker_pause(self, key, tag, worker, elapsed):
         """Track consecutive no-order samples immediately following Move."""
         if worker is None or worker.orders:
@@ -3842,13 +4000,27 @@ def split_raid_orders(spec, attackers, visible, fallback, evidence, loop):
             yield [u.tag for u in group], log["objective_xy"]
 
 
+def observe_live_split(spec, obs, attackers, evidence, elapsed):
+    """Track objective damage and arrivals without assigning the rival any targets."""
+    if not elapsed:
+        buildings = [u for u in obs.raw_data.units if u.alliance == 1
+                     and u.unit_type == UNIT_IDS[spec.p2_raid_target]]
+        if len(buildings) != 1:
+            raise ValueError("live split raid requires an unambiguous primary objective")
+        evidence.update(target_tag=buildings[0].tag, initial_attackers=[u.tag for u in attackers])
+    observe_raid_pair(attackers, evidence, elapsed)
+
+
 def observe_raid_pair(attackers, evidence, elapsed):
     """Read fresh tags from the attacking player's observation, including units in defender fog."""
     waves = evidence.get("pairs")
     if not waves or elapsed != waves[-1]["requested"]:
         return
     wave = waves[-1]
-    known = set(evidence["tags"]) | set(evidence["secondary"]["tags"])
+    if "initial_attackers" in evidence:
+        known = set(evidence["initial_attackers"])
+    else:
+        known = set(evidence["tags"]) | set(evidence["secondary"]["tags"])
     for earlier in waves[:-1]:
         known.update(earlier["tags"])
     fresh = [u for u in attackers if u.tag not in known and u.unit_type == UNIT_IDS["zergling"]]
@@ -3890,6 +4062,32 @@ def reinforce_raid(obs, evidence, elapsed, arrival):
             state["previous"] = cooldown
         else:
             state.setdefault("absent", elapsed)
+
+
+# Some research buildings (for example, a Spawning Pool) have no catalog
+# unit name. Include the tech requirements as well as the research sites.
+ZERG_SETUP_STRUCTURES = {
+    uid for race, building, _, _, _, tech in UPGRADE_SPECS.values()
+    if race == "Zerg" for uid in (building, tech) if uid is not None
+} | {UNIT_IDS[name] for name in (
+    "lair", "spire", "spore-crawler", "spine-crawler", "nydus-canal", "nydus-network",
+)}
+
+
+def defer_broodling_cleanup(state, loop, removed_types):
+    """Cover the last removal on either client, including a late debug retry."""
+    if not ZERG_SETUP_STRUCTURES.isdisjoint(removed_types):
+        # Tracker events show births nine loops after death. Keep clearing
+        # through a subsequent observation on both clients.
+        state["p2_clear_ok"] = False
+        state["upgrade_cleanup_until"] = max(state.get("upgrade_cleanup_until", 0), loop + 16)
+
+
+def rival_setup_clear(state, loop, remaining):
+    """Never reuse an observation from before the delayed births."""
+    if remaining:
+        defer_broodling_cleanup(state, loop, (u.unit_type for u in remaining))
+    return not remaining and loop >= state.get("upgrade_cleanup_until", 0)
 
 
 def duel_setup_ready(scen, state, loop, remaining):
@@ -5460,10 +5658,19 @@ def run_single_container(
         "-v", f"{self_script}:/harness/sc2-tactics-arena.py:ro",
         "-v", f"{map_file}:/root/StarCraftII/Maps/{eff_map}:ro",
     ]
+    rival_arena = Path(getattr(args, "rival_arena", "") or arena_dir).resolve()
     if getattr(args, "challenger", ""):
-        if args.mode != "duel" or args.opponent != "dummy":
-            raise ValueError("Challengers require a scripted duel")
+        if args.mode != "duel" or (args.opponent == "self" and not args.rival):
+            raise ValueError("Live ladder duels require two packages")
         mounts.extend(challenger_mount(arena_dir, args.challenger, race))
+    if getattr(args, "rival", ""):
+        if args.mode != "duel" or args.opponent != "self" or not args.duel_seed:
+            raise ValueError("A live rival requires a fresh seeded self-play duel")
+        rival = args.rival
+        if rival == "rotate":
+            rival = live_rival(rival_arena, enemy_race, args.duel_seed, scenario_ids[0])
+        mounts.extend(challenger_mount(rival_arena, rival, enemy_race, second=True))
+        package = rival_digest(rival_arena, rival)
     custom_scenarios_in_container = ""
     if getattr(args, "scenarios", ""):
         custom_sc = Path(args.scenarios).resolve()
@@ -5582,6 +5789,13 @@ def run_single_container(
     if getattr(args, "challenger", ""):
         for row in out.get("scenarios", []):
             row["challenger"] = args.challenger
+    if getattr(args, "rival", ""):
+        if rival_digest(rival_arena, rival) != package:
+            raise ValueError("Live opponent package changed during the game")
+        for row in out.get("scenarios", []):
+            if row.get("p2_bot") != rival or row.get("opponent_mode") != "self":
+                raise ValueError("Live opponent identity mismatch")
+            row["rival_sha256"] = package
     if replay_host_path is not None:
         out["replay_path"] = str(replay_host_path)
         for game in out.get("scenarios", []):
@@ -6000,7 +6214,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
     raids = [
         s for s in matched_specs
-        if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or s.p2_raid_target != "" or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
+        if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or (s.p2_raid_target != "" and opp_mode == "dummy") or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
     ]
     exits = [s for s in matched_specs if s.p2_worker_exit is not None]
     if exits:
@@ -6017,15 +6231,17 @@ def run_host_driver(args: argparse.Namespace) -> int:
         if args.mode != "duel":
             raise ValueError("replay_origin requires --mode duel")
     if raids:
-        if args.mode != "duel" or opp_mode != "dummy":
-            raise ValueError("structure raids and shield overrides require --mode duel --opponent dummy")
+        if args.mode != "duel" or (opp_mode != "dummy" and not getattr(args, "rival", "")):
+            raise ValueError("structure raids and shield overrides require a duel controller")
+        if opp_mode != "dummy" and any(s.breach_hold for s in raids):
+            raise ValueError("live controllers cannot force Hold Position")
         if any(s.p1_reinforce_loop is not None or s.p2_raid_pairs or s.breach_arrivals for s in raids) and args.step_size != 4:
             raise ValueError("reinforcements need step size four")
         errors = validate_scenarios(raids)
         if errors:
             raise ValueError(errors[0])
-    if any(s.fights for s in matched_specs) and (args.mode != "duel" or opp_mode != "dummy"):
-        raise ValueError("simultaneous combat requires --mode duel --opponent dummy")
+    if any(s.fights for s in matched_specs) and args.mode != "duel":
+        raise ValueError("simultaneous combat requires --mode duel")
 
     if getattr(args, "stream_jsonl", ""):
         stream_p = Path(args.stream_jsonl).resolve()
@@ -6122,7 +6338,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
         # automatically run a single clean recovery wave for any unrun trailing scenarios so
         # every requested scenario (`66/66`) is always recorded & rendered!
         missing_specs = [s for s in matched_specs if s.id not in by_id_res]
-        if missing_specs and not getattr(args, "challenger", ""):
+        if missing_specs and not getattr(args, "challenger", "") and not getattr(args, "rival", ""):
             retry_batches = partition_duel_batches(missing_specs, max_batch_size=batch_size, default_map=args.map)
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(max_workers, max(1, len(retry_batches)))
@@ -7777,8 +7993,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
             return 0
 
     opp_mode = getattr(args, "opponent", "dummy")
-    if any(s.fights for s in scenarios) and (args.mode != "duel" or opp_mode != "dummy" or len(scenarios) != 1):
-        raise ValueError("simultaneous combat needs a dedicated dummy lobby")
+    if any(s.fights for s in scenarios) and (args.mode != "duel" or len(scenarios) != 1):
+        raise ValueError("simultaneous combat needs a dedicated duel lobby")
 
     try:
         async with aiohttp.ClientSession() as session:
@@ -7836,6 +8052,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     else:
                         bot_dir1 = _prepare_bot_dir(bname1, our_race, bpath1)
                     bot_dir2 = _prepare_bot_dir(bname2, enemy_race, bpath2) if opp_mode == "self" else None
+                    rival = os.environ.get("DRILL_CHALLENGER2")
+                    if rival:
+                        if opp_mode != "self":
+                            raise ValueError("Cannot substitute a scripted opponent for a live rival")
+                        p2_label = bname2 = json.loads(rival)[0]
+                        bot_dir2 = Path(tempfile.mkdtemp(prefix="rival_"))
                     playable1 = bot_dir1 / "squad-playable"
                     playable2 = bot_dir2 / "squad-playable" if bot_dir2 else None
 
@@ -8174,20 +8396,19 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         if phase == "carrier_fill" and dstate.get("combat_setup"):
                             dstate["combat_setup"].observe(2, obs.raw_data.units)
                         if phase == "clearing":
-                            p2_kill = [
-                                u.tag for u in obs.raw_data.units
+                            p2_remaining = [
+                                u for u in obs.raw_data.units
                                 if u.alliance == 1 and u.tag not in dstate["orig_th_tags"]
                                 and not (dstate["p2_orig_th_tag"] is None and u.unit_type in TOWNHALL_IDS)
                             ]
-                            if p2_kill:
-                                dstate["p2_clear_ok"] = False
+                            dstate["p2_clear_ok"] = rival_setup_clear(dstate, obs.game_loop, p2_remaining)
+                            if p2_remaining:
+                                p2_kill = [u.tag for u in p2_remaining]
                                 await rpc(sc2_ws2, sc2api_pb2.Request(
                                     debug=sc2api_pb2.RequestDebug(
                                         debug=[debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=p2_kill))]
                                     )
                                 ))
-                            else:
-                                dstate["p2_clear_ok"] = True
                         elif phase == "upgrade_addons" and obs.game_loop >= dstate["phase_start_loop"] + 4:
                             if not dstate["p2_addons_issued"]:
                                 if not dstate["p2_pending_addons"]:
@@ -8310,6 +8531,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                              if u.alliance == 1 and u.tag == dstate["p2_orig_th_tag"]), None)
                                 dstate["runby_hall"] = float(hall.health + hall.shield) if hall else 0.0
                             dstate["p2_own_units_loop"] = int(obs.game_loop)
+                            if rival and scen_hk.p1_natural_units:
+                                dstate["p2_visible_dual_targets"] = {
+                                    u.tag: u for u in obs.raw_data.units
+                                    if u.display_type == 1 and u.alliance == 4
+                                }
                             setup = dstate.get("combat_setup")
                             if setup and not setup.playable.is_set():
                                 await asyncio.wait_for(setup.playable.wait(), timeout=2.0)
@@ -8322,7 +8548,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     dstate["p2_econ_start_minerals"] = cur_p2_cm
                                 dstate["p2_econ_cur_minerals"] = cur_p2_cm
                                 dstate["runby_minerals_loop"] = int(obs.game_loop)
-                            if scen_hk.use_p2_main_base and not dstate["p2_runby_mine_issued"]:
+                            if not rival and scen_hk.use_p2_main_base and not dstate["p2_runby_mine_issued"]:
                                 p2_ws = [
                                     u for u in dstate["p2_own_units"]
                                     if u.unit_type in WORKER_IDS
@@ -8392,38 +8618,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 )
                             out.append(sc2api_pb2.Action(action_raw=raw_pb2.ActionRaw(unit_command=ucmd)))
                         return out
-
-                    async def _drive_p2_worker_rush(obs: Any, scen_p2: SkirmishSpec) -> None:
-                        """Keep P2 rush workers attacking/kiting P1 in `--opponent self` instead of mining."""
-                        cx_a, cy_a = dstate["arena_cx"], dstate["arena_cy"]
-                        my_w = [
-                            u for u in obs.raw_data.units
-                            if u.display_type == 1 and u.alliance == 1
-                            and u.tag not in dstate["orig_th_tags"]
-                            and u.unit_type in WORKER_IDS
-                        ]
-                        if not my_w:
-                            return
-                        en_gnd = [
-                            u for u in obs.raw_data.units
-                            if u.display_type == 1 and u.alliance == 4 and u.cloak != 1
-                            and u.tag not in dstate["orig_th_tags"]
-                            and u.tag not in dstate["p1_starter_bldg_tags"]
-                            and not (bool(getattr(u, "is_flying", False)) or u.unit_type in AIR_UNIT_IDS)
-                            and (u.unit_type in COMBAT_IDS or (u.unit_type in WORKER_IDS and math.hypot(u.pos.x - cx_a, u.pos.y - cy_a) < 35.0))
-                        ]
-                        acts = _encode_worker_rush_actions(my_w, en_gnd, scen_p2)
-                        if acts:
-                            for a in acts:
-                                uc = a.action_raw.unit_command
-                                ab = uc.ability_id
-                                n_tags = len(uc.unit_tags)
-                                dstate["p2_ability_counts"][str(ab)] = dstate["p2_ability_counts"].get(str(ab), 0) + n_tags
-                                if ab == 23:
-                                    dstate["p2_attack_cmds"] += n_tags
-                                elif ab in (16, 3666):
-                                    dstate["p2_move_cmds"] += n_tags
-                            await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=acts)))
 
                     async def p2_aggressive_micro_loop() -> None:
                         await dstate["p1_joined"].wait()
@@ -8988,15 +9182,44 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         bot_ws2 = web.WebSocketResponse(max_msg_size=128 * 1024 * 1024)
                         await bot_ws2.prepare(http_req)
                         try:
-                            async for msg in bot_ws2:
-                                if msg.type != aiohttp.WSMsgType.BINARY:
-                                    continue
+                            initial_frame = True
+                            advance_setup = False
+                            while not bot_ws2.closed:
+                                if advance_setup:
+                                    await duel_step(sc2_ws2, sc2api_pb2.Request(
+                                        step=sc2api_pb2.RequestStep(count=args.step_size)),
+                                        dstate.get("p2_obs_loop", -1))
+                                else:
+                                    msg = await bot_ws2.receive()
+                                    if msg.type != aiohttp.WSMsgType.BINARY:
+                                        if msg.type == aiohttp.WSMsgType.TEXT:
+                                            continue
+                                        break
+                                advance_setup = False
                                 req = sc2api_pb2.Request()
                                 req.ParseFromString(msg.data)
+                                blocked = []
+                                if rival and req.HasField("step"):
+                                    req.step.count = args.step_size
+                                if rival and req.HasField("debug"):
+                                    ack = sc2api_pb2.Response(debug=sc2api_pb2.ResponseDebug(),
+                                                             status=sc2api_pb2.in_game)
+                                    if req.HasField("id"):
+                                        ack.id = req.id
+                                    await bot_ws2.send_bytes(ack.SerializeToString())
+                                    continue
 
                                 if req.HasField("join_game"):
                                     await dstate["p1_joined"].wait()
-                                    resp = await rpc(sc2_ws2, make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), f"{bname2}-P2"))
+                                    join = make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), bname2 if rival else f"{bname2}-P2")
+                                    if rival:
+                                        join.join_game.options.MergeFrom(req.join_game.options)
+                                        join.join_game.options.raw = True
+                                        join.join_game.options.score = True
+                                        join.join_game.options.raw_crop_to_playable_area = False
+                                        if req.HasField("id"):
+                                            join.id = req.id
+                                    resp = await rpc(sc2_ws2, join)
                                     await bot_ws2.send_bytes(resp.SerializeToString())
                                     continue
 
@@ -9007,24 +9230,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             action=sc2api_pb2.ResponseAction(),
                                             status=sc2api_pb2.in_game,
                                         )
+                                        if rival:
+                                            from s2clientprotocol import error_pb2
+                                            dummy_resp.action.result.extend([error_pb2.NotSupported] * len(req.action.actions))
+                                        if req.HasField("id"):
+                                            dummy_resp.id = req.id
                                         await bot_ws2.send_bytes(dummy_resp.SerializeToString())
                                         continue
-                                    scen_p2_cur = scenarios[min(dstate["scen_idx"], len(scenarios) - 1)]
-                                    if is_p2_worker_rush_spec(scen_p2_cur):
-                                        # Keep P2 worker-rush attackers focused on P1 instead of mining/retreating home
-                                        kept_actions = [
-                                            a for a in req.action.actions
-                                            if a.HasField("action_raw") and a.action_raw.HasField("unit_command")
-                                            and a.action_raw.unit_command.ability_id == 23
-                                        ]
-                                        if not kept_actions:
-                                            dummy_resp = sc2api_pb2.Response(
-                                                action=sc2api_pb2.ResponseAction(),
-                                                status=sc2api_pb2.in_game,
-                                            )
-                                            await bot_ws2.send_bytes(dummy_resp.SerializeToString())
-                                            continue
-                                        req = sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=kept_actions))
+                                    if rival and not batch_allow_macro:
+                                        blocked = block_production(req.action.actions)
                                     for a in req.action.actions:
                                         if a.HasField("action_raw") and a.action_raw.HasField("unit_command"):
                                             ab = a.action_raw.unit_command.ability_id
@@ -9060,10 +9274,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["sc2_ended_reason"] = p2_end_reason
                                         dstate["sc2_ended_ko_side"] = p2_ko_side
                                     await _p2_housekeeping(resp.observation.observation)
-                                    if dstate["phase"] == "fighting":
-                                        scen_p2_cur = scenarios[min(dstate["scen_idx"], len(scenarios) - 1)]
-                                        if is_p2_worker_rush_spec(scen_p2_cur):
-                                            await _drive_p2_worker_rush(resp.observation.observation, scen_p2_cur)
                                     cur_scen_p2_obs = scenarios[min(dstate["scen_idx"], len(scenarios) - 1)] if scenarios else None
                                     keep_p1_th = bool(cur_scen_p2_obs is not None and cur_scen_p2_obs.use_main_base)
                                     strip_hidden_enemy_townhall_from_obs(
@@ -9075,6 +9285,29 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     hide_setup_contacts(dstate, resp.observation.observation)
                                     if playable2 is not None:
                                         set_squad_playable(playable2, dstate)
+                                    if rival and not os.environ.get("DRILL_CONTINUOUS_CLOCK2"):
+                                        if not initial_frame and not duel_playable(dstate) and not dstate["done"].is_set():
+                                            advance_setup = True
+                                            continue
+                                        initial_frame = False
+                                if blocked:
+                                    from s2clientprotocol import error_pb2
+                                    for index in blocked:
+                                        resp.action.result.insert(index, error_pb2.NotSupported)
+                                if rival and req.HasField("action") and resp.HasField("action"):
+                                    dual = dstate.get("dual")
+                                    loop = dstate["p2_own_units_loop"]
+                                    elapsed = loop - dstate["fight_start_loop"]
+                                    for action, result in zip(req.action.actions, [r for i, r in enumerate(resp.action.result) if i not in blocked]):
+                                        if result == 1 and action.action_raw.HasField("unit_command"):
+                                            dstate["rival_accepted"] = dstate.get("rival_accepted", 0) + 1
+                                            if dual is not None and elapsed >= 0:
+                                                dual.accepted_rival_command(
+                                                    action.action_raw.unit_command, elapsed,
+                                                    dstate.get("p2_visible_dual_targets", {}),
+                                                )
+                                if rival and req.HasField("id"):
+                                    resp.id = req.id
 
                                 await bot_ws2.send_bytes(resp.SerializeToString())
                                 if dstate["done"].is_set():
@@ -9465,6 +9698,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         if econ_extra:
                             rec.update(econ_extra)
                         if opp_mode == "self":
+                            if rival:
+                                rec["rival_accepted"] = dstate.get("rival_accepted", 0)
                             rec["p2_attack_unit_cmds"] = dstate["p2_attack_cmds"]
                             rec["p2_move_unit_cmds"] = dstate["p2_move_cmds"]
                             rec["p2_spell_unit_cmds"] = dstate["p2_spell_cmds"]
@@ -9472,7 +9707,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["p2_ability_breakdown"] = dict(
                                 sorted(dstate["p2_ability_counts"].items(), key=lambda kv: -kv[1])[:10]
                             )
-                        if (scen.p2_raid_target or scen.p2_breach) and opp_mode == "dummy":
+                        if (scen.p2_raid_target or scen.p2_breach) and (opp_mode == "dummy" or scen.home_workers):
                             rec["raid_orders"] = {"target": scen.p2_raid_target, **dstate["raid_orders"]}
                         if args.dummy_ravager_bile:
                             rec["p2_ravager_bile"] = {
@@ -9619,7 +9854,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 # In the explicit placement control only, make Hold the
                                 # last order before advancing physics. Keep worker orders.
                                 if (req.HasField("step") and dstate["phase"] == "fighting"
-                                        and scenarios[dstate["scen_idx"]].breach_hold):
+                                        and opp_mode == "dummy" and scenarios[dstate["scen_idx"]].breach_hold):
                                     raid = dstate["raid_orders"]
                                     if raid.get("guard_hp") and raid.get("guard_tag"):
                                         tag = int(raid["guard_tag"])
@@ -9715,13 +9950,16 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     def _needs_warmup(sc_w: SkirmishSpec) -> bool:
                                         p1_has_w = sc_w.use_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p1_units)
                                         p2_has_w = sc_w.use_p2_main_base and any(UNIT_IDS[u] in WORKER_IDS for u, _, _, _ in sc_w.p2_units)
-                                        has_tumor = any(u == "creep-tumor-burrowed" for u, _, _, _ in (sc_w.p1_units + sc_w.p2_units))
+                                        has_tumor = not sc_w.fights and any(
+                                            u == "creep-tumor-burrowed" for u, _, _, _ in sc_w.p1_units + sc_w.p2_units
+                                        )
                                         return bool(p1_has_w or p2_has_w or has_tumor or worker_raid(sc_w) or sc_w.breach_mining
                                     or (sc_w.home_workers and not sc_w.p2_breach))
 
                                     def _advance_pipeline(after_stage: str, sc_n: SkirmishSpec, cur_gl: int, obs_n: Any) -> None:
-                                        """Uniform phase router: clearing -> upgrade -> pre_setup -> pre_bank -> mine_warmup -> preload -> spawning."""
-                                        order = ("clearing", "upgrade", "pre_setup", "pre_bank", "mine_warmup", "preload", "spawning")
+                                        """Advance setup through the phases needed by this scenario."""
+                                        order = ("clearing", "upgrade", "pre_setup", "pre_bank",
+                                                 "front_creep_warmup", "mine_warmup", "preload", "spawning")
                                         start_i = order.index(after_stage) + 1
                                         cur_m_n = int(getattr(obs_n.player_common, "minerals", 50))
                                         for stg in order[start_i:]:
@@ -9754,6 +9992,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             elif stg == "pre_bank":
                                                 if sc_n.p1_minerals > cur_m_n and not (sc_n.p1_vespene > 0 and not sc_n.use_main_base):
                                                     dstate["phase"] = "pre_bank_spawn"
+                                                    dstate["phase_start_loop"] = cur_gl
+                                                    return
+                                            elif stg == "front_creep_warmup":
+                                                if sc_n.fights and any(
+                                                    name == "creep-tumor-burrowed"
+                                                    for name, *_ in sc_n.p1_units + sc_n.p2_units
+                                                ):
+                                                    dstate["phase"] = "front_creep_spawn"
                                                     dstate["phase_start_loop"] = cur_gl
                                                     return
                                             elif stg == "mine_warmup":
@@ -9822,6 +10068,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         ready = duel_setup_ready(next_sc, dstate, gl, rem_u)
                                         # Only kill non-original units (incl. temp upgrade buildings & workers)
                                         if rem_u:
+                                            defer_broodling_cleanup(dstate, gl, (u.unit_type for u in rem_u))
                                             await rpc(sc2_ws, sc2api_pb2.Request(
                                                 debug=sc2api_pb2.RequestDebug(
                                                     debug=[debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=[u.tag for u in rem_u]))]
@@ -9841,6 +10088,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["warmup_spawned_p1_workers"] = False
                                                 dstate["warmup_spawned_p2_workers"] = False
                                                 dstate["warmup_spawned_creep_tumors"] = False
+                                                dstate.pop("concurrent_sites", None)
                                                 dstate.pop("mining_setup", None)
                                                 dstate.pop("mining_dispatch", None)
                                                 dstate["warmup_p1_mine_issued"] = False
@@ -10109,15 +10357,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for unm, _, _, _, _ in dstate["p2_pending_upgrades"]:
                                                 if force_mark or unm in dstate["p2_accepted_upgrades"]:
                                                     dstate["p2_done_upgrades"].add(unm)
-                                            # Zerg research structures can spawn Broodlings several loops
-                                            # after they die. Leave both clients in clearing until those
-                                            # units have appeared and can be removed.
-                                            if any(
-                                                UPGRADE_SPECS[name][0] == "Zerg"
-                                                for owner in ("p1", "p2")
-                                                for name, *_ in dstate[f"{owner}_pending_upgrades"]
-                                            ):
-                                                dstate["upgrade_cleanup_until"] = gl + 16
+                                            # Include rival research sites that P1 cannot see.
+                                            defer_broodling_cleanup(dstate, gl, (
+                                                building for owner in ("p1", "p2")
+                                                for _, building, *_ in dstate[f"{owner}_pending_upgrades"]
+                                            ))
                                             dstate["p1_pending_upgrades"] = []
                                             dstate["p2_pending_upgrades"] = []
                                             dstate["p1_accepted_upgrades"] = set()
@@ -10573,6 +10817,28 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 ))
                                             _advance_pipeline("pre_bank", scen, gl, obs)
 
+                                    elif dstate["phase"] == "front_creep_spawn":
+                                        scen = scenarios[dstate["scen_idx"]]
+                                        an = dstate["analyzer"]
+                                        home = dstate["p1_main_mineral_site"] if worker_raid(scen) else None
+                                        sites = concurrent_fight_sites(scen, an, home)
+                                        dstate["concurrent_sites"] = sites
+                                        tumors = [
+                                            debug_pb2.DebugCommand(create_unit=debug_pb2.DebugCreateUnit(
+                                                unit_type=UNIT_IDS["creep-tumor-burrowed"], owner=owner,
+                                                pos=common_pb2.Point2D(x=x, y=y), quantity=count,
+                                            ))
+                                            for owner, count, (x, y) in front_creep_tumors(scen, an, sites)
+                                        ]
+                                        await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=tumors)))
+                                        dstate["warmup_spawned_creep_tumors"] = True
+                                        dstate["phase"] = "front_creep_wait"
+                                        dstate["phase_start_loop"] = gl
+
+                                    elif dstate["phase"] == "front_creep_wait" and gl >= dstate["phase_start_loop"] + 48:
+                                        scen = scenarios[dstate["scen_idx"]]
+                                        _advance_pipeline("front_creep_warmup", scen, gl, obs)
+
                                     elif dstate["phase"] == "mine_warmup_spawn" and gl >= mining_spawn_loop(
                                         scenarios[dstate["scen_idx"]], dstate["phase_start_loop"]
                                     ):
@@ -10643,7 +10909,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         )))
                                         for owner_ct, entries_ct in ((1, scen.p1_units), (2, scen.p2_units)):
                                             for uname, cnt, dx, dy in entries_ct:
-                                                if uname == "creep-tumor-burrowed":
+                                                if uname == "creep-tumor-burrowed" and not scen.fights:
                                                     tx, ty = (
                                                         an.resolve_spawn_point(scen, uname, dx, dy, site_override=site_ov)
                                                         if an is not None else (site.cx + dx, site.cy + dy)
@@ -10825,13 +11091,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             _spawn_side_entries(scen.p1_natural_units, 1, natural)
                                             _spawn_side_entries(scen.p2_natural_units, 2, natural)
                                         if scen.fights:
-                                            home = None
-                                            if worker_raid(scen):
-                                                home = dstate["p1_main_mineral_site"]
-                                                if not home:
-                                                    raise ValueError("no home mineral line for defense")
-                                            layout = scen.placement_prefix + scen.fights
-                                            sites = fight_sites(an, len(layout), home, formations=layout)[len(scen.placement_prefix):]
+                                            home = dstate["p1_main_mineral_site"] if worker_raid(scen) else None
+                                            sites = dstate.get("concurrent_sites") or concurrent_fight_sites(scen, an, home)
                                             dstate["concurrent"] = ConcurrentFights(scen, sites)
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)
@@ -10853,9 +11114,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dbg.append(debug_pb2.DebugCommand(game_state=debug_pb2.show_map))
                                             dstate["show_map_active"] = False
                                         has_carriers = any(u == "carrier" for u, _, _, _ in (scen.p1_units + scen.p2_units))
-                                        setup = stage_carriers(scen, dbg, gl, args.step_size) if has_carriers else None
+                                        setup = stage_carrier_opening(scen, dbg, gl, args.step_size) if has_carriers else None
                                         if (scen.replay_origin is not None and not has_carriers
-                                                and opp_mode == "dummy" and args.step_size == 4
+                                                and args.step_size == 4
                                                 and args.duel_seed is not None):
                                             setup = stage_combat(dbg, gl, replay=True)
                                         dstate["combat_setup"] = setup
@@ -10863,7 +11124,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg)))
                                         if setup and setup.dispatch is not None:
                                             dstate["phase"] = "combat_release"
-                                        elif has_carriers:
+                                        elif has_carriers and not scen.fights:
                                             dstate["carrier_fill_cheats_on"] = False
                                             dstate["carrier_fill_issued_p1"] = False
                                             dstate["carrier_fill_issued_p2"] = False
@@ -10886,6 +11147,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["p2_move_cmds"] = 0
                                         dstate["p2_spell_cmds"] = 0
                                         dstate["p2_ability_counts"] = {}
+                                        dstate["rival_accepted"] = 0
                                         dstate["first_action_loop_offset"] = -1
                                         dstate["p1_start_cnt"] = 0
                                         dstate.pop("contact_types", None)
@@ -11011,13 +11273,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         )
                                         # Fog-immune P2 unit view from P2's own `sc2_ws2` observation (`alliance == 1`),
                                         # preventing backline SCVs/Medivacs/Tanks/burrowed units from being missed in P1's sight!
-                                        # The dummy samples on its own connection.
+                                        # Player two samples on its own connection.
                                         paired = (dstate.get("dual") or scen.paired_mining or dstate.get("combat_setup")
-                                                  or (scen.use_p2_main_base and opp_mode == "dummy"))
-                                        dual_start = bool(scen.fights or scen.p2_breach or (paired and not dstate["p1_start_cnt"]))
+                                                  or scen.use_p2_main_base or rival)
+                                        dual_start = bool(scen.fights or scen.p2_breach or (rival and scen.p2_raid_pairs)
+                                                          or (paired and not dstate["p1_start_cnt"]))
                                         # The last P1 observation can otherwise be paired with
                                         # a defender roster from the preceding step.
-                                        raid_sync = (opp_mode == "dummy" and scen.scoring_mode == "worker-runby"
+                                        raid_sync = (scen.scoring_mode == "worker-runby"
                                                      and (scen.fixed_runby_window or
                                                           gl - dstate["fight_start_loop"] >= scen.max_loops))
                                         if args.opening_trial or dual_start or raid_sync:
@@ -11077,6 +11340,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     carrier_queues_drained=setup.ready if setup.owner else None,
                                                     carrier_setup_loops=gl - setup.start,
                                                 )
+                                            if scen.fights:
+                                                shortfall = [
+                                                    opening_roster_shortfall(scen.p1_units, p1u),
+                                                    opening_roster_shortfall(scen.p2_units, p2u),
+                                                ]
+                                                condition["roster_shortfall"] = shortfall
+                                                complete = complete and not any(shortfall)
                                             setup.verify(gl, p2_sample_loop, complete, condition)
                                             dstate["phase_start_loop"] = gl
                                             dstate["round_t0"] = time.monotonic()
@@ -11131,21 +11401,21 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate["focus"] = focus
                                             if scen.paired_mining:
                                                 dstate["mining_setup"] = mining_setup(
-                                                    scen, p1u, p2u, obs, opp_mode == "dummy" and p2_obs_fresh,
+                                                    scen, p1u, p2u, obs, p2_obs_fresh,
                                                     args.duel_seed, args.step_size, dstate.get("mining_dispatch"),
                                                 )
                                             if dstate.get("dual"):
-                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, opp_mode == "dummy" and p2_obs_fresh, gl, args.duel_seed, args.map)
+                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, p2_obs_fresh, gl, args.duel_seed, args.map)
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
                                                     dstate["p2_upgrade_ids_obs"],
-                                                    opp_mode == "dummy" and dstate["p1_main_mineral_site"] is not None,
+                                                    dstate["p1_main_mineral_site"] is not None,
                                                     dstate["research_catalog"],
                                                 )
                                             dstate["p2_start_types"] = units_type_counts(p2u)
-                                            dstate["p1_start_val"] = units_total_value(p1u)
-                                            dstate["p2_start_val"] = units_total_value(p2u)
+                                            dstate["p1_start_val"] = drill_trade_value(scen, p1u)
+                                            dstate["p2_start_val"] = drill_trade_value(scen, p2u)
                                             dstate["p1_bc_start_cnt"] = count_matching_unit_ids(p1u, {57})
                                             dstate["p1_bc_alive_cnt"] = dstate["p1_bc_start_cnt"]
                                             dstate["p2_pf_start_cnt"] = count_matching_unit_ids(p2u, {130})
@@ -11405,6 +11675,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if (scen.p2_raid_secondary or scen.p2_breach) and scen.home_workers:
                                                 elapsed = gl - dstate["fight_start_loop"]
                                                 evidence = dstate["raid_orders"]
+                                                if rival and scen.p2_raid_secondary and (scen.p2_raid_pairs or scen.p1_reinforce_loop):
+                                                    if not p2_obs_fresh and (elapsed == 0 or any(
+                                                            elapsed == t for t, _, _ in scen.p2_raid_pairs)):
+                                                        raise ValueError("missing live raid wave observation")
+                                                    observe_live_split(scen, obs, p2u, evidence, elapsed)
                                                 observe_split_raid(obs, evidence, elapsed)
                                                 if scen.p2_breach:
                                                     if p2_obs_fresh:
@@ -11450,8 +11725,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["p2_alive_cnt"] = p2_tot_c
                                             dstate["p1_combat_alive_cnt"] = count_combat_capable(survivors, is_dummy=False)
                                             dstate["p2_combat_alive_cnt"] = count_combat_capable(p2u, is_dummy=p2_is_dummy)
-                                            dstate["p1_rem_val"] = units_total_value(survivors)
-                                            dstate["p2_rem_val"] = units_total_value(p2u)
+                                            dstate["p1_rem_val"] = drill_trade_value(scen, survivors)
+                                            dstate["p2_rem_val"] = drill_trade_value(scen, p2u)
                                             dstate["p1_bc_alive_cnt"] = count_matching_unit_ids(p1u, {57})
                                             dstate["p2_pf_alive_cnt"] = count_matching_unit_ids(p2u, {130})
                                             dstate["p2_det_alive_cnt"] = count_matching_unit_ids(p2u, DETECTOR_IDS)
@@ -11681,7 +11956,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                             if end_reason is None and scen.scoring_mode not in ("mineral-defense", "worker-runby", "non-combat"):
                                                 has_live_locust_wave = any(u.unit_type in (489, 693) for u in p2u)
-                                                if quiet_stalemate(scen, fight_elapsed, no_dmg_elapsed, has_live_locust_wave):
+                                                if (not rival or fight_elapsed >= scen.max_loops and no_dmg_elapsed >= fight_elapsed) and quiet_stalemate(scen, fight_elapsed, no_dmg_elapsed, has_live_locust_wave):
                                                     end_reason = "no_damage_stalemate"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "max_loops"
@@ -11705,11 +11980,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["phase"] = "done"
                                                     dstate["done"].set()
                                                 else:
-                                                    kill_tags = [
-                                                        u.tag for u in obs.raw_data.units
+                                                    survivors = [
+                                                        u for u in obs.raw_data.units
                                                         if u.alliance in (1, 4) and u.tag not in dstate["orig_th_tags"]
                                                     ]
-                                                    if kill_tags:
+                                                    if survivors:
+                                                        defer_broodling_cleanup(dstate, gl, (u.unit_type for u in survivors))
+                                                        kill_tags = [u.tag for u in survivors]
                                                         await rpc(sc2_ws, sc2api_pb2.Request(
                                                             debug=sc2api_pb2.RequestDebug(
                                                                 debug=[debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=kill_tags))]
@@ -11816,6 +12093,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             allow_macro=batch_allow_macro,
                         )
                         assert bot_dir2 is not None
+                        if rival:
+                            bot_cmd2 = challenger_command(rival, bot_dir2, PROXY_PORT_2, "player-one", second=True)
                         bot_log2 = (bot_dir2 / "bot.log").open("wb")
                         bot_proc2 = subprocess.Popen(
                             bot_cmd2, cwd=str(bot_dir2), env=player_env("p2", playable2),
@@ -12099,7 +12378,7 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="List matching scenarios & category/tier/race counts and exit")
     parser.add_argument("--validate", action="store_true", help="Validate entire scenario catalog (IDs, units, upgrades, transports, categories) and exit")
     parser.add_argument("--mode", choices=["probe", "duel"], default="duel")
-    parser.add_argument("--opponent", choices=["dummy", "self"], default="dummy", help="P2 opponent: dummy (MicroDummy, default) or self (live Mothman-vs-Mothman)")
+    parser.add_argument("--opponent", choices=["dummy", "self"], default="self", help="Use live play by default. Scripted diagnostics require an explicit opt-in.")
     parser.add_argument("--dummy-ravager-bile", action="store_true",
                         help="Let the focus-fire dummy cast Corrosive Bile at visible targets. "
                              "Report cast receipts and distinct effect positions seen by player one.")
@@ -12107,7 +12386,9 @@ def main() -> int:
     parser.add_argument("--category", default="", help=f"Optional comma-separated filter on scenario category ({', '.join(VALID_CATEGORIES)})")
     parser.add_argument("--race", default="all", help="Protoss | Terran | Zerg | all")
     parser.add_argument("--enemy-race", default="", help="Optional filter on scenario enemy_race")
-    parser.add_argument("--challenger", default="", help="Use a roster bot as player one in a dummy duel")
+    parser.add_argument("--challenger", default="", help="Use a roster bot as player one")
+    parser.add_argument("--rival-arena", default="", help="Optional frozen opponent package directory")
+    parser.add_argument("--rival", default="", help="Use a live roster bot as player two in a seeded self-play duel")
     parser.add_argument("--scenarios", default="", help="Optional path to arena scenarios JSON catalog (defaults to tools/arena-scenarios.json)")
     parser.add_argument("--scenario", default="", help="Optional case-insensitive substring filter on scenario ID (e.g. 'p04' or 'burrow')")
     parser.add_argument("--terrain", default="", help=f"Optional filter on scenario terrain ({' | '.join(VALID_TERRAINS)})")

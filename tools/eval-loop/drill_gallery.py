@@ -13,6 +13,8 @@ import math
 import os
 import re
 import sqlite3
+import threading
+import shutil
 import sys
 import time
 from collections import Counter, defaultdict
@@ -24,6 +26,8 @@ from pathlib import Path
 
 import film_feedback
 import film_media
+import film_copy
+from drill_camera import opening, refocus
 
 TOOLS = Path(__file__).resolve().parents[1]
 ARENA = Path.home() / "sc2-local-arena"
@@ -48,7 +52,7 @@ def replay_index(folder):
     from clips import _streams
 
     games = defaultdict(list)
-    for f in folder.glob("arena_dummy_*.SC2Replay"):
+    for f in (*folder.glob("arena_dummy_*.SC2Replay"), *folder.glob("arena_self_*.SC2Replay")):
         match = re.search(r"(Protoss|Terran|Zerg)_vs_(Protoss|Terran|Zerg)_", f.name)
         if match:
             try:
@@ -88,7 +92,7 @@ def paired_replays(path, rounds, games, map_name):
         file = (
             path.parent
             / "replays"
-            / f"arena_dummy_{race}_vs_{enemy}_b{index}.SC2Replay"
+            / f"arena_{rows[name].get('opponent_mode', 'dummy')}_{race}_vs_{enemy}_b{index}.SC2Replay"
         )
         if file not in games.get((race, enemy, rows[name]["end_loop"]), []):
             return {}
@@ -121,7 +125,7 @@ def reports(runtime):
 
 def map_name(replay, default):
     # Arena batches can override the report's default map for individual drills.
-    match = re.fullmatch(r"arena_dummy_(.+)_(?:Protoss|Terran|Zerg)_vs_.*", replay.name)
+    match = re.fullmatch(r"arena_(?:dummy|self)_(.+)_(?:Protoss|Terran|Zerg)_vs_.*", replay.name)
     return match[1] + ".SC2Map" if match else Path(default).name
 
 
@@ -153,7 +157,7 @@ def describe(file, report, row, replay, catalog):
         for g in fights
     ]
     winner = row.get("winner")
-    result = {"Mothman": "Win", "MicroDummy": "Loss"}.get(winner, "Draw")
+    result = {"Mothman": "Win", "MicroDummy": "Loss", "Mothman-P1": "Win", "Mothman-P2": "Loss"}.get(winner, "Draw")
     fingerprint = digest(replay)
     key = hashlib.sha256(f"{name}/{fingerprint}/{start}/{end}".encode()).hexdigest()[
         :24
@@ -162,6 +166,8 @@ def describe(file, report, row, replay, catalog):
         "key": key,
         "name": name,
         "description": row.get("description") or name,
+        **({"controllers": [row["p1_bot"], row["p2_bot"]]}
+           if row.get("opponent_mode")=="self" and row.get("p1_bot") and row.get("p2_bot") else {}),
         "collection": "Catalog" if name in catalog else "Additional",
         "category": row.get("category") or "Other",
         "race": row["race"],
@@ -195,7 +201,7 @@ def standalone(runtime, existing):
     )
     for path in paths:
         folder = path.parent
-        games = list((folder / "replays").glob("arena_dummy*.SC2Replay"))
+        games = list((folder / "replays").glob("arena_*.SC2Replay"))
         if len(games) != 1:
             continue
         lines = path.read_text().splitlines()
@@ -240,9 +246,10 @@ def standalone(runtime, existing):
                 spawns = [Counter(), Counter()]
                 points = []
                 first = None
-                for event in protocol.decode_replay_tracker_events(
+                events = list(protocol.decode_replay_tracker_events(
                     archive.read_file("replay.tracker.events")
-                ):
+                ))
+                for event in events:
                     t = event["_gameloop"]
                     side = event.get("m_controlPlayerId")
                     if (
@@ -262,6 +269,14 @@ def standalone(runtime, existing):
                     ):
                         first = (event["m_x"], event["m_y"])
                 x, y = first or (points[0] if points else (80, 88))
+                # A setup Broodling can die before either army arrives.
+                # Keep the renderer's local tracking window on the deployed units.
+                target = refocus(
+                    {"center": [x, y], "start": start, "category": row.get("category")},
+                    opening(events, max(24, start)),
+                )
+                if target:
+                    x, y = target
                 row.update(
                     arena_cx=x,
                     arena_cy=y,
@@ -359,6 +374,7 @@ def full_rate(done, row):
         size = done.with_suffix(".webp").stat().st_size
         return (
             meta["step"] == 1
+            and ("camera" not in row or meta.get("camera") == row["camera"])
             and ("view" not in row or meta.get("site") == row["view"])
             and meta["first"] == first
             and row["end"] - 3 <= meta["last"] < row["end"]
@@ -439,7 +455,7 @@ def render_one(root, row):
         if digest(replay) != row["sha"]:
             raise ValueError("replay changed since indexing")
         site = row["view"] if "view" in row else focus(row)
-        xy = row["fronts"][site]["xy"] if site is not None else row["center"]
+        xy = row["fronts"][site]["xy"] if site is not None else row.get("camera", row["center"])
         first = max(24, row["start"])
         frames = row["end"] - first
         # Allow about 30 kB per 640x480 frame before checking the actual size.
@@ -459,8 +475,8 @@ def render_one(root, row):
             render_size=(640, 480),
             webp_size=size,
             title=f"Front {site + 1}" if site is not None else "Tactical drill",
-            p1_name="Mothman",
-            p2_name="Opponent",
+            p1_name=(row.get("controllers") or ["Mothman", "Opponent"])[0],
+            p2_name=(row.get("controllers") or ["Mothman", "Opponent"])[1],
         )
         length = spec["frames"]
         if (
@@ -487,6 +503,7 @@ def render_one(root, row):
                 "step": 1,
                 "frames": length,
                 "site": site,
+                "camera": list(xy),
                 "bytes": done.with_suffix(".webp").stat().st_size,
             },
         )
@@ -563,7 +580,64 @@ def add_note(root, rows, request, scenarios=None):
         )
 
 
+def corrected_opening(audit):
+    """Clear a camera warning only after publishing its corrected film."""
+    flags = dict(audit.get("flags", {}))
+    if "camera" not in flags:
+        return audit
+    del flags["camera"]
+    if "remote" in flags:
+        flags["remote"] = "Setup Broodlings spawned away from the deployed armies."
+    status = next((label for key, label in (
+        ("invalid", "Priority"), ("local", "Priority"), ("power", "Priority"),
+        ("contact", "Check spacing"), ("late", "Timing"), ("remote", "Distant"),
+        ("line", "Formation"),
+    ) if key in flags), "No flag")
+    return dict(audit, flags=flags, status=status)
+
+
+class FilmRequests:
+    """Only known, verified local replays can be rendered. Publish the primary last."""
+
+    def __init__(self, root):
+        self.root = root / "live-duels"
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.jobs = {}
+
+    def request(self, row):
+        key = row["key"]
+        if not row.get("checked") or not row.get("controllers"):
+            raise ValueError("Unknown live replay")
+        with self.lock:
+            if self.jobs.get(key) == "pending":
+                return
+            if list(self.jobs.values()).count("pending") >= 5:
+                raise ValueError("Render queue is full")
+            self.jobs[key] = "pending"
+            self.pool.submit(self.render, row)
+
+    def render(self, row):
+        status = "failed"
+        try:
+            if shutil.disk_usage(self.root).free < 8 * 1024**3:
+                raise OSError("Insufficient space for rendering")
+            for view in [*additional_views(row), row]:
+                render_one(self.root, view)
+                if not full_rate(self.root / "media" / (view["key"] + ".json"), view):
+                    raise ValueError("Incomplete recording")
+            status = "ready"
+        finally:
+            with self.lock:
+                self.jobs[row["key"]] = status
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.jobs)
+
+
 def handler(root):
+    requests = FilmRequests(root)
     index = json.loads((root / "index.json").read_text())
     rows = film_media.library(root, index)
     scenarios = film_feedback.catalog()
@@ -571,6 +645,8 @@ def handler(root):
     folders = [
         root / n
         for n in (
+            "refocused/media",
+            "live-duels/media",
             "featured-drills/media",
             "full-rate",
             "angles",
@@ -582,11 +658,32 @@ def handler(root):
     def asset(name):
         return next((d / name for d in folders if (d / name).is_file()), None)
 
+    audit_path = root / "openings.json"
+    openings = json.loads(audit_path.read_bytes()) if audit_path.exists() else {}
+    labels = {k: film_copy.scenario_label(v) for k, v in scenarios.items()}
+
+    totals = Counter(labels.values())
+    variants = Counter()
+    for key, label in labels.items():
+        if totals[label] > 1:
+            variants[label] += 1
+            labels[key] = f"{label} · Variation {variants[label]}"
+
     def public(row):
+        audit = openings.get(row["key"], {})
+        patch = root / "refocused/media" / (row["key"] + ".json")
+        if patch.is_file():
+            camera = json.loads(patch.read_bytes()).get("camera")
+            if camera:
+                row = dict(row, center=camera)
+                audit = corrected_opening(audit)
         return {
-            k: v
-            for k, v in row.items()
-            if k not in ("replay", "report", "video", "poster")
+            "review": film_copy.describe(row, audit),
+            **{
+                k: v
+                for k, v in row.items()
+                if k not in ("replay", "report", "video", "poster")
+            },
         }
 
     def cameras(clips):
@@ -652,9 +749,7 @@ def handler(root):
                     {
                         "clips": [public(row) for row in rows.values()],
                         "missing": index.get("missing", []),
-                        "scenarios": {
-                            k: v["description"] for k, v in scenarios.items()
-                        },
+                        "scenarios": labels,
                     }
                 )
             if url == "/state":
@@ -662,6 +757,7 @@ def handler(root):
                     {
                         "followup": refresh(),
                         "ready": movies | available(rows),
+                        "renders": requests.snapshot(),
                         "views": available(views),
                         "notes": notes(root),
                     }
@@ -702,7 +798,7 @@ def handler(root):
             ):
                 return self.send_error(403)
             if (
-                self.path not in ("/comment", "/status")
+                self.path not in ("/comment", "/status", "/render")
                 or self.headers.get_content_type() != "application/json"
             ):
                 return self.send_error(400)
@@ -713,6 +809,9 @@ def handler(root):
                 request = json.loads(self.rfile.read(size))
                 if not isinstance(request, dict):
                     raise TypeError("Expected a JSON object")
+                if self.path == "/render":
+                    requests.request(rows[request["clip"]])
+                    return self.send({"queued": True})
                 if self.path == "/status":
                     if request["status"] not in ("withdraw", "reopen"):
                         raise ValueError("Invalid status")
@@ -738,6 +837,7 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--port", type=int, default=8794)
     args = parser.parse_args()
+    os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     if args.action == "index":
         inventory(RUNTIME, args.root)
     elif args.action in ("render", "views"):

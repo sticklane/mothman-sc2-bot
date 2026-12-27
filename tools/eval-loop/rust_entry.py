@@ -1,7 +1,9 @@
 """Use packaged ladder launchers for short replay-derived tactical comparisons."""
 
+import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 import zipfile
@@ -71,12 +73,69 @@ def check_start(row, case, side):
         or not condition["rosters"]
         or row["formation_check"]["displaced"]
         or any(row[f"{p}_start_types"] != forces(case, p) for p in ("p1", "p2"))
-        or not row["p1_ability_accepted"]
+        or not sum(row["p1_ability_accepted"].values())
     ):
         raise ValueError(
             f"invalid opening or inactive launcher for {case['id']} {side}"
         )
     return condition
+
+
+def opponent(pool, race, seed):
+    # Keep the defender constant when replay variants change only the garrison.
+    names = pool["by_race"][race]
+    if (
+        not names
+        or len(set(names)) != len(names)
+        or any(
+            not n or n in ("MicroDummy", "rotate") or Path(n).name != n for n in names
+        )
+    ):
+        raise ValueError(f"invalid live opponent pool for {race}")
+    return min(
+        names, key=lambda n: hashlib.sha256(f"{seed}/{race}/{n}".encode()).digest()
+    )
+
+
+def verify_rival(pair, report, row):
+    package = row.get("rival_sha256")
+    count = row.get("rival_accepted")
+    if (
+        report.get("opponent_mode") != "self"
+        or row.get("opponent_mode") != "self"
+        or row.get("p2_bot") != pair["rival"]
+        or row.get("p2_bot") in ("", None, "MicroDummy")
+        or not isinstance(package, str)
+        or not re.fullmatch("[0-9a-f]{64}", package)
+        or pair.setdefault("rival_sha256", package) != package
+        or type(count) is not int
+        or count < 0
+    ):
+        raise ValueError("missing or mismatched live opponent evidence")
+    if count == 0:
+        pair.setdefault("excluded", []).append(
+            f"{row['challenger']} faced a defender with no accepted orders"
+        )
+
+
+def verify_inputs(replay, row):
+    sha = sha256(replay)
+    capture = row.get("duel_inputs")
+    if not capture or Path(capture).name != capture:
+        raise ValueError("missing drill input capture")
+    source = replay.parent / capture
+    (game,) = json.loads((source / "contacts.json").read_bytes())["games"]
+    frames = source / (sha + "-1")
+    if (
+        game["sha"] != sha
+        or game["start"] != row["start_loop"]
+        or game["name"] != row["id"]
+        or game["side"] != 1
+        or not (frames / f"{game['start']}.pb").is_file()
+        or not json.loads((frames / "sent.json").read_bytes())
+    ):
+        raise ValueError("unmatched drill inputs")
+    return sha
 
 
 def play_side(directory, command, expected):
@@ -119,6 +178,14 @@ def run(out, arena, archives, *, jobs=1):
     # starting either arm. Both use the same read-only bot packages.
     if Counter(case["id"] for case in scenarios) != Counter(CASES.keys()):
         raise ValueError("incomplete replay fixture set")
+    if any(
+        set(archives[profile]) != {"previous", "candidate"}
+        for profile in PROFILES.values()
+    ):
+        raise ValueError("incomplete Rust archive pair")
+    bank = (arena / "live-rivals").resolve()
+    evidence = (bank / "live-rivals.json").read_bytes()
+    qualified = json.loads(evidence)
 
     def play_pair(case):
         name = case["id"]
@@ -134,6 +201,8 @@ def run(out, arena, archives, *, jobs=1):
             "archives": archives[profile],
             "catalog_sha256": sha256(catalog),
             "harness_sha256": harness,
+            "pool_sha256": hashlib.sha256(evidence).hexdigest(),
+            "rival": opponent(qualified, case["enemy_race"], seed),
         }
         for side in archives[profile]:
             directory = out / name / side
@@ -152,7 +221,11 @@ def run(out, arena, archives, *, jobs=1):
                     "--mode",
                     "duel",
                     "--opponent",
-                    "dummy",
+                    "self",
+                    "--rival-arena",
+                    str(bank),
+                    "--rival",
+                    pair["rival"],
                     "--challenger",
                     side,
                     "--suite",
@@ -185,6 +258,7 @@ def run(out, arena, archives, *, jobs=1):
             )
             (row,) = report["scenarios"]
             start = check_start(row, case, side)
+            verify_rival(pair, report, row)
             if row["end_reason"] not in (
                 "ko_eliminated",
                 "ko_unarmed_only",  # A Creep Tumor can outlive the defenders.
@@ -202,7 +276,9 @@ def run(out, arena, archives, *, jobs=1):
                 raise ValueError(f"{name} has unmatched owner observations")
             (replay,) = (directory / "replays").glob("*.SC2Replay")
             pair[side] = {
-                "replay_sha256": sha256(replay),
+                "replay_sha256": verify_inputs(replay, row),
+                "rival_accepted": row["rival_accepted"],
+                "duel_inputs": row["duel_inputs"],
                 **{
                     key: row[key]
                     for key in (
@@ -222,8 +298,9 @@ def run(out, arena, archives, *, jobs=1):
                     )
                 },
             }
-        save(out / name / "pair.json", pair)
-        print("Matched", name, flush=True)
+        excluded = "excluded" in pair
+        save(out / name / ("excluded.json" if excluded else "pair.json"), pair)
+        print("Excluded" if excluded else "Matched", name, pair["rival"], flush=True)
         return pair
 
     with ThreadPoolExecutor(jobs) as pool:

@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from drill_worker import qualify_combat_fronts
+
 RUNNER = Path(__file__).resolve().parents[1] / "sc2-tactics-arena.py"
 BASE = "Mothman"
 
@@ -141,8 +143,20 @@ def run(args, fixture, bot):
         return play(args, fixture, bot, root, directory, status)
 
 
+def record_qualification(report, case, result, receipt):
+    [row] = result["scenarios"]
+    if row.get("scoring_mode") == "non-combat" or not row.get("rival_sha256"):
+        return
+    [plan] = load(case)["scenarios"]
+    qualify_combat_fronts(result, {row["id"]: plan}, RUNNER, report, case, receipt)
+    if "decision_training" in row:
+        write(report, result)
+
+
 def play(args, fixture, bot, root, directory, status):
     started = time.time()
+    report = directory / "arena.json"
+    case = root / "case.json"
     cmd = [
         sys.executable,
         "-B",
@@ -156,7 +170,9 @@ def play(args, fixture, bot, root, directory, status):
         "--mode",
         "duel",
         "--opponent",
-        "dummy",
+        "self",
+        "--rival",
+        "rotate",
         "--suite",
         "all",
         "--race",
@@ -168,16 +184,19 @@ def play(args, fixture, bot, root, directory, status):
         "--workers",
         "1",
         "--scenarios",
-        str(root / "case.json"),
+        str(case),
         "--scenario-ids",
         fixture["id"],
         "--out",
-        str(directory / "arena.json"),
+        str(report),
         "--save-replays-dir",
         str(directory / "replays"),
         "--map",
         fixture["map"],
     ]
+    bank = args.arena / "live-rivals"
+    if (bank / "live-rivals.json").is_file():
+        cmd.extend(["--rival-arena", str(bank.resolve())])
     if bot != BASE:
         cmd += ["--challenger", bot]
         if (root / "starts.json").is_file():
@@ -186,19 +205,21 @@ def play(args, fixture, bot, root, directory, status):
     with (directory / "runner.log").open("w") as log:
         proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=False)
     result["exit"] = proc.returncode
+    result["finished"] = time.time()
     if not proc.returncode:
-        rows = load(directory / "arena.json")["scenarios"]
+        document = load(report)
+        rows = document["scenarios"]
         result["state"] = "missing"
         if len(rows) == 1 and rows[0]["id"] == fixture["id"]:
             row = rows[0]
             if row.get("challenger", BASE) != bot:
                 raise ValueError("Unexpected controller")
+            record_qualification(report, case, document, result)
             result.update(
                 state="played", reason=row.get("end_reason"), winner=row.get("winner")
             )
             if bot == BASE and row.get("p1_start_xy"):
                 write(root / "starts.json", {fixture["id"]: row["p1_start_xy"]})
-    result["finished"] = time.time()
     write(status, result)
     print(json.dumps(result), flush=True)
     return result
