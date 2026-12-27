@@ -113,7 +113,8 @@ fn clear_route(
     })
 }
 
-fn has_hazard(world: &World, unit: &Unit) -> bool {
+/// Nearby effects and moving threats that rule out a discretionary movement.
+pub fn has_hazard(world: &World, unit: &Unit) -> bool {
     world.effects.iter().any(|effect| {
         let Some(radius) = effect.ground_hazard_radius() else {
             return false;

@@ -306,6 +306,37 @@ whether the first shooter stops at the mouth. Compare its movement and
 weapon cooldown, follower crossings and total damage to the target. A
 single unit crossing does not establish that an army can pass.
 
+### Check which ally is blocking an attack
+
+Use the Ley Lines PvT formation when an attacker has a path but stays
+behind its allies. Run from the repository root with a new output path.
+
+```sh
+arena="$HOME/sc2-local-arena"
+run="$arena/eval-loop/runtime/checks/contact-$(date +%Y%m%d-%H%M%S)"
+PYTHONPATH="$arena/pylibs" python3 -B tools/eval-loop/passage_contact.py \
+  --sc2 "$arena/sc2-host" --out "$run"
+```
+
+The scripted SC2 drill holds the attack point fixed. Compare a clear
+route to five stationary allies. Leave them in place, advance the ally
+beside the attacker or advance the one directly ahead. Repeat those
+three tests with a Pylon added beside the formation. The Pylon is a
+test obstruction. The original incident involved moving allies.
+
+Read `summary.json` alongside the seven replays. Progress at 56 and
+192 loops is measured along the original attack direction from the
+initial position. Arrival requires the attacker to come within one tile
+of the goal. An arrival at loop zero means it was already there when
+the intervention started. The drill checks that each layout started
+from matching positions.
+
+Then compare two frozen bots on the original start. Verify the enemy
+opening, first changed order and positions. Track both the blocked unit
+and the shooter, including cooldown resets, nearby threats, actual
+losses and time to finish. A scripted crossing alone cannot show that
+moving the shooter during combat was worth the cost.
+
 ## Rehearse opening choices from pro replays
 
 Run from the repository root with an existing replay archive and decision index.

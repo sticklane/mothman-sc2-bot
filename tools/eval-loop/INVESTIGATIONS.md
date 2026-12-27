@@ -77,6 +77,20 @@ decisions. Historical Racket experiments are outside the active queue.
    second wave too. The expansion response on the other Terran start
    still cost army value against deployed.
 
+   **Dec 26, passage through allied units.** See `passage-2217/report.md`
+   and the [formation drill](WALL-DRILLS.md#check-which-ally-is-blocking-an-attack).
+   Keep the short step by the reloading shooter directly ahead of a
+   stalled attacker when firing on an unarmed building. In the Ley Lines
+   Random rush PvT pair the three Stalkers had 77 upward cooldown changes
+   against 53 in the control over the next 36 seconds. The win came
+   185 seconds sooner than the parent and 50 seconds later than deployed.
+   A second PvT start improved trade but reached the time limit. Only
+   one of the 24 six-minute pairs changed. All placement, timing and
+   door grades held. Leave the live rush profiles unchanged. Close
+   the broader melee retargeting alternatives that cost the expansion
+   control its win. The pro tracker samples cannot establish a stall
+   this short. Use the tagged SC2 observations for motion.
+
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent
    external sides fall inside the upload windows through the roster check.
