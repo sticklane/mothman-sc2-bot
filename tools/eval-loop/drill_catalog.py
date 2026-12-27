@@ -20,6 +20,7 @@ SOURCES = (
     "parallel-transfer.json",
     "withdrawal.json",
     "eval-loop/baneling_screen.json",
+    "eval-loop/expansion_contacts.json",
     "eval-loop/melee_defense.json",
     "eval-loop/production_fights.json",
     "eval-loop/regroup_fights.json",

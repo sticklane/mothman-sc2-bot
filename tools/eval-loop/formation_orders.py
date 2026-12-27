@@ -20,10 +20,8 @@ from replay_commands import COMMAND, expand_commands, record_player
 GROUND = ARMY - AIRBORNE
 
 
-def extract(job):
-    sha, sides, data, path = job
-    with gzip.open(path) as f:
-        tracker, events = json.load(f)
+def command_rows(tracker, events, build):
+    """Preserve selection, order category, queue flag and command target snapshot."""
     players = {}
     for e in tracker:
         if e["_event"].endswith("SPlayerSetupEvent"):
@@ -50,12 +48,22 @@ def extract(job):
                 (pt["x"] / 4096, pt["y"] / 4096) if pt else None,
             )
         )
+    decoded = decode(tracker, events, build)
+    if decoded is None:
+        raise ValueError("unsupported command build or player slots")
     orders = []
-    for cmd, (tick, side, queued, pos) in zip(
-        decode(tracker, events, data["build"]), raw, strict=True
-    ):
-        assert cmd[:2] == (tick, side)
+    for cmd, (tick, side, queued, pos) in zip(decoded, raw, strict=True):
+        if cmd[:2] != (tick, side):
+            raise ValueError("command streams disagree on loop or player")
         orders.append((*cmd, queued, pos))
+    return orders
+
+
+def extract(job):
+    sha, sides, data, path = job
+    with gzip.open(path) as f:
+        tracker, events = json.load(f)
+    orders = command_rows(tracker, events, data["build"])
     return {
         "sha": sha,
         "sides": sides,

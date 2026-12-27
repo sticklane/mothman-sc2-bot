@@ -1209,6 +1209,13 @@ def challenger_mount(arena, name, race, second=False):
     return mounts
 
 
+def duel_lobby_names(first, second):
+    """Keep SC2 participant names distinct from colliding package labels."""
+    if first.casefold() == second.casefold():
+        return f"{first}-P1", f"{second}-P2"
+    return first, second
+
+
 def challenger_command(config, directory, proxy, opponent, second=False):
     import shutil
     name, kind, entry = json.loads(config)
@@ -4181,6 +4188,21 @@ def defending_units(units, state, want_workers, mineral_defense):
         and (u.unit_type in COMBAT_IDS or (
             want_workers and u.unit_type in WORKER_IDS
             and (state.get("dual") or u.tag in tracked or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
+        ))
+    ]
+
+
+def attacking_units(units, state, want_workers, worker_rush, *, owner_view):
+    """Select P2's force by owner, using visibility for either observation."""
+    cx, cy = state["arena_cx"], state["arena_cy"]
+    return [
+        u for u in units
+        if u.display_type == 1 and u.owner == 2
+        and (owner_view or u.alliance == 4)
+        and u.tag not in state["orig_th_tags"]
+        and (u.unit_type in COMBAT_IDS or (
+            want_workers and u.unit_type in WORKER_IDS
+            and (worker_rush or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
         ))
     ]
 
@@ -8058,6 +8080,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             raise ValueError("Cannot substitute a scripted opponent for a live rival")
                         p2_label = bname2 = json.loads(rival)[0]
                         bot_dir2 = Path(tempfile.mkdtemp(prefix="rival_"))
+
+                    lobby_p1, lobby_p2 = duel_lobby_names(
+                        bname1, bname2 if rival else f"{bname2}-P2" if opp_mode == "self" else "MicroDummy",
+                    )
                     playable1 = bot_dir1 / "squad-playable"
                     playable2 = bot_dir2 / "squad-playable" if bot_dir2 else None
 
@@ -8509,20 +8535,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 {UNIT_IDS[u] for u, _, _, _ in (scen_hk.p1_units + scen_hk.p2_units)} & WORKER_IDS
                             )
                             p2_wr_hk = is_p2_worker_rush_spec(scen_hk)
-                            cx_hk, cy_hk = dstate["arena_cx"], dstate["arena_cy"]
-                            dstate["p2_own_units"] = [
-                                u for u in obs.raw_data.units
-                                if u.display_type == 1 and u.alliance == 1
-                                and u.tag not in dstate["orig_th_tags"]
-                                and (
-                                    u.unit_type in COMBAT_IDS
-                                    or (
-                                        want_w_hk
-                                        and u.unit_type in WORKER_IDS
-                                        and (p2_wr_hk or math.hypot(u.pos.x - cx_hk, u.pos.y - cy_hk) < 35.0)
-                                    )
-                                )
-                            ]
+                            dstate["p2_own_units"] = attacking_units(
+                                obs.raw_data.units, dstate, want_w_hk, p2_wr_hk, owner_view=True,
+                            )
                             if scen_hk.use_p2_main_base and not dstate["p1_start_cnt"]:
                                 expected = sum(n for name, n, *_ in scen_hk.p2_units if UNIT_IDS[name] in WORKER_IDS)
                                 dstate["p2_line"] = mining_line_start(obs, dstate["p2_orig_th_pos"], expected)
@@ -8534,7 +8549,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             if rival and scen_hk.p1_natural_units:
                                 dstate["p2_visible_dual_targets"] = {
                                     u.tag: u for u in obs.raw_data.units
-                                    if u.display_type == 1 and u.alliance == 4
+                                    if u.display_type == 1 and u.owner == 1 and not u.is_blip
                                 }
                             setup = dstate.get("combat_setup")
                             if setup and not setup.playable.is_set():
@@ -8621,7 +8636,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                     async def p2_aggressive_micro_loop() -> None:
                         await dstate["p1_joined"].wait()
-                        await rpc(sc2_ws2, make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), "MicroDummy"))
+                        await rpc(sc2_ws2, make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), lobby_p2))
                         step_n = max(1, args.step_size)
                         while not dstate["done"].is_set():
                             obs_r = await rpc(sc2_ws2, sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation()))
@@ -9211,7 +9226,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 if req.HasField("join_game"):
                                     await dstate["p1_joined"].wait()
-                                    join = make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), bname2 if rival else f"{bname2}-P2")
+                                    join = make_mp_join(RACE_ENUM.get(enemy_race, common_pb2.Terran), lobby_p2)
                                     if rival:
                                         join.join_game.options.MergeFrom(req.join_game.options)
                                         join.join_game.options.raw = True
@@ -9700,6 +9715,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         if opp_mode == "self":
                             if rival:
                                 rec["rival_accepted"] = dstate.get("rival_accepted", 0)
+                                rec["lobby_player_names"] = [lobby_p1, lobby_p2]
                             rec["p2_attack_unit_cmds"] = dstate["p2_attack_cmds"]
                             rec["p2_move_unit_cmds"] = dstate["p2_move_cmds"]
                             rec["p2_spell_unit_cmds"] = dstate["p2_spell_cmds"]
@@ -9838,7 +9854,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
 
                                 if req.HasField("join_game"):
                                     dstate["p1_joined"].set()
-                                    join = make_mp_join(RACE_ENUM.get(our_race, common_pb2.Protoss), bname1)
+                                    join = make_mp_join(RACE_ENUM.get(our_race, common_pb2.Protoss), lobby_p1)
                                     if challenger:
                                         join.join_game.options.MergeFrom(req.join_game.options)
                                         join.join_game.options.raw = True
@@ -11295,19 +11311,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if p2_obs_fresh:
                                             p2u = list(dstate["p2_own_units"])
                                         else:
-                                            p2u = [
-                                                u for u in obs.raw_data.units
-                                                if u.display_type == 1 and u.alliance == 4
-                                                and u.tag not in dstate["orig_th_tags"]
-                                                and (
-                                                    u.unit_type in COMBAT_IDS
-                                                    or (
-                                                        want_workers
-                                                        and u.unit_type in WORKER_IDS
-                                                        and (p2_wr_f or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
-                                                    )
-                                                )
-                                            ]
+                                            p2u = attacking_units(
+                                                obs.raw_data.units, dstate, want_workers, p2_wr_f,
+                                                owner_view=False,
+                                            )
                                         p2_sample_loop = int(dstate["p2_own_units_loop"]) if p2_obs_fresh else None
                                         exp_p1 = sum(cnt for _, cnt, _, _ in scen.p1_units + scen.p1_natural_units) + sum(
                                             1 + sum(cc for _, cc in lt["cargo"]) for lt in scen.p1_loaded_transports

@@ -2,7 +2,17 @@ import copy
 import unittest
 from unittest.mock import patch
 
-from expansion_pressure import REQUIRED_SETTINGS, STRATEGY, compare
+from expansion_pressure import (
+    REQUIRED_SETTINGS,
+    STRATEGY,
+    WAVE_END,
+    WAVE_START,
+    compare,
+    native_compare,
+    native_front,
+    native_scenario,
+    native_wave_evidence,
+)
 
 
 def report():
@@ -162,6 +172,89 @@ class ExpansionPressureTest(unittest.TestCase):
         treatment["strategy"].pop(1)
         with self.assertRaisesRegex(ValueError, "missing shared strategy"):
             compare(control, treatment)
+
+
+class NativePressureTest(unittest.TestCase):
+    def test_split_uses_two_targets_and_controls_share_the_start(self):
+        split = native_scenario("split", "Terran")
+        initial = [w for w in split["front"] if w["ally"]]
+        self.assertEqual(len(initial), 2)
+        for branch in ("quiet", "main", "natural", "held-out"):
+            self.assertEqual(
+                [w for w in native_scenario(branch, "Terran")["front"] if w["ally"]],
+                initial,
+            )
+        one, two = split["natural"], split["advance_points"][0]
+        orders = [
+            [WAVE_START + 4, tag, one if tag <= 4 else two] for tag in range(1, 9)
+        ]
+        self.assertEqual(
+            len(native_wave_evidence(split, {"advance_targets": orders})), 2
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            native_wave_evidence(split, {"advance_targets": [*orders[:-1], orders[0]]})
+        with self.assertRaisesRegex(ValueError, "misdirected"):
+            native_wave_evidence(
+                split, {"advance_targets": [*orders[:-1], [WAVE_START + 4, 8, one]]}
+            )
+        self.assertFalse(native_wave_evidence(native_scenario("quiet", "Terran"), {}))
+
+    def test_only_local_return_orders_and_visible_attackers_count(self):
+        units = [[1, False, 18, 0, 0, 100, 0, None]]
+        units.extend([tag, False, 45, 1, 0, 45, 0, 1] for tag in range(2, 7))
+        samples = [
+            {"tick": tick, "units": units, "commands": []}
+            for tick in range(0, WAVE_END + 1, 4)
+        ]
+        foe = [19, True, 105, 6, 0, 35, 0, None]
+        frame = samples[WAVE_START // 4 + 1]
+        frame.update(units=[*units, foe], enemy_cells=[[19, 1]])
+        frame = samples[WAVE_START // 4 + 2]
+        frame.update(units=[*units, foe], enemy_cells=[[19, 2]])
+        samples[-1]["units"] = units[:-1]
+        result = native_front(samples, {"kills": []}, 1, (0, 0), (25, 0), "Terran")
+        self.assertEqual(result["first_visible_threat"], WAVE_START + 8)
+        self.assertEqual(result["pre_wave_workers_targeting_hall"], 5)
+        self.assertEqual(result["checkpoints"][-1]["workers_targeting_local_hall"], 4)
+        self.assertEqual(result["checkpoints"][-1]["original_workers_alive"], 4)
+
+    def test_comparison_rejects_branch_leak_and_preserves_paired_deltas(self):
+        quiet = {
+            "branch": "quiet",
+            "shared_prefix": ["same"],
+            "opening": {"roster_at_wave": {45: 12}},
+            "economy": {"collected_minerals": 20},
+            "fronts": {
+                "main": {
+                    "checkpoints": [
+                        {
+                            "tick": 20,
+                            "original_workers_alive": 12,
+                            "workers_targeting_local_hall": 8,
+                            "live_local_halls": 1,
+                        }
+                    ]
+                }
+            },
+        }
+        split = copy.deepcopy(quiet)
+        split.update(
+            branch="split", economy={"collected_minerals": 6}, shared_prefix=["changed"]
+        )
+        split["opening"] = {"roster_at_wave": {45: 13}}
+        with self.assertRaisesRegex(ValueError, "pre-wave roster"):
+            native_compare([quiet, split])
+        split["opening"] = quiet["opening"]
+        split["fronts"]["main"]["checkpoints"][0]["original_workers_alive"] = 7
+        _, result = native_compare([quiet, split])
+        self.assertEqual(result["economy_vs_quiet"], {"collected_minerals": -14})
+        self.assertEqual(result["first_observation_difference_from_reference"], 0)
+        self.assertEqual(
+            result["fronts"]["main"]["checkpoints_vs_quiet"][0][
+                "original_workers_alive"
+            ],
+            -5,
+        )
 
 
 if __name__ == "__main__":

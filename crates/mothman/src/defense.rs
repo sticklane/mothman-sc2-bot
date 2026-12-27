@@ -13,6 +13,8 @@ pub use mineral_support::MineralSupport;
 pub use recall::recall_miners;
 #[cfg(feature = "formation")]
 mod formation;
+#[cfg(feature = "pro-micro")]
+mod pro_micro;
 mod skirmish;
 mod spacing;
 mod splash;
@@ -153,6 +155,8 @@ pub fn plan_frame(
 /// Per-game tactical history shared by the scheduler and drill adapter.
 #[derive(Default)]
 pub struct Memory {
+    #[cfg(feature = "pro-micro")]
+    pub(crate) micro: pro_micro::History,
     pub(crate) blink: blink::Casts,
     contacts: contact::Motion,
     #[cfg(feature = "formation")]
@@ -162,6 +166,8 @@ pub struct Memory {
 impl Memory {
     pub fn observe(&mut self, world: &World, track_contacts: bool) {
         self.blink.expire(world.tick);
+        #[cfg(feature = "pro-micro")]
+        self.micro.expire(world.tick);
         #[cfg(feature = "formation")]
         self.movement.observe(world);
         if track_contacts {
@@ -195,6 +201,10 @@ pub(crate) fn plan_orders(
     // A stateless observation cannot establish Blink availability.
     #[cfg(feature = "formation")]
     let formation = memory.filter(|_| directive == Directive::Hold);
+    // Opt in before specialized directives are lowered to Hold. Their
+    // target and spacing decisions must remain authoritative.
+    #[cfg(feature = "pro-micro")]
+    let routine = memory.filter(|_| matches!(directive, Directive::Hold | Directive::Assault));
     let rescue = memory
         .filter(|_| directive == Directive::Hold)
         .map(|m| &m.blink);
@@ -384,6 +394,13 @@ pub(crate) fn plan_orders(
                 line.push((unit, order));
                 continue;
             }
+            #[cfg(feature = "pro-micro")]
+            let order = order.or_else(|| {
+                routine
+                    .filter(|_| !queued.is_some_and(|q| q.contains(&tag)))?
+                    .micro
+                    .step_between_shots(frame, data, map, unit, &hazards)
+            });
             proposals.extend(order);
         }
     }
@@ -570,6 +587,53 @@ pub(crate) fn plan_orders(
         // target even when another member needs a new order.
         if skip_duplicates {
             tags.retain(|&tag| !already_attacking(world, &[tag], enemy.tag));
+        }
+        #[cfg(feature = "pro-micro")]
+        if let Some(history) = routine
+            && !siege
+            && !contact_threat(world, enemy)
+            && !enemy.flying
+            && hazards.is_empty()
+            && !shared_blasts.contains(&enemy.tag)
+            && data.units.get(&enemy.kind).is_some_and(|k| !k.structure)
+            && map.pathable(enemy.x.floor(), enemy.y.floor())
+            && split_fire::lethal_prefix(data, enemy, &ready).is_none()
+        {
+            let mut automatic = Vec::new();
+            tags.retain(|tag| {
+                let actor = &world.allies[tag];
+                if actor.orders.len() > 1
+                    || queued.is_some_and(|q| q.contains(tag))
+                    || actor
+                        .orders
+                        .first()
+                        .is_some_and(|o| !matches!(o.ability, ATTACK | 3674) || o.target != 0)
+                    // Automatic acquisition can only help when the shooter
+                    // actually has a choice among reachable targets.
+                    || !enemies.iter().any(|other| {
+                        other.tag != enemy.tag && targetable(other)
+                            && in_reach(actor, &data.units[&actor.kind], other)
+                    })
+                    || !history.micro.attack_move(frame, actor)
+                {
+                    return true;
+                }
+                if actor.orders.is_empty() {
+                    automatic.push(*tag);
+                }
+                false
+            });
+            if !automatic.is_empty() {
+                proposals.push(Proposal {
+                    tags: automatic,
+                    order: Order {
+                        ability: ATTACK,
+                        target: 0,
+                        point: Some((enemy.x, enemy.y)),
+                    },
+                    intent: Intent::ReadyShot,
+                });
+            }
         }
         // Local drill only. Let idle guards acquire their own targets on
         // the way to contact. Leave ongoing orders and shared hazards alone.

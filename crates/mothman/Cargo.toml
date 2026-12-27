@@ -8,6 +8,9 @@ publish = false
 # Paired SC2 trials only while overlapping-fire outcomes are unresolved.
 screened-assault = []
 formation = []
+# Per-race imitation trial. No change to the ladder build.
+pro-micro = []
+drill-feedback = ["pro-micro"]
 
 [dependencies]
 prost = "0.14"

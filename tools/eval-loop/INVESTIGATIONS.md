@@ -20,16 +20,26 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Do the ladder plans unlock the abilities we practice?**
-Across 556 pre-release ladder replays no Rust Terran completed Stim, no
-Protoss completed Blink and no Zerg fielded a Ravager. Start with the
-explicit Stim setting in the ladder launch path. Trace the planned purchase,
-its first displaced order and the effect on a subsequent defense. Compare
-like armies under pressure and in a quiet opening. Keep the same APM limits.
-See [battle comparisons](BATTLE-HISTOGRAMS.md) for matchup coverage and
-the expansion defense cases missing from live practice.
+**Dec 27. Can learned point attacks safely replace a direct shot?**
+[Pro micro practice](PRO-MICRO.md) trained three race heads and used 38 drill
+preferences. Keep the current ladder controller. The latest learner passed
+37/40 versus 38/40 in control, with 141 versus 149 worker losses. Zerg
+passed all 12 but lost ten extra workers. All 27 scripted cases passed on
+every version. Start with live TvZ, where the learner lost 3, 13 and 8
+workers versus 1, 11 and 6. Use a fresh training origin with two attacking
+fronts. Match the release state including facing before attributing a loss
+to a changed order. Compare both mining lines and the first shot after
+reloading. See `unlock-1514/report.md` and `compare/decisions.csv`.
 
 ## Earlier decisions
+
+**Dec 27. Separate access to abilities from tactical execution.**
+The 556-game sample largely predates the current ability paths. In the
+quiet native Protoss mirror Blink completed at loop 13,300 of 13,440.
+Terran could finish Stim in five of six private gas-reservation trials
+while keeping early Tank production. No build-order change was promoted.
+Use `upgrade_practice.py` to separate spending, completion and use.
+See [battle comparisons](BATTLE-HISTOGRAMS.md) and `unlock-1514/compare/bridge.json`.
 
 **Dec 27. Preserve a path to mining through a worker rush.** Shipped
 7de1b61b3378 on all eight Rust accounts. In paired side attacks clears rose

@@ -1,0 +1,121 @@
+"""Check common outcome, setup and receipt cohorts for three-arm summaries."""
+
+from collections import Counter
+from unittest import TestCase
+
+from micro_outcomes import ARMS, summarize
+
+
+def run(name, race="Protoss", weighted=None, setup="same", mineral=100, workers=3):
+    return {
+        "row": {"race": race, "workers_lost": workers},
+        "outcome": {
+            "map": "Arena.SC2Map",
+            "replay_sha256": name,
+            "result": "econ_pass",
+            "minerals_gathered": mineral,
+            "credited_losses": {
+                "friendly": {
+                    "known_value": 200,
+                    "worker_losses": 2,
+                    "losses": {"Probe": 2},
+                },
+                "foe": {"known_value": 350, "worker_losses": 1, "losses": {"SCV": 1}},
+            },
+            "replacement_cost_advantage": 150,
+            "lines": {
+                "main": {
+                    "mining_uptime_pct": 75,
+                    "workers_lost": 1,
+                    "hall": [{"state": "grounded"}],
+                },
+                "natural": {
+                    "mining_uptime_pct": 50,
+                    "workers_lost": 2,
+                    "hall": [{"state": "destroyed"}],
+                },
+            },
+        },
+        "receipts": Counter(weighted) if weighted is not None else None,
+        "setup": setup,
+    }
+
+
+class OutcomesTest(TestCase):
+    def test_shared_valid_outcomes_exclude_missing_invalid_and_inconsistent(self):
+        arms = {name: {("PvT", 1): run(name)} for name in ARMS}
+        arms["baseline"]["PvP", 3] = run("baseline-extra")
+        arms["frozen"]["PvP", 3] = run("frozen-extra")
+        arms["updated"]["ZvZ", 7] = run("only-updated", race="Zerg")
+        for name in ARMS:
+            arms[name]["changed-fixture", 1] = run(name + "-changed")
+        arms["frozen"]["changed-fixture", 1]["row"]["p2_spec"] = "different"
+        invalid = {name: {} for name in ARMS}
+        invalid["updated"]["PvP", 3] = {"error": "missed attack"}
+        data = summarize(arms, invalid, {})
+        self.assertEqual(data["overall"]["common_valid_scenarios"], ["PvT@1"])
+        self.assertEqual(data["by_race"]["Zerg"]["common_valid_scenarios"], [])
+        self.assertEqual(data["missing"]["baseline"], ["ZvZ@7"])
+        self.assertEqual(data["missing"]["updated"], [])
+        self.assertEqual(data["inconsistent_fixtures"], ["changed-fixture@1"])
+        self.assertEqual(data["invalid"]["updated"]["PvP@3"]["error"], "missed attack")
+
+    def test_weighted_commands_use_only_shared_receipt_coverage(self):
+        arms = {
+            name: {
+                ("PvT", 1): run(name, weighted={"target": 0.25, "attack": 0.75}),
+                ("PvT", 2): run(name + "-2", weighted={"target": 8}),
+            }
+            for name in ARMS
+        }
+        arms["updated"]["PvT", 2]["receipts"] = None
+        out = summarize(arms, {name: {} for name in ARMS}, {})["overall"]
+        self.assertEqual(out["common_valid_scenarios"], ["PvT@1", "PvT@2"])
+        self.assertEqual(out["common_receipt_scenarios"], ["PvT@1"])
+        self.assertEqual(
+            out["accepted_command_distribution"]["baseline"]["weighted_commands"], 1
+        )
+        self.assertEqual(
+            out["accepted_command_distribution"]["baseline"]["pct"]["target"], 25
+        )
+
+    def test_exact_match_counts_reject_shared_replays_and_missing_setups(self):
+        arms = {
+            name: {
+                ("PvT", 1): run(name),
+                ("PvT", 2): run(name + "-2"),
+                ("PvT", 3): run(name + "-3"),
+            }
+            for name in ARMS
+        }
+        arms["updated"]["PvT", 2]["outcome"]["replay_sha256"] = "baseline-2"
+        arms["frozen"]["PvT", 3]["setup"] = None
+        pairs = summarize(arms, {name: {} for name in ARMS}, {})["overall"][
+            "matched_recorded_setups"
+        ]
+        self.assertEqual(
+            pairs,
+            {
+                "baseline_vs_frozen": 2,
+                "baseline_vs_updated": 2,
+                "frozen_vs_updated": 2,
+                "all_three": 1,
+            },
+        )
+
+    def test_trade_does_not_charge_credited_worker_losses_twice(self):
+        arms = {name: {("PvT", 1): run(name)} for name in ARMS}
+        baseline = summarize(arms, {name: {} for name in ARMS}, {})["overall"][
+            "outcomes"
+        ]["baseline"]
+        self.assertEqual(baseline["totals"]["worker_losses"], 3)
+        self.assertEqual(
+            baseline["totals"]["credited_trade_after_all_friendly_worker_costs"], 100
+        )
+        self.assertEqual(
+            baseline["totals"]["credited_trade_excluding_both_worker_costs"], 200
+        )
+        self.assertEqual(baseline["lines"]["main"]["mean_mining_uptime_pct"], 75)
+        self.assertEqual(
+            baseline["lines"]["natural"]["hall_outcomes"], {"destroyed": 1}
+        )

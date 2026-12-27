@@ -372,6 +372,13 @@ impl Runtime {
                     self.tactical
                         .blink
                         .accepted(primary.ability, primary.tick, &tags);
+                    #[cfg(feature = "pro-micro")]
+                    self.tactical.micro.accepted(
+                        primary.tick,
+                        primary.ability,
+                        primary.target,
+                        &tags,
+                    );
                     self.recall.accepted(primary);
                     for tag in tags {
                         self.queued.remove(&tag);
