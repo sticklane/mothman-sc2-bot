@@ -1,7 +1,18 @@
+import hashlib
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from layout_drills import first_pair, layout_cohort, opening_pairs, timing_table
-from layout_review import activity, attach, cards, opening_timing, placement
+from layout_drills import (
+    first_pair,
+    layout_cohort,
+    opening_pairs,
+    practice_layouts,
+    timing_table,
+)
+from layout_review import OPEN, activity, attach, cards, opening_timing, placement
 
 
 def scene():
@@ -37,6 +48,87 @@ def scene():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_first_producer_can_defend_a_later_expansion(self):
+        def sample(sha, split="train", *, done=60, x=25):
+            game = scene()
+            game["buildings"].append([40, 1, "CommandCenter", x, 10, done, None, 10])
+            return dict(placement(game, 1), sha=sha, side=1, split=split)
+
+        us = sample("us", "ladder", x=42)
+        missing = sample("missing", "ladder", done=None)
+        unknown = sample("unknown")
+        us["against"] = unknown["against"] = "Unknown"
+        attach(
+            [
+                us,
+                missing,
+                unknown,
+                sample("late", done=OPEN + 1),
+                sample("proxy", x=160),
+                sample("peer"),
+                sample("peer"),
+            ]
+        )
+        self.assertIsNone(missing["second_hall"])
+        self.assertFalse(us["second_hall"]["nearer"])
+        peers = us["second_hall"]["peers"]
+        self.assertEqual({p["key"][0] for p in peers}, {"unknown", "peer"})
+        self.assertEqual(len(peers), 2)
+        self.assertTrue(all(p["nearer"] and not p["same"] for p in peers))
+
+    def test_random_practice_checks_both_arms_and_only_opening_training_evidence(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("layout_drills.decode", return_value=scene()),
+        ):
+            root = Path(tmp)
+            directory = root / "Mothman-X"
+            directory.mkdir()
+            pair = {"profile": directory.name, "race": "Terran", "opponent": "Zerg"}
+            for arm, key in (("previous", "before"), ("candidate", "after")):
+                sha = hashlib.sha256(arm.encode()).hexdigest()
+                (directory / f"{arm}.SC2Replay").write_bytes(arm.encode())
+                (directory / f"{arm}.json").write_text(
+                    json.dumps({"player_id": 1, "replay_sha256": sha})
+                )
+                pair[key] = {"replay": sha}
+            training = placement(scene(), 1)
+            training["depots"][0]["switches"].append([OPEN + 1, True])
+            reference = root / "layouts.json"
+            reference.write_text(
+                json.dumps(
+                    {
+                        "games": [
+                            dict(
+                                training,
+                                sha=str(i),
+                                side=1,
+                                split="train" if i < 3 else "validation",
+                            )
+                            for i in range(4)
+                        ]
+                    }
+                )
+            )
+            report = practice_layouts(root, [pair], reference)
+            self.assertEqual(
+                [g["arm"] for g in report["games"]], ["previous", "candidate"]
+            )
+            self.assertEqual(
+                {p["sha"] for p in report["opening_peers"]}, {"0", "1", "2"}
+            )
+            for g in report["games"]:
+                self.assertEqual(g["matchup"], "TvZ")
+                self.assertEqual(g["wall_opening"]["depot"]["status"], "same_openings")
+                self.assertNotIn("wall", g)
+                for pro in report["opening_peers"]:
+                    self.assertEqual(pro["activity"], g["activity"])
+            with self.assertRaisesRegex(ValueError, "Unexpected matchup"):
+                practice_layouts(root, [dict(pair, race="Zerg")], reference)
+            (directory / "candidate.SC2Replay").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Changed practice replay"):
+                practice_layouts(root, [pair], reference)
+
     def test_live_timing_separates_exact_benchmarks_from_spatial_peers(self):
         def replay(sha, *, split="train", side=1, delay=0):
             game = scene()
@@ -221,6 +313,22 @@ class LayoutTests(unittest.TestCase):
         game["positions"].append([6, 2, "Zergling", 13, 12])
         self.assertEqual(activity(placement(game, 1))[-1], 1)
 
+    def test_gap_sample_counts_once_when_bounded_on_both_axes(self):
+        game = scene()
+        game["buildings"] = [
+            [1, 1, "Pylon", x, y, 2, None, i]
+            for i, (x, y) in enumerate(((11, 10), (14, 11), (13, 9), (12, 12)))
+        ]
+        game["positions"] = [
+            [6, 2, "Zergling", 12, 14],
+            [6, 1, "Zealot", 12, 10],
+            [6, 2, "Zergling", 13, 14],
+        ]
+        observed = placement(game, 1)["guards"]
+        self.assertEqual(
+            [row for row in observed if row[1] == (12, 10)], [[6, (12, 10), "Zealot"]]
+        )
+
     def test_comparison_never_crosses_race_split_or_replay(self):
         g = placement(scene(), 1)
 
@@ -258,4 +366,95 @@ class LayoutTests(unittest.TestCase):
         self.assertNotIn("pro", trial["locations"][1])
         info = cards({"games": games, "requested": 1, "errors": []})
         self.assertEqual(info["games"][0]["sites"][0][-1], 3)
-        self.assertEqual(info["games"][0]["them"], activity(g))
+        self.assertEqual(
+            info["games"][0]["wall"]["metrics"]["depot"]["pro"], activity(g)
+        )
+        extra["locations"][0]["base"] = (21.5, 20.5)
+        attach(games)
+        self.assertEqual(len(trial["locations"][0]["peers"]), 2)
+        self.assertNotIn("pro", trial["locations"][0])
+
+    def test_wall_comparison_matches_exposure_and_separates_openings(self):
+        def replay(sha, **data):
+            return dict(placement(scene(), 1), sha=sha, side=1, split="train") | data
+
+        trial = replay(
+            "local",
+            split="ladder",
+            name="Mothman-T",
+            id=1,
+            key="1-1",
+            outcome="WIN",
+            time="2026",
+            enemy="Somebody",
+            guards=[[8, (7, 9), None]],
+        )
+        absent = replay("absent", contacts=[])
+        # The sampled wall can reach past high-ranked games with no observations.
+        unsampled = [replay(f"empty-{i}", contacts=[], guards=[]) for i in range(9)]
+        a, b = replay("near-a"), replay("near-b")
+        same_replay = replay("near-b", side=2)
+        wider = replay("wider", against="Hatch first")
+        wrong_matchup = replay(
+            "different-matchup", matchup="TvP", guards=trial["guards"]
+        )
+        held_out = replay("held-out", split="validation", guards=trial["guards"])
+        sampled = replay(
+            "one-gap",
+            guards=trial["guards"],
+            end=OPEN + 30,
+            contacts=[[OPEN + 1, (17, 11), False]],
+        )
+        games = [
+            trial,
+            absent,
+            *unsampled,
+            a,
+            b,
+            same_replay,
+            wider,
+            wrong_matchup,
+            held_out,
+            sampled,
+        ]
+        attach(games)
+        self.assertEqual(trial["wall"]["depot"]["status"], "same_openings")
+        self.assertEqual(
+            trial["wall"]["contact"],
+            {
+                "status": "same_openings",
+                "peers": [["near-a", 1], ["near-b", 1], ["one-gap", 1]],
+            },
+        )
+        self.assertEqual(
+            trial["wall_opening"]["contact"],
+            {
+                "status": "wider",
+                "peers": [["near-a", 1], ["near-b", 1], ["wider", 1]],
+            },
+        )
+        self.assertEqual(
+            trial["wall"]["gap"], {"status": "sparse", "peers": [["one-gap", 1]]}
+        )
+        sampled["contacts"] = []
+        attach(games)
+        self.assertEqual(
+            trial["wall"]["contact"],
+            {
+                "status": "wider",
+                "peers": [["near-a", 1], ["near-b", 1], ["wider", 1]],
+            },
+        )
+        info = cards({"games": games, "requested": 1, "errors": []})["games"][0]
+        self.assertEqual(info["wall"]["metrics"]["contact"]["pro"][3:5], [2, 1])
+        self.assertEqual(info["wall"]["metrics"]["gap"]["pro"], [])
+
+        trial.update(split="practice", guards=[], against="Unknown")
+        attach(games, subject="practice")
+        self.assertEqual(trial["wall"]["gap"], {"status": "no_sample", "peers": []})
+        self.assertEqual(trial["wall"]["depot"]["status"], "wider")
+        self.assertEqual(trial["timing_status"], "matched_mixed")
+
+    def test_early_door_activity_caps_all_observations(self):
+        game = placement(scene(), 1)
+        self.assertEqual(activity(game, until=6), [1, 1, 0, 1, 1, 0, 0])

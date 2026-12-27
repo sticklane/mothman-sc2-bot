@@ -23,11 +23,21 @@ the filters for individual accounts, wins, losses, openings, maps and
 later starts. A game link opens the surrounding replay interval.
 
 Each site uses up to eight distinct training games with the same matchup,
-building type, occurrence, game phase and half of the map. Both openings,
+building type, occurrence, game phase, half of the map and nearest hall
+role (main or another base). Both openings,
 map, patch and season determine order of preference. At least three games
 are needed to score a site. Check the opening and map counts before
 generalizing. A building by the future natural can be far from the only
 standing hall. A chain of touching buildings can still leave a bypass.
+
+To check whether the first Barracks, Gateway or Pool was placed toward
+the next base, compare its distance from the main with its distance from
+the first new town hall. Include that hall only if it started on our
+half and finished by six minutes. Use the original foundation even if
+the Command Center later lifted. This retrospective comparison uses
+the same spatial peers and reports the subset matching both opening
+labels separately. Each local side gets equal weight. Pro games may
+be reused, so read the distinct replay count alongside the percentages.
 
 First production timing is grouped by account and played matchup. For
 Terran and Protoss compare the time from first Depot or Pylon completion
@@ -46,12 +56,25 @@ uses up to eight replays. Positive start differences mean our building
 started later. When the report gives a reason for missing coverage,
 check the individual placement view before drawing a timing conclusion.
 
-The wall table pools full games. A Depot transition is an observed type
-change. The same Depot can switch many times. Guard and contact rates use
-simultaneous tracker samples. Missing positions hide some guards. Only
-the engine drills can confirm an order and a crossing by the same unit.
+The wall table defaults to six minutes. Select the whole game to include
+later contact. Each metric needs an observation in the selected window
+on our side and in three distinct pro replays of that matchup. Opening
+labels must be known on both sides to count as a match. Wider comparisons
+are marked. A Depot transition is an observed type change. The same
+Depot can switch many times. Guard and contact rates use simultaneous
+tracker samples. Missing positions hide some guards. The engine drills
+can confirm an order and a crossing by the same unit.
 See `layouts.json` for site coordinates, peer identities, samples and
 coverage errors. Cache entries are replaced when the extractor changes.
+
+Scheduled Rust opening batches write their own `layouts.json` next to
+`comparison.json`. Check each profile's previous and candidate replays
+by the race drawn, including Random. The report checks both replay
+hashes and uses only the professional training split for comparisons.
+`opening_peers` stores the observations behind the wall rates. An
+unavailable reference index leaves a diagnostic error in this file.
+The gameplay results remain usable. The combat-only batch has no build
+order to compare.
 
 ## Compare quiet openings
 
@@ -102,6 +125,29 @@ combat units leaving after release. A surviving blocker or a successful
 game result alone does not prove a deliberate denial. Record the army's
 objective before diagnosing a jam. Rush accounts can be waiting for a
 different wave size or unit type than the fixture provides.
+
+### Check passage through a raised Depot
+
+The combat unblock case can finish with a threat still in range. Use
+`depot-passage` to test release on a clear south ramp. Its snapshot
+must contain `terran-raised-ramp-egress`. Both Depots start raised.
+The score in `passage.json` requires a successful Lower order, a lowered
+observation on the same Depot tag and at least six of the twelve original
+Marines observed approaching, crossing both halves and leaving the footprint
+while it stays open. Read the count even on a pass.
+
+```sh
+PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/wall_engine.py --repo "$snapshot" \
+  --arena "$roster" --maps "$arena/maps" --case depot-passage --bot Mothman-TR \
+  --seed 789 --out "$run/raised-egress"
+PYTHONPATH="$arena/pylibs" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/wall_passage_drill.py --sc2 "$arena/sc2-host" \
+  --race Terran --unblock --out "$run/held-vs-released"
+```
+
+The scripted pair gives one Marine the same approach and destination
+in both runs. Only the tested Depot opens in the release arm.
 
 ## Isolate the geometry in SC2
 

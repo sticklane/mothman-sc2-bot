@@ -21,6 +21,71 @@ def reference_sides(row):
     ]
 
 
+def practice_side(path, sha, matchup):
+    """Use the observed side and race, even for mirrors and Random profiles."""
+    row = json.loads(path.read_bytes())
+    replay = path.with_suffix(".SC2Replay")
+    side = row["player_id"]
+    if (
+        side not in (1, 2)
+        or row["replay_sha256"] != sha
+        or not hash_matches(replay, sha)
+    ):
+        raise ValueError(f"Changed practice replay or invalid player at {path}")
+    layout = placement(decode(replay), side)
+    if layout["matchup"] != matchup:
+        raise ValueError(f"Unexpected matchup in {path}")
+    return dict(
+        layout,
+        sha=sha,
+        side=side,
+        split="practice",
+        arm=path.stem,
+        profile=path.parent.name,
+    )
+
+
+def practice_layouts(out, pairs, reference):
+    """Keep diagnostics separate from the signed-off gameplay comparison."""
+    games = []
+    for pair in pairs:
+        matchup = pair["race"][0] + "v" + pair["opponent"][0]
+        directory = out / pair["profile"]
+        for arm, receipt in (("previous", "before"), ("candidate", "after")):
+            games.append(
+                practice_side(
+                    directory / f"{arm}.json", pair[receipt]["replay"], matchup
+                )
+            )
+    matchups = {g["matchup"] for g in games}
+    training = [
+        g
+        for g in json.loads(reference.read_bytes())["games"]
+        if g["split"] == "train" and g["matchup"] in matchups
+    ]
+    if not training:
+        raise ValueError("No professional training sides for these matchups")
+    if {g["sha"] for g in games} & {p["sha"] for p in training}:
+        raise ValueError("Practice replay in training data")
+    attach(training + games, subject="practice")
+    # Keep the denominators and reference identities used for every rate.
+    used = {
+        tuple(key)
+        for g in games
+        for sample in g["wall_opening"].values()
+        for key in sample["peers"]
+    }
+    peers = [
+        {"sha": p["sha"], "side": p["side"], "activity": activity(p, until=OPEN)}
+        for p in training
+        if (p["sha"], p["side"]) in used
+    ]
+    for g in games:
+        g["activity"] = activity(g, until=OPEN)
+        del g["wall"]  # Full pro replays would overstate exposure in short drills.
+    return {"games": games, "opening_peers": peers, "until": OPEN}
+
+
 def layout_cohort(records, quiet, split):
     # A pro can demonstrate a useful wall without playing our production
     # sequence. Keep the original replay split and relax only that prefix.

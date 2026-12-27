@@ -2,6 +2,8 @@
 
 The Acropolis layouts use the wall fixtures' observed structure centers.
 Scripted commands isolate physical passage from combat and bot decision scores.
+For the packaged terran-raised-ramp-egress fixture, save the replay and inputs
+with the arena so --packaged-result can verify the Depot and Marine tags.
 """
 
 import argparse
@@ -26,6 +28,12 @@ TERRAN = {
     "goal": (136.7, 52.25),
     "axis": 0,
     "footprint": 1.0,
+}
+TERRAN_UNBLOCK = {
+    **TERRAN,
+    "marcher": (48, 136.75, 44.75),
+    "release_depot": TERRAN["gap"],
+    "approach": (131.75, 50.4),
 }
 PROTOSS = {
     "buildings": [
@@ -109,6 +117,105 @@ def crossing(frames, initial, gap, goal, axis, footprint=None):
     return {"crossed_gap": through, "cleared_wall_line": past, "reached_goal": reached}
 
 
+def depot_passage(frames, gap):
+    """Require a west approach, observed positions across the Depot, and an east exit."""
+    approached = False
+    entered = crossed = None
+    for tick, (x, y) in frames:
+        dx, dy = x - gap[0], y - gap[1]
+        if dx <= -1.0:
+            approached = True
+            entered = crossed = None
+        elif approached and abs(dy) < 1.0:
+            if dx <= 0.0 and entered is None:
+                entered = tick
+            elif entered is not None and 0.0 < dx < 1.0 and crossed is None:
+                crossed = tick
+        if crossed is not None and dx >= 1.5:
+            return {"entered": entered, "crossed": crossed, "exited": tick}
+        if crossed is None and abs(dy) >= 1.0:
+            entered = None
+    return None
+
+
+def packaged_unblock(result):
+    from s2clientprotocol import sc2api_pb2 as sc
+
+    (row,) = json.loads(result.read_bytes())["scenarios"]
+    if row["id"] != "terran-raised-ramp-egress" or row["p1_start_xy"] != [142.5, 33.5]:
+        raise ValueError("expected the south Acropolis raised Depot fixture")
+    (capture,) = (result.parent / "replays" / row["duel_inputs"]).glob("*-1")
+    start, end = row["start_loop"], row["end_loop"]
+    frames = {}
+    for path in capture.glob("[0-9]*.pb"):
+        tick = int(path.stem)
+        if start <= tick <= end:
+            obs = sc.Response.FromString(path.read_bytes()).observation.observation
+            frames[tick] = {
+                u.tag: (u.unit_type, point(u))
+                for u in obs.raw_data.units
+                if u.alliance == 1
+                and u.health > 0
+                and not u.is_hallucination
+                and u.unit_type in {19, 47, 48}
+            }
+    if sorted(frames) != list(range(start, end + 1, 4)):
+        raise ValueError("missing one or more player-one observations")
+    gap = TERRAN_UNBLOCK["gap"]
+    raised = {xy for kind, xy in frames[start].values() if kind == 19}
+    if raised != {xy[1:] for xy in TERRAN_UNBLOCK["buildings"] if xy[0] == 47}:
+        raise ValueError("both fixture Depots must be raised at the start")
+    marines = [tag for tag, (kind, _) in frames[start].items() if kind == 48]
+    if len(marines) != 12:
+        raise ValueError("expected all twelve initial Marine tags")
+    (depot,) = (tag for tag, unit in frames[start].items() if unit == (19, gap))
+    issued = next(
+        (
+            t
+            for t, ability, code, tags, _, _ in row["p1_command_log"]
+            if ability == LOWER
+            and code == 1
+            and depot in tags
+            and frames.get(t, {}).get(depot) == (19, gap)
+        ),
+        None,
+    )
+    released = next(
+        (
+            t
+            for t in sorted(frames)
+            if issued is not None and t > issued and frames[t].get(depot) == (47, gap)
+        ),
+        None,
+    )
+    crossings = {}
+    if released is not None:
+        open_frames = []
+        for tick in range(released, end + 1, 4):
+            if frames[tick].get(depot) != (47, gap):
+                break
+            open_frames.append(frames[tick])
+        for tag in marines:
+            trace = [
+                (released + 4 * i, frame[tag][1])
+                for i, frame in enumerate(open_frames)
+                if tag in frame
+            ]
+            transit = depot_passage(trace, gap)
+            if transit:
+                crossings[tag] = transit
+    return {
+        "depot": depot,
+        "gap": gap,
+        "accepted_lower": issued,
+        "observed_lowered": released,
+        "initial_marines": marines,
+        "marine_crossings": crossings,
+        "target_crossings": 6,
+        "passed": len(crossings) >= 6,
+    }
+
+
 def run(rpc, args, case, release, restart):
     from s2clientprotocol import query_pb2
     from s2clientprotocol import sc2api_pb2 as sc
@@ -122,7 +229,7 @@ def run(rpc, args, case, release, restart):
         return [actor.tag, ability, tile, receipt]
 
     start(rpc, args, restart)
-    (own_hall,) = own(observe(rpc, 4).observation, 18 if case is TERRAN else 59)
+    (own_hall,) = own(observe(rpc, 4).observation, 18 if args.race == "Terran" else 59)
     pieces = [*case["buildings"], case["marcher"]]
     if case["guard"]:
         pieces.append(case["guard"])
@@ -138,6 +245,11 @@ def run(rpc, args, case, release, restart):
         route.end_pos.x, route.end_pos.y = target
     lengths = [p.distance for p in rpc(query=query).query.pathing]
     depot_tags = {u.tag for u in wall if u.unit_type == 47}
+    release_tags = {
+        u.tag
+        for u in wall
+        if u.tag in depot_tags and case.get("release_depot", point(u)) == point(u)
+    }
     guard = match_unit(staged, case["guard"][0], case["gap"]) if case["guard"] else None
     receipts = (
         [must(u, RAISE) for u in wall if u.tag in depot_tags]
@@ -148,10 +260,11 @@ def run(rpc, args, case, release, restart):
     closed = {u.tag: u.unit_type for u in ready.raw_data.units if u.tag in depot_tags}
     if depot_tags and set(closed.values()) != {19}:
         raise RuntimeError(f"wall never raised: {closed}")
-    receipts.append(must(marcher, MOVE, case["goal"]))
+    receipts.append(must(marcher, MOVE, case.get("approach", case["goal"])))
     frames = []
     errors = []
     gate = None
+    opened_at = None
     initial_clock = ready.game_loop
     for elapsed in range(4, 257, 4):
         response = observe(rpc, 4)
@@ -168,7 +281,7 @@ def run(rpc, args, case, release, restart):
             if release:
                 if depot_tags:
                     receipts.extend(
-                        must(u, LOWER) for u in own(obs, 19) if u.tag in depot_tags
+                        must(u, LOWER) for u in own(obs, 19) if u.tag in release_tags
                     )
                 else:
                     receipts.append(must(guard, MOVE, case["release"]))
@@ -187,7 +300,17 @@ def run(rpc, args, case, release, restart):
                     None,
                 ),
             }
-        if elapsed == 96:
+        if "release_depot" in case and elapsed == 68:
+            expected = 47 if release else 19
+            if {u.tag for u in own(obs, expected)} & depot_tags != (
+                release_tags if release else depot_tags
+            ):
+                raise RuntimeError("unexpected Depot state after release")
+            if release:
+                opened_at = elapsed
+        elif elapsed == 96:
+            if "approach" in case and math.dist(point(actor), case["approach"]) > 0.6:
+                raise RuntimeError("the Marine did not reach the common ramp approach")
             receipts.append(must(actor, MOVE, case["goal"]))
     replay = rpc(save_replay=sc.RequestSaveReplay()).save_replay.data
     if not replay:
@@ -205,6 +328,7 @@ def run(rpc, args, case, release, restart):
         "gap": case["gap"],
         "goal": case["goal"],
         "before_release": gate,
+        "released_at": opened_at,
         "after_types": [
             [u.tag, u.unit_type] for u in obs.raw_data.units if u.tag in depot_tags
         ],
@@ -227,20 +351,38 @@ def run(rpc, args, case, release, restart):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sc2", type=Path, required=True)
+    parser.add_argument("--sc2", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--race", choices=("Terran", "Protoss"), required=True)
+    parser.add_argument("--race", choices=("Terran", "Protoss"))
+    parser.add_argument(
+        "--packaged-result", type=Path, help="Score a captured raised-ramp drill"
+    )
+    parser.add_argument(
+        "--unblock", action="store_true", help="Start the Marine behind the ramp"
+    )
     parser.add_argument(
         "--north",
         action="store_true",
         help="Test the north Protoss door with a blocked and a clear approach",
     )
     args = parser.parse_args()
+    if args.packaged_result:
+        evidence = packaged_unblock(args.packaged_result)
+        args.out.mkdir(parents=True)
+        (args.out / "result.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        print(json.dumps(evidence))
+        return 0 if evidence["passed"] else 1
+    if args.sc2 is None or args.race is None:
+        parser.error("scripted trials require --sc2 and --race")
+    if args.unblock and args.race != "Terran":
+        parser.error("--unblock requires --race Terran")
     if args.north and args.race != "Protoss":
         parser.error("--north requires --race Protoss")
     args.map, args.seed = "AcropolisAIE.SC2Map", 789
     args.out.mkdir(parents=True)
     case = TERRAN if args.race == "Terran" else PROTOSS
+    if args.unblock:
+        case = TERRAN_UNBLOCK
     if args.north:
         case = north(107.0)
     results = {}
@@ -294,6 +436,25 @@ def main():
             and not tight["errors"]
             and tight["passage"]["crossed_gap"] is None
             and tight["passage"]["reached_goal"] is None,
+        )
+    if args.unblock:
+        for arm in (closed, opened):
+            transit = depot_passage(
+                [
+                    (tick, xy)
+                    for tick, xy in arm["frames"]
+                    if tick >= (arm["released_at"] or 0)
+                ],
+                case["gap"],
+            )
+            arm["depot_passage"] = transit
+            arm["passage"]["crossed_gap"] = transit["crossed"] if transit else None
+            arm["passage"]["cleared_wall_line"] = transit["exited"] if transit else None
+        checks.update(
+            closed_denies_gap=closed["depot_passage"] is None
+            and closed["passage"]["reached_goal"] is None,
+            opened_clears_gap=opened["depot_passage"] is not None
+            and opened["passage"]["reached_goal"] is not None,
         )
     (args.out / "result.json").write_text(
         json.dumps(

@@ -43,9 +43,22 @@ class WallEngineTest(unittest.TestCase):
     def test_inventory_preserves_scope_and_fixture_ids(self):
         cases = inventory(CATALOG)
         self.assertEqual(cases["depot-cycle"]["race"], "Terran")
+        self.assertEqual(cases["depot-passage"]["id"], "terran-raised-ramp-egress")
         self.assertEqual(cases["expansion-block"]["map"], "PersephoneAIE_v4.SC2Map")
         self.assertEqual(cases["simcity-egress"]["runner"], "production_exit_drill.py")
         self.assertNotIn("id", cases["wall-placement"])
+
+    def test_old_snapshot_can_still_run_its_original_drills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / "arena-scenarios.json"
+            data = json.loads(CATALOG.read_bytes())
+            data["scenarios"] = [
+                s for s in data["scenarios"] if s["id"] != "terran-raised-ramp-egress"
+            ]
+            catalog.write_text(json.dumps(data))
+            cases = inventory(catalog)
+            self.assertIn("depot-cycle", cases)
+            self.assertNotIn("depot-passage", cases)
 
     def test_command_uses_one_exact_case_and_capture(self):
         case = inventory(CATALOG)["depot-cycle"]

@@ -12,6 +12,7 @@ CATALOG = HARNESS.with_name("arena-scenarios.json")
 SCENES = {
     "depot-cycle": "sc2-nc-11-terran-depot-wall-raise-and-lower-march",
     "depot-unblock": "sc2-ab-t13-supply-depot-lower-march-out",
+    "depot-passage": "terran-raised-ramp-egress",
     "protoss-door": "sc2-nc-12-protoss-natural-wall-door-hold-and-open",
     "incomplete-wall": "sc2-pvz-m02-speedling-flood-incomplete-wall-hold",
     "expansion-block": "sc2-nc-04-probe-deny-enemy-natural-expand",
@@ -42,6 +43,8 @@ def inventory(catalog):
     }
     result = {}
     for name, identifier in SCENES.items():
+        if identifier not in scenarios:  # An older immutable snapshot.
+            continue
         case = scenarios[identifier]
         result[name] = {
             "id": identifier,
@@ -144,6 +147,10 @@ def main(argv=None):
         return
     if not all((args.repo, args.arena, args.maps, args.bot, args.out)):
         parser.error("--case requires --repo, --arena, --maps, --bot and --out")
+    if args.case not in cases:
+        parser.error(f"{SCENES[args.case]} is missing from {catalog}")
+    if args.case == "depot-passage" and args.expected_spawn is None:
+        args.expected_spawn = [142.5, 33.5]
     case = cases[args.case]
     out = args.out.resolve()
     out.mkdir(parents=True)
@@ -175,6 +182,16 @@ def main(argv=None):
         and run.get("p1_start_xy") != args.expected_spawn
     ):
         raise ValueError(f"unmatched spawn in {out / 'arena.json'}")
+    if args.case == "depot-passage":
+        from wall_passage_drill import packaged_unblock
+
+        score = packaged_unblock(out / "arena.json")
+        (out / "passage.json").write_text(json.dumps(score, indent=2) + "\n")
+        if not score["passed"]:
+            raise ValueError(
+                f"Insufficient confirmed crossings in {out / 'passage.json'}"
+            )
+        run["verified_crossings"] = len(score["marine_crossings"])
     print(json.dumps(run, indent=2))
 
 

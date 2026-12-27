@@ -24,6 +24,25 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, forward production and safe passage.** See
+   `convert-1921/report.md` and the [wall cases](WALL-DRILLS.md).
+   A guard releasing toward the nearest Nexus could face a building
+   across the ramp and never leave. Following the planned passage
+   recovered two wins over source in six standard Protoss starts.
+   The four wins tie the live control, with worse estimated trades.
+   Keep this fix in source. Leave the live standard package in place.
+   Earlier second production, earlier tech and holding the last train
+   slot all lost ground on at least one control. Do not combine them.
+
+   Next compare building a safe wall at the expansion with defending the
+   main ramp in PvZ and TvZ. In the recent external sample our first
+   producer was always nearer the main. With both opening labels matched,
+   the pro cohorts placed it nearer the second hall in 100% of six PvZ
+   comparisons and about 86% of eleven TvZ comparisons. These are
+   averages of per-game peer fractions. Use the same starts with and
+   without early pressure. Confirm a sealed path, a controlled release
+   and builder travel cost before judging the choice by the first fight.
+
    **Dec 26, counterattacks and staffing.** See `wave-1844/report.md`
    and the [reinforcement drill](SITUATION-TRAINING.md#replay-a-rush-with-a-moving-defender).
    A ranged unit shooting an unarmed building can now step into range to

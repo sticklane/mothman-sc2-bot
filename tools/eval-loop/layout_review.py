@@ -57,6 +57,8 @@ TIMING_BUILDINGS = {
     "P": ("Pylon", "Gateway"),
     "Z": ("Hatchery", "SpawningPool"),
 }
+WALL_EXPOSURE = {"depot": 0, "contact": 3, "gap": 5}
+WALL_WINDOWS = {"wall": None, "wall_opening": OPEN}
 
 
 def decode(path):
@@ -218,8 +220,8 @@ def passage(game, side, placed):
             continue
         # Count a gap at most once per frame even if multiple foes are near.
         ours = {p: k for s, k, p in frame if s == side and k in GUARDS}
-        for gap in lanes(occupied, 1):
-            point = next(iter(gap))
+        points = {next(iter(gap)) for gap in lanes(occupied, 1)}
+        for point in sorted(points):
             if any(dist(p, point) <= 10 for p in foes):
                 guards.append([t, point, ours.get(point)])
     return {"guards": guards, "contacts": contacts}
@@ -419,15 +421,46 @@ def match_timing(game, pools, distinct):
     return opening, "matched" if len(same) >= 3 else "matched_mixed"
 
 
+def same_openings(game, other):
+    return all(
+        game[k] not in (None, "", "Unknown") and game[k] == other[k]
+        for k in ("opening", "against")
+    )
+
+
+def nearer_second_hall(game, site):
+    """Retrospective site context. A second hall may finish after the producer."""
+    for hall in game["locations"]:
+        if (
+            BASE.get(hall["kind"]) == game["matchup"][0]
+            and hall["n"] == 1
+            and not hall["forward_proxy"]
+            and hall["completed"] is not None
+            and hall["completed"] <= OPEN
+            and tuple(hall["point"]) != tuple(game["home"])
+        ):
+            return dist(site["point"], hall["point"]) < dist(
+                site["point"], game["home"]
+            )
+    return None
+
+
 def attach(sides, *, reference="train", subject="ladder"):
-    # Side-level matches are for passage summaries. Each building gets
-    # its own peers, since a different book can reach the same local task.
+    # Each building and passage metric gets its own context and peers.
     pools = defaultdict(list)
+    reference_sites = {}
     timing_pools = defaultdict(list)
+    observed = {key: {} for key in WALL_WINDOWS}
+    compare_timing_and_walls = subject in {"ladder", "practice"}
     for g in sides:
         if g["split"] == reference and (g["year"] or 0) >= 2024:
             pools[g["matchup"]].append(g)
-            if subject == "ladder":
+            reference_sites[g["sha"], g["side"]] = [
+                (placement_key(g, b), b) for b in g["locations"]
+            ]
+            if compare_timing_and_walls:
+                for key, until in WALL_WINDOWS.items():
+                    observed[key][g["sha"], g["side"]] = activity(g, until=until)
                 opening = opening_timing(g)
                 key = timing_key(g, opening)
                 if key is not None:
@@ -462,40 +495,67 @@ def attach(sides, *, reference="train", subject="ladder"):
             return [p["sha"], p["side"]]
 
         g["peers"] = [ref(p) for p in peers(pool)]
-        if subject == "ladder":
+        g["second_hall"] = None
+        if compare_timing_and_walls:
+            for key, until in WALL_WINDOWS.items():
+                g[key] = match_wall(g, pool, peers, observed[key], until=until)
             g["timing"], g["timing_status"] = match_timing(g, timing_pools, peers)
         available = defaultdict(list)
         for p in pool:
-            for b in p["locations"]:
-                available[b["kind"], b["n"]].append((p, b))
+            for key, b in reference_sites[p["sha"], p["side"]]:
+                available[key].append((p, b))
         for b in g["locations"]:
-            # Require the same type, ordinal and deployment context. Keep
-            # sparse cohorts explicit instead of substituting another race.
-            candidates = available[b["kind"], b["n"]]
             selected = []
             seen = set()
-            for p, site in candidates:
-                if p["sha"] in seen or (b["tick"] <= OPEN) != (site["tick"] <= OPEN):
-                    continue
-                # A site at the future natural can be far from the only
-                # existing hall. Separate proxies by which start is closer.
-                if b["forward_proxy"] != site["forward_proxy"]:
+            for p, site in available[placement_key(g, b)]:
+                if p["sha"] in seen:
                     continue
                 selected.append((p, site))
                 seen.add(p["sha"])
                 if len(selected) == 8:
                     break
             b["peers"] = [ref(p) for p, _ in selected]
-            if len(selected) >= 3:
-                b["same_openings"] = sum(
-                    rank(p)[:2] == (False, False) for p, _ in selected
-                )
-                b["same_map"] = sum(not rank(p)[2] for p, _ in selected)
-                b["same_build"] = sum(not rank(p)[3] for p, _ in selected)
-                b["pro"] = {
-                    k: round(sum(site[k] for _, site in selected) / len(selected), 2)
-                    for k in ("distance", "forward", "lateral", "faces", "chain")
+            if (
+                b["kind"] == TIMING_BUILDINGS[g["matchup"][0]][1]
+                and b["n"] == 1
+                and b["tick"] <= OPEN
+                and (ours := nearer_second_hall(g, b)) is not None
+            ):
+                # Use the same distinct spatial peers as the site table. Never
+                # turn a missing second hall into a main-side observation.
+                g["second_hall"] = {
+                    "nearer": ours,
+                    "peers": [
+                        {
+                            "key": ref(p),
+                            "nearer": closer,
+                            "same": same_openings(g, p),
+                        }
+                        for p, site in selected
+                        if (closer := nearer_second_hall(p, site)) is not None
+                    ],
                 }
+            if len(selected) < 3:
+                for key in ("same_openings", "same_map", "same_build", "pro"):
+                    b.pop(key, None)
+                continue
+            b["same_openings"] = sum(same_openings(g, p) for p, _ in selected)
+            b["same_map"] = sum(not rank(p)[2] for p, _ in selected)
+            b["same_build"] = sum(not rank(p)[3] for p, _ in selected)
+            b["pro"] = {
+                k: round(sum(site[k] for _, site in selected) / len(selected), 2)
+                for k in ("distance", "forward", "lateral", "faces", "chain")
+            }
+
+
+def placement_key(game, site):
+    return (
+        site["kind"],
+        site["n"],
+        site["tick"] <= OPEN,
+        site["forward_proxy"],
+        tuple(site["base"]) == tuple(game["home"]),
+    )
 
 
 def review(runtime, root, metadata, folder, jobs):
@@ -512,28 +572,68 @@ def review(runtime, root, metadata, folder, jobs):
     return {"games": sides, "errors": errors, "requested": len(metadata)}
 
 
-def activity(g):
-    switches = [down for depot in g["depots"] for _, down in depot["switches"]]
+def activity(g, *, until=None):
+    depots = g["depots"]
+    contacts = g["contacts"]
+    guards = g["guards"]
+    if until is not None:
+        depots = [d for d in depots if d["done"] <= until]
+        contacts = [c for c in contacts if c[0] <= until]
+        guards = [c for c in guards if c[0] <= until]
+    switches = [
+        down
+        for depot in depots
+        for t, down in depot["switches"]
+        if until is None or t <= until
+    ]
     # Keep raw numerators and exposure denominators. Zero exposure is
     # different from zero guards or zero toggles.
     return [
-        len(g["depots"]),
+        len(depots),
         sum(switches),
         len(switches) - sum(switches),
-        len(g["contacts"]),
-        sum(not c[2] for c in g["contacts"]),
-        len(g["guards"]),
-        sum(bool(c[2]) for c in g["guards"]),
+        len(contacts),
+        sum(not c[2] for c in contacts),
+        len(guards),
+        sum(bool(c[2]) for c in guards),
     ]
+
+
+def match_wall(game, ranked, distinct, observed, *, until):
+    own = activity(game, until=until)
+    result = {}
+    exact = [p for p in ranked if same_openings(game, p)]
+    for metric, exposure in WALL_EXPOSURE.items():
+        if not own[exposure]:
+            result[metric] = {"status": "no_sample", "peers": []}
+            continue
+        same = list(
+            distinct(p for p in exact if observed[p["sha"], p["side"]][exposure])
+        )
+        if len(same) >= 3:
+            selected, status = same, "same_openings"
+        else:
+            selected = list(
+                distinct(p for p in ranked if observed[p["sha"], p["side"]][exposure])
+            )
+            status = "wider" if len(selected) >= 3 else "sparse"
+        result[metric] = {
+            "status": status,
+            "peers": [[p["sha"], p["side"]] for p in selected],
+        }
+    return result
 
 
 def cards(report):
     by_side = {(g["sha"], g["side"]): g for g in report["games"]}
+    observed = {
+        window: {key: activity(g, until=until) for key, g in by_side.items()}
+        for window, until in WALL_WINDOWS.items()
+    }
     games = []
     for g in report["games"]:
         if g["split"] != "ladder":
             continue
-        peers = [by_side[tuple(key)] for key in g["peers"]]
         game = {
             k: g[k]
             for k in (
@@ -549,9 +649,18 @@ def cards(report):
                 "against",
             )
         }
-        game["us"] = activity(g)
-        game["them"] = [sum(c) / len(c) for c in zip(*(activity(p) for p in peers))]
+        for window, observations in observed.items():
+            metrics = {}
+            for metric, wall in g[window].items():
+                status = wall["status"]
+                means = []
+                if status in {"same_openings", "wider"}:
+                    peers = [observations[tuple(key)] for key in wall["peers"]]
+                    means = [sum(c) / len(c) for c in zip(*peers)]
+                metrics[metric] = {"status": status, "pro": means}
+            game[window] = {"us": observations[g["sha"], g["side"]], "metrics": metrics}
         game["timing"] = g.get("timing")
+        game["second_hall"] = g.get("second_hall")
         game["timing_status"] = g.get("timing_status")
         game["sites"] = [
             [

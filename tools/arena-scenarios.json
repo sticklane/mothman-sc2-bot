@@ -14180,6 +14180,29 @@
       "max_loops": 960
     },
     {
+      "id": "terran-raised-ramp-egress",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "terrain": "open",
+      "tier": "regression",
+      "source": "custom",
+      "category": "ability-mastery",
+      "description": "Pass a raised Acropolis main-ramp Depot ahead of distant ground contact.",
+      "map": "AcropolisAIE.SC2Map",
+      "replay_origin": [136, 47],
+      "expected_abilities": [556],
+      "p1_units": [
+        ["supply-depot", 1, 0, 0],
+        ["barracks", 1, -2.5, 0.5],
+        ["supply-depot", 1, -3, 3],
+        ["marine", 12, 0, -3]
+      ],
+      "p2_units": [
+        ["siege-tank-sieged", 1, 1, 21]
+      ],
+      "max_loops": 360
+    },
+    {
       "id": "sc2-ab-z01-infestor-microbial-shroud-vs-carriers-5014",
       "our_race": "Zerg",
       "enemy_race": "Protoss",

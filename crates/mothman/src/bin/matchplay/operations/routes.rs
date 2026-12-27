@@ -514,6 +514,22 @@ impl Routes {
                             )
                         })
                     })
+                    // The nearest Nexus can be across the ramp. If the
+                    // direction to it runs into a wall, follow the planned
+                    // passage back inside, including around a corner.
+                    .chain(
+                        world
+                            .wall
+                            .iter()
+                            .filter(|wall| wall.gap == Some(gap))
+                            .flat_map(|wall| {
+                                wall.passage
+                                    .iter()
+                                    .copied()
+                                    .skip_while(|&p| p != gap)
+                                    .filter(|&p| distance(gap, p) > PASSAGE_CLEARANCE)
+                            }),
+                    )
                     .find(|&point| {
                         pathable(point)
                             && world.allies.values().all(|unit| {
@@ -1440,6 +1456,50 @@ mod tests {
         orders.clear();
         routes.guard_at(&world, &data, gap, home, |_| true, &mut orders);
         assert_eq!(orders[0].ability, HOLD);
+    }
+
+    #[test]
+    fn a_blocked_guard_follows_the_passage_inside_even_when_the_nearest_base_is_outside() {
+        let mut world = World::default();
+        let gap = (10.5, 10.5);
+        let outside = (13.5, 10.5);
+        let inside = (8.5, 10.5);
+        world.wall = Some(mothman::world::Wall {
+            gap: Some(gap),
+            passage: vec![outside, gap, (9.5, 10.5), inside],
+            supply: vec![(10., 12.)],
+            production: vec![],
+        });
+        let mut guard = ground_unit(1, ZEALOT, gap.0, gap.1);
+        guard.orders.push(mothman::world::Order {
+            ability: HOLD_POSITION,
+            ..Default::default()
+        });
+        world.allies.insert(1, guard);
+        world.allies.insert(2, ground_unit(2, 60, 10., 12.));
+        let mut routes = Routes {
+            guard: Some((1, gap)),
+            ..Default::default()
+        };
+        let mut orders = Vec::new();
+        routes.guard_at(
+            &world,
+            &UnitData::default(),
+            Some(gap),
+            (10.5, 20.5),
+            |p| p.1 <= gap.1,
+            &mut orders,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, MOVE);
+        assert_eq!(
+            orders[0].target,
+            Target::Point {
+                x: inside.0,
+                y: inside.1
+            }
+        );
+        assert_eq!(routes.guard_tag(), Some(1));
     }
 
     #[test]

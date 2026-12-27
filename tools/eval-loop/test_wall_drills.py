@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wall_drills import extract, mine, prompt, report, score, tiles
+from wall_passage_drill import depot_passage
 
 
 def game(*rows):
@@ -26,6 +27,22 @@ def cases(g, task):
 
 
 class WallDrillsTest(unittest.TestCase):
+    def test_depot_passage_requires_approach_both_sides_of_gap_and_exit(self):
+        gap = (133.0, 50.0)
+        crossing = [
+            (68, (131.7, 50.4)),
+            (72, (132.4, 50.5)),
+            (80, (133.5, 50.7)),
+            (88, (134.6, 50.8)),
+        ]
+        self.assertEqual(
+            depot_passage(crossing, gap), {"entered": 72, "crossed": 80, "exited": 88}
+        )
+        self.assertIsNone(depot_passage(crossing[1:], gap))
+        self.assertIsNone(depot_passage(crossing[:-1], gap))
+        bypass = crossing[:2] + [(76, (132.8, 51.3)), (80, (133.5, 51.3)), crossing[-1]]
+        self.assertIsNone(depot_passage(bypass, gap))
+
     def test_order_uses_only_earlier_starts_and_separates_outcomes(self):
         pylon = [100, 1, "Pylon", 30, 30, 300, None]
         gateway = [400, 1, "Gateway", 33, 31, 900, None]

@@ -115,7 +115,21 @@ def practice(out, folder, number, expected, jobs):
 
     with ThreadPoolExecutor(jobs) as pool:
         pairs = list(pool.map(pair, profiles))
+    review_layouts(out, pairs)
     save(out / "comparison.json", dict(expected, number=number, pairs=pairs))
+
+
+def review_layouts(out, pairs):
+    from layout_drills import practice_layouts
+
+    reference = ARENA / "replay-review-867078a6/situations/layouts.json"
+    try:
+        report = practice_layouts(out, pairs, reference)
+    except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+        # Never repeat a batch of real games to recover an offline replay index.
+        report = {"error": str(error), "reference": str(reference)}
+        print("Practice layout grading unavailable", error, file=sys.stderr)
+    save(out / "layouts.json", report)
 
 
 def main():

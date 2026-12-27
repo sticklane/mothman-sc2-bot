@@ -430,7 +430,7 @@ pub struct Wall {
     pub supply: Vec<(f32, f32)>,
     pub production: Vec<(f32, f32)>,
     pub gap: Option<(f32, f32)>,
-    /// Walkable tile centers when the door is open.
+    /// Walkable tile centers through the open door, from outside to inside.
     pub passage: Vec<(f32, f32)>,
 }
 

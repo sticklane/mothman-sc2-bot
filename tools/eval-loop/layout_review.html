@@ -32,18 +32,23 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <label>Phase<select id="phase"><option value="early">Through six minutes</option><option value="later">After six minutes</option><option value="">Whole game</option></select></label>
 <p>Each pair shows <strong>our average</strong> and the <span class="peer">matched pro average</span>. Distance uses the nearest standing town hall site in tiles. Forward measures displacement toward the opposing spawn. Contacts count other buildings touching a face. A chain connects three or more buildings and does not establish a sealed route.</p>
 <div id="placement"></div>
+<h2>Was the first production building closer to the second town hall?</h2>
+<p>We compare the first Barracks, Gateway or Pool to the main and the first new town hall completed on our half by six minutes. We use the foundation location even if the hall went up later or lifted. This can reveal forward placement. It cannot prove the building sealed a ramp. Each game gets equal weight and needs three distinct pro replays with both locations.</p>
+<div id="second-hall"></div>
 <h2>First production in matching openings</h2>
 <p>Compare the first Depot completion to Barracks start, Pylon completion to Gateway start, or first expansion Hatchery start to Pool start. A negative interval means production started first. This section uses the account, matchup and other game filters above.</p>
 <p>Each comparison requires the same played matchup and construction order through the two starts. Both buildings must serve the same role and be similarly placed. We require at least three distinct professional replays per benchmark. If fewer than three peers share the known opponent opening, the wider comparison is reported separately. Differences average each side’s gap from its own peers, in game seconds. Positive means later.</p>
 <div id="timing"></div>
 <details><summary>Review individual timing comparisons</summary><p>Both buildings finished by six minutes. Sites must agree on map half and whether the nearest town hall site is the main, fit within five tiles of each other in base-relative coordinates, and differ by at most five tiles in separation. We prefer the same map family. Simultaneous construction starts can leave the order ambiguous. This sequence tracks foundations.</p><div id="timing-games"></div></details>
 <h2>Door use during the game</h2>
-<p>Lower and raise counts are per 100 completed Depots. Closed counts a raised Depot near a sampled ground enemy. Occupied counts a sampled friendly guard in a one-tile building gap near a ground enemy. Counts in parentheses are our sample sizes. Missing samples show as a dash. Sparse tracker positions cannot establish intent, complete vision or a successful crossing.</p>
+<label>Wall phase<select id="wall-phase"><option value="wall_opening">Through six minutes</option><option value="wall">Whole game</option></select></label>
+<p>Depot transitions count each lower or raise. Near enemy means a sampled ground unit near a Depot or one-tile building gap. Gap occupancy counts a sampled friendly guard at that same loop and tile. Tracker samples are sparse and terrain is unavailable. Confirm a seal or crossing in the engine.</p>
+<p>Each comparison requires at least three distinct pro replays with the same played matchup and evidence for that row. The wider column allows different opening labels when the two known labels have fewer than three peers. Each cell shows <strong>our rate</strong> and the <span class="peer">matched pro rate</span>, followed by the number of ladder sides and our observations in the denominator. Sparse sides had observations and fewer than three pro peers.</p>
 <div id="doors"></div>
 <h2>Review individual placements</h2>
 <p>Largest differences in distance first. Follow a match number to review the surrounding 30 seconds. The evidence file includes every start, coordinates, pro replay IDs, individual Depot transitions and guard observations.</p>
 <div id="table"></div>
-<details><summary>How the matches work</summary><p>Race is resolved from starting structures, including Random. The account filter follows the current slots. Standard slots also held older engines before the Rust rollout. Placements require the same matchup, building, occurrence, opening or later phase, and side of the map. The closest eight distinct professional training games are prioritized by both openings, map and patch. Each start needs at least three peers. The table shows how often both broad opening labels matched. Specific build orders can still differ. Passage rates pool observed events from the closest games for each bot side, with repeated references weighted by use. Rates describe our sample, including different game lengths. Validation games stay separate.</p><p id="unknown"></p><a href="layouts.json">Full replay evidence (large JSON)</a></details>
+<details><summary>How the matches work</summary><p>Race is resolved from starting structures, including Random. The account filter follows the current slots. Standard slots also held older engines before the Rust rollout. Placements require the same matchup, building, occurrence, opening or later phase, map half and nearest town hall role. The closest eight distinct professional training games are prioritized by both openings, map and patch. Each start needs at least three peers. The table shows how often both broad opening labels matched. Specific build orders can still differ. Passage rates pool observed events from the eligible games for each ladder side, with repeated references weighted by use. Rates describe our sample, including different game lengths. Validation games stay separate.</p><p id="unknown"></p><a href="layouts.json">Full replay evidence (large JSON)</a></details>
 <script>
 const data=/*DATA*/, games=data.games, $=id=>document.getElementById(id);
 const escapeText=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -51,6 +56,12 @@ const standard=g=>/^Mothman-[ZPTX]$/.test(g.name),rush=g=>/^Mothman-[ZPTX]R$/.te
 const since=games.filter(rush).map(g=>g.time).filter(Boolean).sort()[0];
 const matches=['T','P','Z'].flatMap(r=>['P','T','Z'].map(q=>r+'v'+q));
 const races={T:'Terran',P:'Protoss',Z:'Zerg'};
+const wallMetrics=[
+ ['depot','Lowered / 100 completed Depots',1,0],
+ ['depot','Raised / 100 completed Depots',2,0],
+ ['contact','Raised near enemy %',4,3],
+ ['gap','Gap occupied near enemy %',6,5],
+];
 const timingReasons={
  incomplete_pair:'Incomplete first pair',
  unverified_prefix:'Unverified order',
@@ -111,6 +122,33 @@ function renderTiming(rows){
    pair(t.production/22.4,production/22.4),pair(t.interval/22.4,interval/22.4),
   ]));
 }
+function wallRows(label,group){
+ return wallMetrics.filter(([metric])=>label.startsWith('T')||metric==='gap').map(([metric,title,a,b])=>{
+  const status=g=>g.metrics[metric].status;
+  const compare=cohort=>{
+   const sides=group.filter(g=>status(g)===cohort);
+   if(!sides.length)return '-';
+   const us=i=>sides.reduce((s,g)=>s+g.us[i],0);
+   const pro=i=>sides.reduce((s,g)=>s+g.metrics[metric].pro[i],0);
+   return pair(100*us(a)/us(b),100*pro(a)/pro(b))+' ('+sides.length+' sides, '+us(b)+' obs.)';
+  };
+  return [label,title,group.filter(g=>status(g)!=='no_sample').length+'/'+group.length,
+   compare('same_openings'),compare('wider'),group.filter(g=>status(g)==='sparse').length];
+ });
+}
+function hallRow(label,rows){
+ const observed=rows.map(g=>g.second_hall).filter(Boolean);
+ const matched=observed.filter(h=>h.peers.length>=3);
+ const percent=group=>{
+  if(!group.length)return '-';
+  const ours=group.filter(h=>h.nearer).length;
+  const theirs=group.reduce((s,h)=>s+h.peers.filter(p=>p.nearer).length/h.peers.length,0);
+  const refs=new Set(group.flatMap(h=>h.peers.map(p=>p.key[0])));
+  return pair(100*ours/group.length,100*theirs/group.length)+' ('+group.length+' sides, '+refs.size+' pro games)';
+ };
+ const same=matched.map(h=>({...h,peers:h.peers.filter(p=>p.same)})).filter(h=>h.peers.length>=3);
+ return [label,observed.length+'/'+rows.length,percent(matched),percent(same),observed.length-matched.length];
+}
 function render(){
  const val=id=>$(id).value,acct=val('account'),kind=val('building'),phase=val('phase');
  const rows=games.filter(g=>(!acct||acct===g.name||acct==='active'&&(standard(g)||rush(g))||acct==='standard'&&standard(g)||acct==='rush'&&rush(g))&&
@@ -119,21 +157,21 @@ function render(){
  (!val('against')||g.against===val('against'))&&(!val('level')||g.map===val('level')));
  const test=b=>(kind==='all'||(kind?kind===b[0]:['Gateway','Barracks','SpawningPool'].includes(b[0])))&&
  (!val('ordinal')||b[1]===+val('ordinal'))&&(!phase||(phase==='early')===(b[2]<=8064));
- const sites=rows.flatMap(g=>g.sites.filter(test).map(b=>[g,b])),p=[],d=[];
+ const sites=rows.flatMap(g=>g.sites.filter(test).map(b=>[g,b])),p=[],d=[],h=[];
  $('sample').textContent=rows.length+' sides in view. '+sites.filter(x=>x[1][7]!=null).length+' of '+sites.length+' selected starts have at least three peers.';
  for(const race of ['T','P','Z'])for(const label of [race,...matches.filter(m=>m.startsWith(race))]){
  if(!label.startsWith(val('match'))&&!val('match').startsWith(label))continue;
  const all=sites.filter(([g])=>g.matchup.startsWith(label)),sc=all.filter(([,b])=>b[7]!=null);
  const avg=i=>sc.reduce((s,[,b])=>s+b[i],0)/sc.length;
  p.push([label,sc.length+'/'+all.length,pair(avg(3),avg(7)),pair(avg(4),avg(8)),pair(avg(5),avg(9)),pair(100*avg(6),100*avg(10)),num(100*sc.reduce((s,[,b])=>s+b[11],0)/sc.reduce((s,[,b])=>s+b[13],0))]);
- const group=rows.filter(g=>g.matchup.startsWith(label)&&g.them.length);
- const sum=(key,i)=>group.reduce((s,g)=>s+g[key][i],0);
- const rate=(a,b)=>pair(...['us','them'].map(k=>100*sum(k,a)/sum(k,b)))+' ('+sum('us',b)+')';
- d.push([label,group.length,rate(1,0),rate(2,0),rate(4,3),rate(6,5)]);
+ const group=rows.filter(g=>g.matchup.startsWith(label));
+ h.push(hallRow(label,group));
+ d.push(...wallRows(label,group.map(g=>g[val('wall-phase')])));
  }
  table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'],p);
+ table('second-hall',['Race or matchup','Both sites / games','Closer to second hall %, us / pro','Both opening labels match %, us / pro','Sparse sides'],h);
  renderTiming(rows);
- table('doors',['Race','Sides','Lower / 100','Raise / 100','Closed %','Occupied %'],d);
+ table('doors',['Race or matchup','Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'],d);
  table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same opening labels','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
  '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));
 }
