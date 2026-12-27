@@ -207,6 +207,7 @@ fn is_front_defender(kind: u32) -> bool {
             | 60 // Pylon
             | 62 | 67 | 72 // Production and tech buildings
             | 19 | 21 | 24 | 27 | 28 | 38 // Terran building screens
+            | 134 // Lifted Orbital over impassable terrain
             | 45 | 104 // Worker harassing miners
             | 63 | 84 // Forge and Probe for construction drills
             | 66 // Photon Cannon
@@ -407,7 +408,7 @@ impl Raid {
                             !w.ally
                                 && (matches!(
                                     w.kind,
-                                    32 | 60 | 66 | 1910 | 86 | 98 | 137 | BURROWED_LURKER
+                                    32 | 60 | 66 | 1910 | 86 | 98 | 134 | 137 | BURROWED_LURKER
                                 ) || (production_site(w.kind)
                                     && self.advance_points.is_empty())
                                     || w.tick.saturating_add(4) >= limit)
@@ -1464,6 +1465,11 @@ mod tests {
         assert!(raid.validate(100, "Protoss").is_err());
         raid.advance = true;
         assert!(raid.validate(100, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[0].kind = 134;
+        assert!(raid.validate(100, "Zerg").is_err());
+        raid.advance = false;
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.advance = true;
         raid.front.as_mut().unwrap()[0].kind = ORACLE;
         assert!(raid.validate(100, "Protoss").is_err());
     }

@@ -2103,6 +2103,55 @@ unit type, measured from the post. It may be on a different assignment.
 The next 30 seconds count deaths across the game. A missing return
 does not rule out continued combat, pursuit or a direct target order.
 
+## Does the army keep clearing a map after a building lifts?
+
+Use frozen matchplay binaries and one raider built with support for
+lifted Orbitals. Put the recordings outside the checkout. The baseline
+and candidate play separate games. The shadow also runs the baseline
+on the candidate's observations so the first changed order is visible.
+
+```sh
+for arm in live candidate; do
+  extra=()
+  if [ "$arm" = candidate ]; then extra+=(--shadow "$live"); fi
+  python3 -B tools/eval-loop/cleanup_drill.py "${!arm}" "$raider" "$trial/$arm-cliff" \
+    --arena-dir "$arena" --limit 6048 --jobs 3 "${extra[@]}"
+  for front in spine battery cannon; do
+    python3 -B tools/eval-loop/regroup_drill.py "${!arm}" "$raider" "$trial/$arm-$front" \
+      --front "$front" --arena-dir "$arena" --limit 9856 --jobs 3 "${extra[@]}"
+  done
+done
+```
+
+Use Bash. Add `--review` to read the saved recordings. For a partial
+run, pass the same `--cases` to both arms. A rejected recording needs
+investigation. Keep it and use a fresh directory for any rerun.
+
+The cliff drill adapts game 5239143. A stationary Zerg base and a
+Depot give the army ground targets while an Orbital starts over a
+cliff, above reachable ground, or absent. Check the first sighting,
+orders and actual building deaths separately. The Orbital can move
+after the reveal. The pocket variant places a Marine near a cliff
+instead of the approach. Compare repeated orders and proposals
+omitted for the effective action budget against time to victory.
+
+## Does a returning group get a shot?
+
+The three regroup drills above adapt games 5239762, 5238104 and
+5239440. Timed reinforcements and buildings recreate local problems
+against a passive guest with native targeting. Compare repeated runs
+of the defended position with fewer defenses, delayed or reduced
+reinforcements and an open lane. Even an open lane can have mobile
+defenders. Check the recorded spawn positions and Battery energy use.
+
+`unfired_returns` follows individual fighters through an accepted
+move away, a point attack toward the site and another move away.
+The attack can aim beyond the defended base. An observed weapon
+cooldown increase, a different assignment, a direct attack or a gap
+in observations ends the sequence. Counts are per unit. One group
+command can affect several units. Some turns are useful scouting.
+Compare losses, structures taken and timing before changing policy.
+
 ## When should a Terran rush retry a defended base?
 
 Start with the two positions from AI Arena games 5228954 and 5229580. On Torches, vary the number of Shield Batteries and when the next Stalkers arrive. On Persephone, vary the timing and strength of a Queen and Roach defense. The Terran player runs its normal rush from the start. The passive Zerg guest spawns completed units and structures, including Protoss defenders on Torches. The guest does not reproduce the original opponent's economy, decisions or micro.
@@ -6997,9 +7046,10 @@ python3 -B tools/eval-loop/route_stalls.py "$RUN/control.json" \
     "$RUN/recovery.json" --motion "$MOTION" > "$RUN/paired.json"
 ```
 
-The local flag slows repeated idle attack moves, opens nearby depots when no
-visible ground threat is close, and redirects nearby Factory rallies. The
-ladder launch leaves it off. Keep the combat directive identical on both
+All profiles now slow repeated idle attack moves. To measure that change,
+run the same command with two frozen builds and omit the experimental flag.
+The local flag also lets a stalled route request a nearby Depot opening
+when safe. The ladder launch leaves it off. Keep the combat directive identical on both
 sides. Use --until to shorten comparisons to a common loop divisible by four.
 Match results and whole-game errors refer to each complete game.
 

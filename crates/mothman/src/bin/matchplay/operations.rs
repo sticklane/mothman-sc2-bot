@@ -611,14 +611,18 @@ impl Operations {
         }
         let can_attack_ground = force.iter().any(|u| data.units[&u.kind].ground_range > 0.0);
         let can_attack_air = force.iter().any(|u| data.units[&u.kind].air_range > 0.0);
-        let can_engage = |flying| {
-            if flying {
+        let ground_force = force.iter().any(|u| !u.flying);
+        // A lifted building can cross a cliff while we follow it. Keep
+        // the sighting, but skip objectives without an approach before
+        // ranking them so the army can keep clearing other sites.
+        let can_engage = |flying, point| {
+            let armed = if flying {
                 can_attack_air
             } else {
                 can_attack_ground
-            }
+            };
+            armed && approach(map, point, ground_force).is_some()
         };
-        let ground_force = force.iter().any(|u| !u.flying);
         let origin = self.home.unwrap_or_else(|| xy(force[0]));
         let melee_only = !recall
             && ground_force
@@ -628,7 +632,7 @@ impl Operations {
         let target = self
             .structures
             .iter()
-            .filter(|(_, site)| can_engage(site.flying))
+            .filter(|(_, site)| can_engage(site.flying, site.position))
             .min_by(|(atag, a), (btag, b)| {
                 let before = self.objective;
                 (before == Some(b.position))
@@ -651,8 +655,8 @@ impl Operations {
                             && !u.hallucination
                             && u.cloak != 1
                             && !world.dead_units.contains(&u.tag)
-                            && can_engage(u.flying)
                             && data.units.get(&u.kind).is_some_and(|k| k.structure)
+                            && can_engage(u.flying, xy(u))
                     })
                     .min_by_key(|u| (self.objective != Some(xy(u)), u.tag))
                     .map(xy)
@@ -662,7 +666,7 @@ impl Operations {
                     .iter()
                     .filter(|u| !covered.contains(&u.tag))
                     .filter(|u| !melee_only || !self.spines.covered(origin, xy(u)))
-                    .filter(|u| can_engage(u.flying))
+                    .filter(|u| can_engage(u.flying, xy(u)))
                     .min_by(|a, b| {
                         distance(origin, xy(a))
                             .total_cmp(&distance(origin, xy(b)))
@@ -974,13 +978,17 @@ mod tests {
             ]
             .into(),
         };
+        (world, data, test_map([0xff; 32]))
+    }
+
+    fn test_map(pathing: [u8; 32]) -> MapInfo {
         let mut raw = vec![
             0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
         ];
-        raw.extend([0xff; 32]);
+        raw.extend(pathing);
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
-        (world, data, map)
+        map
     }
 
     #[test]
@@ -3176,6 +3184,41 @@ mod tests {
         assert_eq!(orders[0].source, groups[0].id);
         assert_eq!(orders[0].tags, [2, 3, 4, 5]);
         assert_eq!(orders[0].target, Target::Point { x: 14.0, y: 14.0 });
+    }
+
+    #[test]
+    fn a_lifted_building_over_a_cliff_cannot_block_cleanup_or_scouting() {
+        let (mut world, data, _) = fixture();
+        let mut grid = [0xff; 32];
+        grid[16..].fill(0);
+        let mut map = test_map(grid);
+        map.start_locations[1] = (15., 5.);
+        let mut ops = Operations::default();
+        let mut route = |world: &World, expected: Point| {
+            let mut orders = vec![];
+            ops.plan(world, &data, &map, &[2, 3, 4, 5], &mut orders);
+            assert_eq!(ops.objective, Some(expected));
+            let (x, y) = expected;
+            assert!(
+                orders
+                    .iter()
+                    .any(|c| c.target == Target::Point { x, y } && c.tags.contains(&2))
+            );
+        };
+        let mut hall = unit(10, 18, 10., 6.);
+        hall.flying = true;
+        world.enemies.insert(10, hall);
+        route(&world, (10., 6.));
+        world.enemies.get_mut(&10).unwrap().y = 14.;
+        world.enemies.insert(11, unit(11, 18, 13., 6.));
+        route(&world, (13., 6.));
+        world.enemies.remove(&11);
+        world.dead_units.push(11);
+        // The blocked sighting also occurs in the raw and visible lists.
+        route(&world, (15., 5.));
+        world.enemies.clear();
+        route(&world, (15., 5.));
+        assert_eq!(ops.structures[&10].position, (10., 14.));
     }
 
     #[test]

@@ -409,7 +409,7 @@ pub fn play(
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut script = macro_plan::book_order::Opening::new(shadow_book);
     let mut egress = egress::Egress::default();
-    let mut routes = route_recovery.then(operations::routes::Routes::default);
+    let mut routes = operations::routes::Routes::new(route_recovery);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
     operations.recall = recall;
@@ -1093,7 +1093,7 @@ pub fn play(
                 &mut external,
             );
         }
-        rallies.propose(&world, &data, &map, routes.as_ref(), &mut external);
+        rallies.propose(&world, &data, &map, Some(&routes), &mut external);
         if support_tech && race == WorkerRace::Terran {
             if stats
                 .scans
@@ -1206,29 +1206,18 @@ pub fn play(
             &mut external,
         )?;
         stats.peak_trapped = stats.peak_trapped.max(egress.trapped().count());
-        if blocked.is_some() || race != WorkerRace::Zerg {
-            routes.get_or_insert_with(operations::routes::Routes::default);
+        routes.filter(&world, &mut external);
+        routes.exits(&world, &data, blocked, &mut external, egress.trapped());
+        if race == WorkerRace::Protoss {
+            routes.guard_gap(
+                &world,
+                &data,
+                &map,
+                world.wall.as_ref().and_then(|w| w.framed_gap(&world)),
+                &mut external,
+            );
         }
-        if let Some(routes) = &mut routes {
-            if route_recovery {
-                routes.filter(&world, &mut external);
-            }
-            routes.exits(&world, &data, blocked, &mut external, egress.trapped());
-            if race == WorkerRace::Protoss {
-                routes.guard_gap(
-                    &world,
-                    &data,
-                    &map,
-                    world.wall.as_ref().and_then(|w| w.framed_gap(&world)),
-                    &mut external,
-                );
-            }
-        }
-        release_route_claims(
-            &mut groups,
-            &external,
-            routes.as_ref().and_then(|r| r.guard_tag()),
-        );
+        release_route_claims(&mut groups, &external, routes.guard_tag());
         let input = FrameInput {
             world: &world,
             data: &data,
@@ -1352,9 +1341,7 @@ pub fn play(
                     egress.accepted(&world, action);
                     rallies.record(action);
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
-                    if let Some(routes) = &mut routes {
-                        routes.accepted(&world, action, army && route_recovery);
-                    }
+                    routes.accepted(&world, action, army);
                     operations.record(action, army);
                 }
                 if !result.accepted() {

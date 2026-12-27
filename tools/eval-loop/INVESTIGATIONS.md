@@ -177,6 +177,28 @@ decisions. Historical Racket experiments are outside the active queue.
    deficit persisted for a minute with no tracked army losses. Trace
    earlier purchases there. See `commit-0805/roster-pilot/report.md`.
 
+   **Dec 27, airborne cleanup and idle retries.** In 5239143 two
+   Marines fired on a lifted Orbital. The last forward order followed
+   it toward a cliff. When the planner could no longer find an approach
+   to that objective, it skipped all other targets. The final sampled
+   frame had 50 idle fighters. Filter inaccessible objectives before
+   ranking and keep the sighting for later. Slow repeated accepted
+   point attacks from stationary units without changing the APM limits
+   or authorizing a Depot opening. The [cleanup drill](SITUATION-TRAINING.md#does-the-army-keep-clearing-a-map-after-a-building-lifts)
+   separates clearing the ground from actually killing the Orbital.
+   The latter remains open. The 131 SCVs also left little room for
+   reinforcements. Separate hiring from expansion and transfer demand.
+
+   **Dec 27, repeated entry.** In 5239762 and 5238104, units got
+   new attacks toward the same base while mobile defenders pursued
+   the group. In the 5239750 win, two returning Zealots killed six
+   Probes and a Zealot. Keeping a ranged lead forward reduced returns
+   without an observed shot from 558 to 135 in eight trials per build
+   but lost 11 more Roaches and cleared one game by the limit versus
+   three. Left that rule out. Score [the local exchange](SITUATION-TRAINING.md#does-a-returning-group-get-a-shot)
+   and check for live support before inferring waste from the orders.
+   See `assemble-1102/report.md` for the replay and drill evidence.
+
    **Dec 27, reinforcements against air.** In 5239439 the first raid
    put ZR ahead in workers. Banshees then killed replacement Roaches
    crossing the map. Keep the [route change](RUST-ENTRY.md#when-air-units-block-a-ground-attack)

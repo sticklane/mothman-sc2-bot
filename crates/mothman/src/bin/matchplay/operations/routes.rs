@@ -4,6 +4,7 @@ use mothman::world::Order;
 
 #[derive(Default)]
 pub(crate) struct Routes {
+    open_on_retry: bool,
     attempts: BTreeMap<u64, Attempt>,
     opened: BTreeSet<u64>,
     closed: BTreeSet<u64>,
@@ -29,6 +30,13 @@ impl Attempt {
 }
 
 impl Routes {
+    pub(crate) fn new(open_on_retry: bool) -> Self {
+        Self {
+            open_on_retry,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn filter(&mut self, world: &World, orders: &mut Vec<Candidate>) {
         self.opened
             .retain(|tag| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
@@ -293,11 +301,12 @@ impl Routes {
                     .clone()
                     .any(|site| distance(xy(site), point) <= site.radius + depot.radius + 1.)
                 || trapped.clone().any(near_depot)
-                || self.attempts.iter().any(|(&tag, a)| {
-                    a.delay > 0
-                        && world.allies.get(&tag).is_some_and(|u| u.orders.is_empty())
-                        && near_depot(tag)
-                });
+                || (self.open_on_retry
+                    && self.attempts.iter().any(|(&tag, a)| {
+                        a.delay > 0
+                            && world.allies.get(&tag).is_some_and(|u| u.orders.is_empty())
+                            && near_depot(tag)
+                    }));
             if lower_depot(
                 danger <= IMMINENT_BREACH,
                 danger > DEPOT_CLEAR_DISTANCE,
@@ -1073,6 +1082,16 @@ mod tests {
         );
         assert!(orders.is_empty());
         w.enemies.get_mut(&4).unwrap().flying = true;
+        // Slowing a repeat order must not authorize lowering a Depot.
+        r.exits(
+            &w,
+            &UnitData::default(),
+            None,
+            &mut orders,
+            std::iter::empty(),
+        );
+        assert!(orders.is_empty());
+        r.open_on_retry = true;
         r.exits(
             &w,
             &UnitData::default(),
