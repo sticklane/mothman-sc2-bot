@@ -192,6 +192,39 @@ targeting that hall. Compare all SCV deaths and income separately.
 Extend the cutoff to 2016 to check for later losses, pairing each
 scenario again at that cutoff.
 
+### Can the group finish the fight it started?
+
+Use the same Pylon AIE map, raider and game length in each pair. Give
+each run a fresh directory. The first drill recreates the approach
+to Bastok's natural in [5239786](https://aiarena.net/matches/5239786/).
+The second uses the proxy Cannon sites from
+[5239187](https://aiarena.net/matches/5239187/). The raider scripts
+the defense. SC2 resolves movement and combat.
+
+```bash
+for drill in natural_contact proxy_contact
+do
+    limit=536
+    if [ "$drill" = proxy_contact ]; then limit=8064; fi
+    args=(--arena-dir "$arena" --jobs 2 --limit "$limit")
+    script="tools/eval-loop/$drill.py"
+    python3 -B "$script" "$base" "$raider" "$out/$drill-before" "${args[@]}"
+    python3 -B "$script" "$candidate" "$raider" "$out/$drill-after" "${args[@]}" --shadow "$base"
+done
+```
+
+Repeat either command with `--review` to verify and rescore the saved
+games. Compare `east` with `east-workers` to isolate the effect of
+five SCVs screening nine Marines. The closer and heavier reinforcements
+are separate cases. Check which orders changed, who died first and
+whether the attackers still trade well against kiting Marines.
+
+For the proxy, check the first visible Cannon, first observed damage,
+casualties, workers, charged actions and time to clear **all** sites.
+Damage while a Cannon is visible does not identify the weapon. The
+shorter 5600-loop cutoff can hide delayed losses and repeated entries.
+Keep the lone and paired Cannon cases to catch unnecessary retreats.
+
 ### When is it safe to replace workers?
 
 Use the same frozen raider, map and limit in both arms. Supply paths

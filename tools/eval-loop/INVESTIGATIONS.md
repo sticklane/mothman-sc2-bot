@@ -24,9 +24,12 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
-   **Dec 27, overnight deployment.** T, TR and Z are live on
-   `1059417a0d10`. Keep the other accounts as controls. See
-   `night-0309/window.md`. In [5238597](https://aiarena.net/matches/5238597/)
+   **Dec 27, overnight deployment.** All eight Rust accounts are on
+   `1059417a0d10`. The five remaining profiles joined T, TR and Z at
+   08:20 CST. The [readback](https://github.com/sticklane/mothman-sc2-bot/actions/runs/52121949671)
+   verified all eight Racket controls unchanged. Count matches from each
+   upload in `roster-0818/window.md`. See `roster-0818/report.md`.
+   In [5238597](https://aiarena.net/matches/5238597/)
    T lost 14 Marines between two waves of worker deaths. Reapers killed
    62 SCVs. In [12 follow-up drills](RUST-ENTRY.md#defend-against-a-second-reaper-raid)
    the attacked Command Center fell every time. Three deaths had no
@@ -163,13 +166,22 @@ decisions. Historical Racket experiments are outside the active queue.
    Keep in source. See [the drill](RUST-ENTRY.md#when-is-it-safe-to-replace-workers),
    `pocket-0742/report.md` and `pocket-0742/pro/worker-births.md`.
 
-   **Next, first army engagement.** Across the eight live Rust profiles
-   a sustained early army deficit with close starting worker counts
-   occurred in 14 of 31 losses and one of 20 wins. Nine of those losses
-   had a large unfavorable exchange in that minute. Check whether the
-   first group commits before its reinforcements arrive. Start with
-   P against Bastok and PR against PylonPils. Compare to an earlier
-   production gap when no units died. See `pocket-0742/roster/report.md`.
+   **Dec 27, first army engagement.** In the [paired drills](RUST-ENTRY.md#can-the-group-finish-the-fight-it-started),
+   adding five SCVs in front of nine Marines changed a one-Zealot loss
+   to a wipe of three Zealots and a Stalker. Forcing a different target
+   saved none of them. Against overlapping Cannons, repeated retreats
+   reduced combat deaths from 64 to 50 across four longer games but
+   charged actions rose from 257 to 491. Both cleared all 15 sites.
+   Neither prototype shipped. Separate the decision to send reinforcements
+   from local fire control. In 5239785 and 5239784 the Terran army
+   deficit persisted for a minute with no tracked army losses. Trace
+   earlier purchases there. See `commit-0805/roster-pilot/report.md`.
+
+   **Early base defense.** Compare 5238454 with 5238462 against the same
+   enemy Pool timing. The first friendly Zerglings trailed by 480 loops
+   in the standard loss and eight in the rush win. Reproduce the Drone
+   pull with a scout-only control. Check what was visible before spending
+   on the natural and when miners could still join the defense.
 
    **Blocked routes and income.** In 5239784 neither surviving
    base had a clear straight escape route for the remaining miners.

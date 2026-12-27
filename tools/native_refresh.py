@@ -347,7 +347,7 @@ def publish(folder, action, get, upload):
 
 
 def sync(folder, action, ratings, state):
-    old, new, paths = select(folder, action)
+    old, new, _ = select(folder, action)
     observed = snapshot(ratings)
     if any(observed[n]["md5"] != new[n] for n in SLOTS):
         raise ValueError("Readback does not match the requested release")
@@ -359,14 +359,18 @@ def sync(folder, action, ratings, state):
             raise ValueError("Finish the pending release first")
         ref = state / "reference.json"
         current = json.loads(ref.read_bytes())
-        if current["md5"] not in [
-            {n: hashes[n] for n in ROSTER} for hashes in (old, new)
-        ]:
+        # A pilot may already have moved some profiles to the final build.
+        # Match the same per-slot pins that publish checks on resume.
+        if current["md5"].keys() != ROSTER.keys() or any(
+            current["md5"][n] not in (old[n], new[n]) for n in ROSTER
+        ):
             raise ValueError("Unexpected reference state")
-        for n in ROSTER.keys() - paths.keys():
-            if observed[n]["updated"] != current["uploads"][n]:
-                raise ValueError(f"Reuploaded control {n}")
         for n in ROSTER:
+            if (
+                current["md5"][n] == new[n]
+                and observed[n]["updated"] != current["uploads"][n]
+            ):
+                raise ValueError(f"Reuploaded unchanged account {n}")
             current["md5"][n] = new[n]
             current["uploads"][n] = observed[n]["updated"]
         tmp = ref.with_suffix(".new")

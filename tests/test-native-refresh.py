@@ -238,6 +238,35 @@ class RefreshTest(unittest.TestCase):
             refresh.publish(self.root, self.action, self.get, self.upload)
         self.assertFalse(self.calls)
 
+    def test_complete_a_pilot_without_reuploading_its_bots(self):
+        self.publish(self.action.replace("refresh-", "refresh-t-tr-z-"))
+        file = self.root / "reference.json"
+        pilot = {
+            "md5": {n: self.bots[n]["bot_zip_md5hash"] for n in refresh.ROSTER},
+            "uploads": {n: self.bots[n]["bot_zip_updated"] for n in refresh.ROSTER},
+        }
+        file.write_text(json.dumps(pilot))
+        self.publish()
+        self.assertCountEqual(self.calls, refresh.RUST.values())
+        ratings = self.readback()
+        for name in ("Mothman-T", "Mothman-X2"):
+            account = next(b for b in ratings["bots"] if b["name"] == name)
+            with (
+                patch.dict(account, updated="unexpected"),
+                self.assertRaises(ValueError),
+            ):
+                refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+        self.assertEqual(json.loads(file.read_bytes()), pilot)
+        refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+        updated = json.loads(file.read_bytes())
+        for n in refresh.ROSTER:
+            self.assertEqual(updated["md5"][n], self.bots[n]["bot_zip_md5hash"])
+            self.assertEqual(updated["uploads"][n], self.bots[n]["bot_zip_updated"])
+        updated["md5"]["Mothman-P"] = "unrecognized"
+        file.write_text(json.dumps(updated))
+        with self.assertRaises(ValueError):
+            refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+
     def test_sync_preserves_benchmark_and_racket_sources(self):
         prior = {n: self.bots[n]["bot_zip_md5hash"] for n in refresh.ROSTER}
         reference = {
@@ -249,7 +278,21 @@ class RefreshTest(unittest.TestCase):
         file = self.root / "reference.json"
         file.write_text(json.dumps(reference))
         self.publish()
-        ratings = {
+        ratings = self.readback()
+        refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+        updated = json.loads(file.read_bytes())
+        self.assertEqual(updated["snapshot"], "fixed")
+        self.assertEqual(updated["racket_sources"], reference["racket_sources"])
+        self.assertEqual(updated["md5"].keys(), prior.keys())
+        self.assertEqual(
+            updated["md5"]["Mothman-Z"], self.bots["Mothman-Z"]["bot_zip_md5hash"]
+        )
+        ratings["bots"].pop()
+        with self.assertRaises(ValueError):
+            refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
+
+    def readback(self):
+        return {
             "competition_id": 38,
             "bots": [
                 {
@@ -262,17 +305,6 @@ class RefreshTest(unittest.TestCase):
                 for n, b in self.bots.items()
             ],
         }
-        refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
-        updated = json.loads(file.read_bytes())
-        self.assertEqual(updated["snapshot"], "fixed")
-        self.assertEqual(updated["racket_sources"], reference["racket_sources"])
-        self.assertEqual(updated["md5"].keys(), prior.keys())
-        self.assertEqual(
-            updated["md5"]["Mothman-Z"], self.bots["Mothman-Z"]["bot_zip_md5hash"]
-        )
-        ratings["bots"].pop()
-        with self.assertRaises(ValueError):
-            refresh.sync(refresh.DIRECTORY, self.action, ratings, self.root)
 
     def test_dispatch_never_requests_games_or_modifies_bot_data(self):
         workflow = refresh.ROOT / ".github/workflows/deploy-aiarena.yml"
