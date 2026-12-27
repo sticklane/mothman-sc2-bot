@@ -863,7 +863,7 @@ pub fn play(
                 "halls":world.allies.values().filter(|u|matches!(u.kind,18|59|86|100|101|130|132) && u.health>0.).count(),
                 "completed_halls":halls,"idle_halls":idle_halls,"worker_orders":stats.workers_ordered,
                 "worker_slots":frame.workers.open_slots().count(),
-                "workers_wanted":frame.workers_wanted,
+                "workers_wanted":frame.hire_target(), "worker_jobs":frame.workers_wanted,
                 "workers_committed":frame.workers.workers_including_orders(),
                 "idle_producers":frame.combat.open_slots().count(),
                 "army_ready":frame.combat.prerequisites_ready(),

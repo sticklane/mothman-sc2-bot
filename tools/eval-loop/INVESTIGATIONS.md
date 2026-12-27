@@ -186,8 +186,24 @@ decisions. Historical Racket experiments are outside the active queue.
    point attacks from stationary units without changing the APM limits
    or authorizing a Depot opening. The [cleanup drill](SITUATION-TRAINING.md#does-the-army-keep-clearing-a-map-after-a-building-lifts)
    separates clearing the ground from actually killing the Orbital.
-   The latter remains open. The 131 SCVs also left little room for
-   reinforcements. Separate hiring from expansion and transfer demand.
+   The latter remains open.
+
+   **Dec 27, late hiring in 5239143.** Keep all live jobs for expansion
+   decisions. Budget new hires against four mineral lines and up to
+   eight productive gas sites. Keep room for whole combat orders. On the
+   original player observations the old ledger admitted all 38 actual
+   SCV orders between loops 9880 and 14900. The revised hiring rule
+   declined 36, starting at 9952 with 76 SCVs committed. This holds
+   the observed state fixed. It cannot predict how the game would end.
+
+   Keep this change. Six seeded Terran pairs on two maps gained 650 to
+   1150 in completed field value at ten minutes. First 200 was 19 to 25
+   seconds later. Two Protoss games gained 100 each, with 80 and 92 extra
+   loops capped at the end. Two more Protoss controls and one Zerg control
+   had unchanged commands. A flat 88 budget missed most of the gains.
+   Extra production tied to estimated flow and two earlier supply variants
+   did not consistently improve the trade. See `jobs-1146/report.md` and
+   [the paired check](SITUATION-TRAINING.md#how-much-supply-goes-to-workers).
 
    **Dec 27, repeated entry.** In 5239762 and 5238104, units got
    new attacks toward the same base while mobile defenders pursued

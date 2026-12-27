@@ -431,6 +431,130 @@ fn observed(world: &World, data: &UnitData) -> Frame {
 }
 
 #[test]
+fn workers_can_only_use_the_remainder_of_whole_army_orders() {
+    for jobs in (0..=30).step_by(3) {
+        let budget = 64 + jobs.min(24);
+        for hidden in 0..=jobs {
+            let visible = budget - hidden;
+            for used in budget..=200 {
+                let free = 200 - used;
+                for cost in [1, 2] {
+                    let target = worker_limit(jobs, hidden, visible, used, cost * 2);
+                    let hires = target - visible;
+                    assert_eq!((free - hires) / cost, free / cost);
+                    assert_eq!((free - hires) % cost, 0);
+                    // Accepting that order must not open another hire.
+                    assert_eq!(
+                        worker_limit(jobs, hidden, target, used + hires, cost * 2),
+                        target
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extra_bases_do_not_spend_the_reinforcement_budget_on_workers() {
+    let (mut world, data) = opening();
+    world.minerals = 5700;
+    world.food_cap = 200;
+    // Five mineral lines, four productive refineries, three SCVs inside.
+    for i in 0..4 {
+        let x = 30. * (i + 1) as f32;
+        let hall = 1000 + 10 * i;
+        world.allies.insert(
+            hall,
+            Unit {
+                x,
+                ..unit(hall, 18, 1.)
+            },
+        );
+        world.allies.insert(
+            hall + 1,
+            Unit {
+                x: x + 5.,
+                vespene_contents: 1000,
+                ..unit(hall + 1, 20, 1.)
+            },
+        );
+        for tag in hall + 2..hall + 10 {
+            world.neutral.insert(
+                tag,
+                Unit {
+                    mineral_contents: 1500,
+                    x: x + 4.,
+                    y: (tag - hall - 2) as f32,
+                    ..unit(tag, 341, 1.)
+                },
+            );
+        }
+    }
+    for tag in FIRST_WORKER + 16..FIRST_WORKER + 73 {
+        world.allies.insert(tag, unit(tag, 45, 1.));
+    }
+    let observe = |w: &World| {
+        Frame::observe(
+            w,
+            &data,
+            WorkerRace::Terran,
+            true,
+            true,
+            3,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    for used in [199, 100] {
+        world.food_used = used;
+        let mut frame = observe(&world);
+        assert_eq!(frame.workers_wanted + 3, 92);
+        frame.workers_wanted += 8; // Jobs forecast at an incoming base.
+        assert_eq!(
+            frame.hire_target(),
+            frame.workers.workers_including_orders()
+        );
+        assert_eq!(
+            frame.independent_demand(&world, &data, bank(5700, 200), 480., 5, true),
+            0
+        );
+    }
+    // A dead SCV opens a single slot across all five town halls.
+    world.allies.remove(&FIRST_WORKER);
+    let frame = observe(&world);
+    let mut ledger = frame.ledger(&world);
+    let plan = WorkerPlan {
+        target: frame.hire_target(),
+        priority: WorkerPriority::Normal,
+        home_under_attack: false,
+        below_army_safety_floor: false,
+        keep_available: Resources::default(),
+        preserve_bare_command_centers: false,
+    };
+    let request = frame.workers.reserve_workers(&mut ledger, plan).unwrap();
+    assert_eq!(request.commands().count(), 1);
+    request.commit(&[]).unwrap();
+    let retry = frame.workers.reserve_workers(&mut ledger, plan).unwrap();
+    let slot = retry.commands().next().unwrap().0;
+    retry.commit(&[slot]).unwrap();
+    assert!(frame.workers.reserve_workers(&mut ledger, plan).is_none());
+    world
+        .allies
+        .get_mut(&slot.producer.0)
+        .unwrap()
+        .orders
+        .push(Order {
+            ability: 524,
+            ..Default::default()
+        });
+    let pending = observe(&world);
+    assert_eq!(
+        pending.workers.workers_including_orders(),
+        pending.hire_target()
+    );
+}
+
+#[test]
 fn only_finished_fighters_cover_the_worker_budget_after_a_tech_switch() {
     let (mut world, data) = opening();
     world.allies.insert(61, unit(61, 48, 1.));

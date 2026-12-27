@@ -200,6 +200,27 @@ def expansion_window(left, right, start, cutoff):
     return result
 
 
+def workforce(frames):
+    """Use active workers for replay comparisons. Keep paid orders separate."""
+    def at(supply):
+        f = next((row for row in frames if row["used"] >= supply), None)
+        if f is None or "hidden_workers" not in f:
+            return None
+        hidden = f["hidden_workers"]
+        active = f["workers"] + hidden
+        return {
+            "tick": f["tick"],
+            "used": f["used"],
+            "active": active,
+            "committed": f["workers_committed"] + hidden,
+            "jobs": f.get("worker_jobs", f["workers_wanted"]) + hidden,
+            "target": f["workers_wanted"] + hidden,
+            "other_supply": f["used"] - active,
+        }
+
+    return {str(n): at(n) for n in (150, 180, 199, 200)}
+
+
 def outcome(host):
     """Measure the whole contested run independently of the shared prefix."""
     frames = host["checkpoints"]
@@ -219,6 +240,7 @@ def outcome(host):
         "capped_loops_by_limit": capped,
         "readiness": production_readiness(host),
         "tempo": production_tempo(host),
+        "workforce": workforce(frames),
         "supply_ticks": {
             str(n): next((f["tick"] for f in frames if f["used"] >= n), None)
             for n in (60, 100, 160, 180, 199, 200)
@@ -303,10 +325,14 @@ def compare(left, right, *, matching_start):
                 for key in sorted(a.keys() | b.keys())
                 if a.get(key) != b.get(key) or (key in a) != (key in b)
             }
+            # Older traces only recorded workers_wanted. Adding the raw
+            # job count must not invent a state or policy change at loop 0.
+            if "worker_jobs" not in a or "worker_jobs" not in b:
+                fields.pop("worker_jobs", None)
             # Matchplay records these planner outputs alongside observed counts.
             policy_fields = {
                 key: fields.pop(key)
-                for key in ("capacity", "expansion_action", "workers_wanted")
+                for key in ("capacity", "expansion_action", "workers_wanted", "worker_jobs")
                 if key in fields
             }
             if policy_fields and decision is None:

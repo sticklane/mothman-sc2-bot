@@ -102,6 +102,16 @@ class PrefixTests(TestCase):
         self.assertNotIn("opening", outcome(dict(run, rush_goal=True)))
         self.assertEqual(measured["supply_ticks"]["199"], 8)
         self.assertEqual(measured["supply_ticks"]["200"], 8)
+        for frame in run["checkpoints"]:
+            frame.update(workers=56, hidden_workers=3, worker_jobs=76)
+        workers = outcome(run)["workforce"]
+        self.assertEqual(workers["199"], {
+            "tick": 8, "used": 200, "active": 59, "committed": 63,
+            "jobs": 79, "target": 63, "other_supply": 141,
+        })
+        self.assertEqual(workers["200"], workers["199"])
+        del run["checkpoints"][2]["hidden_workers"]
+        self.assertIsNone(outcome(run)["workforce"]["199"])
         self.assertEqual(measured["end_supply"], 198)
         self.assertEqual(measured["collected"], {"minerals": 16, "gas": 16})
         rows[2][5] = 0
@@ -353,6 +363,21 @@ class PrefixTests(TestCase):
         self.assertFalse(
             compare(baseline, candidate, matching_start=False)["policy_evidence"]
         )
+
+    def test_worker_jobs_are_optional_policy_evidence(self):
+        baseline, candidate = host(), host()
+        for frame in candidate["checkpoints"]:
+            frame["worker_jobs"] = 95
+        candidate["checkpoints"][3]["workers_wanted"] = 88
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertIsNone(report["first_state_difference"])
+        self.assertEqual(report["first_policy_difference"]["tick"], 12)
+        baseline["checkpoints"][1]["worker_jobs"] = 89
+        report = compare(baseline, candidate, matching_start=True)
+        self.assertIsNone(report["first_state_difference"])
+        self.assertEqual(report["first_policy_difference"], {
+            "tick": 4, "fields": {"worker_jobs": [89, 95]},
+        })
 
     def test_capacity_diagnostic_can_change_with_the_first_command(self):
         baseline, candidate = host(), host()

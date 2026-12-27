@@ -261,9 +261,25 @@ pub struct Frame {
     pub queen: Option<CombatProduction>,
     air_warning: bool,
     pub(super) sites: u32,
+    // Count all jobs when deciding whether to expand, even if some
+    // should be filled by transfers rather than new workers.
     pub(super) workers_wanted: u32,
+    worker_limit: u32,
     // Opening a future job must not cancel a morph on a staffed line.
     current_lines_staffed: bool,
+}
+
+// Budget at most four standard mineral lines and their productive gas
+// sites. More bases give us fresh fields, not more than 200 supply.
+// Losing an army must not turn its reinforcement slots into worker slots.
+fn worker_limit(gas_jobs: u32, hidden: u32, committed: u32, used: u32, army_halves: u32) -> u32 {
+    const LINES: u32 = 4;
+    let gas = gas_jobs.min(2 * LINES * GasProduction::WORKERS_PER_SITE);
+    let budget = (LINES * IDEAL_MINERAL_LINE + gas).saturating_sub(hidden);
+    // Reserve whole reinforcements. An odd number of Probes can otherwise
+    // strand the last supply point when every field order takes two.
+    let room = (200_u32.saturating_sub(used) + committed).saturating_sub(budget);
+    budget + (2 * room % army_halves.max(1)) / 2
 }
 
 // Expand one site at a time. Staff existing fields and protect mineral income
@@ -351,6 +367,10 @@ fn base_out_of_reach(bank: u32, provider: u32, receipts: u32, base: u32) -> bool
 mod opening_job_tests;
 
 impl Frame {
+    pub(super) fn hire_target(&self) -> u32 {
+        self.workers_wanted.min(self.worker_limit)
+    }
+
     // A free town hall can train workers for the planned geyser while the
     // first producer builds. Keep gas on schedule so it cannot displace
     // basic defenders. A consumed Drone or shared Larva needs a separate budget.
@@ -521,10 +541,8 @@ impl Frame {
             (None, None, None)
         };
         // SC2 can temporarily remove workers inside an extractor from the raw list.
-        let gas_workers = gas
-            .as_ref()
-            .map_or(0, GasProduction::worker_target)
-            .saturating_sub(hidden);
+        let gas_jobs = gas.as_ref().map_or(0, GasProduction::worker_target);
+        let gas_workers = gas_jobs.saturating_sub(hidden);
         let natural = if expand {
             Some(
                 ProductionBuilding::observe_expansion(world, data, race)
@@ -535,6 +553,13 @@ impl Frame {
         };
         let workers_wanted = mineral_target(world) + gas_workers;
         Ok(Self {
+            worker_limit: worker_limit(
+                gas_jobs,
+                hidden,
+                workers.workers_including_orders(),
+                world.food_used,
+                combat.price().supply_halves,
+            ),
             current_lines_staffed: workers.workers_including_orders() >= workers_wanted,
             forecasting: false,
             recent_growth: 0,
@@ -793,10 +818,9 @@ impl Frame {
         repeat_workers: bool,
     ) -> u32 {
         let kind = self.race.worker_type();
-        let missing = self
-            .workers_wanted
-            .saturating_sub(self.workers.workers_including_orders());
-        let mut staff = halls;
+        let committed = self.workers.workers_including_orders();
+        let missing = self.hire_target().saturating_sub(committed);
+        let mut staff = halls.min(self.worker_limit.saturating_sub(committed));
         if missing > halls
             && let Some(worker) = data.units.get(&kind).filter(|w| w.build_loops > 0.)
         {
@@ -911,7 +935,7 @@ impl Frame {
         let open = self.supply.open_slots().skip(1).count() as u32;
         let slots = open + 2 * halls + super::inject::arriving(world, horizon);
         let drones = slots.min(
-            self.workers_wanted
+            self.hire_target()
                 .saturating_sub(self.workers.workers_including_orders()),
         );
         let basic = self.combat.price();
@@ -1093,7 +1117,7 @@ impl Frame {
         let hires = if sharing {
             0
         } else {
-            self.workers_wanted
+            self.hire_target()
                 .saturating_sub(self.workers.workers_including_orders())
                 .min(halls)
         };
@@ -1206,7 +1230,7 @@ impl Frame {
             let lead = if sharing {
                 // A worker and an army unit compete for the same Larva.
                 // Price the switch to advanced units once staffing is met.
-                let army = if self.workers.workers_including_orders() >= self.workers_wanted
+                let army = if self.workers.workers_including_orders() >= self.hire_target()
                     && let Some(product) =
                         self.advanced.as_ref().filter(|p| p.prerequisites_ready())
                 {
@@ -1238,7 +1262,7 @@ impl Frame {
                 && self.workers.open_slots().next().is_none()
                 && self.combat.open_slots().next().is_some();
             let missing = self
-                .workers_wanted
+                .hire_target()
                 .saturating_sub(self.workers.workers_including_orders());
             // The current delivery cannot cover the whole forecast. While
             // staffing needs more than one round and the army cannot start,
@@ -1337,7 +1361,7 @@ impl Frame {
         // Claim each producer once in the same order as purchases.
         // A Larva earmarked for a worker cannot also become a Roach.
         let workers = self
-            .workers_wanted
+            .hire_target()
             .saturating_sub(self.workers.workers_including_orders());
         let releasing = self
             .workers
@@ -1783,7 +1807,7 @@ impl Frame {
         // An opening continuation may use an idle slot. Leave the next
         // worker affordable and respect the prior expansion and supply decisions.
         if !self.continuation.is_empty() && build_natural == super::natural::Action::Wait {
-            let hold = if self.workers.workers_including_orders() < self.workers_wanted
+            let hold = if self.workers.workers_including_orders() < self.hire_target()
                 && self.workers.open_slots().next().is_some()
             {
                 Escrow::now(self.workers.price())
@@ -1993,7 +2017,7 @@ impl Frame {
         }
         let (target, opening_hold) = self
             .gas_worker_target(world, data, bank)
-            .unwrap_or((self.workers_wanted, Resources::default()));
+            .unwrap_or((self.hire_target(), Resources::default()));
         let workers_due = self.workers.workers_including_orders() < target;
         // Only the final choice between a replacement Drone and a pair
         // of Lings changes. All earlier purchases keep their priority.

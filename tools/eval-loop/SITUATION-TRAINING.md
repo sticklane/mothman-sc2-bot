@@ -2004,6 +2004,34 @@ In `checks/situation-study-g47fpiqg`, each of five seeds added 433 examples. The
 
 Targeting beat uniform practice on the ladder in two seeds. Of 585 ladder windows, 21 already matched local training, 23 could gain an exact match, 492 shared only a broader ladder family and 49 had no such family. Keep uniform ladder practice as the comparison for the next experiment. Choose recurring families from training games alone. Within each family, compare actual forces, local terrain, build, available defenders and competing orders. Test any proposed similarity rule on fresh games. Include clean holds and losses. Score worker losses and time back to mining at both bases before changing play.
 
+## How much supply goes to workers?
+
+Use fixed game time as well as first max. Buying workers can reach
+200 sooner even when the finished army falls behind. Compare both
+players with the same map, spawn and opponent. For a late hiring change,
+continue both versions through combat and beyond the first 200.
+
+```sh
+python3 -B tools/eval-loop/maxout_prefix.py "$baseline/maxout" "$candidate/maxout" \
+  "$ladder" "$arena/maps/MagannathaAIE_v2.SC2Map" "$out/hiring-TvT" \
+  --case T-v-T --seed 5239143 --limit 20160 --through-limit
+```
+
+Repeat on PersephoneAIE_v4 with seed 5239144 and limit 18816. Compare
+the first changed order with the last common observation. Check
+`outcomes` in `comparison.json`. For each arm, `workforce` samples
+the first observations at or above 150, 180, 199 and 200 supply. A
+missing crossing or unavailable hidden count yields null. Active workers
+include those inside gas buildings. Committed workers also include
+orders. Jobs include forecast vacancies. Target is the hiring limit
+after the combat reserve. Earlier traces use the same count for both.
+
+Other supply subtracts active workers from used supply, as in the pro
+tracker comparison. It includes queued units and support. Check completed
+field value from both replays at the same loop, plus collected resources,
+worker losses and capped loops by limit. A replay with different openings
+or an earlier state difference cannot establish the effect of hiring.
+
 ## Check defenses under player vision
 
 Use the [local defense report](file:///home/sjaconette/sc2-local-arena/eval-loop/runtime/play/decisions/vision.html) to find bases that fell without worker losses. Check both wins and losses. The report links to the exact case in the replay viewer. This is a dated snapshot. The ladder review can add games between runs.
