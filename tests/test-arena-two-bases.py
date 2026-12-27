@@ -357,6 +357,14 @@ class TwoBaseTest(unittest.TestCase):
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=0)), 48)
         self.assertEqual(arena.mining_warmup_loops(replace(single, p1_minerals=50)), 40)
 
+    def test_upgrade_cleanup_waits_for_delayed_broodlings(self):
+        state = {"phase_start_loop": 114, "p2_clear_ok": True, "upgrade_cleanup_until": 130}
+        self.assertFalse(arena.duel_setup_ready(None, state, 118, []))
+        self.assertFalse(arena.duel_setup_ready(None, state, 123, [1]))
+        self.assertFalse(arena.duel_setup_ready(None, state, 128, []))
+        self.assertTrue(arena.duel_setup_ready(None, state, 130, []))
+        self.assertFalse(arena.duel_setup_ready(None, state, 131, [2]))
+
     def test_worker_rush_variants_keep_the_mining_line_and_change_only_the_wave(self):
         generator = runpy.run_path(str(TOOLS / "eval-loop/worker_rush.py"))
         for race in ("Zerg", "Protoss", "Terran"):
