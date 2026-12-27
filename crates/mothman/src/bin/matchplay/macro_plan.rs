@@ -2054,7 +2054,10 @@ impl Frame {
                 .natural
                 .as_ref()
                 .is_some_and(|h| h.completed_count() == 1);
+        // A supply-blocked worker cannot use this turn. Keep considering
+        // buildings and research that can use the remaining budget.
         if workers_due
+            && ledger.available().supply_halves >= self.workers.price().supply_halves
             && self.workers.eligible_slots(hold_for_morph).next().is_some()
             && (build_natural == super::natural::Action::Save
                 || self.worker_leaves_reinforcement(next_unit, bank))
