@@ -143,6 +143,16 @@ def line(samples, center, *, worker=84, hall=59):
     returning = {u[0] for s in samples[4:76] for u in s["units"] if u[7] in halls}
     if len(halls) != 1 or len(miners) != 16 or not miners <= returning & present:
         raise ValueError("expected sixteen working miners at the attacked line")
+    grounded_halls = (18, 130, 132) if hall == 18 else (hall,)
+    # The drill starts these halls completed. Study rows omit build progress,
+    # so exclude new foundations and the original hall even if it relocates.
+    receiving_halls = {
+        u[0]
+        for u in samples[4]["units"]
+        if not u[1] and u[2] in grounded_halls and u[0] not in halls
+    }
+    near_receiving_hall = set()
+    targeted_receiving_hall = set()
     arrivals = {}
     receivers = {}
     previous = {}
@@ -179,6 +189,15 @@ def line(samples, center, *, worker=84, hall=59):
             for u in s["units"]
             if not u[1] and u[2] == hall and math.dist(u[3:5], center) > 15
         }
+        grounded_receivers = {
+            u[0]: u[3:5]
+            for u in s["units"]
+            if u[0] in receiving_halls
+            and not u[1]
+            and u[2] in grounded_halls
+            and u[5] > 0
+            and math.dist(u[3:5], center) > 15
+        }
         for u in s["units"]:
             tag = u[0]
             if tag not in miners:
@@ -199,12 +218,25 @@ def line(samples, center, *, worker=84, hall=59):
             distance = math.dist(u[3:5], center)
             if distance > 15:
                 departed.add(tag)
+                if u[5] > 0:
+                    nearby = {
+                        base
+                        for base, xy in grounded_receivers.items()
+                        if math.dist(u[3:5], xy) < 10
+                    }
+                    if nearby:
+                        near_receiving_hall.add(tag)
+                        # A first order target is evidence of directing the
+                        # worker to the hall. The trace cannot verify deposits.
+                        if u[7] in nearby:
+                            targeted_receiving_hall.add(tag)
             if tag in departed and distance < 12:
                 reentered.add(tag)
             if u[7] in other and math.dist(u[3:5], other[u[7]][3:5]) < 10:
                 recovered.setdefault(tag, s["tick"])
         previous = {u[0]: u[3:5] for u in s["units"] if u[0] in miners}
     alive = {u[0] for u in samples[-1]["units"] if u[5] > 0}
+    lost = miners - alive
     return {
         "original_survivors": len(alive & miners),
         "recall_arrivals": len(arrivals),
@@ -220,6 +252,12 @@ def line(samples, center, *, worker=84, hall=59):
         "reassigned_after_escape": len(reassigned),
         "departed": len(departed),
         "reentered": len(reentered),
+        "ever_near_receiving_hall": len(near_receiving_hall),
+        "lost_after_near_receiving_hall": len(lost & near_receiving_hall),
+        "lost_without_near_receiving_hall": len(lost - near_receiving_hall),
+        "lost_after_targeting_nearby_receiving_hall": len(
+            lost & targeted_receiving_hall
+        ),
         "alive_with_other_return": len(alive.intersection(recovered)),
         "first_other_return": min(recovered.values(), default=None),
     }

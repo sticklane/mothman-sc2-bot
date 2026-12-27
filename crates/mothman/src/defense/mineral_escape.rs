@@ -312,17 +312,18 @@ impl Deadline {
         }
     }
 
-    // Project the melee group's center onto the exit direction. Require
-    // the group to be beyond the opposite edge of the hall. A side exit
-    // alongside the attackers can lead them to the next line.
     fn exit(&self, hall: &Unit, to: Point) -> bool {
-        let Some((fx, fy)) = self.front else {
-            return true;
-        };
-        let (x, y) = xy(hall);
-        let (dx, dy) = (to.0 - x, to.1 - y);
-        (x - fx) * dx + (y - fy) * dy >= f64::from(hall.radius) * dx.hypot(dy)
+        self.front
+            .is_none_or(|front| opposite(hall, to, front, f64::from(hall.radius)))
     }
+}
+
+// Project the attackers onto the escape direction. Leaving alongside
+// them can lead a pursuit straight to the next mineral line.
+fn opposite(hall: &Unit, to: Point, (fx, fy): Point, clearance: f64) -> bool {
+    let (x, y) = xy(hall);
+    let (dx, dy) = (to.0 - x, to.1 - y);
+    (x - fx) * dx + (y - fy) * dy >= clearance * dx.hypot(dy)
 }
 
 // Miners are at risk when a group can cross into range within a second
@@ -334,10 +335,11 @@ fn line_exposed(
     base: &Unit,
     shooters: &[&Unit],
     pressure: &crate::engagement::Pressure,
-    ranged: bool,
+    ranged_exit: Option<Point>,
 ) -> bool {
     // Use the same group size as Recall. Sparse lines still have individual
     // escapes and the existing deadline when the base is about to fall.
+    let ranged = ranged_exit.is_some();
     let mut miners = 0;
     let mut danger = false;
     for w in world.allies.values() {
@@ -356,13 +358,23 @@ fn line_exposed(
                     reach(world, data, w, e).is_some_and(|r| {
                         let kind = &data.units[&e.kind];
                         let advance = f64::from(kind.movement_speed);
-                        // Miners return to the hall. A melee pack can cut off
-                        // that route before it can hit a worker at the patch.
-                        distance_sq(xy(e), xy(w)) <= (r + advance).powi(2)
-                            || (ground_range(e, kind) <= 2.
-                                && reach(world, data, base, e).is_some_and(|edge| {
-                                    distance_sq(xy(e), xy(base)) <= (edge + advance).powi(2)
-                                }))
+                        if distance_sq(xy(e), xy(w)) <= (r + advance).powi(2) {
+                            return true;
+                        }
+                        // Ground raiders can cut off the return trip before they
+                        // reach a miner. For ranged fire, only leave early if
+                        // the firing circle lies behind the hall along this exit.
+                        if let Some(to) = ranged_exit
+                            && (e.flying
+                                || kind.structure
+                                || advance <= 0.
+                                || !opposite(base, to, xy(e), r))
+                        {
+                            return false;
+                        }
+                        reach(world, data, base, e).is_some_and(|edge| {
+                            distance_sq(xy(e), xy(base)) <= (edge + advance).powi(2)
+                        })
                     })
                 })
                 .collect();
@@ -504,13 +516,15 @@ pub(super) fn deadlines(
         if let Some(map) = map
             && !line.is_empty()
             && !can_hold(world, data, base, &line)
-            && line_exposed(world, data, base, &line, pressure, true)
         {
             for b in world
                 .allies
                 .values()
                 .filter(|b| b.tag != base.tag && ready_base(world, b))
             {
+                if !line_exposed(world, data, base, &line, pressure, Some(xy(b))) {
+                    continue;
+                }
                 // A blocked straight corridor can still have a route
                 // around the ridge. Each miner also checks both endpoints
                 // and compares exposure on the available paths in refuge.
@@ -566,7 +580,7 @@ pub(super) fn deadlines(
         raiders.sort_unstable_by_key(|u| u.tag);
         let early = map.is_some()
             && raiders.len() >= 2
-            && line_exposed(world, data, base, &raiders, pressure, false);
+            && line_exposed(world, data, base, &raiders, pressure, None);
         if early {
             melee = raiders;
         } else if attacked {
@@ -770,18 +784,20 @@ pub(super) fn refuge(
         .collect();
     exits.sort_by(|(a, _), (b, _)| super::by_distance(start, a, b));
     let &(nearest, base) = exits.first()?;
-    // Evaluate the original departure deadline before comparing routes.
-    // A distant alternative should never cause an earlier evacuation.
-    if !direct {
+    // Keep the original deadline based on the shortest trip. Before
+    // then only compare eligible exits, even if another line has room.
+    let early = if direct {
+        false
+    } else {
         let t = deadline?;
-        if !t.early_exits.contains(&base.tag) {
-            let speed = data.units.get(&worker.kind)?.movement_speed;
-            if !(speed > 0. && f64::from(t.time * speed) <= distance_sq(start, xy(nearest)).sqrt())
-            {
-                return None;
-            }
+        let speed = data.units.get(&worker.kind)?.movement_speed;
+        let due = speed > 0. && f64::from(t.time * speed) <= distance_sq(start, xy(nearest)).sqrt();
+        if !due {
+            exits.retain(|(_, b)| t.early_exits.contains(&b.tag));
+            exits.first()?;
         }
-    }
+        !due || t.time == 0. || t.early_exits.contains(&base.tag)
+    };
     // Stable sorts preserve distance on ties. A defended line can
     // still be fighting, so a quiet destination wins over a free job.
     exits.sort_by(|(_, a), (_, b)| crowding(a, incoming).total_cmp(&crowding(b, incoming)));
@@ -791,8 +807,7 @@ pub(super) fn refuge(
                 .iter()
                 .any(|&(p, _)| distance_sq(xy(b), p) <= LOCAL_WORKER_RADIUS.powi(2))
     });
-    let preemptive = !direct
-        && deadline.is_some_and(|t| t.time == 0. || t.early_exits.contains(&base.tag))
+    let preemptive = early
         && threats
             .iter()
             .all(|&(e, r)| distance_sq(start, e) > r.powi(2));
@@ -1408,7 +1423,7 @@ mod tests {
                     &world.allies[&1],
                     &[&world.enemies[&6], &world.enemies[&7]],
                     &Default::default(),
-                    true,
+                    Some(xy(&world.allies[&2])),
                 )
             };
             data.units.get_mut(&48).unwrap().movement_speed = 3.;
@@ -1421,7 +1436,7 @@ mod tests {
                 &world.allies[&1],
                 &[&world.enemies[&6]],
                 &Default::default(),
-                true,
+                Some(xy(&world.allies[&2])),
             ));
             world.allies.get_mut(&10).unwrap().orders[0].ability = 881;
             assert!(!exposed(&world, &data));
@@ -1560,6 +1575,19 @@ mod tests {
             split.allies.get_mut(&2).unwrap().assigned_harvesters = 14;
             split.allies.get_mut(&13).unwrap().assigned_harvesters = 17;
             assert_eq!(escape(&split), Some(14));
+            // Before the hall is about to fall, compare jobs only among
+            // cleared exits. Either the near or the far one can be blocked.
+            for (allowed, patch) in [(vec![2], Some(4)), (vec![13], Some(14)), (vec![], None)] {
+                let times = BTreeMap::from([(
+                    1,
+                    Deadline {
+                        time: f32::INFINITY,
+                        front: None,
+                        early_exits: allowed,
+                    },
+                )]);
+                assert_eq!(refuge(&split, &data, &miner, false, None, &times), patch);
+            }
             // The richer line is contested. Keep the nearer shelter.
             split.dead_units.clear();
             split.enemies.get_mut(&12).unwrap().x = 52.;
@@ -1701,6 +1729,35 @@ mod tests {
         world.allies.get_mut(&2).unwrap().progress = 1.;
         world.enemies.get_mut(&14).unwrap().hallucination = true;
         assert_eq!(exit(&world), None);
+
+        // The miners are out of range. A mobile firing line can reach
+        // the hall in a second. Only the exit across the hall qualifies.
+        let kind = data.units.get_mut(&73).unwrap();
+        kind.ground_range = 4.;
+        kind.movement_speed = 2.;
+        let exposed = |w: &World, to| {
+            let guns: Vec<_> = w.enemies.values().collect();
+            line_exposed(
+                w,
+                &data,
+                &w.allies[&1],
+                &guns,
+                &Default::default(),
+                Some(to),
+            )
+        };
+        let across = xy(&world.allies[&2]);
+        assert!(exposed(&world, across));
+        assert!(!exposed(&world, (10., 25.)));
+        for enemy in world.enemies.values_mut() {
+            enemy.flying = true;
+        }
+        assert!(!exposed(&world, across));
+        for enemy in world.enemies.values_mut() {
+            enemy.flying = false;
+            enemy.x = -1.;
+        }
+        assert!(!exposed(&world, across));
     }
 
     #[test]

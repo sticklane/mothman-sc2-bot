@@ -143,10 +143,23 @@ decisions. Historical Racket experiments are outside the active queue.
    See [the drills](RUST-ENTRY.md#where-do-the-miners-go-when-a-command-center-lifts)
    and `exits-0654/report.md`. Keep in source for the next comparison.
 
+   **Dec 27, mixed ground pursuit.** A miner can lose its return
+   route before the attackers reach its patch. Check mobile ground
+   fire at the hall against each escape direction. Filter the exits
+   before comparing mining jobs. In two runs of ten approaches,
+   SCV deaths fell from 524 to 318. Of the original miners, 235 died
+   after reaching another hall versus 111 with the change. In six
+   longer pairs total deaths fell from 120 to 42. See
+   [the approach drills](RUST-ENTRY.md#can-miners-escape-a-moving-ground-force)
+   and `turns-0721/report.md`. These results compare source builds.
+
    **Next, blocked routes and income.** In 5239784 neither surviving
    base had a clear straight escape route for the remaining miners.
-   In four mixed ground attacks (`side`) SCV losses rose from 62 to
-   70. The nine relief pairs collected 36,290 minerals against 37,275
+   In two short `turn-58` pairs SCV deaths rose from 39 to 59.
+   The original `side` attack still varies widely. Track the pursuers
+   at the receiving line and test a short move to safety when all
+   mineral routes are blocked. See `turns-0721/ladder/torches-local-exits.md`.
+   The nine earlier relief pairs collected 36,290 minerals against 37,275
    despite saving the bases. Trace the first exposed turn, orders
    after the original hall disappears and time to the first deposit.
    Check a safe intermediate route against a second attacker before

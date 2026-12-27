@@ -94,6 +94,13 @@ EXIT_RAIDS = {
 }
 EXIT_RAIDS["exit-north"] = [(55, 2, 60, 67)]
 EXIT_RESCUES = {f"{key}-rescue": key for key in EXIT_RAIDS}
+# Keep the original side attack as the center case. A small offset at
+# the ridge changes when the two parts of the wave first come into view.
+TURN_RAIDS = {
+    f"turn-{y}": [(105, 14, 74, y), (110, 6, 73, y + 2)]
+    for y in range(54, 64)
+    if y != 59
+}
 LIMITED_CASES = RESCUE_CASES | RECLAIM_CASES | EXIT_RESCUES
 CASES = {
     "air": AIR,
@@ -105,6 +112,7 @@ CASES = {
     "flank": [(55, 4, 49, 54)],
     "mixed": PACK,
     "side": [(105, 14, 74, 59), (110, 6, 73, 61)],
+    **TURN_RAIDS,
     "screen": [(105, 10, 47, 54), (110, 6, 48, 57)],
     "guard": AIR,
     "reserve": AIR,
@@ -879,6 +887,7 @@ def main(argv=None):
                     if key not in LIMITED_CASES
                     and key not in GROUND_RAIDS
                     and key not in EXIT_RAIDS
+                    and key not in TURN_RAIDS
                     and key != GAS_RAID
                 ),
             ]

@@ -14,6 +14,7 @@ from line_pressure import (
     MOBILE,
     RECLAIM_CASES,
     RESCUE_CASES,
+    TURN_RAIDS,
     check_rescue,
     ground_raiders,
     ground_response,
@@ -69,6 +70,22 @@ class EvacuationTests(unittest.TestCase):
         with patch("line_pressure.run_cases") as run:
             pressure_main([])
             self.assertTrue(EXIT_RAIDS.keys().isdisjoint(run.call_args.kwargs["argv"]))
+
+    def test_mixed_ground_offsets_only_move_the_approaching_wave(self):
+        side = pressure("side")
+        self.assertEqual(
+            set(TURN_RAIDS), {f"turn-{y}" for y in range(54, 64) if y != 59}
+        )
+        for key in TURN_RAIDS:
+            trial = pressure(key)
+            offset = int(key.split("-")[1]) - 59
+            for group in trial["front"][-2:]:
+                group["dy"] -= offset
+            self.assertEqual(trial, side)
+        with patch("line_pressure.run_cases") as run:
+            pressure_main([])
+            self.assertTrue(TURN_RAIDS.keys().isdisjoint(run.call_args.kwargs["argv"]))
+            self.assertTrue(TURN_RAIDS.keys() <= set(run.call_args.kwargs["cases"]))
 
     def test_transfer_reserves_a_job_but_is_not_yet_present(self):
         host = {"end_tick": 896, "checkpoints": [{"tick": 448, "bases": []}]}
@@ -748,6 +765,55 @@ class EvacuationTests(unittest.TestCase):
         self.assertEqual(result["alive_with_other_return"], 1)
         with self.assertRaisesRegex(ValueError, "working miners"):
             line(samples, NORTH)
+
+    def test_receiving_hall_losses_follow_original_workers_across_samples(self):
+        def worker(tag, point, target=None):
+            return [tag, False, 45, *point, 45, 0, target]
+
+        def hall(tag, kind, point):
+            return [tag, False, kind, *point, 1500, 0, None]
+
+        def sample(tick, *units):
+            return {"tick": tick, "units": units, "commands": []}
+
+        west = (30.5, 61.5)
+        original = [worker(tag, NORTH, 41) for tag in range(1, 17)]
+        samples = [sample(tick) for tick in range(0, 304, 4)]
+        samples[4] = sample(16, hall(41, 18, NORTH), hall(42, 18, SOUTH), *original)
+        samples[75] = sample(300, hall(41, 18, NORTH), hall(42, 18, SOUTH), *original)
+        samples.extend(
+            [
+                sample(
+                    304,
+                    hall(41, 18, west),
+                    hall(42, 132, SOUTH),
+                    hall(43, 18, west),
+                    worker(1, SOUTH),
+                    worker(2, SOUTH, 42),
+                    worker(3, west, 41),
+                    worker(4, SOUTH, 42),
+                    worker(5, west, 43),
+                    worker(17, SOUTH, 42),
+                    *original[6:],
+                ),
+                sample(
+                    308,
+                    hall(42, 134, SOUTH),
+                    worker(2, SOUTH, 42),
+                    worker(4, NORTH),
+                    worker(6, SOUTH, 42),
+                    *original[6:],
+                ),
+                sample(312, worker(4, NORTH), *original[6:]),
+            ]
+        )
+
+        result = line(samples, NORTH, worker=45, hall=18)
+        self.assertEqual(result["original_survivors"], 11)
+        self.assertEqual(result["ever_near_receiving_hall"], 3)
+        self.assertEqual(result["lost_after_near_receiving_hall"], 2)
+        self.assertEqual(result["lost_without_near_receiving_hall"], 3)
+        self.assertEqual(result["lost_after_targeting_nearby_receiving_hall"], 1)
 
     def test_heavy_attack_controls_change_only_support_or_attackers(self):
         def group(key, ally):

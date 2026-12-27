@@ -168,6 +168,30 @@ credit includes replacement SCVs. A low death count can mask lost
 bases or abandoned production, so compare the whole trial and repeat
 variable cases.
 
+### Can miners escape a moving ground force?
+
+Use the paired commands above with a cutoff of 1408 and this case list.
+Run twice in fresh directories. The original `side` attack starts at
+y = 59. The offsets move only the two enemy groups. SC2 resolves their
+spawn positions near a ridge, so some approaches split the Zerglings
+and Roaches between the two lines.
+
+```bash
+cases=(turn-{54..58} side turn-{60..63})
+```
+
+Check `first_change` and the first defensive gather on each line. A
+worker can reach another base and still die in pursuit. For the 16
+original miners at each line, the two loss counts
+`lost_after_near_receiving_hall` and `lost_without_near_receiving_hall`
+plus `original_survivors` must sum to 16. A visit requires a sample
+more than 15 units from the origin and within 10 of a different
+grounded starting hall. A worker passing by can count. The subset
+`lost_after_targeting_nearby_receiving_hall` also requires an order
+targeting that hall. Compare all SCV deaths and income separately.
+Extend the cutoff to 2016 to check for later losses, pairing each
+scenario again at that cutoff.
+
 ### Where do the miners go when a Command Center lifts?
 
 Run the paired commands above at 1408 loops with the same two working
