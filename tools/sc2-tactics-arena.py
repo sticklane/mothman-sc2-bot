@@ -3898,7 +3898,7 @@ def duel_setup_ready(scen, state, loop, remaining):
         state.pop("cleared_at", None)
         return False
     cleared = state.setdefault("cleared_at", loop)
-    earliest = state["phase_start_loop"] + 4
+    earliest = max(state["phase_start_loop"] + 4, state.get("upgrade_cleanup_until", 0))
     if scen:
         earliest = max(earliest, scen.two_base_setup_loop, scen.mining_setup_loop)
         # Two working lines cannot exist during the first 15 seconds.
@@ -9829,6 +9829,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             ))
                                         elif ready:
                                             dstate.pop("cleared_at", None)
+                                            dstate.pop("upgrade_cleanup_until", None)
                                             scen = scenarios[dstate["scen_idx"]]
                                             need_p2_mtags = bool(scen.use_p2_main_base or scen.p2_worker_micro != "brawl")
                                             if need_p2_mtags and not dstate["p2_main_mineral_tags"] and gl < dstate["phase_start_loop"] + 28:
@@ -10108,6 +10109,15 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             for unm, _, _, _, _ in dstate["p2_pending_upgrades"]:
                                                 if force_mark or unm in dstate["p2_accepted_upgrades"]:
                                                     dstate["p2_done_upgrades"].add(unm)
+                                            # Zerg research structures can spawn Broodlings several loops
+                                            # after they die. Leave both clients in clearing until those
+                                            # units have appeared and can be removed.
+                                            if any(
+                                                UPGRADE_SPECS[name][0] == "Zerg"
+                                                for owner in ("p1", "p2")
+                                                for name, *_ in dstate[f"{owner}_pending_upgrades"]
+                                            ):
+                                                dstate["upgrade_cleanup_until"] = gl + 16
                                             dstate["p1_pending_upgrades"] = []
                                             dstate["p2_pending_upgrades"] = []
                                             dstate["p1_accepted_upgrades"] = set()
