@@ -22,6 +22,24 @@ recorded rush account game. This is a time window across releases. Use
 the filters for individual accounts, wins, losses, openings, maps and
 later starts. A game link opens the surrounding replay interval.
 
+Use **Opening choices** to check the plan before interpreting a timing
+gap. Each row keeps one played matchup and profile. Start with the
+first new town hall or the first Barracks, Gateway or Spawning Pool.
+An early Extractor attempt does not decide which of those came first.
+Then pick a numbered start. This compares each observed foundation
+with every pro side that reached that decision after the same tracked
+buildings on the same map halves in order. The sequence stops at
+simultaneous starts. Only prior starts enter the matching rule.
+
+The default compares all opposing openings in that matchup. Use the
+same opponent opening filter for a narrower retrospective check. A
+player might have committed before scouting the opponent. The choice
+table pools maps and patches from 2024 onward. Read the number of
+distinct pro games as well as the side counts in mirrors. An unfinished
+building can reflect a cancellation, damage or the end of the window.
+Keep it as an attempt. The sequence timing table still requires both
+sites to finish and pass the geometry checks.
+
 Use **Compare standard and rush** or **Compare accounts** to see the
 same placement and wall metrics for each played race and matchup.
 Random games count under the race drawn. Sides without a selected start
@@ -100,7 +118,11 @@ Scheduled Rust opening batches write their own `layouts.json` next to
 `comparison.json`. Check each profile's previous and candidate replays
 by the race drawn, including Random. The report checks both replay
 hashes and uses only the professional training split for comparisons.
-`opening_peers` stores the observations behind the wall rates. An
+`opening_peers` stores the observations behind the wall rates. In each
+game, `choices[0]` records expansion versus production. The remaining
+indices count foundation starts from one. Each decision includes
+`all` and `same` references for the full matchup and the same opposing
+opening. The raw counts include unfinished starts. An
 unavailable reference index leaves a diagnostic error in this file.
 The gameplay results remain usable. The combat-only batch has no build
 order to compare.

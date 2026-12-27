@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 from math import dist
 from pathlib import Path
 
+from layout_choices import TIMING_BUILDINGS, match_choices
 from maxout_manifest import manifest
 from play_review import BASE, FPS, clean, encode, norm_map, parse, profile, save
 from wall_drills import GROUND, GUARDS, SIZES, lanes, tiles, touches
@@ -52,11 +53,6 @@ WIDTHS = (
 )
 OPEN = round(360 * FPS)
 TIMING_SITE_TOLERANCE = 5
-TIMING_BUILDINGS = {
-    "T": ("SupplyDepot", "Barracks"),
-    "P": ("Pylon", "Gateway"),
-    "Z": ("Hatchery", "SpawningPool"),
-}
 WALL_EXPOSURE = {"depot": 0, "contact": 3, "gap": 5}
 WALL_WINDOWS = {"wall": None, "wall_opening": OPEN}
 
@@ -509,6 +505,8 @@ def nearer_second_hall(game, site):
 
 def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WINDOWS):
     # Each building and passage metric gets its own context and peers.
+    cutoff = wall_windows.get("wall_opening")
+    match_choices(sides, subject, OPEN if cutoff is None else min(cutoff, OPEN))
     pools = defaultdict(list)
     reference_sites = {}
     timing_pools = defaultdict(list)
@@ -751,6 +749,7 @@ def cards(report):
                     means = [sum(c) / len(c) for c in zip(*peers)]
                 metrics[metric] = {"status": status, "pro": means}
             game[window] = {"us": observations[g["sha"], g["side"]], "metrics": metrics}
+        game["choices"] = g.get("choices", [])
         game["timing"] = g.get("timing")
         game["second_hall"] = g.get("second_hall")
         game["timing_status"] = g.get("timing_status")
@@ -832,6 +831,7 @@ def main():
     fingerprint = hashlib.sha256()
     for name in (
         "layout_review.py",
+        "layout_choices.py",
         "layout_review.html",
         "wall_drills.py",
         "play_review.py",

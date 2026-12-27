@@ -14,11 +14,14 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 nav{display:flex;flex-wrap:wrap;gap:.5em 1.3em;margin:1em 0}
 :is(#comparison-profiles,#comparison-accounts) :is(th,td):nth-child(2){position:sticky;left:0;background:#1e3144;z-index:1}
 :is(#comparison-profiles,#comparison-accounts) th:nth-child(2){z-index:2}
+#choice-table :is(td,th){text-align:left;vertical-align:top}
+#choice-table td:nth-child(5){white-space:normal;min-width:9em;max-width:18em}
+#choice-table td:nth-child(7){color:#9fd7ca}
 </style>
 <header>REPLAY REVIEW &nbsp; / &nbsp; BASE LAYOUTS</header>
 <h1>Where we build and when we open the wall</h1>
 <p id="summary"></p><div id="alert"></div>
-<nav><a href="#profiles">Compare standard and rush</a><a href="#by-account">Compare accounts</a><a href="#wall-phase">Wall activity</a></nav>
+<nav><a href="#profiles">Compare standard and rush</a><a href="#by-account">Compare accounts</a><a href="#choices">Opening choices</a><a href="#wall-phase">Wall activity</a></nav>
 <div id="filters">
 <label>Accounts<select id="account"><option value="active">Standard and rush</option><option value="standard">Standard</option><option value="rush">Rush</option><option value="">All accounts</option></select></label>
 <label>Period<select id="period"><option value="recent">Since first Rust rush game</option><option value="upload">Since each account's latest upload</option><option value="">Full history</option></select></label>
@@ -47,6 +50,14 @@ nav{display:flex;flex-wrap:wrap;gap:.5em 1.3em;margin:1em 0}
 <div id="producer"></div>
 <details><summary>Compare by both openings</summary><div id="producer-openings"></div></details>
 <details><summary>Review the largest timing differences</summary><div id="producer-games"></div></details>
+<h2 id="choices">What did pros build next?</h2>
+<p>Start with the first new town hall or the first Barracks, Gateway or Spawning Pool. Select a numbered start to compare every tracked foundation in order, including gas and supply. Both views cover the first six minutes.</p>
+<label>Decision<select id="step"><option value="0">Expansion or production first</option></select></label>
+<label>Pro opponents<select id="context"><option value="all">All openings in this matchup</option><option value="same">Same opponent opening</option></select></label>
+<p id="choice-count"></p>
+<div id="choice-table"></div>
+<p>Each count shows <strong>starts</strong> and how many finished by six minutes. An unfinished start can be a cancel, a loss or a building still in progress. Forward means the enemy half. Mirror players count separately. Fewer than three pro games provide examples only.</p>
+<details><summary>How to read the choices</summary><p>Numbered starts require identical prior building types and map halves. We stop at simultaneous starts. Only sides with a recorded next decision enter the counts. The first production or expansion comparison ignores earlier supply and gas. These are choices across maps and patches, with no timing or site grade. The optional opponent label is a retrospective filter. A player may have made the decision before scouting the opening.</p></details>
 <h2>How fast do we execute the same construction sequence?</h2>
 <p>Compare the first Depot completion to Barracks start, Pylon completion to Gateway start, or first expansion Hatchery start to Pool start. A negative interval means production started first. This section uses the account, matchup and other game filters above.</p>
 <p>Each comparison requires the same played matchup and construction order through the two starts. Both buildings must serve the same role and be similarly placed. We require at least three distinct professional replays per benchmark. If fewer than three peers share the known opponent opening, the wider comparison is reported separately. Differences average each side’s gap from its own peers, in game seconds. Positive means later.</p>
@@ -94,6 +105,8 @@ for(const [id,key]of Object.entries({account:'name',level:'map',outcome:'outcome
  for(const name of [...new Set(games.map(g=>g[key]))].sort())$(id).add(new Option(name,name));
 }
 for(const kind of [...new Set(games.flatMap(g=>(g.sites??[]).map(b=>b[0])))].sort())$('building').add(new Option(kind,kind));
+const lastStart=games.reduce((n,g)=>Math.max(n,(g.choices??[]).length-1),0);
+for(let i=1;i<=lastStart;i++)$('step').add(new Option('Start '+i,String(i)));
 $('summary').textContent=games.length+' of '+data.requested+' ladder sides reviewed against '+data.training+' training replays. Latest game '+(games.map(g=>g.time).sort().at(-1)||'unavailable')+'.';
 $('unknown').textContent='Unscored tracker types '+JSON.stringify(data.unknown);
 if(data.errors.length)$('alert').textContent=data.errors.length+' unresolved sides or recordings. See the evidence file.';
@@ -127,6 +140,32 @@ function renderProducers(rows,labels,groups,keys){
     return [link(g,t.tick),...[g.name,g.matchup,g.opening,g.against,g.map,t.kind].map(escapeText),
      t.same_map+'/'+t.peer_count,pair(t.tick/22.4,t.pro.tick/22.4),pair(t.distance,t.pro.distance)];
    }));
+}
+function renderChoices(rows){
+ const step=Number($('step').value),same=$('context').value==='same';
+ const eligible=rows.filter(g=>g.choices?.[step]);
+ const groups=groupSides(eligible,g=>[[
+  races[g.matchup[0]],g.matchup,standard(g)?'Standard':rush(g)?'Rush':g.name,same?(g.against||'Unknown'):'All',
+  step>1?g.choices.slice(1,step).map(c=>c.kind).join(' → '):'-',
+ ]]);
+ function listing({counts,finished}){
+  return Object.entries(counts).sort(([a,n],[b,m])=>m-n||a.localeCompare(b))
+   .map(([kind,n])=>escapeText(kind)+' <strong>'+n+'</strong> ('+(finished[kind]||0)+' finished)').join('<br>')||'No observed choice';
+ }
+ const stats=g=>g.choices[step][same?'same':'all'];
+ const supported=eligible.filter(g=>stats(g).games>=3).length;
+ $('choice-count').textContent=eligible.length+' of '+rows.length+' sides show the decision. '+supported+' have at least three pro games with this context.';
+ table('choice-table',['Played race','Matchup','Profile','Faced','Earlier starts','Our choices','Pro choices','Pro games','Replay'],
+  groups.sort((a,b)=>a.labels[1].localeCompare(b.labels[1])||a.labels[2].localeCompare(b.labels[2])||b.sides.length-a.sides.length).map(({labels,sides})=>{
+   const ours={counts:{},finished:{}};
+   for(const g of sides){
+    const {kind,finished}=g.choices[step];
+    ours.counts[kind]=(ours.counts[kind]||0)+1;
+    if(finished)ours.finished[kind]=(ours.finished[kind]||0)+1;
+   }
+   const g=sides[0],pro=stats(g);
+   return [...labels.map(escapeText),listing(ours),listing(pro),pro.games,link(g,g.choices[step].tick)];
+  }));
 }
 function renderTiming(rows,labels){
  const accounts=new Map(), examples=new Map();
@@ -292,6 +331,7 @@ function render(){
   byOpening.map(({labels,sides})=>hallRow(labels.map(escapeText),sides)));
  const labels=p.map(row=>row[0]);
  renderProducers(rows,labels,byOpening,keys);
+ renderChoices(rows);
  renderTiming(rows,labels);
  const doorColumns=['Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'];
  table('doors',['Race or matchup',...doorColumns],d);

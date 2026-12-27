@@ -104,9 +104,16 @@ class LayoutTests(unittest.TestCase):
                 **extra,
             }
 
+        gateway = {
+            "kind": "Gateway",
+            "tick": 1000,
+            "finished": False,
+            "all": {"games": 5, "counts": {"Gateway": 5}, "finished": {"Gateway": 4}},
+            "same": {"games": 0, "counts": {}, "finished": {}},
+        }
         payload = {
             "games": [
-                game("Mothman-X", "PvZ", sites=sites, wall=wall),
+                game("Mothman-X", "PvZ", sites=sites, wall=wall, choices=[gateway]),
                 game("Mothman-X", "PvZ"),
                 game("Mothman-XR", "PvZ", sites=sites, wall_opening=wall),
                 game("Mothman-XR", "TvZ", wall_opening=wall, map="Ley Lines"),
@@ -147,6 +154,15 @@ const find=(id,race,matchup,profile,account)=>rows(id).find(
  r=>r[0]===race&&r[1]===matchup&&r[2]===profile&&(!account||r[3]===account));
 const profiles='comparison-profiles',accounts='comparison-accounts';
 const filter=(id,value)=>{elements[id].value=value;render();};
+const opening=()=>find('choice-table','Protoss','PvZ','Standard');
+assert.match(opening()[5],/Gateway.*0 finished/);
+assert.match(opening()[6],/Gateway.*4 finished/);
+assert.equal(opening()[7],'5');
+filter('context','same');
+assert.equal(opening()[3],'Rush');
+assert.equal(opening()[7],'0');
+filter('step','1');
+assert.deepEqual(rows('choice-table'),[]);
 const standardRow=find(profiles,'Protoss','PvZ','Standard');
 const rushRow=find(profiles,'Protoss','PvZ','Rush');
 assert.deepEqual(standardRow.slice(3,5),['1/2','1/1']);
@@ -379,6 +395,7 @@ assert.equal(inPeriod({name:'Mothman-X',time:'2026-12-27T00:00:01Z'},'upload'),f
         payload = cards({"games": games, "requested": 3, "errors": []})
         self.assertEqual(payload["games"][0]["matchup"], "TvZ")
         self.assertEqual(payload["games"][0]["timing"], timing)
+        self.assertEqual(payload["games"][0]["choices"], local["choices"])
         self.assertEqual(payload["games"][1]["timing_status"], "sparse")
 
     def test_live_timing_uses_hatchery_start_even_if_pool_started_first(self):
