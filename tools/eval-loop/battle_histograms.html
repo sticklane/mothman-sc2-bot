@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battle comparison · Mothman</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f5f0,#141a21);--ink:light-dark(#192831,#ebeef0);--paper:light-dark(#fff,#202933);--sub:light-dark(#586570,#b1c1cb);--line:light-dark(#d9e0e3,#43505b);--ours:light-dark(#2452ac,#85aeff);--them:light-dark(#007461,#52cfb1);--drill:light-dark(#ac5412,#f4ae65)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.48 system-ui,sans-serif}main{max-width:1120px;margin:auto;padding:28px 4vw 60px}header{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}h1,h2,p{margin:0}h1{font-size:clamp(26px,4vw,43px);letter-spacing:-.045em;line-height:1.12}h2{letter-spacing:-.023em;font-size:21px}small,.muted,label{font-size:13px;color:var(--sub)}p{margin-top:7px}button,select{background:var(--paper);color:var(--ink);font:inherit;border-radius:8px;border:1px solid var(--line);padding:9px;min-height:43px;max-width:100%}button{cursor:pointer}label{display:grid;min-width:0;gap:4px}select{font-size:15px;width:100%}#filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(154px,1fr));gap:12px;margin:25px 0 16px}.sheet{border:1px solid var(--line);background:var(--paper);padding:20px 24px;border-radius:14px;margin-top:16px}.barrow{display:grid;grid-template-columns:minmax(125px,22%) minmax(0,1fr) minmax(180px,26%);align-items:center;gap:12px;border-top:1px solid var(--line);padding:11px 0}.strips{display:grid;gap:3px}.strip{height:8px;background:color-mix(in srgb,var(--sub) 7%,transparent)}.strip>div{height:100%;background:var(--c)}.nums{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));font-size:14px;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}.series{color:var(--c)}.legend{display:flex;flex-wrap:wrap;gap:12px 24px;margin:16px 0;font-size:14px;font-weight:600}.legend span:before{content:"";display:inline-block;background:var(--c);width:12px;height:9px;margin-right:6px}.nav{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px}.nav button{padding:8px 11px}.nav button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}.tick{font-size:14px;overflow-wrap:anywhere}.smallrow{display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:8px}summary{cursor:pointer;font-weight:600}details{padding:14px 0;border-top:1px solid var(--line);margin-top:18px}.evidence{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}td,th{text-align:left;padding:10px 6px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.link{color:var(--ours)}.record{border-top:1px solid var(--line);padding:15px 0;display:grid;grid-template-columns:1fr 1fr;gap:9px}#chart{margin-top:14px}#chart .nums span{padding-left:3px}.empty{padding:16px 0}.num{font-variant-numeric:tabular-nums}
+@media(max-width:680px){main{padding:18px 12px}.sheet{padding:15px 12px}.barrow{grid-template-columns:minmax(0,1fr) 150px;gap:6px}.tick{grid-column:1/-1}.nums{font-size:12px}#filters{grid-template-columns:repeat(2,minmax(0,1fr))}select{font-size:16px}.record{grid-template-columns:1fr}.nav button{font-size:14px}.legend{gap:6px 12px;font-size:13px}}
+</style>
+</head>
+<body><main>
+<header><div><h1>Battle comparison</h1><p class="muted">Rust ladder · Professional replays · Live tactical drills</p></div>
+<button id="export">Export filtered CSV</button></header>
+<div id="filters">
+<label>Matchup<select id="match"><option value="">All matchups</option></select></label>
+<label>Rust ladder account<select id="bot"><option value="">All eight</option><option value="standard">Standard</option><option value="rush">Rush</option></select></label>
+<label>Game result<select id="result"><option value="">All results</option><option value="win">Wins</option><option value="loss">Losses</option><option value="tie">Draws</option></select></label>
+<label>Situation<select id="region"><option value="">Everywhere</option><option>Home main</option><option>Home expansion</option><option>Field</option><option>Enemy expansion</option><option>Enemy main</option></select></label>
+<label>Exchange size<select id="size"><option value="1">Any priced loss</option><option value="4">4+ losses</option><option value="10">10+ losses</option><option value="20">20+ losses</option></select></label>
+<label>Trade result<select id="trade"><option value="">All trades</option><option value="negative">Negative</option><option value="positive">Positive</option><option value="bad">Lost 500+</option><option value="good">Gained 500+</option></select></label>
+<label>Concurrent action<select id="pressure"><option value="">All exchanges</option><option value="1">Distant exchange</option><option value="0">Isolated start</option></select></label>
+<label>Unit involved<select id="unit"><option value="">Any friendly unit</option></select></label>
+</div>
+<div class="nav" id="nav" role="group" aria-label="Comparison"></div>
+<section class="sheet"><div class="smallrow"><h2 id="title"></h2><button id="mode">Show counts</button></div><p class="muted" id="description"></p>
+<div class="legend" id="legend" aria-live="polite"></div>
+<div id="chart"></div><button id="more" hidden>Show all rows</button>
+<p class="muted" id="scope"></p></section>
+<section class="sheet"><h2>Did the army unlock the ability?</h2>
+<p class="muted">Full games only. Each figure counts player-games for that race. Orders include retries once per player-game. A fielded Roach shows the starting composition, while a Ravager gives access to Bile. Access does not establish a good opportunity to cast.</p>
+<div id="access"></div></section>
+<section class="sheet"><h2>Review the exchanges</h2><p class="muted">The lowest net trades in this selection. Each row uses the local trade estimate.</p>
+<div id="games"></div></section>
+<details><summary>How to read the comparisons</summary>
+<p>Each exchange begins with an enemy-credited loss of a priced unit or structure. The nearest group within 18 map units of its first loss can absorb later deaths for 30 seconds. Each casualty belongs to one group. A distant exchange starts at least 25 units away within 12 seconds. Location uses the nearest completed, grounded town hall within 18 units. The last window of a game or drill can be shorter.</p>
+<p>Net value is the opposing losses minus our losses. The same estimated replacement prices in minerals plus gas apply to all cohorts. These prices cannot measure positional gain, lost mining time, spell costs or the result of an entire game. Exchanges without priced casualties are absent.</p>
+<p>Local type presence includes victims and credited last hitters. The army view uses live unit tags across the whole map immediately before the first loss, including support and excluding workers, standard Overlords and Interceptors. Composition pairs are the two most numerous army types, with alphabetical tie breaks. They can be away from the exchange.</p>
+<p>Located orders require a compatible target within 18 units from eight seconds before the first loss until the exchange closes. Each order goes to the closest qualifying exchange. Self casts and commands without locations appear only under whole-game abilities. Repeated orders count once per exchange or player-game per ability. A command can fail or be cancelled.</p>
+<p>Each pro game supplies two perspectives. The pro trade distribution pools both sides and is therefore symmetric before filtering. Each external ladder game supplies only our side. The Rust sample spans versions and patches differ. Ladder games started Dec 24 to 27, 2026 UTC. The 585 professional replays cover 2025 and 2026. Ability results exclude one unsupported professional command stream. Setup and temporary entities with no price are excluded from the trade calculation. Live drills use the qualified Rust first player, including the full playable interval once per replay. Their shorter duration and selected setups affect every comparison. The game-result filter excludes drills.</p>
+</details>
+<script type="application/json" id="source">__BATTLES__</script>
+<script>
+const data=JSON.parse(document.getElementById('source').textContent);
+const $=id=>document.getElementById(id);
+const cohorts=['ladder','pro','drill'], names=['Rust','Pros','Drills'], colors=['var(--ours)','var(--them)','var(--drill)'];
+const fmt=n=>n.toLocaleString('en-US'), human=n=>n.replace(/([a-z])([A-Z])/g,'$1 $2');
+const node=(kind,text,cls)=>{const el=document.createElement(kind);el.textContent=text;if(cls)el.className=cls;return el};
+const opt=(id,items)=>[...new Set(items)].sort().forEach(x=>$(id).add(new Option(human(x),x)));
+opt('match',data.map(p=>p.match));opt('bot',data.filter(p=>p.cohort==='ladder').map(p=>p.name));
+opt('unit',data.flatMap(g=>g.rows.flatMap(b=>b[6])));
+const risk=['−1,000 or worse','−999 to −500','−499 to −200','−199 to −1','Even','+1 to +199','+200 to +499','+500 to +999','+1,000 or more'];
+const net=n=>risk[[-1000,-500,-200,-1,0,199,499,999,Infinity].findIndex(x=>n<=x)];
+const worker=n=>n===0?'None':n===1?'1':n<=3?'2–3':n<=7?'4–7':n<=15?'8–15':'16+';
+function pair(row){const units=Object.entries(row[8]).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,2).map(t=>human(t[0])).sort();return units.join(' + ')||'No army observed'}
+const views=[
+['Trades','Net value per exchange','Estimated minerals plus gas. Positive trades favor the selected player.',b=>[net(b[2])],risk],
+['Situations','Where the first loss happened','Each exchange is counted once.',b=>[b[1]],['Home main','Home expansion','Field','Enemy expansion','Enemy main']],
+['Worker losses','Workers lost per exchange','Counts enemy-credited worker deaths.',b=>[worker(b[3])],['None','1','2–3','4–7','8–15','16+']],
+['Worker kills','Enemy workers killed per exchange','Counts credited kills by the selected player.',b=>[worker(b[4])],['None','1','2–3','4–7','8–15','16+']],
+['Composition','Most numerous army types','Top two by count across the map when the exchange began. A single label means only one type.',b=>[pair(b)]],
+['Our units','Our local unit and building types','Present as a casualty or credited killer. An exchange can contain multiple types.',b=>b[6].map(human)],
+['Enemy units','Opposing local unit and building types','Present as a casualty or credited killer. An exchange can contain multiple types.',b=>b[7].map(human)],
+['Targeted abilities','Exchanges with a nearby ability order','Only orders with a known target location. Missing command streams are excluded.',b=>b[9]],
+['All abilities','Player-games with at least one order','Includes untargeted commands. Whole-game rates include each player once. Drill exposure is shorter.',p=>Object.keys(p.orders)],
+['Army size','Army and support units across the map','Number of non-worker army units at the start of each exchange.',b=>{const n=Object.values(b[8]).reduce((a,b)=>a+b,0);return [n===0?'None':n<=5?'1–5':n<=10?'6–10':n<=20?'11–20':n<=40?'21–40':n<=80?'41–80':'81+']},['None','1–5','6–10','11–20','21–40','41–80','81+']]
+];
+let view=0,raw=false,expanded=false,last=[];
+views.forEach(([label],i)=>{const b=node('button',label);b.onclick=()=>{view=i;expanded=false;draw()};$('nav').append(b)});
+function filtered(){
+ const match=$('match').value,bot=$('bot').value,result=$('result').value,unit=$('unit').value,where=$('region').value,pressure=$('pressure').value;
+ const size=Number($('size').value),trade=$('trade').value;
+ const groups=cohorts.map(()=>[]);
+ for(const p of data){
+  if(match&&match!==p.match||result&&p.result!==result)continue;
+  if(p.cohort==='ladder'&&bot&&!(bot==='standard'?!p.name.endsWith('R'):bot==='rush'?p.name.endsWith('R'):p.name===bot))continue;
+  if([7,8].includes(view)&&p.orders===null)continue;
+  const rows=p.rows.filter(b=>b[5]>=size&&(!trade||({negative:b[2]<0,positive:b[2]>0,bad:b[2]<=-500,good:b[2]>=500})[trade])&&(!where||where===b[1])&&(!unit||b[6].includes(unit))&&(!pressure||String(b[10])===pressure));
+  if(!rows.length&&(where||unit||pressure||trade||size>1||view!==8))continue;
+  groups[cohorts.indexOf(p.cohort)].push({p,rows});
+ }
+ return groups;
+}
+function draw(){
+ const [,title,info,get,fixed]=views[view],game=view===8,groups=filtered();last=groups;
+ [...$('nav').children].forEach((e,i)=>e.setAttribute('aria-pressed',String(view===i)));
+ $('title').textContent=title;$('description').textContent=info;$('mode').textContent=raw?'Show percentages':'Show counts';
+ const buckets=groups.map(gs=>{const freq=new Map();let n=0;for(const {p,rows} of gs){for(const b of game?[p]:rows){n++;for(const label of get(b))freq.set(label,(freq.get(label)||0)+1)}}return {freq,n}});
+ const value=(b,k)=>b.n?(b.freq.get(k)||0)/(raw?1:b.n):0;
+ const peak=k=>Math.max(...buckets.map(b=>value(b,k)));
+ const labels=fixed||[...new Set(buckets.flatMap(b=>[...b.freq.keys()]))].sort((a,b)=>peak(b)-peak(a)||a.localeCompare(b));
+ const max=Math.max(.0001,...labels.map(peak));const shown=expanded?labels:labels.slice(0,14);
+ $('legend').replaceChildren();$('chart').replaceChildren();
+ buckets.forEach((b,i)=>{const e=node('span',names[i]+' '+(b.n?fmt(b.n):'—'),'series');e.style.setProperty('--c',colors[i]);$('legend').append(e)});
+ $('scope').textContent='Denominators in bar order · '+(game?'player-games with decoded commands. Local filters select whole games containing a matching exchange.':'exchange perspectives. Dashes indicate no eligible data.')+' '+(raw?'':'Each cohort is normalized separately.');
+ if(!buckets.some(b=>b.n)||!labels.length)$('chart').append(node('p','No observations in this selection.','empty'));
+ else for(const label of shown){
+  const line=node('div','','barrow'),bars=node('div','','strips'),nums=node('div','','nums');
+  line.append(node('div',label,'tick'),bars,nums);
+  buckets.forEach((b,i)=>{const n=b.freq.get(label)||0,v=value(b,label),bar=node('div','','strip'),fill=node('div','');
+    fill.style.setProperty('--c',colors[i]);fill.style.width=(100*v/max)+'%';bar.append(fill);bars.append(bar);
+    const t=node('span',!b.n?'—':raw?fmt(n):n&&v<.0005?'<0.1%':(v*100).toFixed(1)+'%','series');t.style.setProperty('--c',colors[i]);t.setAttribute('aria-label',names[i]+' '+n+' of '+b.n);nums.append(t);
+  });$('chart').append(line);
+ }
+ $('more').hidden=labels.length<=14;$('more').textContent=expanded?'Show top 14':'Show all '+labels.length;
+ $('access').replaceChildren();
+ for(const race of ['T','P','Z']){
+  const group=node('div','','record');
+  for(const i of [0,1]){
+   const cases=groups[i].filter(g=>g.p.match[0]===race&&g.p.access).map(g=>g.p);
+   if(!cases.length)continue;
+   const [unit,,skill]=cases[0].access,el=node('div','');
+   el.append(node('strong',names[i]+' · '+skill+' · '+cases.length+' games'));
+   const decoded=cases.filter(p=>p.orders!==null);
+   const info=unit+' present '+cases.filter(p=>p.access[1]).length+' · '+(race==='Z'?'Ravager present ':'Research completed ')+cases.filter(p=>p.access[3]).length+' · Order issued '+decoded.filter(p=>p.orders[skill]).length+' / '+decoded.length+' decoded';
+   el.append(node('p',info,'muted'));group.append(el);
+  }
+  if(group.children.length)$('access').append(group);
+ }
+ $('games').replaceChildren();
+ groups.forEach((gs,i)=>{let worst=null;for(const {p,rows} of gs)for(const b of rows)if(!worst||worst.b[2]>b[2])worst={p,b};if(!worst)return;
+  const {p,b}=worst,line=node('div','','record'),time=Math.floor(b[0]/22.4),key=node('div','');
+  key.append(node('strong',names[i]+' · '+p.name+' '+p.match+' · '+Math.floor(time/60)+':'+String(time%60).padStart(2,'0')));
+  const detail=node('p',p.map+' · '+p.patch+' · '+p.id,'muted');detail.style.overflowWrap='anywhere';key.append(detail);
+  if(i===0){const link=node('a','AI Arena match','link');link.href='https://aiarena.net/matches/'+Number(p.id)+'/';key.append(link)}
+  const pitch=node('div',b[1]+' · '+fmt(b[2])+' net · '+b[3]+' workers lost');pitch.append(node('p',b[6].map(human).join(', ')+' vs '+b[7].map(human).join(', '),'muted'));
+  line.append(key,pitch);$('games').append(line);
+ });
+}
+$('mode').onclick=()=>{raw=!raw;draw()};$('more').onclick=()=>{expanded=!expanded;draw()};
+document.querySelectorAll('select').forEach(el=>el.onchange=()=>{expanded=false;draw()});
+$('export').onclick=()=>{
+ const rows=[['source','replay','patch','player','matchup','game_result','loop','x','y','situation','net','workers_lost','workers_killed','our_types','their_types','global_army','targeted_orders','concurrent','full_game_orders']];
+ for(const gs of last)for(const {p,rows:bs} of gs)for(const b of bs.length?bs:[null]){
+ const info=b?[b[0],b[11],b[12],b[1],b[2],b[3],b[4],b[6].join('|'),b[7].join('|'),JSON.stringify(b[8]),p.orders?b[9].join('|'):'unknown',b[10]]:Array(12).fill('');
+ rows.push([p.cohort,p.id,p.patch,p.name,p.match,p.result,...info,JSON.stringify(p.orders)])}
+ const csv=rows.map(r=>r.map(v=>'"'+(typeof v==='string'&&/^[=+@-]/.test(v)?"'":"")+String(v).replaceAll('"','""')+'"').join(',')).join('\r\n');
+ const a=node('a','');a.download='battle-comparison.csv';a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+};
+draw();
+</script></main></body></html>

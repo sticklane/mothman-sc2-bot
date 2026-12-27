@@ -20,23 +20,24 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Can we keep the economy alive through a worker rush?** The
-current Rust build cleared all 18 direct attacks. In the nine side attacks
-with three attacker types, eight cleared by 2:30. Against Drones the Terran
-rush recovered from five SCVs to ten mining and three Marines. Six Drones
-stayed outside the wall for the last 75 seconds. One Barracks remained
-unfinished. Count this separately from a wipe or a clear.
-
-Use the earlier Zerg and Terran wipes to test whether the ledger can
-preserve a path to the next miner and first defender until income resumes.
-Zerg had 20 minerals left. Terran lost the builders on three Barracks.
-The private Terran spending test changed only one of three decisions.
-The Zerg reserve could disappear when the threat flag dropped. Neither
-experiment shipped. Require an actual changed purchase and track deposits
-and defender arrival. See `transition-1319/terran-foundation/report.md`,
-`transition-1319/defense.md` and `relief-1403/comparisons.md`.
+**Dec 27. Do the ladder plans unlock the abilities we practice?**
+Across 556 pre-release ladder replays no Rust Terran completed Stim, no
+Protoss completed Blink and no Zerg fielded a Ravager. Start with the
+explicit Stim setting in the ladder launch path. Trace the planned purchase,
+its first displaced order and the effect on a subsequent defense. Compare
+like armies under pressure and in a quiet opening. Keep the same APM limits.
+See [battle comparisons](BATTLE-HISTOGRAMS.md) for matchup coverage and
+the expansion defense cases missing from live practice.
 
 ## Earlier decisions
+
+**Dec 27. Preserve a path to mining through a worker rush.** Shipped
+7de1b61b3378 on all eight Rust accounts. In paired side attacks clears rose
+from 7/12 to 12/12, worker deaths fell from 116 to 86 and minerals mined
+rose from 9,445 to 10,790. Both builds cleared 18/18 direct attacks.
+Three extreme cases ended with just one miner. In ten auxiliary tactics
+cases wins held at four and losses rose from three to five. The cause is
+unresolved. See `restart-1414/report.md` and `restart-1414/paired.md`.
 
 **Dec 27. Reinforce workers already fighting.** All eight Rust profiles
 received 260517d563e6. On Torches in the reconstruction of 5238463,
