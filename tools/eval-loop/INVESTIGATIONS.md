@@ -20,6 +20,52 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
+**Dec 27, how many units reach the next fight together?** Start with
+[Protoss rush 5240524](https://aiarena.net/matches/5240524/) and
+[Zerg rush 5240038](https://aiarena.net/matches/5240038/) on 919a3ec3e8f7.
+In PvP a scout occupied two Zealots after six were ready. The first
+attack toward the rival main selected one. By loop 7200 we had lost
+11 Zealots and three Stalkers. The opponent lost only three Probes
+in the entire game. In ZvZ the 12 Lings killed three Drones. The second
+Hatchery finished 143 seconds behind the opponent and six early samples
+showed zero Larva. We sent Roaches in small groups and lost 24 for one
+Roach and 19 Lings between loops 6000 and 9999. Both sides had 35 active
+workers at loop 9600 but our army was worth 525 against 1775. See
+`return-1238/fresh/pr.md` and `return-1238/fresh/zr.md`.
+
+Compare the units that can fire together at arrival, support lost en route
+and damage to enemy mining. Preserve the successful 12-Ling launch.
+In two earlier losses the bot returned units to an old objective as soon
+as their retreat completed. The command history ruled out overwriting an
+active retreat at those moments. Across 64 pro games just 12 of 676
+sampled ranged returns selected a single unit. Selection alone cannot
+measure nearby support. Two regroup rules reduced isolated orders but
+hurt some team trades. Leave both out. See `return-1238/trace/report.md`,
+`return-1238/model/report.md` and `return-1238/pro/report.md`.
+
+**Late game stress case.** In [Random vs SicToss](https://aiarena.net/matches/5239539/)
+our Zerg killed all 154 Probes. From the first persistent zero-worker
+sample at 25:14 to the 45-minute draw, we lost 1,182 Lings and 130
+Roaches. They lost three Stalkers, one Colossus and five buildings.
+Tracker army losses increased by 42,725 against 1,025. Our gas bank
+never exceeded 79 in samples after 25 minutes. Only Ling speed completed.
+Test saving resources for tech and changing the army before committing
+another wave. Use only observed enemy forces and our own repeated losses
+to drive the bot. Keep opponent income as a replay label. See
+`return-1238/fresh/draw.txt` and `return-1238/draw.py`.
+
+**Defensive Blink and spending at full supply.** Keep the change in
+f93bbef02841 for ladder evaluation. The first 24 paired openings had
+identical orders. In [the Blink drills](SITUATION-TRAINING.md#check-defensive-blink)
+all 133 accepted casts followed damage. The candidate won two, drew one
+and lost five against eight losses for control. The player who lost
+5240524 never built a Council. Do not attribute its loss to Blink.
+On Magannatha standard Protoss spent another 132 loops supply-blocked
+before 200. Rush could finally start a Council at 200 because a worker
+that could not fit stopped blocking research and construction. The
+upgrade finished only 40 loops before the limit. See
+`return-1238/tech/cap/report.md`.
+
 1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.

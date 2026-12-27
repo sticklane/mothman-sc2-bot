@@ -144,6 +144,35 @@ eight-profile evidence and smoke the proposed mixed lineup. Verify all
 actual mixed roster as the next baseline. The full candidate directory
 also contains experimental packages that remain offline.
 
+### Check defensive Blink
+
+Replay the Acropolis fight with 12 Stalkers against 16 speed Roaches
+and three Ravagers. Use fresh directories under the local arena. Run
+the same packages with and without the scripted Bile casts.
+
+```bash
+arena="$HOME/sc2-local-arena"
+out="$arena/eval-loop/runtime/checks/blink-$(date +%s%N)"
+prior=ladder/refresh/previous/Mothman-P.zip
+candidate=ladder/refresh/candidate/Mothman-P.zip
+export PYTHONPATH="$PWD:$PWD/tools:$arena/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python3 -B tools/eval-loop/blink_drill.py "$out/quiet" "$prior" "$candidate"
+python3 -B tools/eval-loop/blink_drill.py "$out/bile" "$prior" "$candidate" --dummy-ravager-bile
+```
+
+Read each `summary.json` for initial rosters, orders, observed spell
+effects, survivors and estimated trade. Confirm injury and weapon
+cooldown in the last player observation before each Blink. Compare
+the whole formation after it fires again. Repeat close results.
+Matching map, spawn and requested seed can still give different
+initial attack cooldowns. See `return-1238/trace/entry.md`.
+
+To check whether the upgrade is reachable without granting it, use
+`maxout_prefix.py` for P-v-T and PR-v-T on Magannatha with
+`--seed 5239143 --limit 20160 --through-limit`. Inspect the first
+changed purchase, its receipt, completion, time capped below 200 and
+first cast. Stopping at 200 misses the rush Council purchase.
+
 ### Replay a rush with a moving defender
 
 Use the Random rush Terran draw against Protoss on Magannatha to test
