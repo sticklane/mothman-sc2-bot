@@ -798,6 +798,9 @@ pub fn play(
         if race == WorkerRace::Protoss {
             frame.prepare_warps(&mut game, &world, &data, &structures)?;
         }
+        if operations.seek_flight(&structures) && !threatened {
+            frame.request_fighter(&world, &data, stats.lair_order);
+        }
         let queens = frame.queen.as_ref().map_or(&[][..], |q| q.completed_tags());
         let buffs = world
             .allies

@@ -34,6 +34,34 @@ pub(super) enum Decision<'a> {
 }
 
 impl Plan {
+    /// One airborne attacker can reach a building over impassable terrain.
+    /// Use the normal production line, including its physical prerequisites.
+    pub fn fighter(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
+        let (unit, kind) = match race {
+            WorkerRace::Zerg => return Self::observe(world, data, race),
+            WorkerRace::Protoss => (78, OpeningBuilding::Stargate), // Phoenix
+            WorkerRace::Terran => (35, OpeningBuilding::Starport),  // Viking
+        };
+        let product = CombatProduction::observe_unit(world, data, unit, kind.kind(), race)?;
+        let site = ProductionBuilding::observe(world, data, kind)?;
+        let (kind, building) = if race == WorkerRace::Terran
+            && !site.prerequisites_ready()
+            && !site.observed_pending()
+            && !site.goal_already_complete()
+        {
+            let factory = OpeningBuilding::Factory;
+            (factory, ProductionBuilding::observe(world, data, factory)?)
+        } else {
+            (kind, site)
+        };
+        Some(Self {
+            kind,
+            building,
+            lab: None,
+            unit: product,
+        })
+    }
+
     pub fn observe(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
         let (kind, lab) = match race {
             WorkerRace::Terran => (

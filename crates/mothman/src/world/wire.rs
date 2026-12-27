@@ -353,8 +353,19 @@ pub(super) struct StartRaw {
     pub terrain: Option<Image>,
     #[prost(message, optional, tag = "4")]
     pub placement: Option<Image>,
+    #[prost(message, optional, tag = "5")]
+    pub playable_area: Option<Rectangle>,
     #[prost(message, repeated, tag = "6")]
     pub start_locations: Vec<Point>,
+}
+
+#[derive(Message)]
+pub(super) struct Rectangle {
+    // PointI and Size use the same two int32 fields.
+    #[prost(message, optional, tag = "1")]
+    pub low: Option<Size>,
+    #[prost(message, optional, tag = "2")]
+    pub high: Option<Size>,
 }
 
 #[derive(Message)]

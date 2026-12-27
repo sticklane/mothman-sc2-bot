@@ -250,6 +250,7 @@ pub struct Frame {
     pub(super) gas: Option<GasProduction>,
     research: Option<(OpeningBuilding, ProductionBuilding)>,
     pub support: Option<super::support_tech::Plan>,
+    hunt: bool,
     pub threatened: bool,
     pub worker_raid: bool,
     pub advanced: Option<CombatProduction>,
@@ -572,6 +573,7 @@ impl Frame {
             prepared_supply: None,
             gas_receipt: None,
             support: None,
+            hunt: false,
             threatened: false,
             worker_raid: false,
             book_gas_due: false,
@@ -617,6 +619,41 @@ impl Frame {
                 .ok_or("missing rush production data")?;
         self.rush = Some(goal);
         Ok(())
+    }
+
+    pub(super) fn request_fighter(&mut self, world: &World, data: &UnitData, last: Option<u32>) {
+        if self.rush.is_some()
+            || self.opening.is_some()
+            || self.book_order.is_some()
+            || self.worker_raid
+            || self.shelter
+            || self.threatened
+            || self.gas.is_none()
+            || self.natural.is_none()
+            || world.allies.values().any(|u| {
+                u.flying
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && data
+                        .units
+                        .get(&u.kind)
+                        .is_some_and(|k| !k.structure && k.air_range > 0.)
+            })
+        {
+            return;
+        }
+        let Some(plan) = super::support_tech::Plan::fighter(world, data, self.race) else {
+            return;
+        };
+        if plan.committed() {
+            return;
+        }
+        if self.race == WorkerRace::Zerg {
+            self.roach_tech = roach_tech::Plan::lair(self, world, data, last);
+        }
+        self.hunt = true;
+        self.support = Some(plan);
     }
 
     pub fn counter_air(
@@ -1826,7 +1863,7 @@ impl Frame {
             }
         }
         let mut floor = 0;
-        let counter_air = self.race == WorkerRace::Zerg && self.support.is_some();
+        let counter_air = self.hunt || (self.race == WorkerRace::Zerg && self.support.is_some());
         if counter_air && let Some(plan) = &self.support {
             floor = if plan.building.goal_already_complete() || plan.building.observed_pending() {
                 plan.unit.price().gas
@@ -1910,6 +1947,18 @@ impl Frame {
                 }
             }
         }
+        // At the hard cap, leave a place for the fighter while its building
+        // finishes. Supply orders have already had their turn above.
+        if self.hunt
+            && world.food_cap >= 200
+            && let Some(plan) = &self.support
+        {
+            ledger.protect(Resources {
+                supply_halves: plan.unit.price().supply_halves,
+                ..Resources::default()
+            });
+        }
+        let bank = ledger.available();
         if self.rush.is_none()
             && let Some((ability, price, candidates)) =
                 self.orbital_purchase(world, data, bank, build_natural)

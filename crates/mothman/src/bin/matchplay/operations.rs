@@ -28,6 +28,8 @@ pub(super) mod divert;
 mod flank;
 #[path = "operations/guard.rs"]
 mod guard;
+#[path = "operations/hunt.rs"]
+mod hunt;
 #[path = "operations/intercept.rs"]
 mod intercept;
 pub(super) use intercept::guard_air;
@@ -95,6 +97,7 @@ pub struct Operations {
     wave_members: BTreeSet<u64>,
     assembled: Vec<u64>,
     structures: BTreeMap<u64, Structure>,
+    hunt: hunt::Hunt,
     objective: Option<Point>,
     visited: Vec<Point>,
     resource_lines: Vec<Point>,
@@ -467,6 +470,7 @@ impl Operations {
             .collect();
         if !air_only.is_empty() {
             guard_air(world, data, map, ARMY, &air_only, external);
+            self.hunt.pursue(world, map, &air_only, external);
             force.retain(|u| air_only.binary_search(&u.tag).is_err());
         }
         let mut covered = self.intercept(world, data, map, &visible, &mut force, external);
@@ -989,6 +993,87 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         map
+    }
+
+    #[test]
+    fn a_fighter_checks_fog_then_retargets_only_its_own_search_order() {
+        let (mut world, mut data, mut map) = fixture();
+        map.playable = ((2, 2), (15, 15));
+        data.units.insert(134, data.units[&18].clone());
+        data.units.insert(
+            112,
+            UnitType {
+                air_range: 6.,
+                food_required: 2.,
+                ..Default::default()
+            },
+        );
+        for tag in [2, 3] {
+            let mut fighter = unit(tag, 112, 3., 4.);
+            fighter.flying = true;
+            world.allies.insert(tag, fighter);
+        }
+        let mut orbital = unit(10, 134, 9., 14.);
+        orbital.flying = true;
+        world.enemies.insert(10, orbital.clone());
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        let mut ops = Operations::default();
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        world.enemies.clear();
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        let mut orders = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].target, Target::Point { x: 9., y: 14. });
+        assert!(orders[0].intent.metered());
+        world.allies.get_mut(&2).unwrap().orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((9., 14.)),
+        });
+        orders.clear();
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+        orbital.x = 12.;
+        world.enemies.insert(10, orbital);
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].target, Target::Unit(10));
+        assert_eq!(orders[0].tags, [2]);
+        orders.clear();
+        world.allies.get_mut(&2).unwrap().orders[0].point = Some((4., 8.));
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert!(orders.is_empty());
+        world.dead_units.push(10);
+        history.observe(&world, &data);
+        assert!(!ops.seek_flight(&history));
+    }
+
+    #[test]
+    fn a_proxy_flyover_or_a_landed_hall_does_not_trigger_a_tech_switch() {
+        let (mut world, mut data, _) = fixture();
+        data.units.insert(46, data.units[&18].clone());
+        let mut proxy = unit(8, 46, 7., 5.);
+        proxy.flying = true;
+        world.enemies.insert(8, proxy);
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        let mut ops = Operations::default();
+        history.observe(&world, &data);
+        assert!(!ops.seek_flight(&history));
+        world.enemies.insert(9, unit(9, 18, 14., 14.));
+        history.observe(&world, &data);
+        assert!(!ops.seek_flight(&history));
+        world.dead_units.push(9);
+        history.observe(&world, &data);
+        assert!(ops.seek_flight(&history));
+        world.enemies.get_mut(&8).unwrap().flying = false;
+        history.observe(&world, &data);
+        assert!(!ops.seek_flight(&history));
     }
 
     #[test]

@@ -799,6 +799,8 @@ impl UnitData {
 pub struct MapInfo {
     pub width: u32,
     pub height: u32,
+    /// The camera and flying units can reach this rectangle, including cliffs.
+    pub playable: ((u32, u32), (u32, u32)),
     pub start_locations: Vec<(f32, f32)>,
     pathing: Grid,
     placement: Option<Grid>,
@@ -830,9 +832,27 @@ impl MapInfo {
             .and_then(|img| Grid::from_wire(img).ok())
             .filter(|g| !g.packed && (g.width, g.height) == (pathing.width, pathing.height))
             .map(|g| g.pixels);
+        let extent = (pathing.width as u32, pathing.height as u32);
+        let playable = raw
+            .playable_area
+            .and_then(|area| {
+                let (a, b) = (area.low?, area.high?);
+                (0 <= a.width
+                    && a.width < b.width
+                    && b.width as u32 <= extent.0
+                    && 0 <= a.height
+                    && a.height < b.height
+                    && b.height as u32 <= extent.1)
+                    .then_some((
+                        (a.width as u32, a.height as u32),
+                        (b.width as u32, b.height as u32),
+                    ))
+            })
+            .unwrap_or(((0, 0), extent));
         Ok(Self {
             terrain,
             placement,
+            playable,
             width: pathing.width as u32,
             height: pathing.height as u32,
             start_locations,
