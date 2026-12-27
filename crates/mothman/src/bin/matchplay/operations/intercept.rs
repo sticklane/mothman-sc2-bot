@@ -325,7 +325,7 @@ impl Operations {
                 let mut local_help = nearby;
                 let mut commit = false;
                 let count = choices.len();
-                for (route, eta, u, remote) in choices {
+                for (route, eta, u, remote) in choices.iter().copied() {
                     local_help &= !remote;
                     arrival = arrival.max(eta.max(u.cooldown / 16.));
                     assigned.push(u);
@@ -345,7 +345,11 @@ impl Operations {
                     } else {
                         mine || strength >= threat
                     };
-                    let timely = assembled && can_relieve(&assigned, &raid, base, arrival, data);
+                    let next = choices
+                        .get(assigned.len())
+                        .map(|(_, eta, u, _)| eta.max(u.cooldown / 16.));
+                    let timely =
+                        assembled && can_relieve(&assigned, &raid, base, arrival, next, data);
                     if dispatch(local_help, supported, assembled, timely) {
                         commit = true;
                         break;

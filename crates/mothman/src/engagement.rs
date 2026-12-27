@@ -186,6 +186,7 @@ pub fn can_relieve(
     raid: &[&Unit],
     hall: &Unit,
     arrival: f32,
+    next_arrival: Option<f32>,
     data: &UnitData,
 ) -> bool {
     let Some((_, clear)) = exposure(group, raid, data) else {
@@ -197,9 +198,16 @@ pub fn can_relieve(
     let Some((deadline, _)) = focused_fire(raid, &[hall], data, true) else {
         return false;
     };
-    // With equal defenders falling in sequence, their mean firing time is
-    // midway between the first and last loss. Approximate mixed groups alike.
-    arrival >= 0. && arrival + clear < deadline && clear < (first + endurance) * 0.5
+    // Prefer enough cover to win even as defenders fall in sequence.
+    // If no one else can join before first loss and still save the hall,
+    // judge both sides under the same sustained fire assumption.
+    let support = next_arrival.is_some_and(|t| t <= arrival + first && t + clear < deadline);
+    let window = if support {
+        (first + endurance) * 0.5
+    } else {
+        endurance
+    };
+    arrival >= 0. && arrival + clear < deadline && clear < window
 }
 
 pub(crate) fn focused_fire(
@@ -451,10 +459,10 @@ mod tests {
         let raid = [&enemy];
         // Two defenders clear this opponent in five seconds. The hall
         // lasts 30 seconds under the same attack. A solo duel is a tie.
-        assert!(!can_relieve(&[&a], &raid, &hall, 0., &data));
-        assert!(can_relieve(&[&a, &b], &raid, &hall, 24., &data));
-        assert!(!can_relieve(&[&a, &b], &raid, &hall, 25., &data));
-        assert!(!can_relieve(&[&a, &b], &raid, &hall, f32::NAN, &data));
+        assert!(!can_relieve(&[&a], &raid, &hall, 0., None, &data));
+        assert!(can_relieve(&[&a, &b], &raid, &hall, 24., None, &data));
+        assert!(!can_relieve(&[&a, &b], &raid, &hall, 25., None, &data));
+        assert!(!can_relieve(&[&a, &b], &raid, &hall, f32::NAN, None, &data));
         let mut weak = b.clone();
         weak.health = 1.;
         assert!(!can_relieve(
@@ -462,8 +470,31 @@ mod tests {
             &[&enemy, &actor(5, 2)],
             &hall,
             0.,
+            None,
             &data
         ));
+    }
+
+    #[test]
+    fn relief_compares_both_squads_under_the_same_fire_assumption() {
+        let data = profiles();
+        let mut group = [actor(1, 1), actor(2, 1), actor(3, 1)];
+        for u in &mut group {
+            u.health = 40.;
+        }
+        let attackers = [actor(4, 1), actor(5, 1)];
+        let raid = [&attackers[0], &attackers[1]];
+        let mut hall = actor(6, 1);
+        hall.health = 1000.;
+        let can_save = |units: &[&Unit]| can_relieve(units, &raid, &hall, 1., None, &data);
+        assert!(!can_save(&[&group[0], &group[1]]));
+        let all = group.each_ref();
+        assert!(can_save(&all));
+        assert!(!can_relieve(&all, &raid, &hall, 1., Some(1.), &data));
+        assert!(can_relieve(&all, &raid, &hall, 1., Some(20.), &data));
+        let mut weak = group[0].clone();
+        weak.health = 1.;
+        assert!(!can_save(&[&weak, &group[1]]));
     }
 
     #[test]

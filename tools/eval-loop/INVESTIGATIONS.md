@@ -31,9 +31,20 @@ decisions. Historical Racket experiments are outside the active queue.
    62 SCVs. In [12 follow-up drills](RUST-ENTRY.md#defend-against-a-second-reaper-raid)
    the attacked Command Center fell every time. Three deaths had no
    enemy kill credit. The release comparison still shows 14 completed
-   bases lost before and 12 after. Next isolate when a fight becomes
-   unwinnable and whether the squad can regroup before the next wave.
-   Count bases, surviving defenders, workers and collection at both sites.
+   bases lost before and 12 after. In [5239431](https://aiarena.net/matches/5239431/)
+   Tempests killed 45 of 50 lost Drones. Both Lairs fell before the first
+   Corruptor arrived. See `relief-0344/zerg/evidence.md`.
+
+   **Dec 27, Terran base recovery.** Keep the overnight builds fixed.
+   Against source 6d2bbddf, the follow-up lost two completed bases
+   instead of ten in 12 paired raids. Five of the six targets in the
+   returning Reaper cases were still airborne at cutoff. Four separate
+   [recovery trials](RUST-ENTRY.md#check-whether-a-lifted-base-recovers)
+   confirmed SCV births at all four rescued bases with scripted help.
+   Total minerals fell in both sets. See `relief-0344/report.md`.
+   Next test whether available defenders can clear a lifted base's
+   landing site without leaving another line exposed. Require resumed
+   mining and compare total collection before considering a release.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

@@ -1,15 +1,25 @@
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from evacuation_drill import NORTH, SOUTH, line, scenario
 from line_pressure import (
+    HOME,
+    MARINE_POSTS,
     MOBILE,
+    RESCUE_CASES,
+    check_rescue,
+    hall_recovery,
     mobile_response,
     raid_groups,
     response_at_hall,
     return_raid,
     review,
+)
+from line_pressure import (
+    main as pressure_main,
 )
 from line_pressure import scenario as pressure
 
@@ -47,6 +57,13 @@ class EvacuationTests(unittest.TestCase):
                 )
             self.assertEqual("advance_points" in alone, prefix == "cross")
 
+    def test_light_raids_only_vary_the_second_wave(self):
+        for case, count in (("cross-four", 4), ("cross-six", 6)):
+            expected = pressure("cross-alone")
+            self.assertEqual(expected["front"].pop()["kind"], 53)
+            expected["front"][-1]["count"] = count
+            self.assertEqual(pressure(case), expected)
+
     def test_return_raid_splits_losses_after_the_spawn_observation(self):
         samples = [{"units": [], "commands": [], "tick": t} for t in range(0, 725, 4)]
         squad = [[t, False, 48, 60, 52, 45, 0] for t in range(1, 7)]
@@ -59,6 +76,133 @@ class EvacuationTests(unittest.TestCase):
         self.assertEqual(result["later_losses"], {"SCV": 1})
         with self.assertRaisesRegex(ValueError, "missing or displaced"):
             return_raid(samples, "cross-away", deaths)
+
+    def test_rescue_cases_only_add_the_late_squad(self):
+        self.assertEqual(
+            set(RESCUE_CASES),
+            {
+                "cross-alone-rescue",
+                "cross-near-rescue",
+                "reaper-alone-rescue",
+                "reaper-near-rescue",
+            },
+        )
+        for key, parent in RESCUE_CASES.items():
+            with self.subTest(key=key):
+                spec = pressure(key)
+                x, y = MARINE_POSTS["south" if key.startswith("cross") else "north"]
+                self.assertEqual(
+                    spec["front"].pop(),
+                    {
+                        "tick": 1416,
+                        "ally": True,
+                        "kind": 48,
+                        "count": 30,
+                        "dx": x - HOME[0],
+                        "dy": y - HOME[1],
+                    },
+                )
+                self.assertEqual(spec, pressure(parent))
+
+        with patch("line_pressure.run_cases") as run, redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                pressure_main(["--cases", "cross-alone-rescue", "--limit", "2016"])
+            run.assert_not_called()
+            pressure_main(["--cases", "cross-alone-rescue", "--limit", "2464"])
+            self.assertEqual(
+                run.call_args.kwargs["argv"],
+                [
+                    "--cases",
+                    "cross-alone-rescue",
+                    "--limit",
+                    "2464",
+                ],
+            )
+            pressure_main([])
+            self.assertTrue(
+                RESCUE_CASES.keys().isdisjoint(run.call_args.kwargs["argv"])
+            )
+        with self.assertRaisesRegex(ValueError, "rescue cases require"):
+            review(Path("cross-alone-rescue.json"), 2016, {})
+
+    def test_rescue_requires_all_thirty_new_marines_at_the_intended_post(self):
+        samples = [{} for _ in range(356)]
+        squad = [[tag, False, 48, 60, 34, 45] for tag in range(1, 31)]
+        samples[354] = {"units": []}
+        samples[355] = {"units": squad}
+        check_rescue(samples, "south")
+        with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
+            check_rescue(samples, "north")
+        samples[354]["units"] = [squad[-1]]
+        with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
+            check_rescue(samples, "south")
+        samples[354]["units"] = []
+        squad[-1] = squad[-2]
+        with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
+            check_rescue(samples, "south")
+
+    def test_hall_recovery_follows_the_original_tag_through_flight(self):
+        tag = (1 << 32) | (2 << 18) | 1
+        old = [tag, False, 18, *SOUTH, 1000, 0, None]
+        flying = [tag, False, 36, *SOUTH, 800, 0, None]
+        landed = [tag, False, 18, 66, 34, 800, 0, None]
+        other = [tag + 1, False, 18, *SOUTH, 1500, 0, None]
+        train = {"tags": [tag], "ability": 524, "code": 1}
+        samples = [{"tick": t, "units": [], "commands": []} for t in range(0, 33, 4)]
+        for n, units in enumerate(
+            ([old], [flying], [flying], [landed], [landed], [landed]), 3
+        ):
+            samples[n]["units"] = units
+        samples[4]["commands"] = [train]
+        samples[6]["commands"] = [{**train, "code": 2}, {**train, "tags": [tag + 1]}]
+        samples[7]["commands"] = [train]
+        game = {"buildings": [[8, 1, "CommandCenter", 65, 30, 9, None, 2]]}
+        checkpoint = {"tick": 32, "bases": [{"base": tag, "assigned": 9}]}
+        host = {"player_id": 1, "checkpoints": [checkpoint]}
+        row = hall_recovery(samples, SOUTH, host, game)
+        self.assertEqual(
+            row,
+            {
+                "tag": tag,
+                "flights": [
+                    {
+                        "takeoff": 16,
+                        "landing": 24,
+                        "landing_xy": [66, 34],
+                        "first_scv_order": 28,
+                    }
+                ],
+                "death": None,
+                "state_at_cutoff": "grounded",
+                "assigned_at_cutoff": 9,
+                "operating_at_cutoff": True,
+            },
+        )
+        checkpoint["bases"][0]["assigned"] = 0
+        self.assertFalse(
+            hall_recovery(samples, SOUTH, host, game)["operating_at_cutoff"]
+        )
+
+        samples[-1]["units"] = [flying]
+        checkpoint["bases"] = []
+        row = hall_recovery(samples, SOUTH, host, game)
+        self.assertEqual(row["state_at_cutoff"], "airborne")
+        self.assertIsNone(row["flights"][-1]["landing"])
+        self.assertFalse(row["operating_at_cutoff"])
+
+        samples[-1]["units"] = [other]
+        checkpoint["bases"] = [{"base": tag + 1, "assigned": 16}]
+        with self.assertRaisesRegex(ValueError, "tracker death disagrees"):
+            hall_recovery(samples, SOUTH, host, game)
+        game["buildings"][0][6] = 31
+        row = hall_recovery(samples, SOUTH, host, game)
+        self.assertEqual(row["state_at_cutoff"], "dead")
+        self.assertEqual(row["assigned_at_cutoff"], 0)
+        self.assertFalse(row["operating_at_cutoff"])
+
+        samples[3]["units"].append(other)
+        with self.assertRaisesRegex(ValueError, "one original Command Center"):
+            hall_recovery(samples, SOUTH, host, game)
 
     def test_mobile_reserve_matches_single_and_simultaneous_raids(self):
         north, south, both, large = (pressure(case) for case in MOBILE)

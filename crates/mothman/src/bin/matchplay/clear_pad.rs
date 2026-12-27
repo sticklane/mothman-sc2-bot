@@ -12,7 +12,7 @@ type Point = (f32, f32);
 pub(super) const SOURCE: u32 = 32;
 const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
-const HALL_HALF: f32 = 2.5;
+pub(super) const HALL_HALF: f32 = 2.5;
 const EXIT_MARGIN: f32 = 0.75;
 const LOCAL_CLEAR: f32 = 12.;
 

@@ -197,6 +197,32 @@ deaths without an enemy last hit. Check each line's `hall_survived`
 and original workers alongside minerals. The first line may have
 evacuated before the second wave arrives.
 
+Run `cases=(cross-four cross-six)` at the same cutoff. These keep the
+first squad and replace the second attack with four or six Reapers.
+Check whether the Marines change fronts in time to fire. Compare this
+with the single and simultaneous air attacks below. Splitting off the
+smallest group that could win can leave nearby support idle.
+
+### Check whether a lifted base recovers
+
+Use fresh directories and change both limits above to 2464. Keep the
+same attacker and control executable.
+
+```bash
+cases=(cross-alone-rescue cross-near-rescue reaper-alone-rescue reaper-near-rescue)
+```
+
+At loop 1416 the drill adds 30 Marines by the threatened base. This
+isolates whether the bot can resume production once help arrives.
+The bot does not have to produce or route those reinforcements.
+
+Read `hall_recovery` for the original Command Center's takeoffs,
+landings, first accepted SCV order after each landing and worker
+assignment at cutoff. A surviving flyer cannot mine.
+`operating_at_cutoff` means grounded with workers assigned. Check
+SCV births in the tracker and total minerals separately. An accepted
+order can be interrupted and worker assignments do not prove deposits.
+
 ### Compare simultaneous air attacks
 
 Run both commands above with fresh output directories, 2016 loops and

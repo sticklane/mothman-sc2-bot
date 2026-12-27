@@ -124,7 +124,7 @@ pub(super) fn prepare_workers(
     };
 }
 
-const BASE_RADIUS: f32 = 14.5;
+pub(super) const BASE_RADIUS: f32 = 14.5;
 
 // Supply and jobs must both come from a real, surviving foundation.
 pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32, bool)> {
@@ -158,7 +158,7 @@ fn incoming_jobs(world: &World, kind: u32, advance: f32) -> u32 {
         .unwrap_or(0)
 }
 
-const CONFIRM_LOOPS: u32 = 24;
+pub(super) const CONFIRM_LOOPS: u32 = 24;
 // If a builder is killed en route, avoid feeding the same unseen threat.
 const LOST_BUILDER_LOOPS: u32 = 224;
 
@@ -219,7 +219,7 @@ pub fn under_siege(world: &World, before: &World, data: &mothman::world::UnitDat
         })
 }
 
-fn losing_site(world: &World, data: &UnitData, hall: &Unit, advance: f32) -> bool {
+pub(super) fn losing_site(world: &World, data: &UnitData, hall: &Unit, advance: f32) -> bool {
     use mothman::{
         defense::{fort, in_reach},
         engagement::can_finish_site,
@@ -257,6 +257,9 @@ fn losing_site(world: &World, data: &UnitData, hall: &Unit, advance: f32) -> boo
                     .is_some_and(|k| !k.weapons.is_empty())
         })
         .collect();
+    if hall.progress >= 1. && defenders.is_empty() {
+        return !attackers.is_empty();
+    }
     attackers.sort_unstable_by_key(|u| u.tag);
     defenders.sort_unstable_by_key(|u| u.tag);
     can_finish_site(&attackers, &defenders, hall, data, Some(advance * 16.)) == Some(true)

@@ -14,6 +14,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/flight.rs",
+        "may_lift",
+        "not (anti_air || not backup || not losing || not hit || not idle)",
+    ),
+    (
         "bin/matchplay/operations/intercept.rs",
         "dispatch",
         "not ((not local || not supported) && (not assembled || not timely))",

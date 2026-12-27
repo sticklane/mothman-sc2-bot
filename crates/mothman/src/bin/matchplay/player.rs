@@ -13,6 +13,7 @@ mod chrono;
 mod clear_pad;
 mod creep;
 mod egress;
+mod flight;
 #[path = "inject.rs"]
 mod inject;
 #[path = "ladder.rs"]
@@ -430,6 +431,7 @@ pub fn play(
     let mut expansion_log = Vec::new();
     let mut last_expansion_state = None;
     let mut planner = natural::Planner::default();
+    let mut flight = flight::Rescue::default();
     let mut expansion = mothman::local::building::FirstBuilding::default();
     let mut creep = creep::Creep::default();
     let mut starting_base = None;
@@ -1014,6 +1016,9 @@ pub fn play(
         }
         if expand && let Some(before) = previous.as_deref() {
             planner.salvage(&world, before, &data, &mut external);
+            if race == WorkerRace::Terran {
+                flight.propose(&mut game, &world, before, &data, &mut external)?;
+            }
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
         if active {
@@ -1249,6 +1254,9 @@ pub fn play(
             {
                 if result.accepted() && origin.is_some_and(|o| o.source == approach::SOURCE) {
                     approach.accepted(action);
+                }
+                if result.accepted() && origin.is_some_and(|o| o.source == SUPPORT) {
+                    flight.accepted(&world, action);
                 }
                 let purchase = origin.is_some_and(|o| o.source == 1);
                 if purchase && result.accepted() {

@@ -3,6 +3,8 @@
 Compare cumulative totals only across runs with the same end tick.
 """
 
+import argparse
+import sys
 from collections import Counter
 from math import dist
 
@@ -34,6 +36,7 @@ MOBILE = {
 # follow evacuating workers. The first squad stays under bot control.
 RETURN_TICK = 720
 MARINE_POSTS = {"north": (60, 52), "south": (60, 34)}
+LIGHT_RAIDS = {"cross-four": 4, "cross-six": 6}
 REAPER_RAIDS = {
     f"{prefix}-{variant}": (site, post)
     for prefix, site, other in (
@@ -42,6 +45,15 @@ REAPER_RAIDS = {
     )
     for variant, post in (("alone", None), ("near", site), ("away", other))
 }
+REAPER_RAIDS.update(dict.fromkeys(LIGHT_RAIDS, ("south", None)))
+RESCUE_TICK = 1416
+RESCUE_COUNT = 30
+RESCUE_LIMIT = 2464
+RESCUE_CASES = {
+    f"{key}-rescue": key
+    for key in ("cross-alone", "cross-near", "reaper-alone", "reaper-near")
+}
+LIMITS = (896, 1408, 2016, RESCUE_LIMIT)
 CASES = {
     "air": AIR,
     "far": [(55, 4, 66, 66)],
@@ -57,7 +69,7 @@ CASES = {
     "held": PACK,
     "two": AIR + [(105, 12, 75, 29), (110, 5, 73, 30)],
     "both": [front[0] for front in AIR_FRONTS.values()],
-    **{key: [(49, 2, 47, 54)] for key in REAPER_RAIDS},
+    **{key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *RESCUE_CASES)},
     **{key: [AIR_FRONTS[site][0] for site in sites] for key, sites in MOBILE.items()},
 }
 
@@ -94,17 +106,22 @@ def scenario(key):
             add(RESERVE_TICK, True, kind, count * reserve_scale(key), x, y)
     for wave in CASES[key]:
         add(RAID_TICK, False, *wave)
-    if key in REAPER_RAIDS:
-        site, post = REAPER_RAIDS[key]
+    raid = RESCUE_CASES.get(key, key)
+    if raid in REAPER_RAIDS:
+        site, post = REAPER_RAIDS[raid]
         add(RESERVE_TICK, True, 48, 6, *MARINE_POSTS["north"])
         if post:
             add(RETURN_TICK - 12, True, 48, 6, *MARINE_POSTS[post])
         if site == "north":
             add(RETURN_TICK, False, 49, 8, 47, 54)
             add(RETURN_TICK, False, 53, 2, 48, 57)
+        elif raid in LIGHT_RAIDS:
+            add(RETURN_TICK, False, 49, LIGHT_RAIDS[raid], 75, 29)
         else:
             add(RETURN_TICK, False, 49, 8, 75, 29)
             add(RETURN_TICK, False, 53, 2, 73, 30)
+        if key in RESCUE_CASES:
+            add(RESCUE_TICK, True, 48, RESCUE_COUNT, *MARINE_POSTS[site])
         front.sort(key=lambda row: row["tick"])
     spec = {
         "home": HOME,
@@ -118,7 +135,7 @@ def scenario(key):
         spec["natural"] = AIR_FRONTS[sites[0]][1]
         if len(sites) > 1:
             spec["advance_points"] = [AIR_FRONTS[site][1] for site in sites[1:]]
-    if key in REAPER_RAIDS and REAPER_RAIDS[key][0] == "south":
+    if raid in REAPER_RAIDS and REAPER_RAIDS[raid][0] == "south":
         spec["advance_points"] = [[64, 33]]
     return spec
 
@@ -295,8 +312,130 @@ def return_raid(samples, key, deaths):
     }
 
 
+def check_rescue(samples, site):
+    before, after = samples[RESCUE_TICK // 4 : RESCUE_TICK // 4 + 2]
+    prior = {u[0] for u in before["units"]}
+    arrivals = [
+        u for u in after["units"] if not u[1] and u[2] == 48 and u[0] not in prior
+    ]
+    if (
+        len(arrivals) != RESCUE_COUNT
+        or len({u[0] for u in arrivals}) != RESCUE_COUNT
+        or any(u[5] <= 0 or dist(u[3:5], MARINE_POSTS[site]) > 4 for u in arrivals)
+    ):
+        raise ValueError("missing or displaced rescue Marines")
+
+
+def hall_recovery(samples, center, host, game):
+    # The initial debug spawn is observed four loops after its request.
+    initial = samples[3]
+    halls = [
+        u
+        for u in initial["units"]
+        if not u[1] and u[2] == 18 and u[5] > 0 and dist(u[3:5], center) < 2
+    ]
+    if len(halls) != 1 or halls[0][0] <= 0:
+        raise ValueError("expected one original Command Center")
+    tag = halls[0][0]
+    xy = halls[0][3:5]
+    index = (tag & 0xFFFFFFFF) >> 18
+    records = [
+        row
+        for row in game["buildings"]
+        if row[1] == host["player_id"]
+        and row[2] == "CommandCenter"
+        and tuple(row[3:5]) == tuple(map(int, xy))
+        and row[5] is not None
+        and row[5] <= initial["tick"]
+        and row[7] == index
+    ]
+    if len(records) != 1:
+        raise ValueError(
+            "missing or ambiguous tracker record for original Command Center"
+        )
+    death = records[0][6]
+
+    flights = []
+    state = "grounded"
+    disappearance = None
+    for sample in samples[3:]:
+        tick = sample["tick"]
+        current = [u for u in sample["units"] if u[0] == tag]
+        if len(current) > 1:
+            raise ValueError("ambiguous original Command Center observation")
+        if not current:
+            if state != "dead":
+                disappearance = tick
+            state = "dead"
+            continue
+        unit = current[0]
+        if (
+            state == "dead"
+            or unit[1]
+            or unit[5] <= 0
+            or unit[2] not in (18, 36, 130, 132, 134)
+        ):
+            raise ValueError("inconsistent original Command Center observation")
+        if unit[2] in (36, 134):
+            if state == "grounded":
+                flights.append(
+                    {
+                        "takeoff": tick,
+                        "landing": None,
+                        "landing_xy": None,
+                        "first_scv_order": None,
+                    }
+                )
+            state = "airborne"
+        else:
+            if state == "airborne":
+                flights[-1].update(landing=tick, landing_xy=unit[3:5])
+            state = "grounded"
+            if (
+                flights
+                and flights[-1]["first_scv_order"] is None
+                and any(
+                    c["code"] == 1 and c["ability"] == 524 and tag in c["tags"]
+                    for c in sample["commands"]
+                )
+            ):
+                flights[-1]["first_scv_order"] = tick
+
+    cutoff = samples[-1]["tick"]
+    if (death is None) != (disappearance is None) or (
+        death is not None and not disappearance - 4 <= death <= disappearance
+    ):
+        raise ValueError(
+            "tracker death disagrees with original Command Center observations"
+        )
+    checkpoints = [c for c in host["checkpoints"] if c["tick"] == cutoff]
+    if len(checkpoints) != 1:
+        raise ValueError("missing or ambiguous cutoff mining checkpoint")
+    assignment = [b["assigned"] for b in checkpoints[0]["bases"] if b["base"] == tag]
+    if len(assignment) != (state == "grounded") or any(
+        type(n) is not int or n < 0 for n in assignment
+    ):
+        raise ValueError(
+            "cutoff mining checkpoint disagrees with original Command Center"
+        )
+    assigned = sum(assignment)
+    return {
+        "tag": tag,
+        "flights": flights,
+        "death": death,
+        "state_at_cutoff": state,
+        "assigned_at_cutoff": assigned,
+        "operating_at_cutoff": state == "grounded" and assigned > 0,
+    }
+
+
 def review(path, limit, hashes):
-    mobile = path.stem in MOBILE
+    key = path.stem
+    rescue = key in RESCUE_CASES
+    if rescue and limit < RESCUE_LIMIT:
+        raise ValueError(f"rescue cases require --limit {RESCUE_LIMIT}")
+    raid = RESCUE_CASES.get(key, key)
+    mobile = key in MOBILE
     h, game, samples, evidence = checked_front(
         path,
         limit,
@@ -326,13 +465,27 @@ def review(path, limit, hashes):
         result["mobile_response"] = mobile_response(
             samples, path.stem, evidence.get("advance_targets", [])
         )
-    if path.stem in REAPER_RAIDS:
+    if raid in REAPER_RAIDS:
+        site = REAPER_RAIDS[raid][0]
+        if rescue:
+            check_rescue(samples, site)
+        center = NORTH if site == "north" else SOUTH
         deaths = [(k[0], k[2]) for k in game["kills"] if k[1] == h["player_id"]]
-        result["return_raid"] = return_raid(samples, path.stem, deaths)
+        result["return_raid"] = return_raid(samples, raid, deaths)
+        result["hall_recovery"] = hall_recovery(samples, center, h, game)
     return result
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    selector = argparse.ArgumentParser(add_help=False)
+    selector.add_argument("--cases", nargs="+")
+    selector.add_argument("--limit", type=int, default=LIMITS[0])
+    args, _ = selector.parse_known_args(argv)
+    if args.cases is None:
+        argv.extend(["--cases", *(key for key in CASES if key not in RESCUE_CASES)])
+    elif any(key in RESCUE_CASES for key in args.cases) and args.limit < RESCUE_LIMIT:
+        selector.error(f"rescue cases require --limit {RESCUE_LIMIT}")
     run_cases(
         __doc__,
         scenario,
@@ -341,5 +494,10 @@ if __name__ == "__main__":
         seed=SEED,
         race="Terran",
         cases=tuple(CASES),
-        limits=(896, 1408, 2016),
+        limits=LIMITS,
+        argv=argv,
     )
+
+
+if __name__ == "__main__":
+    main()
