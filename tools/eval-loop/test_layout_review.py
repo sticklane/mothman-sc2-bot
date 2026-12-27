@@ -1,6 +1,6 @@
 import unittest
 
-from layout_drills import layout_cohort
+from layout_drills import first_pair, layout_cohort, opening_pairs, timing_table
 from layout_review import activity, attach, cards, placement
 
 
@@ -37,6 +37,52 @@ def scene():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_timing_requires_the_verified_replay_side_and_actual_deployment(self):
+        def entry(sha, side, split):
+            return dict(placement(scene(), 1), sha=sha, side=side, split=split)
+
+        def row(game, matched):
+            return dict(game, context={"prefix": matched}, id="T-v-Z", book="TvZ")
+
+        us = entry("local", 1, "drill")
+        other = entry("a", 1, "validation")
+        reference = entry("a", 2, "validation")
+        proxy = entry("b", 1, "validation")
+        proxy["locations"][1]["forward_proxy"] = True
+        sides = [us, other, reference, proxy, entry("a", 2, "train")]
+        verified = [row(other, False), row(reference, True), row(proxy, True)]
+        result = list(
+            opening_pairs(
+                sides, [row(us, True), row(us, False)], verified, "validation"
+            )
+        )
+        self.assertEqual(
+            [(p["sha"], p["side"]) for p in result[0]["peers"]], [("a", 2)]
+        )
+        self.assertEqual(result[1]["peers"], [])
+        self.assertIn("no comparison", list(timing_table(result))[-1])
+        # A cancelled first site cannot be replaced by a later one.
+        us["locations"][0]["completed"] = None
+        self.assertIsNone(first_pair(us))
+
+    def test_opening_intervals_preserve_race_specific_order(self):
+        for match, anchor, producer, expected in [
+            ("TvP", "SupplyDepot", "Barracks", 12),
+            ("PvZ", "Pylon", "Gateway", 12),
+            ("ZvZ", "Hatchery", "SpawningPool", 16),
+        ]:
+            game = placement(scene(), 1)
+            game["matchup"] = match
+            game.update(sha="a", side=1)
+            a, b = game["locations"][:2]
+            game["locations"] = [a, b]
+            a.update(kind=anchor, tick=1, completed=5)
+            b.update(kind=producer, tick=17, completed=20)
+            self.assertEqual(first_pair(game)["interval"], expected)
+            self.assertEqual(first_pair(game)["production"], 17)
+        b["tick"] = 0
+        self.assertEqual(first_pair(game)["interval"], -1)
+
     def test_geometry_keeps_the_split_but_allows_different_production_sequences(self):
         alternate = {"split": "validation", "sha": "a", "sides": [{"prefix": False}]}
         train = {"split": "train", "sha": "b"}

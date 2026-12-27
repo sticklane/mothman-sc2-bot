@@ -38,7 +38,7 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <h2>Review individual placements</h2>
 <p>Largest differences in distance first. Follow a match number to review the surrounding 30 seconds. The evidence file includes every start, coordinates, pro replay IDs, individual Depot transitions and guard observations.</p>
 <div id="table"></div>
-<details><summary>How the matches work</summary><p>Race is resolved from starting structures, including Random. The account filter follows the current slots. Standard slots also held older engines before the Rust rollout. Placements require the same matchup, building, occurrence, opening or later phase, and side of the map. The closest eight distinct professional training games are prioritized by both openings, map and patch. Each start needs at least three peers. The table shows how often both openings matched. Passage rates pool observed events from the closest games for each bot side, with repeated references weighted by use. Rates describe our sample, including different game lengths. Validation games stay separate.</p><p id="unknown"></p><a href="layouts.json">Full replay evidence (large JSON)</a></details>
+<details><summary>How the matches work</summary><p>Race is resolved from starting structures, including Random. The account filter follows the current slots. Standard slots also held older engines before the Rust rollout. Placements require the same matchup, building, occurrence, opening or later phase, and side of the map. The closest eight distinct professional training games are prioritized by both openings, map and patch. Each start needs at least three peers. The table shows how often both broad opening labels matched. Specific build orders can still differ. Passage rates pool observed events from the closest games for each bot side, with repeated references weighted by use. Rates describe our sample, including different game lengths. Validation games stay separate.</p><p id="unknown"></p><a href="layouts.json">Full replay evidence (large JSON)</a></details>
 <script>
 const data=/*DATA*/, games=data.games, $=id=>document.getElementById(id);
 const escapeText=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -77,9 +77,9 @@ function render(){
  const rate=(a,b)=>pair(...['us','them'].map(k=>100*sum(k,a)/sum(k,b)))+' ('+sum('us',b)+')';
  d.push([label,group.length,rate(1,0),rate(2,0),rate(4,3),rate(6,5)]);
  }
- table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both openings %'],p);
+ table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'],p);
  table('doors',['Race','Sides','Lower / 100','Raise / 100','Closed %','Occupied %'],d);
- table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same book pair','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
+ table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same opening labels','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
  '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));
 }
 document.addEventListener('change',render);render()

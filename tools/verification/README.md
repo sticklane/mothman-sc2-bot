@@ -20,6 +20,19 @@ A proof about the order history cannot say when to stop covering a retreat.
 Keep observations of actual movement, shots and survival separate from
 controller bookkeeping.
 
+## When a construction job ends
+
+Run `lean BuilderReuse.lean` from this directory. The proof requires a
+single SCV order with the construction ability of a living, grounded,
+completed allied building. A target tag takes precedence over an exact
+center. A lowered Depot still witnesses the original Depot order.
+
+The [Rust checks](../../crates/mothman/tests/builder_reuse_contract.rs)
+exercise 4,800 combinations through the production and supply observers.
+They also cover a conflicting tag and point, a wounded builder under fire
+and overlapping construction. The proof covers completion evidence.
+Safety, placement, command admission and income are separate checks.
+
 ## Saving for upcoming purchases
 
 From `tools/verification`, run `lean Escrow.lean`. For each resource,

@@ -436,7 +436,7 @@ def main():
     quiet = load_quiet(args.matrix)
     refs = load_pro(args.reference, split=args.split, jobs=args.jobs)
     publish(quiet, refs, args.output, args.split, args.lead_pct)
-    compare_sites(quiet, args.reference, args.output, args.split, args.jobs)
+    compare_sites(quiet, args.reference, args.output, args.split, args.jobs, refs)
 
 
 if __name__ == "__main__":

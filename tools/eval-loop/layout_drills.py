@@ -2,11 +2,12 @@
 
 import json
 from concurrent.futures import ProcessPoolExecutor
+from math import dist
 from pathlib import Path
 
 from layout_review import OPEN, activity, attach, decode, placement
 from maxout_manifest import hash_matches
-from play_review import encode, save
+from play_review import FPS, encode, save
 
 
 def reference_sides(row):
@@ -30,7 +31,99 @@ def layout_cohort(records, quiet, split):
     return [r for r in records if r["split"] == split]
 
 
-def compare_sites(quiet, reference, out, split, jobs):
+def first_pair(game):
+    """Keep the two locations and their timing together on one replay side."""
+    race = game["matchup"][0]
+    anchor, producer = {
+        "T": ("SupplyDepot", "Barracks"),
+        "P": ("Pylon", "Gateway"),
+        "Z": ("Hatchery", "SpawningPool"),
+    }[race]
+    sites = {
+        b["kind"]: b
+        for b in game["locations"]
+        if b["n"] == 1 and b["tick"] <= OPEN and b["completed"] is not None
+    }
+    if anchor not in sites or producer not in sites:
+        return None
+    a, b = sites[anchor], sites[producer]
+    # Hatchery and Pool are independent. Pool first has a negative interval.
+    start = a["tick"] if race == "Z" else a["completed"]
+    return {
+        "sha": game["sha"],
+        "side": game["side"],
+        "map": game["map"],
+        "proxy": [a["forward_proxy"], b["forward_proxy"]],
+        "tiles": round(dist(a["point"], b["point"]), 2),
+        "anchor": start,
+        "production": b["tick"],
+        "interval": b["tick"] - start,
+    }
+
+
+def opening_pairs(sides, quiet, verified, split):
+    index = {(g["sha"], g["side"], g["matchup"], g["split"]): g for g in sides}
+
+    def pair(row, cohort):
+        key = row["sha"], row["side"], row["matchup"], cohort
+        return first_pair(index[key])
+
+    pros = [(r["matchup"], pair(r, split)) for r in verified if r["context"]["prefix"]]
+    for row in quiet:
+        local = pair(row, "drill")
+        peers = []
+        if local and row["context"]["prefix"]:
+            peers = [
+                p
+                for matchup, p in pros
+                if matchup == row["matchup"] and p and p["proxy"] == local["proxy"]
+            ]
+        yield {
+            "id": row["id"],
+            "matchup": row["matchup"],
+            "book": row["book"],
+            "prefix": row["context"]["prefix"],
+            "local": local,
+            "peers": peers,
+        }
+
+
+def timing_table(rows):
+    yield ""
+    yield "## First production by race and matchup"
+    yield ""
+    yield (
+        "Track the first Depot completion to Barracks start, Pylon completion to Gateway "
+        "start, or natural Hatchery start to Pool start. Negative values mean production "
+        "started first. Separation is center to center. Each pro side must pass the roster "
+        "opening check and match the matchup and home or proxy placement of both buildings. "
+        "Maps can differ. [Individual pairs in game loops](opening-pairs.json)"
+    )
+    yield ""
+    yield (
+        "The last column counts pro sides with **both** a shorter interval and an earlier "
+        "production start. One or two examples are for review only. A missing prefix or "
+        "incomplete first pair receives no comparison."
+    )
+    yield ""
+    yield "| Case | Matchup | Opening verified | Tiles | Interval (s) | Production start (s) | Pros earlier on both / peers |"
+    yield "| --- | --- | --- | ---: | ---: | ---: | ---: |"
+    for r in rows:
+        us, peers = r["local"], r["peers"]
+        values = (
+            "- | - | -"
+            if not us
+            else f"{us['tiles']:.1f} | {us['interval'] / FPS:.2f} | {us['production'] / FPS:.2f}"
+        )
+        earlier = sum(
+            p["interval"] < us["interval"] and p["production"] < us["production"]
+            for p in peers
+        )
+        coverage = f"{earlier}/{len(peers)}" if peers else "no comparison"
+        yield f"| {r['id']} | {r['matchup']} | {'yes' if r['prefix'] else 'no'} | {values} | {coverage} |"
+
+
+def compare_sites(quiet, reference, out, split, jobs, verified):
     refs = layout_cohort(json.loads(reference.read_bytes()), quiet, split)
     sides = []
     for row in quiet:
@@ -69,7 +162,7 @@ def compare_sites(quiet, reference, out, split, jobs):
             "[Site coordinates, reference IDs and sampled doors](layouts.json)"
         ),
         "",
-        "| Case | Matchup | Graded / starts | Peers matching our opening | Forward difference | Face contacts difference | Lower / raise | Closed / nearby | Occupied / gap samples |",
+        "| Case | Matchup | Graded / starts | Peers with same broad opening label | Forward difference | Face contacts difference | Lower / raise | Closed / nearby | Occupied / gap samples |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for g in sides[: len(quiet)]:
@@ -86,6 +179,9 @@ def compare_sites(quiet, reference, out, split, jobs):
             f"{peers.count(g['opening'])}/{len(peers)} | "
             f"{diffs[0]} | {diffs[1]} | {lower}/{raise_count} | {closed}/{contact} | {guards}/{gaps} |"
         )
+    pairs = list(opening_pairs(sides, quiet, verified, split))
+    save(out / "opening-pairs.json", encode(pairs))
+    text.extend(timing_table(pairs))
     save(out / "layouts.md", "\n".join(text) + "\n")
     with (out / "report.md").open("a") as file:
         file.write("\n[Placement and wall control](layouts.md)\n")

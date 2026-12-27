@@ -40,11 +40,25 @@ coverage errors. Cache entries are replaced when the extractor changes.
 
 Use the same frozen split as the roster comparison. Placement considers
 both sides of each replay, including other production sequences. The
-roster comparison keeps its exact opening requirement. The command writes `layouts.md` and `layouts.json` alongside the usual pace report.
+roster comparison keeps its opening requirement. The command writes
+`layouts.md`, `layouts.json` and `opening-pairs.json` alongside the pace report.
 
 ```sh
 python3 -B tools/eval-loop/maxout_pace.py "$matrix" "$reference" "$output" --split validation
 ```
+
+Read the two tables separately. The first allows similar layouts across
+openings. The second checks the roster opening on both sides and keeps
+each pro's timing and two sites together. Compare Depot completion to
+Barracks start, Pylon completion to Gateway start, or Hatchery start to
+Pool start. The last column counts pros who started production earlier
+with a shorter interval. Use the replay IDs to check worker travel,
+income and spacing. Center distance does not measure walkable distance.
+An earlier production start can cost worker time or leave a gap.
+
+For a paired change verify the actual spawn, map and opening on each
+replay. A repeated seed alone can produce the opposite spawn. Keep these
+games in the full results and separate them from same-spawn timing deltas.
 
 Here `matrix` is the named drill matrix JSON, `reference` is the pro
 reference JSON and `output` is a fresh directory outside the checkout.

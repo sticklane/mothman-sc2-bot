@@ -156,10 +156,12 @@ impl GasProduction {
             .collect();
 
         let mut candidates = Vec::new();
-        for &builder in living_allies
-            .iter()
-            .filter(|u| u.kind == worker && ready(u) && available(world, u))
-        {
+        for &builder in living_allies.iter().filter(|u| {
+            u.kind == worker
+                && ready(u)
+                && (available(world, u)
+                    || super::finished_build(world, data, u) && !super::retreating(world, data, u))
+        }) {
             let Some(base) = nearest_base(builder, &bases)
                 .filter(|base| distance_sq(builder, base) <= LOCAL_WORKER_RADIUS.powi(2))
             else {

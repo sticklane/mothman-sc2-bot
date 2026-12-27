@@ -24,6 +24,22 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, wall builders.** See `tempo-1822/report.md` and the
+   [timing comparison](WALL-DRILLS.md#compare-quiet-openings). Releasing
+   the SCV on confirmed completion advanced the Barracks foundation by
+   46 to 88 loops at the same wall sites in all five matched Terran starts.
+   The first ground defender was earlier in four and tied in one. Keep
+   this correction in source. Discard choosing by wall distance alone
+   and sending rush builders ahead of payment. No start avoided all caps.
+
+   Keep the candidate off the ladder. In 24 short pressure pairs it won
+   five early games against four, but total estimated trades fell from
+   21,725 to 17,850. Reproduce the first Stalker exchange in Random
+   Terran rush against Protoss on Magannatha. Vary the arrival of one
+   reinforcing Marine. Check how many can shoot the same target, what
+   interrupts fire and who survives before changing launch timing.
+   See `tempo-1822/access/rush-follow-through.md`.
+
    **Dec 26, placement and passage.** See [wall drills](WALL-DRILLS.md)
    and `foundation-1732/report.md`. Keep the Rust candidate local. Against
    the same pro targets on both maps and both profiles, army composition

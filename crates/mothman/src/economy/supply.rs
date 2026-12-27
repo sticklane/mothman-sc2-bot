@@ -67,6 +67,7 @@ impl SupplyProduction {
                 continue;
             }
             let mut supply_orders = unit.orders.iter().filter(|o| o.ability == provider.ability);
+            let finished = unit.kind == producer_kind && super::finished_build(world, data, unit);
             if unit.kind == kind && unit.progress < 0.999 {
                 started += 1;
                 if race != WorkerRace::Zerg {
@@ -75,7 +76,7 @@ impl SupplyProduction {
             } else if race == WorkerRace::Zerg && unit.kind == 103 && supply_orders.next().is_some()
             {
                 started += 1;
-            } else if unit.kind == producer_kind {
+            } else if unit.kind == producer_kind && !finished {
                 orders.extend(supply_orders);
             }
             if unit.kind != producer_kind
@@ -88,7 +89,7 @@ impl SupplyProduction {
             let ready = if race == WorkerRace::Zerg {
                 unit.orders.is_empty()
             } else {
-                free_builder(world, unit)
+                free_builder(world, unit) || finished && !super::retreating(world, data, unit)
             };
             if ready {
                 producers.push(ProductionSlot {

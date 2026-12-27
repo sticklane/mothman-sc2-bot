@@ -258,11 +258,13 @@ impl ProductionBuilding {
                 }
             }
             if unit.kind == building.builder_kind() && ready {
-                observed_pending |= unit
-                    .orders
-                    .iter()
-                    .any(|order| order.ability == kind.ability);
-                if available_builder(world, unit) && !retreating(world, data, unit) {
+                let finished = finished_build(world, data, unit);
+                observed_pending |= !finished
+                    && unit
+                        .orders
+                        .iter()
+                        .any(|order| order.ability == kind.ability);
+                if (finished || available_builder(world, unit)) && !retreating(world, data, unit) {
                     producers.push(ProductionSlot {
                         producer: ProducerTag(tag),
                         index: 0,
@@ -319,7 +321,7 @@ impl ProductionBuilding {
         // A constructing worker can still show the build order. A walking
         // builder has no matching site yet and must keep its reservation.
         plan.overlap = live()
-            .filter(|u| u.kind == building.builder_kind())
+            .filter(|u| u.kind == building.builder_kind() && !finished_build(world, data, u))
             .flat_map(|u| &u.orders)
             .filter(|o| o.ability == plan.ability)
             .all(|o| {
@@ -510,7 +512,7 @@ fn alive(world: &World, tag: u64, unit: &Unit) -> bool {
 
 // A gather order can be a mineral walk out of fire. Do not replace it
 // with a build order while a damaged worker is still in weapon range.
-fn retreating(world: &World, data: &UnitData, worker: &Unit) -> bool {
+pub(super) fn retreating(world: &World, data: &UnitData, worker: &Unit) -> bool {
     worker.health + worker.shield < worker.health_max + worker.shield_max
         && !worker.orders.is_empty()
         && world.enemies.values().any(|u| {
@@ -520,6 +522,42 @@ fn retreating(world: &World, data: &UnitData, worker: &Unit) -> bool {
                         <= reach + f64::from(worker.radius)
                 })
         })
+}
+
+// SC2 can report the SCV's construction order after the building is already
+// complete. Only release that exact job, never a walk or a queued follow-up.
+pub(super) fn finished_build(world: &World, data: &UnitData, worker: &Unit) -> bool {
+    let [order] = worker.orders.as_slice() else {
+        return false;
+    };
+    if worker.kind != WorkerRace::Terran.worker_type()
+        || order.ability == 0
+        || order.point.is_none() && order.target == 0
+    {
+        return false;
+    }
+    let complete = |tag, site: &Unit| {
+        // Lowering a Depot changes its unit type immediately.
+        let kind = if site.kind == 47 { 19 } else { site.kind };
+        site.progress.is_finite()
+            && site.progress >= COMPLETE_PROGRESS
+            && !site.flying
+            && alive(world, tag, site)
+            && data
+                .units
+                .get(&kind)
+                .is_some_and(|k| k.structure && k.ability == order.ability)
+    };
+    if order.target != 0 {
+        return world
+            .allies
+            .get(&order.target)
+            .is_some_and(|site| complete(order.target, site));
+    }
+    world
+        .allies
+        .iter()
+        .any(|(&tag, site)| order.point == Some((site.x, site.y)) && complete(tag, site))
 }
 
 fn available_builder(world: &World, worker: &Unit) -> bool {
