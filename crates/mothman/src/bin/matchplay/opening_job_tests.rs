@@ -1206,6 +1206,45 @@ fn larva_line() -> (World, UnitData) {
 }
 
 #[test]
+fn a_drone_must_leave_a_larva_and_the_roach_budget_until_the_screen_returns() {
+    let (mut world, data) = larva_line();
+    let permits = |w: &World, minerals, supply| {
+        let frame = Frame::observe(
+            w,
+            &data,
+            WorkerRace::Zerg,
+            true,
+            true,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        let available = Resources {
+            gas: 25,
+            ..bank(minerals, supply)
+        };
+        let army = frame.next_defender(available);
+        assert_eq!(army.kind(), 110);
+        assert!(frame.has_defender());
+        frame.worker_leaves_reinforcement(army, available)
+    };
+    world.allies.insert(11, unit(11, 110, 1.));
+    for tag in 20..20 + u64::from(IDEAL_MINERAL_LINE) {
+        world.allies.insert(tag, unit(tag, 104, 1.));
+    }
+    // Recover initial mining even with only enough for a worker.
+    assert!(permits(&world, 50, 6));
+    world.allies.insert(40, unit(40, 104, 1.));
+    assert!(!permits(&world, 124, 6));
+    assert!(!permits(&world, 125, 5));
+    assert!(permits(&world, 125, 6));
+    world.allies.retain(|&tag, u| u.kind != 151 || tag == 5);
+    assert!(!permits(&world, 125, 6));
+    world.allies.insert(41, unit(41, 105, 1.));
+    assert!(permits(&world, 50, 6));
+}
+
+#[test]
 fn shared_larva_and_townhall_jobs_keep_their_producer() {
     let book = mothman::books::catalog()
         .lookup("ZvT-16-HATCH-MACRO")

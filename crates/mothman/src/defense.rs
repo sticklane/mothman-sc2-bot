@@ -858,8 +858,13 @@ fn counterattack(
                 Some(frame) if reach > 1. => {
                     threatened || gap <= STRIDE && ranged_ally_exposed(frame, data, enemy, foe)
                 }
+                // A wounded melee raider already on a building can finish
+                // its swing before reconsidering a chase. Keep local
+                // worker defense and explicit assault orders independent.
                 Some(_) => {
-                    threatened && unit.health + unit.shield < unit.health_max + unit.shield_max
+                    threatened
+                        && unit.cooldown <= 0.
+                        && unit.health + unit.shield < unit.health_max + unit.shield_max
                 }
             };
             if !contest {
@@ -1842,6 +1847,10 @@ mod assault_tests {
         w.allies.remove(&1);
         assert_eq!(target(&w), Some(4));
         w.allies.get_mut(&3).unwrap().health_max = 50.;
+        assert_eq!(target(&w), Some(5));
+        w.allies.get_mut(&3).unwrap().cooldown = 1.25;
+        assert_eq!(target(&w), Some(4));
+        w.allies.insert(1, unit(1, 59, 10.));
         assert_eq!(target(&w), Some(5));
     }
 

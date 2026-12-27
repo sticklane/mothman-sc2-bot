@@ -1298,6 +1298,25 @@ impl Frame {
             .any(|line| line.completed_units() > 0)
     }
 
+    // A surviving ranged group can cover rebuilding the first mineral
+    // line. Beyond that, a hire must leave both the cost and a producer
+    // for reinforcements until the basic troops are back.
+    fn worker_leaves_reinforcement(&self, line: &CombatProduction, bank: Resources) -> bool {
+        let mut slots = line.open_slots();
+        let Some(first) = slots.next() else {
+            return true;
+        };
+        self.combat.completed_units() > 0
+            || self.workers.workers_including_orders()
+                <= IDEAL_MINERAL_LINE + self.gas.as_ref().map_or(0, GasProduction::worker_target)
+            || !self
+                .workers
+                .open_slots()
+                .any(|w| w.producer == first.producer)
+            || slots.next().is_some()
+                && Escrow::now(line.price()).permits(bank, self.workers.price())
+    }
+
     // Extra capacity and speculative hires must leave the same defender
     // affordable. An occupied producer can become free during an order.
     fn next_defender(&self, bank: Resources) -> &CombatProduction {
@@ -1808,6 +1827,8 @@ impl Frame {
                 .is_some_and(|h| h.completed_count() == 1);
         if workers_due
             && self.workers.eligible_slots(hold_for_morph).next().is_some()
+            && (build_natural == super::natural::Action::Save
+                || self.worker_leaves_reinforcement(next_unit, bank))
             && reserve.is_none_or(|price| Escrow::now(price).permits(bank, self.workers.price()))
             && !can_reinforce
             && ((self.rush.is_none() && self.has_defender())

@@ -63,20 +63,30 @@ decisions. Historical Racket experiments are outside the active queue.
    improvement on Ley Lines. Record the first direct target, actual
    damage and original wave deaths separately.
 
-   The final Zerg rush profile won three of six ten-minute checks, like
-   the earlier source. The deployed archive won five. Keep it live.
-   Next isolate the two-Barracks opening on Persephone. The archived
-   attacker killed 42 SCVs against ten for both source builds. Reuse
-   `entry-2126/melee-transfer.json` and check the target assignments at
-   loop 3540 against a frozen defense. Also check the two-Gateway
-   response. Neither lost win began with the new foundation rule.
+   **Dec 26, Zerg rush follow-up.** See `breach-2152/report.md` and
+   [the reinforcement comparison](SITUATION-TRAINING.md#did-reinforcements-reach-the-enemy-main).
+   On Persephone a wounded Ling left a building during reload at loop
+   3540. Delay the discretionary chase until ready. Removing all such
+   chases cost a win against Zerg. On Magannatha a Drone at 6660 delayed
+   a Roach by 960 loops. Protect the next army slot as well as its cost
+   once the economy can staff the first line and basic troops are missing.
+   Protecting just minerals or one egg failed. The combined change won
+   five of six ten-minute checks against three for the preceding source
+   and five for deployed. In both recovered wins the two source versions
+   killed the same number of workers with the first wave. Grade the
+   second wave too. The expansion response on the other Terran start
+   still cost army value against deployed.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent
    external sides fall inside the upload windows through the roster check.
    None of the 80 Terran rush sides does. The 640 completed early Depots
-   with zero observed lowers warrant a passage check. These older games
-   cannot grade the latest door policy.
+   show no lowers. In 16 local pairs, accepted Depot orders and tracker
+   transitions agreed for both builds. The older binary never lowered.
+   The newer one lowered 107 times and raised five times through shared
+   cutoffs up to six minutes. See `breach-2152/peers/doors.md` for the
+   matchup and version split. Check actual crossings under pressure
+   before using toggle counts as evidence of successful defense.
 
    **Dec 26, first contact at the natural.** See `natural-1946/report.md`
    and the [12 Pool drill](WALL-DRILLS.md#exercise-a-wall-during-construction).

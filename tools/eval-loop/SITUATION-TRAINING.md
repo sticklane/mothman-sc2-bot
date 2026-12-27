@@ -173,6 +173,28 @@ Only the unchanged game can measure the actual production schedule.
 Compare a candidate against its parent and the deployed packages at the
 same checkpoint in each matchup. A six-minute timeout is unresolved.
 
+### Did reinforcements reach the enemy main?
+
+For two saved Zerg rush games, keep the native match receipts and replays.
+Compare the same seed, map, caps, starting positions, rush goal and opponent
+opening. The command checks construction sites and reports timing differences.
+
+```sh
+python3 -B tools/eval-loop/rush_followup.py "$baseline" "$candidate" \
+  --until 9600 --radius 17 > "$out/followup.json"
+```
+
+Choose a cutoff that both replays reached or omit it to use the shorter
+game. Group by played matchup, opening and profile. Read the first
+changed command alongside the last identical observation. Compare
+worker losses credited to the original launch tags, other kills and
+unknown attackers separately. Follow-up orders count accepted point
+attacks toward the main. Arrivals count distinct later army tags observed
+inside the chosen radius, including units without such an order. Reaching
+that radius cannot establish a wall breach or a hit. Review later events
+only while both games are observable. Each longer game's remaining kills
+appear separately under `unmatched_tail_trades`.
+
 ### Test unchallenged macro to 200 supply
 
 Use the local Rust maxout binary and a trusted directory of eight Rust
