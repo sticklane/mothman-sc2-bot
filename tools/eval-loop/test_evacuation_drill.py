@@ -1,6 +1,9 @@
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from evacuation_drill import NORTH, SOUTH, line, scenario
+from line_pressure import MOBILE, mobile_response, raid_groups, response_at_hall, review
 from line_pressure import scenario as pressure
 
 
@@ -17,6 +20,127 @@ class EvacuationTests(unittest.TestCase):
             [(300, 55), (300, 105), (300, 110)],
         )
         self.assertLess(attackers[1]["dy"], attackers[0]["dy"])
+
+    def test_mobile_reserve_matches_single_and_simultaneous_raids(self):
+        north, south, both, large = (pressure(case) for case in MOBILE)
+        self.assertEqual(both["natural"], north["natural"])
+        self.assertEqual(both["advance_points"], [south["natural"]])
+        allies = [w for w in both["front"] if w["ally"]]
+        self.assertEqual(allies, north["front"][:-1])
+        self.assertEqual(allies, south["front"][:-1])
+        self.assertEqual(both["front"][-2:], north["front"][-1:] + south["front"][-1:])
+        self.assertEqual(
+            [(w["tick"], w["kind"], w["count"]) for w in allies[-2:]],
+            [(288, 48, 6), (288, 48, 6)],
+        )
+        self.assertEqual(
+            large["front"],
+            allies[:-2]
+            + [{**wave, "count": 12} for wave in allies[-2:]]
+            + both["front"][-2:],
+        )
+        samples = [{} for _ in range(77)]
+        samples[76]["units"] = [
+            [1, True, 55, 49, 56],
+            [4, True, 55, 68, 21],
+        ]
+        orders = [
+            [304, tag, point]
+            for tags, point in (
+                ((1, 2, 3), north["natural"]),
+                ((4, 5, 6), south["natural"]),
+            )
+            for tag in tags
+        ]
+        self.assertEqual(
+            raid_groups(samples, MOBILE["mobile-both"], orders),
+            {"north": {1, 2, 3}, "south": {4, 5, 6}},
+        )
+        orders[0][2], orders[3][2] = orders[3][2], orders[0][2]
+        with self.assertRaisesRegex(ValueError, "unexpected mobile raid destination"):
+            raid_groups(samples, MOBILE["mobile-both"], orders)
+
+    def test_reject_an_entire_squad_placed_across_the_cliff(self):
+        samples = [{"units": []} for _ in range(77)]
+        samples[73]["units"] = [
+            [tag, False, 48, *((58, 42) if tag < 6 else (82, 39)), 45, 0, None]
+            for tag in range(12)
+        ]
+        with self.assertRaisesRegex(ValueError, "displaced mobile reserve"):
+            mobile_response(samples, "mobile-north", [])
+
+    def test_only_mobile_reviews_accept_and_report_early_endpoints(self):
+        host = {
+            "player_id": 1,
+            "score": {"collected_minerals": 0},
+            "stats": {"charged_events": 0},
+            "result": "Victory",
+            "end_tick": 1672,
+        }
+        with (
+            patch(
+                "line_pressure.checked_front",
+                return_value=(host, {"kills": []}, [], {}),
+            ) as checked,
+            patch("line_pressure.line"),
+            patch("line_pressure.mobile_response"),
+        ):
+            row = review(Path("mobile-both-24.json"), 2016, {})
+            self.assertTrue(checked.call_args.kwargs["allow_terminal"])
+            self.assertEqual(
+                (row["result"], row["end_tick"], row["limit"]), ("Victory", 1672, 2016)
+            )
+            legacy = review(Path("both.json"), 2016, {})
+            self.assertFalse(checked.call_args.kwargs["allow_terminal"])
+            self.assertNotIn("end_tick", legacy)
+
+    def test_mobile_orders_presence_and_local_firing_are_separate(self):
+        def sample(tick, *units, commands=()):
+            return {"tick": tick, "units": units, "commands": commands}
+
+        def marine(tag, position, cooldown=0):
+            return [tag, False, 48, *position, 45, cooldown, None]
+
+        hall = [41, False, 18, *NORTH, 1500, 0, None]
+        raider = [50, True, 55, *NORTH, 140, 0, None]
+        other = [51, True, 55, *NORTH, 140, 0, None]
+        reserve = marine(1, SOUTH)
+        order = {"code": 1, "ability": 16, "point": NORTH, "target": None, "tags": [1]}
+        frames = [
+            sample(300, hall, reserve, commands=[{**order, "code": 3}]),
+            sample(304, hall, reserve, commands=[order]),
+            sample(308, hall, marine(1, NORTH), other),
+            sample(312, hall, marine(1, NORTH, 4), other),
+            sample(316, hall, marine(1, NORTH, 8), raider, marine(2, NORTH, 8)),
+            sample(320, marine(2, NORTH, 4), marine(3, NORTH), raider),
+        ]
+        result = response_at_hall(frames, NORTH, {1, 2}, {50})
+        self.assertEqual(result["first_reserve_order"], 304)
+        self.assertEqual(result["first_reserve_presence"], 308)
+        self.assertEqual(result["first_raider_presence"], 316)
+        self.assertEqual(result["first_reserve_contact"], 316)
+        self.assertEqual(result["first_hall_missing"], 320)
+        self.assertEqual(result["reserve_visitors"], 2)
+        self.assertEqual(result["reserve_visitor_survivors"], 1)
+        self.assertEqual(result["reserve_contact_survivors"], 0)
+        cliff = (NORTH[0] - 14, NORTH[1])
+        exposed = [50, True, 55, NORTH[0] - 9, NORTH[1], 140, 0, None]
+        distant = response_at_hall(
+            [
+                sample(300, hall, marine(1, cliff), exposed),
+                sample(304, hall, marine(1, cliff, 8), exposed),
+            ],
+            NORTH,
+            {1},
+            {50},
+        )
+        self.assertIsNone(distant["first_reserve_presence"])
+        self.assertEqual(distant["first_reserve_contact"], 304)
+        self.assertEqual(distant["reserve_in_contact"], 1)
+        frames[1]["commands"] = [{"code": 1, "ability": 23, "target": 50, "tags": [1]}]
+        self.assertEqual(
+            response_at_hall(frames, NORTH, {1, 2}, {50})["first_reserve_order"], 304
+        )
 
     def test_terran_returns_follow_original_scvs_only(self):
         def sample(*units):

@@ -149,6 +149,47 @@ fn runs_three_four_and_five_simultaneous_fights_through_the_actual_planner() {
 }
 
 #[test]
+fn relief_yields_to_shots_escapes_and_moves_toward_its_own_front() {
+    let (mut world, data, mut groups) = fights(1);
+    groups[0].value = 2;
+    let terrain = map();
+    let mut route = candidate(1, Intent::Reinforce, &[1]);
+    route.ability = 23;
+    route.value = 1;
+    route.target = Target::Point { x: 14., y: 2. };
+    let act = |world: &World, external: &[Candidate]| {
+        let batch = runtime(1)
+            .step(FrameInput {
+                world,
+                data: &data,
+                map: &terrain,
+                groups: &groups,
+                external,
+                camera: None,
+                request_id: 1,
+            })
+            .unwrap();
+        assert_eq!(batch.actions().len(), 1);
+        match batch.actions()[0] {
+            Action::UnitCommand { target, .. } => target,
+            _ => panic!("missing defender order"),
+        }
+    };
+    assert_eq!(act(&world, std::slice::from_ref(&route)), Target::Unit(101));
+    world.enemies.clear();
+    let mut step = candidate(1, Intent::Routine, &[1]);
+    let test = |step: &Candidate| act(&world, &[step.clone(), route.clone()]);
+    assert_eq!(test(&step), route.target);
+    step.intent = Intent::Escape;
+    assert_eq!(test(&step), step.target);
+    step.intent = Intent::Routine;
+    step.target = Target::Point { x: 9., y: 2. };
+    assert_eq!(test(&step), step.target);
+    assert!(Intent::Reinforce.metered());
+    assert!(Intent::Reinforce.protects_recovery());
+}
+
+#[test]
 fn worker_orders_cannot_take_another_sources_guard_and_recovery_filters_mixed_groups() {
     let map = map();
     let (mut world, data, groups) = fights(3);

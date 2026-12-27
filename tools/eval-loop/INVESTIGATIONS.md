@@ -24,6 +24,17 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 27, mobile defense.** Test the full package against the live
+   roster. Against the preceding source on Pylon, dispatching available
+   defenders saved 22 SCVs and four completed bases across four starts.
+   Estimated trade fell by 1200 and the surprise raid cost one extra
+   base. In eight [mobile drills](RUST-ENTRY.md#compare-simultaneous-air-attacks)
+   the change saved 12 SCVs and one base but cost 22 more Marines.
+   All 12 saved workers came from simultaneous attacks. Check the first
+   squad lost before the next attack and whether both sites retain
+   cover. See `guard-0242/report.md`. These controls predate the package
+   comparison and cannot establish a ladder gain.
+
    **Dec 27, Terran worker defense.** Keep the overnight T and TR
    packages in place. In [12 long raids](RUST-ENTRY.md#test-mineral-line-defense)
    the new defense lost 238 SCVs against 288 for the control, but lost 14

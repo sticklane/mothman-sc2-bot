@@ -10,6 +10,8 @@ pub fn can_recall(idle: bool, outbound: bool, engaged: bool, capable: bool) -> b
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Routine,
+    /// A coordinated transfer to a threatened site supersedes routine pursuit.
+    Reinforce,
     /// Resource-reserved production. Uses ordinary order ownership and no APM.
     Production,
     /// The tactical controller found a new safe route or an immediate hazard.
@@ -30,7 +32,7 @@ pub enum Decision {
 
 impl Intent {
     pub fn protects_recovery(self) -> bool {
-        matches!(self, Self::Routine | Self::Production)
+        matches!(self, Self::Routine | Self::Reinforce | Self::Production)
     }
 
     pub fn metered(self) -> bool {

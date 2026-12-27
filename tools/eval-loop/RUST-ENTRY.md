@@ -159,6 +159,23 @@ credit includes replacement SCVs. A low death count can mask lost
 bases or abandoned production, so compare the whole trial and repeat
 variable cases.
 
+### Compare simultaneous air attacks
+
+Run both commands above with fresh output directories, 2016 loops and
+`cases=(mobile-north mobile-south mobile-both mobile-both-24)`.
+The single attacks establish what each site can hold alone. The two
+simultaneous cases send three Banshees to each of two distinct targets.
+They start with 12 or 24 reserve Marines. The scorer checks the reserve
+location and the attack orders so a misplaced group or a shared target
+cannot silently turn the test into a different fight.
+
+Read the first response order, arrival near the hall and first nearby
+weapon cooldown increase separately. A cooldown increase suggests a
+shot and cannot identify the victim. Check both halls, original workers,
+total losses and minerals. Review the recorded result and end loop
+before comparing totals, since a victory can end a trial early.
+Repeat both arms when the same orders produce different outcomes.
+
 ## Replay basis
 
 - Game 5232955 versus Tanuki on Persephone. Six Zealots received a point attack toward the enemy main at loop 3525. Two Bunkers at tracker coordinates (64, 35) and (69, 36) completed at 2707 and 2751. At 4560 four tracked Marines coincided with each Bunker and a ninth was nearby. Marine last hits killed all six opening Zealots between loops 4529 and 5522. They killed one enemy and zero workers in the first 45 seconds. The fixture supplies two four-Marine garrisons, one free Marine and four synthetic SCVs.

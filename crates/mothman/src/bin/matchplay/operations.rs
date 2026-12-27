@@ -788,14 +788,20 @@ impl Operations {
 }
 
 fn attack_route(external: &mut Vec<Candidate>, goal: Point, tags: Vec<u64>) {
-    group_route(external, ARMY, goal, tags);
+    group_route(external, ARMY, Intent::Routine, goal, tags);
 }
 
-fn group_route(external: &mut Vec<Candidate>, source: u32, (x, y): Point, tags: Vec<u64>) {
+fn group_route(
+    external: &mut Vec<Candidate>,
+    source: u32,
+    intent: Intent,
+    (x, y): Point,
+    tags: Vec<u64>,
+) {
     if !tags.is_empty() {
         external.push(Candidate {
             source,
-            intent: Intent::Routine,
+            intent,
             ability: ATTACK,
             target: Target::Point { x, y },
             tags,
@@ -2205,6 +2211,39 @@ mod tests {
             w.allies.get_mut(&tag).unwrap().x = 42.;
         }
         assert_eq!(check(&w), 0);
+    }
+
+    #[test]
+    fn a_quiet_line_can_rescue_an_evacuated_hall_before_it_falls() {
+        let (mut world, data, map) = air_fixture();
+        let hall = world.allies.get_mut(&1).unwrap();
+        hall.health_max = 1500.;
+        hall.health = 1400.;
+        hall.assigned_harvesters = 0;
+        let mut second = unit(12, 18, 15., 15.);
+        second.assigned_harvesters = 8;
+        world.allies.insert(12, second);
+        for tag in 2..=5 {
+            let defender = world.allies.get_mut(&tag).unwrap();
+            defender.x = 14.;
+            defender.y = 14.;
+        }
+        let dispatch = |w: &World| {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            let visible: Vec<_> = w.enemies.values().collect();
+            Operations::default().intercept(w, &data, &map, &visible, &mut force, &mut orders);
+            orders
+        };
+        let orders = dispatch(&world);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2, 3]);
+        // A live second raid keeps these guards at their own site.
+        world.enemies.insert(13, unit(13, 74, 14., 15.));
+        assert!(dispatch(&world).is_empty());
+        world.enemies.remove(&13);
+        world.allies.get_mut(&1).unwrap().health = 1.;
+        assert!(dispatch(&world).is_empty());
     }
 
     #[test]

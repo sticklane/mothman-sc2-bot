@@ -586,6 +586,30 @@ fn proposals<const TRACE: bool>(
             });
         }
     }
+    // A group sent to one front can otherwise receive individual approach
+    // moves toward another. Keep escapes and ready shots under tactical control.
+    let relief: HashMap<_, _> = candidates
+        .iter()
+        .filter(|c| c.intent == Intent::Reinforce)
+        .flat_map(|c| c.tags.iter().map(|&tag| ((c.source, tag), c.target)))
+        .collect();
+    if !relief.is_empty() {
+        for c in &mut candidates {
+            if c.intent == Intent::Routine
+                && c.ability == defense::MOVE
+                && let Target::Point { x, y } = c.target
+            {
+                c.tags.retain(|&tag| {
+                    let Some(&Target::Point { x: gx, y: gy }) = relief.get(&(c.source, tag)) else {
+                        return true;
+                    };
+                    let u = &world.allies[&tag];
+                    (x - gx).hypot(y - gy) < (u.x - gx).hypot(u.y - gy)
+                });
+            }
+        }
+        candidates.retain(|c| !c.tags.is_empty());
+    }
     Ok(candidates)
 }
 

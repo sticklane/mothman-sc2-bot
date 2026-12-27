@@ -178,6 +178,30 @@ pub fn can_intercept(
     clear < loss
 }
 
+/// Can the group clear the raid while both the group and the hall survive?
+/// Assume concentrated fire from the raiders and delay all response damage
+/// until the last reinforcement arrives. Times are normal game seconds.
+pub fn can_relieve(
+    group: &[&Unit],
+    raid: &[&Unit],
+    hall: &Unit,
+    arrival: f32,
+    data: &UnitData,
+) -> bool {
+    let Some((_, clear)) = exposure(group, raid, data) else {
+        return false;
+    };
+    let Some((first, endurance)) = focused_fire(raid, group, data, true) else {
+        return false;
+    };
+    let Some((deadline, _)) = focused_fire(raid, &[hall], data, true) else {
+        return false;
+    };
+    // With equal defenders falling in sequence, their mean firing time is
+    // midway between the first and last loss. Approximate mixed groups alike.
+    arrival >= 0. && arrival + clear < deadline && clear < (first + endurance) * 0.5
+}
+
 pub(crate) fn focused_fire(
     shooters: &[&Unit],
     targets: &[&Unit],
@@ -417,6 +441,31 @@ mod tests {
             units: [(1, fighter), (2, armored)].into(),
         }
     }
+    #[test]
+    fn arrival_and_group_losses_both_limit_relief() {
+        let data = profiles();
+        let a = actor(1, 1);
+        let b = actor(2, 1);
+        let enemy = actor(3, 2);
+        let hall = actor(4, 2);
+        let raid = [&enemy];
+        // Two defenders clear this opponent in five seconds. The hall
+        // lasts 30 seconds under the same attack. A solo duel is a tie.
+        assert!(!can_relieve(&[&a], &raid, &hall, 0., &data));
+        assert!(can_relieve(&[&a, &b], &raid, &hall, 24., &data));
+        assert!(!can_relieve(&[&a, &b], &raid, &hall, 25., &data));
+        assert!(!can_relieve(&[&a, &b], &raid, &hall, f32::NAN, &data));
+        let mut weak = b.clone();
+        weak.health = 1.;
+        assert!(!can_relieve(
+            &[&a, &weak],
+            &[&enemy, &actor(5, 2)],
+            &hall,
+            0.,
+            &data
+        ));
+    }
+
     #[test]
     fn sustained_damage_can_finish_with_a_large_group_but_not_its_remnants() {
         let data = profiles();
