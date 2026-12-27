@@ -449,6 +449,17 @@ impl Operations {
             .filter(|u| u.health > 0.0 && !u.hallucination && enemy_visible(world, u))
             .collect();
 
+        // A unit that can only hit air should not follow a ground attack
+        // across the map while a raid is at home.
+        let air_only: Vec<_> = force
+            .iter()
+            .filter(|u| data.units[&u.kind].ground_range == 0. && u.flying)
+            .map(|u| u.tag)
+            .collect();
+        if !air_only.is_empty() {
+            guard_air(world, data, map, ARMY, &air_only, external);
+            force.retain(|u| air_only.binary_search(&u.tag).is_err());
+        }
         let mut covered = self.intercept(world, data, map, &visible, &mut force, external);
         if force.is_empty() {
             return groups;
@@ -916,6 +927,42 @@ mod tests {
     }
 
     #[test]
+    fn air_only_fighters_hold_for_an_air_target_and_reinforce_as_a_group() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(
+            112,
+            UnitType {
+                mineral_cost: 150,
+                vespene_cost: 100,
+                air_range: 6.,
+                food_required: 2.,
+                movement_speed: 4.,
+                ..Default::default()
+            },
+        );
+        data.units.get_mut(&48).unwrap().mineral_cost = 400;
+        for tag in 2..=3 {
+            let mut fighter = unit(tag, 112, 60., 12.);
+            fighter.flying = true;
+            world.allies.insert(tag, fighter);
+        }
+        let mut ops = Operations::default();
+        let mut orders = Vec::new();
+        world.enemies.insert(10, unit(10, 48, 5., 5.));
+        ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+        assert!(orders.is_empty());
+        world.enemies.get_mut(&10).unwrap().flying = true;
+        ops.plan(&world, &data, &map, &[2], &mut orders);
+        assert!(orders.is_empty());
+        ops.plan(&world, &data, &map, &[3, 2], &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2, 3]);
+        assert_eq!(orders[0].target, Target::Point { x: 5., y: 5. });
+        assert_eq!(orders[0].source, ARMY);
+        assert!(orders[0].intent.metered());
+    }
+
+    #[test]
     fn only_idle_queens_reinforce_a_nearby_raid_through_their_own_group() {
         let (mut world, mut data, map) = fixture();
         data.units.insert(126, data.units[&48].clone());
@@ -934,7 +981,7 @@ mod tests {
         world.enemies.insert(10, air);
         let mut orders = vec![];
         for _ in 0..2 {
-            guard_air(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+            guard_air(&world, &data, &map, QUEENS, &[2, 3, 4, 5], &mut orders);
         }
         assert_eq!(orders.len(), 1);
         let order = &orders[0];
@@ -945,7 +992,7 @@ mod tests {
         assert!(order.intent.metered());
         orders.clear();
         world.allies.remove(&1);
-        guard_air(&world, &data, &map, &[2], &mut orders);
+        guard_air(&world, &data, &map, QUEENS, &[2], &mut orders);
         assert!(orders.is_empty());
     }
 

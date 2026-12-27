@@ -62,6 +62,16 @@ pub(crate) fn fire_window(unit: &Unit, kind: &UnitType) -> Option<f32> {
     Some(unit.energy / 1.4375 + weapon.speed)
 }
 
+/// Ground attacks by Carriers, Void Rays and Oracles can be missing
+/// from weapon data. Count their potential here even between casts.
+pub fn air_attacker(u: &Unit, data: &UnitData) -> bool {
+    u.flying
+        && !u.lifted()
+        && data.units.get(&u.kind).is_some_and(|k| {
+            !k.structure && (k.ground_range > 0. || matches!(u.kind, 79 | 80 | 495))
+        })
+}
+
 pub fn ground_range(unit: &Unit, kind: &UnitType) -> f32 {
     if unit.kind != ORACLE {
         kind.ground_range

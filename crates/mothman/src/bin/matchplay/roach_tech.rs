@@ -1,4 +1,4 @@
-//! Advance an established Roach army with one Lair and Glial Reconstitution.
+//! Share one Lair morph between air defense and the Roach speed upgrade.
 use super::super::{research::Goal, threats::Threats};
 use super::*;
 
@@ -53,6 +53,21 @@ impl Plan {
             return (base.progress >= 1. && covers(upgrade.minerals, upgrade.gas))
                 .then_some(Self::Speed(goal, warren));
         }
+        let plan = Self::lair(frame, world, data, last)?;
+        let price = plan.price();
+        covers(
+            price.minerals.checked_add(upgrade.minerals)?,
+            price.gas.checked_add(upgrade.gas)?,
+        )
+        .then_some(plan)
+    }
+
+    pub(super) fn lair(
+        frame: &Frame,
+        world: &World,
+        data: &UnitData,
+        last: Option<u32>,
+    ) -> Option<Self> {
         let hatchery = data.units.get(&86)?;
         let lair = data.units.get(&100)?;
         let price = Resources {
@@ -64,16 +79,15 @@ impl Plan {
             || lair.ability > i32::MAX as u32
             || price.minerals == 0
             || price.gas == 0
-            || !covers(
-                price.minerals.checked_add(upgrade.minerals)?,
-                price.gas.checked_add(upgrade.gas)?,
-            )
             || last.is_some_and(|tick| world.tick.saturating_sub(tick) <= 4)
             || world
                 .allies
                 .values()
-                .filter(live)
-                .any(|u| u.kind == 86 && u.orders.iter().any(|o| o.ability == lair.ability))
+                .filter(|u| u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag))
+                .any(|u| {
+                    matches!(u.kind, 100 | 101)
+                        || u.kind == 86 && u.orders.iter().any(|o| o.ability == lair.ability)
+                })
         {
             return None;
         }
@@ -214,6 +228,73 @@ mod tests {
             &Default::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mobile_defense_accounts_for_the_spire_and_already_committed_eggs() {
+        let (mut world, mut data, _) = setup();
+        for (kind, ability, mineral_cost, vespene_cost) in [
+            (99, 1167, 125, 0),
+            (92, 1158, 250, 150),
+            (112, 1353, 150, 100),
+            (496, 0, 250, 175),
+        ] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    mineral_cost,
+                    vespene_cost,
+                    structure: kind <= 100,
+                    food_required: if kind == 112 { 2. } else { 0. },
+                    air_range: 7.,
+                    ground_range: if kind == 496 { 10. } else { 0. },
+                    ..Default::default()
+                },
+            );
+        }
+        let observe = |world: &World| {
+            let mut contacts = mothman::owm::OwmContactHistory::default();
+            contacts.observe(world, &data);
+            let mut state = frame(world, &data);
+            state.counter_air(world, &data, None, &Default::default(), &contacts);
+            state
+        };
+        for tag in 21..=22 {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 496,
+                    health: 100.,
+                    flying: true,
+                    progress: 1.,
+                    ..Default::default()
+                },
+            );
+            let state = observe(&world);
+            assert_eq!(state.support.is_some(), tag == 22);
+            assert_eq!(
+                matches!(state.roach_tech, Some(Plan::Lair { .. })),
+                tag == 22
+            );
+        }
+        for tag in 30..34 {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind: 103,
+                    health: 10.,
+                    orders: vec![Order {
+                        ability: 1353,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(observe(&world).support.is_some(), tag < 33);
+        }
     }
 
     #[test]

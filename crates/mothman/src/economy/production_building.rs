@@ -34,6 +34,9 @@ pub enum OpeningBuilding {
     TwilightCouncil,
     ShieldBattery,
     RoachWarren,
+    HydraliskDen,
+    Spire,
+    SporeCrawler,
     CommandCenter,
     Nexus,
 }
@@ -85,6 +88,9 @@ impl OpeningBuilding {
             Self::TwilightCouncil => 65,
             Self::ShieldBattery => 1910,
             Self::RoachWarren => 97,
+            Self::HydraliskDen => 91,
+            Self::Spire => 92,
+            Self::SporeCrawler => 99,
             Self::Hatchery => 86,
             Self::SpawningPool => 89,
             Self::CommandCenter => 18,
@@ -111,6 +117,9 @@ impl OpeningBuilding {
             Self::Hatchery
             | Self::SpawningPool
             | Self::RoachWarren
+            | Self::HydraliskDen
+            | Self::Spire
+            | Self::SporeCrawler
             | Self::EvolutionChamber
             | Self::BanelingNest => 104,
         }
@@ -127,6 +136,7 @@ impl OpeningBuilding {
             Self::Starport => matches!(kind, 28 | 44),
             Self::Gateway => matches!(kind, 62 | 133),
             Self::Hatchery => matches!(kind, 86 | 100 | 101),
+            Self::Spire => matches!(kind, 92 | 102),
             Self::CommandCenter => matches!(kind, 18 | 130 | 132),
             _ => kind == self.kind(),
         }
@@ -152,7 +162,8 @@ impl OpeningBuilding {
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoboticsBay => unit.kind == 71 && unit.powered,
-            Self::BanelingNest | Self::RoachWarren => unit.kind == 89,
+            Self::BanelingNest | Self::RoachWarren | Self::SporeCrawler => unit.kind == 89,
+            Self::HydraliskDen | Self::Spire => matches!(unit.kind, 100 | 101),
             Self::Stargate
             | Self::RoboticsFacility
             | Self::TwilightCouncil

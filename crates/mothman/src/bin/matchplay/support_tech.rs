@@ -41,7 +41,7 @@ impl Plan {
                 Some(CombatProduction::observe_factory_lab(world, data)?),
             ),
             WorkerRace::Protoss => (OpeningBuilding::RoboticsFacility, None),
-            WorkerRace::Zerg => return None,
+            WorkerRace::Zerg => (OpeningBuilding::Spire, None),
         };
         Some(Self {
             kind,

@@ -15,6 +15,7 @@ pub fn keep_contact(age: u32, limit: u32, dead: bool) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct RetainedCombat {
     last_seen_tick: u32,
+    air_attacker: Option<u32>,
     minerals: u32,
     gas: u32,
 }
@@ -53,6 +54,8 @@ impl OwmContactHistory {
                     tag,
                     RetainedCombat {
                         last_seen_tick: world.tick,
+                        air_attacker: crate::perception::air_attacker(&world.enemies[&tag], data)
+                            .then_some(world.enemies[&tag].kind),
                         minerals,
                         gas,
                     },
@@ -65,6 +68,14 @@ impl OwmContactHistory {
         if military {
             self.last_contact_tick = Some(world.tick);
         }
+    }
+
+    /// Type and listed cost per known ground-attacking aircraft. Use
+    /// the same death and fog expiry rules as total army investment.
+    pub fn retained_air_attackers(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.retained
+            .values()
+            .filter_map(|u| Some((u.air_attacker?, u.minerals.saturating_add(u.gas))))
     }
 
     pub fn current(&self) -> OwmVisibleArmy {

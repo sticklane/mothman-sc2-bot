@@ -93,7 +93,6 @@ pub struct Predictor {
     reinforce: bool,
     reached_cap: bool,
     models: Models,
-    contacts: OwmContactHistory,
     workers: EnemyWorkerHistory,
     lines: Vec<(f32, f32)>,
     observed_race: Option<Race>,
@@ -109,7 +108,6 @@ impl Predictor {
             reinforce,
             reached_cap: false,
             models: Models::load()?,
-            contacts: Default::default(),
             workers: Default::default(),
             lines: Vec::new(),
             observed_race: None,
@@ -127,7 +125,7 @@ impl Predictor {
         frame: &Frame,
         bank: Resources,
         mut c: Census,
-        structures: &EnemyStructureHistory,
+        (structures, contacts): (&EnemyStructureHistory, &OwmContactHistory),
     ) -> Decision {
         if world.tick == 0 {
             self.lines = mothman::local::building::starting_resource_lines(world, data);
@@ -162,7 +160,6 @@ impl Predictor {
                 commitment_workers = o.book.worker_cap;
             }
         }
-        self.contacts.observe(world, data);
         let workers = self.workers.observe(world, data);
         let mut scouting = OwmScouting::from_histories(workers, structures, &self.lines);
         let open = if frame.race == WorkerRace::Zerg {
@@ -178,7 +175,7 @@ impl Predictor {
         let context = Context {
             world,
             race: frame.race,
-            contacts: &self.contacts,
+            contacts,
             scouting,
             ready_geysers: income.ready_geysers,
             // A purchase cap can be below the mineral line capacity.

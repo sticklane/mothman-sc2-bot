@@ -40,6 +40,42 @@ fn marine_data(vespene_cost: u32) -> UnitData {
 }
 
 #[test]
+fn air_investment_tracks_unique_airframes_in_fog_until_death_or_expiry() {
+    let mut history = OwmContactHistory::default();
+    let mut data = marine_data(0);
+    data.units.insert(
+        496,
+        UnitType {
+            ground_range: 10.,
+            mineral_cost: 250,
+            vespene_cost: 175,
+            ..Default::default()
+        },
+    );
+    let mut seen = world(4, &[496, 496, 496, 48]);
+    for tag in 1..=3 {
+        seen.enemies.get_mut(&tag).unwrap().flying = true;
+    }
+    seen.enemies.get_mut(&3).unwrap().hallucination = true;
+    history.observe(&seen, &data);
+    seen.tick = 8;
+    history.observe(&seen, &data);
+    assert_eq!(
+        history.retained_air_attackers().collect::<Vec<_>>(),
+        [(496, 425); 2]
+    );
+    let mut fog = world(12, &[]);
+    fog.dead_units.push(1);
+    history.observe(&fog, &data);
+    assert_eq!(
+        history.retained_air_attackers().collect::<Vec<_>>(),
+        [(496, 425)]
+    );
+    history.observe(&world(3000, &[]), &data);
+    assert_eq!(history.retained_air_attackers().count(), 0);
+}
+
+#[test]
 fn tracks_military_sightings_separately_from_valuation_and_empty_frames() {
     let mut history = OwmContactHistory::default();
     let data = UnitData {

@@ -8,14 +8,14 @@ use mothman::{
 
 const BURROWED_MINE: u32 = 500;
 
-/// Queens have their own group and never join the outbound army. Send
-/// idle Queens to the nearest raid within one base transfer. Attack a
+/// Send idle defenders to the nearest raid within one base transfer. Attack a
 /// point so a departing flyer cannot drag them past the defended site.
 pub fn guard_air(
     world: &World,
     data: &UnitData,
     map: &MapInfo,
-    queens: &[u64],
+    source: u32,
+    defenders: &[u64],
     external: &mut Vec<Candidate>,
 ) {
     let contacts: Vec<_> = world
@@ -33,10 +33,10 @@ pub fn guard_air(
         .copied()
         .filter(|e| {
             super::super::threats::air_attacker(e, data)
-                && world
-                    .allies
-                    .values()
-                    .any(|base| town_hall(base, world) && distance(xy(base), xy(e)) <= HOME_RADIUS)
+                && (source == ARMY
+                    || world.allies.values().any(|base| {
+                        town_hall(base, world) && distance(xy(base), xy(e)) <= HOME_RADIUS
+                    }))
         })
         .collect();
     if raids.is_empty() {
@@ -44,7 +44,21 @@ pub fn guard_air(
     }
     raids.sort_by_key(|u| u.tag);
     let mut orders = BTreeMap::<u64, Vec<u64>>::new();
-    for u in queens.iter().filter_map(|tag| world.allies.get(tag)) {
+    let ready =
+        |u: &&Unit| u.orders.is_empty() && !u.lifted() && !in_local_combat(u, data, &contacts);
+    let investment = |u: &Unit| {
+        let k = &data.units[&u.kind];
+        k.mineral_cost + k.vespene_cost
+    };
+    let depart = source == ARMY
+        && defenders
+            .iter()
+            .filter_map(|tag| world.allies.get(tag))
+            .filter(ready)
+            .map(investment)
+            .sum::<u32>()
+            >= raids.iter().map(|u| investment(u)).sum::<u32>();
+    for u in defenders.iter().filter_map(|tag| world.allies.get(tag)) {
         if !u.orders.is_empty() || u.lifted() || external.iter().any(|c| c.tags.contains(&u.tag)) {
             continue;
         }
@@ -56,15 +70,19 @@ pub fn guard_air(
         }
         if let Some(raid) = raids
             .iter()
-            .filter(|e| distance(xy(e), xy(u)) - kind.air_range <= 2. * HOME_RADIUS)
+            .filter(|e| depart || distance(xy(e), xy(u)) - kind.air_range <= 2. * HOME_RADIUS)
             .min_by(|a, b| distance(xy(a), xy(u)).total_cmp(&distance(xy(b), xy(u))))
         {
             orders.entry(raid.tag).or_default().push(u.tag);
         }
     }
     for (tag, tags) in orders {
-        if let Some(goal) = approach(map, xy(&world.enemies[&tag]), true) {
-            group_route(external, QUEENS, goal, tags);
+        if let Some(goal) = approach(
+            map,
+            xy(&world.enemies[&tag]),
+            tags.iter().any(|t| !world.allies[t].flying),
+        ) {
+            group_route(external, source, goal, tags);
         }
     }
 }

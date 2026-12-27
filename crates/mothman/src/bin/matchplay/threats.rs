@@ -32,15 +32,7 @@ const FORGE: u32 = 63;
 
 type Point = (f32, f32);
 
-/// Ground attacks by Carriers, Void Rays and Oracles can be missing
-/// from weapon data. Count their potential here even between casts.
-pub(super) fn air_attacker(u: &Unit, data: &UnitData) -> bool {
-    u.flying
-        && !u.lifted()
-        && data.units.get(&u.kind).is_some_and(|k| {
-            !k.structure && (k.ground_range > 0. || matches!(u.kind, 79 | 80 | 495))
-        })
-}
+pub(super) use mothman::perception::air_attacker;
 
 pub(super) fn air_warning(
     world: &World,
@@ -52,13 +44,20 @@ pub(super) fn air_warning(
     history
         .records()
         .any(|r| matches!(r.kind, 28 | 64 | 67 | 92 | 102))
-        || world.enemies.values().any(|u| {
-            u.health > 0.
-                && !u.hallucination
-                && !world.dead_units.contains(&u.tag)
-                && enemy_visible(world, u)
-                && air_attacker(u, data)
-        })
+        || attacking_air(world, data).next().is_some()
+}
+
+pub(super) fn attacking_air<'a>(
+    world: &'a World,
+    data: &'a UnitData,
+) -> impl Iterator<Item = &'a Unit> {
+    world.enemies.values().filter(|u| {
+        u.health > 0.
+            && !u.hallucination
+            && !world.dead_units.contains(&u.tag)
+            && enemy_visible(world, u)
+            && air_attacker(u, data)
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -188,6 +188,7 @@ pub struct Frame {
     pub(super) pair_budget: bool,
     pub(super) orbital_pending: bool,
     pub(super) battery: Option<super::battery::Support>,
+    spore: Option<super::spore::Plan>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
@@ -502,6 +503,7 @@ impl Frame {
             pair_budget: false,
             orbital_pending: false,
             battery: None,
+            spore: None,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
@@ -539,6 +541,83 @@ impl Frame {
         Ok(())
     }
 
+    pub fn counter_air(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        last: Option<u32>,
+        structures: &mothman::owm::EnemyStructureHistory,
+        contacts: &mothman::owm::OwmContactHistory,
+    ) {
+        if self.race != WorkerRace::Zerg
+            || self.rush.is_some()
+            || self.opening.is_some()
+            || self.natural.is_none()
+            || !self.gas.as_ref().is_some_and(GasProduction::productive)
+        {
+            return;
+        }
+        let Some(spore) = data.units.get(&OpeningBuilding::SporeCrawler.kind()) else {
+            return;
+        };
+        // A local detector can cover a mineral line. Aircraft that
+        // outrange that defense need a mobile response. Carrier attacks
+        // come from Interceptors, outside the catalog weapon list.
+        let mut value = 0u32;
+        let mut raid = false;
+        for (kind, cost) in contacts.retained_air_attackers() {
+            if kind == 79
+                || data
+                    .units
+                    .get(&kind)
+                    .is_some_and(|k| k.ground_range > spore.air_range)
+            {
+                value = value.saturating_add(cost);
+            } else {
+                raid = true;
+            }
+        }
+        if raid {
+            self.spore = super::spore::Plan::observe(world, data);
+        }
+        if value == 0 {
+            return;
+        }
+        let Some(plan) = super::support_tech::Plan::observe(world, data, WorkerRace::Zerg) else {
+            return;
+        };
+        let price = plan.unit.price();
+        let unit = price.minerals + price.gas;
+        let site = plan.building.price();
+        let eggs = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(u.kind, 103 | 151) && u.health > 0. && !world.dead_units.contains(&u.tag)
+            })
+            .flat_map(|u| &u.orders)
+            .filter(|o| o.ability == plan.unit.ability())
+            .count() as u32;
+        if (value < unit + site.minerals + site.gas && !plan.building.goal_already_complete())
+            || unit.saturating_mul(plan.unit.completed_units() + eggs) >= value
+        {
+            return;
+        }
+        let income = income::observe(world, self.race);
+        if income.ready_bases >= 2
+            && income.mineral_workers >= IDEAL_MINERAL_LINE + GasProduction::WORKERS_PER_SITE
+            && income.ready_geysers == 1
+            && income.gas_workers >= GasProduction::WORKERS_PER_SITE
+            && income.gas < income.facility_gas_drain
+        {
+            self.gas = GasProduction::observe_goal(world, data, self.race, 2, |site| {
+                !structures.under_fire(data, site)
+            });
+        }
+        self.roach_tech = roach_tech::Plan::lair(self, world, data, last);
+        self.support = Some(plan);
+    }
+
     // Only delay departure while a longer-ranged unit is available or
     // its production path is live. A broken gas line must not strand melee.
     pub fn expects_support(&self, world: &World, data: &UnitData, mining_gas: bool) -> bool {
@@ -570,6 +649,7 @@ impl Frame {
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
                 .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
+                .chain(self.spore.iter().flat_map(|s| s.building.open_slots()))
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
@@ -1293,6 +1373,9 @@ impl Frame {
         {
             return false;
         }
+        if self.race == WorkerRace::Zerg && self.support.is_some() {
+            return true;
+        }
         let next = self
             .advanced
             .iter()
@@ -1596,6 +1679,15 @@ impl Frame {
                 }
             }
         }
+        if let Some(plan) = &self.spore
+            && bank.minerals >= plan.building.price().minerals
+            && let Some(site) = plan.target(game, world, data)?
+        {
+            return Ok(plan
+                .building
+                .reserve(ledger, site)
+                .map(|r| PurchasePlan::Building(OpeningBuilding::SporeCrawler, r)));
+        }
         if let Some(support) = &self.battery
             && bank.minerals >= support.building.price().minerals
             && bank.gas >= support.building.price().gas
@@ -1651,6 +1743,26 @@ impl Frame {
             }
         }
         let mut floor = 0;
+        let counter_air = self.race == WorkerRace::Zerg && self.support.is_some();
+        if counter_air && let Some(plan) = &self.support {
+            floor = if plan.building.goal_already_complete() || plan.building.observed_pending() {
+                plan.unit.price().gas
+            } else {
+                plan.building.price().gas
+            };
+        }
+        if counter_air && let Some(step) = &self.roach_tech {
+            let price = step.price();
+            if bank.gas >= price.gas {
+                if bank.minerals >= price.minerals {
+                    return Ok(step.reserve(ledger));
+                }
+                if income::observe(world, self.race).minerals > 0. {
+                    return Ok(None);
+                }
+            }
+            floor = floor.max(price.gas);
+        }
         if let Some(plan) = &self.support
             && build_natural != super::natural::Action::Save
             && !need_first
@@ -1659,14 +1771,16 @@ impl Frame {
             && self.gas.as_ref().is_some_and(GasProduction::completed)
         {
             use super::support_tech::{Decision, save_for_support};
-            let safe = save_for_support(
-                self.combat.completed_units() > 0,
-                self.advanced
-                    .as_ref()
-                    .is_some_and(|a| a.completed_units() > 0),
-                self.threatened,
-            );
+            let safe = counter_air
+                || save_for_support(
+                    self.combat.completed_units() > 0,
+                    self.advanced
+                        .as_ref()
+                        .is_some_and(|a| a.completed_units() > 0),
+                    self.threatened,
+                );
             if safe
+                && !counter_air
                 && plan.committed()
                 && let Some(step) = &self.mobility
                 && step.funded(bank)
@@ -1708,7 +1822,7 @@ impl Frame {
                     }
                     Decision::Save => return Ok(None),
                     Decision::Continue { gas_floor } => {
-                        floor = plan.gas_floor(gas_floor, self.threatened);
+                        floor = floor.max(plan.gas_floor(gas_floor, self.threatened));
                     }
                 }
             }
@@ -1765,6 +1879,7 @@ impl Frame {
             // No safe construction this frame. Keep producing from surviving sites.
         }
         if let Some(Step::Study(goal, slot)) = &self.mobility
+            && !counter_air
             && goal.facility == super::research::Site::Structure(OpeningBuilding::SpawningPool)
             && prioritize_speed(
                 self.opening.is_some(),

@@ -29,9 +29,20 @@ decisions. Historical Racket experiments are outside the active queue.
    Drone losses fell from 101 to seven, with 92 of the difference in
    two severe raids. Queen losses rose from 16 to 28. Both arms lost
    three Hatcheries. Three wins took 39 to 60 seconds longer. See
-   `vision-0113/report.md`. Test the transition to mobile anti-air under
-   sustained pressure next. Compare time to eliminate the attackers,
-   lost mining, bases and time to finish against the same ground controls.
+   `vision-0113/report.md`.
+
+   **Dec 27, scouted air and mobile response.** Keep the local Spore
+   and funded Spire response in source. Keep Zerg off this release.
+   Against the Queen version above, 23 [paired drills](RUST-ENTRY.md#test-zerg-air-defense)
+   cut Drone losses from 168 to 86, Queens from 109 to 81 and completed
+   bases from 13 to nine. Both ground controls kept the same orders.
+   The two early warnings saved four bases. Four six-Tempest cases lost
+   two extra bases, despite killing 18 Tempests instead of 11.
+   In crossfire the first base fell at loop 9175 and the first Corruptor
+   finished at 11932. In forward the first Corruptor finished at 9136
+   before a base fell at 11154. Distinguish late production from failure
+   to cover each base before testing any further investment. Require
+   transfer beyond the Pylon start before release. See `air-0146/report.md`.
 
    **Dec 26, early reinforcements.** See `cover-2024/report.md` and
    [the paired pressure drill](WALL-DRILLS.md#exercise-a-wall-during-construction).

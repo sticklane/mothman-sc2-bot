@@ -37,6 +37,8 @@ mod scanner;
 mod siege_mode;
 #[path = "site_trace.rs"]
 mod site_trace;
+#[path = "spore.rs"]
+mod spore;
 use site_trace::PendingSites;
 #[path = "strategy.rs"]
 mod strategy;
@@ -419,6 +421,7 @@ pub fn play(
     operations.guard_step = guard_step;
     operations.escort_battery = escort_battery;
     let trace_strategy = shadow_models || reinforce_models || (neural && study_start.is_some());
+    let mut contacts = mothman::owm::OwmContactHistory::default();
     let mut structures = mothman::owm::EnemyStructureHistory::default();
     let mut observer = (trace_strategy || neural)
         .then(|| strategy::Predictor::load(&map.start_locations, trace_strategy, reinforce_models))
@@ -637,6 +640,9 @@ pub fn play(
             mining.observe_gas(&world, race);
         }
         structures.observe(&world, &data);
+        if observer.is_some() || race == WorkerRace::Zerg {
+            contacts.observe(&world, &data);
+        }
         let occupancy = mining.gas_occupancy(&world);
         let mut frame = macro_plan::Frame::observe(
             &world,
@@ -730,6 +736,7 @@ pub fn play(
                 stats.lair_order,
             );
         }
+        frame.counter_air(&world, &data, stats.lair_order, &structures, &contacts);
         let mut army = mothman::perception::field_army(&world, &data);
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
@@ -901,7 +908,14 @@ pub fn play(
             let census = strategy::census(&world, &data, &frame, occupancy.hidden);
             let bank = ledger.available();
             let inference = if let Some(observer) = &mut observer {
-                let decision = observer.snapshot(&world, &data, &frame, bank, census, &structures);
+                let decision = observer.snapshot(
+                    &world,
+                    &data,
+                    &frame,
+                    bank,
+                    census,
+                    (&structures, &contacts),
+                );
                 frame.prefer_army = decision.prefer_army;
                 strategy_rows.extend(decision.row);
                 Some((decision.inference, decision.mineral_rate))
@@ -1094,7 +1108,14 @@ pub fn play(
             );
         let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
-            operations::guard_air(&world, &data, &map, queens, &mut external);
+            operations::guard_air(
+                &world,
+                &data,
+                &map,
+                operations::QUEENS,
+                queens,
+                &mut external,
+            );
             inject::propose(&world, queens, &mut external);
             groups.push(mothman::runtime::Group {
                 id: operations::QUEENS,

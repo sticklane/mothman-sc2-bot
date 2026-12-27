@@ -66,12 +66,12 @@ impl CombatProduction {
         Self::observe_unit(world, data, unit, producer, race)
     }
 
-    /// Siege Tank from a Factory with a Tech Lab, or Immortal from a powered Robotics Facility.
+    /// Tank, Immortal or Corruptor from the corresponding production line.
     pub fn observe_support(world: &World, data: &UnitData, race: WorkerRace) -> Option<Self> {
         let (unit, producer) = match race {
             WorkerRace::Terran => (SIEGE_TANK, FACTORY),
             WorkerRace::Protoss => (IMMORTAL, ROBOTICS_FACILITY),
-            WorkerRace::Zerg => return None,
+            WorkerRace::Zerg => (112, 151),
         };
         Self::observe_unit(world, data, unit, producer, race)
     }
@@ -143,6 +143,8 @@ impl CombatProduction {
         let tech_kind = match kind {
             74 => 72,  // Cybernetics Core
             110 => 97, // Roach Warren
+            107 => 91, // Hydralisk Den
+            112 => 92, // Spire
             _ if race == WorkerRace::Zerg => 89,
             _ => producer_kind,
         };
@@ -164,7 +166,8 @@ impl CombatProduction {
                 }
             }
             if kind != SIEGE_TANK
-                && (unit.kind == tech_kind || (tech_kind == 62 && unit.kind == 133))
+                && (unit.kind == tech_kind
+                    || matches!((tech_kind, unit.kind), (62, 133) | (92, 102)))
                 && completed
                 && !unit.flying
             {
@@ -176,7 +179,7 @@ impl CombatProduction {
             } else {
                 unit.kind == producer_kind
             };
-            let is_egg = matches!(kind, 105 | 110) && unit.kind == 103;
+            let is_egg = producer_kind == 151 && unit.kind == 103;
             if !is_producer && !is_egg {
                 continue;
             }
@@ -582,6 +585,51 @@ mod tests {
             health: 40.0,
             progress: 1.0,
             ..Unit::default()
+        }
+    }
+
+    #[test]
+    fn zerg_support_waits_for_tech_and_excludes_eggs_from_idle_larvae() {
+        for (kind, site, ability) in [(107, 91, 1345), (112, 92, 1353)] {
+            let mut data = UnitData::default();
+            data.units.insert(
+                kind,
+                UnitType {
+                    ability,
+                    food_required: 2.,
+                    mineral_cost: 100,
+                    vespene_cost: 50,
+                    ..Default::default()
+                },
+            );
+            let mut w = World::default();
+            for (tag, kind) in [(1, 89), (2, 151), (3, site)] {
+                w.allies.insert(tag, unit(tag, kind));
+            }
+            let observe = |w: &World| {
+                CombatProduction::observe_unit(w, &data, kind, 151, WorkerRace::Zerg).unwrap()
+            };
+            w.allies.get_mut(&3).unwrap().progress = 0.9;
+            assert!(observe(&w).open_slots().next().is_none());
+            w.allies.get_mut(&3).unwrap().progress = 1.;
+            let mut egg = unit(4, 103);
+            egg.orders.push(Order {
+                ability,
+                ..Default::default()
+            });
+            w.allies.insert(4, egg);
+            assert!(observe(&w).observed_pending());
+            assert_eq!(
+                observe(&w)
+                    .open_slots()
+                    .map(|s| s.producer.0)
+                    .collect::<Vec<_>>(),
+                [2]
+            );
+            if site == 92 {
+                w.allies.get_mut(&3).unwrap().kind = 102;
+                assert!(observe(&w).prerequisites_ready());
+            }
         }
     }
 

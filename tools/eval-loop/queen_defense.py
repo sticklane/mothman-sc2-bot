@@ -6,8 +6,10 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from clips import _streams, hallucinated
 from native_match import run_match
 from native_opening import resolve_map, sha256
+from opening_resilience import mining
 from rust_outcome import compare_pair
 
 MAP = "PylonAIE_v4.SC2Map"
@@ -18,7 +20,16 @@ QUEEN = 126
 TRAIN_QUEEN = 1632
 BANSHEE = 55
 TEMPEST = 496
-FLYERS = {BANSHEE: "Banshee", TEMPEST: "Tempest"}
+MUTALISK = 108
+FLYERS = {BANSHEE: "Banshee", TEMPEST: "Tempest", MUTALISK: "Mutalisk"}
+MOBILE_AA = ("Hydralisk", "Corruptor", "Mutalisk")
+READINESS = ("Lair", "HydraliskDen", "Spire", "SporeCrawler", *MOBILE_AA)
+TOWN_HALLS = ("Hatchery", "Lair", "Hive")
+INCOME_FIELDS = {
+    "minerals_per_minute": "m_scoreValueMineralsCollectionRate",
+    "vespene_per_minute": "m_scoreValueVespeneCollectionRate",
+    "active_workers": "m_scoreValueWorkersActiveCount",
+}
 # Difficulty, loop limit, arrival ticks, unit type, number per wave and offset.
 CASES = {
     "fast": (1, 6980, (4280, 4880), TEMPEST, 1, -33, -2),
@@ -32,6 +43,19 @@ CASES = {
     "duo": (3, 10752, (6792, 7784), TEMPEST, 2, -33, 5),
     "marine": (3, 10752, (4300, 5900), 48, 5, -26, 6),
     "stalker": (3, 10752, (4300, 5900), 74, 1, -26, 6),
+    # Keep the first contact and vary the time available to bring up tech.
+    "stream": (3, 14784, (6792, 7784, 8776, 9768, 10760, 11752), TEMPEST, 1, -33, 5),
+    "heavy": (3, 14784, (6792, 7784, 10760), TEMPEST, 2, -33, 5),
+    "return": (3, 14784, (6792, 9784, 11752), BANSHEE, 2, -33, -2),
+    "flock": (3, 14784, (6792, 9144), MUTALISK, 4, -26, -10),
+    "forward": (3, 14784, (5376, 7784, 9776), TEMPEST, 2, -33, 5),
+    "crossfire": (3, 14784, (6792, 8480, 10760), TEMPEST, 2, -33, 5),
+    "flank": (3, 14784, (6792, 8480, 10760), TEMPEST, 2, -8, 4),
+    "line": (3, 10752, (5376, 7168), BANSHEE, 2, -22, -9),
+    "edge": (3, 10752, (5376, 7168), BANSHEE, 2, 6, -6),
+    "mining": (3, 10752, (5376, 7168), MUTALISK, 4, 6, -6),
+    "scouted_main": (3, 10752, (4480, 6048, 7840), BANSHEE, 2, 6, -6),
+    "scouted_natural": (3, 10752, (4480, 6048, 7840), BANSHEE, 2, -22, -9),
 }
 
 
@@ -41,6 +65,17 @@ def setup(case):
         {"tick": tick, "kind": kind, "count": count, "dx": dx, "dy": dy, "ally": False}
         for tick in arrivals
     ]
+    if case == "forward":
+        # Give the outbound Zerglings a chance to see the first pair.
+        waves[0].update(dx=-74, dy=92)
+    if case in ("scouted_main", "scouted_natural"):
+        waves[0].update(count=1, dx=-74, dy=90)
+    if case == "crossfire":
+        # Split the second and third pairs across the main and natural.
+        for wave in waves[1:]:
+            wave["count"] = 1
+            waves.append(dict(wave, dx=-8, dy=4))
+        waves.sort(key=lambda w: w["tick"])
     if case == "split":
         waves.append(
             {
@@ -139,8 +174,11 @@ def evidence(game, outcome, until):
     natural = game["stats"]["expansion_complete"]
     natural = natural if natural and natural <= until else None
     waves = game["siege"]["waves"]
-    first_wave = min(wave["tick"] for wave in waves)
-    wave_types = {wave["kind"] for wave in waves}
+    arrivals = {}
+    for wave in waves:
+        if not wave.get("ally"):
+            kind = wave["kind"]
+            arrivals[kind] = min(arrivals.get(kind, wave["tick"]), wave["tick"])
     ready = {}
     train = []
     contact = None
@@ -152,8 +190,12 @@ def evidence(game, outcome, until):
         for command in frame["commands"]:
             if command["ability"] == TRAIN_QUEEN and command["code"] == 1:
                 train.append({"tick": tick, "halls": command["tags"]})
-        enemies = [u for u in frame["units"] if u[1] and u[2] in wave_types]
-        if contact is None and tick >= first_wave and enemies:
+        enemies = [
+            u
+            for u in frame["units"]
+            if u[1] and u[2] in arrivals and tick >= arrivals[u[2]] and u[5] > 0
+        ]
+        if contact is None and enemies:
             contact = {
                 "tick": tick,
                 "queens": positions(queens),
@@ -176,14 +218,159 @@ def evidence(game, outcome, until):
         "first_visible_wave_type_at_or_after_arrival": contact,
         "enemy_credited_losses": {
             unit: outcome["ours"]["losses"].get(unit, 0)
-            for unit in ("Drone", "Queen", "Hatchery")
+            for unit in ("Drone", "Queen", *TOWN_HALLS)
         },
         "wave_flyer_kills": {
             FLYERS[kind]: outcome["enemy"]["losses"].get(FLYERS[kind], 0)
-            for kind in sorted(wave_types & FLYERS.keys())
+            for kind in sorted(arrivals.keys() & FLYERS.keys())
         },
         "trade": outcome["trade"],
     }
+
+
+def air_tracker(events, unit_tag, side, until):
+    """Get tech completions, full-tag deaths and sampled collection rates."""
+    units, deaths, income = {}, {}, {}
+    completed = {name: {} for name in READINESS}
+    finished_halls, hall_deaths = set(), []
+    for event in events:
+        tick = event["_gameloop"]
+        if tick > until:
+            break
+        kind = event["_event"].rsplit(".", 1)[-1]
+        if kind == "SPlayerStatsEvent" and event["m_playerId"] == side:
+            income[tick] = {
+                key: event["m_stats"].get(field) for key, field in INCOME_FIELDS.items()
+            }
+        if "m_unitTagIndex" not in event:
+            continue
+        tag = unit_tag(event["m_unitTagIndex"], event["m_unitTagRecycle"])
+        owner, name = units.get(tag, (None, ""))
+        if kind == "SUnitDiedEvent":
+            killer = event.get("m_killerPlayerId")
+            if owner == 3 - side and name in FLYERS.values():
+                deaths[tag] = (tick, killer)
+            if owner == side and name in TOWN_HALLS:
+                hall_deaths.append(
+                    {
+                        "tag": tag,
+                        "tick": tick,
+                        "form": name,
+                        "previously_completed": tag in finished_halls,
+                        "enemy_credited": killer == 3 - side,
+                    }
+                )
+            finished_halls.discard(tag)
+            units.pop(tag, None)
+        elif kind in (
+            "SUnitInitEvent",
+            "SUnitBornEvent",
+            "SUnitTypeChangeEvent",
+            "SUnitOwnerChangeEvent",
+            "SUnitDoneEvent",
+        ):
+            owner = event.get("m_controlPlayerId", owner)
+            if "m_unitTypeName" in event:
+                name = event["m_unitTypeName"].decode()
+            units[tag] = (owner, name)
+            if kind in ("SUnitBornEvent", "SUnitTypeChangeEvent", "SUnitDoneEvent"):
+                if name in TOWN_HALLS:
+                    finished_halls.add(tag)
+                if owner == side and name in completed and not hallucinated(event):
+                    completed[name].setdefault(tag, tick)
+    return completed, deaths, income, hall_deaths
+
+
+def read_air_tracker(game, until):
+    with _streams(Path(game["replay_path"])) as (archive, _, protocol):
+        raw = archive.read_file("replay.tracker.events")
+        if not raw:
+            raise ValueError(f"{game['replay_path']}: missing replay tracker events")
+        return air_tracker(
+            protocol.decode_replay_tracker_events(raw),
+            protocol.unit_tag,
+            game["player_id"],
+            until,
+        )
+
+
+def air_evidence(game, completed, deaths, until):
+    """Report the fate of observed wave types using player vision and the replay."""
+    arrivals = {}
+    for wave in game["siege"]["waves"]:
+        kind = wave["kind"]
+        if kind in FLYERS and not wave.get("ally"):
+            arrivals[kind] = min(arrivals.get(kind, wave["tick"]), wave["tick"])
+    seen = {}
+    for frame in game["study"]["frames"]:
+        tick = frame["tick"]
+        if tick > until:
+            break
+        for unit in frame.get("units", ()):
+            tag, enemy, kind, _, _, hp, *_ = unit
+            if enemy and kind in arrivals and tick >= arrivals[kind] and hp > 0:
+                row = seen.setdefault(
+                    tag, {"kind": FLYERS[kind], "first_seen_tick": tick}
+                )
+                row["last_seen_tick"] = tick
+    for tag, row in seen.items():
+        # Wire tags carry extra high bits. The tracker tag includes the recycle ID.
+        death, killer = deaths.get(tag & 0xFFFFFFFF, (None, None))
+        row["death_tick"] = death
+        row["killer_player_id"] = killer
+        if death is not None:
+            row["status"] = (
+                "killed_by_us" if killer == game["player_id"] else "other_death"
+            )
+        else:
+            row["status"] = (
+                "visible" if row["last_seen_tick"] == until else "out_of_view"
+            )
+    first_contact = min((r["first_seen_tick"] for r in seen.values()), default=None)
+    milestones = {
+        name: {
+            "first_ready_tick": min(tags.values(), default=None),
+            "total_ready": len(tags),
+        }
+        for name, tags in completed.items()
+    }
+    mobile = min(
+        (tick for name in MOBILE_AA for tick in completed[name].values()),
+        default=None,
+    )
+    cleared = None
+    if seen and all(row["death_tick"] is not None for row in seen.values()):
+        cleared = max(row["death_tick"] for row in seen.values())
+    return {
+        "readiness": milestones,
+        "first_mobile_aa_ready_tick": mobile,
+        "mobile_aa_ticks_after_first_air_contact": None
+        if mobile is None or first_contact is None
+        else mobile - first_contact,
+        "observed_wave_type_flyers": [{"tag": tag, **row} for tag, row in seen.items()],
+        "all_observed_flyers_dead_tick": cleared,
+    }
+
+
+def paired_income(games, samples, until):
+    """Sample both arms on the same replay loop, at or before each checkpoint."""
+    shared = sorted(samples[0].keys() & samples[1].keys())
+    checkpoints = {
+        wave["tick"] for wave in games[0]["siege"]["waves"] if wave["tick"] <= until
+    } | {until}
+    result = []
+    for tick in sorted(checkpoints):
+        sample = max((t for t in shared if t <= tick), default=None)
+        result.append(
+            {
+                "checkpoint_tick": tick,
+                "tracker_sample_tick": sample,
+                "before": samples[0].get(sample),
+                "after": samples[1].get(sample),
+                "collected": mining(games, tick),
+            }
+        )
+    return result
 
 
 def run(arena, base, staffed, cases, *, jobs, review):
@@ -202,6 +389,9 @@ def run(arena, base, staffed, cases, *, jobs, review):
         ]
         receipts = [base_receipt, staffed_receipt]
         result = compare_pair(before, after)
+        until = result["comparison_tick"]
+        games = [baseline, candidate]
+        trackers = [read_air_tracker(game, until) for game in games]
         if receipts != [sha256(path) for path in (before, after)]:
             raise ValueError(f"{case}: trial receipt changed during review")
         replays = [game["replay_sha256"] for game in (baseline, candidate)]
@@ -209,8 +399,7 @@ def run(arena, base, staffed, cases, *, jobs, review):
             sha256(path.with_suffix(".SC2Replay")) for path in (before, after)
         ]:
             raise ValueError(f"{case}: trial replay changed during review")
-        until = result["comparison_tick"]
-        return {
+        pair_result = {
             "case": case,
             "waves": baseline["siege"]["waves"],
             "comparison_tick": until,
@@ -222,7 +411,28 @@ def run(arena, base, staffed, cases, *, jobs, review):
             "after": evidence(candidate, result["after"], until),
             "replay_sha256": replays,
             "trial_sha256": receipts,
+            "mining_checkpoints": paired_income(games, [r[2] for r in trackers], until),
+            "charged_apm_at_common_endpoint": all(
+                game["end_tick"] == until for game in games
+            ),
         }
+        for arm, game, (completed, deaths, _, hall_deaths) in zip(
+            ("before", "after"), games, trackers, strict=True
+        ):
+            pair_result[arm]["air_transition"] = air_evidence(
+                game, completed, deaths, until
+            )
+            pair_result[arm]["town_hall_losses"] = {
+                "completed_lost": sum(
+                    row["previously_completed"] for row in hall_deaths
+                ),
+                "enemy_credited": sum(row["enemy_credited"] for row in hall_deaths),
+                "tracker_removals": hall_deaths,
+            }
+            pair_result[arm]["whole_trial_camera_free_charged_apm"] = result[arm][
+                "apm"
+            ]["charged_events_per_minute"]
+        return pair_result
 
     with ThreadPoolExecutor(jobs) as pool:
         pairs = list(pool.map(pair, cases))

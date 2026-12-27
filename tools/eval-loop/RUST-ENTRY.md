@@ -66,6 +66,9 @@ With `arena` and `out` defined above, use the same paths on subsequent
 reviews. The runner creates missing cases and validates existing ones.
 Add `--review` to require saved trials and never launch a game. Use
 `--cases split duo` for the two most damaging raids in the original run.
+Use `--cases scouted_main scouted_natural edge` to compare early warning
+with a surprise Banshee attack. Use `--cases heavy flank crossfire forward`
+to test a mobile response against six Tempests.
 
 ```bash
 PYTHONPATH="$PWD/tools:$PWD/tools/eval-loop:$arena/pylibs" \
@@ -83,12 +86,28 @@ at the natural. The fast drill starts at 4280. Two ground controls
 check the cost against Marines and Stalkers. These are variations on a
 single location. Enemy decisions and vision from the replay are unknown.
 
+The default run includes 23 cases. Seven extend play to loop 14784 to
+allow a Lair, Spire and Corruptors to finish. In crossfire, later waves
+attack both bases. The two scouted cases place a Banshee on the outbound
+Zerglings' route at loop 4480 before the home raids at 6048 and 7840.
+Check the first sighting in player vision. Spawning a flyer gives no
+information to the player until it comes into view.
+
 Compare the first changed orders, accepted Queen orders, Queen births
 and locations at first contact. The contact field uses the first observed
 enemy of a wave type from the arrival tick onward. Flyer kills include
 all enemy units of those types, including any produced normally. Losses
 use enemy kill credit. Compare them and estimated trades only through
 the shared checkpoint. Read final results and end ticks separately.
+
+Use `town_hall_losses.completed_lost` for completed bases lost in any
+form. Read `air_transition` for first tech completions and confirmed
+deaths of observed flyers. A flyer that vanishes into fog stays unresolved
+unless the tracker records its death. Unseen attackers are outside this
+count. The tracker is used only for scoring after play. Mining rates
+are the latest shared samples at or before each checkpoint. Compare
+collected resources separately from those rates. Compare charged APM
+only when `charged_apm_at_common_endpoint` is true.
 
 ## Replay basis
 
