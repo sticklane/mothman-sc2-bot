@@ -13,7 +13,6 @@ const INJECT: u32 = 251; // SC2 Effect Inject Larva, lib/sc2-game-constants.rkt.
 const TIMER: u32 = 11; // Queen Spawn Larva Timer, lib/sc2-protobuf-ws.rkt.
 const ENERGY: f32 = 25.0;
 const LOCAL_RADIUS: f32 = 4.0;
-const SOURCE: u32 = 3;
 
 // An idle Queen can be displaced from the town hall by combat or
 // friendly traffic. Resume at her own base only when the area is quiet.
@@ -107,7 +106,7 @@ pub fn propose(world: &World, queens: &[u64], external: &mut Vec<Candidate>) {
     for (queen, sites) in eligible {
         if let Some((_, hall)) = sites.into_iter().find(|&(_, tag)| pending.insert(tag)) {
             external.push(Candidate {
-                source: SOURCE,
+                source: super::operations::QUEENS,
                 intent: Intent::Routine,
                 ability: INJECT,
                 tags: vec![queen],

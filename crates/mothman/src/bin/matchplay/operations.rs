@@ -28,6 +28,7 @@ mod flank;
 mod guard;
 #[path = "operations/intercept.rs"]
 mod intercept;
+pub(super) use intercept::guard_air;
 #[path = "operations/objective.rs"]
 pub(super) mod objective;
 #[path = "operations/raid.rs"]
@@ -46,6 +47,7 @@ mod zones;
 use cohesion::Cohesion;
 
 pub(super) const ARMY: u32 = 2;
+pub(super) const QUEENS: u32 = 3;
 pub(super) const GUARDS: u32 = 5;
 pub(super) const ESCORT: u32 = 6;
 const ATTACK: u32 = 23;
@@ -774,10 +776,14 @@ impl Operations {
     }
 }
 
-fn attack_route(external: &mut Vec<Candidate>, (x, y): Point, tags: Vec<u64>) {
+fn attack_route(external: &mut Vec<Candidate>, goal: Point, tags: Vec<u64>) {
+    group_route(external, ARMY, goal, tags);
+}
+
+fn group_route(external: &mut Vec<Candidate>, source: u32, (x, y): Point, tags: Vec<u64>) {
     if !tags.is_empty() {
         external.push(Candidate {
-            source: ARMY,
+            source,
             intent: Intent::Routine,
             ability: ATTACK,
             target: Target::Point { x, y },
@@ -907,6 +913,40 @@ mod tests {
         let mut map = MapInfo::decode(&raw).unwrap();
         map.start_locations = vec![(1.0, 1.0), (14.0, 14.0)];
         (world, data, map)
+    }
+
+    #[test]
+    fn only_idle_queens_reinforce_a_nearby_raid_through_their_own_group() {
+        let (mut world, mut data, map) = fixture();
+        data.units.insert(126, data.units[&48].clone());
+        for tag in 2..=5 {
+            world.allies.insert(tag, unit(tag, 126, 14., 12.));
+        }
+        world.allies.get_mut(&3).unwrap().orders.push(Order {
+            ability: 251,
+            target: 1,
+            ..Default::default()
+        });
+        world.allies.get_mut(&4).unwrap().x = 60.;
+        world.allies.insert(5, unit(5, 126, 4., 4.));
+        let mut air = unit(10, 48, 5., 5.);
+        air.flying = true;
+        world.enemies.insert(10, air);
+        let mut orders = vec![];
+        for _ in 0..2 {
+            guard_air(&world, &data, &map, &[2, 3, 4, 5], &mut orders);
+        }
+        assert_eq!(orders.len(), 1);
+        let order = &orders[0];
+        assert_eq!(order.source, QUEENS);
+        assert_eq!(order.tags, [2]);
+        assert_eq!(order.target, Target::Point { x: 5., y: 5. });
+        assert_eq!(order.ability, ATTACK);
+        assert!(order.intent.metered());
+        orders.clear();
+        world.allies.remove(&1);
+        guard_air(&world, &data, &map, &[2], &mut orders);
+        assert!(orders.is_empty());
     }
 
     #[test]

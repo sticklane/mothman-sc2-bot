@@ -15,7 +15,7 @@ new observation invalidates the decision, record that observation before
 reopening it. A flag or archived binary alone is not an open investigation.
 
 Evidence below lives under `~/sc2-local-arena/eval-loop/runtime/checks/`.
-Reviewed Dec 26, 2026. The list covers recent Rust gameplay and release
+Reviewed Dec 27, 2026. The list covers recent Rust gameplay and release
 decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
@@ -23,6 +23,15 @@ decisions. Historical Racket experiments are outside the active queue.
 1. **Build orders across all profiles.** The [Rust execution audit](RUST-PARITY.md)
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
+
+   **Dec 27, Zerg air defense.** Keep Queen coverage and nearby response
+   in source. Leave the live roster unchanged. Across [11 paired trials](RUST-ENTRY.md#test-zerg-air-defense)
+   Drone losses fell from 101 to seven, with 92 of the difference in
+   two severe raids. Queen losses rose from 16 to 28. Both arms lost
+   three Hatcheries. Three wins took 39 to 60 seconds longer. See
+   `vision-0113/report.md`. Test the transition to mobile anti-air under
+   sustained pressure next. Compare time to eliminate the attackers,
+   lost mining, bases and time to finish against the same ground controls.
 
    **Dec 26, early reinforcements.** See `cover-2024/report.md` and
    [the paired pressure drill](WALL-DRILLS.md#exercise-a-wall-during-construction).
@@ -1238,7 +1247,7 @@ decisions. Historical Racket experiments are outside the active queue.
 | Area | Working today | Remaining test |
 |---|---|---|
 | Openings | Accepted order, producer and observed birth of the first defender in 68 disrupted starts | Compare readiness at the threatened site with enemy arrival. |
-| Continuous drills | Three scheduled Rust openings per profile and six matched Protoss and Zerg entry drills | Extend entry drills to Terran and stress the command limits. |
+| Continuous drills | Three scheduled Rust openings per profile, eight entry drills across three races and an offline command limit test | Check whether delayed orders change the outcome of simultaneous raids. |
 | Resilience | Recovery, production gaps, income, unit types, health, cost and combat on matched starts | Check which changes in composition matter in the next fight. |
 | Proofs | AnTT checked conditional first combat progress and all 16 cases each of withdrawal, placement and army recall | Link model transitions to the Rust traces and test completion under renewed disruption. |
 | Learning | Pro prediction, offline outcomes and player-observed defense history by destination | Compare candidate routes on unseen formations, including a choice to wait. |

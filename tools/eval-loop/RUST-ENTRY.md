@@ -1,13 +1,13 @@
 # Rust entry drills
 
-The catalog in `rust_entry.json` exercises the exact Mothman-PR and
-Mothman-ZR ladder launchers. Each race has a separate roster with both
+The catalog in `rust_entry.json` exercises the Mothman-PR, Mothman-TR
+and Mothman-ZR ladder launchers. Each race has a separate roster with both
 frozen packages. Each package plays the same scripted opponents.
 
 ## Run one pair of releases
 
 The [scheduled comparison](SITUATION-TRAINING.md#compare-rust-releases) runs
-all six scenarios once per plan after the opening checks. To reproduce the
+all eight scenarios once per plan after the opening checks. To reproduce the
 tactical batch alone, run this from the repository root with a new output
 directory.
 
@@ -23,10 +23,91 @@ replays, the four-loop observations and each side's setup. These trials
 compare the actual ladder launchers with synthetic opponents. The
 defenders did not replay the original players' orders.
 
+## Stress the command limits
+
+Use the same batch and the matching Rust dispatcher. The test reads the
+captured observations and proposes a Move for a mobile unit selected in
+the drill. Each side gets up to 64 proposals. The acknowledgements are
+synthetic. A separate check shifts the observation clock to just before
+and exactly at window expiry.
+
+```bash
+export CARGO_TARGET_DIR="$out/build"
+cargo build --manifest-path crates/mothman/Cargo.toml --locked --bin dispatch
+PYTHONPATH="$arena/pylibs:tools/eval-loop" PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/entry_budget.py "$out" \
+  --dispatch "$CARGO_TARGET_DIR/debug/dispatch" > "$out/entry-budget.json"
+cargo test --manifest-path crates/mothman/Cargo.toml --locked --test scheduler --test scheduler_diagnostics
+```
+
+Compare the ordinary caps with an isolated one-event allowance for APM,
+effective actions and the five-second burst. Refill occurs at 1,344
+loops for each minute window and 112 loops for burst. The scheduler
+tests cover the separate production exemption. Forwarded commands in
+the original fights cannot tell us what the scheduler rejected. Use
+the local match study's omissions for that question.
+
+## Test Zerg air defense
+
+Run this separate full-game test with two frozen Rust builds. In a new
+directory outside the repository, set `control` and `candidate` to separate
+arm directories. Run the following once per checkout, assigning `arm` to
+the corresponding directory. Keep the binaries beside their captures.
+
+```bash
+mkdir -p "$arm"
+cargo +nightly-2026-08-15 build --manifest-path crates/mothman/Cargo.toml \
+  --locked --offline --release --bin siege --target x86_64-unknown-linux-musl \
+  --target-dir "$arm/build"
+cp "$arm/build/x86_64-unknown-linux-musl/release/siege" "$arm/siege"
+```
+
+With `arena` and `out` defined above, use the same paths on subsequent
+reviews. The runner creates missing cases and validates existing ones.
+Add `--review` to require saved trials and never launch a game. Use
+`--cases split duo` for the two most damaging raids in the original run.
+
+```bash
+PYTHONPATH="$PWD/tools:$PWD/tools/eval-loop:$arena/pylibs" \
+  PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+  python3 -B tools/eval-loop/queen_defense.py "$arena" "$control" "$candidate" \
+    --jobs 4 > "$out/queens.json"
+```
+
+Game 5239178 against PylonPils lost its first unit at the natural to
+a Tempest about 5:09 into the game. Local seed 5239179 reproduces the
+Zerg start at (175.5, 76.5) on Pylon. A built-in Protoss opponent plays
+while the harness adds units at loops 6792 and 7784 in the main air
+cases. The split drill adds a Banshee at the main alongside a Tempest
+at the natural. The fast drill starts at 4280. Two ground controls
+check the cost against Marines and Stalkers. These are variations on a
+single location. Enemy decisions and vision from the replay are unknown.
+
+Compare the first changed orders, accepted Queen orders, Queen births
+and locations at first contact. The contact field uses the first observed
+enemy of a wave type from the arrival tick onward. Flyer kills include
+all enemy units of those types, including any produced normally. Losses
+use enemy kill credit. Compare them and estimated trades only through
+the shared checkpoint. Read final results and end ticks separately.
+
 ## Replay basis
 
 - Game 5232955 versus Tanuki on Persephone. Six Zealots received a point attack toward the enemy main at loop 3525. Two Bunkers at tracker coordinates (64, 35) and (69, 36) completed at 2707 and 2751. At 4560 four tracked Marines coincided with each Bunker and a ninth was nearby. Marine last hits killed all six opening Zealots between loops 4529 and 5522. They killed one enemy and zero workers in the first 45 seconds. The fixture supplies two four-Marine garrisons, one free Marine and four synthetic SCVs.
 - Game 5234294 versus LoremIpsum on Ley Lines. Six Zealots received the same kind of opening attack at loop 3489. The first casualty at 4522 was a Zergling around (45, 58). The wave killed 26 enemies including 18 workers over 45 seconds and all six survived through 6:00. The fixture supplies two local Lings, one Queen and eight synthetic Drones behind them.
+
+### Terran at a defended entrance
+
+Game 5237558 on Ley Lines lost the first 13 Marines by loop 4938.
+The drill uses the two observed Bunker sites, two Marines in each,
+four mobile Marines and four SCVs. The cargo split and screen are
+scripted. Count surviving Bunkers even when Marines survive the cutoff.
+
+Game 5237600 on Incorporeal had six selected Marines target a Zealot
+at loop 4501. Nine Probes died by loop 5238. The drill isolates the
+first contact, with six Probes and the Nexus behind the Zealot.
+The two subsequent Adepts are absent. The scripted workers fight.
+Check `p2_end_types` for the Nexus because the arena can stop once
+the last armed defender dies.
 
 ### Zerg on the Pylon slope
 

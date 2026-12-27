@@ -14,7 +14,7 @@ from pair import save
 
 CATALOG = Path(__file__).with_suffix(".json")
 HARNESS = CATALOG.parents[1] / "sc2-tactics-arena.py"
-PROFILES = {"Protoss": "Mothman-PR", "Zerg": "Mothman-ZR"}
+PROFILES = {"Protoss": "Mothman-PR", "Zerg": "Mothman-ZR", "Terran": "Mothman-TR"}
 # Replay number and original town hall. SC2 can swap spawns despite a seed.
 CASES = {
     "entry-tanuki": (5232955, [37.5, 145.5]),
@@ -23,6 +23,8 @@ CASES = {
     "entry-zuli-mobile": (5234140, [72.5, 171.5]),
     "entry-zuli-withdraw": (5234140, [72.5, 171.5]),
     "entry-magannatha": (5212125, [141.5, 38.5]),
+    "entry-ley-lines-bunkers": (5237558, [42.5, 40.5]),
+    "entry-incorporeal-natural": (5237600, [32.5, 139.5]),
 }
 
 

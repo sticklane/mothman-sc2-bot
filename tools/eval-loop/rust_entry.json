@@ -81,6 +81,56 @@
       "p1_units": [["zergling",1,9.5,-1.65],["zergling",1,9.5,-0.55],["zergling",1,9.5,0.55],["zergling",1,9.5,1.65],["zergling",1,10.6,-1.65],["zergling",1,10.6,-0.55],["zergling",1,10.6,0.55],["zergling",1,10.6,1.65]],
       "p2_units": [["zergling",1,5.75,-1],["zergling",1,5,0.15],["zergling",1,5.75,1.3],["spine-crawler",1,0,0],["creep-tumor-burrowed",1,-1.5,-0.5]],
       "max_loops": 1008
+    },
+    {
+      "id": "entry-ley-lines-bunkers",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "map": "LeyLinesAIE_v3.SC2Map",
+      "terrain": "open",
+      "replay_origin": [153.5, 116.5],
+      "tier": "regression",
+      "category": "regression",
+      "source": "replay-extract",
+      "origin_match_id": "5237558",
+      "description": "Thirteen Marines approaching the Ley Lines main against two loaded Bunkers and a mobile screen",
+      "p1_units": [
+        ["marine",1,-1,0],["marine",1,0,0],["marine",1,1,0],
+        ["marine",1,-2,-1],["marine",1,-1,-1],["marine",1,0,-1],["marine",1,1,-1],["marine",1,2,-1],
+        ["marine",1,-2,-2],["marine",1,-1,-2],["marine",1,0,-2],["marine",1,1,-2],["marine",1,2,-2]
+      ],
+      "p2_units": [
+        ["marine",1,-3,4],["marine",1,0.5,5],["marine",1,2,2],["marine",1,4.5,3],
+        ["scv",1,-2,6],["scv",1,-3,6],["scv",1,-4,5],["scv",1,-5,5]
+      ],
+      "p2_loaded_transports": [
+        {"transport":"bunker","dx":3,"dy":10,"cargo":[["marine",2]]},
+        {"transport":"bunker","dx":7,"dy":11,"cargo":[["marine",2]]}
+      ],
+      "max_loops": 1008
+    },
+    {
+      "id": "entry-incorporeal-natural",
+      "our_race": "Terran",
+      "enemy_race": "Protoss",
+      "map": "IncorporealAIE_v4.SC2Map",
+      "terrain": "open",
+      "replay_origin": [97.5, 33.5],
+      "tier": "regression",
+      "category": "regression",
+      "source": "replay-extract",
+      "origin_match_id": "5237600",
+      "description": "Six Marines approaching the Incorporeal natural against a lone Zealot with Probes behind it",
+      "p1_units": [
+        ["marine",1,-0.5,2],["marine",1,-1.5,2],["marine",1,-2.5,2],
+        ["marine",1,-0.5,3],["marine",1,-1.5,3],["marine",1,-2.5,3]
+      ],
+      "p2_units": [
+        ["zealot",1,0,0],["nexus",1,-1,-8],
+        ["probe",1,4,-6],["probe",1,5,-6],["probe",1,6,-6],
+        ["probe",1,4,-7],["probe",1,5,-7],["probe",1,6,-7]
+      ],
+      "max_loops": 1008
     }
   ]
 }

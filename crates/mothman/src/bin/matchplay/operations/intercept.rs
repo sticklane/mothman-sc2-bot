@@ -8,6 +8,67 @@ use mothman::{
 
 const BURROWED_MINE: u32 = 500;
 
+/// Queens have their own group and never join the outbound army. Send
+/// idle Queens to the nearest raid within one base transfer. Attack a
+/// point so a departing flyer cannot drag them past the defended site.
+pub fn guard_air(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    queens: &[u64],
+    external: &mut Vec<Candidate>,
+) {
+    let contacts: Vec<_> = world
+        .enemies
+        .values()
+        .filter(|u| {
+            u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && enemy_visible(world, u)
+        })
+        .collect();
+    let mut raids: Vec<_> = contacts
+        .iter()
+        .copied()
+        .filter(|e| {
+            super::super::threats::air_attacker(e, data)
+                && world
+                    .allies
+                    .values()
+                    .any(|base| town_hall(base, world) && distance(xy(base), xy(e)) <= HOME_RADIUS)
+        })
+        .collect();
+    if raids.is_empty() {
+        return;
+    }
+    raids.sort_by_key(|u| u.tag);
+    let mut orders = BTreeMap::<u64, Vec<u64>>::new();
+    for u in queens.iter().filter_map(|tag| world.allies.get(tag)) {
+        if !u.orders.is_empty() || u.lifted() || external.iter().any(|c| c.tags.contains(&u.tag)) {
+            continue;
+        }
+        let Some(kind) = data.units.get(&u.kind).filter(|k| k.air_range > 0.) else {
+            continue;
+        };
+        if in_local_combat(u, data, &contacts) {
+            continue;
+        }
+        if let Some(raid) = raids
+            .iter()
+            .filter(|e| distance(xy(e), xy(u)) - kind.air_range <= 2. * HOME_RADIUS)
+            .min_by(|a, b| distance(xy(a), xy(u)).total_cmp(&distance(xy(b), xy(u))))
+        {
+            orders.entry(raid.tag).or_default().push(u.tag);
+        }
+    }
+    for (tag, tags) in orders {
+        if let Some(goal) = approach(map, xy(&world.enemies[&tag]), true) {
+            group_route(external, QUEENS, goal, tags);
+        }
+    }
+}
+
 impl Operations {
     pub(super) fn intercept(
         &self,

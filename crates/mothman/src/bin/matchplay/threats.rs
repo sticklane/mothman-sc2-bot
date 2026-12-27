@@ -1,4 +1,4 @@
-//! Player-visible evidence for the ZvP 12 Pool abort branches.
+//! Player-visible evidence for opening and defense decisions.
 
 use mothman::books::transitions::ScoutSignals;
 use mothman::{
@@ -31,6 +31,35 @@ const PYLON: u32 = 60;
 const FORGE: u32 = 63;
 
 type Point = (f32, f32);
+
+/// Ground attacks by Carriers, Void Rays and Oracles can be missing
+/// from weapon data. Count their potential here even between casts.
+pub(super) fn air_attacker(u: &Unit, data: &UnitData) -> bool {
+    u.flying
+        && !u.lifted()
+        && data.units.get(&u.kind).is_some_and(|k| {
+            !k.structure && (k.ground_range > 0. || matches!(u.kind, 79 | 80 | 495))
+        })
+}
+
+pub(super) fn air_warning(
+    world: &World,
+    data: &UnitData,
+    history: &mothman::owm::EnemyStructureHistory,
+) -> bool {
+    // Starport, Fleet Beacon, Stargate, Spire or Greater Spire. The
+    // structure history clears destroyed and disproven sightings.
+    history
+        .records()
+        .any(|r| matches!(r.kind, 28 | 64 | 67 | 92 | 102))
+        || world.enemies.values().any(|u| {
+            u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && enemy_visible(world, u)
+                && air_attacker(u, data)
+        })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Threats {
@@ -342,6 +371,43 @@ mod tests {
             },
         );
         (world, data)
+    }
+
+    #[test]
+    fn air_warning_tracks_production_in_fog_but_not_scouts_or_stale_aircraft() {
+        let (mut world, mut data) = frame();
+        let mut history = mothman::owm::EnemyStructureHistory::default();
+        data.units.insert(
+            67,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(80, UnitType::default());
+        data.units.insert(106, UnitType::default());
+        world.enemies.insert(2, unit(2, 67, 30., 15.));
+        history.observe(&world, &data);
+        world.enemies.clear();
+        world.tick += 4;
+        history.observe(&world, &data);
+        assert!(air_warning(&world, &data, &history));
+        world.dead_units.push(2);
+        history.observe(&world, &data);
+        assert!(!air_warning(&world, &data, &history));
+        let mut scout = unit(3, 106, 15., 15.);
+        scout.flying = true;
+        world.enemies.insert(3, scout);
+        assert!(!air_warning(&world, &data, &history));
+        let mut raider = unit(4, 80, 15., 15.);
+        raider.flying = true;
+        world.enemies.insert(4, raider);
+        assert!(air_warning(&world, &data, &history));
+        world.enemies.get_mut(&4).unwrap().hallucination = true;
+        assert!(!air_warning(&world, &data, &history));
+        world.enemies.get_mut(&4).unwrap().hallucination = false;
+        world.dead_units.push(4);
+        assert!(!air_warning(&world, &data, &history));
     }
 
     #[test]

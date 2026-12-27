@@ -1094,9 +1094,10 @@ pub fn play(
             );
         let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
         if !queens.is_empty() {
+            operations::guard_air(&world, &data, &map, queens, &mut external);
             inject::propose(&world, queens, &mut external);
             groups.push(mothman::runtime::Group {
-                id: 3,
+                id: operations::QUEENS,
                 value: 1,
                 tags: queens.to_vec(),
             });

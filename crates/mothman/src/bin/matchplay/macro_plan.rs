@@ -208,6 +208,7 @@ pub struct Frame {
     pub(super) building: ProductionBuilding,
     pub combat: CombatProduction,
     pub queen: Option<CombatProduction>,
+    air_warning: bool,
     pub(super) sites: u32,
     pub(super) workers_wanted: u32,
     // Opening a future job must not cancel a morph on a staffed line.
@@ -517,6 +518,7 @@ impl Frame {
             tech,
             building,
             combat,
+            air_warning: queen.is_some() && super::threats::air_warning(world, data, structures),
             queen,
             sites,
             workers_wanted,
@@ -1787,18 +1789,37 @@ impl Frame {
                         .as_ref()
                         .is_some_and(|g| g.observed_pending() || g.completed())
             })
-            && (plan.completed_units() == 0
-                || (self.opening.is_none()
-                    && self
-                        .natural
-                        .as_ref()
-                        .is_some_and(|n| n.completed_count() > plan.completed_units())))
-            && !plan.observed_pending()
             && plan.open_slots().next().is_some()
             && plan.price().supply_halves <= bank.supply_halves
-            && plan.price().minerals <= bank.minerals
         {
-            return Ok(plan.reserve_next(ledger).map(PurchasePlan::Army));
+            let homes = self.natural.as_ref().filter(|_| self.opening.is_none());
+            let bases = homes.map_or(1, |n| n.completed_count().max(1));
+            let expanding = homes.is_some_and(ProductionBuilding::observed_pending);
+            let pretrain = bases > 1
+                && plan.completed_units() >= bases
+                && self.current_lines_staffed
+                && expanding;
+            let warning = homes.is_some() && self.air_warning;
+            // While the next base builds, prepare its injector and one
+            // mobile guard. A sighting speeds up missing base coverage
+            // without continually adding Queens to a losing fight.
+            let target = if pretrain { bases + 2 } else { bases };
+            let pending = world
+                .allies
+                .values()
+                .filter(|u| mothman::perception::town_hall(u, world))
+                .flat_map(|u| &u.orders)
+                .filter(|o| o.ability == plan.ability())
+                .count() as u32;
+            if plan.completed_units() + pending < target {
+                if bank.minerals >= plan.price().minerals {
+                    return Ok(plan.reserve_idle(ledger).map(PurchasePlan::Army));
+                }
+                if (pretrain || warning) && income::observe(world, self.race).minerals > 0. {
+                    ledger.protect(plan.price());
+                    return Ok(None);
+                }
+            }
         }
         let (target, opening_hold) = self
             .gas_worker_target(world, data, bank)
