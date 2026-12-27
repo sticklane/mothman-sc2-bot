@@ -32,6 +32,51 @@ def _load_arena_module():
     return mod
 
 
+class TestFixedTwoBaseRelease(unittest.TestCase):
+    def setUp(self):
+        self.arena = _load_arena_module()
+        self.release = self.arena.TwoBaseRelease(380)
+        self.scenario = SimpleNamespace(paired_mining=False, p1_natural_units=[("scv", 1, 0, 0)])
+
+    def test_setup_readiness_never_moves_the_worker_spawn(self):
+        due = self.arena.mining_spawn_due
+        self.assertEqual((self.release.worker_spawn, self.release.gather, self.release.dispatch),
+                         (364, 368, 376))
+        self.assertFalse(due(self.scenario, 356, 360, self.release))
+        self.assertTrue(due(self.scenario, 356, 364, self.release))
+        self.assertTrue(due(self.scenario, 360, 364, self.release))
+        with self.assertRaisesRegex(ValueError, "Missed fixed worker spawn"):
+            due(self.scenario, 364, 364, self.release)
+        with self.assertRaisesRegex(ValueError, "Missed fixed worker spawn"):
+            due(self.scenario, 356, 368, self.release)
+        self.assertTrue(due(self.scenario, 364, 368, None))
+
+    def test_both_lines_must_gather_on_the_fixed_loop(self):
+        dual = SimpleNamespace(valid=True, errors=[], dispatch={"main": (368, {}), "natural": (368, {})})
+        self.release.verify_mining(dual)
+        dual.dispatch["natural"] = (372, {})
+        with self.assertRaisesRegex(ValueError, "expected Gather at 368"):
+            self.release.verify_mining(dual)
+        for invalid in (None, SimpleNamespace(valid=False, errors=["incomplete"], dispatch={})):
+            with self.assertRaisesRegex(ValueError, "Invalid fixed mining release"):
+                self.release.verify_mining(invalid)
+
+    def test_facing_stays_with_the_owner_units_and_preserves_old_snapshot_shape(self):
+        from s2clientprotocol import raw_pb2
+
+        p1 = [raw_pb2.Unit(tag=17, unit_type=48, facing=1.25, weapon_cooldown=3.5)]
+        p2 = [raw_pb2.Unit(tag=23, unit_type=105, facing=2.5)]
+        for facing in (False, True):
+            snap = self.arena.FightSnapshots(380, 4, (1, 1), unit_facing=facing)
+            snap.observe(380, p1, p2, 380)
+            self.assertEqual(snap.start["p2_source"], "owner")
+            self.assertEqual(snap.start["p1"][0]["tag"], 17)
+            self.assertEqual(snap.start["p2"][0]["tag"], 23)
+            self.assertEqual(snap.start["p1"][0].get("facing"), 1.25 if facing else None)
+            self.assertEqual(snap.start["p2"][0].get("facing"), 2.5 if facing else None)
+            self.assertEqual(snap.start["p1"][0].get("weapon_cooldown"), 3.5 if facing else None)
+
+
 class TestRunbyWindow(unittest.TestCase):
     def setUp(self):
         self.arena = _load_arena_module()

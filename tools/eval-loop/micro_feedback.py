@@ -8,9 +8,10 @@ from collections import Counter
 from pathlib import Path
 
 import torch
+from micro_contrast import contrast, line_preferences
 from micro_imitation import ACTIONS
 from micro_receipts import load, receipts
-from micro_transfer import INTERRUPTED_ENDS, read_run
+from micro_transfer import INTERRUPTED_ENDS, front, read_run
 from torch import nn
 from torch.nn import functional as F
 from train_micro import RACES, encode, layer, read, summarize
@@ -58,7 +59,7 @@ def check_pair(a, b, splits, reserved):
     return None
 
 
-def trajectory(folder, outcome, model):
+def trajectory(folder, outcome, model, scenario=None):
     rows = []
     race = None
     for r in receipts(folder):
@@ -81,6 +82,7 @@ def trajectory(folder, outcome, model):
                 *r["inputs"],
                 r["label_id"],
                 r["weight"],
+                front(scenario, r["actor_point"]) if scenario else None,
             ]
         )
     return race, rows
@@ -88,7 +90,7 @@ def trajectory(folder, outcome, model):
 
 def examples(pairs, model, splits, reserved, audit):
     used = set()
-    for left, right in pairs:
+    for left, right, *arenas in pairs:
         folders = {
             p.parent.name for root in (left, right) for p in root.glob("*/arena.json")
         }
@@ -145,20 +147,35 @@ def examples(pairs, model, splits, reserved, audit):
                 for o in outcomes
             ]
             note["scores"] = rewards
-            if rewards[0] == rewards[1]:
+            if arenas and any(not o["line_rewards"] for o in outcomes):
+                note["skip"] = "unresolved_line_reward"
+                continue
+            if not arenas and rewards[0] == rewards[1]:
                 note["skip"] = "tie"
                 continue
             (race, x), (other, y) = (
-                trajectory(d, o, model) for d, o in zip(dirs, outcomes)
+                trajectory(d, o, model, scene if arenas else None)
+                for d, o, scene in zip(dirs, outcomes, (a, b))
             )
             if not x or not y or race != other:
                 note["skip"] = "no_supported_commands"
                 continue
+            if arenas:
+                x, y = contrast(dirs, arenas, (a, b), (x, y), note)
+                if not x or not y:
+                    note["skip"] = "no_reciprocal_switch"
+                    continue
+                preferences = list(line_preferences((x, y), outcomes, note))
+                if not preferences:
+                    continue
+            else:
+                preferences = [(x, y, rewards[1] - rewards[0])]
             used.update(hashes)
             note.update(
                 race=race, commands=[len({r[5] for r in rows}) for rows in (x, y)]
             )
-            yield race, x, y, rewards[1] - rewards[0]
+            for left_rows, right_rows, delta in preferences:
+                yield race, left_rows, right_rows, delta
 
 
 def linear(params):
@@ -319,7 +336,18 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--contacts", nargs="+", required=True, type=Path)
-    p.add_argument("--pair", action="append", nargs=2, type=Path, required=True)
+    p.add_argument("--pair", action="append", nargs=2, type=Path, default=[])
+    p.add_argument(
+        "--contrast",
+        action="append",
+        nargs=4,
+        type=Path,
+        default=[],
+        metavar=("LEFT", "RIGHT", "LEFT_ARENA", "RIGHT_ARENA"),
+        help="run trusted native packages in both directions and train on verified switches",
+    )
     p.add_argument("--reserve", type=Path, default=RESERVED)
     a = p.parse_args()
-    train(a.source, a.out, a.contacts, a.pair, a.reserve)
+    if not a.pair and not a.contrast:
+        p.error("provide --pair or --contrast")
+    train(a.source, a.out, a.contacts, a.pair + a.contrast, a.reserve)

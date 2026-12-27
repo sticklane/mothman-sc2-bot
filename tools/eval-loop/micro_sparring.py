@@ -37,11 +37,12 @@ def force(names, race, defending):
     ]
 
 
-def composition(armies):
+def composition(armies, site=None):
     """Distinguish the two sides and both fronts when comparing drill rosters."""
     return {
         (i, row[0])
         for i, army in enumerate(armies)
+        if site is None or site == ("main" if i < 2 else "natural")
         for row in army
         if row[0] not in WORKER.values()
     }
@@ -62,10 +63,17 @@ def priorities(rounds, splits):
             case = previous.get(pair["case"])
             if not case or pair["origin"] != case["origin_match_id"]:
                 raise ValueError("unrecognized feedback origin")
-            baseline, candidate = pair["scores"]
-            gaps[pair["case"]].append(baseline - candidate)
+            if pair.get("credited_fronts"):
+                baseline, candidate = pair["line_rewards"]
+                for site in pair["credited_fronts"]:
+                    gaps[pair["case"], site].append(
+                        baseline[site]["score"] - candidate[site]["score"]
+                    )
+            else:
+                baseline, candidate = pair["scores"]
+                gaps[pair["case"], None].append(baseline - candidate)
     goals = {}
-    for name, values in gaps.items():
+    for (name, site), values in gaps.items():
         case = previous[name]
         mu = case["our_race"][0] + "v" + case["enemy_race"][0]
         shortfall = mean(values)
@@ -75,7 +83,7 @@ def priorities(rounds, splits):
             case[k]
             for k in ("p1_units", "p2_units", "p1_natural_units", "p2_natural_units")
         ]
-        goals[mu] = (shortfall, name, composition(armies))
+        goals[mu] = (shortfall, name, composition(armies, site), site)
     return {v["origin_match_id"] for v in previous.values()}, goals
 
 
@@ -109,9 +117,9 @@ def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=()):
                     continue
                 rank = (-min(a[5], b[5]), abs(a[0] - b[0]), p["sha"], a[0], b[0])
                 if mu in goals:
-                    target = goals[mu][2]
-                    candidate = composition(forces)
-                    overlap = len(target & candidate) / len(target | candidate)
+                    _, _, target, site = goals[mu]
+                    candidate = composition(forces, site)
+                    overlap = len(target & candidate) / max(1, len(target | candidate))
                     rank = (-overlap, *rank)
                 options[mu].append((rank, p, a, b, forces))
     used = {
@@ -154,6 +162,7 @@ def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=()):
                         {
                             "practice_gap": goals[mu][0],
                             "prior_case": goals[mu][1],
+                            "prior_front": goals[mu][3],
                             "roster_overlap": -rank[0],
                         }
                         if mu in goals

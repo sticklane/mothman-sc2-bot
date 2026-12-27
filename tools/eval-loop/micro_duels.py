@@ -199,6 +199,8 @@ def prepare_case(args, row, own, rivals):
         "--challenger",
         bot,
     ]
+    if args.two_base_release_loop is not None:
+        command.extend(["--two-base-release-loop", str(args.two_base_release_loop)])
     if rival:
         # Hall-first timing is a scripted attack directive. A live rival
         # receives the same roster and terrain and makes its own decisions.
@@ -292,6 +294,9 @@ def run_case(plan):
 def run(args):
     if args.jobs < 1 or (args.seed is not None and not 0 < args.seed < 2**32):
         raise ValueError("--jobs must be positive and --seed must be a positive uint32")
+    release = args.two_base_release_loop
+    if release is not None and (release <= 0 or release % 4):
+        raise ValueError("--two-base-release-loop must be a positive multiple of four")
     if (args.mode == "live") != (args.rival_arena is not None):
         raise ValueError("--rival-arena is required for live mode only")
     if not args.runner.is_file() or not args.repo_dir.is_dir():
@@ -358,6 +363,11 @@ def main(argv=None):
     launching.add_argument("--profile-suffix", default="", choices=("", "R"))
     launching.add_argument("--rival-profile-suffix", default="", choices=("", "R"))
     launching.add_argument("--jobs", type=int, default=1)
+    launching.add_argument(
+        "--two-base-release-loop",
+        type=int,
+        help="Require a fixed two-base release tick for every case",
+    )
     launching.add_argument(
         "--seed", type=int, help="override each case's replay-derived seed"
     )

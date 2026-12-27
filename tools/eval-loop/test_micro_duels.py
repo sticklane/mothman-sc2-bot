@@ -68,6 +68,7 @@ class MicroDuelsTest(TestCase):
             mode=mode,
             output=self.root / mode,
             seed=None,
+            two_base_release_loop=380,
             map=micro_duels.DEFAULT_MAP,
             maps_dir=self.root,
             repo_dir=self.root,
@@ -83,6 +84,14 @@ class MicroDuelsTest(TestCase):
             dry_run=True,
         )
 
+    def test_invalid_release_does_not_launch_a_batch(self):
+        args = self.arguments("live")
+        for value in [0, -4, 379]:
+            args.two_base_release_loop = value
+            with self.assertRaisesRegex(ValueError, "multiple of four"):
+                micro_duels.run(args)
+            self.assertFalse(args.output.exists())
+
     def test_live_and_fixed_both_record_inputs_and_reuse_the_reference_start(self):
         for mode in ("live", "fixed"):
             args = self.arguments(mode)
@@ -92,6 +101,9 @@ class MicroDuelsTest(TestCase):
             self.assertEqual(start, [10.5, 20.5])
             self.assertIn("--start-file", command)
             self.assertIn("--capture-inputs", command)
+            self.assertEqual(
+                command[command.index("--two-base-release-loop") + 1], "380"
+            )
             self.assertIn("Mothman-PR", command)
             self.assertEqual(command[command.index("--duel-seed") + 1], str(0x123))
             self.assertEqual(target.name, self.case["id"])

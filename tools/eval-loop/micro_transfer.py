@@ -259,6 +259,49 @@ def first_difference(base, candidate):
     return None
 
 
+def front(scenario, point):
+    bases = scenario["two_base_setup"]
+    return min(
+        ("main", "natural"), key=lambda site: math.dist(bases[site]["xy"], point)
+    )
+
+
+def line_rewards(run, kills):
+    """Estimate per-base trades only for two distinct, reconciled mining lines."""
+    sites = ("main", "natural")
+    lines = run.get("two_base", {})
+    centers = [run.get("two_base_setup", {}).get(site, {}).get("xy") for site in sites]
+    if (
+        not all(site in lines for site in sites)
+        or not all(
+            point and len(point) == 2 and all(math.isfinite(v) for v in point)
+            for point in centers
+        )
+        or centers[0] == centers[1]
+    ):
+        return None
+    if any(lines[s].get("transfer_deposits", {}).get("loads") != 0 for s in sites):
+        return None
+    loads = [lines[s].get("local_deposits", {}).get("loads") for s in sites]
+    if not all(type(n) is int and n >= 0 for n in loads) or sum(loads) * 5 != run.get(
+        "minerals_gathered"
+    ):
+        return None
+    results = {}
+    for site, count in zip(sites, loads):
+        local = [row for row in kills if front(run, row[3:5]) == site]
+        own, foe = score(local, 1), score(local, 2)
+        if (
+            own["unpriced"]
+            or foe["unpriced"]
+            or own["worker_losses"] != lines[site].get("workers_lost")
+        ):
+            return None
+        trade = foe["known_value"] - own["known_value"]
+        results[site] = {"mined": count * 5, "trade": trade, "score": count * 5 + trade}
+    return results
+
+
 def read_run(path):
     report = json.loads(path.read_bytes())
     (run,) = report["scenarios"]
@@ -337,6 +380,7 @@ def read_run(path):
         "net_econ_score": run.get("net_econ_score"),
         "remaining_foes": run.get("p2_combat_alive_cnt"),
         "credited_losses": losses,
+        "line_rewards": line_rewards(run, kills),
         "replacement_cost_advantage": losses["foe"]["known_value"]
         - losses["friendly"]["known_value"],
         "accepted_ability_commands": {

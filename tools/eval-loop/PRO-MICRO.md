@@ -88,7 +88,7 @@ build_micro_policy() {
 }
 run_micro_cases() {
   python3 -B "$scripts/micro_duels.py" run "$@" --maps-dir "$arena/maps" \
-    --repo-dir "$snapshot" --jobs 4
+    --repo-dir "$snapshot" --jobs 4 --two-base-release-loop 380
 }
 build_micro_policy pro-micro "$work/frozen"
 run_micro_cases "$baseline" "$work/practice.json" "$work/base"
@@ -99,7 +99,8 @@ run_micro_cases "$work/frozen" "$work/practice.json" "$work/live-imitation" \
   "${live[@]}" --start-from "$work/live-base"
 python3 -B "$scripts/micro_feedback.py" "$work/pro" "$work/learner" \
   --contacts "$work/older.gz" "$work/recent.gz" \
-  --pair "$work/base" "$work/imitation" --pair "$work/live-base" "$work/live-imitation"
+  --contrast "$work/base" "$work/imitation" "$baseline" "$work/frozen" \
+  --contrast "$work/live-base" "$work/live-imitation" "$baseline" "$work/frozen"
 ```
 
 The live opponent uses its own observations and controls both fronts.
@@ -111,18 +112,67 @@ and retains the evidence. Review failures before using any surviving pairs.
 `micro_feedback.py` requires a training origin, the same case, spawn,
 seed, rosters, upgrades, rival and duration, plus pressure on both lines.
 Replay and receipt hashes must agree. It excludes the original 27 catalog
-cases by origin, ties, duplicate replays and unpriced deaths. See
+cases by origin, duplicate replays and unpriced deaths. See
 `feedback.json` for excluded pairs, score differences and model changes.
 
-Each game scores minerals mined plus the replacement cost of enemy losses
-minus friendly losses credited in the replay. Worker deaths enter once.
+## Check the orders before assigning credit
+
+Use `--contrast LEFT_RUN RIGHT_RUN LEFT_ARENA RIGHT_ARENA` for new pairs.
+It executes the named native packages locally and uses a loopback socket.
+Use only trusted builds. Install the Python packages `websockets` (13 or
+later) and `s2clientprotocol` in the analysis environment. Each package
+must first reproduce its own complete request stream byte for byte. The
+other package then sees those same observations up to its first different
+request. Responses after that decision belong to the original game.
+
+Check a proposed update against a complete, valid two-base run first.
+The batch report lists cases with any changed request. Inspect the first
+difference for a tactical change before spending another game on the case.
+Use single-case mode for incomplete runs or for a closer look at one base.
+
+```bash
+python3 -B "$scripts/duel_replay.py" --batch "$work/live-base" \
+  "$baseline" "$work/frozen" --out "$work/changes.json"
+case_dir=$(find "$work/live-base" -mindepth 1 -maxdepth 1 -type d -name 'practice-tvz-*' -print -quit)
+python3 -B "$scripts/duel_replay.py" "$case_dir" \
+  "$baseline/bots/Mothman-T/Mothman-T" "$work/frozen/bots/Mothman-T/Mothman-T" \
+  --out "$work/first-change.json"
+python3 -B "$scripts/guard_progress.py" "$case_dir" > "$work/lines.json"
+```
+
+Each run must show the reverse switch on the same base, actor type,
+nearest enemy type and elapsed game loop. Credit only accepted recipients
+of those changed orders. A different camera request, a new target within
+the same command family, a missing order, or just a different final score
+cannot supply this signal. Move direction comes from the actual receipt.
+The report lists the switches and skipped pairs. The older `--pair` mode
+credits whole trajectories and can still load historical captures without
+transcripts. Keep those counts separate. Every race needs usable examples.
+
+The fixed release is for isolated two-base defenses on a four-loop step.
+At release 380 the workers spawn at 364, Gather at 368 and the combatants
+spawn for the first owner observations at 380. The runner rejects late
+setup and early shots. Facing can still vary. The line report follows each
+starting cohort, measures worker hits, and uses cooldown rises as evidence
+of firing during the first 112 loops. Replaying orders verifies a choice.
+Only fresh games can test its effect on the outcome.
+
+Score each affected base independently. Estimate the trade by assigning
+tracker deaths to the closer town hall. Add five minerals per local deposit
+and subtract friendly replacement costs from enemy replacement costs.
+Worker deaths enter once. Skip transfers, unpriced kills, unverified worker
+losses and totals that disagree with the actual mined minerals. Skip ties
+on a base even if the game result differs. Opposite outcomes at two bases
+can provide separate examples from one pair. They share the same game.
+Each example still includes the rest of that fight and its reinforcements.
+The older whole-game option uses total mined minerals and both fronts.
 Trade value estimates combine minerals and gas. The optimizer increases
-the relative log likelihood of eligible accepted actions in the higher
-scoring trajectory. It normalizes by game and caps extreme reward weights.
+the relative log likelihood of eligible accepted actions from the higher
+scoring side of the comparison. It normalizes each example and caps extreme reward weights.
 Only the race heads change. Retain a step only if the mean KL divergence
 from the pro policy on training examples stays within 0.005 and pro
 validation log loss rises at most 0.5%. These are experiment settings.
-A preference describes the whole game. Individual orders can be incidental.
+Repeat unstable cases before changing the live controller.
 
 ## Check transfer and choose the next drills
 
@@ -145,14 +195,16 @@ run_micro_cases "$work/frozen" "$work/next.json" "$work/next-reference" "${live[
 run_micro_cases "$work/updated" "$work/next.json" "$work/next-candidate" \
   "${live[@]}" --start-from "$work/next-reference"
 python3 -B "$scripts/micro_feedback.py" "$work/pro" "$work/second" \
-  --contacts "$work/older.gz" "$work/recent.gz" --pair "$work/base" "$work/imitation" \
-  --pair "$work/live-base" "$work/live-imitation" \
-  --pair "$work/next-reference" "$work/next-candidate"
+  --contacts "$work/older.gz" "$work/recent.gz" \
+  --contrast "$work/base" "$work/imitation" "$baseline" "$work/frozen" \
+  --contrast "$work/live-base" "$work/live-imitation" "$baseline" "$work/frozen" \
+  --contrast "$work/next-reference" "$work/next-candidate" "$work/frozen" "$work/updated"
 ```
 
-Each new practice selection uses the largest mean shortfall per matchup,
-then prefers fresh professional replays with matching unit types on each
-side of each front. Where no shortfall was observed, sample new high-value
+Each new practice selection uses the largest mean shortfall per matchup.
+It matches unit types on the affected front, using both fronts for older
+records. Both battles still run. Pass the union of previously played
+training cases when the feedback report covers multiple rounds. Where no shortfall was observed, sample new high-value
 contacts. Replay positions, force sizes and terrain are adapted for practice.
 The two real mining bases run on Acropolis. The catalog also includes
 `expansion_contacts.json` with worker raids, hall focus and ability controls.

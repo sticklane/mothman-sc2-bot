@@ -20,18 +20,32 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Can learned point attacks safely replace a direct shot?**
-[Pro micro practice](PRO-MICRO.md) trained three race heads and used 38 drill
-preferences. Keep the current ladder controller. The latest learner passed
-37/40 versus 38/40 in control, with 141 versus 149 worker losses. Zerg
-passed all 12 but lost ten extra workers. All 27 scripted cases passed on
-every version. Start with live TvZ, where the learner lost 3, 13 and 8
-workers versus 1, 11 and 6. Use a fresh training origin with two attacking
-fronts. Match the release state including facing before attributing a loss
-to a changed order. Compare both mining lines and the first shot after
-reloading. See `unlock-1514/report.md` and `compare/decisions.csv`.
+**Dec 27. Which engagements change after training?**
+[Pro micro practice](PRO-MICRO.md) now checks both policies on the same
+observations and assigns feedback to the affected base. Use the batch
+comparison before scheduling challenger games. Test the first changed
+accepted command on a fresh training origin against a frozen opponent.
+Keep the ladder control until the candidate improves trades and worker
+survival across repeated runs. Case data and exclusions are in
+`aim-1557/report.md` and `aim-1557/final-learned/feedback.json`.
 
 ## Earlier decisions
+
+**Dec 27. Keep the current controller.** The third update reused 38 older
+preferences and added five verified local preferences. Its commands
+matched the second update throughout nine standard training, nine rush
+training and nine held-out recordings. A separate trial limited point attacks to orders whose odds
+increased after training. It only changed two of nine held-out ladder
+traces. In those two defenses, repeat testing tied at four passes out of
+six per arm. Broadening priority for contact explosives helped some
+Marine defenses and hurt a Stalker defense. Neither experiment ships.
+
+**Dec 27. First two training rounds.**
+[Pro micro practice](PRO-MICRO.md) trained three race heads and used 38 drill
+preferences. Keep the current ladder controller. The second learner passed
+37/40 versus 38/40 in control, with 141 versus 149 worker losses. Zerg
+passed all 12 but lost ten extra workers. All 27 scripted cases passed on
+every version. See `unlock-1514/report.md` and `compare/decisions.csv`.
 
 **Dec 27. Separate access to abilities from tactical execution.**
 The 556-game sample largely predates the current ability paths. In the

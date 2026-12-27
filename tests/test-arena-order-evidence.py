@@ -1,4 +1,6 @@
 """Protocol accounting and spell comparisons in the local SC2 arena."""
+import base64
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -64,7 +66,8 @@ class TestDuelInputs(unittest.TestCase):
                                   observation=NS(observation=NS(game_loop=0))), b"setup")
             frame = NS(HasField=lambda key: key == "observation",
                        observation=NS(observation=NS(game_loop=4)))
-            capture.record(frame, b"filtered")
+            capture.exchange(b"observe", b"filtered", capture.record(frame, b"filtered"))
+            capture.exchange(b"step", b"receipt")
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 capture.record(frame, b"second copy")
             camera = NS(action_raw=NS(HasField=lambda _: False))
@@ -77,6 +80,15 @@ class TestDuelInputs(unittest.TestCase):
             game, = json.loads((root / "contacts.json").read_text())["games"]
             self.assertEqual(game["wire_ticks"], [0, 4])
             self.assertTrue(game["allow_macro"])
+            transcript = json.loads((root / game["mid"] / "exchanges.json").read_text())
+            observation, step = transcript
+            self.assertEqual(observation["file"], "4.pb")
+            self.assertIsNone(observation["response"])
+            self.assertEqual(observation["sha256"], hashlib.sha256(b"filtered").hexdigest())
+            self.assertEqual(base64.b64decode(observation["request"]), b"observe")
+            self.assertEqual([r["tick"] for r in transcript], [4, 4])
+            self.assertIsNone(step["file"])
+            self.assertEqual(base64.b64decode(step["response"]), b"receipt")
             self.assertEqual((root / game["mid"] / "4.pb").read_bytes(), b"filtered")
             sent = json.loads((root / game["mid"] / "sent.json").read_text())
             self.assertEqual([c["result"] for c in sent["4"]], [2, None, 1])
@@ -189,7 +201,7 @@ class TestOrderEvidence(unittest.IsolatedAsyncioTestCase):
 
     def test_show_enemies_and_deaths_from_first_playable_observation(self):
         def delivered(phase, count):
-            units = [NS(alliance=a) for a in (4, 1, 2, 4, 3)]
+            units = [NS(tag=i, alliance=a) for i, a in enumerate((4, 1, 2, 4, 3), 1)]
             event = NS(dead_units=[11, 12])
             obs = NS(raw_data=NS(units=units, event=event))
             arena.hide_setup_contacts(dict(phase=phase, p1_start_cnt=count), obs)

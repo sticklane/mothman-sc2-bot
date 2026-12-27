@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import concurrent.futures
 import copy
 import fcntl
@@ -665,6 +666,7 @@ class DuelInputs:
         self.ticks = []
         self.sent = {}
         self.data_requests = 0
+        self.exchanges = []
 
     def receipt(self, actions, results):
         for i, action in enumerate(actions):
@@ -677,6 +679,16 @@ class DuelInputs:
                 target=cmd.target_unit_tag, x=point.x, y=point.y,
                 result=results[i] if i < len(results) else None,
             ))
+
+    def exchange(self, request, payload, filename=None):
+        # Keep the exact pre-proxy request. Store large responses only once.
+        self.exchanges.append({
+            "tick": self.ticks[-1] if self.ticks else None,
+            "request": base64.b64encode(request).decode("ascii"),
+            "file": filename,
+            "response": None if filename else base64.b64encode(payload).decode("ascii"),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        })
 
     def record(self, response, payload):
         if response.HasField("observation"):
@@ -696,6 +708,7 @@ class DuelInputs:
         else:
             return
         (self.frames / (name + ".pb")).write_bytes(payload)
+        return name + ".pb"
 
     def finish(self, replay_bytes, race, scenario, macro):
         if scenario["start_loop"] not in self.ticks or not all(
@@ -707,6 +720,8 @@ class DuelInputs:
                     start=scenario["start_loop"], wire_ticks=self.ticks,
                     source="duel-proxy", allow_macro=macro)
         (self.frames / "sent.json").write_text(json.dumps(self.sent))
+        if self.exchanges:
+            (self.frames / "exchanges.json").write_text(json.dumps(self.exchanges))
         self.frames.rename(self.root / game["mid"])
         (self.root / "contacts.json").write_text(json.dumps({"games": [game]}))
         dest = self.root.with_name(self.root.name.replace(".partial-", ".inputs-", 1))
@@ -1467,7 +1482,8 @@ class FightSnapshots:
     horizon_loops = math.ceil(8 * 22.4)
 
     def __init__(self, loop, step, expected, *, health_override=False,
-                 energy_override=False, cargo=False):
+                 energy_override=False, cargo=False, unit_facing=False):
+        self.unit_facing = unit_facing
         self.initial_loop = loop
         self.step = step
         self.expected = expected
@@ -1495,6 +1511,8 @@ class FightSnapshots:
             "shield": round(u.shield, 3), "shield_max": round(u.shield_max, 3),
             "energy": round(u.energy, 3), "flying": bool(u.is_flying),
             "x": round(u.pos.x, 3), "y": round(u.pos.y, 3),
+            **({"facing": float(u.facing), "weapon_cooldown": float(u.weapon_cooldown)}
+               if self.unit_facing else {}),
         }
 
     def _sample(self, loop, p1, p2, p2_loop):
@@ -2661,6 +2679,57 @@ def mining_spawn_loop(scenario, ready_loop):
         # Single-line lobbies at step four were ready through loop 20.
         return max(24, earliest)
     return max(20, earliest) if scenario.p1_natural_units else earliest
+
+
+@dataclass(frozen=True)
+class TwoBaseRelease:
+    loop: int
+
+    @property
+    def worker_spawn(self):
+        return self.loop - 16
+
+    @property
+    def gather(self):
+        return self.loop - 12
+
+    @property
+    def dispatch(self):
+        return self.loop - 4
+
+    def wait_for_workers(self, loop, earliest):
+        if earliest > self.worker_spawn or loop > self.worker_spawn:
+            raise ValueError(f"Missed fixed worker spawn at {self.worker_spawn} (loop {loop}, ready at {earliest})")
+        return loop >= self.worker_spawn
+
+    def verify_mining(self, dual):
+        if (not dual or not dual.valid or set(dual.dispatch) != {"main", "natural"}
+                or any(issued != self.gather for issued, _ in dual.dispatch.values())):
+            errors = dual.errors if dual else ["missing second mineral line"]
+            raise ValueError(f"Invalid fixed mining release at {self.loop}: {errors}, expected Gather at {self.gather}")
+
+
+def fixed_two_base_release(args, scenarios):
+    loop = getattr(args, "two_base_release_loop", None)
+    if loop is None:
+        return None
+    if len(scenarios) != 1:
+        raise ValueError("A fixed release needs exactly one scenario")
+    scen, = scenarios
+    if (scen.scoring_mode != "mineral-defense" or not scen.use_main_base or scen.use_p2_main_base
+            or not scen.p1_natural_units or not scen.p2_natural_units or scen.replay_origin is not None
+            or scen.fights or scen.p1_loaded_transports or scen.p2_loaded_transports):
+        raise ValueError("A fixed release needs an isolated two-base mineral defense")
+    setup_start = max(math.floor(15 * 22.4) + 1, scen.two_base_setup_loop, scen.mining_setup_loop)
+    release = TwoBaseRelease(loop)
+    if release.worker_spawn < ((setup_start + 3) // 4) * 4 + 4:
+        raise ValueError("The fixed release must leave time for the two-base setup")
+    return release
+
+
+def mining_spawn_due(scenario, ready_loop, loop, fixed_release):
+    earliest = mining_spawn_loop(scenario, ready_loop)
+    return fixed_release.wait_for_workers(loop, earliest) if fixed_release else loop >= earliest
 
 
 def mining_warmup_loops(scenario):
@@ -5755,6 +5824,8 @@ def run_single_container(
             inner_cmd.extend(["--command-control", args.command_control])
         if getattr(args, "opening_trial", None):
             inner_cmd.extend(["--opening-trial", args.opening_trial])
+    if getattr(args, "two_base_release_loop", None) is not None:
+        inner_cmd.extend(["--two-base-release-loop", str(args.two_base_release_loop)])
     if enemy_race:
         inner_cmd.extend(["--enemy-race", enemy_race])
     if custom_scenarios_in_container:
@@ -6234,6 +6305,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
         if not matched_specs:
             raise ValueError(f"No scenarios matched --scenario-ids={args.scenario_ids!r}")
     matched_specs = shard_scenarios(matched_specs, shard_index, shard_count)
+    fixed_two_base_release(args, matched_specs)
     raids = [
         s for s in matched_specs
         if s.breach_hold is not False or s.breach_anchor is not None or s.p2_breach is not None or (s.p2_raid_target != "" and opp_mode == "dummy") or s.p1_shields != {} or s.p1_reinforce_loop is not None or s.p2_raid_pairs != [] or s.breach_arrivals != []
@@ -8015,6 +8087,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
             return 0
 
     opp_mode = getattr(args, "opponent", "dummy")
+    fixed_release = fixed_two_base_release(args, scenarios)
     if any(s.fights for s in scenarios) and (args.mode != "duel" or len(scenarios) != 1):
         raise ValueError("simultaneous combat needs a dedicated duel lobby")
 
@@ -8379,7 +8452,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         # loops on the arena build. Both clients advance by
                         # the original count and receive no intermediate frame.
                         setup = dstate.get("combat_setup")
-                        if setup and setup.dispatch == loop:
+                        # P2 can request the fixed split before P1 finishes preparing
+                        # the deferred spawns on this observation.
+                        split = fixed_release.dispatch if fixed_release else (setup.dispatch if setup else None)
+                        if split == loop:
+                            if ws is sc2_ws and (setup is None or setup.dispatch != loop):
+                                raise ValueError("Fixed combat spawn was not prepared on schedule")
                             if req.step.count != 4:
                                 raise ValueError("Combat setup requires synchronized four-loop steps")
                             before = 1
@@ -9802,7 +9880,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                              status=sc2api_pb2.in_game)
                                     if req.HasField("id"):
                                         ack.id = req.id
-                                    await bot_ws.send_bytes(ack.SerializeToString())
+                                    payload = ack.SerializeToString()
+                                    if capture is not None:
+                                        capture.exchange(msg.data, payload)
+                                    await bot_ws.send_bytes(payload)
                                     continue
                                 if dstate["phase"] == "fighting" and dstate["last_obs_sent_ts"] is not None and (req.HasField("action") or req.HasField("step")):
                                     dstate["step_ms_samples"].append((time.monotonic() - float(dstate["last_obs_sent_ts"])) * 1000.0)
@@ -9826,7 +9907,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             )
                                         if req.HasField("id"):
                                             dummy_resp.id = req.id
-                                        await bot_ws.send_bytes(dummy_resp.SerializeToString())
+                                        payload = dummy_resp.SerializeToString()
+                                        if capture is not None:
+                                            capture.exchange(msg.data, payload)
+                                        await bot_ws.send_bytes(payload)
                                         continue
                                     if args.command_control:
                                         blocked = control_orders(req.action.actions, args.command_control, dstate)
@@ -9864,7 +9948,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if req.HasField("id"):
                                             join.id = req.id
                                     resp = await rpc(sc2_ws, join)
-                                    await bot_ws.send_bytes(resp.SerializeToString())
+                                    payload = resp.SerializeToString()
+                                    if capture is not None:
+                                        capture.exchange(msg.data, payload)
+                                    await bot_ws.send_bytes(payload)
                                     continue
 
                                 # In the explicit placement control only, make Hold the
@@ -10855,8 +10942,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         scen = scenarios[dstate["scen_idx"]]
                                         _advance_pipeline("front_creep_warmup", scen, gl, obs)
 
-                                    elif dstate["phase"] == "mine_warmup_spawn" and gl >= mining_spawn_loop(
-                                        scenarios[dstate["scen_idx"]], dstate["phase_start_loop"]
+                                    elif dstate["phase"] == "mine_warmup_spawn" and mining_spawn_due(
+                                        scenarios[dstate["scen_idx"]], dstate["phase_start_loop"], gl, fixed_release
                                     ):
                                         scen = scenarios[dstate["scen_idx"]]
                                         an = dstate["analyzer"]
@@ -10904,6 +10991,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         ))
                                                     dstate["warmup_spawned_p2_workers"] = True
                                         dual = dstate["dual"]
+                                        if fixed_release and dual is None:
+                                            raise ValueError("Fixed release needs two located mineral lines")
                                         if dual:
                                             nx, ny = dual.centers["natural"]
                                             hall = {"Protoss": "nexus", "Terran": "command-center", "Zerg": "hatchery"}[scen.our_race]
@@ -11131,7 +11220,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             dstate["show_map_active"] = False
                                         has_carriers = any(u == "carrier" for u, _, _, _ in (scen.p1_units + scen.p2_units))
                                         setup = stage_carrier_opening(scen, dbg, gl, args.step_size) if has_carriers else None
-                                        if (scen.replay_origin is not None and not has_carriers
+                                        if fixed_release:
+                                            if gl != fixed_release.dispatch:
+                                                raise ValueError(f"Missed fixed combat dispatch at {fixed_release.dispatch} (loop {gl})")
+                                            setup = stage_combat(dbg, gl)
+                                            setup.dispatch = fixed_release.dispatch
+                                        elif (scen.replay_origin is not None and not has_carriers
                                                 and args.step_size == 4
                                                 and args.duel_seed is not None):
                                             setup = stage_combat(dbg, gl, replay=True)
@@ -11361,6 +11455,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if dstate["p1_start_cnt"] == 0 and (
                                             complete or (gl >= dstate["phase_start_loop"] + 16 and p1u and (exp_p2 == 0 or p2u))
                                         ):
+                                            if dstate.get("dual"):
+                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, p2_obs_fresh, gl, args.duel_seed, args.map)
+                                            if fixed_release:
+                                                fixed_release.verify_mining(dstate.get("dual"))
                                             if scen.fights:
                                                 dstate["concurrent"].start(p1u, p2u, gl, obs.raw_data.units)
                                             if scen.replay_origin is not None or open_formation(scen):
@@ -11411,8 +11509,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     scen, p1u, p2u, obs, p2_obs_fresh,
                                                     args.duel_seed, args.step_size, dstate.get("mining_dispatch"),
                                                 )
-                                            if dstate.get("dual"):
-                                                dstate["dual"].start(scen, p1u, p2u, obs.raw_data.units, p2_obs_fresh, gl, args.duel_seed, args.map)
                                             if scen.p2_feint_loops is not None:
                                                 dstate["feint_state"] = start_feint(
                                                     scen, _site_for_scen(scen), p1u, p2u,
@@ -11528,6 +11624,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     health_override=len(init_val_cmds) > energy_commands,
                                                     energy_override=bool(energy_commands),
                                                     cargo=bool(scen.p1_loaded_transports or scen.p2_loaded_transports),
+                                                    unit_facing=bool(dstate.get("dual")),
                                                 )
                                             cur_gas_f = int(getattr(obs.player_common, "vespene", 0))
                                             dstate["p1_fight_start_vespene"] = cur_gas_f
@@ -12037,7 +12134,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     resp.id = req.id
                                 payload = resp.SerializeToString()
                                 if capture is not None:
-                                    capture.record(resp, payload)
+                                    capture.exchange(msg.data, payload, capture.record(resp, payload))
                                 await bot_ws.send_bytes(payload)
                                 if req.HasField("observation") and resp.HasField("observation") and dstate["phase"] == "fighting":
                                     dstate["order_evidence"].observe(resp.observation.observation)
@@ -12380,6 +12477,8 @@ def main() -> int:
     parser.add_argument("--opening-trial", choices=("attack", "retreat"),
                         help="Compare one opening order in isolated seeded dummy duels only")
     parser.add_argument("--duel-seed", type=int, help="SC2 seed for isolated paired duels")
+    parser.add_argument("--two-base-release-loop", type=int,
+                        help="Fix the first owner observation in one seeded two-base duel")
     parser.add_argument("--start-file", help="First player spawn per scenario for paired duels")
     parser.add_argument("--expected-start", type=float, nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--list", action="store_true", help="List matching scenarios & category/tier/race counts and exit")
@@ -12441,6 +12540,11 @@ def main() -> int:
         parser.error("Command controls require a seeded Mothman dummy duel without other interventions")
     if args.opening_trial and (not args.duel_seed or args.opponent != "dummy" or not args.scenario_ids):
         parser.error("Opening trials require selected seeded dummy duels")
+    if args.two_base_release_loop is not None and (
+            not args.duel_seed or args.step_size != 4
+            or len([s for s in args.scenario_ids.split(",") if s.strip()]) != 1
+            or args.two_base_release_loop <= 0 or args.two_base_release_loop % 4):
+        parser.error("--two-base-release-loop needs one seeded scenario, step size four and a positive multiple of four")
     if (args.start_file or args.expected_start) and args.duel_seed is None:
         parser.error("Spawn matching requires --duel-seed")
     if args.in_container:
