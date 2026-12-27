@@ -49,9 +49,32 @@ decisions. Historical Racket experiments are outside the active queue.
    Marine losses rose from 115 to 120 and collection fell 60 minerals.
    In 12 other raids worker deaths rose from 81 to 91, with 44 deaths
    in a flank attack where the shadow reported no different commands.
-   Keep this out of the overnight rollout. Before promotion repeat the
-   concurrent raids and check worker survival, collection and how
-   often defenders switch destinations. See `reclaim-0411/report.md`.
+   See `reclaim-0411/report.md`.
+
+   **Dec 27, moving between threatened lines.** Keep the overnight
+   packages fixed. Across six repeat raids against 031e7a5a the new
+   [arrival check](RUST-ENTRY.md#test-whether-defenders-can-leave-the-other-base)
+   counted 59 defender switches before arrival against 79. Mean replay
+   APM fell from 459 to 386. Three halls had assigned workers at cutoff
+   in each arm. Only the south recovery case changed commands on the
+   same observations. Across six air raids the first five seconds of
+   transfers between the attacked lines fell from 109 to 44 worker
+   orders. These are per-worker counts. The smaller reserve still
+   lost more miners. Across 27 raids including 12 shifted starts, SCV
+   deaths fell from 553 to 497 but hall losses rose from seven to ten.
+   In the 15 where the old policy chose different commands on candidate
+   observations, SCV deaths went from 278 to 279. The other 12 account
+   for the entire apparent gain. Require repeated survival and income
+   gains before promotion. See `heading-0436/report.md`.
+
+   [5239785](https://aiarena.net/matches/5239785/) lost 183 SCVs and
+   12 halls without a lift. Player-view sampling at loop 17540 found
+   13 Marines near one Roach attack and no army near the other.
+   At 26596 the line about to lose 12 SCVs to Banelings had only
+   seven loops before the first death. A second site lost 14 SCVs
+   credited to Infestors. Test reserve positioning before contact and
+   worker dispersion against a drop and a simultaneous ground attack.
+   Treat the short warning separately from the longer caster warning.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

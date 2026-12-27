@@ -2273,13 +2273,24 @@ mod tests {
             }
             ops.retreat.record(tag, tag != 3);
         }
+        // The Oracle may still be reported after its tile goes dark.
+        // Recall to our own hall, never issue a direct attack into fog.
+        for contacts in [
+            vec![&w.enemies[&10], &w.enemies[&12]],
+            vec![&w.enemies[&12]],
+        ] {
+            let mut orders = vec![];
+            let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+            ops.intercept(&w, &data, &map, &contacts, &mut force, &mut orders);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].tags, [2]);
+            assert_eq!(orders[0].target, Target::Point { x: 1., y: 1. });
+        }
+        w.dead_units.push(10);
         let mut orders = vec![];
         let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
-        let contacts = [&w.enemies[&10], &w.enemies[&12]];
-        ops.intercept(&w, &data, &map, &contacts, &mut force, &mut orders);
-        assert_eq!(orders.len(), 1);
-        assert_eq!(orders[0].tags, [2]);
-        assert_eq!(orders[0].target, Target::Point { x: 1., y: 1. });
+        ops.intercept(&w, &data, &map, &[&w.enemies[&12]], &mut force, &mut orders);
+        assert!(orders.is_empty());
     }
 
     #[test]

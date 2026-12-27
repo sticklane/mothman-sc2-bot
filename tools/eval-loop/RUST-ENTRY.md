@@ -239,6 +239,20 @@ each line. Contact uses nearby weapon cooldown changes. Check the
 replay for the targets. Compare `hall_recovery`, worker and defender
 deaths, and minerals across both bases before judging the rescue.
 
+`reclaim_response.routes` follows the same reinforcement tags. It
+counts accepted point attacks once per command, then counts each
+Marine whose destination changed before reaching the old one. A move
+inside the same mineral line or a shot at a specific unit does not
+count as a switch. Check for new sightings before calling a switch
+wasteful. Report charged events and replay APM separately.
+
+To check worker escape routes, run both binaries at 2016 loops with
+`cases=(side mobile-both mobile-both-24)`. Repeat identical starts.
+Watch where the first redirected miners go, including whether workers
+pass each other between two attacked bases. Check the next wave for
+casualties, base losses and minerals collected. A different result on
+a run with no shadow command difference can reflect variation in SC2.
+
 For a separate check on worker escapes use 2016 loops and
 `cases=(pursuit pursuit-pair solo pair)`. These swap Reapers for
 Banshees at the same approach, singly and in pairs.

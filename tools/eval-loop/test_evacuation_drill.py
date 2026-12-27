@@ -16,6 +16,7 @@ from line_pressure import (
     mobile_response,
     raid_groups,
     reclaim_response,
+    reclaim_routes,
     response_at_hall,
     return_raid,
     review,
@@ -216,6 +217,14 @@ class EvacuationTests(unittest.TestCase):
         self.assertEqual(result["south"]["first_reserve_order"], 1424)
         self.assertEqual(result["south"]["first_reserve_contact"], 1428)
         self.assertIsNone(result["north"]["first_reserve_contact"])
+        self.assertEqual(
+            result["routes"],
+            {
+                "point_attack_commands": 1,
+                "marines_by_destination": {"north": 0, "south": 1, "outside": 0},
+                "premature_switches": 0,
+            },
+        )
 
         orders[-1][2] = (64, 33)
         with self.assertRaisesRegex(ValueError, "unexpected reclaim raid destination"):
@@ -227,6 +236,44 @@ class EvacuationTests(unittest.TestCase):
         samples[355]["units"] = [*squad[:-1], [18, False, 48, 60, 34, 45, 0]]
         with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
             reclaim_response(samples, "cross-busy", orders)
+
+    def test_reclaim_routes_counts_only_point_attack_reassignments_before_arrival(self):
+        outside = (90, 80)
+        mid = (60, 43)
+
+        def order(tags, point, **changes):
+            return {"code": 1, "ability": 23, "tags": tags, "point": point, **changes}
+
+        def sample(first, second, *commands):
+            return {
+                "units": [[1, False, 48, *first, 45], [2, False, 48, *second, 45]],
+                "commands": commands,
+            }
+
+        samples = [
+            sample(NORTH, NORTH, order([1, 2, 90], SOUTH)),
+            sample(
+                mid,
+                SOUTH,
+                order([1], SOUTH, ability=3674),
+                order([1], NORTH, ability=16),
+                order([1], None, target=99),
+                order([1], NORTH, code=2),
+                order([1], NORTH, queue=True),
+            ),
+            # The second Marine already reached south, then moved out of it.
+            sample(mid, mid, order([1, 2], NORTH)),
+            sample(NORTH, NORTH, order([1], outside)),
+            sample(mid, NORTH, order([1], SOUTH)),
+        ]
+        self.assertEqual(
+            reclaim_routes(samples, {1, 2}),
+            {
+                "point_attack_commands": 5,
+                "marines_by_destination": {"north": 2, "south": 2, "outside": 1},
+                "premature_switches": 2,
+            },
+        )
 
     def test_rescue_requires_all_thirty_new_marines_at_the_intended_post(self):
         samples = [{} for _ in range(356)]

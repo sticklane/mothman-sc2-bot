@@ -155,13 +155,6 @@ impl Operations {
         force: &mut Vec<&Unit>,
         external: &mut Vec<Candidate>,
     ) {
-        if !hovering.iter().any(|h| {
-            raiders
-                .iter()
-                .any(|e| distance(xy(h), xy(e)) <= HOME_RADIUS)
-        }) {
-            return;
-        }
         for &base in working {
             let local = |p| distance(xy(base), p) <= HOME_RADIUS;
             let mut recall = Vec::new();
@@ -205,22 +198,21 @@ impl Operations {
         external: &mut Vec<Candidate>,
     ) -> BTreeSet<u64> {
         let mut covered = BTreeSet::new();
-        let mut raiders: Vec<_> = visible
-            .iter()
-            .copied()
-            .filter(|e| {
-                !e.lifted()
-                    && !world.dead_units.contains(&e.tag)
-                    && data.units.get(&e.kind).is_some_and(|k| {
-                        !k.structure
-                            && if e.kind == BURROWED_MINE {
-                                e.cloak != 1
-                            } else {
-                                ground_range(e, k) > 0. && !worker(e)
-                            }
-                    })
-            })
-            .collect();
+        let raider = |e: &Unit| {
+            e.health > 0.
+                && !e.hallucination
+                && !e.lifted()
+                && !world.dead_units.contains(&e.tag)
+                && data.units.get(&e.kind).is_some_and(|k| {
+                    !k.structure
+                        && if e.kind == BURROWED_MINE {
+                            e.cloak != 1
+                        } else {
+                            ground_range(e, k) > 0. && !worker(e)
+                        }
+                })
+        };
+        let mut raiders: Vec<_> = visible.iter().copied().filter(|e| raider(e)).collect();
         if raiders.is_empty() {
             return covered;
         }
@@ -243,8 +235,18 @@ impl Operations {
             (hovering, true),
             (hovering, false),
         ] {
-            if air && sites.first().is_some_and(|b| b.flying) {
-                self.guard_departure(grounded, hovering, &raiders, data, force, external);
+            if air
+                && sites.iter().any(|b| {
+                    b.flying
+                        && raiders
+                            .iter()
+                            .any(|e| distance(xy(b), xy(e)) <= HOME_RADIUS)
+                })
+            {
+                // A reported contact can outlive vision of its tile. Keep
+                // local cover through that gap without targeting it in fog.
+                let contacts: Vec<_> = world.enemies.values().filter(|e| raider(e)).collect();
+                self.guard_departure(grounded, hovering, &contacts, data, force, external);
             }
             for &base in sites {
                 let local = |u: &Unit| distance(xy(base), xy(u)) <= HOME_RADIUS;

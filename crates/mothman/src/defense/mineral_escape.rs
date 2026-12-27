@@ -555,21 +555,36 @@ pub(super) fn deadlines(
     deadlines
 }
 
-// Exits are sorted by patch distance. A mineral walk can bend around a
-// cliff into weapon range even when both straight segments were clear.
-// Count exposed cells along each approach. Keep the nearest patch on ties.
+// A mineral walk can bend around a cliff into weapon range even when
+// both straight segments were clear.
+// Count exposed cells along each approach. Keep the first choice on ties.
 fn safer_patch(
     map: &MapInfo,
     start: Point,
     exits: &[(&Unit, &Unit)],
     threats: &[(Point, f64)],
+    preemptive: bool,
 ) -> Option<u64> {
     let mut best = None;
+    let mut unverified = None;
     let mut fewest = usize::MAX;
-    for &(patch, base) in exits {
-        let Some(path) = map.approach_path(start, xy(base), f64::from(base.radius) + 1.) else {
+    for &(patch, _) in exits {
+        let Some(path) = map.approach_path(start, xy(patch), f64::from(patch.radius) + 1.) else {
+            // A worker can start inside a cell blocked on the static grid.
+            // Keep the nearest unverified exit if no tested route works.
+            unverified.get_or_insert(patch.tag);
             continue;
         };
+        // A safe destination can be on the far side of the raid. Do not
+        // send a safe miner back through the attackers on an early exit.
+        if preemptive
+            && path.iter().any(|&p| {
+                distance_sq(start, p) <= MINERAL_RADIUS.powi(2)
+                    && threats.iter().any(|&(e, r)| distance_sq(p, e) <= r.powi(2))
+            })
+        {
+            continue;
+        }
         // A cell extends half its diagonal beyond the sampled center.
         let exposed = path
             .iter()
@@ -587,7 +602,7 @@ fn safer_patch(
             }
         }
     }
-    best
+    best.or(unverified)
 }
 
 /// Miners exposed to concentrated fire can mineral-walk to the
@@ -670,14 +685,25 @@ pub(super) fn refuge(
             }
         }
     }
-    if exits.len() > 1
-        && deadline.is_some_and(|t| t.front.is_none())
-        && let Some(map) = map
-        && let Some(tag) = safer_patch(map, start, &exits, &threats)
+    // A defended line can still be fighting. Prefer quiet sites on
+    // equally exposed paths, preserving distance order within each set.
+    exits.sort_by_key(|&(_, b)| {
+        world.in_defender_zone(b)
+            || threats
+                .iter()
+                .any(|&(p, _)| distance_sq(xy(b), p) <= LOCAL_WORKER_RADIUS.powi(2))
+    });
+    let preemptive = !direct
+        && deadline.is_some_and(|t| t.early_exits.contains(&base.tag))
+        && threats
+            .iter()
+            .all(|&(e, r)| distance_sq(start, e) > r.powi(2));
+    if let Some(map) = map
+        && (exits.len() > 1 || preemptive)
     {
-        return Some(tag);
+        return safer_patch(map, start, &exits, &threats, preemptive);
     }
-    Some(nearest.tag)
+    Some(exits[0].0.tag)
 }
 
 /// A cliff can route a mineral walk past another line. Only interrupt
@@ -854,19 +880,36 @@ mod tests {
         // The straight route to the east clears the shooter, but the
         // actual crossing is at the gap in the wall under its gun.
         let threat = [((8.5, 14.5), 2.)];
+        // The sole exit is behind the shooter. Defer a preemptive walk,
+        // but let a miner already under fire take the remaining option.
         assert_eq!(
-            safer_patch(&terrain(13), start, &exits, &threat),
+            safer_patch(&terrain(13), start, &exits[..1], &threat, true),
+            None
+        );
+        assert_eq!(
+            safer_patch(&terrain(13), start, &exits[..1], &threat, false),
+            Some(near.tag)
+        );
+        assert_eq!(
+            safer_patch(&terrain(13), start, &exits, &threat, true),
             Some(far.tag)
         );
         assert_eq!(
-            safer_patch(&terrain(8), start, &exits, &threat),
+            safer_patch(&terrain(13), start, &exits, &threat, false),
+            Some(far.tag)
+        );
+        assert_eq!(
+            safer_patch(&terrain(8), start, &exits, &threat, false),
             Some(near.tag)
         );
         assert_eq!(
-            safer_patch(&terrain(13), start, &exits, &[]),
+            safer_patch(&terrain(13), start, &exits, &[], false),
             Some(near.tag)
         );
-        assert_eq!(safer_patch(&terrain(17), start, &exits, &[]), Some(far.tag));
+        assert_eq!(
+            safer_patch(&terrain(17), start, &exits, &[], false),
+            Some(far.tag)
+        );
     }
 
     #[test]
@@ -1197,6 +1240,25 @@ mod tests {
                 refuge(&world, &data, &miner, true, None, &deadlines(&world, &data)),
                 Some(4)
             );
+            // A second raid is near the destination but off the direct
+            // path. Use a quiet line if available, even for a lone miner.
+            let mut split = world.clone();
+            let mut flanker = unit(12, 49, 27.);
+            flanker.y = 10.;
+            split.enemies.insert(12, flanker);
+            let escape = |w: &World| refuge(w, &data, &miner, true, None, &deadlines(w, &data));
+            assert_eq!(escape(&split), Some(4));
+            split.allies.insert(13, unit(13, base, 52.));
+            split.neutral.insert(
+                14,
+                Unit {
+                    mineral_contents: 1500,
+                    ..unit(14, 341, 49.)
+                },
+            );
+            assert_eq!(escape(&split), Some(14));
+            split.dead_units.push(12);
+            assert_eq!(escape(&split), Some(4));
             for tag in 7..12 {
                 world.enemies.insert(tag, unit(tag, 49, -2.));
             }

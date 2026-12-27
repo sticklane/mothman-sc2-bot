@@ -388,6 +388,60 @@ def reclaim_raiders(samples, site, other, busy, orders):
     return groups
 
 
+def reclaim_routes(samples, squad):
+    """Count accepted, immediate point attacks and pre-arrival switches per Marine.
+
+    Arrival uses sampled positions in the same 10-unit hall perimeter as the
+    response metric, or within 6 units of an outside point. Tactical moves and
+    unit-target attacks can interrupt travel but do not change the last recorded
+    destination. A switch can be a justified response to newly visible enemies.
+    """
+    lines = {"north": NORTH, "south": SOUTH}
+    sent = {site: set() for site in (*lines, "outside")}
+    pending = {}
+    point_attacks = premature_switches = 0
+
+    for sample in samples:
+        positions = {
+            u[0]: u[3:5] for u in sample["units"] if u[0] in squad and u[5] > 0
+        }
+        pending = {
+            tag: (site, center, radius)
+            for tag, (site, center, radius) in pending.items()
+            if tag in positions and dist(positions[tag], center) >= radius
+        }
+        for cmd in sample["commands"]:
+            if (
+                cmd["code"] != 1
+                or cmd["ability"] not in (23, 3674)
+                or cmd.get("queue")
+                or cmd.get("target") is not None
+                or (point := cmd.get("point")) is None
+                or not (actors := squad.intersection(cmd["tags"], positions))
+            ):
+                continue
+            site = next(
+                (name for name, center in lines.items() if dist(point, center) < 10),
+                "outside",
+            )
+            center, radius = (point, 6) if site == "outside" else (lines[site], 10)
+            point_attacks += 1
+            sent[site].update(actors)
+            for tag in actors:
+                if tag in pending and pending[tag][0] != site:
+                    premature_switches += 1
+                if dist(positions[tag], center) >= radius:
+                    pending[tag] = site, center, radius
+                else:
+                    pending.pop(tag, None)
+
+    return {
+        "point_attack_commands": point_attacks,
+        "marines_by_destination": {site: len(tags) for site, tags in sent.items()},
+        "premature_switches": premature_switches,
+    }
+
+
 def reclaim_response(samples, key, orders):
     site = REAPER_RAIDS[RECLAIM_CASES[key]][0]
     other = "south" if site == "north" else "north"
@@ -409,6 +463,7 @@ def reclaim_response(samples, key, orders):
     return {
         "spawn_post": other,
         "first_move": first_move,
+        "routes": reclaim_routes(late, squad),
         **{
             post: response_at_hall(late, center, squad, groups[post])
             for post, center in (("north", NORTH), ("south", SOUTH))
