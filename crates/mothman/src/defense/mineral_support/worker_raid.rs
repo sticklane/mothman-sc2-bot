@@ -27,11 +27,34 @@ impl MineralSupport {
                 .values()
                 .filter(|u| near(u) && ground_reach(world, data, u).is_some())
                 .collect();
-            // Leave mixed forces to the normal combat and escape estimates.
+            // A melee escort does not make a worker pull harmless. Join
+            // the defenders before they are surrounded at the line.
             if contacts.is_empty()
                 || contacts
                     .iter()
-                    .any(|u| !worker(u) || u.cloak == 1 || overlapping(u, hazards))
+                    .any(|u| u.cloak == 1 || overlapping(u, hazards))
+            {
+                continue;
+            }
+            let workers = contacts.iter().filter(|u| worker(u)).count();
+            let escorted = workers < contacts.len();
+            if escorted
+                && (workers < 2
+                    || contacts
+                        .iter()
+                        .any(|e| !worker(e) && !mobile_melee(e, &data.units[&e.kind]))
+                    || !world.allies.values().any(|u| {
+                        near(u)
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !u.lifted()
+                            && !world.dead_units.contains(&u.tag)
+                            && data
+                                .units
+                                .get(&u.kind)
+                                .is_some_and(|kind| mobile_melee(u, kind))
+                    }))
             {
                 continue;
             }
@@ -72,7 +95,11 @@ impl MineralSupport {
                         .is_some_and(|o| matches!(o.ability, ATTACK | 3674))
                 })
                 .count();
-            local.retain(|w| w.orders.is_empty() || harvesting(world, w).is_some());
+            local.retain(|w| {
+                w.orders.is_empty()
+                    || harvesting(world, w).is_some()
+                    || (escorted && w.orders.len() == 1 && crate::perception::returning_minerals(w))
+            });
             local.sort_by(|a, b| by_distance(xy(foe), a, b));
             let tags: Vec<_> = local
                 .into_iter()
@@ -206,6 +233,63 @@ mod tests {
         let orders = MineralSupport::available_orders(defense.clone(), |tag| tag == 13);
         assert_eq!(orders[0].tags, [12, 14, 15]);
         assert!(MineralSupport::available_orders(defense, |_| true).is_empty());
+    }
+
+    #[test]
+    fn escorted_pull_recruits_returning_miners_only_alongside_melee_cover() {
+        let mut world = World::default();
+        line(&mut world, 0);
+        let mut data = UnitData::default();
+        for kind in [45, 84, 105] {
+            data.units.insert(
+                kind,
+                UnitType {
+                    movement_speed: 3.,
+                    ground_range: 0.2,
+                    ..Default::default()
+                },
+            );
+        }
+        let escort = Unit {
+            tag: 6,
+            kind: 105,
+            ..world.enemies[&3].clone()
+        };
+        world.enemies.insert(6, escort.clone());
+        for tag in 10..13 {
+            let w = world.allies.get_mut(&tag).unwrap();
+            w.orders[0].ability = 299;
+            w.orders[0].target = 1;
+            w.buffs = vec![if tag == 11 { 273 } else { 271 }];
+        }
+        world
+            .allies
+            .get_mut(&12)
+            .unwrap()
+            .orders
+            .push(Order::default());
+        let orders = |w: &World, data: &UnitData| {
+            let mut claimed = BTreeSet::new();
+            let miners: Vec<_> = (10..18).map(|tag| &w.allies[&tag]).collect();
+            MineralSupport::line_defense().worker_defense(
+                w,
+                data,
+                &miners,
+                &mut claimed,
+                &[],
+                &Pressure::default(),
+            )
+        };
+        assert!(orders(&world, &data).is_empty());
+        world.allies.insert(7, Unit { tag: 7, ..escort });
+        let pulled = orders(&world, &data);
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].tags, [10, 13, 14, 15, 16, 17]);
+        world.dead_units.push(7);
+        assert!(orders(&world, &data).is_empty());
+        world.dead_units.clear();
+        data.units.get_mut(&105).unwrap().ground_range = 5.;
+        assert!(orders(&world, &data).is_empty());
     }
 
     #[test]

@@ -326,6 +326,15 @@ pub(crate) fn gather(ability: u32) -> bool {
     matches!(ability, 1 | 295 | 298 | 1183 | 3666)
 }
 
+/// The same return ability delivers either gas or minerals. Only count
+/// workers with the normal or rich mineral cargo buff.
+pub fn returning_minerals(unit: &Unit) -> bool {
+    unit.orders
+        .first()
+        .is_some_and(|o| matches!(o.ability, 296 | 299 | 1184 | 3667))
+        && unit.buffs.iter().any(|buff| matches!(buff, 271 | 272))
+}
+
 pub fn worker(unit: &Unit) -> bool {
     matches!(unit.kind, 45 | 84 | 104 | 268) && unit.health > 0.0 && !unit.hallucination
 }

@@ -192,6 +192,31 @@ targeting that hall. Compare all SCV deaths and income separately.
 Extend the cutoff to 2016 to check for later losses, pairing each
 scenario again at that cutoff.
 
+### Can defenders regroup after losing vision of an expansion?
+
+Use the starting locations from [5238515](https://aiarena.net/matches/5238515/)
+and [5238454](https://aiarena.net/matches/5238454/). The guest sends a
+scripted Drone pull followed by Zergling reinforcements. These are
+reconstructions. The defender plays its standard Zerg opening under fog.
+
+```sh
+for map in torches ultra; do
+  python3 -B tools/eval-loop/pull_defense.py "$map" "$base" "$raider" \
+    "$out/base-$map" --arena-dir "$arena" --jobs 3 --cases mass fast late
+  python3 -B tools/eval-loop/pull_defense.py "$map" "$candidate" "$raider" \
+    "$out/trial-$map" --arena-dir "$arena" --jobs 3 --cases mass fast late \
+    --shadow "$base"
+done
+```
+
+Give each run a fresh directory. Repeat a command with `--review` to
+validate the recording. Omit `--cases` to include lighter attacks, a
+single scout, pure Zerglings and no pressure. Set `--limit 5376` on
+both sides to check the fourth minute. Only compare complete pairs
+with the same start and attack. Count losses and surviving attackers
+by tag. Check natural cancellation, surviving workers and mineral
+assignments separately. A win may end before the final mining sample.
+
 ### Can the group finish the fight it started?
 
 Use the same Pylon AIE map, raider and game length in each pair. Give

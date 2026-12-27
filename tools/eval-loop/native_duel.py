@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from pathlib import Path
 
 from native_match import RACES, RESULTS, publish_replay, replay_capture
@@ -61,7 +62,7 @@ case "$host_option" in
     --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     --support-tech) host_extra=--wait-for-support ;;
-    ""|--cohesion|--twelve-pool|--rush-goal|--guard-expansion) ;;
+    ""|--cohesion|--twelve-pool|--rush-goal|--guard-expansion|--wait-for-support) ;;
     *) exit 2 ;;
 esac
 mkdir "$scratch/host" "$scratch/guest"
@@ -321,6 +322,63 @@ def flight_orders(flight, log, defenders):
     return len(landed)
 
 
+def breach_waves(front, breach_at, *, home, advance, attack_base, incompatible):
+    attackers = [wave for wave in front if not wave["ally"]]
+    if (
+        type(breach_at) is not int
+        or breach_at % 4
+        or advance is not True
+        or attack_base is not True
+        or incompatible
+        or not attackers
+        or not isinstance(home, list)
+        or len(home) != 2
+        or any(type(v) not in (int, float) or not math.isfinite(v) for v in home)
+        or any(
+            type(wave.get("tick")) is not int or wave["tick"] <= 0 or wave["tick"] % 4
+            for wave in front
+        )
+    ):
+        raise ValueError("invalid breach settings")
+    first = min(wave["tick"] for wave in attackers)
+    if first + 4 >= breach_at or any(
+        first < wave["tick"] <= breach_at for wave in front
+    ):
+        raise ValueError("invalid breach wave timing")
+    later = Counter()
+    for wave in attackers:
+        if wave["tick"] > breach_at:
+            later[wave["tick"] + 4] += wave["count"]
+    return (
+        first,
+        sum(wave["count"] for wave in attackers if wave["tick"] == first),
+        later,
+    )
+
+
+def validate_breach_orders(base, advances, first, breach_at, later, home):
+    initial = {row[1] for row in base}
+    if (
+        any(not first + 4 <= row[0] < breach_at for row in base)
+        or len({row[2] for row in base}) != 1
+        or not isinstance(advances, list)
+        or any(
+            not isinstance(row, list)
+            or len(row) != 3
+            or type(row[0]) is not int
+            or type(row[1]) is not int
+            or row[1] <= 0
+            or row[2] != home
+            or any(type(v) not in (int, float) for v in row[2])
+            or ((row[0] == breach_at) != (row[1] in initial))
+            for row in advances
+        )
+        or len({row[1] for row in advances}) != len(advances)
+        or Counter(row[0] for row in advances if row[0] != breach_at) != later
+    ):
+        raise ValueError("missing or inconsistent breach orders")
+
+
 def validate_front_evidence(
     evidence,
     front,
@@ -331,6 +389,8 @@ def validate_front_evidence(
     kite=False,
     withdraw=None,
     flight=None,
+    breach_at=None,
+    home=None,
 ):
     defenders = [wave for wave in front if not wave["ally"]]
     extra = flight_orders(
@@ -339,6 +399,16 @@ def validate_front_evidence(
         defenders,
     )
     planned = sum(wave["count"] for wave in defenders)
+    base_count = planned if attack_base else 0
+    if breach_at is not None:
+        first, base_count, later = breach_waves(
+            front,
+            breach_at,
+            home=home,
+            advance=advance,
+            attack_base=attack_base,
+            incompatible=(focus or kite or withdraw is not None or flight is not None),
+        )
     steps = evidence.get("kite_orders", []) if isinstance(evidence, dict) else []
     if (
         not isinstance(steps, list)
@@ -364,7 +434,7 @@ def validate_front_evidence(
     base = evidence.get("base_targets", []) if isinstance(evidence, dict) else []
     if (
         not isinstance(base, list)
-        or len(base) != (planned if attack_base else 0)
+        or len(base) != base_count
         or (attack_base and (not advance or focus or not planned))
         or any(
             not isinstance(row, list)
@@ -376,6 +446,11 @@ def validate_front_evidence(
         or len({row[1] for row in base}) != len(base)
     ):
         raise ValueError("missing or unexpected town hall attack evidence")
+    issued = planned
+    if breach_at is not None:
+        advances = evidence.get("advance_targets", [])
+        validate_breach_orders(base, advances, first, breach_at, later, home)
+        issued = len(base) + len(advances)
     oracles = sum(wave["count"] for wave in defenders if wave["kind"] == 495)
     beams = evidence.get("beam_confirmed", {}) if isinstance(evidence, dict) else {}
     if (
@@ -458,7 +533,7 @@ def validate_front_evidence(
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", planned + len(targets) + extra if advance else len(steps)),
+                ("issued", issued + len(targets) + extra if advance else len(steps)),
             )
         )
         or evidence.get("focus") is not focus
@@ -534,9 +609,31 @@ def run_duel(
     shadow=None,
     host_rush_goal=False,
     host_support=False,
+    host_wait_for_support=False,
     guest_standard_opening=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    if type(host_wait_for_support) is not bool or (
+        host_wait_for_support
+        and (
+            host_race != "Zerg"
+            or not gas
+            or not expand
+            or any(
+                (
+                    host_rush_goal,
+                    host_twelve_pool,
+                    host_cohesion,
+                    cohesion,
+                    guard_expansion,
+                    host_support,
+                )
+            )
+        )
+    ):
+        raise ValueError(
+            "host wait for support requires a standard Zerg gas opening with expansion"
+        )
     if type(guest_standard_opening) is not bool or (
         guest_standard_opening
         and (
@@ -807,11 +904,40 @@ def run_duel(
             or (zone_drill and guard_expansion)
         ):
             raise ValueError("expected a Terran host for the Liberator drill")
+        breach_at = spec.get("breach_at")
+        if breach_at is not None:
+            if not front_drill or guest_race != "Zerg":
+                raise ValueError("breach requires a Zerg front drill")
+            _, _, later = breach_waves(
+                front,
+                breach_at,
+                home=spec.get("home"),
+                advance=spec.get("advance"),
+                attack_base=spec.get("attack_base"),
+                incompatible=(
+                    any(
+                        spec.get(key)
+                        for key in (
+                            "focus",
+                            "kite",
+                            "worker_first",
+                            "warp",
+                            "additional_bases",
+                            "advance_points",
+                        )
+                    )
+                    or any(spec.get(key) is not None for key in ("withdraw", "flight"))
+                ),
+            )
+            if max(later, default=breach_at) >= loop_limit:
+                raise ValueError("breach orders must precede the drill limit")
         guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
     host_option = ""
     if zone_drill or host_support:
         host_option = "--support-tech"
+    elif host_wait_for_support:
+        host_option = "--wait-for-support"
     elif host_rush_goal:
         host_option = "--rush-goal"
     elif host_batch_waves:
@@ -965,6 +1091,8 @@ def run_duel(
             split_fire,
             host_rush_goal,
         )
+        if host_wait_for_support and report["host"].get("wait_for_support") is not True:
+            raise ValueError("missing host wait for support policy")
         if (
             sha256(guest) != guest_digest
             or sha256(binary) != binary_digest
@@ -996,6 +1124,8 @@ def run_duel(
                     kite=spec.get("kite", False),
                     withdraw=spec.get("withdraw"),
                     flight=spec.get("flight"),
+                    breach_at=spec.get("breach_at"),
+                    home=spec.get("home"),
                 )
             else:
                 validate_raid_evidence(evidence, spec, report["host"])

@@ -124,6 +124,82 @@ class NativeDuelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "join report"):
             check(policy)
 
+    def test_breach_requires_initial_base_orders_and_later_home_orders(self):
+        front = [
+            {"kind": 105, "ally": True, "count": 2, "tick": 32},
+            {"kind": 104, "ally": False, "count": 2, "tick": 40},
+            {"kind": 105, "ally": False, "count": 1, "tick": 72},
+        ]
+        home = [20, 20]
+        evidence = {
+            "spawned": 3,
+            "observed": 3,
+            "focus": False,
+            "issued": 4,
+            "burrowed_frames": 0,
+            "front_spawned": 5,
+            "base_targets": [[44, 11, 3], [48, 12, 3]],
+            "advance_targets": [[64, 11, home], [76, 13, home]],
+        }
+        settings = {"advance": True, "attack_base": True, "breach_at": 64, "home": home}
+        validate_front_evidence(evidence, front, **settings)
+        validate_front_evidence(
+            dict(evidence, issued=3, advance_targets=[[76, 13, home]]),
+            front,
+            **settings,
+        )
+        for altered in (
+            {"base_targets": [[44, 11, 3], [64, 12, 3]]},
+            {"base_targets": [[44, 11, 3], [48, 12, 9]]},
+            {"advance_targets": [[64, 13, home], [76, 11, home]]},
+            {"advance_targets": [[64, 11, home], [72, 13, home]]},
+            {"advance_targets": [[64, 11, home], [76, 13, [20, 21]]]},
+            {"advance_targets": [[64, 11, home]], "issued": 3},
+            {"issued": 5},
+        ):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                validate_front_evidence(evidence | altered, front, **settings)
+        for invalid in ({"breach_at": 73}, {"breach_at": 72}, {"focus": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_front_evidence(evidence, front, **(settings | invalid))
+
+    def test_standard_zerg_host_can_opt_in_to_waiting_for_support(self):
+        with TemporaryDirectory() as directory:
+            binary, map_path = self.files(directory)
+            host, guest = reports()
+            for arm in (host, guest):
+                arm.update(expand=True, cohesion=False)
+            host.update(requested="Zerg", race="Zerg")
+            settings = {
+                "host_race": "Zerg",
+                "gas": True,
+                "expand": True,
+                "host_wait_for_support": True,
+            }
+            with patch("native_duel.subprocess.run") as execute:
+                for bad in (
+                    {"host_race": "Terran"},
+                    {"host_wait_for_support": 1},
+                    {"gas": False},
+                    {"host_rush_goal": True},
+                ):
+                    with (
+                        self.subTest(bad=bad),
+                        self.assertRaisesRegex(ValueError, "standard Zerg"),
+                    ):
+                        run_duel(binary, map_path, **(settings | bad))
+                execute.assert_not_called()
+                execute.return_value.stdout = lines(host, guest)
+                with self.assertRaisesRegex(
+                    ValueError, "missing host wait for support"
+                ):
+                    run_duel(binary, map_path, **settings)
+                host["wait_for_support"] = True
+                execute.return_value.stdout = lines(host, guest)
+                result = run_duel(binary, map_path, **settings)
+                self.assertIs(result["host"]["wait_for_support"], True)
+                self.assertIn("--wait-for-support", execute.call_args.args[0])
+
     def test_support_tech_archive_reports_stats_after_a_random_zerg_draw(self):
         host, guest = reports()
         guest.update(requested="Random", race="Zerg", support_tech={})
@@ -483,6 +559,12 @@ class NativeDuelTest(unittest.TestCase):
             host, guest = (line.split() for line in result.stdout.splitlines())
             self.assertIn("--rush-goal", host)
             self.assertNotIn("--rush-goal", guest)
+            (Path(root) / "joined").unlink()
+            command[-4] = "--wait-for-support"
+            result = subprocess.run(command, check=True, **run_options)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertIn("--wait-for-support", host)
+            self.assertNotIn("--wait-for-support", guest)
             (Path(root) / "joined").unlink()
             command[-4] = "--guard-expansion"
             result = subprocess.run(command, check=True, **run_options)

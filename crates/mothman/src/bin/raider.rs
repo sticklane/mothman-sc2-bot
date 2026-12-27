@@ -62,6 +62,8 @@ struct Raid {
     // Commit to the visible town hall at the nominated expansion.
     #[serde(default)]
     attack_base: bool,
+    // Redirect the surviving first wave and all later reinforcements to the main.
+    breach_at: Option<u32>,
     // Each attacker commits to the closest visible nominated hall.
     #[serde(default)]
     additional_bases: Vec<[f32; 2]>,
@@ -249,6 +251,21 @@ impl Raid {
             && (!self.advance || self.focus || self.front.is_none() || race != "Zerg")
         {
             return Err("base attack requires a mobile ground front");
+        }
+        if let Some(tick) = self.breach_at
+            && (!self.attack_base
+                || !self.additional_bases.is_empty()
+                || !tick.is_multiple_of(4)
+                || tick >= limit
+                || self.first_guest_tick().is_none_or(|first| {
+                    tick <= first.saturating_add(4)
+                        || self
+                            .spawn_waves()
+                            .iter()
+                            .any(|w| first < w.tick && w.tick <= tick)
+                }))
+        {
+            return Err("breach requires one initial hall-attack wave before the breach loop");
         }
         if !self.additional_bases.is_empty() && !self.attack_base {
             return Err("extra bases require a town hall attack");
@@ -551,6 +568,24 @@ impl Raid {
             });
         (self.advance || actor.orders.is_empty()).then_some(Target::Point { x, y })
     }
+
+    fn breach_target(
+        &self,
+        actor: &Unit,
+        world: &World,
+        tick: u32,
+        previous: Option<&Target>,
+    ) -> Option<Target> {
+        if world.tick < tick {
+            return if previous.is_none() {
+                self.target(actor, world, 0.)
+            } else {
+                None
+            };
+        }
+        let [x, y] = self.home;
+        (world.tick == tick || previous.is_none()).then_some(Target::Point { x, y })
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -741,6 +776,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut dead = BTreeSet::new();
     let mut ordered = BTreeMap::new();
     let mut toggled = BTreeSet::new();
+    let mut breach_survivors = None;
     let (result, end_tick) = loop {
         let world = match game.observe_match()? {
             MatchObservation::Playing(world) => world,
@@ -822,6 +858,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             *frames += 1;
         }
         actors.sort_unstable_by_key(|unit| unit.tag);
+        if raid.breach_at == Some(world.tick) {
+            breach_survivors = Some(actors.iter().filter(|unit| unit.health > 0.).count());
+        }
         seen.extend(actors.iter().map(|unit| unit.tag));
         dead.extend(
             world
@@ -950,7 +989,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
             if actor.health <= 0.
-                || ((raid.attack_base
+                || (((raid.attack_base && raid.breach_at.is_none())
                     || raid.withdraw.is_some()
                     || !raid.advance_points.is_empty())
                     && ordered.contains_key(&actor.tag))
@@ -1013,7 +1052,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 stats.beam_confirmed.insert(actor.tag, world.tick);
             }
-            let next = if raid.focus
+            let next = if let Some(tick) = raid.breach_at {
+                raid.breach_target(actor, &world, tick, ordered.get(&actor.tag))
+            } else if raid.focus
                 && (actor.kind == ORACLE || worker(actor))
                 && ordered.contains_key(&actor.tag)
             {
@@ -1052,7 +1093,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            if !raid.advance_points.is_empty() {
+            if raid.breach_at.is_some() || !raid.advance_points.is_empty() {
                 for &(actor, target) in &commands {
                     if let Target::Point { x, y } = target {
                         stats.advance_targets.push((world.tick, actor, [x, y]));
@@ -1082,6 +1123,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     stats.observed = seen.len();
     stats.observed_deaths = dead.len();
     let planned = raid.spawn_waves();
+    let (base_orders, breach_orders) = if raid.breach_at.is_some() {
+        let first = raid.first_guest_tick().unwrap();
+        let initial = planned
+            .iter()
+            .filter(|w| !w.ally && w.tick == first)
+            .map(|w| w.count as usize)
+            .sum::<usize>();
+        let later = planned
+            .iter()
+            .filter(|w| !w.ally && w.tick > first)
+            .map(|w| w.count as usize)
+            .sum::<usize>();
+        (initial, breach_survivors.map(|survivors| survivors + later))
+    } else {
+        (stats.observed, Some(0))
+    };
     if stats.spawned
         != planned
             .iter()
@@ -1093,13 +1150,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             .is_some_and(|total| total != planned.iter().map(|wave| wave.count).sum::<u32>())
         || stats.observed != stats.spawned as usize
         || stats.warp_orders.len() != raid.warp.len()
-        || (raid.attack_base && stats.base_targets.len() != stats.observed)
+        || (raid.attack_base && stats.base_targets.len() != base_orders)
+        || (raid.breach_at.is_some() && breach_orders != Some(stats.advance_targets.len()))
         || (raid.kite && (stats.kite_orders.is_empty() || stats.kite_orders.len() != stats.issued))
         || (raid.advance
             && stats.issued
-                != stats.observed
-                    + stats.worker_targets.len()
-                    + stats.flight.as_ref().map_or(0, |f| f.landed.len()))
+                != if raid.breach_at.is_some() {
+                    base_orders + stats.advance_targets.len()
+                } else {
+                    stats.observed
+                        + stats.worker_targets.len()
+                        + stats.flight.as_ref().map_or(0, |f| f.landed.len())
+                })
         || stats.flight.as_ref().is_some_and(|f| f.depart == 0)
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
@@ -1323,6 +1385,7 @@ mod tests {
             worker_first: false,
             warp: vec![],
             attack_base: false,
+            breach_at: None,
             additional_bases: vec![],
             advance_points: vec![],
             kite: false,
@@ -1573,6 +1636,79 @@ mod tests {
     }
 
     #[test]
+    fn breach_requires_an_initial_wave_and_a_clear_switch_loop() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "focus":false,
+            "advance":true, "attack_base":true, "breach_at":24, "waves":[],
+            "front":[
+                {"tick":12,"dx":8.,"dy":7.,"kind":104,"count":12,"ally":false},
+                {"tick":28,"dx":4.,"dy":7.,"kind":105,"count":6,"ally":false}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(36, "Zerg").is_ok());
+        raid.attack_base = false;
+        assert!(raid.validate(36, "Zerg").is_err());
+        raid.attack_base = true;
+        raid.advance = false;
+        assert!(raid.validate(36, "Zerg").is_err());
+        raid.advance = true;
+        for tick in [0, 12, 16, 23, 28, 36] {
+            raid.breach_at = Some(tick);
+            assert!(raid.validate(36, "Zerg").is_err(), "breach loop {tick}");
+        }
+        raid.breach_at = Some(24);
+        let later = &mut raid.front.as_mut().unwrap()[1].tick;
+        *later = 24;
+        assert!(raid.validate(36, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[1].tick = 20;
+        assert!(raid.validate(36, "Zerg").is_err());
+        raid.front.as_mut().unwrap()[1].tick = 12;
+        assert!(raid.validate(36, "Zerg").is_ok());
+        raid.additional_bases.push([12., 26.]);
+        assert!(raid.validate(36, "Zerg").is_err());
+    }
+
+    #[test]
+    fn breach_orders_switch_hall_attackers_and_route_new_arrivals_once() {
+        let raid: Raid = serde_json::from_value(json!({
+            "home":[20.,20.], "natural":[23.,26.], "focus":false,
+            "advance":true, "attack_base":true, "breach_at":24, "waves":[],
+            "front":[{"tick":12,"dx":8.,"dy":7.,"kind":104,"count":12,"ally":false}]
+        }))
+        .unwrap();
+        let mut world = World {
+            tick: 16,
+            ..World::default()
+        };
+        let actor = Unit::default();
+        let hall = Target::Unit(1);
+        let main = Target::Point { x: 20., y: 20. };
+        assert_eq!(raid.breach_target(&actor, &world, 24, None), None);
+        world.enemies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: 86,
+                x: 23.,
+                y: 26.,
+                health: 200.,
+                ..Unit::default()
+            },
+        );
+        assert_eq!(raid.breach_target(&actor, &world, 24, None), Some(hall));
+        assert_eq!(raid.breach_target(&actor, &world, 24, Some(&hall)), None);
+        world.tick = 24;
+        assert_eq!(
+            raid.breach_target(&actor, &world, 24, Some(&hall)),
+            Some(main)
+        );
+        world.tick = 28;
+        assert_eq!(raid.breach_target(&actor, &world, 24, Some(&main)), None);
+        assert_eq!(raid.breach_target(&actor, &world, 24, None), Some(main));
+    }
+
+    #[test]
     fn front_stats_include_zero_counts_without_changing_legacy_json() {
         let legacy = serde_json::to_value(Stats::default()).unwrap();
         assert!(legacy.get("front_spawned").is_none());
@@ -1595,6 +1731,7 @@ mod tests {
             worker_first: false,
             warp: vec![],
             attack_base: false,
+            breach_at: None,
             additional_bases: vec![],
             advance_points: vec![],
             kite: false,

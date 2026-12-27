@@ -16,7 +16,7 @@ fn available_worker(world: &World, u: &Unit) -> bool {
             .neutral
             .get(&order.target)
             .is_some_and(|p| p.mineral_contents > 0),
-        296 | 299 | 1184 | 3667 => u.buffs.iter().any(|b| matches!(b, 271 | 272)),
+        _ if mothman::perception::returning_minerals(u) => true,
         ATTACK | 3674 => world.enemies.contains_key(&order.target),
         _ => false,
     }

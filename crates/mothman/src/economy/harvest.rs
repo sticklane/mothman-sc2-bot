@@ -383,11 +383,7 @@ impl MiningDisruption {
                 {
                     exposure.gathering += 1
                 }
-                // Mineral cargo buffs (normal and rich). Do not count gas delivery.
-                Some(order)
-                    if matches!(order.ability, 296 | 299 | 1184 | 3667)
-                        && unit.buffs.iter().any(|buff| matches!(buff, 271 | 272)) =>
-                {
+                Some(_) if crate::perception::returning_minerals(unit) => {
                     exposure.returning_minerals += 1
                 }
                 Some(_) => exposure.other_order += 1,

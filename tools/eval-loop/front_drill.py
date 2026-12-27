@@ -39,6 +39,7 @@ def checked_front(
     allow_terminal=False,
     rush=False,
     guest_race="Zerg",
+    host_wait_for_support=False,
 ):
     match = json.loads(path.read_bytes())
     host, guest = match["host"], match["guest"]
@@ -58,6 +59,7 @@ def checked_front(
         json.loads(raid.read_bytes()) != spec
         or any(row.get(k) != v for row in (host, guest) for k, v in common.items())
         or host.get("rush_goal", False) is not rush
+        or (host_wait_for_support and host.get("wait_for_support") is not True)
         or host["race"] != race
         or guest["race"] != guest_race
         or host["binary_sha256"] != guest["opponent_binary_sha256"]
@@ -84,6 +86,8 @@ def checked_front(
             advance=spec.get("advance", False),
             focus=spec.get("focus", False),
             attack_base=spec.get("attack_base", False),
+            breach_at=spec.get("breach_at"),
+            home=spec.get("home"),
         )
     game = replay(host)
     side = host["player_id"]
@@ -106,6 +110,7 @@ def run_cases(
     rush=False,
     guest_race="Zerg",
     host_support=False,
+    host_wait_for_support=False,
     argv=None,
 ):
     parser = argparse.ArgumentParser(description=description)
@@ -145,6 +150,7 @@ def run_cases(
                 host_rush_goal=rush,
                 guest_race=guest_race,
                 host_support=host_support,
+                host_wait_for_support=host_wait_for_support,
                 seed=seed,
                 loop_limit=args.limit,
                 gas=True,

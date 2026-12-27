@@ -102,6 +102,7 @@ pub struct Operations {
     spines: flank::Spines,
     staging: BTreeMap<u64, regroup::Pause>,
     muster: contact::Muster,
+    cover_until: BTreeMap<u64, u32>,
     barrage: barrage::Barrage,
     cohesion: Option<Cohesion>,
 }
@@ -462,6 +463,7 @@ impl Operations {
             force.retain(|u| air_only.binary_search(&u.tag).is_err());
         }
         let mut covered = self.intercept(world, data, map, &visible, &mut force, external);
+        contact::hold_line(world, data, &visible, &mut force, &mut self.cover_until);
         if force.is_empty() {
             return groups;
         }

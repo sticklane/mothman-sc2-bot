@@ -2,6 +2,94 @@
 use super::*;
 use mothman::{engagement::estimate, perception::worker};
 
+// Reserving an idle unit only withholds a new route. Contact or the
+// estimated arrival deadline releases it without an extra command.
+pub fn keep_guard(tick: u32, deadline: u32, contact: bool, idle: bool, local: bool) -> bool {
+    idle && local && !contact && tick < deadline
+}
+
+// A worker pull at an unfinished expansion can draw defenders out in
+// pairs. Keep idle units by the nearest mining line if even the assembled
+// force would lose. Interception and local fire retain their usual owners.
+pub(super) fn hold_line(
+    world: &World,
+    data: &UnitData,
+    visible: &[&Unit],
+    force: &mut Vec<&Unit>,
+    until: &mut BTreeMap<u64, u32>,
+) {
+    until.retain(|tag, end| world.tick < *end && world.allies.contains_key(tag));
+    if until.is_empty() && !visible.iter().any(|u| worker(u)) {
+        return;
+    }
+    let bases: Vec<_> = watch::working_bases(world).collect();
+    for site in world
+        .allies
+        .values()
+        .filter(|u| u.progress < 1. && mothman::perception::town_hall(u, world))
+    {
+        let nearby = |u: &Unit| distance(xy(site), xy(u)) <= ASSEMBLY_RADIUS;
+        let raid: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|e| nearby(e) && ground_fighter(e, data))
+            .collect();
+        if raid.iter().filter(|u| worker(u)).nth(1).is_none() {
+            continue;
+        }
+        let nearest = |center: &Unit, a: &Unit, b: &Unit| {
+            distance(xy(center), xy(a))
+                .total_cmp(&distance(xy(center), xy(b)))
+                .then(a.tag.cmp(&b.tag))
+        };
+        let Some(&base) = bases.iter().min_by(|a, b| nearest(site, a, b)) else {
+            continue;
+        };
+        if distance(xy(site), xy(base)) > 2. * HOME_RADIUS + site.radius {
+            continue;
+        }
+        let guards: Vec<_> = force
+            .iter()
+            .copied()
+            .filter(|u| ground_fighter(u, data) && distance(xy(u), xy(base)) <= HOME_RADIUS)
+            .collect();
+        if estimate(&guards, &raid, data).is_some_and(|fight| fight.prefer_exit(true))
+            && let Some(lead) = raid
+                .iter()
+                .filter(|u| worker(u))
+                .min_by(|a, b| nearest(base, a, b))
+        {
+            // The expansion can lose vision on cancellation. Remember the
+            // approach for one trip at the lead worker's movement speed.
+            let travel = 16. * distance(xy(lead), xy(base)) / data.units[&lead.kind].movement_speed;
+            let expires = world.tick.saturating_add(travel.ceil() as u32);
+            let deadline = until.entry(base.tag).or_default();
+            *deadline = (*deadline).max(expires);
+        }
+    }
+    for base in bases {
+        let Some(&deadline) = until.get(&base.tag) else {
+            continue;
+        };
+        let gap = |u: &Unit| distance(xy(base), xy(u));
+        let contact = visible
+            .iter()
+            .any(|e| ground_fighter(e, data) && gap(e) <= ASSEMBLY_RADIUS);
+        force.retain(|u| {
+            !keep_guard(
+                world.tick,
+                deadline,
+                contact,
+                u.orders.is_empty(),
+                ground_fighter(u, data) && gap(u) <= HOME_RADIUS,
+            )
+        });
+        if contact {
+            until.remove(&base.tag);
+        }
+    }
+}
+
 // Waiting for the first assault must not strand a partner already facing
 // enemy troops. Keep this local and leave the strategic objective untouched.
 pub(super) fn reinforce(
@@ -425,6 +513,69 @@ mod tests {
                 units: [(48, kind)].into(),
             },
         )
+    }
+
+    #[test]
+    fn an_overwhelmed_expansion_keeps_only_idle_local_guards_until_contact_or_expiry() {
+        let (_, mut data) = setup();
+        data.units.insert(104, data.units[&48].clone());
+        let mut world = World {
+            tick: 100,
+            ..Default::default()
+        };
+        let base = Unit {
+            kind: 86,
+            assigned_harvesters: 12,
+            ..fighter(1, 2.)
+        };
+        let site = Unit {
+            kind: 86,
+            progress: 0.4,
+            ..fighter(2, 26.)
+        };
+        world.allies.insert(1, base);
+        world.allies.insert(2, site);
+        let idle = fighter(3, 4.);
+        let remote = fighter(4, 56.);
+        let busy = Unit {
+            orders: vec![Order {
+                ability: ATTACK,
+                target: 7,
+                ..Default::default()
+            }],
+            ..fighter(5, 5.)
+        };
+        let opponents: Vec<_> = (6..11)
+            .map(|tag| Unit {
+                kind: 104,
+                ..fighter(tag, 26.)
+            })
+            .collect();
+        let raid: Vec<_> = opponents.iter().collect();
+        let mut until = BTreeMap::new();
+        let mut force = vec![&idle, &busy, &remote];
+        hold_line(&world, &data, &raid[..1], &mut force, &mut until);
+        assert!(until.is_empty());
+        hold_line(&world, &data, &raid[..2], &mut force, &mut until);
+        assert!(until.is_empty(), "no delay when the formation can fight");
+        hold_line(&world, &data, &raid, &mut force, &mut until);
+        assert_eq!(force.iter().map(|u| u.tag).collect::<Vec<_>>(), [5, 4]);
+        assert_eq!(until[&1], 228);
+        world.allies.remove(&2);
+        world.tick = 227;
+        force.push(&idle);
+        hold_line(&world, &data, &[], &mut force, &mut until);
+        assert_eq!(force.len(), 2);
+        let mut timeout = until.clone();
+        force.push(&idle);
+        let incoming = fighter(100, 7.);
+        hold_line(&world, &data, &[&incoming], &mut force, &mut until);
+        assert!(until.is_empty());
+        assert_eq!(force.len(), 3);
+        world.tick = 228;
+        hold_line(&world, &data, &[], &mut force, &mut timeout);
+        assert!(timeout.is_empty());
+        assert_eq!(force.len(), 3);
     }
 
     #[test]

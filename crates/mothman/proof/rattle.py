@@ -14,6 +14,11 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 # Specifications are independent of the implementations extracted at build time.
 CONTRACTS = (
     (
+        "bin/matchplay/operations/contact.rs",
+        "keep_guard",
+        "not (contact || not idle || not local || not (ltb tick deadline))",
+    ),
+    (
         "bin/matchplay/operations/routes.rs",
         "lower_depot",
         "not (imminent || (not transit && (not clear || not requested)))",

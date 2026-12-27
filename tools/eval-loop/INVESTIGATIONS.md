@@ -177,11 +177,18 @@ decisions. Historical Racket experiments are outside the active queue.
    deficit persisted for a minute with no tracked army losses. Trace
    earlier purchases there. See `commit-0805/roster-pilot/report.md`.
 
-   **Early base defense.** Compare 5238454 with 5238462 against the same
-   enemy Pool timing. The first friendly Zerglings trailed by 480 loops
-   in the standard loss and eight in the rush win. Reproduce the Drone
-   pull with a scout-only control. Check what was visible before spending
-   on the natural and when miners could still join the defense.
+   **Early base defense.** In 5238454 and 5238515 the first enemy Drones
+   appeared after the natural started. Eight defending Zerglings died
+   before the first defending Drone in each loss. In 5238462 and 5238523
+   earlier friendly Zerglings met the same opponents at home. They left
+   without killing a Drone. The new defense keeps outmatched groups
+   together after the natural disappears and lets returning miners join
+   nearby melee support. In 12 paired three-minute drills, Drone deaths
+   fell from 127 to 67 and complete clears rose from five to twelve.
+   Both builds cancelled all 12 naturals. Check real rushes for resuming
+   mining and rebuilding. The worker model had no eligible miners at
+   first sight of the pull at the natural. Evaluate incoming groups
+   before interpreting low individual risk as safety.
 
    **Blocked routes and income.** In 5239784 neither surviving
    base had a clear straight escape route for the remaining miners.
