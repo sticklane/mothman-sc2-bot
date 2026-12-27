@@ -42,6 +42,16 @@ impl Approach {
         }
     }
 
+    pub fn walking(&self, world: &World) -> bool {
+        let Some(SupplyTarget::Placement { builder, x, y }) = self.0 else {
+            return false;
+        };
+        world.allies.get(&builder.0).is_some_and(|unit| {
+            matches!(unit.orders.as_slice(), [o] if matches!(o.ability, MOVE | 3794)
+                && o.point == Some((x,y)))
+        })
+    }
+
     pub fn prepare(
         &mut self,
         game: &mut LocalGame,
@@ -57,7 +67,8 @@ impl Approach {
             return Ok((None, None));
         }
         let supply = &frame.supply;
-        let funded = world.minerals >= supply.price().minerals;
+        let funded =
+            frame.opening_supply(world) == Some(true) && world.minerals >= supply.price().minerals;
         if let Some(SupplyTarget::Placement { builder, x, y }) = self.0 {
             let arrived = supply.producer_tags().any(|tag| tag == builder)
                 && world
@@ -73,12 +84,9 @@ impl Approach {
             }
             // Replace our own move with the build as soon as funds arrive.
             // A changed builder or blocked site returns to the normal search.
+            let approaching =
+                supply.producer_tags().any(|tag| tag == builder) && self.walking(world);
             let prepared = self.0.take();
-            let approaching = supply.producer_tags().any(|tag| tag == builder)
-                && world.allies[&builder.0]
-                    .orders
-                    .first()
-                    .is_some_and(|o| matches!(o.ability, 16 | 3794) && o.point == Some((x, y)));
             if (arrived || approaching)
                 && game.placements(supply.ability(), builder.0, &[(x, y)])?[0]
             {
@@ -115,6 +123,37 @@ impl Approach {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retasked_worker_no_longer_claims_the_approach() {
+        use mothman::world::{Order, Unit};
+        let approach = Approach(Some(SupplyTarget::Placement {
+            builder: ProducerTag(42),
+            x: 8.,
+            y: 9.,
+        }));
+        let mut world = World::default();
+        let order = Order {
+            ability: 3794,
+            point: Some((8., 9.)),
+            ..Default::default()
+        };
+        world.allies.insert(
+            42,
+            Unit {
+                tag: 42,
+                orders: vec![order.clone()],
+                ..Default::default()
+            },
+        );
+        assert!(approach.walking(&world));
+        world.allies.get_mut(&42).unwrap().orders.push(order);
+        assert!(!approach.walking(&world));
+        let orders = &mut world.allies.get_mut(&42).unwrap().orders;
+        orders.pop();
+        orders[0].point = Some((8., 10.));
+        assert!(!approach.walking(&world));
+    }
 
     #[test]
     fn only_a_single_direct_builder_move_binds_the_site() {

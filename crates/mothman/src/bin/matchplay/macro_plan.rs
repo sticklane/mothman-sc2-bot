@@ -692,16 +692,54 @@ impl Frame {
         })
     }
 
-    // Move only during the current opening worker cycle. If the hall
-    // stops training, release the worker even if income has dried up.
-    pub(super) fn prepare_first_supply(&self, world: &World, data: &UnitData) -> bool {
+    // A distant wall can require more travel than the time between
+    // ordering the next worker and paying for the first provider. Only
+    // advance the walk. The book still owns the purchase and its trigger.
+    fn wall_walk_due(&self, world: &World, data: &UnitData) -> bool {
+        let Some(&site) = world.wall.as_ref().and_then(|w| w.supply.first()) else {
+            return false;
+        };
+        let Some(worker) = data.units.get(&self.race.worker_type()) else {
+            return false;
+        };
+        if !FirstSupply::new(self.race, world.food_cap, &self.supply).due_after_worker(world)
+            || worker.movement_speed <= 0.
+        {
+            return false;
+        }
+        let cost = self.workers.price().minerals + self.supply.price().minerals;
+        let income = income::observe(world, self.race).minerals;
+        if income <= 0. || !income.is_finite() {
+            return false;
+        }
+        let funds = 22.4 * f64::from(cost.saturating_sub(world.minerals)) / income;
+        self.workers.occupied_producers().any(|tag| {
+            let Some(hall) = world.allies.get(&tag.0) else {
+                return false;
+            };
+            // SC2 unit data expresses speed at 16 loops per game second.
+            // Income above is per real second on Faster (22.4 loops).
+            let travel = 16. * (hall.x - site.0).hypot(hall.y - site.1) / worker.movement_speed;
+            f64::from(travel) >= funds
+                && ready_next(world, data, tag, self.race.worker_type(), travel)
+        })
+    }
+
+    pub(super) fn prepare_first_supply(
+        &self,
+        world: &World,
+        data: &UnitData,
+        walking: bool,
+    ) -> bool {
         self.race != WorkerRace::Zerg
             && self.rush.is_none()
-            && self.opening_supply(world) == Some(true)
-            && self
-                .workers
-                .occupied_producers()
-                .any(|tag| ready_next(world, data, tag, self.race.worker_type(), f32::INFINITY))
+            && !self.forecasting
+            && (walking
+                || self.opening_supply(world) == Some(true)
+                    && self.workers.occupied_producers().any(|tag| {
+                        ready_next(world, data, tag, self.race.worker_type(), f32::INFINITY)
+                    })
+                || self.wall_walk_due(world, data))
             && !self.supply.observed_pending()
             && !self.shelter
             && self.battery.is_none()

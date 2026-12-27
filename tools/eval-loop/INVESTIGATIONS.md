@@ -24,6 +24,26 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 26, first contact at the natural.** See `natural-1946/report.md`
+   and the [12 Pool drill](WALL-DRILLS.md#exercise-a-wall-during-construction).
+   Use the checked expansion site for standard PvZ. Keep main-ramp
+   fallback when the approach has a bypass. The earlier 86% TvZ
+   placement figure included nine multiple-Barracks sides and just
+   two standard expansions. Keep standard Terran at the main.
+
+   In ten matched-spawn pressure starts, Probe deaths fell from 18 to
+   zero. The cost was 29 combat deaths versus 11. Three pairs matched
+   every initial Ling birth and launch. The local build reached eight
+   wins in eight longer PvZ starts, with two needing more than ten
+   minutes. Keep the existing ladder package pending stronger evidence.
+
+   Next test whether the *other* melee defenders can fight near the
+   occupied door without pursuing into a surround. Measure lost army,
+   worker exposure, repeated guard orders, power loss and the first
+   counterattack. Keep pressure and quiet comparisons separate. A broader
+   rule that preserved unqueued local swings lost four Probes and a
+   Nexus and did little to reduce total guard orders.
+
    **Dec 26, forward production and safe passage.** See
    `convert-1921/report.md` and the [wall cases](WALL-DRILLS.md).
    A guard releasing toward the nearest Nexus could face a building
@@ -33,15 +53,6 @@ decisions. Historical Racket experiments are outside the active queue.
    Keep this fix in source. Leave the live standard package in place.
    Earlier second production, earlier tech and holding the last train
    slot all lost ground on at least one control. Do not combine them.
-
-   Next compare building a safe wall at the expansion with defending the
-   main ramp in PvZ and TvZ. In the recent external sample our first
-   producer was always nearer the main. With both opening labels matched,
-   the pro cohorts placed it nearer the second hall in 100% of six PvZ
-   comparisons and about 86% of eleven TvZ comparisons. These are
-   averages of per-game peer fractions. Use the same starts with and
-   without early pressure. Confirm a sealed path, a controlled release
-   and builder travel cost before judging the choice by the first fight.
 
    **Dec 26, counterattacks and staffing.** See `wave-1844/report.md`
    and the [reinforcement drill](SITUATION-TRAINING.md#replay-a-rush-with-a-moving-defender).

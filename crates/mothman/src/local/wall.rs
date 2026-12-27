@@ -1,4 +1,4 @@
-//! Find an opening wall at the main ramp using static terrain and footprints.
+//! Plan opening walls using static terrain, ground routes and building footprints.
 use crate::{
     economy::WorkerRace,
     world::{MapInfo, Unit},
@@ -9,6 +9,9 @@ type Cell = (i32, i32);
 type Point = (f32, f32);
 
 pub use crate::world::Wall;
+
+mod natural;
+pub use natural::plan_natural;
 
 const SIDES: [Cell; 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const RAMP_DROP: u8 = 8;
@@ -181,6 +184,7 @@ struct Flood<'a> {
     round: u32,
     queue: VecDeque<Cell>,
     hall: Pad,
+    check_elevation: bool,
 }
 
 impl<'a> Flood<'a> {
@@ -192,6 +196,7 @@ impl<'a> Flood<'a> {
             round: 0,
             queue: VecDeque::new(),
             hall,
+            check_elevation: true,
         }
     }
 
@@ -207,10 +212,11 @@ impl<'a> Flood<'a> {
         };
         if self.seen[i] == self.round
             || !self.terrain.walkable[i]
-            || self
-                .terrain
-                .height_at(previous)
-                .is_some_and(|h| h.abs_diff(self.terrain.elevation[i]) >= RAMP_DROP)
+            || self.check_elevation
+                && self
+                    .terrain
+                    .height_at(previous)
+                    .is_some_and(|h| h.abs_diff(self.terrain.elevation[i]) >= RAMP_DROP)
             || self.hall.contains(cell)
             || blockers.iter().any(|pad| pad.contains(cell))
         {
@@ -484,22 +490,34 @@ impl Wall {
         sites.splice(..0, free);
     }
 
-    pub fn completed_gap(&self, world: &crate::world::World) -> Option<Point> {
+    /// A foundation already blocks ground movement. Staff the opening once
+    /// the two flanks exist, even if another part of the wall is unfinished.
+    /// This says where a unit can hold, not whether all bypasses are closed.
+    pub fn framed_gap(&self, world: &crate::world::World) -> Option<Point> {
         let gap = self.gap?;
-        self.supply
-            .iter()
-            .chain(&self.production)
-            .all(|&p| {
-                world.allies.values().any(|u| {
-                    (u.x, u.y) == p
-                        && matches!(u.kind, 60 | 62 | 72 | 133)
-                        && u.progress >= 1.
-                        && u.health > 0.
-                        && !u.hallucination
-                        && !world.dead_units.contains(&u.tag)
-                })
-            })
-            .then_some(gap)
+        let door = Pad {
+            corner: (gap.0.floor() as i32, gap.1.floor() as i32),
+            size: 1,
+        };
+        let flanks = world.allies.values().filter(|u| {
+            let site = (u.x, u.y);
+            let size = match u.kind {
+                60 if self.supply.contains(&site) => 2,
+                62 | 72 | 133 if self.production.contains(&site) => 3,
+                _ => return false,
+            };
+            u.progress > 0.
+                && u.health > 0.
+                && !u.flying
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && Pad {
+                    corner: (u.x.floor() as i32 - 1, u.y.floor() as i32 - 1),
+                    size,
+                }
+                .beside(door)
+        });
+        (flanks.take(2).count() == 2).then_some(gap)
     }
 }
 

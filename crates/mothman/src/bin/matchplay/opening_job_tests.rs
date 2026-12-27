@@ -1664,12 +1664,47 @@ fn cancellation_keeps_the_book_but_losing_a_completed_depot_does_not_restart_it(
 }
 
 #[test]
+fn the_walk_can_start_one_worker_early_without_advancing_the_purchase() {
+    let (mut world, mut data) = opening();
+    world.food_cap = 15;
+    world.food_used = 13;
+    world.minerals = 60;
+    world.allies.remove(&FOUNDATION);
+    data.units.get_mut(&45).unwrap().movement_speed = 3.;
+    let hall = world.allies.get_mut(&1).unwrap();
+    hall.orders.push(Order {
+        ability: 524,
+        ..Default::default()
+    });
+    hall.order_progress = 0.65;
+    hall.assigned_harvesters = 12;
+    world.wall = Some(mothman::world::Wall {
+        supply: vec![(36., 0.)],
+        production: vec![],
+        gap: None,
+        passage: vec![],
+    });
+    let eligible = |w: &World, walking| observed(w, &data).prepare_first_supply(w, &data, walking);
+    assert_eq!(observed(&world, &data).opening_supply(&world), Some(false));
+    assert!(eligible(&world, false));
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 5;
+    assert!(!eligible(&world, false));
+    assert!(eligible(&world, true));
+    world.enemies.insert(8, unit(8, 48, 1.));
+    assert!(!eligible(&world, true));
+    world.enemies.clear();
+    world.allies.get_mut(&1).unwrap().assigned_harvesters = 12;
+    world.wall.as_mut().unwrap().supply[0] = (6., 0.);
+    assert!(!eligible(&world, false));
+}
+
+#[test]
 fn builder_approach_requires_an_active_worker_and_a_safe_standard_opening() {
     let (mut world, data) = opening();
     world.food_cap = 15;
     world.food_used = 14;
     world.allies.remove(&FOUNDATION);
-    let eligible = |w: &World| observed(w, &data).prepare_first_supply(w, &data);
+    let eligible = |w: &World| observed(w, &data).prepare_first_supply(w, &data, false);
     assert!(!eligible(&world));
     world.allies.get_mut(&1).unwrap().orders.push(Order {
         ability: 524,
@@ -1681,7 +1716,7 @@ fn builder_approach_requires_an_active_worker_and_a_safe_standard_opening() {
     let mut rush = observed(&world, &data);
     rush.rush = super::super::rush::State::new(WorkerRace::Terran).observe(0);
     assert_eq!(rush.opening_supply(&world), Some(true));
-    assert!(!rush.prepare_first_supply(&world, &data));
+    assert!(!rush.prepare_first_supply(&world, &data, false));
     world.food_used = 14;
     world.allies.insert(7, unit(7, 19, 0.25));
     assert!(!eligible(&world));

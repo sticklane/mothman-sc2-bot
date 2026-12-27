@@ -532,8 +532,21 @@ pub fn play(
                 ));
             }
             rush = rush_goal.then(|| rush::State::new(own));
-            stats.wall = mothman::local::building::home_hall(&world)
-                .and_then(|home| mothman::local::wall::plan(&map, home, own))
+            let defend_natural = own == WorkerRace::Protoss
+                && expand
+                && !rush_goal
+                && opponent == Some(mothman::transport::game::Sc2Race::Zerg);
+            let forward = if defend_natural {
+                mothman::local::building::opening_expansion(&mut game, &world, &data, own)?
+                    .and_then(|site| mothman::local::wall::plan_natural(&map, &world, &data, site))
+            } else {
+                None
+            };
+            stats.wall = forward
+                .or_else(|| {
+                    mothman::local::building::home_hall(&world)
+                        .and_then(|home| mothman::local::wall::plan(&map, home, own))
+                })
                 // An opening that sends its entire army cannot staff a
                 // permanent door. A mechanical gate can still operate.
                 .filter(|wall| !rush_goal || wall.gap.is_none());
@@ -873,7 +886,9 @@ pub fn play(
                 first_supply_at_expansion.is_some(),
             )?;
         }
-        if stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data) {
+        let preparing = stats.providers_ordered == 0
+            && frame.prepare_first_supply(&world, &data, approach.walking(&world));
+        if preparing {
             approach.reclaim(&world, &mut frame.supply);
         }
         let mut ledger = frame.ledger(&world);
@@ -935,14 +950,8 @@ pub fn play(
             .orbital_order
             .is_some_and(|t| world.tick.saturating_sub(t) <= 4);
         frame.gas_receipt = stats.last_gas_order;
-        let (position, prepared) = approach.prepare(
-            &mut game,
-            &world,
-            &data,
-            &frame,
-            &mut mining,
-            stats.providers_ordered == 0 && frame.prepare_first_supply(&world, &data),
-        )?;
+        let (position, prepared) =
+            approach.prepare(&mut game, &world, &data, &frame, &mut mining, preparing)?;
         frame.prepared_supply = prepared;
         let mut decision = macro_plan::Decision::default();
         let plan = frame.reserve(
@@ -1175,7 +1184,7 @@ pub fn play(
                     &world,
                     &data,
                     &map,
-                    world.wall.as_ref().and_then(|w| w.completed_gap(&world)),
+                    world.wall.as_ref().and_then(|w| w.framed_gap(&world)),
                     &mut external,
                 );
             }

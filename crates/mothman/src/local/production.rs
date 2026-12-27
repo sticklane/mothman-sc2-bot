@@ -127,6 +127,10 @@ impl FirstSupply {
         self.accepted.is_none() && world.food_used >= self.due_at
     }
 
+    pub fn due_after_worker(&self, world: &World) -> bool {
+        self.accepted.is_none() && world.food_used.checked_add(1) == Some(self.due_at)
+    }
+
     pub fn sheltered_target(
         &mut self,
         game: &mut LocalGame,

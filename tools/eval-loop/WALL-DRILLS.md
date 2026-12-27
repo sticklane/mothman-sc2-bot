@@ -76,6 +76,42 @@ unavailable reference index leaves a diagnostic error in this file.
 The gameplay results remain usable. The combat-only batch has no build
 order to compare.
 
+The timing table pools replay sides by played race and matchup. Expand
+the account table to separate standard and rush play. In the second
+hall table, expand the two opening labels before interpreting a pooled
+rate. Multiple early Barracks and a standard expansion can put the
+first Barracks on different elevations even against the same opening.
+
+## Exercise a wall during construction
+
+Freeze a Zerg host and compare two local guest binaries. This command
+uses the standard guest's gas, expansion, support tech and departure
+settings. Set `host`, `previous`, `candidate` to the three executable
+paths. Use a fresh output directory and rerun with Terran as the guest
+to test a Depot wall.
+
+```sh
+run=$(mktemp -d "$HOME/sc2-local-arena/eval-loop/runtime/checks/wall-XXXXXXXX")
+for side in previous candidate
+do
+  guest=$previous
+  if [ "$side" = candidate ]; then guest=$candidate; fi
+  python3 -B tools/eval-loop/native_duel.py "$host" --guest-binary "$guest" \
+    --host-race Zerg --guest-race Protoss --host-twelve-pool \
+    --guest-standard-opening --gas --expand --map TorchesAIE_v4.SC2Map \
+    --seed 5233450 --study-from 4 --loop-limit 5104 \
+    --replay "$run/$side.SC2Replay" > "$run/$side.json" || exit 1
+done
+```
+
+Verify the starting halls in the first study frames. A shared seed can
+give opposite spawns. Match the launch loop and number of Lings, then
+separate pairs that also match the Pool start and every first-wave birth.
+Record the first guard Move, Hold and shot, any path around the ends,
+and losses on **both** sides at the common cutoff. A unit occupying the
+door can still watch attackers bypass it. Keep the completed-wall movement
+drill separate from the opening under attack.
+
 ## Compare quiet openings
 
 Use the same frozen split as the roster comparison. Placement considers

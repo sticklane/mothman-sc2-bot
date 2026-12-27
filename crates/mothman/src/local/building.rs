@@ -1166,6 +1166,25 @@ pub fn home_hall(world: &World) -> Option<&Unit> {
     completed_halls(world).min_by_key(|u| (std::cmp::Reverse(local_power(world, u)), u.tag))
 }
 
+/// Reserve space in the layout using the same legal footprint and ground
+/// route as the first expansion. Planning does not commit a builder or funds.
+pub fn opening_expansion(
+    game: &mut LocalGame,
+    world: &World,
+    data: &UnitData,
+    race: WorkerRace,
+) -> Result<Option<(f32, f32)>, Box<dyn Error>> {
+    let (Some(home), Some(building)) = (
+        home_hall(world),
+        ProductionBuilding::observe_expansion(world, data, race),
+    ) else {
+        return Ok(None);
+    };
+    Ok(FirstBuilding::default()
+        .find_from(game, world, data, &building, home, true)?
+        .map(|site| (site.x, site.y)))
+}
+
 pub use crate::perception::town_hall;
 
 fn distance(point: (f32, f32), unit: &Unit) -> f32 {

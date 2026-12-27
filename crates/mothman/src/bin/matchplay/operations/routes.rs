@@ -1,5 +1,6 @@
 //! Do not let an idle unit stuck behind buildings consume every available order.
 use super::*;
+use mothman::world::Order;
 
 #[derive(Default)]
 pub(crate) struct Routes {
@@ -313,6 +314,7 @@ const MOVE: u32 = 16;
 const HOLD: u32 = 18;
 const HOLD_POSITION: u32 = 3793;
 const MOVE_MOVE: u32 = 3794;
+const ATTACK_ATTACK: u32 = 3674;
 const GUARD_DISTANCE: f32 = 6.;
 const HOLD_DISTANCE: f32 = 0.35;
 const PASSAGE_CLEARANCE: f32 = 1.25;
@@ -549,6 +551,7 @@ impl Routes {
                         x: inside.0,
                         y: inside.1,
                     },
+                    false,
                     orders,
                 );
             }
@@ -581,7 +584,8 @@ impl Routes {
         } else {
             (MOVE, Target::Point { x: gap.0, y: gap.1 })
         };
-        self.request_guard(guard, ability, target, orders);
+        let queued_move = !at_gap && queued_guard_move(world, data, guard, gap);
+        self.request_guard(guard, ability, target, queued_move, orders);
     }
 
     fn request_guard(
@@ -589,6 +593,7 @@ impl Routes {
         guard: &Unit,
         ability: u32,
         target: Target,
+        queued_move: bool,
         orders: &mut Vec<Candidate>,
     ) {
         if orders
@@ -598,7 +603,7 @@ impl Routes {
             return;
         }
         self.active_guard = Some(guard.tag);
-        if has_guard_order(guard, ability, target) {
+        if queued_move || has_guard_order(guard, ability, target) {
             claim_guard(orders, guard.tag);
         } else {
             guard_command(orders, guard.tag, ability, target);
@@ -691,6 +696,38 @@ fn direction_to(from: Point, to: Point) -> Option<Point> {
     (distance >= 2.).then(|| ((to.0 - from.0) / distance, (to.1 - from.1) / distance))
 }
 
+fn guard_move_matches(order: &Order, point: Point) -> bool {
+    matches!(order.ability, MOVE | MOVE_MOVE)
+        && order
+            .point
+            .is_some_and(|p| distance(p, point) <= HOLD_DISTANCE)
+}
+
+fn queued_guard_move(world: &World, data: &UnitData, guard: &Unit, gap: Point) -> bool {
+    // SC2 can report a local Attack ahead of the accepted Move. Keep that
+    // Move while the attack can fire in place. An attack-move or a chase
+    // can take the guard out of position and must still be interrupted.
+    let [attack, step] = guard.orders.as_slice() else {
+        return false;
+    };
+    if !matches!(attack.ability, ATTACK | ATTACK_ATTACK) || !guard_move_matches(step, gap) {
+        return false;
+    }
+    let Some(enemy) = world.enemies.get(&attack.target) else {
+        return false;
+    };
+    let Some(weapon) = data
+        .units
+        .get(&guard.kind)
+        .filter(|kind| kind.ground_range > 0.)
+    else {
+        return false;
+    };
+    live_ground(world, enemy)
+        && enemy_visible(world, enemy)
+        && distance(xy(guard), xy(enemy)) <= weapon.ground_range + guard.radius + enemy.radius
+}
+
 fn has_guard_order(unit: &Unit, ability: u32, target: Target) -> bool {
     if ability == HOLD {
         // Under contact SC2 can report Attack first and our accepted Hold
@@ -709,12 +746,10 @@ fn has_guard_order(unit: &Unit, ability: u32, target: Target) -> bool {
                 .any(|o| matches!(o.ability, HOLD | HOLD_POSITION));
     }
     match (ability, target) {
-        (MOVE, Target::Point { x, y }) => unit.orders.first().is_some_and(|order| {
-            matches!(order.ability, MOVE | MOVE_MOVE)
-                && order
-                    .point
-                    .is_some_and(|p| distance(p, (x, y)) <= HOLD_DISTANCE)
-        }),
+        (MOVE, Target::Point { x, y }) => unit
+            .orders
+            .first()
+            .is_some_and(|order| guard_move_matches(order, (x, y))),
         _ => false,
     }
 }
@@ -1404,6 +1439,112 @@ mod tests {
             &mut orders,
         );
         assert_eq!(routes.guard_tag(), None);
+    }
+
+    #[test]
+    fn guard_keeps_a_queued_move_while_fighting_in_place() {
+        let mut world = World::default();
+        let mut routes = Routes::default();
+        let gap = (12.5, 10.5);
+        let home = (12.5, 5.);
+        let mut guard = ground_unit(1, ZEALOT, 12.5, 10.);
+        guard.orders = vec![
+            Order {
+                ability: ATTACK,
+                target: 2,
+                ..Default::default()
+            },
+            Order {
+                ability: MOVE_MOVE,
+                point: Some((12.5, 10.45)),
+                ..Default::default()
+            },
+        ];
+        world.allies.insert(1, guard);
+        world.enemies.insert(2, ground_unit(2, 105, 12.5, 11.));
+        let mut data = UnitData::default();
+        data.units.insert(
+            ZEALOT,
+            mothman::world::UnitType {
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+
+        let mut orders = vec![order()];
+        routes.guard_at(&world, &data, Some(gap), home, |_| true, &mut orders);
+        assert_eq!(routes.guard_tag(), Some(1));
+        assert!(orders.is_empty());
+
+        let mut escape = order();
+        escape.intent = Intent::Escape;
+        orders.push(escape);
+        routes.guard_at(&world, &data, Some(gap), home, |_| true, &mut orders);
+        assert_eq!(routes.guard_tag(), None);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].intent, Intent::Escape);
+
+        // The same queue is no longer safe if the active target retreats
+        // beyond reach. Reassert the move rather than let the guard chase.
+        world.enemies.get_mut(&2).unwrap().y = 13.;
+        orders.clear();
+        routes.guard_at(&world, &data, Some(gap), home, |_| true, &mut orders);
+        assert_eq!(routes.guard_tag(), Some(1));
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, MOVE);
+        assert_eq!(orders[0].target, Target::Point { x: gap.0, y: gap.1 });
+    }
+
+    #[test]
+    fn guard_only_accepts_an_immediate_queue_for_the_requested_point() {
+        let gap = (12.5, 10.5);
+        let mut world = World::default();
+        world.enemies.insert(2, ground_unit(2, 105, 12.5, 11.));
+        let mut data = UnitData::default();
+        data.units.insert(
+            ZEALOT,
+            mothman::world::UnitType {
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        let mut guard = ground_unit(1, ZEALOT, 12.5, 10.);
+        let attack = Order {
+            ability: ATTACK_ATTACK,
+            target: 2,
+            ..Default::default()
+        };
+        let step = Order {
+            ability: MOVE,
+            point: Some(gap),
+            ..Default::default()
+        };
+        let away = Order {
+            point: Some((12.5, 8.5)),
+            ..step.clone()
+        };
+        let march = Order {
+            ability: ATTACK,
+            point: Some(gap),
+            ..Default::default()
+        };
+
+        guard.orders = vec![attack.clone(), step.clone()];
+        assert!(queued_guard_move(&world, &data, &guard, gap));
+        for orders in [
+            vec![march, step.clone()],
+            vec![away.clone(), step.clone()],
+            vec![attack.clone(), away.clone()],
+            vec![attack.clone(), away.clone(), step.clone()],
+            vec![attack.clone(), step.clone(), away],
+        ] {
+            guard.orders = orders;
+            assert!(!queued_guard_move(&world, &data, &guard, gap));
+        }
+
+        guard.orders = vec![attack, step];
+        world.dead_units.push(2);
+        assert!(!queued_guard_move(&world, &data, &guard, gap));
     }
 
     #[test]

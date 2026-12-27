@@ -12,6 +12,14 @@ from pathlib import Path
 from native_match import RACES, RESULTS, publish_replay, replay_capture
 from native_opening import IMAGE, MAP, SC2, SC2_HOME, resolve_map, sha256
 
+STANDARD_GUEST = "MOTHMAN_NATIVE_DUEL_STANDARD_GUEST=1"
+STANDARD_GUEST_POLICY = {
+    "gas": True,
+    "expand": True,
+    "support_tech": True,
+    "wait_for_support": True,
+}
+
 RUN_DUEL = """
 set -eu
 scratch=$(mktemp -d)
@@ -81,6 +89,9 @@ unset MOTHMAN_REPLAY
 if [ -n "$archive_loop_limit" ]; then
     "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --OpponentId local-smoke --loop-limit "$archive_loop_limit" >"$scratch/guest.json" &
 else
+    if [ "${MOTHMAN_NATIVE_DUEL_STANDARD_GUEST:-}" = 1 ]; then
+        set -- --support-tech --wait-for-support "$@"
+    fi
     "$guest_bin" --GamePort 5002 --StartPort "$start_port" --LadderServer 127.0.0.1 --race "$guest_race" "$@" >"$scratch/guest.json" &
 fi
 guest=$!
@@ -458,8 +469,25 @@ def run_duel(
     shadow=None,
     host_rush_goal=False,
     host_support=False,
+    guest_standard_opening=False,
 ):
     options = {"gas": gas, "expand": expand, "cohesion": cohesion}
+    if type(guest_standard_opening) is not bool or (
+        guest_standard_opening
+        and (
+            guest_race not in ("Protoss", "Terran")
+            or guest_archive_entry is not None
+            or not gas
+            or not expand
+            or cohesion
+        )
+    ):
+        raise ValueError(
+            "standard opening requires a local Protoss or Terran guest with gas and expansion without cohesion"
+        )
+    guest_policy = (
+        STANDARD_GUEST_POLICY if guest_standard_opening else guest_archive_policy
+    )
     if type(escort_battery) is not bool or (escort_battery and not natural_battery):
         raise ValueError("escort battery requires natural battery")
     if type(pair_supply) is not bool or (pair_supply and not natural_battery):
@@ -541,7 +569,7 @@ def run_duel(
             host_twelve_pool
             and (
                 host_race != "Zerg"
-                or guest_race != "Protoss"
+                or guest_race not in ("Protoss", "Terran")
                 or not gas
                 or not expand
                 or cohesion
@@ -751,6 +779,7 @@ def run_duel(
         "-v",
         f"{map_path}:{SC2_HOME}/Maps/{map_path.name}:ro",
         *guest_mount,
+        *(["--env", STANDARD_GUEST] if guest_standard_opening else []),
         IMAGE,
         "-c",
         RUN_DUEL,
@@ -844,7 +873,7 @@ def run_duel(
             host_cohesion,
             study_from,
             guest_archive_caps,
-            guest_archive_policy,
+            guest_policy,
             host_twelve_pool,
             host_batch_waves,
             guard_expansion,
@@ -942,7 +971,16 @@ def main():
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--study-from", type=int)
     parser.add_argument("--host-cohesion", action="store_true")
-    parser.add_argument("--host-twelve-pool", action="store_true")
+    parser.add_argument(
+        "--host-twelve-pool",
+        action="store_true",
+        help="Use the native Zerg 12 Pool against a Protoss or Terran guest.",
+    )
+    parser.add_argument(
+        "--guest-standard-opening",
+        action="store_true",
+        help="Add support tech and coordinated departure for a local Protoss or Terran guest with --gas --expand.",
+    )
     parser.add_argument("--host-batch-waves", action="store_true")
     parser.add_argument("--guard-expansion", action="store_true")
     pair_experiment = parser.add_mutually_exclusive_group()

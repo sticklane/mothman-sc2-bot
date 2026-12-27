@@ -216,7 +216,7 @@ class NativeDuelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "join report"):
             check(policy)
 
-    def test_pool_only_changes_host_and_requires_explicit_zvp(self):
+    def test_pool_only_changes_host_and_requires_explicit_races(self):
         with TemporaryDirectory() as root:
             binary, map_path = self.files(root)
             host, guest = reports()
@@ -238,6 +238,7 @@ class NativeDuelTest(unittest.TestCase):
                 execute.return_value.stdout = lines(host, guest)
                 run_duel(binary, map_path, **options)
                 self.assertEqual(execute.call_args.args[0].count("--twelve-pool"), 1)
+                self.assertNotIn("--env", execute.call_args.args[0])
                 guest["twelve_pool"] = True
                 execute.return_value.stdout = lines(host, guest)
                 with self.assertRaises(ValueError):
@@ -252,6 +253,53 @@ class NativeDuelTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         run_duel(binary, map_path, **(options | bad))
                 self.assertEqual(execute.call_count, 2)
+
+    def test_pool_against_standard_opening_checks_the_local_guest_policy(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            host, guest = reports()
+            host.update(
+                requested="Zerg",
+                race="Zerg",
+                expand=True,
+                cohesion=False,
+                twelve_pool=True,
+            )
+            guest.update(
+                expand=True,
+                cohesion=False,
+                twelve_pool=False,
+                support_tech={},
+                wait_for_support=True,
+            )
+            options = {
+                "host_race": "Zerg",
+                "host_twelve_pool": True,
+                "guest_standard_opening": True,
+                "gas": True,
+                "expand": True,
+            }
+            with patch("native_duel.subprocess.run") as execute:
+                for race in ("Protoss", "Terran"):
+                    with self.subTest(race=race):
+                        guest.update(requested=race, race=race)
+                        execute.return_value.stdout = lines(host, guest)
+                        run_duel(binary, map_path, guest_race=race, **options)
+                        command = execute.call_args.args[0]
+                        self.assertEqual(command.count("--twelve-pool"), 1)
+                        self.assertEqual(
+                            command[command.index("--env") + 1],
+                            "MOTHMAN_NATIVE_DUEL_STANDARD_GUEST=1",
+                        )
+                        for missing in ("support_tech", "wait_for_support"):
+                            incomplete = {
+                                key: value
+                                for key, value in guest.items()
+                                if key != missing
+                            }
+                            execute.return_value.stdout = lines(host, incomplete)
+                            with self.assertRaisesRegex(ValueError, "join report"):
+                                run_duel(binary, map_path, guest_race=race, **options)
 
     def test_host_batch_waves_requires_twelve_pool_and_matching_host_report(self):
         with TemporaryDirectory() as root:
@@ -386,6 +434,18 @@ class NativeDuelTest(unittest.TestCase):
             host, guest = (line.split() for line in result.stdout.splitlines())
             self.assertIn("--guard-expansion", host)
             self.assertNotIn("--guard-expansion", guest)
+            (Path(root) / "joined").unlink()
+            command[-4] = "--twelve-pool"
+            standard_guest = run_options | {
+                "env": run_options["env"] | {"MOTHMAN_NATIVE_DUEL_STANDARD_GUEST": "1"},
+            }
+            result = subprocess.run(command, check=True, **standard_guest)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertEqual(host[-3:], ["--twelve-pool", "--gas", "--expand"])
+            self.assertEqual(
+                guest[-4:],
+                ["--support-tech", "--wait-for-support", "--gas", "--expand"],
+            )
             (Path(root) / "joined").unlink()
             command[-4:-2] = ["", "1024"]
             result = subprocess.run(command, check=True, **run_options)

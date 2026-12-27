@@ -35,10 +35,12 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <h2>Was the first production building closer to the second town hall?</h2>
 <p>We compare the first Barracks, Gateway or Pool to the main and the first new town hall completed on our half by six minutes. We use the foundation location even if the hall went up later or lifted. This can reveal forward placement. It cannot prove the building sealed a ramp. Each game gets equal weight and needs three distinct pro replays with both locations.</p>
 <div id="second-hall"></div>
+<details open><summary>Second town hall by our opening and the opponent’s opening</summary><div id="second-hall-openings"></div></details>
 <h2>First production in matching openings</h2>
 <p>Compare the first Depot completion to Barracks start, Pylon completion to Gateway start, or first expansion Hatchery start to Pool start. A negative interval means production started first. This section uses the account, matchup and other game filters above.</p>
 <p>Each comparison requires the same played matchup and construction order through the two starts. Both buildings must serve the same role and be similarly placed. We require at least three distinct professional replays per benchmark. If fewer than three peers share the known opponent opening, the wider comparison is reported separately. Differences average each side’s gap from its own peers, in game seconds. Positive means later.</p>
 <div id="timing"></div>
+<details><summary>Timing by account and played matchup</summary><div id="timing-accounts"></div></details>
 <details><summary>Review individual timing comparisons</summary><p>Both buildings finished by six minutes. Sites must agree on map half and whether the nearest town hall site is the main, fit within five tiles of each other in base-relative coordinates, and differ by at most five tiles in separation. We prefer the same map family. Simultaneous construction starts can leave the order ambiguous. This sequence tracks foundations.</p><div id="timing-games"></div></details>
 <h2>Door use during the game</h2>
 <label>Wall phase<select id="wall-phase"><option value="wall_opening">Through six minutes</option><option value="wall">Whole game</option></select></label>
@@ -85,39 +87,44 @@ function table(id,keys,values){
 function link(g,t){
  return '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(t/672)*30+'">'+escapeText(g.id)+'</a>';
 }
-function renderTiming(rows){
- const groups=new Map(), examples=[];
+function renderTiming(rows,labels){
+ const accounts=new Map(), examples=new Map();
  const mean=(rows, f)=>rows.reduce((sum,row)=>sum+f(row),0)/rows.length;
  for(const g of rows){
   const key=g.name+'|'+g.matchup;
-  if(!groups.has(key))groups.set(key,{name:g.name,match:g.matchup,sides:0,pairs:0,comparisons:[],reasons:{}});
-  const group=groups.get(key),t=g.timing;
-  group.sides++;
-  if(t)group.pairs++;
-  if(g.timing_status!=='matched'&&g.timing_status!=='matched_mixed'){
-   const reason=g.timing_status;
-   group.reasons[reason]=(group.reasons[reason]||0)+1;
-   continue;
+  if(!accounts.has(key))accounts.set(key,[]);
+  accounts.get(key).push(g);
+  if(g.timing_status==='matched'||g.timing_status==='matched_mixed'){
+   const t=g.timing,production=mean(t.peers,p=>p.production),interval=mean(t.peers,p=>p.interval);
+   examples.set(g,{g,t,production,interval,same:g.timing_status==='matched'});
   }
-  const production=mean(t.peers,p=>p.production),interval=mean(t.peers,p=>p.interval);
-  const comparison={g,t,production,interval,same:g.timing_status==='matched'};
-  group.comparisons.push(comparison);
-  examples.push(comparison);
  }
  const stat=(samples,f)=>num(mean(samples,f)/22.4);
- table('timing',['Account','Played race','Matchup','Completed pairs / sides','Same opening / wider / sides','Distinct pro replays','Start Δ (s), same / wider','Interval Δ (s), same / wider','Unmatched sides'],
-  [...groups.values()].sort((a,b)=>a.name.localeCompare(b.name)||a.match.localeCompare(b.match)).map(({name,match,sides,pairs,comparisons,reasons})=>{
-   const same=comparisons.filter(c=>c.same), wider=comparisons.filter(c=>!c.same);
-   return [
-    escapeText(name),races[match[0]],escapeText(match),pairs+'/'+sides,same.length+'/'+wider.length+'/'+sides,
-    new Set(comparisons.flatMap(c=>c.t.peers.map(p=>p.sha))).size,
-    stat(same,c=>c.t.production-c.production)+' / '+stat(wider,c=>c.t.production-c.production),
-    stat(same,c=>c.t.interval-c.interval)+' / '+stat(wider,c=>c.t.interval-c.interval),
-    Object.entries(timingReasons).filter(([k])=>reasons[k]).map(([k,label])=>label+' ('+reasons[k]+')').join('<br>')||'-',
-   ];
+ const columns=['Completed pairs / sides','Same opening / wider / sides','Distinct pro replays','Start Δ (s), same / wider','Interval Δ (s), same / wider','Unmatched sides'];
+ function stats(group){
+  const comparisons=group.map(g=>examples.get(g)).filter(Boolean);
+  const same=comparisons.filter(c=>c.same), wider=comparisons.filter(c=>!c.same);
+  const reasons=Object.entries(timingReasons).map(([key,label])=>{
+   const count=group.filter(g=>g.timing_status===key).length;
+   return count?label+' ('+count+')':'';
+  }).filter(Boolean);
+  return [
+   group.filter(g=>g.timing).length+'/'+group.length,same.length+'/'+wider.length+'/'+group.length,
+   new Set(comparisons.flatMap(c=>c.t.peers.map(p=>p.sha))).size,
+   stat(same,c=>c.t.production-c.production)+' / '+stat(wider,c=>c.t.production-c.production),
+   stat(same,c=>c.t.interval-c.interval)+' / '+stat(wider,c=>c.t.interval-c.interval),
+   reasons.join('<br>')||'-',
+  ];
+ }
+ table('timing',['Race or matchup',...columns],labels.map(label=>
+  [label,...stats(rows.filter(g=>g.matchup.startsWith(label)))]));
+ table('timing-accounts',['Account','Played race','Matchup',...columns],
+  [...accounts.keys()].sort().map(key=>{
+   const group=accounts.get(key),{name,matchup}=group[0];
+   return [escapeText(name),races[matchup[0]],escapeText(matchup),...stats(group)];
   }));
  table('timing-games',['Game','Account','Matchup','Construction starts','Same opponent opening / peers','Production start (s)','Interval (s)'],
-  examples.sort((a,b)=>(b.t.production-b.production)-(a.t.production-a.production)).slice(0,120).map(({g,t,production,interval})=>[
+  [...examples.values()].sort((a,b)=>(b.t.production-b.production)-(a.t.production-a.production)).slice(0,120).map(({g,t,production,interval})=>[
    link(g,t.production),escapeText(g.name),escapeText(g.matchup),t.prefix.map(escapeText).join(' → '),t.same_opponent_peers+'/'+t.peers.length,
    pair(t.production/22.4,production/22.4),pair(t.interval/22.4,interval/22.4),
   ]));
@@ -136,7 +143,7 @@ function wallRows(label,group){
    compare('same_openings'),compare('wider'),group.filter(g=>status(g)==='sparse').length];
  });
 }
-function hallRow(label,rows){
+function hallRow(labels,rows){
  const observed=rows.map(g=>g.second_hall).filter(Boolean);
  const matched=observed.filter(h=>h.peers.length>=3);
  const percent=group=>{
@@ -144,10 +151,24 @@ function hallRow(label,rows){
   const ours=group.filter(h=>h.nearer).length;
   const theirs=group.reduce((s,h)=>s+h.peers.filter(p=>p.nearer).length/h.peers.length,0);
   const refs=new Set(group.flatMap(h=>h.peers.map(p=>p.key[0])));
-  return pair(100*ours/group.length,100*theirs/group.length)+' ('+group.length+' sides, '+refs.size+' pro games)';
+  return pair(100*ours/group.length,100*theirs/group.length)+' ('+group.length+
+   (group.length===1?' side, ':' sides, ')+refs.size+' pro games)';
  };
  const same=matched.map(h=>({...h,peers:h.peers.filter(p=>p.same)})).filter(h=>h.peers.length>=3);
- return [label,observed.length+'/'+rows.length,percent(matched),percent(same),observed.length-matched.length];
+ return [...labels,observed.length+'/'+rows.length,percent(matched),percent(same),observed.length-matched.length];
+}
+function renderHallOpenings(rows,columns){
+ const groups=new Map();
+ for(const g of rows){
+  const labels=[g.matchup,g.opening||'Unknown',g.against||'Unknown'];
+  const key=JSON.stringify(labels);
+  if(!groups.has(key))groups.set(key,{labels,sides:[]});
+  groups.get(key).sides.push(g);
+ }
+ const grouped=[...groups.values()].sort((a,b)=>a.labels[0].localeCompare(b.labels[0])||
+  a.labels[1].localeCompare(b.labels[1])||a.labels[2].localeCompare(b.labels[2]));
+ table('second-hall-openings',['Matchup','Our opening','Opponent opening',...columns],
+  grouped.map(({labels,sides})=>hallRow(labels.map(escapeText),sides)));
 }
 function render(){
  const val=id=>$(id).value,acct=val('account'),kind=val('building'),phase=val('phase');
@@ -165,12 +186,14 @@ function render(){
  const avg=i=>sc.reduce((s,[,b])=>s+b[i],0)/sc.length;
  p.push([label,sc.length+'/'+all.length,pair(avg(3),avg(7)),pair(avg(4),avg(8)),pair(avg(5),avg(9)),pair(100*avg(6),100*avg(10)),num(100*sc.reduce((s,[,b])=>s+b[11],0)/sc.reduce((s,[,b])=>s+b[13],0))]);
  const group=rows.filter(g=>g.matchup.startsWith(label));
- h.push(hallRow(label,group));
+ h.push(hallRow([label],group));
  d.push(...wallRows(label,group.map(g=>g[val('wall-phase')])));
  }
- table('placement',['Race','Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'],p);
- table('second-hall',['Race or matchup','Both sites / games','Closer to second hall %, us / pro','Both opening labels match %, us / pro','Sparse sides'],h);
- renderTiming(rows);
+ table('placement',['Race or matchup','Graded / starts','Distance','Forward','Contacts','Chain %','Both labels %'],p);
+ const hallColumns=['Both sites / games','Closer %, all peers (us / pro)','Closer %, both openings match (us / pro)','Sparse sides'];
+ table('second-hall',['Race or matchup',...hallColumns],h);
+ renderHallOpenings(rows,hallColumns);
+ renderTiming(rows,p.map(row=>row[0]));
  table('doors',['Race or matchup','Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'],d);
  table('table',['Game','Account','Matchup','Opening','Faced','Building','Seconds','Distance','Forward','Same opening labels','Same map'],sites.filter(([,b])=>b[7]!=null).sort(([,a],[,b])=>Math.abs(b[3]-b[7])-Math.abs(a[3]-a[7])).slice(0,120).map(([g,b])=>[
  '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(b[2]/672)*30+'">'+escapeText(g.id)+'</a>',escapeText(g.name),escapeText(g.matchup),escapeText(g.opening),escapeText(g.against),escapeText(b[0])+' #'+b[1],num(b[2]/22.4),pair(b[3],b[7]),pair(b[4],b[8]),b[11]+'/'+b[13],b[12]+'/'+b[13]]));
