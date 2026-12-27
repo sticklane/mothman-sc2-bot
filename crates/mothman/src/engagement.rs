@@ -113,9 +113,9 @@ pub fn reload_step(reloading: bool, exposed: bool, busy: bool, hazard: bool) -> 
 }
 
 /// The operation must already be a raid where leaving is an option.
-/// Casualties are confirmed deaths since that local encounter began.
-pub fn end_raid(lost: bool, killed: bool, defended: bool, finish: bool) -> bool {
-    lost && !killed && defended && !finish
+/// Risk can be a confirmed loss or fresh damage during a losing breach.
+pub fn end_raid(at_risk: bool, killed: bool, defended: bool, finish: bool) -> bool {
+    at_risk && !killed && defended && !finish
 }
 
 /// Per unit, for the lifetime of a single withdraw-and-release operation.

@@ -63,6 +63,38 @@ fn building_attack(unit: &Unit, buildings: &[u64], orders: &retreat::Retreat) ->
             && orders.may_redirect(unit)))
 }
 
+// A garrison can fire without revealing its weapons. When everyone is
+// attacking buildings, compare the fraction of health and shields left
+// in the pack with the weakest of its targets.
+fn losing_breach(world: &World, pack: &[&Unit]) -> bool {
+    let mut life = 0.;
+    let mut capacity = 0.;
+    let mut remaining = 1_f32;
+    for u in pack {
+        let Some(site) = u.orders.first().and_then(|o| world.enemies.get(&o.target)) else {
+            return false;
+        };
+        if site.progress < 1. || site.health_max <= 0. || u.health_max <= 0. {
+            return false;
+        }
+        life += u.health + u.shield;
+        capacity += u.health_max + u.shield_max;
+        remaining =
+            remaining.min((site.health + site.shield) / (site.health_max + site.shield_max));
+    }
+    life < capacity * remaining
+}
+
+fn taking_losses(unit: &Unit, before: &World) -> bool {
+    let life = unit.health + unit.shield;
+    life > 0.
+        && life * 2. <= unit.health_max + unit.shield_max
+        && before
+            .allies
+            .get(&unit.tag)
+            .is_some_and(|old| old.kind == unit.kind && old.health + old.shield > life)
+}
+
 fn stalled(
     world: &World,
     before: &World,
@@ -70,12 +102,24 @@ fn stalled(
     army: &[u64],
     site: Point,
     orders: &retreat::Retreat,
+    casualty: bool,
 ) -> Vec<u64> {
     let nearby = |u: &Unit| distance(xy(u), site) <= ASSEMBLY_RADIUS;
     let pack: Vec<_> = army
         .iter()
         .filter_map(|t| world.allies.get(t))
-        .filter(|u| nearby(u) && !u.flying && u.health > 0.)
+        .filter(|u| !u.flying && u.health > 0.)
+        // Before a casualty, include approaching members of this attack.
+        // Otherwise a late arrival can walk into the abandoned fight alone.
+        .filter(|u| {
+            nearby(u)
+                || (!casualty
+                    && orders.owns_route(u)
+                    && distance(xy(u), site) <= HOME_RADIUS
+                    && u.orders[0]
+                        .point
+                        .is_some_and(|p| distance(p, site) <= ASSEMBLY_RADIUS))
+        })
         .collect();
     if pack.is_empty() || !pack.iter().all(|u| melee(u, data)) {
         return Vec::new();
@@ -113,13 +157,17 @@ fn stalled(
     let armed = (kind.race != Sc2Race::Protoss as i32 || gun.powered)
         && pack.iter().any(|u| in_reach(gun, kind, u));
     let finish = !wall && armed && can_break_ground_defense(&pack, gun, data) != Some(false);
-    if !end_raid(true, traded, wall || armed, finish) {
-        return Vec::new();
-    }
-    pack.into_iter()
+    let tags: Vec<_> = pack
+        .iter()
         .filter(|u| building_attack(u, &buildings, orders))
         .map(|u| u.tag)
-        .collect()
+        .collect();
+    let at_risk = casualty || (tags.len() == pack.len() && losing_breach(world, &pack));
+    if end_raid(at_risk, traded, wall || armed, finish) {
+        tags
+    } else {
+        Vec::new()
+    }
 }
 
 // A walkable cell can be sealed behind mineral fields or a wall.
@@ -252,22 +300,30 @@ impl Operations {
         diversion
             .patrolling
             .extend(diversion.withdrawing.iter().map(|(&t, &r)| (t, r)));
-        for dead in world
+        let wounded = army
+            .tags
+            .iter()
+            .filter_map(|t| world.allies.get(t))
+            .filter(|u| taking_losses(u, before));
+        for (unit, lost) in world
             .dead_units
             .iter()
             .filter_map(|t| before.allies.get(t))
-            .filter(|u| melee(u, data))
+            .map(|u| (u, true))
+            .chain(wounded.map(|u| (u, false)))
+            .filter(|(u, _)| melee(u, data))
         {
-            let wall = xy(dead);
+            let wall = xy(unit);
             if !home(world).is_some_and(|base| distance(wall, base) > 2. * HOME_RADIUS) {
                 continue;
             }
-            let mut tags = stalled(world, before, data, &army.tags, wall, &self.retreat);
+            let mut tags = stalled(world, before, data, &army.tags, wall, &self.retreat, lost);
+            let planned = tags.len();
             tags.retain(|t| {
                 !diversion.withdrawing.contains_key(t)
                     && !external.iter().any(|p| p.tags.contains(t))
             });
-            if tags.is_empty() {
+            if tags.is_empty() || (!lost && tags.len() != planned) {
                 continue;
             }
             let paths = path_lengths(tags[0], &diversion.lines)?;
@@ -368,11 +424,79 @@ mod tests {
     }
 
     #[test]
+    fn only_new_damage_to_a_vulnerable_raider_starts_a_review() {
+        let (mut w, _) = fight();
+        let before = w.clone();
+        let hit = w.allies.get_mut(&1).unwrap();
+        hit.shield_max = 20.;
+        hit.health = 26.;
+        hit.shield = 5.;
+        assert!(!taking_losses(hit, &before));
+        hit.shield = 4.;
+        assert!(taking_losses(hit, &before));
+        assert!(!taking_losses(hit, &World::default()));
+        assert!(!taking_losses(&w.allies[&1], &w));
+    }
+
+    #[test]
+    fn a_pack_can_leave_before_a_death_only_when_the_breach_is_behind() {
+        let (mut w, data) = fight();
+        let before = w.clone();
+        let history = retreat::Retreat::default();
+        let mut second = w.allies[&1].clone();
+        second.tag = 2;
+        w.allies.insert(2, second);
+        w.allies.get_mut(&1).unwrap().health = 20.;
+        let review = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history, false);
+        // The pair has three quarters of its original life. Keep fighting
+        // on a tie or if the target has lost a larger share.
+        w.enemies.get_mut(&3).unwrap().health = 30.;
+        assert!(review(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().health = 31.;
+        assert_eq!(review(&w), [1, 2]);
+        w.enemies.get_mut(&3).unwrap().progress = 0.6;
+        assert!(review(&w).is_empty());
+        w.enemies.get_mut(&3).unwrap().progress = 1.;
+        w.allies.get_mut(&2).unwrap().orders[0].target = 4;
+        w.enemies.get_mut(&4).unwrap().health = 25.;
+        assert!(review(&w).is_empty());
+    }
+
+    #[test]
+    fn do_not_split_a_fight_or_abandon_an_approaching_ally() {
+        let (mut w, data) = fight();
+        let before = w.clone();
+        w.allies.get_mut(&1).unwrap().health = 16.;
+        let mut history = retreat::Retreat::default();
+        history.record(2, true);
+        let review = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history, false);
+        let mut ally = unit(2, 105, 52.);
+        ally.orders.push(Order {
+            ability: ATTACK,
+            target: 5,
+            ..Default::default()
+        });
+        w.allies.insert(2, ally);
+        w.enemies.insert(5, unit(5, 48, 56.));
+        assert!(review(&w).is_empty());
+        let ally = w.allies.get_mut(&2).unwrap();
+        ally.x = WALL.0 + ASSEMBLY_RADIUS + 1.;
+        ally.orders[0] = Order {
+            ability: ATTACK,
+            point: Some(WALL),
+            ..Default::default()
+        };
+        assert!(review(&w).is_empty());
+        w.allies.get_mut(&2).unwrap().orders[0].point = Some(POST);
+        assert_eq!(review(&w), [1]);
+    }
+
+    #[test]
     fn preserve_an_open_fight_a_breach_or_local_support() {
         let (mut w, data) = fight();
         let before = w.clone();
         let history = retreat::Retreat::default();
-        let choices = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history);
+        let choices = |w: &World| stalled(w, &before, &data, &[1, 2], WALL, &history, true);
         assert_eq!(choices(&w), [1]);
         w.allies.insert(2, unit(2, 110, 47.));
         assert!(choices(&w).is_empty());
@@ -396,7 +520,7 @@ mod tests {
         w.dead_units.push(6);
         let mut history = retreat::Retreat::default();
         history.record(1, true);
-        assert!(stalled(&w, &before, &data, &[1], WALL, &history).is_empty());
+        assert!(stalled(&w, &before, &data, &[1], WALL, &history, true).is_empty());
         before.enemies.get_mut(&6).unwrap().x = 11.;
         let orders = &mut w.allies.get_mut(&1).unwrap().orders;
         orders.push(Order {
@@ -404,11 +528,11 @@ mod tests {
             point: Some(WALL),
             ..Default::default()
         });
-        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history), [1]);
+        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history, true), [1]);
         w.allies.get_mut(&1).unwrap().orders[1].ability = 16;
-        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history), [1]);
+        assert_eq!(stalled(&w, &before, &data, &[1], WALL, &history, true), [1]);
         history.record(1, false);
-        assert!(stalled(&w, &before, &data, &[1], WALL, &history).is_empty());
+        assert!(stalled(&w, &before, &data, &[1], WALL, &history, true).is_empty());
     }
 
     #[test]
@@ -435,7 +559,7 @@ mod tests {
         let before = w.clone();
         let history = retreat::Retreat::default();
         let choices =
-            |w: &World, data: &UnitData| stalled(w, &before, data, &[1, 2], WALL, &history);
+            |w: &World, data: &UnitData| stalled(w, &before, data, &[1, 2], WALL, &history, true);
         assert_eq!(choices(&w, &data), [1]);
         w.enemies.get_mut(&3).unwrap().health = 24.;
         assert!(choices(&w, &data).is_empty(), "within one enemy reload");

@@ -24,6 +24,24 @@ decisions. Historical Racket experiments are outside the active queue.
    distinguishes the ladder policy from the locally exercised named
    openings. Keep the latter local while they trail on defense.
 
+   **Dec 27, overnight deployment.** T, TR and Z are live on
+   `1059417a0d10`. Keep the other accounts as controls. See
+   `night-0309/window.md`. In [5238597](https://aiarena.net/matches/5238597/)
+   T lost 14 Marines between two waves of worker deaths. Reapers killed
+   62 SCVs. In [12 follow-up drills](RUST-ENTRY.md#defend-against-a-second-reaper-raid)
+   the attacked Command Center fell every time. Three deaths had no
+   enemy kill credit. The release comparison still shows 14 completed
+   bases lost before and 12 after. Next isolate when a fight becomes
+   unwinnable and whether the squad can regroup before the next wave.
+   Count bases, surviving defenders, workers and collection at both sites.
+
+   **Dec 27, defended entry.** Keep the group withdrawal in source.
+   On three Tanuki repeats and one shifted start the new bot kept five
+   Zealots against four for live PR. The full and light garrison controls
+   and the open fight produced unchanged outcomes. All 24 opening pairs
+   matched the preceding source. The XR late finish on Ley Lines remains
+   a separate regression. See `entry-0322/report.md`.
+
    **Dec 27, mobile defense.** Test the full package against the live
    roster. Against the preceding source on Pylon, dispatching available
    defenders saved 22 SCVs and four completed bases across four starts.

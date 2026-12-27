@@ -201,7 +201,7 @@ CONTRACTS = (
     (
         "engagement.rs",
         "end_raid",
-        "defended && not (finish || killed) && lost",
+        "defended && not (finish || killed) && at_risk",
     ),
     (
         "defense/intercept.rs",

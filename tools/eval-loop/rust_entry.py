@@ -18,6 +18,8 @@ PROFILES = {"Protoss": "Mothman-PR", "Zerg": "Mothman-ZR", "Terran": "Mothman-TR
 # Replay number and original town hall. SC2 can swap spawns despite a seed.
 CASES = {
     "entry-tanuki": (5232955, [37.5, 145.5]),
+    "entry-tanuki-full": (5232955, [37.5, 145.5]),
+    "entry-tanuki-light": (5232955, [37.5, 145.5]),
     "entry-lorem": (5234294, [155.5, 133.5]),
     "entry-zuli-spine": (5234140, [72.5, 171.5]),
     "entry-zuli-mobile": (5234140, [72.5, 171.5]),

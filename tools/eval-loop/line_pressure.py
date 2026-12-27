@@ -8,6 +8,7 @@ from math import dist
 
 from evacuation_drill import HOME, MAP, NORTH, SEED, SOUTH, WEST, line
 from front_drill import checked_front, run_cases
+from replay_losses import completed_hall_losses
 
 # Pylon 5239779 had repeated Banshee attacks on SCVs. Magannatha 5239775
 # had mixed Zergling and Roach attacks on successive lines. These are
@@ -29,6 +30,18 @@ MOBILE = {
     "mobile-both": ("north", "south"),
     "mobile-both-24": ("north", "south"),
 }
+# Pylon 5238597. The second raid can return to the original line or
+# follow evacuating workers. The first squad stays under bot control.
+RETURN_TICK = 720
+MARINE_POSTS = {"north": (60, 52), "south": (60, 34)}
+REAPER_RAIDS = {
+    f"{prefix}-{variant}": (site, post)
+    for prefix, site, other in (
+        ("reaper", "north", "south"),
+        ("cross", "south", "north"),
+    )
+    for variant, post in (("alone", None), ("near", site), ("away", other))
+}
 CASES = {
     "air": AIR,
     "far": [(55, 4, 66, 66)],
@@ -44,6 +57,7 @@ CASES = {
     "held": PACK,
     "two": AIR + [(105, 12, 75, 29), (110, 5, 73, 30)],
     "both": [front[0] for front in AIR_FRONTS.values()],
+    **{key: [(49, 2, 47, 54)] for key in REAPER_RAIDS},
     **{key: [AIR_FRONTS[site][0] for site in sites] for key, sites in MOBILE.items()},
 }
 
@@ -80,6 +94,18 @@ def scenario(key):
             add(RESERVE_TICK, True, kind, count * reserve_scale(key), x, y)
     for wave in CASES[key]:
         add(RAID_TICK, False, *wave)
+    if key in REAPER_RAIDS:
+        site, post = REAPER_RAIDS[key]
+        add(RESERVE_TICK, True, 48, 6, *MARINE_POSTS["north"])
+        if post:
+            add(RETURN_TICK - 12, True, 48, 6, *MARINE_POSTS[post])
+        if site == "north":
+            add(RETURN_TICK, False, 49, 8, 47, 54)
+            add(RETURN_TICK, False, 53, 2, 48, 57)
+        else:
+            add(RETURN_TICK, False, 49, 8, 75, 29)
+            add(RETURN_TICK, False, 53, 2, 73, 30)
+        front.sort(key=lambda row: row["tick"])
     spec = {
         "home": HOME,
         "natural": [57, 53],
@@ -92,6 +118,8 @@ def scenario(key):
         spec["natural"] = AIR_FRONTS[sites[0]][1]
         if len(sites) > 1:
             spec["advance_points"] = [AIR_FRONTS[site][1] for site in sites[1:]]
+    if key in REAPER_RAIDS and REAPER_RAIDS[key][0] == "south":
+        spec["advance_points"] = [[64, 33]]
     return spec
 
 
@@ -227,6 +255,46 @@ def response_at_hall(samples, center, actors, raiders):
     }
 
 
+def return_raid(samples, key, deaths):
+    site, post = REAPER_RAIDS[key]
+    center = NORTH if site == "north" else SOUTH
+    start = RETURN_TICK // 4
+
+    def marines(tick, position):
+        before = {u[0] for u in samples[tick // 4]["units"]}
+        group = {
+            u[0]
+            for u in samples[tick // 4 + 1]["units"]
+            if not u[1]
+            and u[2] == 48
+            and u[0] not in before
+            and dist(u[3:5], MARINE_POSTS[position]) <= 4
+        }
+        if len(group) != 6:
+            raise ValueError("missing or displaced Marine squad")
+        return group
+
+    first = marines(RESERVE_TICK, "north")
+    reserve = marines(RETURN_TICK - 12, post) if post else set()
+    survivors = {u[0] for u in samples[start]["units"] if not u[1] and u[5] > 0}
+    threats = {
+        u[0]
+        for sample in samples[start:]
+        for u in sample["units"]
+        if u[1] and u[2] in (49, 53)
+    }
+    # Debug spawns follow the observation at RETURN_TICK. Include deaths
+    # on that frame in the first engagement.
+    return {
+        "site": site,
+        "first_squad_remaining": len(first & survivors),
+        "first_losses": Counter(kind for t, kind in deaths if t <= RETURN_TICK),
+        "later_losses": Counter(kind for t, kind in deaths if t > RETURN_TICK),
+        "first_squad": response_at_hall(samples[start:], center, first, threats),
+        "reserve": response_at_hall(samples[start:], center, reserve, threats),
+    }
+
+
 def review(path, limit, hashes):
     mobile = path.stem in MOBILE
     h, game, samples, evidence = checked_front(
@@ -244,6 +312,7 @@ def review(path, limit, hashes):
         "limit": limit,
         "north": line(samples, NORTH, worker=45, hall=18),
         "south": line(samples, SOUTH, worker=45, hall=18),
+        "completed_halls_lost": len(completed_hall_losses(game, h["player_id"])),
         "losses": Counter(k[2] for k in game["kills"] if k[1] == h["player_id"]),
         "kills": Counter(k[2] for k in game["kills"] if k[1] != h["player_id"]),
         "minerals": h["score"]["collected_minerals"],
@@ -257,6 +326,9 @@ def review(path, limit, hashes):
         result["mobile_response"] = mobile_response(
             samples, path.stem, evidence.get("advance_targets", [])
         )
+    if path.stem in REAPER_RAIDS:
+        deaths = [(k[0], k[2]) for k in game["kills"] if k[1] == h["player_id"]]
+        result["return_raid"] = return_raid(samples, path.stem, deaths)
     return result
 
 

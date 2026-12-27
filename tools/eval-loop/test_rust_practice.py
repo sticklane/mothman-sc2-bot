@@ -16,9 +16,11 @@ class PracticeTests(unittest.TestCase):
             name: {side: (None, side) for side in rust_practice.ARMS}
             for name in rust_entry.PROFILES.values()
         }
-        with patch.object(rust_practice, "freeze", return_value=archives), \
-             patch.object(rust_entry, "run", return_value=[]) as run, \
-             tempfile.TemporaryDirectory() as out:
+        with (
+            patch.object(rust_practice, "freeze", return_value=archives),
+            patch.object(rust_entry, "run", return_value=[]) as run,
+            tempfile.TemporaryDirectory() as out,
+        ):
             root = Path(out)
             rust_practice.practice(root, root, rust_practice.ENTRY_BATCH, {}, jobs=3)
             self.assertEqual(run.call_args.kwargs, {"jobs": 3})
@@ -30,9 +32,11 @@ class PracticeTests(unittest.TestCase):
             root = Path(out)
             path = root / "duplicates.json"
             path.write_text(json.dumps(catalog))
-            with patch.object(rust_entry, "CATALOG", path), \
-                 patch.object(rust_entry, "PROFILES", {}), \
-                 patch.object(rust_entry, "play_side") as play:
+            with (
+                patch.object(rust_entry, "CATALOG", path),
+                patch.object(rust_entry, "PROFILES", {}),
+                patch.object(rust_entry, "play_side") as play,
+            ):
                 with self.assertRaisesRegex(ValueError, "fixture set"):
                     rust_entry.run(root, root, {}, jobs=3)
                 play.assert_not_called()
@@ -102,6 +106,33 @@ class PracticeTests(unittest.TestCase):
             {"zergling": 3, "spine-crawler": 1, "creep-tumor-burrowed": 1},
         )
         self.assertNotEqual(thin["map"], close["map"])
+
+    def test_bunker_controls_isolate_the_hidden_garrison(self):
+        cases = {
+            c["id"]: c for c in json.loads(rust_entry.CATALOG.read_bytes())["scenarios"]
+        }
+        reference = cases["entry-tanuki"]
+        for suffix, count in (("full", 4), ("light", 2)):
+            name = f"entry-tanuki-{suffix}"
+            case = cases[name]
+            self.assertEqual(rust_entry.CASES[name], rust_entry.CASES[reference["id"]])
+            self.assertEqual(
+                case,
+                {
+                    **reference,
+                    "id": name,
+                    "description": case["description"],
+                    "p2_units": [["scv", 4, -5.0, -11.0]],
+                    "p2_loaded_transports": [
+                        dict(bunker, cargo=[["marine", count]])
+                        for bunker in reference["p2_loaded_transports"]
+                    ],
+                },
+            )
+            self.assertEqual(
+                rust_entry.forces(case, "p2"),
+                {"bunker": 2, "marine": 2 * count, "scv": 4},
+            )
 
     def test_loaded_defense_requires_both_garrisons_and_active_bot(self):
         case = json.loads(rust_entry.CATALOG.read_bytes())["scenarios"][0]

@@ -7,7 +7,7 @@ frozen packages. Each package plays the same scripted opponents.
 ## Run one pair of releases
 
 The [scheduled comparison](SITUATION-TRAINING.md#compare-rust-releases) runs
-all eight scenarios once per plan after the opening checks. To reproduce the
+all ten scenarios once per plan after the opening checks. To reproduce the
 tactical batch alone, run this from the repository root with a new output
 directory.
 
@@ -22,6 +22,15 @@ attackers, losses, attack orders and end reasons. Each run retains both
 replays, the four-loop observations and each side's setup. These trials
 compare the actual ladder launchers with synthetic opponents. The
 defenders did not replay the original players' orders.
+
+Compare the original Tanuki encounter with `entry-tanuki-full` to isolate
+the Marine outside the Bunkers. Compare full with `entry-tanuki-light` to
+change only the garrisons, from four to two Marines each. Their contents
+are hidden from the attacker. Check the first order away, who receives it,
+attacker survival and damage to the defense. The scripted SCVs can chase
+the attackers, so worker kills alone are a poor measure of raid success.
+Use fresh output directories for repeats. SC2 can vary movement even with
+the same starting units, seed and first order.
 
 ## Stress the command limits
 
@@ -158,6 +167,35 @@ does not confirm a deposit. Read collected minerals separately. Kill
 credit includes replacement SCVs. A low death count can mask lost
 bases or abandoned production, so compare the whole trial and repeat
 variable cases.
+
+### Defend against a second Reaper raid
+
+Use the same `line_pressure.py` commands with a cutoff of 2016 and this
+case list. Repeat under a fresh output directory to see how much the
+first engagement varies.
+
+```bash
+cases=(reaper-alone reaper-near reaper-away cross-alone cross-near cross-away)
+```
+
+In [5238597](https://aiarena.net/matches/5238597/) on Pylon, Mothman-T
+lost 14 Marines between waves of worker deaths. The later attacks
+spread to both mining lines. This drill tests how many defenders can
+respond to a second attack. It uses synthetic timing and terrain.
+
+Six Marines face two Reapers in the north. At loop 720 eight Reapers
+and two Hellions attack the north again in `reaper` or the south in
+`cross`. The original Marines stay under bot control. The `alone`
+condition adds no help. The other conditions add six Marines 12 loops
+before the second raid, near its target or at the opposite line.
+
+Read `return_raid` for survivors at the second spawn, each squad's
+response and enemy kill credit before and after that observation.
+Contact estimates firing from cooldown and proximity. Consult
+`completed_halls_lost` for all completed bases destroyed, including
+deaths without an enemy last hit. Check each line's `hall_survived`
+and original workers alongside minerals. The first line may have
+evacuated before the second wave arrives.
 
 ### Compare simultaneous air attacks
 

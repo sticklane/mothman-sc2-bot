@@ -56,20 +56,21 @@ def parse_losses(path):
     return game
 
 
+def completed_hall_losses(game, side):
+    """Count destroyed bases even when the final damage has no enemy credit."""
+    return [
+        {"tick": lost, "ours": True, "phase": "main" if born == 0 else "expansion"}
+        for born, owner, name, _, _, done, lost, *_ in game["buildings"]
+        if owner == side and name in HALLS and done is not None and lost is not None
+    ]
+
+
 def report(game, side, start=0, end=None):
     """Keep both ends of the playable interval. Ignore drill setup and cleanup."""
     stop = game["end"] if end is None else end
     if not 0 <= start <= stop <= game["end"]:
         raise ValueError(f"Invalid replay interval {start}..{stop} of {game['end']}")
-    halls = [
-        {"tick": lost, "ours": True, "phase": "main" if born == 0 else "expansion"}
-        for born, owner, name, _, _, done, lost, *_ in game["buildings"]
-        if owner == side
-        and name in HALLS
-        and done is not None
-        and lost is not None
-        and start <= lost <= stop
-    ]
+    halls = [h for h in completed_hall_losses(game, side) if start <= h["tick"] <= stop]
     deaths = (
         (tick / FPS, owner == side, name, attacker)
         for tick, owner, name, _, _, attacker, *_ in game["kills"]

@@ -3,7 +3,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from evacuation_drill import NORTH, SOUTH, line, scenario
-from line_pressure import MOBILE, mobile_response, raid_groups, response_at_hall, review
+from line_pressure import (
+    MOBILE,
+    mobile_response,
+    raid_groups,
+    response_at_hall,
+    return_raid,
+    review,
+)
 from line_pressure import scenario as pressure
 
 
@@ -20,6 +27,38 @@ class EvacuationTests(unittest.TestCase):
             [(300, 55), (300, 105), (300, 110)],
         )
         self.assertLess(attackers[1]["dy"], attackers[0]["dy"])
+
+    def test_return_raid_varies_only_the_second_squad_and_approach(self):
+        for prefix in ("reaper", "cross"):
+            alone, near, away = [
+                pressure(f"{prefix}-{where}") for where in ("alone", "near", "away")
+            ]
+            front = alone["front"]
+            self.assertEqual(
+                [(w["tick"], w["kind"], w["count"]) for w in front if not w["ally"]],
+                [(300, 49, 2), (720, 49, 8), (720, 53, 2)],
+            )
+            for case in (near, away):
+                squad = case["front"].pop(-3)
+                self.assertEqual(case, alone)
+                self.assertTrue(squad["ally"])
+                self.assertEqual(
+                    (squad["tick"], squad["kind"], squad["count"]), (708, 48, 6)
+                )
+            self.assertEqual("advance_points" in alone, prefix == "cross")
+
+    def test_return_raid_splits_losses_after_the_spawn_observation(self):
+        samples = [{"units": [], "commands": [], "tick": t} for t in range(0, 725, 4)]
+        squad = [[t, False, 48, 60, 52, 45, 0] for t in range(1, 7)]
+        samples[73]["units"] = squad
+        samples[180]["units"] = squad[:-1]
+        deaths = [(720, "Marine"), (721, "SCV")]
+        result = return_raid(samples, "reaper-alone", deaths)
+        self.assertEqual(result["first_squad_remaining"], 5)
+        self.assertEqual(result["first_losses"], {"Marine": 1})
+        self.assertEqual(result["later_losses"], {"SCV": 1})
+        with self.assertRaisesRegex(ValueError, "missing or displaced"):
+            return_raid(samples, "cross-away", deaths)
 
     def test_mobile_reserve_matches_single_and_simultaneous_raids(self):
         north, south, both, large = (pressure(case) for case in MOBILE)
@@ -77,15 +116,25 @@ class EvacuationTests(unittest.TestCase):
             "result": "Victory",
             "end_tick": 1672,
         }
+        game = {
+            "kills": [],
+            "buildings": [
+                (0, 1, "CommandCenter", 1, 2, 0, 1200),
+                (12, 1, "CommandCenter", 3, 4, None, 1200),
+                (12, 2, "CommandCenter", 3, 4, 16, 1200),
+            ],
+        }
         with (
             patch(
                 "line_pressure.checked_front",
-                return_value=(host, {"kills": []}, [], {}),
+                return_value=(host, game, [], {}),
             ) as checked,
             patch("line_pressure.line"),
             patch("line_pressure.mobile_response"),
         ):
             row = review(Path("mobile-both-24.json"), 2016, {})
+            self.assertEqual(row["completed_halls_lost"], 1)
+            self.assertFalse(row["losses"])
             self.assertTrue(checked.call_args.kwargs["allow_terminal"])
             self.assertEqual(
                 (row["result"], row["end_tick"], row["limit"]), ("Victory", 1672, 2016)
