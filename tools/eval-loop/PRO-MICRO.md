@@ -300,3 +300,48 @@ local trade and net score change for each shooter and ordered target-type
 pair. Average repeats within a source replay before comparing origins.
 Missing evidence preserves the existing choice. Inspect `switch_results`
 and the paired games for sample size and transfer before promotion.
+
+## Learn when to move workers between bases
+
+Use two trusted native packages that differ only in the worker decision.
+Keep the same frozen pro-trained opponent. Set `worker_trial` to the staged
+arena with the proposed earlier mineral walk. The example uses the
+training catalog and shell functions above.
+
+```bash
+run_micro_cases "$baseline" "$work/practice.json" "$work/miners" "${live[@]}"
+run_micro_cases "$worker_trial" "$work/practice.json" "$work/move" \
+  "${live[@]}" --start-from "$work/miners"
+python3 -B "$scripts/worker_feedback.py" "$work/pro/splits.json" "$work/walks.json" \
+  --contrast "$work/miners" "$work/move" "$baseline" "$worker_trial"
+python3 -B "$scripts/micro_sparring.py" "$battles" "$work/pro/splits.json" \
+  "$work/next-miners.json" --round "$work/practice.json" "$work/walks.json" \
+  --per-matchup 1
+```
+
+Repeat `--contrast` for additional runs of this policy pair. Use the union
+of the played training cases with `--round`. The next drill prioritizes
+similar units at the starting base where the two policies differed most
+in team score. Both fights still run.
+
+Each package must reproduce its own command stream. On both recordings
+the first change must add the same immediate gather order at the same
+loop offset, for workers matched by release position, targeting the same
+patch. The trial must show SC2 accepting it and every worker taking that
+order at the next sample. Starting formations and mining jobs must match.
+Unit facing may still vary. The report records exact setup equality
+separately. A match supports a practice preference, with no guarantee of
+causation.
+
+Count deaths at the worker's original base even after a transfer. Require
+replay deaths to agree with the starting groups and delivered loads to
+reconcile with total minerals. Prefer an order only if the group loses
+fewer workers, total worker deaths do not increase and team score improves.
+Team score adds minerals gathered to estimated net replacement value
+including buildings. Average repeats within each replay before voting.
+A tie or no usable votes keeps the original policy.
+
+This binary choice guides practice. It does not update the combat heads
+or enable the candidate on the ladder. Check both halls on held-out games
+and compare the command streams in both directions. Report games where
+neither policy changes an order separately. Never fit on those exams.

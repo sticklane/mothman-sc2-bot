@@ -20,12 +20,22 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Which worker losses follow a confirmed shot?** The training
-pipeline now distinguishes requested targets from those actually engaged
-at discharge. Use the local worker hits and cooldown history alongside
-the full defense result. Keep unreconciled transfers out of training.
+**Dec 27. Can a local mineral walk preserve enough workers to defend
+the hall?** Use the guards' survival and remaining melee attackers to
+check when miners can help finish the raid. Compare against the original
+policy. Measure returning miners, kills, guard and worker deaths, both
+town halls and team score. Separate unchanged command streams.
 
 ## Earlier decisions
+
+**Dec 27. Reject the earlier whole-line transfer.** The guards had fired
+before miners came under attack. In nine held-out pairs where replaying
+each recording with the other build changed orders, Probe deaths fell
+from 91 to 57. Nexus losses rose from one to six and Zergling kills
+fell from 142 to 115. Team score fell by 1,245. In three TvZ wipes all
+commands reproduced with both builds. The natural lost its guards and
+seven surviving Zerglings continued to the main. See `line-1705/report.md`
+and the [worker training procedure](PRO-MICRO.md#learn-when-to-move-workers-between-bases).
 
 **Dec 27. Keep the current target controller.** In the first
 [training runs](PRO-MICRO.md#learning-which-enemy-to-shoot), the

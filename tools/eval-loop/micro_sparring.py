@@ -49,7 +49,7 @@ def composition(armies, site=None):
 
 
 def priorities(rounds, splits):
-    """Revisit the largest average shortfall in each matchup on new replay origins."""
+    """Revisit costly decisions in each matchup on new replay origins."""
     previous = {}
     gaps = defaultdict(list)
     for cases, report in rounds:
@@ -63,7 +63,18 @@ def priorities(rounds, splits):
             case = previous.get(pair["case"])
             if not case or pair["origin"] != case["origin_match_id"]:
                 raise ValueError("unrecognized feedback origin")
-            if pair.get("credited_fronts"):
+            if "worker_front" in pair:
+                # Either transfer policy can be worse. Practice the source
+                # line again, measuring the cost across both bases.
+                site = pair["worker_front"]
+                if site not in ("main", "natural") or pair.get("preference") not in (
+                    "original",
+                    "earlier",
+                ):
+                    raise ValueError("invalid worker preference")
+                baseline, candidate = pair["scores"]
+                gaps[pair["case"], site].append(abs(candidate - baseline))
+            elif pair.get("credited_fronts"):
                 baseline, candidate = pair["line_rewards"]
                 for site in pair["credited_fronts"]:
                     gaps[pair["case"], site].append(
