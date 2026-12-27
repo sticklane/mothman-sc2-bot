@@ -99,6 +99,7 @@ def checked_front(
             advance=spec.get("advance", False),
             focus=spec.get("focus", False),
             worker_focus=spec.get("worker_focus"),
+            worker_walk=spec.get("worker_walk", ()),
             attack_base=spec.get("attack_base", False),
             breach_at=spec.get("breach_at"),
             home=spec.get("home"),

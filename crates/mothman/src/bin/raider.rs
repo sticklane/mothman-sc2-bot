@@ -20,6 +20,7 @@ const PULSAR_BEAM: u32 = 2375;
 const REAPER: u32 = 49;
 const BURROWED_LURKER: u32 = 503;
 const ATTACK: u32 = 23;
+const GATHER: u32 = 3666;
 const STUDY_START: u32 = 4;
 const OVERLORD: u32 = 893;
 const BANELING: u32 = 9;
@@ -60,6 +61,8 @@ struct Raid {
     #[serde(default)]
     worker_first: bool,
     worker_focus: Option<WorkerFocus>,
+    #[serde(default)]
+    worker_walk: Vec<WorkerWalk>,
     zone: Option<Zone>,
     front: Option<Vec<Wave>>,
     // Mobile front drills send each guest once toward the natural.
@@ -82,6 +85,66 @@ struct Raid {
     #[serde(default)]
     kite: bool,
     flight: Option<Flight>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerWalk {
+    spawn: u32,
+    mineral: [f32; 2],
+    approach: [f32; 2],
+    cycles: Vec<(u32, u32)>,
+}
+
+impl WorkerWalk {
+    fn valid(&self, limit: u32) -> bool {
+        !self.cycles.is_empty()
+            && self.cycles.iter().all(|&(gather, attack)| {
+                gather % 4 == 0 && attack % 4 == 0 && gather < attack && attack < limit
+            })
+            && self.cycles[0].0 > self.spawn.saturating_add(4)
+            && self.cycles.windows(2).all(|pair| pair[0].1 < pair[1].0)
+    }
+
+    fn target(&self, world: &World, data: &UnitData) -> Option<(u32, u64)> {
+        if self.cycles.iter().any(|&(gather, _)| gather == world.tick) {
+            let [x, y] = self.mineral;
+            return world
+                .neutral
+                .values()
+                .find(|u| {
+                    (x - u.x).hypot(y - u.y) < 0.25
+                        && (u.mineral_contents > 0
+                            || data
+                                .units
+                                .get(&u.kind)
+                                .is_some_and(|kind| kind.has_minerals))
+                })
+                .map(|u| (GATHER, u.tag));
+        }
+        if !self.cycles.iter().any(|&(_, attack)| attack == world.tick) {
+            return None;
+        }
+        let [x, y] = self.approach;
+        let distance = |u: &Unit| (x - u.x).hypot(y - u.y);
+        world
+            .enemies
+            .values()
+            .filter(|u| {
+                u.health > 0.
+                    && !u.flying
+                    && !u.hallucination
+                    && enemy_visible(world, u)
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .filter(|u| {
+                worker(u)
+                    || (distance(u) < 2.
+                        && data.units.get(&u.kind).is_some_and(|kind| kind.structure))
+            })
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.tag.cmp(&b.tag)))
+            .map(|u| (ATTACK, u.tag))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -330,6 +393,24 @@ impl Raid {
         {
             return Err("worker focus requires an advancing worker group");
         }
+        let mut walk_spawns = BTreeSet::new();
+        if !self.worker_walk.is_empty()
+            && (self.kite
+                || !(self.focus || matches!(self.worker_focus, Some(WorkerFocus::Worker)))
+                || !self.worker_walk.iter().all(|walk| {
+                    walk_spawns.insert(walk.spawn)
+                        && walk.valid(limit)
+                        && guests
+                            .clone()
+                            .filter(|w| w.tick == walk.spawn)
+                            .map(|w| (w.kind, w.count))
+                            .eq([(104, 1)])
+                }))
+        {
+            return Err(
+                "worker walk requires distinct single-Drone arrivals in a worker focus raid",
+            );
+        }
         let mut ships = guests.clone().filter(|w| payload(w.kind).is_some());
         let ship = ships.next();
         if ship.is_some() != self.flight.is_some() {
@@ -502,6 +583,10 @@ impl Raid {
         let inside =
             |[x, y]: [f32; 2]| x >= 0. && y >= 0. && x < map.width as f32 && y < map.height as f32;
         if !inside(self.natural)
+            || self
+                .worker_walk
+                .iter()
+                .any(|walk| !inside(walk.mineral) || !inside(walk.approach))
             || self.warp.iter().any(|&(_, x, y)| !inside([x, y]))
             || self.withdraw.is_some_and(|point| !inside(point))
             || self.additional_bases.iter().any(|&p| !inside(p))
@@ -747,6 +832,12 @@ struct Stats {
     worker_focus: Option<WorkerFocus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worker_focus_targets: Vec<(u32, u64, u64, u32)>,
+    // Request tick, spawn tick, actor, ability, target.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_walk_orders: Vec<(u32, u32, u64, u32, u64)>,
+    // Observation tick, actor, active ability, active target, displacement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_walk_observed: Vec<(u32, u64, u32, u64, f32)>,
     sentries: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     zone_orders: Vec<u32>,
@@ -860,6 +951,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut initial_units = BTreeSet::new();
     let mut dead = BTreeSet::new();
     let mut ordered = BTreeMap::new();
+    let mut walkers = BTreeMap::new();
+    let mut observe_walk = BTreeMap::<u64, (f32, f32)>::new();
+    let mut walking_until = BTreeMap::<u64, u32>::new();
     let mut toggled = BTreeSet::new();
     let mut breach_survivors = None;
     let (result, end_tick) = loop {
@@ -946,6 +1040,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         if raid.breach_at == Some(world.tick) {
             breach_survivors = Some(actors.iter().filter(|unit| unit.health > 0.).count());
         }
+        for actor in &actors {
+            if !seen.contains(&actor.tag)
+                && let Some(walk) = raid
+                    .worker_walk
+                    .iter()
+                    .find(|walk| walk.spawn + 4 == world.tick)
+            {
+                walkers.insert(actor.tag, walk);
+            }
+            if let Some((x, y)) = observe_walk.remove(&actor.tag) {
+                let (ability, tag) = actor
+                    .orders
+                    .first()
+                    .map_or((0, 0), |order| (order.ability, order.target));
+                stats.worker_walk_observed.push((
+                    world.tick,
+                    actor.tag,
+                    ability,
+                    tag,
+                    (actor.x - x).hypot(actor.y - y),
+                ));
+            }
+        }
+        observe_walk.clear();
         seen.extend(actors.iter().map(|unit| unit.tag));
         dead.extend(
             world
@@ -1069,6 +1187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             log.orders(plan, &world, &actors, raid.natural, &mut actions);
             stats.issued += actions.len() - prior;
         }
+        let mut walking_orders = Vec::new();
         for actor in actors {
             if production_site(actor.kind) || (raid.flight.is_some() && actor.kind != 110) {
                 continue;
@@ -1080,6 +1199,36 @@ fn main() -> Result<(), Box<dyn Error>> {
                     && ordered.contains_key(&actor.tag))
             {
                 continue;
+            }
+            if let Some(walk) = walkers.get(&actor.tag) {
+                let attack_at = walking_until.get(&actor.tag).copied().unwrap_or(0);
+                if world.tick < attack_at {
+                    continue;
+                }
+                if let Some((ability, tag)) = walk.target(&world, &data)
+                    && (ability == GATHER || world.tick == attack_at)
+                {
+                    actions.push(Action::UnitCommand {
+                        ability,
+                        target: Target::Unit(tag),
+                        tags: vec![actor.tag],
+                        queue: false,
+                    });
+                    if ability == GATHER {
+                        let attack = walk
+                            .cycles
+                            .iter()
+                            .find(|&&(gather, _)| gather == world.tick)
+                            .unwrap()
+                            .1;
+                        walking_until.insert(actor.tag, attack);
+                    } else {
+                        ordered.insert(actor.tag, Target::Unit(tag));
+                    }
+                    walking_orders.push((world.tick, walk.spawn, actor.tag, ability, tag));
+                    observe_walk.insert(actor.tag, (actor.x, actor.y));
+                    continue;
+                }
             }
             if let Some([x, y]) = raid.withdraw
                 && raid.first_guest_tick() == Some(world.tick - 4)
@@ -1219,7 +1368,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            stats.issued += commands.len();
+            stats.issued += commands.len() + walking_orders.len();
+            stats.worker_walk_orders.extend(walking_orders);
             ordered.extend(commands);
         }
         game.advance(4)?;
@@ -1270,6 +1420,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .sum::<usize>()
                         + stats.worker_targets.len()
                         + stats.worker_focus_targets.len()
+                        + stats.worker_walk_orders.len()
                         + stats.flight.as_ref().map_or(0, |f| f.landed.len())
                 })
         || stats.flight.as_ref().is_some_and(|f| f.depart == 0)
@@ -1567,10 +1718,57 @@ mod tests {
     }
 
     #[test]
+    fn worker_walk_holds_a_real_mineral_target_until_the_next_attack() {
+        let mut plan = WorkerWalk {
+            spawn: 1620,
+            mineral: [131., 159.5],
+            approach: [124.5, 154.5],
+            cycles: vec![(2016, 2028), (2040, 2052)],
+        };
+        assert!(plan.valid(4032));
+        plan.cycles.push((2048, 2060));
+        assert!(!plan.valid(4032));
+        plan.cycles.pop();
+
+        let mut world = World {
+            tick: 2016,
+            ..World::default()
+        };
+        world.neutral.insert(
+            1,
+            Unit {
+                tag: 1,
+                x: 131.,
+                y: 159.5,
+                mineral_contents: 1,
+                ..Unit::default()
+            },
+        );
+        world.enemies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 84,
+                x: 124.5,
+                y: 154.5,
+                health: 20.,
+                ..Unit::default()
+            },
+        );
+        let data = UnitData::default();
+        assert_eq!(plan.target(&world, &data), Some((GATHER, 1)));
+        world.tick = 2020;
+        assert_eq!(plan.target(&world, &data), None);
+        world.tick = 2028;
+        assert_eq!(plan.target(&world, &data), Some((ATTACK, 2)));
+    }
+
+    #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
             worker_first: false,
             worker_focus: None,
+            worker_walk: vec![],
             warp: vec![],
             attack_base: false,
             breach_at: None,
@@ -1952,6 +2150,7 @@ mod tests {
         let mut raid = Raid {
             worker_first: false,
             worker_focus: None,
+            worker_walk: vec![],
             warp: vec![],
             attack_base: false,
             breach_at: None,

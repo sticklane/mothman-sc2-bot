@@ -52,9 +52,9 @@ def peak_focus(raid):
     return max(map(len, actors.values()), default=0)
 
 
-def review(path, limit, hashes):
+def review(path, limit, hashes, *, scenario_builder=scenario):
     host, game, _, raid = checked_front(
-        path, limit, hashes, scenario(path.stem), **SETTINGS
+        path, limit, hashes, scenario_builder(path.stem), **SETTINGS
     )
     last = host["checkpoints"][-1]
     if last["tick"] != limit:

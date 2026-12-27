@@ -379,6 +379,49 @@ def validate_breach_orders(base, advances, first, breach_at, later, home):
         raise ValueError("missing or inconsistent breach orders")
 
 
+def validate_worker_walk(evidence, plan):
+    expected = {
+        (tick, walk["spawn"], ability)
+        for walk in plan
+        for gather, attack in walk["cycles"]
+        for tick, ability in ((gather, 3666), (attack, 23))
+    }
+    orders = evidence.get("worker_walk_orders", [])
+    observations = evidence.get("worker_walk_observed", [])
+    if not isinstance(orders, list) or not isinstance(observations, list):
+        raise ValueError("invalid worker walk evidence")
+    actors = {}
+    due = set()
+    for row in orders:
+        if (
+            not isinstance(row, list)
+            or len(row) != 5
+            or any(type(n) is not int or n <= 0 for n in row)
+        ):
+            raise ValueError("invalid worker walk order")
+        tick, spawn, actor, ability, _ = row
+        key = (tick, spawn, ability)
+        if key not in expected or actors.setdefault(spawn, actor) != actor:
+            raise ValueError("unexpected worker walk order")
+        expected.remove(key)
+        due.add((tick + 4, actor))
+    if len(set(actors.values())) != len(actors):
+        raise ValueError("worker walk actor shared between arrivals")
+    for row in observations:
+        if (
+            not isinstance(row, list)
+            or len(row) != 5
+            or any(type(n) is not int or n < 0 for n in row[:4])
+            or type(row[4]) not in (int, float)
+            or not math.isfinite(row[4])
+            or row[4] < 0
+            or tuple(row[:2]) not in due
+        ):
+            raise ValueError("invalid worker walk observation")
+        due.remove(tuple(row[:2]))
+    return orders
+
+
 def validate_front_evidence(
     evidence,
     front,
@@ -386,6 +429,7 @@ def validate_front_evidence(
     advance=False,
     focus=False,
     worker_focus=None,
+    worker_walk=(),
     attack_base=False,
     kite=False,
     withdraw=None,
@@ -511,6 +555,11 @@ def validate_front_evidence(
     recorded_focus = (
         evidence.get("worker_focus") if isinstance(evidence, dict) else None
     )
+    walk_orders = validate_worker_walk(evidence if isinstance(evidence, dict) else {}, worker_walk)
+    walk_attacks = {}
+    for tick, _, actor, ability, target in walk_orders:
+        if ability == 23:
+            walk_attacks.setdefault(actor, []).append((tick, target))
     if recorded_focus != worker_focus or not isinstance(group_targets, list):
         raise ValueError("missing or unexpected worker group focus evidence")
     if worker_focus is not None:
@@ -542,7 +591,13 @@ def validate_front_evidence(
                 tick % 4
                 or tick < prior_event
                 or tick <= prior_tick
-                or target == prior_target
+                or (
+                    target == prior_target
+                    and not any(
+                        prior_tick < when < tick and other != target
+                        for when, other in walk_attacks.get(actor, ())
+                    )
+                )
                 or ((kind in (45, 84, 104, 268)) != (worker_focus == "worker"))
             ):
                 raise ValueError("invalid worker group focus order")
@@ -594,7 +649,7 @@ def validate_front_evidence(
                 ("front_spawned", total),
                 (
                     "issued",
-                    issued + len(targets) + len(group_targets) + extra
+                    issued + len(targets) + len(group_targets) + len(walk_orders) + extra
                     if advance
                     else len(steps),
                 ),
@@ -1203,6 +1258,7 @@ def run_duel(
                     advance=spec.get("advance", False),
                     focus=spec["focus"],
                     worker_focus=worker_focus,
+                    worker_walk=spec.get("worker_walk", ()),
                     attack_base=spec.get("attack_base", False),
                     kite=spec.get("kite", False),
                     withdraw=spec.get("withdraw"),
