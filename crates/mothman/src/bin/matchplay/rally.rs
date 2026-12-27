@@ -3,11 +3,12 @@ use mothman::{
     actions::{Action, Target},
     arbitration::Intent,
     scheduler::Candidate,
-    world::{MapInfo, Unit, UnitData, World},
+    world::{MapInfo, Unit, UnitData, Wall, World},
 };
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const RALLY: u32 = 3673;
+const BARRACKS: u32 = 21;
 const FACTORY: u32 = 27;
 const LOWERED_DEPOT: u32 = 47;
 const GATEWAY: u32 = 62;
@@ -20,24 +21,37 @@ const EXIT: f32 = 1.5 + CLEARANCE;
 #[derive(Default)]
 pub struct Rallies(BTreeMap<u64, Target>);
 
-fn exit(u: &Unit, blockers: &[&Unit], map: &MapInfo) -> Option<Target> {
-    let center = (map.width as f32 / 2., map.height as f32 / 2.);
+fn exit(u: &Unit, blockers: &[&Unit], map: &MapInfo, wall: Option<&Wall>) -> Option<Target> {
+    let center = match wall {
+        Some(wall) => *wall.passage.last()?,
+        None => (map.width as f32 / 2., map.height as f32 / 2.),
+    };
     let open = |x: f32, y: f32| {
         map.pathable(x, y)
+            && wall.is_none_or(|wall| {
+                wall.supply.iter().all(|&(a, b)| {
+                    (x - a).abs() >= 1. + CLEARANCE || (y - b).abs() >= 1. + CLEARANCE
+                })
+            })
             && !blockers
                 .iter()
                 .any(|v| v.tag != u.tag && (v.x - x).hypot(v.y - y) < v.radius + CLEARANCE)
     };
-    // Keep the default rally if every side is clear. For a crowded
-    // producer, check a short corridor but rally right at its edge.
-    if FACES
-        .into_iter()
-        .all(|(dx, dy)| open(u.x + dx * EXIT, u.y + dy * EXIT))
-    {
+    // Barracks default to the south face. Leave a clear exit alone.
+    // Count both future doors even while the Depots are down or unbuilt.
+    let clear = if wall.is_some() {
+        open(u.x, u.y - EXIT)
+    } else {
+        FACES
+            .into_iter()
+            .all(|(dx, dy)| open(u.x + dx * EXIT, u.y + dy * EXIT))
+    };
+    if clear {
         return None;
     }
     FACES
         .into_iter()
+        .filter(|&(dx, dy)| wall.is_none() || dx * (center.0 - u.x) + dy * (center.1 - u.y) > 0.)
         .filter(|&(dx, dy)| {
             [EXIT, 3., 4., 5.]
                 .into_iter()
@@ -61,13 +75,21 @@ impl Rallies {
         routes: Option<&super::operations::routes::Routes>,
         external: &mut Vec<Candidate>,
     ) {
+        let wall_at = |u: &Unit| {
+            world
+                .wall
+                .as_ref()
+                .filter(|wall| u.kind == BARRACKS && wall.production.contains(&(u.x, u.y)))
+        };
         let mut units: Vec<_> = world
             .allies
             .values()
             .filter(|u| {
                 let crowded_factory =
                     u.kind == FACTORY && routes.is_some_and(|r| r.near_exit(world, u));
-                (matches!(u.kind, GATEWAY | ROBOTICS_FACILITY) || crowded_factory)
+                (matches!(u.kind, GATEWAY | ROBOTICS_FACILITY)
+                    || crowded_factory
+                    || wall_at(u).is_some())
                     && u.health > 0.
                     && !u.hallucination
                     && !u.flying
@@ -95,7 +117,7 @@ impl Rallies {
             .collect();
         units.sort_unstable_by_key(|u| u.tag);
         for u in units {
-            if let Some(target) = exit(u, &blockers, map)
+            if let Some(target) = exit(u, &blockers, map, wall_at(u))
                 && self.0.get(&u.tag) != Some(&target)
             {
                 external.push(Candidate {
@@ -179,6 +201,40 @@ mod tests {
                 ..Unit::default()
             },
         );
+    }
+
+    #[test]
+    fn wall_rally_keeps_default_exit_unless_it_would_block_a_door() {
+        let (mut w, data, map) = fixture();
+        let rallies = Rallies::default();
+        let mut proposals = vec![];
+        w.allies.get_mut(&1).unwrap().kind = BARRACKS;
+        rallies.propose(&w, &data, &map, None, &mut proposals);
+        assert!(proposals.is_empty());
+        w.wall = Some(Wall {
+            supply: vec![(3., 7.), (3., 9.)],
+            production: vec![(5.5, 7.5)],
+            passage: vec![(3.5, 4.5), (3.5, 12.5)],
+            gap: None,
+        });
+        rallies.propose(&w, &data, &map, None, &mut proposals);
+        assert!(proposals.is_empty());
+
+        // The first unit can emerge before the second Depot is started.
+        w.wall.as_mut().unwrap().supply[1] = (6., 5.);
+        rallies.propose(&w, &data, &map, None, &mut proposals);
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
+        assert_eq!(proposals[0].ability, RALLY);
+        proposals.clear();
+        foundation(&mut w, 2, 6., 5.);
+        w.allies.get_mut(&2).unwrap().kind = LOWERED_DEPOT;
+        rallies.propose(&w, &data, &map, None, &mut proposals);
+        assert_eq!(proposals[0].target, Target::Point { x: 5.5, y: 9.75 });
+        proposals.clear();
+        foundation(&mut w, 3, 5., 10.);
+        rallies.propose(&w, &data, &map, None, &mut proposals);
+        assert!(proposals.is_empty());
     }
 
     #[test]

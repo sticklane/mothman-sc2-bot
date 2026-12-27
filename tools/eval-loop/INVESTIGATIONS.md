@@ -146,19 +146,26 @@ decisions. Historical Racket experiments are outside the active queue.
    The final retry check was tested separately. Keep the distinction
    between accepted orders, observed raises and actual passage.
 
-   **Next reproducer.** In `retest-mend/pressure/Torches/attempt-04`
-   a Marine occupied the lowered Depot before a Ling entered it.
-   Fifteen accepted raises had no effect. The final 16 trials had one
-   deep entry. Torches `retest-steady/pressure/Torches/attempt-01`
-   lost 24 SCVs and all three wall pieces. The Lings stayed just
-   outside the open Depot, so the center check never fired. Do not
-   infer safety from the absence of a footprint crossing. Check the
-   approach to both Depots and why no repair was issued. The 24
-   opening outcomes held but total trade fell 225 in the shared
-   intervals. Keep this build off ladder pending transfer tests.
-   Test rally positions and
-   clearing an idle defender toward the inside while preserving fire
-   and transit. Retest against a ranged attack before inferring transfer.
+   **Keep clear Barracks exits unchanged.** In Torches
+   `retest-mend/pressure/Torches/attempt-04` a Marine stood on the
+   lowered Depot. Fifteen accepted raises had no effect. Redirecting
+   every wall Barracks cost one rush win. Changing only blocked exits
+   preserved all 24 opening results. Includes planned Depot sites.
+   In 16 rush attempts per arm, first observations of Marines on
+   planned sites fell from 21 of 48 to zero. Completed wall losses
+   fell from three to zero and SCV losses from 33 to 15. One Torches
+   collapse accounted for 24 control deaths. Compare the six matched
+   groups before extrapolating. Magannatha lost one completed natural
+   on an unmatched start. Against ranged units that can fire across
+   the building, retain normal SCV approach clearance. Three scripted
+   attacks cost five versus two workers. See `relief-2345/report.md`.
+
+   **Next reproducer.** Check mobile support during deployment.
+   In Ley Lines TvT a Tank started Siege at 9264 and two nearby
+   Marines retreated at 9280. In Torches TvZ the screen had already
+   died when two Tanks repeatedly deployed. Compare against the same
+   source with and without the change. These longer failures are
+   relative to the older ladder build. Keep the rollout on hold.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent

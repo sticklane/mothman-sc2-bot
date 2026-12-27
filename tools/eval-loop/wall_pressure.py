@@ -30,6 +30,8 @@ WALL_GUARD = 22  # matchplay operations/routes.rs
 DEPOT_TOGGLE = {556, 558}
 LING = 105
 MAIN_APPROACH = (14.5, 11.5, 8.0)
+MARINE = 48
+MARINE_RADIUS_PROXY = 0.375
 OPTIONS = {"gas": True, "expand": True, "cohesion": False}
 
 
@@ -271,10 +273,83 @@ def terran_approaches(attempt, cutoff):
     }
 
 
+def terran_depot_overlap(attempt, cutoff, first_wave_seen):
+    """Count observed Marine/Depot overlaps before first-wave sight."""
+    _, report, game, _ = attempt
+    guest = report["guest"]
+    if guest["race"] != "Terran":
+        return None
+    sites = (guest["stats"].get("wall") or {}).get("supply", [])
+    if not sites:
+        return None
+    foundations = {
+        tuple(point): min(
+            (
+                start
+                for start, owner, kind, x, y, *_ in game["buildings"]
+                if owner == guest["player_id"]
+                and kind == "SupplyDepot"
+                and (x, y) == tuple(map(math.floor, point))
+                and start <= cutoff
+            ),
+            default=None,
+        )
+        for point in sites
+    }
+    first_observed = {}
+    overlaps = {}
+    for frame in guest["study"]["frames"]:
+        tick = frame["tick"]
+        if tick > cutoff or (first_wave_seen is not None and tick >= first_wave_seen):
+            break
+        for unit in frame.get("units") or []:
+            tag, enemy, kind, x, y, health, *_ = unit
+            if enemy or kind != MARINE or health <= 0:
+                continue
+            born = first_observed.setdefault(tag, tick)
+            if born <= STUDY_START:
+                continue
+            for point, foundation in foundations.items():
+                # Raw study frames do not include unit radii. Use the nominal
+                # Marine radius and a two-tile square at the planned center.
+                dx = max(0, abs(x - point[0]) - 1)
+                dy = max(0, abs(y - point[1]) - 1)
+                if dx * dx + dy * dy >= MARINE_RADIUS_PROXY**2:
+                    continue
+                row = overlaps.setdefault(
+                    (tag, point),
+                    {
+                        "tag": tag,
+                        "depot": point,
+                        "first_observed": born,
+                        "first_overlap": tick,
+                        "position_at_first_overlap": [x, y],
+                        "depot_foundation": foundation,
+                        "observed_samples": 0,
+                        "pre_foundation_samples": 0,
+                    },
+                )
+                row["observed_samples"] += 1
+                row["pre_foundation_samples"] += foundation is None or tick < foundation
+    return {
+        "marine_radius_proxy": MARINE_RADIUS_PROXY,
+        "first_wave_sight": first_wave_seen,
+        "through_loop": cutoff,
+        "marine_site_overlaps": list(overlaps.values()),
+    }
+
+
 def score_pressure(attempt, cutoff):
     result = pressure_evidence(attempt, cutoff)
     if (approaches := terran_approaches(attempt, cutoff)) is not None:
         result["terran_main_approaches"] = approaches
+    overlap = (
+        terran_depot_overlap(attempt, cutoff, result.get("first_wave_sight"))
+        if attempt[3]
+        else None
+    )
+    if overlap is not None:
+        result["terran_precontact_depot_overlap"] = overlap
     return result
 
 
@@ -395,6 +470,17 @@ def attempt_totals(row):
     exchange = study.get("first_wave_exchange")
     for radius, entries in study.get("terran_main_approaches", {}).items():
         totals[f"first_wave_within_{radius}_of_main"] = len(entries)
+    if overlap := study.get("terran_precontact_depot_overlap"):
+        rows = overlap["marine_site_overlaps"]
+        observed = overlap["first_wave_sight"] is not None
+        totals["marines_first_seen_overlapping_depot_before_wave_sight"] = (
+            len({r["tag"] for r in rows if r["first_observed"] == r["first_overlap"]})
+            if observed
+            else None
+        )
+        totals["marine_depot_overlap_samples_before_wave_sight"] = (
+            sum(r["observed_samples"] for r in rows) if observed else None
+        )
     if exchange is not None:
         totals["first_wave_kills"] = sum(exchange["killed_by_type"].values())
         totals["first_wave_losses"] = sum(exchange["lost_to_type"].values())

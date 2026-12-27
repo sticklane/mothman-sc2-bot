@@ -220,6 +220,15 @@ building observations and replay lifetimes distinguish an intact
 raised or lowered wall from a removed piece. Missing evidence stays
 unknown. Inspect the path before calling a close approach a breach.
 
+For a planned Terran wall, `terran_precontact_depot_overlap` checks
+newly observed Marines until first sight of the launched wave, excluding
+the sight frame. It uses a nominal 0.375 tile Marine radius and a
+two-tile square at each planned Depot center. Compare the number of
+distinct Marines overlapping on first observation with all overlapping
+Marine and site samples. Check `pre_foundation_samples` for a rally
+that could obstruct construction. Totals stay unknown if the wave was
+never sighted. This geometry alone cannot establish a failed raise.
+
 In `first_wave_routes`, compare a return order with the observed path.
 A return means an accepted, unqueued attack or move from outside the
 host's starting area to within 14.5 tiles of its center. An arrival

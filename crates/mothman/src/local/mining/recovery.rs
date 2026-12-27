@@ -20,7 +20,7 @@ fn wall_hit(world: &World, before: &World, site: &Unit) -> bool {
 // Repair from the home side. A melee attacker on the far face of a
 // building can damage it without reaching the SCV on the near face.
 fn sheltered(world: &World, data: &UnitData, worker: &Unit, site: &Unit) -> bool {
-    use crate::perception::{LOCAL_WORKER_RADIUS, clears, ground_range};
+    use crate::perception::{LOCAL_WORKER_RADIUS, MINERAL_RADIUS, clears, ground_range};
     let Some(&(x, y)) = world.wall.as_ref().and_then(|wall| wall.passage.last()) else {
         return false;
     };
@@ -44,7 +44,15 @@ fn sheltered(world: &World, data: &UnitData, worker: &Unit, site: &Unit) -> bool
             .units
             .get(&enemy.kind)
             .map_or(LOCAL_WORKER_RADIUS, |kind| {
-                f64::from(ground_range(enemy, kind) + enemy.radius + worker.radius)
+                let range = ground_range(enemy, kind);
+                let reach = f64::from(range + enemy.radius + worker.radius);
+                // An attacker can advance while the SCV walks. Keep the
+                // ordinary transfer clearance if it can fire across the site.
+                if range >= 2. * site.radius {
+                    reach.max(MINERAL_RADIUS)
+                } else {
+                    reach
+                }
             });
         clears(start, end, (f64::from(enemy.x), f64::from(enemy.y)), reach)
     })
@@ -285,7 +293,12 @@ mod tests {
         w.minerals = 100;
         data.units.get_mut(&105).unwrap().ground_range = 5.;
         assert!(recover(&w, &data).is_empty());
+        // The current firing circle misses the worker's approach. A
+        // ranged attacker can step up and shoot across the building.
+        w.enemies.get_mut(&3).unwrap().x = 15.;
+        assert!(recover(&w, &data).is_empty());
         data.units.get_mut(&105).unwrap().ground_range = 0.1;
+        assert_eq!(recover(&w, &data).len(), 1);
         w.enemies.get_mut(&3).unwrap().x = 5.;
         assert!(recover(&w, &data).is_empty());
         w.wall = None;

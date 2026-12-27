@@ -6,6 +6,63 @@ import wall_pressure as pressure
 from wave_review import wave_exchange, wave_routes, wave_targets
 
 
+def test_depot_overlap_counts_new_marines_before_sight_and_foundation():
+    def marine(tag, x, y, enemy=False):
+        return [tag, enemy, 48, x, y, 45]
+
+    guest = {
+        "race": "Terran",
+        "player_id": 2,
+        "stats": {"wall": {"supply": [[20, 30], [24, 30]]}},
+        "study": {
+            "frames": [
+                {"tick": 4, "units": [marine(1, 20, 30)]},
+                {
+                    "tick": 8,
+                    "units": [
+                        marine(1, 20, 30),
+                        marine(2, 21.25, 30),
+                        marine(3, 21.3, 31.3),
+                        marine(4, 24, 30, enemy=True),
+                    ],
+                },
+                {"tick": 12, "units": [marine(2, 20, 30), marine(3, 24, 30)]},
+                {"tick": 16, "units": [marine(5, 20, 30)]},
+            ]
+        },
+    }
+    game = {"buildings": [[10, 2, "SupplyDepot", 20, 30, None, None]]}
+    attempt = None, {"guest": guest}, game, {9}
+    result = pressure.terran_depot_overlap(attempt, 20, 16)
+    assert result["marine_radius_proxy"] == 0.375
+    first, second = result["marine_site_overlaps"]
+    assert (
+        first["tag"],
+        first["depot"],
+        first["first_observed"],
+        first["first_overlap"],
+    ) == (
+        2,
+        (20, 30),
+        8,
+        8,
+    )
+    assert (first["observed_samples"], first["pre_foundation_samples"]) == (2, 1)
+    assert (
+        second["tag"],
+        second["depot"],
+        second["first_observed"],
+        second["first_overlap"],
+    ) == (
+        3,
+        (24, 30),
+        8,
+        12,
+    )
+    assert second["depot_foundation"] is None
+    assert second["pre_foundation_samples"] == 1
+
+
 def test_terran_approach_links_launch_tags_to_observed_wall_state():
     wall = {"supply": [[20, 31], [22, 31]], "production": [[25.5, 31.5]]}
     depots = [[11, False, 19, 20, 31, 400], [12, False, 19, 22, 31, 400]]
