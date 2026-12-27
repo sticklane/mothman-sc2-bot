@@ -999,7 +999,7 @@ pub fn play(
             });
         }
         if expand && let Some(before) = previous.as_deref() {
-            planner.salvage(&world, before, &mut external);
+            planner.salvage(&world, before, &data, &mut external);
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
         if active {

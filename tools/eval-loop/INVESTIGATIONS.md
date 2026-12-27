@@ -160,12 +160,24 @@ decisions. Historical Racket experiments are outside the active queue.
    the building, retain normal SCV approach clearance. Three scripted
    attacks cost five versus two workers. See `relief-2345/report.md`.
 
-   **Next reproducer.** Check mobile support during deployment.
+   **Expansion salvage.** In Magannatha a Command Center completed
+   at 115 HP and died 26 loops later. Two recent health drops alone
+   missed two of four losses. Use the same site estimate as the
+   attacking side when completion would close the refund window.
+   Count visible attackers already in range and give local defenders
+   immediate fire. In ten Magannatha starts per version, completed
+   losses fell from two to zero but every game still had one base at
+   cutoff. Only two cancellations beat the existing damage trigger.
+   Track repeat rebuilds, worker deaths and natural uptime together.
+
+   **Next reproducer.** Check the deployment decision itself.
    In Ley Lines TvT a Tank started Siege at 9264 and two nearby
-   Marines retreated at 9280. In Torches TvZ the screen had already
-   died when two Tanks repeatedly deployed. Compare against the same
-   source with and without the change. These longer failures are
-   relative to the older ladder build. Keep the rollout on hold.
+   Marines retreated at 9280. Keeping them in the fight bought the
+   Tank 12 loops and both Marines died earlier. Reverted all three
+   escort experiments. In Torches TvZ the screen had already died
+   when two Tanks repeatedly deployed. Evaluate friendly support
+   after the transition before committing to it. See the longer
+   comparisons in `relief-2345/report.md`.
 
    Use the [placement and wall tables](WALL-DRILLS.md#review-replays)
    by played race, matchup and profile. Only 20 of the 399 recent

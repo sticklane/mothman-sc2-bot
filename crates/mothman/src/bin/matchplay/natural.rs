@@ -3,7 +3,10 @@
 use mothman::local::goals::{Census, Inference};
 #[cfg(test)]
 use mothman::local::horizon::expansion_seconds;
-use mothman::{economy::Resources, world::World};
+use mothman::{
+    economy::Resources,
+    world::{Unit, UnitData, World},
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -121,6 +124,8 @@ pub(super) fn prepare_workers(
     };
 }
 
+const BASE_RADIUS: f32 = 14.5;
+
 // Supply and jobs must both come from a real, surviving foundation.
 pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32, bool)> {
     world
@@ -138,7 +143,7 @@ pub(super) fn foundations(world: &World, kind: u32) -> impl Iterator<Item = (f32
             let threatened = world.enemies.values().any(|enemy| {
                 enemy.health > 0.
                     && !enemy.hallucination
-                    && (u.x - enemy.x).hypot(u.y - enemy.y) <= 14.5
+                    && (u.x - enemy.x).hypot(u.y - enemy.y) <= BASE_RADIUS
             });
             (u.progress, threatened)
         })
@@ -214,6 +219,49 @@ pub fn under_siege(world: &World, before: &World, data: &mothman::world::UnitDat
         })
 }
 
+fn losing_site(world: &World, data: &UnitData, hall: &Unit, advance: f32) -> bool {
+    use mothman::{
+        defense::{fort, in_reach},
+        engagement::can_finish_site,
+        perception::enemy_visible,
+    };
+    let active = |u: &Unit| {
+        u.health > 0.
+            && !u.hallucination
+            && !u.lifted()
+            && u.progress >= 1.
+            && !world.dead_units.contains(&u.tag)
+    };
+    let mut attackers: Vec<_> = world
+        .enemies
+        .values()
+        .filter(|e| {
+            active(e)
+                && enemy_visible(world, e)
+                && data.units.get(&e.kind).is_some_and(|k| {
+                    (!k.structure || fort::active(e, data)) && in_reach(e, k, hall)
+                })
+        })
+        .collect();
+    // Give nearby defenders, including builders, immediate fire in the
+    // estimate even if they would have to approach first.
+    let mut defenders: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            active(u)
+                && (u.x - hall.x).hypot(u.y - hall.y) <= BASE_RADIUS
+                && data
+                    .units
+                    .get(&u.kind)
+                    .is_some_and(|k| !k.weapons.is_empty())
+        })
+        .collect();
+    attackers.sort_unstable_by_key(|u| u.tag);
+    defenders.sort_unstable_by_key(|u| u.tag);
+    can_finish_site(&attackers, &defenders, hall, data, Some(advance * 16.)) == Some(true)
+}
+
 impl Planner {
     /// Recover the investment when recent damage would kill an unfinished
     /// expansion within a few observations. Never cancel a town hall upgrade.
@@ -221,13 +269,13 @@ impl Planner {
         &mut self,
         world: &World,
         before: &World,
+        data: &UnitData,
         out: &mut Vec<mothman::scheduler::Candidate>,
     ) {
         // A worker can die and take vision of the attackers with it.
         // Require two separate drops in our own health bar within about a second.
-        const DAMAGE_WINDOW: u32 = 24;
         self.last_damage
-            .retain(|_, tick| world.tick.saturating_sub(*tick) <= DAMAGE_WINDOW);
+            .retain(|_, tick| world.tick.saturating_sub(*tick) <= CONFIRM_LOOPS);
         let mut at_risk = Vec::new();
         for hall in world.allies.values().filter(|u| {
             matches!(u.kind, 18 | 59 | 86)
@@ -243,13 +291,23 @@ impl Planner {
             // A foundation has initial HP even if the builder dies before
             // progress advances. Keep the damage test meaningful at that point.
             let expected = maximum * hall.progress.max(0.1);
-            if loss > 0.
-                && self
-                    .last_damage
-                    .insert(hall.tag, world.tick)
-                    .is_some_and(|t| t < world.tick)
-                && life <= 4. * loss
-                && life * 2. <= expected
+            if loss <= 0. {
+                continue;
+            }
+            let Some(tick) = self.last_damage.insert(hall.tag, world.tick) else {
+                continue;
+            };
+            if tick >= world.tick || life * 2. > expected {
+                continue;
+            }
+            // A finished hall cannot be refunded. Reuse the offensive site
+            // estimate on the last approach to completion under sustained fire.
+            let advance = (hall.progress - old.progress)
+                / world.tick.saturating_sub(before.tick).max(1) as f32;
+            if life <= 4. * loss
+                || (tick == before.tick
+                    && advance * CONFIRM_LOOPS as f32 >= 1. - hall.progress
+                    && losing_site(world, data, hall, advance))
             {
                 at_risk.push(hall.tag);
             }
@@ -487,9 +545,9 @@ mod tests {
             let mut planner = Planner::default();
             let mut initial = before.clone();
             initial.allies.get_mut(&2).unwrap().health = 220.;
-            planner.salvage(&before, &initial, &mut out);
+            planner.salvage(&before, &initial, &Default::default(), &mut out);
             assert!(out.is_empty());
-            planner.salvage(world, &before, &mut out);
+            planner.salvage(world, &before, &Default::default(), &mut out);
             for command in &out {
                 assert_eq!(command.tags, [2]);
                 assert_eq!(command.ability, 314);
@@ -517,6 +575,98 @@ mod tests {
         now.tick = 8;
         now.allies.remove(&1);
         assert_eq!(count(&now), 0);
+    }
+
+    #[test]
+    fn salvage_checks_survival_past_completion_only_under_continuous_fire() {
+        use mothman::world::{Unit, UnitData, UnitType, Weapon};
+        let mut data = UnitData::default();
+        data.units.insert(18, UnitType::default());
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.,
+                weapons: vec![Weapon {
+                    target_type: 1,
+                    damage: 10.,
+                    speed: 1.,
+                    attacks: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let soldier = |tag| Unit {
+            tag,
+            kind: 48,
+            health: 50.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let state = |tick, progress, health| {
+            let mut w = World {
+                tick,
+                ..World::default()
+            };
+            let base = Unit {
+                tag: 1,
+                kind: 18,
+                health: 1500.,
+                health_max: 1500.,
+                progress: 1.,
+                ..Default::default()
+            };
+            w.allies.insert(1, base.clone());
+            w.allies.insert(
+                2,
+                Unit {
+                    tag: 2,
+                    progress,
+                    health,
+                    ..base
+                },
+            );
+            w.enemies.insert(3, soldier(3));
+            w.enemies.insert(4, soldier(4));
+            w.allies.insert(5, soldier(5));
+            w
+        };
+        let cancel = |frames: &[World]| {
+            let mut planner = Planner::default();
+            let mut out = vec![];
+            for pair in frames.windows(2) {
+                planner.salvage(&pair[1], &pair[0], &data, &mut out);
+            }
+            out.len()
+        };
+        // Four more drops would leave the structure alive, but continued
+        // losses would destroy it just after the refund becomes unavailable.
+        let under_fire = |start: f32, hp: f32| {
+            [
+                state(4, start, hp),
+                state(8, start + 0.002, hp - 20.),
+                state(12, start + 0.004, hp - 40.),
+            ]
+        };
+        assert_eq!(cancel(&under_fire(0.99, 200.)), 1);
+        assert_eq!(cancel(&under_fire(0.8, 200.)), 0);
+        assert_eq!(cancel(&under_fire(0.99, 300.)), 0);
+        assert_eq!(cancel(&under_fire(0.996, 200.)), 0);
+        let mut safe = under_fire(0.99, 200.);
+        safe[2].allies.insert(6, soldier(6));
+        assert_eq!(cancel(&safe), 0);
+        safe[2].allies.remove(&6);
+        safe[2].enemies.get_mut(&3).unwrap().x = 20.;
+        assert_eq!(cancel(&safe), 0);
+        assert_eq!(
+            cancel(&[
+                state(4, 0.988, 200.),
+                state(8, 0.990, 180.),
+                state(12, 0.992, 182.),
+                state(16, 0.994, 162.),
+            ]),
+            0
+        );
     }
 
     #[test]
