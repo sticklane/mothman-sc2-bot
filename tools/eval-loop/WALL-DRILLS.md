@@ -39,7 +39,19 @@ the same spatial peers and reports the subset matching both opening
 labels separately. Each local side gets equal weight. Pro games may
 be reused, so read the distinct replay count alongside the percentages.
 
-First production timing is grouped by account and played matchup. For
+The first production comparison shows timing and placement together.
+It retains the first Barracks, Gateway or Pool foundation, including a
+cancel, even when the rest of the build or the site differs. Each side
+needs three distinct pro training replays from 2024 onward with the same
+played matchup, both known opening labels and the same phase relative to
+six minutes. The report prefers the same map and patch and uses up to
+eight peers. Check same-map coverage and the individual games before
+inferring a walling problem. A foundation far from the standing main
+could protect a future expansion or be part of a proxy. The evidence
+records missing foundations, unknown openings and sparse references
+separately. The same comparison runs on saved drills.
+
+The stricter sequence comparison is grouped by account and played matchup. For
 Terran and Protoss compare the time from first Depot or Pylon completion
 to the first Barracks or Gateway start. For Zerg compare the first new
 Hatchery start to the first Pool start. A negative Zerg interval means
@@ -49,7 +61,7 @@ distance between sites and each position relative to its nearest base.
 The spatial tolerance is five tiles. Later starts cannot change this
 prefix. Simultaneous foundations leave the prefix ambiguous.
 
-The first timing column requires three different pro replays with the
+The first sequence column requires three different pro replays with the
 same opposing opening label. The wider column keeps the same own sequence
 and site checks but allows other opposing openings. Each comparison
 uses up to eight replays. Positive start differences mean our building
@@ -110,11 +122,19 @@ loops. Unpaired attempts are retained. A missing strict pair exits 1.
 Read the first observed differences even for a strict pair. Early unit
 positions and commands can differ. Repeat the control to estimate noise.
 
+By default the host plays the scripted 12 Pool. Use `--rush-goal` for
+the opening used by the Zerg ladder rush profile, including a Random
+rush that drew Zerg. The two policies have different launch conditions.
+To compare attacking binaries add `--vary-attacker`. In this mode
+`--opponent` supplies the fixed defender. The race and spawn always
+describe that defender. Keep the same flags when regrading saved runs.
+
 The paired report includes worker and unit losses, cumulative income at
 the shared cutoff, guard orders, Depot toggles and the first accepted
 army attack targeting the opponent's start. In `layouts`, every saved
 defender in the attempt list is compared to pro training sides in the
-played matchup, even if the wave timings differ. Use replay hashes to
+played matchup, even if the wave timings differ. `attacker_layouts`
+does the same for the reversed matchup. Use replay hashes to
 find the strict pair. Door activity on both sides ends at the earlier
 of the drill limit and six minutes. Wider comparisons and sparse evidence
 are labeled. Pass `--saved-only` to regrade the same receipts, including
@@ -127,6 +147,29 @@ start, then launch loop and composition, then the complete wave receipt.
 Each shared group has equal weight. Repeated replay hashes within an arm
 count once. Missing groups have no loss estimate. Check for reversals
 between these comparisons before making a release decision.
+
+In each attempt, `pressure` links accepted orders to unit tags. Check
+the defenders at each mineral line when the launched units first come
+into view. A unit near a hall may be starting to leave. Look at its
+current order and distance to the minerals. Worker counts from the
+observation omit workers hidden in gas buildings. Tracker deaths with a
+known killer distinguish the original attackers from reinforcements.
+Use the per-metric coverage alongside averages.
+
+In `first_wave_routes`, compare a return order with the observed path.
+A return means an accepted, unqueued attack or move from outside the
+host's starting area to within 14.5 tiles of its center. An arrival
+means a launched unit came within that radius of any defender hall,
+including foundations. These distances use both players' recorded
+positions for retrospective scoring. They do not prove a path was open
+or an attack connected. A scout can draw the entire attack back even
+when both launch receipts match. Check arrival, worker losses and
+completed expansions together.
+
+`first_wave_exchange` attributes kills and losses by type to the original
+launch tags through the shared cutoff. It counts enemy-credited deaths.
+Reinforcements of the same type do not inherit the first wave's credit.
+Missing killer tags cannot establish a kill by that wave.
 
 Record the first guard Move, Hold and shot, any path around the ends,
 and losses on **both** sides at the common cutoff. A unit occupying the

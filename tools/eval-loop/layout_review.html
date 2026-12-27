@@ -37,7 +37,12 @@ details{margin:1.1em 0}summary{cursor:pointer}strong{color:#fff}#alert{color:#ff
 <p>We compare the first Barracks, Gateway or Pool to the main and the first new town hall completed on our half by six minutes. We use the foundation location even if the hall went up later or lifted. This can reveal forward placement. It cannot prove the building sealed a ramp. Each game gets equal weight and needs three distinct pro replays with both locations.</p>
 <div id="second-hall"></div>
 <details open><summary>Second town hall by our opening and the opponent’s opening</summary><div id="second-hall-openings"></div></details>
-<h2>First production in matching openings</h2>
+<h2>Are we starting later or building elsewhere?</h2>
+<p>For each first Barracks, Gateway or Spawning Pool, compare the start and site together. At least three professional games must share the played matchup, both opening labels and game phase. Sites and build steps may differ. The map column counts sides with three or more same-map peers. Each side gets one vote. Positive time differences mean we started later.</p>
+<div id="producer"></div>
+<details><summary>Compare by both openings</summary><div id="producer-openings"></div></details>
+<details><summary>Review the largest timing differences</summary><div id="producer-games"></div></details>
+<h2>How fast do we execute the same construction sequence?</h2>
 <p>Compare the first Depot completion to Barracks start, Pylon completion to Gateway start, or first expansion Hatchery start to Pool start. A negative interval means production started first. This section uses the account, matchup and other game filters above.</p>
 <p>Each comparison requires the same played matchup and construction order through the two starts. Both buildings must serve the same role and be similarly placed. We require at least three distinct professional replays per benchmark. If fewer than three peers share the known opponent opening, the wider comparison is reported separately. Differences average each side’s gap from its own peers, in game seconds. Positive means later.</p>
 <div id="timing"></div>
@@ -90,6 +95,29 @@ function table(id,keys,values){
 }
 function link(g,t){
  return '<a href="'+encodeURIComponent(g.key)+'.html#t'+Math.floor(t/672)*30+'">'+escapeText(g.id)+'</a>';
+}
+function producerRow(labels,group){
+ const matched=group.filter(g=>g.producer_timing_status==='matched').map(g=>g.producer_timing);
+ const mean=f=>matched.reduce((s,t)=>s+f(t),0)/matched.length;
+ const count=status=>group.filter(g=>g.producer_timing_status===status).length;
+ return [...labels,matched.length+'/'+group.length,matched.filter(t=>t.same_map>=3).length,
+  pair(mean(t=>t.tick)/22.4,mean(t=>t.pro.tick)/22.4),num(mean(t=>t.delta.tick)/22.4),
+  pair(mean(t=>t.distance),mean(t=>t.pro.distance)),pair(mean(t=>t.forward),mean(t=>t.pro.forward)),
+  ['sparse','unknown_opening','missing_producer'].map(count).join(' / ')];
+}
+function renderProducers(rows,labels,groups,keys){
+ const columns=['Matched / sides','Same map','Start (s)','Start Δ (s)','Distance (tiles)','Forward (tiles)','Sparse / unknown opening / missing'];
+ table('producer',['Race or matchup',...columns],labels.map(label=>
+  producerRow([label],rows.filter(g=>g.matchup.startsWith(label)))));
+ table('producer-openings',[...keys,...columns],groups.map(({labels,sides})=>producerRow(labels.map(escapeText),sides)));
+ table('producer-games',['Game','Account','Matchup','Our opening','Faced','Map','Building','Same map / peers','Start (s)','Distance (tiles)'],
+  rows.filter(g=>g.producer_timing_status==='matched')
+   .sort((a,b)=>Math.abs(b.producer_timing.delta.tick)-Math.abs(a.producer_timing.delta.tick))
+   .slice(0,120).map(g=>{
+    const t=g.producer_timing;
+    return [link(g,t.tick),...[g.name,g.matchup,g.opening,g.against,g.map,t.kind].map(escapeText),
+     t.same_map+'/'+t.peer_count,pair(t.tick/22.4,t.pro.tick/22.4),pair(t.distance,t.pro.distance)];
+   }));
 }
 function renderTiming(rows,labels){
  const accounts=new Map(), examples=new Map();
@@ -206,7 +234,9 @@ function render(){
  table('second-hall',['Race or matchup',...hallColumns],h);
  table('second-hall-openings',[...keys,...hallColumns],
   byOpening.map(({labels,sides})=>hallRow(labels.map(escapeText),sides)));
- renderTiming(rows,p.map(row=>row[0]));
+ const labels=p.map(row=>row[0]);
+ renderProducers(rows,labels,byOpening,keys);
+ renderTiming(rows,labels);
  const doorColumns=['Evidence','Sampled / all sides','Both labels match','Wider matchup','Sparse sides'];
  table('doors',['Race or matchup',...doorColumns],d);
  table('door-openings',[...keys,...doorColumns],byOpening.flatMap(({labels,sides})=>

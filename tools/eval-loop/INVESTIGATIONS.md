@@ -34,13 +34,25 @@ decisions. Historical Racket experiments are outside the active queue.
    and took Probe losses. An inside rally alone also failed. Close both
    changes. Reuse all saved starts, including the opposite spawn.
 
-   Next address the decision to commit the whole first force before
-   scouting. In ZvZ on Pylon, eight Lings left before the first sighting
-   and the ten-Ling raid killed eight Drones. Waiting for the expansion
-   cost supply in ZvT and ZvZ. Staging outside instead lost 21 Drones
-   to a bypass on Ley Lines. Test whether splitting the initial force
-   keeps a path to the mineral lines while confirming the threat. Check
-   the control's first departure and both mineral lines in each spawn.
+   **Dec 26, false recall at the natural.** See `patrol-2050/report.md`.
+   One scout at an unfinished Hatchery turned the entire scripted attack
+   around. Two reinforcements were already nearby. Keep the construction
+   warning and let the local interception run before recalling everyone.
+   On Pylon the original wave turned back before arrival in 5/5 source
+   controls and 0/7 final trials. Mean first arrival moved from 187 to
+   132 seconds. Only one group matched every launch detail. There was
+   no consistent gain in worker kills. Close the scout and emergency
+   spending experiments. Both changed the fight or the economic cost
+   of the defense. Neither demonstrated a better overall opening.
+
+   Run `wall_pressure.py --rush-goal --vary-attacker` to check the live
+   Zerg rush policy. Its twelve Lings did reach the defender against
+   the scout. On Pylon the deployed wave lost 36 Lings across three
+   starts, killed 20 Lings and no Drones. Short melee assists still lost
+   all 36 and hurt worker kills on Ley Lines. Keep the current targeting.
+   Check whether the first reachable mineral line offers a better route
+   than attacking the defended foundation. Compare both openings and
+   the map, initial path, casualties and any resulting expansion delay.
 
    **Dec 26, first contact at the natural.** See `natural-1946/report.md`
    and the [12 Pool drill](WALL-DRILLS.md#exercise-a-wall-during-construction).

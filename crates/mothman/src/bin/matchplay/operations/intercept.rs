@@ -42,7 +42,7 @@ impl Operations {
         let mut bases: Vec<_> = world
             .allies
             .values()
-            .filter(|b| town_hall(b, world) && b.progress >= 1.)
+            .filter(|b| town_hall(b, world) && (b.progress >= 1. || self.wave_aborted))
             .collect();
         bases.sort_by_key(|u| u.tag);
         // Allocate separate responders to simultaneous air and ground
@@ -59,6 +59,9 @@ impl Operations {
                     .filter(|e| {
                         if air || e.kind == BURROWED_MINE {
                             base.assigned_harvesters > 0
+                        } else if self.wave_aborted {
+                            // A contested foundation can end an opening before it takes damage.
+                            true
                         } else {
                             (base.health < base.health_max || base.shield < base.shield_max)
                                 && distance(xy(base), xy(e))
@@ -70,6 +73,7 @@ impl Operations {
                     continue;
                 }
                 let mine = raid.iter().any(|e| e.kind == BURROWED_MINE);
+                let local_response = self.wave_aborted && !air && !mine;
                 // Include the visible support behind the attackers. A
                 // losing engagement belongs to the army's regroup logic.
                 if !air && !mine && !guard::contestable(base, data, force, visible) {
@@ -103,7 +107,7 @@ impl Operations {
                     let reach = if air { k.air_range } else { k.ground_range };
                     let capable =
                         reach > 0. && k.movement_speed > 0. && k.food_required > 0. && !u.lifted();
-                    if !capable {
+                    if !capable || (local_response && !local(u)) {
                         continue;
                     }
                     // Reinforce across the gap between bases, up to two base
@@ -121,13 +125,23 @@ impl Operations {
                     {
                         continue;
                     }
-                    let fighting = in_local_combat(u, data, &raid);
-                    // SC2 offsets group destinations to preserve formation.
+                    // A moving raider can close the gap before the responders'
+                    // original attack point updates. Keep counting that approach.
+                    let tolerance = if local_response {
+                        ASSEMBLY_RADIUS
+                    } else {
+                        ARRIVAL_RADIUS
+                    };
                     let returning = self.retreat.owns_route(u)
                         && u.orders[0]
                             .point
-                            .is_some_and(|p| distance(p, goal) <= ARRIVAL_RADIUS);
-                    let busy = fighting || returning;
+                            .is_some_and(|p| distance(p, goal) <= tolerance);
+                    let pursuing = local_response
+                        && u.orders.first().is_some_and(|o| {
+                            matches!(o.ability, ATTACK | 3674)
+                                && raid.iter().any(|e| e.tag == o.target)
+                        });
+                    let busy = in_local_combat(u, data, &raid) || returning || pursuing;
                     if busy
                         || can_recall(
                             u.orders.is_empty(),

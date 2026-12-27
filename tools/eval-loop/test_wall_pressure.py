@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import pytest
 import wall_pressure as pressure
+from wave_review import wave_exchange, wave_routes
 
 
 def receipt():
@@ -34,10 +35,10 @@ def receipt():
     host["study"]["frames"][2]["commands"] = [
         {"code": 1, "ability": 23, "point": [8.5, 9.5], "tags": [3]},
     ]
-    host["study"]["frames"][2]["units"] = [[3, False, 105]]
+    host["study"]["frames"][2]["units"] = [[3, False, 105, 1, 2, 35]]
     guest["study"]["frames"][2]["commands"] = [action, {**action, "code": 6}]
     game = {
-        "buildings": [[3, 1, "SpawningPool", 2, 2, 5]],
+        "buildings": [[3, 1, "SpawningPool", 2, 2, 5, None, 15]],
         "born": [[7, 1, "Zergling"]],
         "kills": [
             [12, 2, "Probe", 8, 9, "Zergling", False],
@@ -73,6 +74,21 @@ def test_pair_requires_each_start_and_ling_birth_clock():
     assert pressure.match_key(changed[0]) != key
     changed[0]["replay_end_loop"] = 11
     assert pressure.eligible(changed, [8.5, 9.5], 12) == "missing requested cutoff"
+
+
+def test_ladder_launch_must_agree_with_the_actual_ling_orders():
+    evidence, report, game, tags = receipt()
+    host = report["host"]
+    host.update(rush_goal=True, rush={"exit": None})
+    home = [8.5, 9.5]
+    assert pressure.launch(host, game, home) == (None, set())
+    host["rush"]["exit"] = {
+        "launched": {"tick": 8, "live_units": 1, "ordered_units": 1}
+    }
+    assert pressure.launch(host, game, home) == (evidence["launch"], tags)
+    host["rush"]["exit"]["launched"]["ordered_units"] = 2
+    with pytest.raises(ValueError, match="accepted Ling attack"):
+        pressure.launch(host, game, home)
 
 
 def test_launch_requires_accepted_attack_on_defender_home():
@@ -138,6 +154,258 @@ def test_guard_receipts_and_tracker_deaths_through_cutoff():
     deaths = row["casualties"]["guest"]
     assert deaths["enemy_credited_worker_deaths"] == 1
     assert deaths["enemy_credited_deaths"][0]["loop"] == 12
+
+
+def test_pressure_tracks_own_routes_and_each_mineral_line_under_player_vision():
+    evidence, report, game, _ = receipt()
+    report["host"]["player_id"] = 2
+    report["guest"]["player_id"] = 1
+    guest = report["guest"]
+    _, opening, wave, cutoff = guest["study"]["frames"]
+    ling = (1 << 32) + 3
+    main = [2, False, 59, 40.5, 40.5, 100]
+    natural = [5, False, 59, 57.5, 40.5, 80]
+    away = [10, False, 73, 40, 39, 50]
+    home = [11, False, 74, 57, 39, 80]
+    worker = [12, False, 84, 42, 38, 20]
+    enemy = [ling, True, 105, 60, 42, 35]
+    opening["units"] = [main, away, home, worker, enemy]
+    opening["enemy_cells"] = [[ling, 1]]
+    attack = {
+        "source": pressure.ARMY,
+        "code": 1,
+        "ability": 23,
+        "queue": False,
+        "point": [1.5, 2.5],
+        "tags": [away[0], worker[0], ling],
+    }
+    opening["commands"] = [attack, {**attack, "code": 2, "tags": [home[0]]}]
+    wave["units"] = [main, natural, away, home, worker, enemy]
+    wave["commands"] = [{**attack, "tags": [home[0]]}]
+    wave["enemy_cells"] = [[ling, 2]]
+    cutoff["units"] = [main, away, home]
+    evidence["starts"]["guest"]["home"] = main[3:5]
+    game["minerals"] = [[43, 42], [45, 42], [60, 42], [61, 42]]
+    game["buildings"] = [
+        [0, 1, "Nexus", 40, 40, 0, None, 40],
+        [5, 1, "Nexus", 57, 40, None, 9, 41],
+        [0, 2, "Hatchery", 1, 2, 0, None, 42],
+    ]
+    death = {
+        "loop": 12,
+        "side": 1,
+        "kind": "Probe",
+        "tag": 12,
+        "killer_side": 2,
+        "killer_tag": 3,
+        "point": [42, 38],
+    }
+    # Reusing an index with another recycle value must not match the first wave.
+    game["worker_deaths"] = [death, {**death, "tag": 13, "killer_tag": 4}]
+    guest["score"] = {"player_id": 2, "collected_minerals": 200}
+    report["host"]["score"] = {"player_id": 2, "collected_minerals": 175}
+    row = pressure.outcome((evidence, report, game, {ling}), 12)
+    study = row["pressure"]
+    assert study["first_enemy_sight"] == study["first_wave_sight"] == 8
+    assert [route["tag"] for route in study["routes_before_wave_sight"]] == [away[0]]
+    main_line, expansion = study["mineral_lines_at_wave_sight"]
+    assert main_line["local_defenders"][0]["ordered_toward_enemy_start"]
+    assert [u["tag"] for u in expansion["local_defenders"]] == [home[0]]
+    defender = study["economy"]["guest"]
+    assert defender["workers_at_wave_sight"] == [worker[0]]
+    assert defender["workers_at_cutoff"] == []
+    assert defender["collected_minerals"] is None
+    assert study["economy"]["host"]["collected_minerals"] == 175
+    totals = pressure.attempt_totals(row)
+    assert totals["main_defenders_at_wave_sight"] == 0
+    assert totals["expansion_defenders_at_wave_sight"] == 1
+    assert totals["defender_unfinished_halls_removed"] == 1
+    assert totals["defender_worker_deaths_credited_to_wave"] == 1
+
+
+def test_aggregate_excludes_groups_without_the_metric_in_both_arms():
+    evidence = receipt()[0]
+    attempts = [
+        {
+            **evidence,
+            "arm": arm,
+            "replay_sha256": arm + str(birth),
+            "launch": {**evidence["launch"], "ling_births": [birth]},
+            "totals": {"income": value},
+        }
+        for arm, birth, value in (
+            ("baseline", 7, 10),
+            ("candidate", 7, 15),
+            ("baseline", 6, 100),
+            ("candidate", 6, None),
+        )
+    ]
+    summary = pressure.matched_results(attempts)["complete"]
+    assert summary["matched_groups"] == 2
+    assert summary["metric_coverage"]["income"] == {
+        "groups": 1,
+        "baseline": 1,
+        "candidate": 1,
+    }
+    assert summary["baseline"]["income"] == 10
+    assert summary["candidate"]["income"] == 15
+
+
+def test_first_wave_exchange_tracks_only_credited_kills_and_losses_by_cutoff():
+    game = {
+        "unit_deaths": [
+            {
+                "loop": 10,
+                "tag": 4,
+                "killer_tag": 3,
+                "kind": "Queen",
+                "killer_kind": "Zergling",
+            },
+            {
+                "loop": 11,
+                "tag": 5,
+                "killer_tag": 8,
+                "kind": "Drone",
+                "killer_kind": "Zergling",
+            },
+            {
+                "loop": 12,
+                "tag": 3,
+                "killer_tag": None,
+                "kind": "Zergling",
+                "killer_kind": None,
+            },
+            {
+                "loop": 13,
+                "tag": 8,
+                "killer_tag": 9,
+                "kind": "Zergling",
+                "killer_kind": "Drone",
+            },
+        ]
+    }
+    assert wave_exchange(game, {3, 9}, 12) == {
+        "killed_by_type": {"Queen": 1},
+        "lost_to_type": {"unknown": 1},
+    }
+    assert wave_exchange({}, {3, 9}, 12) is None
+
+
+def test_wave_orders_distinguish_home_guarding_return_and_hall_arrival():
+    evidence, report, game, _ = receipt()
+    evidence["starts"]["guest"]["home"] = [60.5, 2.5]
+    wave_tags = {3, 4, 5}
+    main = [21, False, 59, 60.5, 2.5, 100]
+    expansion = [22, False, 59, 44.5, 2.5, 20]
+    scout = [201, True, 73, 4, 3, 20]
+    stale = [202, True, 73, 5, 3, 20]
+    attack = {
+        "source": pressure.ARMY,
+        "ability": 23,
+        "code": 1,
+        "queue": False,
+        "target": scout[0],
+        "tags": [3, 5, 99],
+    }
+
+    def frame(tick, points, commands=()):
+        return {
+            "tick": tick,
+            "units": [[tag, False, 105, x, 2.5, 35] for tag, x in points]
+            + [scout, stale],
+            "enemy_cells": [[201, 2], [202, 1]],
+            "commands": list(commands),
+        }
+
+    host = [
+        frame(8, [(3, 2), (4, 2), (5, 2)], [attack]),
+        frame(
+            12,
+            [(3, 40), (4, 23), (5, 4), (99, 40)],
+            [
+                {**attack, "code": 2, "tags": [4]},
+                {**attack, "queue": True, "tags": [4]},
+                {**attack, "target": stale[0], "tags": [4]},
+                attack,
+            ],
+        ),
+        frame(
+            16,
+            [(3, 13), (4, 23), (5, 4)],
+            [
+                {
+                    **attack,
+                    "ability": 16,
+                    "target": None,
+                    "point": [2, 3],
+                    "tags": [4, 5],
+                },
+            ],
+        ),
+        frame(20, [(3, 4), (4, 4), (5, 4)]),
+    ]
+    report["host"]["study"]["frames"] = host
+    report["guest"]["study"]["frames"] = [
+        {"tick": f["tick"], "units": [main, expansion]} for f in host
+    ]
+    attempt = evidence, report, game, wave_tags
+    routes = wave_routes(attempt, 20)
+    first = routes["return_orders"][0]
+    assert first["new_return_tags"] == [3]
+    assert first["ordered_wave_tags_already_home"] == [5]
+    assert first["wave_tags_at_defender_halls"] == [3]
+    assert [u["tag"] for u in first["visible_defender_units"]] == [scout[0]]
+    assert routes["return_ordered_tags"] == [3, 4]
+    assert routes["return_scope"] == "partial"
+    assert routes["first_arrival_loop"] == 12
+    assert routes["arrivals"] == {3: {"loop": 12, "hall_tags": [expansion[0]]}}
+    assert routes["observed_back_at_host_start"] == {3: 16, 4: 20}
+    host[2]["units"][2][3] = 30
+    assert wave_routes(attempt, 20)["return_scope"] == "whole"
+    assert wave_routes(attempt, 12)["return_scope"] == "none"
+
+
+@pytest.mark.parametrize("vary_attacker", [True, False])
+def test_pinned_binaries_follow_the_varied_side(tmp_path, monkeypatch, vary_attacker):
+    hashes = {"a": "old", "b": "new", "o": "fixed", "m": "map"}
+    monkeypatch.setattr(pressure, "sha256", hashes.__getitem__)
+    loaded = []
+
+    def read(report, replay, inputs, seed, race, cutoff, *, rush_goal):
+        assert rush_goal
+        loaded.append((inputs["opponent"], inputs["defender"]))
+        return (
+            {"launch": None, "native_end_loop": 100, "replay_end_loop": 100},
+            report,
+            None,
+            set(),
+        )
+
+    monkeypatch.setattr(pressure, "read_attempt", read)
+    monkeypatch.setattr(pressure, "pressure_evidence", lambda *args: {})
+    for arm in ("baseline", "candidate"):
+        (tmp_path / arm).mkdir()
+        (tmp_path / arm / "attempt-01.json").write_text("{}")
+    args = Namespace(
+        opponent="o",
+        baseline="a",
+        candidate="b",
+        out=tmp_path,
+        attempts=1,
+        saved_only=True,
+        seed=1,
+        race="Zerg",
+        until=100,
+        spawn=[1.0, 1.0],
+        vary_attacker=vary_attacker,
+        rush_goal=True,
+    )
+    pressure.compare(args, "m")
+    assert loaded == (
+        [("old", "fixed"), ("new", "fixed")]
+        if vary_attacker
+        else [("fixed", "old"), ("fixed", "new")]
+    )
 
 
 def test_saved_only_never_launches(tmp_path, monkeypatch):

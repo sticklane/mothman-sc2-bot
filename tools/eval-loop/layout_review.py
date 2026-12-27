@@ -428,6 +428,68 @@ def same_openings(game, other):
     )
 
 
+def first_producer(game):
+    """Use the first foundation even if it did not finish."""
+    kind = TIMING_BUILDINGS[game["matchup"][0]][1]
+    return next(
+        (b for b in game["locations"] if b["kind"] == kind and b["n"] == 1),
+        None,
+    )
+
+
+def producer_timing_key(game, site):
+    return (
+        game["matchup"],
+        game["opening"],
+        game["against"],
+        site["kind"],
+        "early" if site["tick"] <= OPEN else "later",
+    )
+
+
+def match_producer_timing(game, pools, rank, distinct):
+    """Compare first foundations without requiring the same site or build order."""
+    site = first_producer(game)
+    if site is None:
+        return None, "missing_producer"
+    key = producer_timing_key(game, site)
+    fields = ("tick", "distance", "forward")
+    result = {
+        "kind": site["kind"],
+        "phase": key[-1],
+        **{k: site[k] for k in fields},
+        "same_map": 0,
+        "peers": [],
+        "pro": None,
+        "delta": None,
+    }
+    if any(game[k] in (None, "", "Unknown") for k in ("opening", "against")):
+        return result, "unknown_opening"
+    candidates = {
+        (p["sha"], p["side"]): (p, b)
+        for p, b in pools.get(key, ())
+        if p["sha"] != game["sha"]
+    }
+    ranked = sorted((p for p, _ in candidates.values()), key=rank)
+    for p in distinct(ranked):
+        _, b = candidates[p["sha"], p["side"]]
+        result["same_map"] += norm_map(game["map"]) == norm_map(p["map"])
+        result["peers"].append(
+            {
+                "sha": p["sha"],
+                "side": p["side"],
+                "map": p["map"],
+                **{k: b[k] for k in fields},
+            }
+        )
+    count = len(result["peers"])
+    if count < 3:
+        return result, "sparse"
+    result["pro"] = {k: sum(p[k] for p in result["peers"]) / count for k in fields}
+    result["delta"] = {k: result[k] - result["pro"][k] for k in fields}
+    return result, "matched"
+
+
 def nearer_second_hall(game, site):
     """Retrospective site context. A second hall may finish after the producer."""
     for hall in game["locations"]:
@@ -450,10 +512,19 @@ def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WIND
     pools = defaultdict(list)
     reference_sites = {}
     timing_pools = defaultdict(list)
+    producer_timing_pools = defaultdict(list)
     observed = {key: {} for key in wall_windows}
     compare_timing_and_walls = subject in {"ladder", "practice"}
     for g in sides:
-        if g["split"] == reference and (g["year"] or 0) >= 2024:
+        if (g["year"] or 0) < 2024:
+            continue
+        if compare_timing_and_walls and g["split"] == "train":
+            producer = first_producer(g)
+            if producer is not None:
+                producer_timing_pools[producer_timing_key(g, producer)].append(
+                    (g, producer)
+                )
+        if g["split"] == reference:
             pools[g["matchup"]].append(g)
             reference_sites[g["sha"], g["side"]] = [
                 (placement_key(g, b), b) for b in g["locations"]
@@ -500,6 +571,9 @@ def attach(sides, *, reference="train", subject="ladder", wall_windows=WALL_WIND
             for key, until in wall_windows.items():
                 g[key] = match_wall(g, pool, peers, observed[key], until=until)
             g["timing"], g["timing_status"] = match_timing(g, timing_pools, peers)
+            g["producer_timing"], g["producer_timing_status"] = match_producer_timing(
+                g, producer_timing_pools, rank, peers
+            )
         available = defaultdict(list)
         for p in pool:
             for key, b in reference_sites[p["sha"], p["side"]]:
@@ -662,6 +736,16 @@ def cards(report):
         game["timing"] = g.get("timing")
         game["second_hall"] = g.get("second_hall")
         game["timing_status"] = g.get("timing_status")
+        producer = g.get("producer_timing")
+        game["producer_timing"] = (
+            {
+                **{k: v for k, v in producer.items() if k != "peers"},
+                "peer_count": len(producer["peers"]),
+            }
+            if producer is not None
+            else None
+        )
+        game["producer_timing_status"] = g.get("producer_timing_status")
         game["sites"] = [
             [
                 b["kind"],

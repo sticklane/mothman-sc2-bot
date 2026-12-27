@@ -317,6 +317,45 @@ class NativeDuelTest(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, "support tech"):
                                 run_duel(binary, map_path, guest_race=race, **options)
 
+    def test_ladder_zerg_rush_vs_standard_guest(self):
+        with (
+            TemporaryDirectory() as root,
+            patch("native_duel.subprocess.run") as execute,
+        ):
+            binary, map_path = self.files(root)
+            host, guest = reports()
+            host.update(
+                requested="Zerg",
+                race="Zerg",
+                expand=True,
+                cohesion=False,
+                rush_goal=True,
+            )
+            guest.update(
+                expand=True, cohesion=False, support_tech={}, wait_for_support=True
+            )
+            options = {
+                "host_race": "Zerg",
+                "host_rush_goal": True,
+                "guest_standard_opening": True,
+                "gas": True,
+                "expand": True,
+            }
+            execute.return_value.stdout = lines(host, guest)
+            run_duel(binary, map_path, **options)
+            command = execute.call_args.args[0]
+            self.assertEqual(command.count("--rush-goal"), 1)
+            self.assertNotIn("--twelve-pool", command)
+            for bad in (
+                {"host_twelve_pool": True},
+                {"guest_standard_opening": False},
+                {"host_race": "Terran"},
+                {"host_cohesion": True},
+            ):
+                with self.assertRaises(ValueError):
+                    run_duel(binary, map_path, **(options | bad))
+            self.assertEqual(execute.call_count, 1)
+
     def test_host_batch_waves_requires_twelve_pool_and_matching_host_report(self):
         with TemporaryDirectory() as root:
             binary, map_path = self.files(root)

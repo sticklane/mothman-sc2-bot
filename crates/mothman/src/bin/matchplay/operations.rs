@@ -451,6 +451,14 @@ impl Operations {
         if force.is_empty() {
             return groups;
         }
+        // An opening can stop spending on its attack without recalling the
+        // whole march. Keep existing orders while local units cover the raid.
+        if self.wave_aborted
+            && !covered.is_empty()
+            && visible.iter().all(|u| covered.contains(&u.tag))
+        {
+            return groups;
+        }
         if recall || (!self.departed && !self.first_departed) {
             let threat = self.building_threat(world, data, &visible, &covered, recall);
             if self.defend(threat, data, map, &force, &visible, external) || self.wave_aborted {
@@ -2501,6 +2509,47 @@ mod tests {
         ops.set_wave(None);
         ops.plan(&world, &data, &map, &army, &mut orders);
         assert_eq!(orders[0].tags, (12..=21).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn covered_expansion_does_not_recall_a_distant_wave() {
+        let (mut w, mut d, map, _) = ling_wave();
+        let ling = d.units.get_mut(&105).unwrap();
+        ling.ground_range = 0.1;
+        ling.movement_speed = 4.;
+        let mut natural = unit(25, 18, 14., 14.);
+        natural.progress = 0.7;
+        w.allies.insert(25, natural);
+        w.allies.insert(2, unit(2, 105, 14., 13.));
+        w.allies.insert(3, unit(3, 105, 13., 13.));
+        w.allies.insert(4, unit(4, 105, 40., 12.));
+        w.enemies.insert(20, unit(20, 105, 14., 4.));
+        let mut ops = Operations::default();
+        ops.abort_wave();
+        let plan = |ops: &mut Operations, w: &World| {
+            let mut orders = vec![];
+            ops.plan(w, &d, &map, &[2, 3, 4], &mut orders);
+            orders
+        };
+        let orders = plan(&mut ops, &w);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2, 3]);
+        assert_eq!(orders[0].target, Target::Point { x: 14., y: 4. });
+        ops.record(&action_for(&orders[0]), true);
+        for tag in [2, 3] {
+            w.allies.get_mut(&tag).unwrap().orders.push(Order {
+                ability: ATTACK,
+                point: Some((14., 4.)),
+                target: 0,
+            });
+        }
+        // The scout moved more than the arrival radius. Both orders still
+        // cover it. A second contact beyond local capacity must break the hold.
+        w.enemies.get_mut(&20).unwrap().y = 9.;
+        assert!(plan(&mut ops, &w).is_empty());
+        w.enemies.insert(21, unit(21, 105, 13., 10.));
+        w.enemies.insert(22, unit(22, 105, 12., 10.));
+        assert!(plan(&mut ops, &w).iter().any(|o| o.tags.contains(&4)));
     }
 
     #[test]

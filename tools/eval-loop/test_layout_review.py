@@ -256,6 +256,99 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(timing["production"], 3)
         self.assertEqual(timing["interval"], -4)
 
+    def test_first_producer_comparison_relaxes_site_and_order(self):
+        def replay(sha, *, split="train", side=1, x=19, tick=20, done=30):
+            game = scene()
+            game["buildings"] = [
+                [0, 1, "CommandCenter", 10, 10, 0, None, 9],
+                [8, 1, "SupplyDepot", 17, 10, 10, None, 5],
+                [tick, 1, "Barracks", x, 10, done, None, 6],
+                [OPEN + 50, 1, "Barracks", 22, 10, OPEN + 70, None, 7],
+            ]
+            return dict(
+                placement(game, 1),
+                sha=sha,
+                split=split,
+                side=side,
+                name="Us",
+                id=1,
+                key="1-1",
+                outcome="WIN",
+                time="2026",
+                enemy="Other",
+            )
+
+        local = replay("local", split="ladder")
+        # The first site was cancelled and its foundation preceded the Depot.
+        far = replay("far", x=58, tick=3, done=None)
+        far["map"] = "Away LE"
+        same_map = replay("same-map", tick=18)
+        duplicate = replay("same-map", side=2, tick=30)
+        sparse = replay("sparse", split="ladder", tick=OPEN + 10)
+        late = replay("late", tick=OPEN + 12)
+        unknown = replay("unknown", split="ladder")
+        unknown["opening"] = "Unknown"
+        missing = replay("missing", split="ladder")
+        missing["locations"] = [
+            b for b in missing["locations"] if b["kind"] != "Barracks"
+        ]
+        different_own = replay("different-own")
+        different_own["opening"] = "Unknown"
+        different_own["locations"][0]["tick"] = 20
+        different_enemy = replay("different-enemy")
+        different_enemy["against"] = "Hatchery first"
+        different_enemy["locations"][0]["tick"] = 20
+        different_matchup = replay("different-matchup")
+        different_matchup["matchup"] = "TvP"
+        held_out = replay("held-out", split="validation")
+        games = [
+            local,
+            sparse,
+            missing,
+            unknown,
+            same_map,
+            duplicate,
+            far,
+            replay("another", tick=24),
+            late,
+            different_matchup,
+            different_own,
+            different_enemy,
+            held_out,
+        ]
+        attach(games)
+        comparison = local["producer_timing"]
+        self.assertEqual(local["producer_timing_status"], "matched")
+        self.assertEqual(local["timing_status"], "sparse")
+        self.assertEqual(comparison["kind"], "Barracks")
+        self.assertEqual(comparison["phase"], "early")
+        self.assertEqual(comparison["same_map"], 2)
+        self.assertEqual(
+            [(p["sha"], p["side"], p["tick"]) for p in comparison["peers"]],
+            [("another", 1, 24), ("same-map", 1, 18), ("far", 1, 3)],
+        )
+        self.assertEqual(comparison["pro"]["tick"], 15)
+        self.assertEqual(comparison["delta"]["tick"], 5)
+        self.assertEqual(comparison["delta"]["distance"], -13)
+        self.assertLess(comparison["delta"]["forward"], 0)
+        self.assertEqual(sparse["producer_timing_status"], "sparse")
+        self.assertEqual(sparse["producer_timing"]["phase"], "later")
+        self.assertEqual(
+            [p["sha"] for p in sparse["producer_timing"]["peers"]], ["late"]
+        )
+        self.assertIsNone(sparse["producer_timing"]["pro"])
+        self.assertIsNone(sparse["producer_timing"]["delta"])
+        self.assertEqual(missing["producer_timing_status"], "missing_producer")
+        self.assertIsNone(missing["producer_timing"])
+        self.assertEqual(unknown["producer_timing_status"], "unknown_opening")
+        self.assertFalse(unknown["producer_timing"]["peers"])
+        payload = cards({"games": games, "requested": 4, "errors": []})
+        rendered = payload["games"][0]
+        self.assertEqual(rendered["producer_timing_status"], "matched")
+        self.assertEqual(rendered["producer_timing"]["peer_count"], 3)
+        self.assertNotIn("peers", rendered["producer_timing"])
+        self.assertEqual(rendered["timing_status"], "sparse")
+
     def test_timing_requires_the_verified_replay_side_and_actual_deployment(self):
         def entry(sha, side, split):
             return dict(placement(scene(), 1), sha=sha, side=side, split=split)

@@ -560,8 +560,15 @@ def run_duel(
         or (
             host_rush_goal
             and (
-                raid is None
-                or guest_race not in ("Zerg", "Protoss")
+                (
+                    raid is None
+                    and (
+                        not guest_standard_opening
+                        or host_race != "Zerg"
+                        or host_cohesion
+                    )
+                )
+                or (raid is not None and guest_race not in ("Zerg", "Protoss"))
                 or host_twelve_pool
                 or guard_expansion
             )

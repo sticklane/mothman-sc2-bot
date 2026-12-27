@@ -14,17 +14,21 @@ from layout_drills import compare_practice, practice_side
 from layout_review import OPEN
 from native_opening import resolve_map, sha256
 from opening_resilience import mining
-from play_review import parse
+from wave_review import (
+    ARMY,
+    ATTACK,
+    WORKER,
+    own_units,
+    pressure_evidence,
+    replay_evidence,
+)
 
 CAPS = (540, 260, 900)
 STUDY_START = 4
 HALL = {"Zerg": 86, "Protoss": 59, "Terran": 18}
-WORKER = {"Zerg": "Drone", "Protoss": "Probe", "Terran": "SCV"}
 WALL_GUARD = 22  # matchplay operations/routes.rs
 DEPOT_TOGGLE = {556, 558}
-ARMY = 2
 LING = 105
-ATTACK = {23, 3674}
 OPTIONS = {"gas": True, "expand": True, "cohesion": False}
 
 
@@ -44,6 +48,15 @@ def initial(side):
 
 def launch(host, game, home):
     receipt = host["stats"]["cheese_launch"]
+    if host.get("rush_goal"):
+        exit_reason = host["rush"]["exit"] or {}
+        if not (sent := exit_reason.get("launched")):
+            return None, set()
+        receipt = {
+            "tick": sent["tick"],
+            "live_lings": sent["live_units"],
+            "ordered_lings": sent["ordered_units"],
+        }
     if not receipt:
         return None, set()
     tick = receipt["tick"]
@@ -85,7 +98,7 @@ def launch(host, game, home):
     return {**receipt, "pool": pools[0], "ling_births": births, "target": home}, ordered
 
 
-def read_attempt(report, replay, inputs, seed, race, cutoff):
+def read_attempt(report, replay, inputs, seed, race, cutoff, *, rush_goal=False):
     native_duel.validate(
         "\n".join(json.dumps(report[s]) for s in ("host", "guest")),
         "Zerg",
@@ -94,7 +107,8 @@ def read_attempt(report, replay, inputs, seed, race, cutoff):
         cutoff,
         OPTIONS,
         study_from=STUDY_START,
-        host_twelve_pool=True,
+        host_twelve_pool=not rush_goal,
+        host_rush_goal=rush_goal,
         guest_archive_policy=native_duel.standard_guest_policy(race),
     )
     replay_hash = sha256(replay)
@@ -112,7 +126,7 @@ def read_attempt(report, replay, inputs, seed, race, cutoff):
                 f"hashes or seed differ from requested inputs for {replay}"
             )
 
-    game = parse(replay)
+    game = replay_evidence(replay)
     starts = {s: initial(report[s]) for s in ("host", "guest")}
     for side, start in starts.items():
         tracker_base = game["bases"].get(str(start["slot"]))
@@ -125,6 +139,7 @@ def read_attempt(report, replay, inputs, seed, race, cutoff):
         "replay": str(replay),
         "replay_sha256": replay_hash,
         "defender_sha256": inputs["defender"],
+        "attacker_sha256": inputs["opponent"],
         "engine_build": game["build"],
         "starts": starts,
         "launch": opening,
@@ -198,8 +213,10 @@ def outcome(attempt, cutoff):
             ),
             "enemy_credited_deaths": killed,
         }
+    pressure = pressure_evidence(attempt, cutoff)
     return {
         **evidence,
+        "pressure": pressure,
         "wall": guest["stats"].get("wall"),
         "accepted_guard_orders": [c for c in orders if c["code"] == 1],
         "rejected_guard_orders": [c for c in orders if c["code"] != 1],
@@ -223,21 +240,14 @@ def outcome(attempt, cutoff):
             ),
             None,
         ),
-        "first_wave_seen": next(
+        "first_wave_seen": pressure["first_wave_sight"],
+        "first_wave_alive": next(
             (
-                f["tick"]
-                for f in frames
-                if f["tick"] <= cutoff
-                and any(
-                    tag in tags and status == 2
-                    for tag, status in f.get("enemy_cells", [])
-                )
+                sum(tag in tags for tag in own_units(frame))
+                for frame in reversed(report["host"]["study"]["frames"])
+                if frame["tick"] == cutoff and frame.get("units") is not None
             ),
             None,
-        ),
-        "first_wave_alive": sum(
-            u[0] in tags and not u[1]
-            for u in report["host"]["study"]["frames"][-1]["units"]
         ),
         "casualties": casualties,
     }
@@ -263,17 +273,101 @@ def comparison(baseline, candidate, cutoff):
     }
 
 
-def defender_totals(attempt, cutoff):
-    row = outcome(attempt, cutoff)
+def attempt_totals(row):
     losses = row["casualties"]["guest"]
     mobile = sum(not k["structure"] for k in losses["enemy_credited_deaths"])
     workers = losses["enemy_credited_worker_deaths"]
-    return {
+    study = row["pressure"]
+    routes = study["routes_before_wave_sight"]
+    lines = study["mineral_lines_at_wave_sight"]
+    totals = {
         "worker_losses": workers,
         "mobile_nonworker_losses": mobile - workers,
         "structure_losses": len(losses["enemy_credited_deaths"]) - mobile,
         "guard_orders": len(row["accepted_guard_orders"]),
+        "first_wave_seen": study["first_wave_sight"],
+        "pre_wave_first_departure": routes[0]["loop"] if routes else None,
+        "pre_wave_initial_sent": (
+            sum(r["loop"] == routes[0]["loop"] for r in routes) if routes else 0
+        ),
+        "pre_wave_sent": len(routes),
+        "before_any_enemy_sight_sent": sum(
+            r["before_first_enemy_sight"] for r in routes
+        ),
+        "mineral_lines_at_wave_sight": len(lines) if lines is not None else None,
     }
+    exchange = study.get("first_wave_exchange")
+    if exchange is not None:
+        totals["first_wave_kills"] = sum(exchange["killed_by_type"].values())
+        totals["first_wave_losses"] = sum(exchange["lost_to_type"].values())
+    wave = study["first_wave_routes"]
+    if wave is not None:
+        returns = wave["return_orders"]
+        first_return = returns[0]["loop"] if returns else None
+        totals.update(
+            first_wave_first_return=first_return,
+            first_wave_return_ordered=len(wave["return_ordered_tags"]),
+            first_wave_observed_back=len(wave["observed_back_at_host_start"]),
+            first_wave_first_arrival=wave["first_arrival_loop"],
+            first_wave_arrived=len(wave["arrivals"]),
+            first_wave_arrived_before_return=sum(
+                first_return is None or r["loop"] <= first_return
+                for r in wave["arrivals"].values()
+            ),
+            **{
+                f"first_wave_return_{scope}": int(wave["return_scope"] == scope)
+                for scope in ("none", "partial", "whole")
+            },
+        )
+    for site in ("main", "expansion"):
+        local = [
+            line["local_defenders"] for line in lines or [] if line["site"] == site
+        ]
+        totals[f"{site}_defenders_at_wave_sight"] = (
+            len(
+                {
+                    u["tag"]
+                    for group in local
+                    for u in group
+                    if not u["ordered_toward_enemy_start"]
+                }
+            )
+            if local
+            else None
+        )
+    for arm, side in (("attacker", "host"), ("defender", "guest")):
+        economy = study["economy"][side]
+        for metric in (
+            "workers_at_wave_sight",
+            "workers_at_cutoff",
+            "worker_deaths_since_wave_sight",
+        ):
+            entries = economy[metric]
+            totals[f"{arm}_{metric}"] = len(entries) if entries is not None else None
+        for metric in ("collected_minerals", "collected_vespene"):
+            totals[f"{arm}_{metric}"] = economy[metric]
+        halls = economy["town_halls"]
+        totals[f"{arm}_completed_halls_at_cutoff"] = sum(
+            h["finished"] is not None and h["removed"] is None for h in halls
+        )
+        totals[f"{arm}_completed_halls_lost"] = sum(
+            h["finished"] is not None and h["removed"] is not None for h in halls
+        )
+        totals[f"{arm}_unfinished_halls_removed"] = sum(
+            h["finished"] is None and h["removed"] is not None for h in halls
+        )
+    deaths = study["economy"]["guest"]["worker_deaths_since_wave_sight"]
+    totals["defender_worker_deaths_credited_to_wave"] = (
+        sum(d["killed_by_first_wave"] for d in deaths)
+        if deaths is not None
+        and all(d["killed_by_first_wave"] is not None for d in deaths)
+        else None
+    )
+    return totals
+
+
+def defender_totals(attempt, cutoff):
+    return attempt_totals(outcome(attempt, cutoff))
 
 
 def matched_results(attempts):
@@ -295,26 +389,54 @@ def matched_results(attempts):
             groups[key][row["arm"]].append(row)
         shared = [g for g in groups.values() if g["baseline"] and g["candidate"]]
         summary = {"matched_groups": len(shared), "all_groups": len(groups)}
-        for arm in ("baseline", "candidate"):
-            summary[arm] = {"games": sum(len(g[arm]) for g in shared)}
-            if shared:
-                for metric in shared[0][arm][0]["totals"]:
-                    summary[arm][metric] = mean(
-                        mean(r["totals"][metric] for r in g[arm]) for g in shared
-                    )
+        arms = ("baseline", "candidate")
+        metrics = dict.fromkeys(
+            metric
+            for g in shared
+            for arm in arms
+            for r in g[arm]
+            for metric in r["totals"]
+        )
+        summary.update(
+            {arm: {"games": sum(len(g[arm]) for g in shared)} for arm in arms}
+        )
+        for metric in metrics:
+            values = [
+                [
+                    [
+                        r["totals"][metric]
+                        for r in g[arm]
+                        if r["totals"].get(metric) is not None
+                    ]
+                    for arm in arms
+                ]
+                for g in shared
+            ]
+            available = [pair for pair in values if all(pair)]
+            summary.setdefault("metric_coverage", {})[metric] = {
+                "groups": len(available),
+                **{
+                    arm: sum(len(pair[i]) for pair in available)
+                    for i, arm in enumerate(arms)
+                },
+            }
+            for i, arm in enumerate(arms):
+                summary[arm][metric] = (
+                    mean(mean(pair[i]) for pair in available) if available else None
+                )
         result[label] = summary
     return result
 
 
-def review_layouts(attempts, matchup, reference, through):
-    """Grade every captured defender, even when launch drift prevents a pair."""
+def review_layouts(attempts, matchup, reference, through, *, participant="guest"):
+    """Grade each capture, even when launch drift prevents a pair."""
     games = []
     for receipt in attempts:
         if "replay" not in receipt:
             continue
         path = Path(receipt["replay"]).with_suffix(".json")
         game = practice_side(
-            path, receipt["replay_sha256"], matchup, participant="guest"
+            path, receipt["replay_sha256"], matchup, participant=participant
         )
         games.append(
             dict(game, arm=receipt["arm"], attempt=receipt["attempt"], profile=matchup)
@@ -322,6 +444,11 @@ def review_layouts(attempts, matchup, reference, through):
     if not games:
         return None
     return compare_practice(games, reference, until=min(OPEN, through))
+
+
+def participants(candidate, opponent, vary_attacker):
+    """Return the attacking host and defending guest in engine order."""
+    return (candidate, opponent) if vary_attacker else (opponent, candidate)
 
 
 def compare(args, level):
@@ -338,13 +465,15 @@ def compare(args, level):
     log = []
 
     def load(arm, receipt, report):
+        host, guest = participants(pinned[arm], pinned["opponent"], args.vary_attacker)
         return read_attempt(
             report,
             receipt.with_suffix(".SC2Replay"),
-            {**pinned, "defender": pinned[arm]},
+            {**pinned, "opponent": host, "defender": guest},
             args.seed,
             args.race,
             args.until,
+            rush_goal=args.rush_goal,
         )
 
     selected = None
@@ -362,11 +491,14 @@ def compare(args, level):
                         f"use --saved-only with linked receipts at {receipt.parent}"
                     )
                 receipt.parent.mkdir(parents=True, exist_ok=True)
+                host, guest = participants(
+                    getattr(args, arm), args.opponent, args.vary_attacker
+                )
                 try:
                     report = native_duel.run_duel(
-                        args.opponent,
+                        host,
                         level,
-                        guest_binary=getattr(args, arm),
+                        guest_binary=guest,
                         replay=replay,
                         host_race="Zerg",
                         guest_race=args.race,
@@ -375,7 +507,8 @@ def compare(args, level):
                         loop_limit=args.until,
                         timeout=args.timeout,
                         study_from=STUDY_START,
-                        host_twelve_pool=True,
+                        host_twelve_pool=not args.rush_goal,
+                        host_rush_goal=args.rush_goal,
                         guest_standard_opening=True,
                         **OPTIONS,
                     )
@@ -393,7 +526,15 @@ def compare(args, level):
             reason = eligible(attempt, args.spawn, args.until)
             log.append({"arm": arm, "attempt": index, "excluded": reason, **attempt[0]})
             if reason in (None, "different defender spawn"):
-                log[-1]["totals"] = defender_totals(attempt, args.until)
+                row = outcome(attempt, args.until)
+                log[-1].update(pressure=row["pressure"], totals=attempt_totals(row))
+            else:
+                through = min(
+                    args.until,
+                    attempt[0]["native_end_loop"],
+                    attempt[0]["replay_end_loop"],
+                )
+                log[-1]["pressure"] = pressure_evidence(attempt, through)
             if reason or selected is not None:
                 continue
             key = match_key(attempt[0])
@@ -415,6 +556,16 @@ def main():
     for name in ("baseline", "candidate", "opponent", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--map", required=True, help="SC2Map basename under arena/maps")
+    parser.add_argument(
+        "--rush-goal",
+        action="store_true",
+        help="Use the Zerg ladder rush goal on both attacking arms in place of the scripted 12 Pool.",
+    )
+    parser.add_argument(
+        "--vary-attacker",
+        action="store_true",
+        help="Compare two 12 Pool attackers against a fixed defender. Race and spawn always describe the defender.",
+    )
     parser.add_argument(
         "--reference", type=Path, help="Override the local pro layout index"
     )
@@ -450,12 +601,21 @@ def main():
     reference = (
         args.reference or arena / "replay-review-867078a6/situations/layouts.json"
     )
-    try:
-        layouts = review_layouts(attempts, matchup, reference, args.until)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        # Keep the duel and allow offline regrading after repairing the index.
-        layouts = {"error": str(exc), "reference": str(reference)}
-        print("Pressure layout grading unavailable", exc, file=sys.stderr)
+
+    def grade(participant, played):
+        try:
+            return review_layouts(
+                attempts, played, reference, args.until, participant=participant
+            )
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            # Keep the duel and allow independent offline regrading of either side.
+            print(
+                "Pressure layout grading unavailable", participant, exc, file=sys.stderr
+            )
+            return {"error": str(exc), "reference": str(reference)}
+
+    layouts = grade("guest", matchup)
+    attacker_layouts = grade("host", "Zv" + args.race[0])
     print(
         json.dumps(
             {
@@ -463,6 +623,9 @@ def main():
                 "seed": args.seed,
                 "race": args.race,
                 "matchup": matchup,
+                "varied_side": "attacker" if args.vary_attacker else "defender",
+                "attacker_policy": "rush_goal" if args.rush_goal else "twelve_pool",
+                "attacker_layouts": attacker_layouts,
                 "defender_spawn": args.spawn,
                 "caps": CAPS,
                 "requested_cutoff": args.until,
@@ -477,7 +640,7 @@ def main():
     )
     if pair is None:
         print(
-            "No pair matched both starts and the confirmed 12 Pool launch.",
+            "No pair matched both starts and the confirmed opening attack.",
             file=sys.stderr,
         )
         return 1
