@@ -385,6 +385,7 @@ def validate_front_evidence(
     *,
     advance=False,
     focus=False,
+    worker_focus=None,
     attack_base=False,
     kite=False,
     withdraw=None,
@@ -493,6 +494,48 @@ def validate_front_evidence(
         raise ValueError("missing or unexpected worker attack evidence")
     if worker_raid and len({row[1] for row in targets}) > planned:
         raise ValueError("unexpected worker raiders")
+    worker_waves = [wave for wave in defenders if wave["kind"] in (45, 84, 104)]
+    mixed_targets = (
+        evidence.get("worker_focus_targets", []) if isinstance(evidence, dict) else []
+    )
+    recorded_focus = (
+        evidence.get("worker_focus") if isinstance(evidence, dict) else None
+    )
+    if recorded_focus != worker_focus or not isinstance(mixed_targets, list):
+        raise ValueError("missing or unexpected mixed worker focus evidence")
+    if worker_focus is not None:
+        if (
+            worker_focus not in ("combat", "worker")
+            or not advance
+            or focus
+            or not worker_waves
+            or len(worker_waves) == len(defenders)
+            or not mixed_targets
+        ):
+            raise ValueError("missing or unexpected mixed worker focus evidence")
+        first_worker_tick = min(wave["tick"] for wave in worker_waves)
+        last = {}
+        for row in mixed_targets:
+            if (
+                not isinstance(row, list)
+                or len(row) != 4
+                or any(type(value) is not int or value <= 0 for value in row)
+            ):
+                raise ValueError("invalid mixed worker focus order")
+            tick, actor, target, kind = row
+            prior_tick, prior_target = last.get(actor, (first_worker_tick + 4, None))
+            if (
+                tick % 4
+                or tick <= prior_tick
+                or target == prior_target
+                or ((kind in (45, 84, 104, 268)) != (worker_focus == "worker"))
+            ):
+                raise ValueError("invalid mixed worker focus order")
+            last[actor] = tick, target
+        if len(last) > sum(wave["count"] for wave in worker_waves):
+            raise ValueError("unexpected mixed worker focus actor")
+    elif mixed_targets:
+        raise ValueError("unexpected mixed worker focus evidence")
     moves = evidence.get("withdrawals", []) if isinstance(evidence, dict) else []
     if withdraw is not None:
         if (
@@ -533,7 +576,12 @@ def validate_front_evidence(
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", issued + len(targets) + extra if advance else len(steps)),
+                (
+                    "issued",
+                    issued + len(targets) + len(mixed_targets) + extra
+                    if advance
+                    else len(steps),
+                ),
             )
         )
         or evidence.get("focus") is not focus
@@ -854,6 +902,7 @@ def run_duel(
             raise ValueError("expected a raid specification object")
         zone = spec.get("zone")
         front = spec.get("front")
+        worker_focus = spec.get("worker_focus")
         if type(spec.get("worker_first", False)) is not bool or (
             spec.get("worker_first")
             and (front_drill or zone_drill or spec.get("focus") is not True)
@@ -904,6 +953,26 @@ def run_duel(
             or (zone_drill and guard_expansion)
         ):
             raise ValueError("expected a Terran host for the Liberator drill")
+        if worker_focus is not None:
+            guest_kinds = (
+                {wave["kind"] for wave in front if not wave["ally"]}
+                if front_drill
+                else set()
+            )
+            if (
+                worker_focus not in ("combat", "worker")
+                or guest_race != "Zerg"
+                or spec.get("advance") is not True
+                or spec.get("focus")
+                or spec.get("attack_base")
+                or spec.get("advance_points")
+                or any(spec.get(key) is not None for key in ("withdraw", "flight"))
+                or not guest_kinds.intersection((45, 84, 104))
+                or not guest_kinds.difference((45, 84, 104))
+            ):
+                raise ValueError(
+                    "worker focus requires an advancing mixed ground front"
+                )
         breach_at = spec.get("breach_at")
         if breach_at is not None:
             if not front_drill or guest_race != "Zerg":
@@ -1120,6 +1189,7 @@ def run_duel(
                     front,
                     advance=spec.get("advance", False),
                     focus=spec["focus"],
+                    worker_focus=worker_focus,
                     attack_base=spec.get("attack_base", False),
                     kite=spec.get("kite", False),
                     withdraw=spec.get("withdraw"),

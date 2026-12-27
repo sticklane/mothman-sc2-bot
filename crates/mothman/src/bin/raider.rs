@@ -6,7 +6,7 @@ use mothman::{
     actions::{Action, ActionAck, Target},
     perception::{ORACLE, beam_active, enemy_visible, worker},
     transport::game::{LocalGame, MatchObservation, Spawn},
-    world::{MapInfo, Unit, World},
+    world::{MapInfo, Unit, UnitData, World},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -41,6 +41,13 @@ enum Flight {
     Flyby,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum WorkerFocus {
+    Combat,
+    Worker,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raid {
@@ -52,6 +59,7 @@ struct Raid {
     focus: bool,
     #[serde(default)]
     worker_first: bool,
+    worker_focus: Option<WorkerFocus>,
     zone: Option<Zone>,
     front: Option<Vec<Wave>>,
     // Mobile front drills send each guest once toward the natural.
@@ -293,6 +301,20 @@ impl Raid {
         }
         let guest = |kind| self.spawn_waves().iter().any(|w| !w.ally && w.kind == kind);
         let guests = self.spawn_waves().iter().filter(|w| !w.ally);
+        if self.worker_focus.is_some()
+            && (race != "Zerg"
+                || self.front.is_none()
+                || !self.advance
+                || self.focus
+                || self.attack_base
+                || self.withdraw.is_some()
+                || self.flight.is_some()
+                || !self.advance_points.is_empty()
+                || !guests.clone().any(|w| matches!(w.kind, 45 | 84 | 104))
+                || !guests.clone().any(|w| !matches!(w.kind, 45 | 84 | 104)))
+        {
+            return Err("worker focus requires an advancing mixed ground front");
+        }
         let mut ships = guests.clone().filter(|w| payload(w.kind).is_some());
         let ship = ships.next();
         if ship.is_some() != self.flight.is_some() {
@@ -332,7 +354,9 @@ impl Raid {
         {
             return Err("Hatcheries and Queens require a passive Zerg front");
         }
-        if (!self.warp.is_empty() || guest(63) || (guest(84) && !worker_raid))
+        // Advancing Probes can accompany combat units. A stationary Probe
+        // still requires a complete construction drill.
+        if (!self.warp.is_empty() || guest(63) || (guest(84) && !self.advance))
             && (self.front.is_none()
                 || race != "Zerg"
                 || self.advance
@@ -512,6 +536,45 @@ impl Raid {
             .map(|(_, _, tag)| Target::Unit(tag))
     }
 
+    fn mixed_worker_target(
+        &self,
+        focus: WorkerFocus,
+        world: &World,
+        data: &UnitData,
+        previous: &Target,
+    ) -> Option<Target> {
+        let distance = |u: &Unit| (self.natural[0] - u.x).hypot(self.natural[1] - u.y);
+        world
+            .enemies
+            .values()
+            .filter(|u| {
+                u.health > 0.
+                    && !u.flying
+                    && !u.lifted()
+                    && !u.hallucination
+                    && enemy_visible(world, u)
+                    && !world.dead_units.contains(&u.tag)
+                    && match focus {
+                        WorkerFocus::Worker => worker(u),
+                        WorkerFocus::Combat => {
+                            !worker(u)
+                                && data.units.get(&u.kind).is_some_and(|kind| {
+                                    !kind.structure
+                                        && kind.weapons.iter().any(|weapon| weapon.damage > 0.)
+                                })
+                        }
+                    }
+            })
+            .min_by(|a, b| {
+                let changed = |u: &Unit| *previous != Target::Unit(u.tag);
+                changed(a)
+                    .cmp(&changed(b))
+                    .then(distance(a).total_cmp(&distance(b)))
+                    .then(a.tag.cmp(&b.tag))
+            })
+            .map(|u| Target::Unit(u.tag))
+    }
+
     fn target(&self, actor: &Unit, world: &World, range: f32) -> Option<Target> {
         if self.attack_base {
             let distance = |u: &Unit| (u.x - actor.x).hypot(u.y - actor.y);
@@ -663,6 +726,10 @@ struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     flight: Option<FlightLog>,
     worker_first: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_focus: Option<WorkerFocus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worker_focus_targets: Vec<(u32, u64, u64, u32)>,
     sentries: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     zone_orders: Vec<u32>,
@@ -767,6 +834,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         flight: raid.flight.as_ref().map(|_| FlightLog::default()),
         focus: raid.focus,
         worker_first: raid.worker_first,
+        worker_focus: raid.worker_focus,
         front_spawned: front.then_some(0),
         burrowed_frames: front.then_some(0),
         ..Stats::default()
@@ -1052,16 +1120,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 stats.beam_confirmed.insert(actor.tag, world.tick);
             }
-            let next = if let Some(tick) = raid.breach_at {
-                raid.breach_target(actor, &world, tick, ordered.get(&actor.tag))
-            } else if raid.focus
-                && (actor.kind == ORACLE || worker(actor))
-                && ordered.contains_key(&actor.tag)
-            {
-                Raid::worker_target(actor, &world)
-            } else {
-                raid.target(actor, &world, reaper_range.unwrap_or_default())
-            };
+            let worker_focus = raid.worker_focus.filter(|_| worker(actor));
+            let next =
+                if let (Some(focus), Some(previous)) = (worker_focus, ordered.get(&actor.tag)) {
+                    raid.mixed_worker_target(focus, &world, &data, previous)
+                } else if let Some(tick) = raid.breach_at {
+                    raid.breach_target(actor, &world, tick, ordered.get(&actor.tag))
+                } else if raid.focus
+                    && (actor.kind == ORACLE || worker(actor))
+                    && ordered.contains_key(&actor.tag)
+                {
+                    Raid::worker_target(actor, &world)
+                } else {
+                    raid.target(actor, &world, reaper_range.unwrap_or_default())
+                };
             let Some(target) = next else {
                 continue;
             };
@@ -1114,6 +1186,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            if raid.worker_focus.is_some() {
+                for &(actor, target) in &commands {
+                    if let Target::Unit(tag) = target {
+                        stats.worker_focus_targets.push((
+                            world.tick,
+                            actor,
+                            tag,
+                            world.enemies[&tag].kind,
+                        ));
+                    }
+                }
+            }
             stats.issued += commands.len();
             ordered.extend(commands);
         }
@@ -1160,6 +1244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     stats.observed
                         + stats.worker_targets.len()
+                        + stats.worker_focus_targets.len()
                         + stats.flight.as_ref().map_or(0, |f| f.landed.len())
                 })
         || stats.flight.as_ref().is_some_and(|f| f.depart == 0)
@@ -1380,9 +1465,79 @@ mod tests {
     }
 
     #[test]
+    fn advancing_probes_need_no_warp_and_can_focus_ground_combat() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home": [20, 20], "natural": [30, 30], "waves": [], "focus": false,
+            "advance": true,
+            "front": [
+                {"kind": 84, "ally": false, "count": 3, "dx": 4, "dy": 3, "tick": 8},
+                {"kind": 73, "ally": false, "count": 1, "dx": 1, "dy": 2, "tick": 12}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.worker_focus = Some(WorkerFocus::Combat);
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.advance = false;
+        assert!(raid.validate(100, "Zerg").is_err());
+        raid.advance = true;
+        raid.front.as_mut().unwrap().remove(1);
+        assert!(raid.validate(100, "Zerg").is_err());
+
+        let mut world = World::default();
+        for (tag, kind, x, flying) in [
+            (1, 48, 35., false),
+            (2, 45, 31., false),
+            (3, 48, 33., false),
+            (4, 48, 30., true),
+            (5, 23, 30., false),
+        ] {
+            world.enemies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    x,
+                    y: 30.,
+                    flying,
+                    health: 25.,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut data = UnitData::default();
+        for (kind, structure) in [(48, false), (23, true)] {
+            data.units.insert(
+                kind,
+                mothman::world::UnitType {
+                    structure,
+                    weapons: vec![mothman::world::Weapon {
+                        damage: 6.,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            raid.mixed_worker_target(WorkerFocus::Combat, &world, &data, &Target::None),
+            Some(Target::Unit(3))
+        );
+        assert_eq!(
+            raid.mixed_worker_target(WorkerFocus::Combat, &world, &data, &Target::Unit(1)),
+            Some(Target::Unit(1))
+        );
+        assert_eq!(
+            raid.mixed_worker_target(WorkerFocus::Worker, &world, &data, &Target::None),
+            Some(Target::Unit(2))
+        );
+    }
+
+    #[test]
     fn admits_only_own_reapers_on_live_step_boundaries() {
         let mut raid = Raid {
             worker_first: false,
+            worker_focus: None,
             warp: vec![],
             attack_base: false,
             breach_at: None,
@@ -1729,6 +1884,7 @@ mod tests {
     fn chooses_visible_reachable_structures_before_workers() {
         let mut raid = Raid {
             worker_first: false,
+            worker_focus: None,
             warp: vec![],
             attack_base: false,
             breach_at: None,

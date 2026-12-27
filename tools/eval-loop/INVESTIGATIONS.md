@@ -177,6 +177,20 @@ decisions. Historical Racket experiments are outside the active queue.
    deficit persisted for a minute with no tracked army losses. Trace
    earlier purchases there. See `commit-0805/roster-pilot/report.md`.
 
+   **Dec 27, assembling the first wave.** In 5238528 three of nine
+   Marines waited at a separate Barracks until after the first death.
+   Changing aim alone saved none in a reconstruction. Gathering waiting
+   ranged units beside the mineral line raised complete clears from
+   3 to 10 in 14 [mixed attack pairs](RUST-ENTRY.md#can-the-first-wave-fight-together-at-home).
+   Marine deaths fell from 184 to 149 and SCV deaths from 104 to 91.
+   Both arms cleared a separate rerun of the one pair with delayed
+   baseline errors. In nine single-type controls clears rose from 8
+   to 9. The 24 opening pairs had identical first construction sites.
+   One win in each direction became a six-minute timeout. Both versions
+   won all three longer Terran rush tests. Check the cost of moving
+   forward after staging, particularly against Zerg. See
+   `focus-0906/report.md` for individual losses and model comparisons.
+
    **Early base defense.** In 5238454 and 5238515 the first enemy Drones
    appeared after the natural started. Eight defending Zerglings died
    before the first defending Drone in each loss. In 5238462 and 5238523

@@ -133,6 +133,11 @@ pub fn admit_reinforcement(member: bool, enough_fresh: bool) -> bool {
     member || enough_fresh
 }
 
+/// Count waiting units only if the launch can replace their current order.
+pub fn ready_for_wave(idle: bool, assembling: bool, engaged: bool) -> bool {
+    (idle || assembling) && !engaged
+}
+
 impl Operations {
     /// Check whether an accepted army action starts the current wave.
     pub fn is_wave_launch(&self, action: &Action) -> bool {
@@ -515,6 +520,24 @@ impl Operations {
                 });
             }
         }
+        // Ranged units produced at separate buildings wait together on
+        // the protected side of the mining base. Leave local combat alone.
+        let assembly = self.wave.and_then(|(kind, _, _)| {
+            if self.departed
+                || self.batch_waves
+                || !visible.is_empty()
+                || data.units.get(&kind)?.ground_range <= MELEE_RANGE
+            {
+                return None;
+            }
+            let base = watch::working_bases(world).min_by_key(|u| u.tag)?;
+            Some((xy(base), watch::post(world, map, base)?))
+        });
+        // Only release our own accepted attack-move. The outbound check
+        // above drops changed orders, queued work and direct attacks.
+        let staging = |ops: &Self, unit: &Unit| {
+            assembly.is_some_and(|(_, goal)| ops.outbound.get(&unit.tag) == Some(&goal))
+        };
         if let Some((kind, required_halves, earliest_tick)) = self.wave {
             force.retain(|u| u.kind == kind);
             let supply = force
@@ -523,7 +546,12 @@ impl Operations {
                 // A pursuit can include a queued return home. Count only units
                 // free to take a route before the first departure.
                 .filter(|u| {
-                    self.departed || (u.orders.is_empty() && !in_local_combat(u, data, &visible))
+                    self.departed
+                        || ready_for_wave(
+                            u.orders.is_empty(),
+                            staging(self, u),
+                            in_local_combat(u, data, &visible),
+                        )
                 })
                 .map(|u| data.units[&u.kind].food_required)
                 .sum::<f32>();
@@ -544,6 +572,20 @@ impl Operations {
                     admit_reinforcement(member, enough)
                 });
             } else if !enough {
+                if let Some((base, goal)) = assembly {
+                    let tags = force
+                        .iter()
+                        .filter(|u| {
+                            !u.flying
+                                && u.orders.is_empty()
+                                && distance(xy(u), base) < 2. * HOME_RADIUS
+                                && distance(xy(u), goal) > ARRIVAL_RADIUS
+                        })
+                        .map(|u| u.tag)
+                        .collect();
+                    self.proposed = Some(goal);
+                    attack_route(external, goal, tags);
+                }
                 return groups;
             }
         }
@@ -691,7 +733,7 @@ impl Operations {
                 .into_iter()
                 .filter(|unit| {
                     (!self.stage_only || distance(xy(unit), goal) > HOME_RADIUS)
-                        && ready_for_route(unit, goal)
+                        && (staging(self, unit) || ready_for_route(unit, goal))
                         && !in_local_combat(unit, data, &visible)
                 })
                 .map(|unit| unit.tag)
@@ -2750,6 +2792,56 @@ mod tests {
             target: candidate.target,
             tags: candidate.tags.clone(),
             queue: false,
+        }
+    }
+
+    #[test]
+    fn staging_releases_only_our_own_accepted_single_order() {
+        for (accepted, queued, replaced, launch) in [
+            (true, false, false, true),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            let (mut world, data, map) = fixture();
+            let base = world.allies.get_mut(&1).unwrap();
+            base.assigned_harvesters = 8;
+            base.radius = 2.5;
+            let mut patch = unit(10, 341, 7., 1.);
+            patch.mineral_contents = 900;
+            world.neutral.insert(patch.tag, patch);
+            world.allies.insert(2, unit(2, 48, 3., 10.));
+            let mut ops = Operations::default();
+            ops.set_wave(Some((48, 4, 0)));
+            let mut orders = Vec::new();
+            ops.plan(&world, &data, &map, &[2], &mut orders);
+            assert_eq!(orders.len(), 1);
+            let action = action_for(&orders[0]);
+            assert!(!ops.is_wave_launch(&action));
+            if accepted {
+                ops.record(&action, true);
+            }
+            assert!(!ops.departed);
+            let Target::Point { x, y } = orders[0].target else {
+                panic!("expected an assembly point")
+            };
+            let marine = world.allies.get_mut(&2).unwrap();
+            marine.orders.push(Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some(if replaced { (13., 10.) } else { (x, y) }),
+            });
+            if queued {
+                marine.orders.push(Order::default());
+            }
+            orders.clear();
+            world.allies.insert(3, unit(3, 48, x, y));
+            ops.plan(&world, &data, &map, &[2, 3], &mut orders);
+            assert_eq!(orders.len(), usize::from(launch));
+            if launch {
+                assert_eq!(orders[0].tags, [2, 3]);
+                assert!(ops.is_wave_launch(&action_for(&orders[0])));
+            }
         }
     }
 

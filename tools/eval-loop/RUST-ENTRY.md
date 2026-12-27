@@ -192,6 +192,40 @@ targeting that hall. Compare all SCV deaths and income separately.
 Extend the cutoff to 2016 to check for later losses, pairing each
 scenario again at that cutoff.
 
+### Can the first wave fight together at home?
+
+Replay starts [pylon](https://aiarena.net/matches/5238528/),
+[north](https://aiarena.net/matches/5239429/) and
+[south](https://aiarena.net/matches/5239191/) cover two Terran rush
+losses and one win. Each attacker enters near its first visible position
+at the next four-loop observation. The defending bot builds its army
+normally. These drills reconstruct the attack without the enemy proxy
+base, earlier vision or the opponent's original decisions.
+
+```sh
+for site in pylon north south; do
+  python3 -B tools/eval-loop/ramp_defense.py "$site" "$base" "$raider" \
+    "$out/base-$site" --arena-dir "$arena" --limit 4480 --jobs 3 \
+    --cases combat worker advance early late
+  python3 -B tools/eval-loop/ramp_defense.py "$site" "$candidate" "$raider" \
+    "$out/new-$site" --arena-dir "$arena" --limit 4480 --jobs 3 \
+    --shadow "$base" --cases combat worker advance early late
+done
+```
+
+Use the same new raider for both sides of each comparison. For controls,
+use separate directories, `--limit 4032` and `--cases zealots probes scout`.
+Add `--review` to check existing recordings. The first two mixed cases
+direct enemy Probes at fighting units or workers. The other three
+attack-move on the recorded schedule or 128 loops earlier or later.
+
+Check deaths of both types of attackers against the arrival list, then
+compare defender losses, surviving miners and minerals collected. A clear
+can still leave no economy. Before the first Marine death, count distinct
+Marines with a rising cooldown. This estimates how many fired. A repeated
+target order can add recipients without adding shots. Review each failed
+pair separately and rerun both arms in new directories.
+
 ### Can defenders regroup after losing vision of an expansion?
 
 Use the starting locations from [5238515](https://aiarena.net/matches/5238515/)

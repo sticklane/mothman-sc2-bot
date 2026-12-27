@@ -47,6 +47,41 @@ def lines(*records):
 
 
 class NativeDuelTest(unittest.TestCase):
+    def test_mixed_worker_focus_preserves_attack_move_and_checks_explicit_orders(self):
+        front = [
+            {"kind": 84, "ally": False, "count": 2, "tick": 8},
+            {"kind": 73, "ally": False, "count": 1, "tick": 12},
+        ]
+        plain = {
+            "spawned": 3,
+            "observed": 3,
+            "front_spawned": 3,
+            "burrowed_frames": 0,
+            "focus": False,
+            "issued": 3,
+        }
+        validate_front_evidence(plain, front, advance=True)
+        for focus, kind in (("combat", 48), ("worker", 45)):
+            row = [16, 11, 21, kind]
+            evidence = dict(
+                plain, issued=4, worker_focus=focus, worker_focus_targets=[row]
+            )
+            settings = {"advance": True, "worker_focus": focus}
+            with self.subTest(focus=focus):
+                validate_front_evidence(evidence, front, **settings)
+                for invalid in (
+                    {"issued": 3},
+                    {"worker_focus": None},
+                    {"worker_focus_targets": []},
+                    {"worker_focus_targets": [[12, 11, 21, kind]]},
+                    {"worker_focus_targets": [[16, 11, 21, 45 if kind == 48 else 48]]},
+                    {"worker_focus_targets": [row, [20, 11, 21, kind]], "issued": 5},
+                ):
+                    with self.assertRaises(ValueError):
+                        validate_front_evidence(evidence | invalid, front, **settings)
+                with self.assertRaises(ValueError):
+                    validate_front_evidence(evidence, front, advance=True)
+
     def test_kiting_requires_alternating_orders_from_the_expected_defenders(self):
         front = [{"kind": 53, "ally": False, "count": 1}]
         evidence = {
