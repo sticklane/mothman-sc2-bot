@@ -198,6 +198,41 @@ front. Compare which guards actually leave, including troops shared by
 two perimeters. A faster arrival can still cost more defenders. Keep
 the Roach-only control to catch changes unrelated to explosive contact.
 
+### Can local guards stop an incoming drop?
+
+Use the current scripted guest in both arms. The defender only sees
+the aircraft and any troops that emerge. The guest records the roster
+aboard its own transport. Use a fresh output directory for each trial.
+
+```bash
+for approach in west south east; do
+  python3 -B tools/eval-loop/flight_drill.py "$control/matchplay" \
+    "$candidate/raider" "$out/before-$approach" --arena-dir "$arena" \
+    --approach "$approach" --jobs 4 > "$out/before-$approach.jsonl"
+  python3 -B tools/eval-loop/flight_drill.py "$candidate/matchplay" \
+    "$candidate/raider" "$out/after-$approach" --arena-dir "$arena" \
+    --approach "$approach" --jobs 4 --shadow "$control/matchplay" \
+    > "$out/after-$approach.jsonl"
+done
+```
+
+Start with `--approach west --cases rear rear-empty rear-flyby rear-two`.
+These separate the actual drop, the same approach without cargo, a
+loaded transport passing the line and a simultaneous Roach attack
+at the other base. The defender cannot see enemy cargo. Check that the
+first changed command keeps any existing shots and goes to nearby
+guards with anti-air weapons. The east approach tests guards already
+between the aircraft and the miners.
+
+The full run covers 30 loaded drops and four controls on Persephone.
+It uses an unupgraded transport Overlord carrying Banelings, a Medivac
+carrying Marines or a Warp Prism carrying Zealots. The Overlord is
+slower than the one in game 5239785. Compare first observed damage,
+landed tags and deaths aboard separately. A ship can die after
+unloading. Add `--review` to recheck existing runs against original
+binary hashes and the replay tracker. Check both lines for worker
+losses, continued mining, guard survival and charged actions.
+
 ### Defend against a second Reaper raid
 
 Use the same `line_pressure.py` commands with a cutoff of 2016 and this

@@ -443,6 +443,8 @@ pub struct World {
     pub food_cap: u32,
     pub food_used: u32,
     pub allies: HashMap<u64, Unit>,
+    /// Only our own transports report their passengers.
+    pub passengers: HashMap<u64, Vec<u64>>,
     pub enemies: HashMap<u64, Unit>,
     pub neutral: HashMap<u64, Unit>,
     pub effects: Vec<Effect>,
@@ -519,6 +521,12 @@ impl World {
             } else if owner == 0 && raw_unit.alliance == SELF
                 || owner != 0 && raw_unit.owner as u32 == owner
             {
+                if !raw_unit.passengers.is_empty() {
+                    world.passengers.insert(
+                        raw_unit.tag,
+                        raw_unit.passengers.iter().map(|p| p.tag).collect(),
+                    );
+                }
                 &mut world.allies
             } else if raw_unit.alliance == ENEMY
                 && raw_unit.display_type == VISIBLE
@@ -1146,6 +1154,7 @@ mod tests {
             blip,
             alliance: ENEMY,
             owner: 2,
+            passengers: vec![wire::Passenger { tag: 100 + tag }],
             pos: has_pos.then_some(wire::Point { x: 3.5, y: 4.5 }),
             ..wire::Unit::default()
         };
@@ -1160,6 +1169,11 @@ mod tests {
                             enemy(4, 4, false, true),      // Placeholder
                             enemy(5, VISIBLE, true, true), // Radar blip
                             enemy(6, VISIBLE, false, false),
+                            wire::Unit {
+                                owner: 1,
+                                alliance: SELF,
+                                ..enemy(7, VISIBLE, false, true)
+                            },
                         ],
                         ..wire::ObservationRaw::default()
                     }),
@@ -1172,6 +1186,7 @@ mod tests {
         let world = World::decode(&observation.encode_to_vec(), 1).unwrap();
         assert_eq!(world.enemies.len(), 1);
         assert_eq!(world.enemies[&1].x, 3.5);
+        assert_eq!(world.passengers, HashMap::from([(7, vec![107])]));
     }
 
     #[test]

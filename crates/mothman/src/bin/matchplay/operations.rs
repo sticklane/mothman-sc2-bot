@@ -79,6 +79,7 @@ pub struct Operations {
     escort_goals: BTreeMap<u64, (Point, u32)>,
     crossing: BTreeMap<u64, (Point, u32)>,
     guards: BTreeSet<u64>,
+    transports: BTreeMap<u64, (Point, u32)>,
     reserves: BTreeSet<u64>,
     outbound: BTreeMap<u64, Point>,
     proposed: Option<Point>,
@@ -1800,6 +1801,84 @@ mod tests {
         bane.hallucination = false;
         world.allies.get_mut(&9).unwrap().assigned_harvesters = 0;
         assert!(screen(&world, &bane).is_empty());
+    }
+
+    #[test]
+    fn idle_local_anti_air_guards_screen_an_inbound_transport() {
+        let (mut world, mut data, map) = fixture();
+        let marine = data.units.get_mut(&48).unwrap();
+        marine.movement_speed = 3.;
+        let mut ground_only = marine.clone();
+        ground_only.air_range = 0.;
+        data.units.insert(51, ground_only);
+
+        let mut base = unit(9, 18, 8., 7.);
+        base.radius = 2.;
+        base.assigned_harvesters = 8;
+        world.allies.insert(9, base);
+        let mut far_base = unit(10, 18, 32., 11.);
+        far_base.assigned_harvesters = 8;
+        world.allies.insert(10, far_base);
+        let mut patch = unit(11, 341, 8., 12.);
+        patch.mineral_contents = 1200;
+        world.neutral.insert(11, patch);
+
+        world.allies.insert(2, unit(2, 48, 13., 11.));
+        let mut busy = unit(3, 48, 13., 11.);
+        busy.orders.push(Order {
+            ability: 16,
+            point: Some((14., 12.)),
+            ..Default::default()
+        });
+        world.allies.insert(3, busy);
+        world.allies.insert(4, unit(4, 51, 13., 11.));
+        world.allies.insert(5, unit(5, 48, 32., 11.));
+
+        let screen = |kind, sightings: &[Option<Point>]| {
+            let mut world = world.clone();
+            let mut ops = Operations {
+                home: Some((1., 1.)),
+                protect_growth: true,
+                guards: [2, 3, 4, 5].into(),
+                ..Default::default()
+            };
+            let mut out = vec![];
+            for (i, sighting) in sightings.iter().enumerate() {
+                world.tick = 100 + i as u32 * 4;
+                world.enemies.clear();
+                if let Some((x, y)) = sighting {
+                    let mut transport = unit(100, kind, *x, *y);
+                    transport.flying = true;
+                    world.enemies.insert(100, transport);
+                }
+                let visible: Vec<_> = world.enemies.values().collect();
+                let mut force = (2..=5).map(|tag| &world.allies[&tag]).collect();
+                out.clear();
+                ops.stage_guards(&world, &data, &map, &mut force, &visible, &mut out);
+            }
+            out
+        };
+
+        let first = Some((8., 15.5));
+        let inbound = Some((8., 14.5));
+        // Visible position and type are sufficient even without cargo or an unload order.
+        for kind in [54, 81, 893] {
+            let commands = screen(kind, &[first, inbound]);
+            let [intercept] = commands.as_slice() else {
+                panic!("expected one intercept for transport type {kind}");
+            };
+            assert_eq!(intercept.tags, [2]);
+            assert_eq!(intercept.ability, ATTACK);
+            assert!(matches!(intercept.target, Target::Point { y, .. } if y > 7.));
+        }
+        assert!(screen(106, &[first, inbound]).is_empty());
+        assert!(screen(893, &[inbound]).is_empty());
+        assert!(screen(893, &[first, None, inbound]).is_empty());
+        assert!(screen(893, &[inbound, first]).is_empty());
+        assert!(screen(893, &[Some((7., 15.5)), first]).is_empty());
+        // Outside range now, but the aircraft will cross this guard's
+        // firing arc before it gets to the miners.
+        assert!(screen(893, &[Some((15.5, 5.5)), Some((15., 6.))]).is_empty());
     }
 
     #[test]

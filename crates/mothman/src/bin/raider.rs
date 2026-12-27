@@ -21,6 +21,25 @@ const REAPER: u32 = 49;
 const BURROWED_LURKER: u32 = 503;
 const ATTACK: u32 = 23;
 const STUDY_START: u32 = 4;
+const OVERLORD: u32 = 893;
+const BANELING: u32 = 9;
+
+// Passenger type, capacity in that unit, point unload ability.
+fn payload(ship: u32) -> Option<(u32, u32, u32)> {
+    match ship {
+        OVERLORD => Some((BANELING, 4, 1408)),
+        54 => Some((48, 8, 396)), // Marines in a Medivac
+        81 => Some((73, 4, 913)), // Zealots in a Warp Prism
+        _ => None,
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Flight {
+    Drop,
+    Flyby,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +71,7 @@ struct Raid {
     // During a front drill, retreat toward the second anchor between shots.
     #[serde(default)]
     kite: bool,
+    flight: Option<Flight>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,7 +197,8 @@ fn is_front_defender(kind: u32) -> bool {
             | 688
             | 107
             | 109
-            | 9 // Baneling
+            | BANELING
+            | OVERLORD | 54 | 81
             | 105
             | 48
             | 51
@@ -254,6 +275,35 @@ impl Raid {
             return Err("invalid raid anchors");
         }
         let guest = |kind| self.spawn_waves().iter().any(|w| !w.ally && w.kind == kind);
+        let guests = self.spawn_waves().iter().filter(|w| !w.ally);
+        let mut ships = guests.clone().filter(|w| payload(w.kind).is_some());
+        let ship = ships.next();
+        if ship.is_some() != self.flight.is_some() {
+            return Err("specify a flight for the transport");
+        }
+        if let Some(ship) = ship {
+            let (passenger, capacity, _) = payload(ship.kind).unwrap();
+            let mut cargo = guests.filter(|w| w.kind != 110 && payload(w.kind).is_none());
+            let valid_payload = match cargo.next() {
+                Some(c) => {
+                    c.kind == passenger && ship.tick == c.tick && (1..=capacity).contains(&c.count)
+                }
+                None => self.flight == Some(Flight::Flyby),
+            };
+            if !self.advance
+                || self.focus
+                || self.attack_base
+                || self.withdraw.is_some()
+                || self.front.is_none()
+                || race != "Zerg"
+                || ship.count != 1
+                || !valid_payload
+                || ships.next().is_some()
+                || cargo.next().is_some()
+            {
+                return Err("expected one transport with a compatible payload");
+            }
+        }
         let worker_raid = self.advance
             && self
                 .spawn_waves()
@@ -504,7 +554,79 @@ impl Raid {
 }
 
 #[derive(Default, Serialize)]
+struct FlightLog {
+    #[serde(skip)]
+    unload: u32,
+    ship: u64,
+    board: u32,
+    cargo: Vec<u64>,
+    depart: u32,
+    landed: Vec<(u32, u64, [f32; 2])>,
+}
+
+impl FlightLog {
+    fn orders(
+        &mut self,
+        plan: &Flight,
+        world: &World,
+        actors: &[&Unit],
+        [x, y]: [f32; 2],
+        actions: &mut Vec<Action>,
+    ) {
+        let mut issue = |tag, ability, target| {
+            actions.push(Action::UnitCommand {
+                ability,
+                target,
+                tags: vec![tag],
+                queue: false,
+            })
+        };
+        if self.ship == 0 {
+            if let Some(ship) = actors.iter().find(|u| payload(u.kind).is_some()) {
+                let (passenger, _, unload) = payload(ship.kind).unwrap();
+                self.unload = unload;
+                self.ship = ship.tag;
+                self.board = world.tick;
+                for u in actors.iter().filter(|u| u.kind == passenger) {
+                    self.cargo.push(u.tag);
+                    issue(u.tag, 1, Target::Unit(self.ship));
+                }
+            }
+        } else if self.depart == 0 {
+            // A successful Smart acknowledgement is not proof of boarding.
+            if self.cargo.is_empty()
+                || world.passengers.get(&self.ship).is_some_and(|tags| {
+                    tags.len() == self.cargo.len()
+                        && self
+                            .cargo
+                            .iter()
+                            .all(|t| tags.contains(t) && !world.allies.contains_key(t))
+                })
+            {
+                self.depart = world.tick;
+                let ability = match plan {
+                    Flight::Drop => self.unload,
+                    Flight::Flyby => 16,
+                };
+                issue(self.ship, ability, Target::Point { x, y });
+            }
+        } else {
+            for &tag in &self.cargo {
+                if let Some(u) = world.allies.get(&tag)
+                    && !self.landed.iter().any(|&(_, actor, _)| actor == tag)
+                {
+                    self.landed.push((world.tick, tag, [u.x, u.y]));
+                    issue(tag, ATTACK, Target::Point { x, y });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
 struct Stats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flight: Option<FlightLog>,
     worker_first: bool,
     sentries: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -607,6 +729,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut expected = 0u32;
     let mut stats = Stats {
+        flight: raid.flight.as_ref().map(|_| FlightLog::default()),
         focus: raid.focus,
         worker_first: raid.worker_first,
         front_spawned: front.then_some(0),
@@ -817,7 +940,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stats.zone_orders.push(world.tick);
             }
         }
+        if let (Some(plan), Some(log)) = (&raid.flight, &mut stats.flight) {
+            let prior = actions.len();
+            log.orders(plan, &world, &actors, raid.natural, &mut actions);
+            stats.issued += actions.len() - prior;
+        }
         for actor in actors {
+            if raid.flight.is_some() && actor.kind != 110 {
+                continue;
+            }
             if actor.health <= 0.
                 || ((raid.attack_base
                     || raid.withdraw.is_some()
@@ -964,7 +1095,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         || stats.warp_orders.len() != raid.warp.len()
         || (raid.attack_base && stats.base_targets.len() != stats.observed)
         || (raid.kite && (stats.kite_orders.is_empty() || stats.kite_orders.len() != stats.issued))
-        || (raid.advance && stats.issued != stats.observed + stats.worker_targets.len())
+        || (raid.advance
+            && stats.issued
+                != stats.observed
+                    + stats.worker_targets.len()
+                    + stats.flight.as_ref().map_or(0, |f| f.landed.len()))
+        || stats.flight.as_ref().is_some_and(|f| f.depart == 0)
         || (!raid.waves.is_empty() && stats.issued == 0)
         || (raid.zone.is_some() && stats.zone_orders.len() != 2)
     {
@@ -991,6 +1127,142 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_flight_requires_matching_waves() {
+        let mut raid: Raid = serde_json::from_value(json!({
+            "home": [20, 20], "natural": [35, 30], "waves": [],
+            "focus": false, "advance": true, "flight": "drop",
+            "front": [
+                {"kind": OVERLORD, "ally": false, "count": 1, "dx": 5, "dy": 4, "tick": 8},
+                {"kind": BANELING, "ally": false, "count": 3, "dx": 6, "dy": 4, "tick": 8},
+                {"kind": 110, "ally": false, "count": 3, "dx": 12, "dy": 2, "tick": 40}
+            ]
+        }))
+        .unwrap();
+        assert!(raid.validate(100, "Zerg").is_ok());
+        for (ship_count, cargo_count, cargo_tick) in [(2, 3, 8), (1, 5, 8), (1, 3, 12)] {
+            let front = raid.front.as_mut().unwrap();
+            front[0].count = ship_count;
+            front[1].count = cargo_count;
+            front[1].tick = cargo_tick;
+            assert!(raid.validate(100, "Zerg").is_err());
+        }
+        raid.front.as_mut().unwrap().remove(1);
+        assert!(raid.validate(100, "Zerg").is_err());
+        raid.flight = Some(Flight::Flyby);
+        assert!(raid.validate(100, "Zerg").is_ok());
+        raid.flight = None;
+        assert!(raid.validate(100, "Zerg").is_err());
+    }
+
+    #[test]
+    fn loaded_flight_waits_for_its_roster_and_orders_each_landing_once() {
+        let mut world = World::default();
+        for (tag, kind) in [(1, OVERLORD), (2, BANELING), (3, BANELING), (4, BANELING)] {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    flying: kind == OVERLORD,
+                    ..Unit::default()
+                },
+            );
+        }
+        let mut flight = FlightLog::default();
+        let destination = Target::Point { x: 35., y: 30. };
+        let observe = |flight: &mut FlightLog, world: &World| {
+            let actors: Vec<_> = (1..=4).filter_map(|tag| world.allies.get(&tag)).collect();
+            let mut actions = Vec::new();
+            flight.orders(&Flight::Drop, world, &actors, [35., 30.], &mut actions);
+            actions
+        };
+        let order = |tag, ability, target| Action::UnitCommand {
+            ability,
+            target,
+            tags: vec![tag],
+            queue: false,
+        };
+
+        world.tick = 12;
+        assert_eq!(
+            observe(&mut flight, &world),
+            [2, 3, 4].map(|tag| order(tag, 1, Target::Unit(1)))
+        );
+        assert_eq!((flight.ship, flight.board), (1, 12));
+        let mut first = world.allies.remove(&2).unwrap();
+        world.tick = 16;
+        world.passengers.insert(1, vec![2]);
+        assert!(observe(&mut flight, &world).is_empty());
+
+        world.tick = 20;
+        let mut second = world.allies.remove(&3).unwrap();
+        world.allies.remove(&4);
+        world.passengers.insert(1, vec![2, 3, 8]);
+        assert!(observe(&mut flight, &world).is_empty());
+        assert_eq!(flight.depart, 0);
+
+        world.tick = 24;
+        world.passengers.insert(1, vec![4, 2, 3]);
+        assert_eq!(observe(&mut flight, &world), [order(1, 1408, destination)]);
+        assert_eq!(flight.depart, 24);
+        assert!(observe(&mut flight, &world).is_empty());
+
+        world.tick = 40;
+        world.passengers.insert(1, vec![4, 3]);
+        (first.x, first.y) = (34., 29.);
+        world.allies.insert(2, first);
+        assert_eq!(
+            observe(&mut flight, &world),
+            [order(2, ATTACK, destination)]
+        );
+        assert!(observe(&mut flight, &world).is_empty());
+
+        world.tick = 44;
+        world.passengers.insert(1, vec![4]);
+        (second.x, second.y) = (35., 29.);
+        world.allies.insert(3, second);
+        assert_eq!(
+            observe(&mut flight, &world),
+            [order(3, ATTACK, destination)]
+        );
+        assert_eq!(flight.landed, [(40, 2, [34., 29.]), (44, 3, [35., 29.])]);
+    }
+
+    #[test]
+    fn empty_flyby_issues_one_move() {
+        let ship = Unit {
+            tag: 1,
+            kind: OVERLORD,
+            flying: true,
+            ..Unit::default()
+        };
+        let mut world = World {
+            tick: 12,
+            ..World::default()
+        };
+        let mut flight = FlightLog::default();
+        let mut actions = Vec::new();
+        flight.orders(&Flight::Flyby, &world, &[&ship], [35., 30.], &mut actions);
+        assert!(actions.is_empty());
+        world.tick = 16;
+        flight.orders(&Flight::Flyby, &world, &[&ship], [35., 30.], &mut actions);
+        assert_eq!(
+            actions,
+            [Action::UnitCommand {
+                ability: 16,
+                target: Target::Point { x: 35., y: 30. },
+                tags: vec![1],
+                queue: false,
+            }]
+        );
+        actions.clear();
+        world.tick = 20;
+        flight.orders(&Flight::Flyby, &world, &[&ship], [35., 30.], &mut actions);
+        assert!(actions.is_empty());
+        assert!(flight.landed.is_empty());
+    }
 
     #[test]
     fn advancing_probe_is_not_a_cannon_construction_drill() {
@@ -1054,6 +1326,7 @@ mod tests {
             additional_bases: vec![],
             advance_points: vec![],
             kite: false,
+            flight: None,
             zone: None,
             front: None,
             advance: false,
@@ -1325,6 +1598,7 @@ mod tests {
             additional_bases: vec![],
             advance_points: vec![],
             kite: false,
+            flight: None,
             zone: None,
             front: None,
             advance: false,

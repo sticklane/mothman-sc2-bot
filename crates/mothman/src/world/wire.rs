@@ -166,6 +166,12 @@ pub(super) struct Effect {
 }
 
 #[derive(Message)]
+pub(super) struct Passenger {
+    #[prost(uint64, tag = "1")]
+    pub tag: u64,
+}
+
+#[derive(Message)]
 pub(super) struct Unit {
     #[prost(int32, tag = "1")]
     pub display_type: i32,
@@ -205,6 +211,8 @@ pub(super) struct Unit {
     pub orders: Vec<Order>,
     #[prost(uint64, tag = "23")]
     pub add_on_tag: u64,
+    #[prost(message, repeated, tag = "24")]
+    pub passengers: Vec<Passenger>,
     #[prost(uint32, repeated, packed = "false", tag = "27")]
     pub buffs: Vec<u32>,
     #[prost(int32, optional, tag = "43")]

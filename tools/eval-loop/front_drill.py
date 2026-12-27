@@ -80,6 +80,7 @@ def checked_front(
             spec["front"],
             kite=spec.get("kite", False),
             withdraw=spec.get("withdraw"),
+            flight=spec.get("flight"),
             advance=spec.get("advance", False),
             focus=spec.get("focus", False),
             attack_base=spec.get("attack_base", False),

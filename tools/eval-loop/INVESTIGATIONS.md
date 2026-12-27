@@ -82,8 +82,24 @@ decisions. Historical Racket experiments are outside the active queue.
    SCV deaths fell from 45 to 17 and Marine deaths from 138 to 109.
    The four reversed starts already saved every worker and lost four
    more Marines. Charged actions rose from 122 to 148 per minute.
-   Next, compare loaded drops with flybys and check safe transfers
-   when miners crowd the last patch. See `posts-0459/report.md`.
+   See `posts-0459/report.md`. Transfers from depleted lines still
+   need a safe route and evidence of an open mining job.
+
+   **Dec 27, incoming drops.** Keep the local intercept in source.
+   In 30 paired [loaded drops](RUST-ENTRY.md#can-local-guards-stop-an-incoming-drop)
+   across three approaches, SCV losses fell from 95 to 25, Marine
+   losses rose from 15 to 33 and 60 of 60 sites stayed working.
+   All worker gains came from Baneling drops. At the second site
+   guards killed 15 Roaches versus three and lost 16 Marines versus
+   two. Both empty inbound flights also drew guards. Neither tangential
+   flight changed an order against the control on the same observations.
+   See `lift-0532/report.md`. Preserve the current ladder trial.
+
+   **Next, early Reapers.** In [5239402](https://aiarena.net/matches/5239402/)
+   Reapers killed all 39 SCVs and both halls. No transport was involved.
+   Trace available defenders and purchases before the first loss at
+   loop 3025. Reproduce the first raid with the real opening before
+   testing the second wave that killed 24 workers in 30 game seconds.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

@@ -264,6 +264,63 @@ def validate(
     return {"host": host, "guest": guest}
 
 
+PAYLOADS = {893: (9, 4), 54: (48, 8), 81: (73, 4)}
+
+
+def flight_orders(flight, log, defenders):
+    ships = [w for w in defenders if w["kind"] in PAYLOADS]
+    cargo = [w for w in defenders if w not in ships and w["kind"] != 110]
+    if flight is None and not ships and log is None:
+        return 0
+    if (
+        flight not in ("drop", "flyby")
+        or len(ships) != 1
+        or ships[0]["count"] != 1
+        or not isinstance(log, dict)
+        or len(cargo) > 1
+        or (flight == "drop" and not cargo)
+        or any(
+            w["kind"] != PAYLOADS[ships[0]["kind"]][0]
+            or not 1 <= w["count"] <= PAYLOADS[ships[0]["kind"]][1]
+            or w["tick"] != ships[0]["tick"]
+            for w in cargo
+        )
+    ):
+        raise ValueError("missing or unexpected transport")
+    tags, landed = log.get("cargo"), log.get("landed")
+    if (
+        not isinstance(tags, list)
+        or len(tags) != sum(w["count"] for w in cargo)
+        or any(type(t) is not int or t < 1 for t in [log.get("ship"), *tags])
+        or len(set(tags)) != len(tags)
+        or log["ship"] in tags
+        or log.get("board") != ships[0]["tick"] + 4
+        or type(log.get("depart")) is not int
+        or log["depart"] % 4
+        or log["depart"] <= log["board"]
+        or not isinstance(landed, list)
+        or (flight == "flyby" and landed)
+    ):
+        raise ValueError("inconsistent boarding evidence")
+    remaining = set(tags)
+    for row in landed:
+        if (
+            not isinstance(row, list)
+            or len(row) != 3
+            or type(row[0]) is not int
+            or row[0] % 4
+            or row[0] <= log["depart"]
+            or type(row[1]) is not int
+            or row[1] not in remaining
+            or not isinstance(row[2], list)
+            or len(row[2]) != 2
+            or any(type(x) not in (float, int) or not math.isfinite(x) for x in row[2])
+        ):
+            raise ValueError("inconsistent landing evidence")
+        remaining.remove(row[1])
+    return len(landed)
+
+
 def validate_front_evidence(
     evidence,
     front,
@@ -273,8 +330,14 @@ def validate_front_evidence(
     attack_base=False,
     kite=False,
     withdraw=None,
+    flight=None,
 ):
     defenders = [wave for wave in front if not wave["ally"]]
+    extra = flight_orders(
+        flight,
+        evidence.get("flight") if isinstance(evidence, dict) else None,
+        defenders,
+    )
     planned = sum(wave["count"] for wave in defenders)
     steps = evidence.get("kite_orders", []) if isinstance(evidence, dict) else []
     if (
@@ -395,7 +458,7 @@ def validate_front_evidence(
                 ("spawned", planned),
                 ("observed", planned),
                 ("front_spawned", total),
-                ("issued", planned + len(targets) if advance else len(steps)),
+                ("issued", planned + len(targets) + extra if advance else len(steps)),
             )
         )
         or evidence.get("focus") is not focus
@@ -930,6 +993,7 @@ def run_duel(
                     attack_base=spec.get("attack_base", False),
                     kite=spec.get("kite", False),
                     withdraw=spec.get("withdraw"),
+                    flight=spec.get("flight"),
                 )
                 if host_support and (
                     not isinstance(report["host"].get("support_tech"), dict)

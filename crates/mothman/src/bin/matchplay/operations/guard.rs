@@ -12,6 +12,14 @@ pub fn release_escort(partner: bool, covered: bool) -> bool {
     partner || covered
 }
 
+// Enemy cargo is hidden. Use two consecutive sightings to check whether
+// a mobile transport is on course to cross the working side of the hall.
+fn inbound(from: Point, here: Point, line: Point, radius: f32) -> bool {
+    let (dx, dy) = (here.0 - from.0, here.1 - from.1);
+    let (x, y) = (line.0 - here.0, line.1 - here.1);
+    dx * x + dy * y > 0. && (dx * y - dy * x).abs() <= radius * dx.hypot(dy)
+}
+
 // Use a point on the protected side of the Battery, clear of buildings
 // and resource nodes. A move order avoids acquiring a target at the ramp.
 // Normal weapon and escape proposals still take precedence.
@@ -333,7 +341,7 @@ impl Operations {
     // posted guards out to meet the blast before it reaches the miners.
     // Stop the march at the edge of the base if the attackers turn away.
     fn screen_miners(
-        &self,
+        &mut self,
         world: &World,
         data: &UnitData,
         map: &MapInfo,
@@ -341,40 +349,80 @@ impl Operations {
         force: &mut Vec<&Unit>,
         external: &mut Vec<Candidate>,
     ) {
-        let threats: Vec<_> = enemies
-            .iter()
-            .copied()
-            .filter(|e| mothman::defense::contact_threat(world, e))
-            .collect();
-        if threats.is_empty() {
+        let previous = std::mem::take(&mut self.transports);
+        let mut flights = Vec::new();
+        let mut explosives = Vec::new();
+        for &enemy in enemies {
+            if mothman::defense::contact_threat(world, enemy) {
+                explosives.push(enemy);
+            } else if enemy.flying
+                && matches!(enemy.kind, 54 | 81 | 893)
+                && !world.dead_units.contains(&enemy.tag)
+            {
+                self.transports.insert(enemy.tag, (xy(enemy), world.tick));
+                if let Some(&(from, tick)) = previous.get(&enemy.tag)
+                    && matches!(world.tick.checked_sub(tick), Some(1..=8))
+                {
+                    flights.push((from, enemy));
+                }
+            }
+        }
+        if explosives.is_empty() && flights.is_empty() {
             return;
         }
         let mut sites: Vec<_> = super::watch::working_bases(world).collect();
         sites.sort_by_key(|b| b.tag);
         for &base in &sites {
             let gap = |e: &Unit| distance(xy(base), xy(e));
-            let Some(enemy) = threats
+            // A blast on the ground takes precedence over a possible drop.
+            let contact = explosives
                 .iter()
                 .copied()
                 .filter(|e| gap(e) <= super::HOME_RADIUS)
-                .min_by(|a, b| gap(a).total_cmp(&gap(b)).then(a.tag.cmp(&b.tag)))
-            else {
-                continue;
+                .min_by(|a, b| gap(a).total_cmp(&gap(b)).then(a.tag.cmp(&b.tag)));
+            let goal = if let Some(enemy) = contact {
+                if gap(enemy) <= base.radius {
+                    continue;
+                }
+                let t = ((base.radius + ARRIVAL_RADIUS) / gap(enemy)).min(1.);
+                let post = (
+                    base.x + t * (enemy.x - base.x),
+                    base.y + t * (enemy.y - base.y),
+                );
+                approach(map, post, true)
+            } else if !flights.is_empty() {
+                // Cover the likely landing site. Chasing an aircraft can
+                // lead guards over a cliff or away from their own workers.
+                super::watch::post(world, map, base)
+            } else {
+                None
             };
-            if gap(enemy) <= base.radius {
-                continue;
-            }
-            let t = ((base.radius + ARRIVAL_RADIUS) / gap(enemy)).min(1.);
-            let post = (
-                base.x + t * (enemy.x - base.x),
-                base.y + t * (enemy.y - base.y),
-            );
-            let Some(goal) = approach(map, post, true) else {
-                continue;
+            let Some(goal) = goal else { continue };
+            let exposed = |u: &Unit, range: f32| {
+                if contact.is_some() {
+                    return world.allies.values().any(|worker| {
+                        gap(worker) <= super::HOME_RADIUS
+                            && mothman::defense::shares_blast(u, worker)
+                    });
+                }
+                flights.iter().any(|&(from, e)| {
+                    let here = xy(e);
+                    // Keep a firing position along the approach. Retreating to
+                    // the line can give up several shots before the unload.
+                    gap(e) <= super::HOME_RADIUS
+                        && inbound(from, here, goal, ARRIVAL_RADIUS)
+                        && !(distance(here, xy(u)) < distance(here, goal)
+                            && inbound(from, here, xy(u), range + u.radius + e.radius))
+                })
             };
             let mut tags = vec![];
             force.retain(|u| {
                 let k = &data.units[&u.kind];
+                let range = if contact.is_some() {
+                    k.ground_range
+                } else {
+                    k.air_range
+                };
                 if self.guards.contains(&u.tag)
                     && gap(u) <= super::HOME_RADIUS
                     // Overlapping perimeters still have separate guards.
@@ -384,13 +432,10 @@ impl Operations {
                     && stage_guard(
                         u.orders.is_empty(),
                         in_local_combat(u, data, enemies),
-                        k.ground_range >= ARRIVAL_RADIUS && k.movement_speed > 0. && !u.lifted(),
+                        range >= ARRIVAL_RADIUS && k.movement_speed > 0. && !u.lifted(),
                         distance(xy(u), goal) <= u.radius,
                     )
-                    && world.allies.values().any(|worker| {
-                        gap(worker) <= super::HOME_RADIUS
-                            && mothman::defense::shares_blast(u, worker)
-                    })
+                    && exposed(u, range)
                 {
                     tags.push(u.tag);
                     return false;

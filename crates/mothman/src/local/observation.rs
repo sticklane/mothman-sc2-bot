@@ -24,6 +24,7 @@ pub fn digest(world: &World) -> String {
         food_cap,
         food_used,
         allies,
+        passengers,
         enemies,
         neutral,
         effects,
@@ -42,6 +43,11 @@ pub fn digest(world: &World) -> String {
         (minerals, vespene, food_cap, food_used)
     )
     .unwrap();
+    if !passengers.is_empty() {
+        let mut loads: Vec<_> = passengers.iter().collect();
+        loads.sort_unstable_by_key(|(tag, _)| **tag);
+        write!(digest, "{loads:?}").unwrap();
+    }
     for units in [allies, enemies] {
         let mut entries: Vec<_> = units.iter().collect();
         entries.sort_unstable_by_key(|entry| *entry.0);
