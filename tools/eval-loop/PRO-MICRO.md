@@ -27,7 +27,7 @@ existing controller. Only two decisions can change in this experiment.
 * Allow a short step back or sideways during a reload if the normal planner
   has no step, both weapons reach, the path is clear and the actor stays in range.
 
-The model does not select a particular target, trigger Blink or direct a
+The action-family model does not select a particular target, trigger Blink or direct a
 retreat. The replay tracker has sparse global positions and incomplete health,
 cooldown and vision information. In the game the bot uses its own observation.
 Disagreement can reflect missing state or a different role. Check the
@@ -216,3 +216,81 @@ halls separately. Match the exact opening with `micro_transfer.py` where
 possible. Same seed and spawn can still produce different facing and release
 timing. Repeat unstable outcomes and audit the receipt before attributing a
 gain. Only training cases can select new practice or update weights.
+
+## Learning which enemy to shoot
+
+A direct attack can agree with the pro command family and still hit a
+different enemy. The optional Rust feature `target-rank` scores a fresh
+ranged volley inside the existing focus planner. It preserves active
+attacks on candidates, finishing shots, siege safety, reloads, shared blast
+responses and the default choice within a unit type. It has no command
+channel of its own. The same scheduler and APM limits apply.
+
+The extractor uses the latest strictly earlier tracker sample within 36
+loops. Each unqueued click counts once. A candidate needs a selected shooter
+with a compatible weapon in estimated reach. Dead units and units changing
+form during the gap are excluded on both sides. Integer positions, base
+weapon ranges and a one-tile allowance for combined radii approximate a
+shot. A replay sample cannot establish player vision, actual readiness or
+upgrade effects. Rust uses observed units and the planner's real reach tests.
+
+Fit a conditional logit on enemy type, shooter count, nearest and mean
+distance, exposure to return fire and prior targeting. Choose regularization
+and shared or race-specific coefficients by validation log loss before
+applying practice. Test scores estimate click agreement among recoverable
+orders. Tied maxima split credit equally. The paired interval in `gain_95`
+resamples whole games with equal game weights. The repeat baseline prefers
+previously clicked targets, then more shooters, then the nearest shooter.
+
+Use the shell variables and functions above. SciPy is needed for the fit.
+Use a separate build workspace when testing new weights. Keep the packaged
+control, frozen pro opponent and all candidate packages for input replay.
+
+```bash
+catalog=$(find "$work/live-base" -name data.pb -print -quit)
+splits="$work/pro/splits.json"
+python3 -B "$scripts/target_samples.py" "$splits" "$catalog" "$work/picks.gz" \
+  "$old" "$work/modern.gz" > "$work/coverage.json"
+python3 -B "$scripts/target_rank.py" "$work/picks.gz" "$work/aim"
+python3 -B "$scripts/micro_sparring.py" "$battles" "$splits" "$work/mixed.json" \
+  --targets "$catalog" --round "$work/practice.json" "$work/learner/feedback.json"
+cp "$work/aim/policy.json" crates/mothman/src/defense/target_rank.json
+build_micro_policy target-rank "$work/pro-targets"
+run_micro_cases "$baseline" "$work/mixed.json" "$work/left" "${live[@]}"
+python3 -B "$scripts/duel_replay.py" --batch "$work/left" \
+  "$baseline" "$work/pro-targets" --out "$work/target-changes.json"
+```
+
+Inspect the first request differences. Skip unchanged starts. Pass one
+`--name` per changed case if only a subset merits a challenger game.
+
+```bash
+run_micro_cases "$work/pro-targets" "$work/mixed.json" "$work/right" \
+  "${live[@]}" --start-from "$work/left"
+python3 -B "$scripts/target_rank.py" "$work/picks.gz" "$work/fit" --splits "$splits" \
+  --contrast "$work/left" "$work/right" "$baseline" "$work/pro-targets"
+cp "$work/fit/student.json" crates/mothman/src/defense/target_rank.json
+build_micro_policy target-rank "$work/student"
+python3 -B "$scripts/micro_sparring.py" "$battles" "$splits" "$work/next-targets.json" \
+  --targets "$catalog" --round "$work/practice.json" "$work/learner/feedback.json" \
+  --round "$work/mixed.json" "$work/fit/report.json"
+```
+
+Run fresh paired starts for the student. Repeat all earlier `--contrast`
+arguments on each fit and supply the combined training catalog to
+`--round` when one report covers several batches. Add `--test` only for
+a frozen evaluation. `--targets` requires a ranged defender and two enemy
+types on the same front. It reports uncovered matchups. The smaller
+teaching sets are intentionally separate from the exam.
+
+Each preference requires the reverse switch on the other recording at the
+same elapsed loop, base, shooter type and nearest enemy type. Both targets
+must be visible near that base. The accepted shooter must be ready. Score
+only the affected base and exclude unreconciled losses and deposits.
+The two sides provide separate observations of one choice. One replay
+origin has a total training weight of one across all repetitions.
+`policy.json` proposes shots. `student.json` also requires a positive mean
+local trade and net score change for each shooter and ordered target-type
+pair. Average repeats within a source replay before comparing origins.
+Missing evidence preserves the existing choice. Inspect `switch_results`
+and the paired games for sample size and transfer before promotion.

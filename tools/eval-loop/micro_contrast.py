@@ -72,7 +72,7 @@ def reciprocal(reports, rows, note):
     )
 
 
-def contrast(dirs, arenas, scenarios, rows, note):
+def paired_reports(dirs, arenas, scenarios, note):
     """Reproduce each trace with its own package before replaying the challenger."""
     if scenarios[0]["p1_bot"] != scenarios[1]["p1_bot"]:
         raise ValueError("different player-one profiles")
@@ -83,7 +83,11 @@ def contrast(dirs, arenas, scenarios, rows, note):
         asyncio.run(replay(dirs[1], packages[::-1])),
     ]
     note["packages"] = list(map(str, packages))
-    return reciprocal(reports, rows, note)
+    return reports
+
+
+def contrast(dirs, arenas, scenarios, rows, note):
+    return reciprocal(paired_reports(dirs, arenas, scenarios, note), rows, note)
 
 
 def line_preferences(rows, outcomes, note):

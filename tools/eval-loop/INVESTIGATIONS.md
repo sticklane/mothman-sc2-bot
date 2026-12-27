@@ -20,16 +20,23 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Which engagements change after training?**
-[Pro micro practice](PRO-MICRO.md) now checks both policies on the same
-observations and assigns feedback to the affected base. Use the batch
-comparison before scheduling challenger games. Test the first changed
-accepted command on a fresh training origin against a frozen opponent.
-Keep the ladder control until the candidate improves trades and worker
-survival across repeated runs. Case data and exclusions are in
-`aim-1557/report.md` and `aim-1557/final-learned/feedback.json`.
+**Dec 27. Can we measure a volley before the next order changes it?**
+The current training signal loses eight of seventeen paired comparisons
+when deposits or worker deaths cannot be reconciled by mining line.
+Check whether the accepted shot actually fires, what it hits and the
+next incoming damage on that front. Keep the full defense score as the
+transfer check. Use training origins for any new fits.
 
 ## Earlier decisions
+
+**Dec 27. Keep the current target controller.** The new
+[learning loop](PRO-MICRO.md#learning-which-enemy-to-shoot) completed
+three updates on eight training origins. The Stalker switch lost its
+initial advantage on new layouts. The Roach switch transferred to two
+field probes with unchanged losses. The final student reproduced all
+nine reserved recordings unchanged. The separate Adept experiment
+split the shade and body orders but improved neither worker kills nor
+survival. See `choice-1629/report.md` and `choice-1629/validated/report.json`.
 
 **Dec 27. Keep the current controller.** The third update reused 38 older
 preferences and added five verified local preferences. Its commands

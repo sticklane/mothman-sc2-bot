@@ -88,8 +88,7 @@ def trajectory(folder, outcome, model, scenario=None):
     return race, rows
 
 
-def examples(pairs, model, splits, reserved, audit):
-    used = set()
+def verified_pairs(pairs, splits, reserved, audit, used):
     for left, right, *arenas in pairs:
         folders = {
             p.parent.name for root in (left, right) for p in root.glob("*/arena.json")
@@ -153,29 +152,35 @@ def examples(pairs, model, splits, reserved, audit):
             if not arenas and rewards[0] == rewards[1]:
                 note["skip"] = "tie"
                 continue
-            (race, x), (other, y) = (
-                trajectory(d, o, model, scene if arenas else None)
-                for d, o, scene in zip(dirs, outcomes, (a, b))
-            )
-            if not x or not y or race != other:
-                note["skip"] = "no_supported_commands"
+            yield dirs, arenas, (a, b), outcomes, note
+
+
+def examples(pairs, model, splits, reserved, audit):
+    used = set()
+    for dirs, arenas, (a, b), outcomes, note in verified_pairs(
+        pairs, splits, reserved, audit, used
+    ):
+        (race, x), (other, y) = (
+            trajectory(d, o, model, scene if arenas else None)
+            for d, o, scene in zip(dirs, outcomes, (a, b))
+        )
+        if not x or not y or race != other:
+            note["skip"] = "no_supported_commands"
+            continue
+        if arenas:
+            x, y = contrast(dirs, arenas, (a, b), (x, y), note)
+            if not x or not y:
+                note["skip"] = "no_reciprocal_switch"
                 continue
-            if arenas:
-                x, y = contrast(dirs, arenas, (a, b), (x, y), note)
-                if not x or not y:
-                    note["skip"] = "no_reciprocal_switch"
-                    continue
-                preferences = list(line_preferences((x, y), outcomes, note))
-                if not preferences:
-                    continue
-            else:
-                preferences = [(x, y, rewards[1] - rewards[0])]
-            used.update(hashes)
-            note.update(
-                race=race, commands=[len({r[5] for r in rows}) for rows in (x, y)]
-            )
-            for left_rows, right_rows, delta in preferences:
-                yield race, left_rows, right_rows, delta
+            preferences = list(line_preferences((x, y), outcomes, note))
+            if not preferences:
+                continue
+        else:
+            preferences = [(x, y, note["scores"][1] - note["scores"][0])]
+        used.update(note["replays"])
+        note.update(race=race, commands=[len({r[5] for r in rows}) for rows in (x, y)])
+        for left_rows, right_rows, delta in preferences:
+            yield race, left_rows, right_rows, delta
 
 
 def linear(params):

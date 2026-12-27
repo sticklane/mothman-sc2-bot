@@ -18,6 +18,8 @@ mod pro_micro;
 mod skirmish;
 mod spacing;
 mod splash;
+#[cfg(feature = "target-rank")]
+mod target_rank;
 pub use splash::{quarters as splash_quarters, safer_shot};
 #[cfg(feature = "screened-assault")]
 mod approach;
@@ -1246,6 +1248,17 @@ fn defer_hall_focus(world: &World, data: &UnitData, hall: &Unit, contacts: &[&Un
     hall.progress >= 1. && workers >= 2
 }
 
+struct VolleyTarget<'a> {
+    enemy: &'a Unit,
+    ready: Vec<&'a Unit>,
+    shared: bool,
+    armed: bool,
+    defer: bool,
+    hp: f32,
+    active: usize,
+    remaining: Option<f32>,
+}
+
 fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
@@ -1254,16 +1267,6 @@ fn focus<'a>(
     preferred: &bonus_fire::Assignments,
     defer_melee: impl Fn(&Unit) -> bool,
 ) -> Option<(&'a Unit, Vec<&'a Unit>)> {
-    struct Target<'a> {
-        enemy: &'a Unit,
-        ready: Vec<&'a Unit>,
-        shared: bool,
-        armed: bool,
-        defer: bool,
-        hp: f32,
-        active: usize,
-        remaining: Option<f32>,
-    }
     let candidates: Vec<_> = enemies
         .filter_map(|enemy| {
             if !targetable(enemy) {
@@ -1320,7 +1323,7 @@ fn focus<'a>(
             } else {
                 None
             };
-            Some(Target {
+            Some(VolleyTarget {
                 enemy,
                 ready,
                 shared,
@@ -1338,9 +1341,10 @@ fn focus<'a>(
     let compare_damage = candidates
         .iter()
         .all(|c| c.shared || !c.armed || c.remaining.is_some());
-    candidates
-        .into_iter()
-        .max_by(|a, b| {
+    let best = candidates
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
             a.shared
                 .cmp(&b.shared)
                 .then(a.armed.cmp(&b.armed))
@@ -1355,7 +1359,11 @@ fn focus<'a>(
                 .then(a.active.cmp(&b.active))
                 .then(b.enemy.tag.cmp(&a.enemy.tag))
         })
-        .map(|target| (target.enemy, target.ready))
+        .map(|(i, _)| i)?;
+    #[cfg(feature = "target-rank")]
+    let best = target_rank::choose(data, &candidates, best).unwrap_or(best);
+    let chosen = candidates.into_iter().nth(best)?;
+    Some((chosen.enemy, chosen.ready))
 }
 
 pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {

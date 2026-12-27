@@ -87,11 +87,24 @@ def priorities(rounds, splits):
     return {v["origin_match_id"] for v in previous.values()}, goals
 
 
-def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=()):
+def target_front(forces, ranged, site=None):
+    """A ranged defender and two enemy kinds must be on the same front."""
+    return any(
+        (site is None or site == name)
+        and any(row[0].replace("-", "") in ranged for row in defenders)
+        and len({row[0] for row in enemies}) > 1
+        for name, defenders, enemies in (
+            ("main", *forces[:2]),
+            ("natural", *forces[2:]),
+        )
+    )
+
+
+def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=(), ranged=None):
     if fold not in ("train", "test") or per_matchup < 1:
         raise ValueError("require a positive number of cases and a pro replay split")
     prefix = "practice" if fold == "train" else "exam"
-    if fold != "train" and rounds:
+    if fold != "train" and (rounds or ranged is not None):
         raise ValueError("feedback must never select test cases")
     seen, goals = priorities(rounds, splits)
     options = defaultdict(list)
@@ -114,6 +127,10 @@ def fixtures(players, splits, per_matchup=2, *, fold="train", rounds=()):
                     for i in (6, 7)
                 ]
                 if not all(forces):
+                    continue
+                if ranged is not None and not target_front(
+                    forces, ranged, goals[mu][3] if mu in goals else None
+                ):
                     continue
                 rank = (-min(a[5], b[5]), abs(a[0] - b[0]), p["sha"], a[0], b[0])
                 if mu in goals:
@@ -194,20 +211,43 @@ if __name__ == "__main__":
         metavar=("CASES", "FEEDBACK"),
         default=[],
     )
+    cli.add_argument(
+        "--targets",
+        type=Path,
+        metavar="DATA_PB",
+        help="require ranged defenders and mixed enemy types on the practice front",
+    )
     args = cli.parse_args()
+    ranged = None
+    if args.targets:
+        from micro_imitation import vocabulary
+        from target_samples import weapons
+
+        catalog = weapons(args.targets)
+        ranged = {
+            name
+            for name, kind in vocabulary().items()
+            if catalog.get(kind, (0, 0))[0] > 1
+        }
     rows = list(
         fixtures(
             json.loads(args.battles.read_bytes()),
             json.loads(args.splits.read_bytes()),
             args.per_matchup,
             fold=args.fold,
+            ranged=ranged,
             rounds=[
                 (json.loads(cases.read_bytes()), json.loads(report.read_bytes()))
                 for cases, report in args.round
             ],
         )
     )
-    if len(rows) != 9 * args.per_matchup:
+    if args.targets and rows:
+        counts = {a + "v" + b: 0 for a in RACE for b in RACE}
+        for row in rows:
+            counts[row["our_race"][0] + "v" + row["enemy_race"][0]] += 1
+        print("Mixed-target practice by matchup", counts)
+    elif len(rows) != 9 * args.per_matchup:
         raise ValueError("Not enough qualifying contacts")
     args.output.write_text(
         json.dumps({"schema_version": 3, "scenarios": rows}, indent=1)
