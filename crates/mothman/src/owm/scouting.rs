@@ -107,7 +107,7 @@ impl OwmScouting {
             {
                 occupied_pads.insert(pad);
             }
-            if matches!(kind, 20 | 61 | 88 | 1943 | 1994 | 1995)
+            if crate::perception::gas_structure(kind)
                 && !geysers
                     .iter()
                     .any(|&other| distance_squared(point, other) <= 6.25)

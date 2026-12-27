@@ -94,6 +94,32 @@ def check_births(born, spec, guest):
         raise ValueError("missing or extra guest raid births")
 
 
+def support_gathers(samples):
+    """Count accepted support orders per worker, including grouped clicks."""
+    previous = {}
+    workers = set()
+    assignments = repeats = 0
+    for frame in samples:
+        for command in frame["commands"]:
+            if command["code"] != 1:
+                continue
+            for tag in command["tags"]:
+                last = previous.pop(tag, None)
+                if command["source"] != 7 or command["ability"] != 3666:
+                    continue
+                tick, patch = frame["tick"], command["target"]
+                if last and patch == last[1] and tick - last[0] <= 8:
+                    repeats += 1
+                previous[tag] = tick, patch
+                workers.add(tag)
+                assignments += 1
+    return {
+        "workers_redirected": len(workers),
+        "support_gather_assignments": assignments,
+        "same_patch_repeats_within_8_loops": repeats,
+    }
+
+
 def review(path, limit, hashes, *, seed):
     case = path.stem
     spec = scenario(case, limit=limit)
@@ -141,6 +167,8 @@ def review(path, limit, hashes, *, seed):
         "natural_complete_tick": min((done for done, _ in naturals), default=None),
         "natural_intact": any(lost is None for _, lost in naturals),
         "collected_minerals": host["score"]["collected_minerals"],
+        "collected_vespene": host["score"]["collected_vespene"],
+        **support_gathers(samples),
         "charged_actions": host["stats"]["charged_events"],
         "first_difference_tick": diff.get("tick"),
     }

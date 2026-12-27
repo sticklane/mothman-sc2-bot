@@ -2,7 +2,7 @@
 
 use crate::{
     economy::WorkerRace,
-    perception::LOCAL_WORKER_RADIUS,
+    perception::{LOCAL_WORKER_RADIUS, gas_structure, gather},
     world::{Unit, World},
 };
 use serde::Serialize;
@@ -68,7 +68,7 @@ impl GasMining {
                         || u.kind != worker(race)
                         || u.orders
                             .iter()
-                            .any(|o| is_gather(o.ability) && o.target == *target)
+                            .any(|o| gather(o.ability) && o.target == *target)
                 })
         });
         self.jobs.retain(|tag, target| {
@@ -86,7 +86,7 @@ impl GasMining {
             if let Some(order) = unit
                 .orders
                 .iter()
-                .find(|o| is_gather(o.ability) && fields.contains_key(&o.target))
+                .find(|o| gather(o.ability) && fields.contains_key(&o.target))
             {
                 self.jobs.insert(tag, order.target);
             }
@@ -197,7 +197,7 @@ impl GasMining {
             let transfer = match unit.orders.as_slice() {
                 [] => false,
                 [order]
-                    if is_gather(order.ability)
+                    if gather(order.ability)
                         && world
                             .neutral
                             .get(&order.target)
@@ -248,10 +248,6 @@ fn worker(race: WorkerRace) -> u32 {
     }
 }
 
-fn is_gather(ability: u32) -> bool {
-    matches!(ability, 1 | 295 | 298 | 1183 | GATHER)
-}
-
 fn returning_gas(unit: &Unit) -> bool {
     unit.buffs.iter().any(|b| matches!(b, 273..=275))
         || unit
@@ -278,7 +274,7 @@ fn extractors<'a>(world: &'a World, dead: &HashSet<u64>) -> HashMap<u64, &'a Uni
         .allies
         .iter()
         .filter_map(|(&tag, unit)| {
-            (matches!(unit.kind, 20 | 61 | 88 | 1943 | 1994 | 1995)
+            (gas_structure(unit.kind)
                 && ready(unit, tag)
                 && unit.vespene_contents > 0
                 && !dead.contains(&tag))

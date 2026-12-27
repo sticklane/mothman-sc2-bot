@@ -155,7 +155,7 @@ fn harvesting(world: &World, worker: &Unit) -> Option<u64> {
     let [order] = worker.orders.as_slice() else {
         return None;
     };
-    (matches!(order.ability, 1 | 295 | 298 | 1183 | GATHER)
+    (crate::perception::gather(order.ability)
         && world
             .neutral
             .get(&order.target)

@@ -108,11 +108,18 @@ decisions. Historical Racket experiments are outside the active queue.
    second-raid controls changed commands on the same observations.
    See `reaper-0603/report.md`.
 
-   **Next, pressure inside the main.** Check the trip back through
-   the wall and worker escape while help is still outside. Keep both
-   early builder survival and the longer reinforcement cases in the
-   comparison. Staging at the doorway alone kept just four of eight
-   naturals in the long trials.
+   **Dec 27, workers inside the main.** Five SCVs died before either
+   initial attacker took observed damage across three inside runs.
+   Six losses involved the gas cycle. Check visible fire on the way
+   into gas. Use the near edge of a mineral patch when judging a
+   local escape for a miner under ranged fire. Preserve an evacuation
+   to another base even if its route is temporarily blocked.
+   In nine inside pairs, SCV deaths fell from 36 to 22 and Marines
+   lost rose from six to eight. The six fresh pairs alone went from
+   24 to 17 SCVs lost. The other main approach went from 14 to 15
+   across nine pairs. In eight longer raids the candidate made no
+   command changes against the control on the same observations.
+   Keep the live trial fixed. See `miners-0627/report.md`.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

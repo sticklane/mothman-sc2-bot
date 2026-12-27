@@ -235,7 +235,8 @@ losses, continued mining, guard survival and charged actions.
 
 ### Protect the builder and keep the main accessible
 
-Use the frozen `matchplay` executables and candidate `raider` above.
+Use the frozen `matchplay` executables and the same frozen `raider` for
+both arms. When reusing a baseline, keep its guest executable as well.
 This TvT drill starts with the standard Terran economy, expansion and
 support policy. SC2 plays the entire opening. The guest adds Reapers
 without giving the defender any free units.
@@ -274,6 +275,17 @@ defenders reached firing range. Check SCV losses alongside surviving
 workers, mineral collection and whether the completed expansion
 survived. A failed expansion can leave few workers exposed to the
 follow-up. Keep command errors in the evidence even if review fails.
+
+For a change to worker orders, repeat `--cases inside main` with fresh
+seeds. Compare vespene and mineral income. A worker pulled off gas
+can survive while the Refinery falls. The report counts accepted
+support Gather orders once per selected worker. A repeat means the
+same worker received the same target again within eight loops, with
+no intervening accepted command for that worker. Inspect the order
+trace before calling a repeat wasteful. SC2 can switch a loaded worker
+to returning cargo on its own. A null first difference with a verified
+shadow means both bots issued identical actions on the candidate's
+observations. Separate those games when interpreting outcome changes.
 
 ### Defend against a second Reaper raid
 

@@ -21,7 +21,6 @@ pub(super) fn choose_patch(
 ) -> Option<u64> {
     let hall = mining_base(world, worker, assigned_patch)?;
     let start = xy(worker);
-    let order = &worker.orders[0];
     let reach = |a: &Unit| reach(world, data, worker, a);
     let primary = reach(threat)?;
     if distance_sq(start, xy(threat)) > primary.powi(2) {
@@ -34,28 +33,79 @@ pub(super) fn choose_patch(
         .filter_map(|u| reach(u).map(|r| (xy(u), r)))
         .collect();
 
+    let clear = |p| {
+        clears(start, p, xy(threat), primary)
+            && others
+                .iter()
+                .all(|&(point, range)| clears(start, p, point, range))
+    };
+    local_patch(
+        world,
+        worker,
+        hall,
+        |p| clear(xy(p)),
+        |a, b| super::by_distance(start, a, b),
+    )
+}
+
+// A worker stops at the near edge. A patch center can be out of reach
+// while the worker remains under fire at the mining position.
+fn approach(worker: &Unit, resource: &Unit) -> Point {
+    let (x, y) = xy(worker);
+    let (dx, dy) = (xy(resource).0 - x, xy(resource).1 - y);
+    let edge = f64::from(resource.radius + worker.radius);
+    let distance = dx.hypot(dy);
+    if distance <= edge {
+        return (x, y);
+    }
+    let fraction = 1. - edge / distance;
+    (x + fraction * dx, y + fraction * dy)
+}
+
+fn local_patch(
+    world: &World,
+    worker: &Unit,
+    hall: &Unit,
+    clear: impl Fn(&Unit) -> bool,
+    compare: impl Fn(&Unit, &Unit) -> std::cmp::Ordering,
+) -> Option<u64> {
+    let start = xy(worker);
     let safe = |patch: &Unit| {
         minerals(world, patch)
             && distance_sq(xy(hall), xy(patch)) <= MINERAL_RADIUS.powi(2)
             && distance_sq(start, xy(patch)) <= LOCAL_WORKER_RADIUS.powi(2)
-            && clears(start, xy(patch), xy(threat), primary)
-            && others
-                .iter()
-                .all(|&(point, range)| clears(start, xy(patch), point, range))
+            && clear(patch)
     };
-    if world.neutral.get(&order.target).is_some_and(safe) {
+    if world
+        .neutral
+        .get(&worker.orders.first()?.target)
+        .is_some_and(safe)
+    {
         return None;
     }
     world
         .neutral
         .values()
         .filter(|patch| safe(patch))
-        .min_by(|a, b| {
-            distance_sq(start, xy(a))
-                .total_cmp(&distance_sq(start, xy(b)))
-                .then_with(|| a.tag.cmp(&b.tag))
-        })
+        .min_by(|a, b| compare(a, b))
         .map(|patch| patch.tag)
+}
+
+// A short mineral walk sends the miner straight back through the fight.
+// Stay on a clear line for as long as possible before the return trip.
+fn withdraw(
+    world: &World,
+    worker: &Unit,
+    hall: &Unit,
+    clear: impl Fn(Point) -> bool,
+) -> Option<u64> {
+    local_patch(
+        world,
+        worker,
+        hall,
+        |p| clear(approach(worker, p)),
+        |a, b| super::by_distance(xy(worker), b, a),
+    )
 }
 
 fn minerals(world: &World, patch: &Unit) -> bool {
@@ -73,6 +123,22 @@ pub(super) fn mining_base<'a>(
     worker: &Unit,
     assigned_patch: Option<u64>,
 ) -> Option<&'a Unit> {
+    let [order] = worker.orders.as_slice() else {
+        return None;
+    };
+    let patch = match order.ability {
+        296 | 299 | 1184 | 3667 if worker.buffs.iter().any(|buff| matches!(buff, 271 | 272)) => {
+            return local_hall(world, worker, None);
+        }
+        super::ATTACK | 3674 => assigned_patch?,
+        ability if crate::perception::gather(ability) => order.target,
+        _ => return None,
+    };
+    let resource = world.neutral.get(&patch).filter(|p| minerals(world, p))?;
+    local_hall(world, worker, Some(resource))
+}
+
+fn local_hall<'a>(world: &'a World, worker: &Unit, resource: Option<&Unit>) -> Option<&'a Unit> {
     let town_halls: &[u32] = match worker.kind {
         45 => &[18, 130, 132],
         84 => &[59],
@@ -82,51 +148,21 @@ pub(super) fn mining_base<'a>(
     if !alive(worker) || worker.flying || world.dead_units.contains(&worker.tag) {
         return None;
     }
-    let [order] = worker.orders.as_slice() else {
-        return None;
-    };
-    let available = |p: &Unit| minerals(world, p);
-    let gathering = matches!(order.ability, 1 | 295 | 298 | 1183 | 3666)
-        && world.neutral.get(&order.target).is_some_and(available);
-    let returning = matches!(order.ability, 296 | 299 | 1184 | 3667)
-        && worker.buffs.iter().any(|buff| matches!(buff, 271 | 272));
-    let anchor = if gathering {
-        Some(order.target)
-    } else {
-        assigned_patch.filter(|_| matches!(order.ability, super::ATTACK | 3674))
-    };
-    if !returning && anchor.is_none() {
-        return None;
-    }
-
+    let target = worker.orders.first()?.target;
     let start = xy(worker);
     world
         .allies
         .values()
         .filter(|u| {
             town_halls.contains(&u.kind)
-                && alive(u)
-                && !u.flying
-                && u.progress >= 0.999
-                && !world.dead_units.contains(&u.tag)
+                && ready_base(world, u)
                 && distance_sq(start, xy(u)) <= LOCAL_WORKER_RADIUS.powi(2)
-                && if let Some(tag) = anchor {
-                    world
-                        .neutral
-                        .get(&tag)
-                        .filter(|p| available(p))
-                        .is_some_and(|patch| {
-                            distance_sq(xy(u), xy(patch)) <= MINERAL_RADIUS.powi(2)
-                        })
-                } else {
-                    order.target == 0 || order.target == u.tag
+                && match resource {
+                    Some(p) => distance_sq(xy(u), xy(p)) <= MINERAL_RADIUS.powi(2),
+                    None => target == 0 || target == u.tag,
                 }
         })
-        .min_by(|a, b| {
-            distance_sq(start, xy(a))
-                .total_cmp(&distance_sq(start, xy(b)))
-                .then_with(|| a.tag.cmp(&b.tag))
-        })
+        .min_by(|a, b| super::by_distance(start, a, b))
 }
 
 pub(super) use crate::perception::ground_reach;
@@ -605,8 +641,40 @@ fn safer_patch(
     best.or(unverified)
 }
 
+/// Workers disappear inside a gas structure. Check the approach before
+/// they enter, while a mineral walk can still interrupt the trip.
+fn gas_diversion(world: &World, data: &UnitData, worker: &Unit) -> Option<u64> {
+    let [order] = worker.orders.as_slice() else {
+        return None;
+    };
+    let gas = world.allies.get(&order.target)?;
+    if !crate::perception::gather(order.ability)
+        || !crate::perception::gas_structure(gas.kind)
+        || !alive(gas)
+        || gas.flying
+        || !gas.progress.is_finite()
+        || gas.progress < 1.
+        || gas.vespene_contents <= 0
+        || world.dead_units.contains(&gas.tag)
+    {
+        return None;
+    }
+    let start = xy(worker);
+    let safe = |p| {
+        world
+            .enemies
+            .values()
+            .all(|e| reach(world, data, worker, e).is_none_or(|r| clears(start, p, xy(e), r)))
+    };
+    if safe(approach(worker, gas)) {
+        return None;
+    }
+    let hall = local_hall(world, worker, Some(gas))?;
+    withdraw(world, worker, hall, safe)
+}
+
 /// Miners exposed to concentrated fire can mineral-walk to the
-/// next base. Leave builders, gas workers and existing transfers alone.
+/// next base. Leave builders and existing transfers alone.
 pub(super) fn refuge(
     world: &World,
     data: &UnitData,
@@ -615,6 +683,9 @@ pub(super) fn refuge(
     map: Option<&MapInfo>,
     deadlines: &BTreeMap<u64, Deadline>,
 ) -> Option<u64> {
+    if let Some(patch) = gas_diversion(world, data, worker) {
+        return Some(patch);
+    }
     let start = xy(worker);
     let direct = world.enemies.values().any(|u| {
         data.units.get(&u.kind).is_some_and(|k| {
@@ -645,15 +716,18 @@ pub(super) fn refuge(
             .iter()
             .all(|&(enemy, r)| clears(start, point, enemy, r))
     };
+    let shelter =
+        |u: &Unit| u.tag != hall.tag && !deadlines.contains_key(&u.tag) && ready_base(world, u);
+    // A temporarily blocked exit can open as the raiders move. A long
+    // walk across the current line can strand the worker on the wrong side.
+    if direct && !world.allies.values().any(shelter) {
+        return withdraw(world, worker, hall, safe);
+    }
     let mut exits: Vec<_> = world
         .allies
         .values()
         .filter(|u| {
-            u.tag != hall.tag
-                && !deadlines.contains_key(&u.tag)
-                && ready_base(world, u)
-                && (direct || deadline.is_some_and(|t| t.exit(hall, xy(u))))
-                && safe(xy(u))
+            shelter(u) && (direct || deadline.is_some_and(|t| t.exit(hall, xy(u)))) && safe(xy(u))
         })
         .filter_map(|base| {
             world
@@ -850,6 +924,133 @@ mod tests {
 
     fn deadlines(world: &World, data: &UnitData) -> BTreeMap<u64, Deadline> {
         super::deadlines(world, data, &Default::default(), None)
+    }
+
+    #[test]
+    fn divert_only_exposed_unqueued_gas_trips_before_the_worker_disappears() {
+        let site = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 45.,
+            progress: 1.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            49,
+            UnitType {
+                ground_range: 5.,
+                ..Default::default()
+            },
+        );
+        for (kind, base, extractor, gather) in
+            [(45, 18, 20, 295), (84, 59, 61, 298), (104, 86, 88, 1183)]
+        {
+            let mut world = World::default();
+            let mut worker = site(1, kind, 0.);
+            worker.orders.push(Order {
+                ability: gather,
+                target: 3,
+                ..Default::default()
+            });
+            world.allies.insert(2, site(2, base, 0.));
+            world.allies.insert(
+                3,
+                Unit {
+                    vespene_contents: 1000,
+                    radius: 1.5,
+                    ..site(3, extractor, -6.)
+                },
+            );
+            world.neutral.insert(
+                4,
+                Unit {
+                    mineral_contents: 500,
+                    ..site(4, 341, 5.)
+                },
+            );
+            let escape = |w: &World, u: &Unit| refuge(w, &data, u, false, None, &BTreeMap::new());
+            // Only the structure center is covered. The worker stops at x=-4.
+            world.enemies.insert(5, site(5, 49, -11.));
+            assert_eq!(escape(&world, &worker), None);
+            world.enemies.get_mut(&5).unwrap().x = -9.;
+            assert_eq!(escape(&world, &worker), Some(4));
+            world.enemies.insert(6, site(6, 49, 8.));
+            assert_eq!(escape(&world, &worker), None);
+            world.dead_units.push(6);
+            assert_eq!(escape(&world, &worker), Some(4));
+            worker.orders.push(Order::default());
+            assert_eq!(escape(&world, &worker), None);
+            worker.orders.pop();
+            worker.orders[0].ability = 320;
+            assert_eq!(escape(&world, &worker), None);
+            worker.orders[0].ability = 3666;
+            world.allies.get_mut(&3).unwrap().progress = 0.8;
+            assert_eq!(escape(&world, &worker), None);
+        }
+    }
+
+    #[test]
+    fn a_local_escape_needs_room_at_the_mining_edge_and_preserves_clear_orders() {
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 45.,
+            progress: 1.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            49,
+            UnitType {
+                ground_range: 5.,
+                ..Default::default()
+            },
+        );
+        let mut miner = unit(1, 45, 0.);
+        miner.orders.push(Order {
+            ability: 3666,
+            target: 3,
+            ..Default::default()
+        });
+        world.allies.insert(2, unit(2, 18, 0.));
+        world.enemies.insert(7, unit(7, 49, -4.));
+        for (tag, x) in [(3, -2.), (4, 2.5), (5, 5.), (6, 8.)] {
+            world.neutral.insert(
+                tag,
+                Unit {
+                    mineral_contents: 500,
+                    ..unit(tag, 341, x)
+                },
+            );
+        }
+        let escape = |w: &World, u: &Unit, hit| refuge(w, &data, u, hit, None, &BTreeMap::new());
+        assert_eq!(escape(&world, &miner, false), None);
+        assert_eq!(escape(&world, &miner, true), Some(6));
+        // A second line lies behind the attacker. Do not walk the miner
+        // away from the exit while waiting for a clear path to that line.
+        world.allies.insert(8, unit(8, 18, -24.));
+        world.neutral.insert(
+            9,
+            Unit {
+                mineral_contents: 500,
+                ..unit(9, 341, -26.)
+            },
+        );
+        assert_eq!(escape(&world, &miner, true), None);
+        world.dead_units.push(8);
+        assert_eq!(escape(&world, &miner, true), Some(6));
+        miner.orders[0].target = 5;
+        assert_eq!(escape(&world, &miner, true), None);
+        miner.orders[0].target = 3;
+        world.dead_units.extend([5, 6]);
+        // Patch 4 is 6.5 from the attacker. The worker stops 5.5 away.
+        assert_eq!(escape(&world, &miner, true), None);
     }
 
     fn terrain(gap: usize) -> MapInfo {
