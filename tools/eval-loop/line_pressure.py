@@ -53,12 +53,22 @@ RESCUE_CASES = {
     f"{key}-rescue": key
     for key in ("cross-alone", "cross-near", "reaper-alone", "reaper-near")
 }
+RECLAIM_COUNT = 18
+RECLAIM_CASES = {
+    f"{prefix}-{variant}": f"{prefix}-alone"
+    for prefix in ("cross", "reaper")
+    for variant in ("free", "busy")
+}
+RECLAIM_APPROACHES = {"north": (47, 54), "south": (75, 29)}
+LIMITED_CASES = RESCUE_CASES | RECLAIM_CASES
 LIMITS = (896, 1408, 2016, RESCUE_LIMIT)
 CASES = {
     "air": AIR,
     "far": [(55, 4, 66, 66)],
     "pair": [(55, 2, 49, 56)],
     "solo": [(55, 1, 49, 56)],
+    "pursuit": [(49, 1, 49, 56)],
+    "pursuit-pair": [(49, 2, 49, 56)],
     "flank": [(55, 4, 49, 54)],
     "mixed": PACK,
     "side": [(105, 14, 74, 59), (110, 6, 73, 61)],
@@ -69,7 +79,7 @@ CASES = {
     "held": PACK,
     "two": AIR + [(105, 12, 75, 29), (110, 5, 73, 30)],
     "both": [front[0] for front in AIR_FRONTS.values()],
-    **{key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *RESCUE_CASES)},
+    **{key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *LIMITED_CASES)},
     **{key: [AIR_FRONTS[site][0] for site in sites] for key, sites in MOBILE.items()},
 }
 
@@ -106,7 +116,7 @@ def scenario(key):
             add(RESERVE_TICK, True, kind, count * reserve_scale(key), x, y)
     for wave in CASES[key]:
         add(RAID_TICK, False, *wave)
-    raid = RESCUE_CASES.get(key, key)
+    raid = LIMITED_CASES.get(key, key)
     if raid in REAPER_RAIDS:
         site, post = REAPER_RAIDS[raid]
         add(RESERVE_TICK, True, 48, 6, *MARINE_POSTS["north"])
@@ -122,6 +132,11 @@ def scenario(key):
             add(RETURN_TICK, False, 53, 2, 73, 30)
         if key in RESCUE_CASES:
             add(RESCUE_TICK, True, 48, RESCUE_COUNT, *MARINE_POSTS[site])
+        if key in RECLAIM_CASES:
+            other = "south" if site == "north" else "north"
+            add(RESCUE_TICK, True, 48, RECLAIM_COUNT, *MARINE_POSTS[other])
+            if key.endswith("-busy"):
+                add(RESCUE_TICK, False, 49, 6, *RECLAIM_APPROACHES[other])
         front.sort(key=lambda row: row["tick"])
     spec = {
         "home": HOME,
@@ -135,7 +150,9 @@ def scenario(key):
         spec["natural"] = AIR_FRONTS[sites[0]][1]
         if len(sites) > 1:
             spec["advance_points"] = [AIR_FRONTS[site][1] for site in sites[1:]]
-    if raid in REAPER_RAIDS and REAPER_RAIDS[raid][0] == "south":
+    if (raid in REAPER_RAIDS and REAPER_RAIDS[raid][0] == "south") or (
+        key in RECLAIM_CASES and key.endswith("-busy")
+    ):
         spec["advance_points"] = [[64, 33]]
     return spec
 
@@ -312,18 +329,91 @@ def return_raid(samples, key, deaths):
     }
 
 
-def check_rescue(samples, site):
+def check_rescue(samples, site, count=RESCUE_COUNT):
     before, after = samples[RESCUE_TICK // 4 : RESCUE_TICK // 4 + 2]
     prior = {u[0] for u in before["units"]}
     arrivals = [
         u for u in after["units"] if not u[1] and u[2] == 48 and u[0] not in prior
     ]
+    tags = {u[0] for u in arrivals}
     if (
-        len(arrivals) != RESCUE_COUNT
-        or len({u[0] for u in arrivals}) != RESCUE_COUNT
+        len(arrivals) != count
+        or len(tags) != count
         or any(u[5] <= 0 or dist(u[3:5], MARINE_POSTS[site]) > 4 for u in arrivals)
     ):
         raise ValueError("missing or displaced rescue Marines")
+    return tags
+
+
+def reclaim_raiders(samples, site, other, busy, orders):
+    first_seen = {}
+    for sample in samples[RAID_TICK // 4 :]:
+        for u in sample["units"]:
+            if u[1] and u[2] in (49, 53):
+                first_seen.setdefault(u[0], sample["tick"])
+
+    groups = {"north": set(), "south": set()}
+    # The north-only script does not log destinations when there is no choice.
+    if site == "north" and not busy:
+        if orders:
+            raise ValueError("unexpected reclaim raid destinations")
+        groups["north"] = set(first_seen)
+        return groups
+
+    destinations = {(57, 53): "north", (64, 33): "south"}
+    waves = {RAID_TICK + 4: ("north", 2), RETURN_TICK + 4: (site, 10)}
+    if busy:
+        waves[RESCUE_TICK + 4] = (other, 6)
+
+    counts = Counter()
+    seen = set()
+    for tick, tag, point in orders:
+        target = destinations.get(tuple(point))
+        if (
+            tick not in waves
+            or target != waves[tick][0]
+            or type(tag) is not int
+            or tag <= 0
+            or tag in seen
+            or first_seen.get(tag, tick) < tick
+        ):
+            raise ValueError("unexpected reclaim raid destination")
+        counts[tick] += 1
+        seen.add(tag)
+        groups[target].add(tag)
+    if counts != {tick: count for tick, (_, count) in waves.items()} or not (
+        first_seen.keys() <= seen
+    ):
+        raise ValueError("missing reclaim raid destinations")
+    return groups
+
+
+def reclaim_response(samples, key, orders):
+    site = REAPER_RAIDS[RECLAIM_CASES[key]][0]
+    other = "south" if site == "north" else "north"
+    squad = check_rescue(samples, other, RECLAIM_COUNT)
+    groups = reclaim_raiders(samples, site, other, key.endswith("-busy"), orders)
+    late = samples[RESCUE_TICK // 4 + 1 :]
+    first_move = next(
+        (
+            {"tick": sample["tick"], "point": cmd["point"], "marines": len(actors)}
+            for sample in late
+            for cmd in sample["commands"]
+            if cmd["code"] == 1
+            and cmd["ability"] in (16, 23, 3674, 3794)
+            and cmd.get("point") is not None
+            and (actors := squad.intersection(cmd["tags"]))
+        ),
+        None,
+    )
+    return {
+        "spawn_post": other,
+        "first_move": first_move,
+        **{
+            post: response_at_hall(late, center, squad, groups[post])
+            for post, center in (("north", NORTH), ("south", SOUTH))
+        },
+    }
 
 
 def hall_recovery(samples, center, host, game):
@@ -431,10 +521,9 @@ def hall_recovery(samples, center, host, game):
 
 def review(path, limit, hashes):
     key = path.stem
-    rescue = key in RESCUE_CASES
-    if rescue and limit < RESCUE_LIMIT:
+    if key in LIMITED_CASES and limit != RESCUE_LIMIT:
         raise ValueError(f"rescue cases require --limit {RESCUE_LIMIT}")
-    raid = RESCUE_CASES.get(key, key)
+    raid = LIMITED_CASES.get(key, key)
     mobile = key in MOBILE
     h, game, samples, evidence = checked_front(
         path,
@@ -467,12 +556,16 @@ def review(path, limit, hashes):
         )
     if raid in REAPER_RAIDS:
         site = REAPER_RAIDS[raid][0]
-        if rescue:
+        if key in RESCUE_CASES:
             check_rescue(samples, site)
         center = NORTH if site == "north" else SOUTH
         deaths = [(k[0], k[2]) for k in game["kills"] if k[1] == h["player_id"]]
         result["return_raid"] = return_raid(samples, raid, deaths)
         result["hall_recovery"] = hall_recovery(samples, center, h, game)
+    if key in RECLAIM_CASES:
+        result["reclaim_response"] = reclaim_response(
+            samples, key, evidence.get("advance_targets", [])
+        )
     return result
 
 
@@ -483,8 +576,8 @@ def main(argv=None):
     selector.add_argument("--limit", type=int, default=LIMITS[0])
     args, _ = selector.parse_known_args(argv)
     if args.cases is None:
-        argv.extend(["--cases", *(key for key in CASES if key not in RESCUE_CASES)])
-    elif any(key in RESCUE_CASES for key in args.cases) and args.limit < RESCUE_LIMIT:
+        argv.extend(["--cases", *(key for key in CASES if key not in LIMITED_CASES)])
+    elif any(key in LIMITED_CASES for key in args.cases) and args.limit != RESCUE_LIMIT:
         selector.error(f"rescue cases require --limit {RESCUE_LIMIT}")
     run_cases(
         __doc__,

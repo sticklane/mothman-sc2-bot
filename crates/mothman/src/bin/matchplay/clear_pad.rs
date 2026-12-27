@@ -48,6 +48,18 @@ fn unused(u: &Unit, external: &[Candidate]) -> bool {
     u.orders.is_empty() && !external.iter().any(|order| order.tags.contains(&u.tag))
 }
 
+// A successful placement query can ignore mobile allies. A landing still
+// needs their collision circles to clear the footprint before touchdown.
+pub(super) fn occupied(world: &World, data: &UnitData, pad: Point) -> bool {
+    world.allies.values().any(|u| {
+        live_ground(world, u)
+            && data
+                .units
+                .get(&u.kind)
+                .is_some_and(|k| !k.structure && overlaps(pad, u, k))
+    })
+}
+
 fn options(pad: Point, unit: &Unit) -> [Point; 8] {
     let offset = HALL_HALF + unit.radius.max(0.) + EXIT_MARGIN;
     let across = (unit.x - pad.0).clamp(-HALL_HALF, HALL_HALF);
@@ -189,6 +201,22 @@ mod tests {
             progress: 1.,
             ..Unit::default()
         }
+    }
+
+    #[test]
+    fn landing_checks_ground_traffic_even_with_an_active_order() {
+        let mut world = World::default();
+        let data = types();
+        let mut marine = unit(1, 48, 2.75, 0.);
+        marine.orders.push(Order {
+            ability: MOVE,
+            ..Default::default()
+        });
+        world.allies.insert(1, marine);
+        assert!(occupied(&world, &data, (0., 0.)));
+        assert!(!occupied(&world, &data, (0., 3.)));
+        world.allies.get_mut(&1).unwrap().flying = true;
+        assert!(!occupied(&world, &data, (0., 0.)));
     }
 
     fn types() -> UnitData {

@@ -2247,6 +2247,42 @@ mod tests {
     }
 
     #[test]
+    fn a_new_raid_turns_back_only_owned_pad_routes_before_contact() {
+        let (mut w, mut data, map) = air_fixture();
+        let mut pad = unit(11, 134, 15., 15.);
+        pad.flying = true;
+        data.units.insert(
+            134,
+            UnitType {
+                structure: true,
+                ..Default::default()
+            },
+        );
+        w.allies.insert(11, pad);
+        w.enemies.insert(12, unit(12, 74, 15., 14.));
+        let mut ops = Operations::default();
+        for tag in 2..=5 {
+            let guard = w.allies.get_mut(&tag).unwrap();
+            guard.orders.push(Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some(if tag == 4 { (0., 15.) } else { (15., 15.) }),
+            });
+            if tag == 5 {
+                guard.x = 3.;
+            }
+            ops.retreat.record(tag, tag != 3);
+        }
+        let mut orders = vec![];
+        let mut force: Vec<_> = (2..=5).map(|t| &w.allies[&t]).collect();
+        let contacts = [&w.enemies[&10], &w.enemies[&12]];
+        ops.intercept(&w, &data, &map, &contacts, &mut force, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2]);
+        assert_eq!(orders[0].target, Target::Point { x: 1., y: 1. });
+    }
+
+    #[test]
     fn concurrent_raids_assign_disjoint_pairs_at_working_bases() {
         let (mut w, mut d, map) = air_fixture();
         let mut second = unit(11, 18, 15., 15.);

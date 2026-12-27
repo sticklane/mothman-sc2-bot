@@ -9,11 +9,13 @@ from line_pressure import (
     HOME,
     MARINE_POSTS,
     MOBILE,
+    RECLAIM_CASES,
     RESCUE_CASES,
     check_rescue,
     hall_recovery,
     mobile_response,
     raid_groups,
+    reclaim_response,
     response_at_hall,
     return_raid,
     review,
@@ -37,6 +39,14 @@ class EvacuationTests(unittest.TestCase):
             [(300, 55), (300, 105), (300, 110)],
         )
         self.assertLess(attackers[1]["dy"], attackers[0]["dy"])
+
+    def test_pursuit_changes_only_the_raider_type(self):
+        for control, case in (("solo", "pursuit"), ("pair", "pursuit-pair")):
+            expected = pressure(control)
+            (attacker,) = [w for w in expected["front"] if not w["ally"]]
+            self.assertEqual(attacker["kind"], 55)
+            attacker["kind"] = 49
+            self.assertEqual(pressure(case), expected)
 
     def test_return_raid_varies_only_the_second_squad_and_approach(self):
         for prefix in ("reaper", "cross"):
@@ -124,6 +134,99 @@ class EvacuationTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "rescue cases require"):
             review(Path("cross-alone-rescue.json"), 2016, {})
+
+    def test_reclaim_cases_add_the_opposite_post_and_optional_raid(self):
+        self.assertEqual(
+            set(RECLAIM_CASES),
+            {"cross-free", "cross-busy", "reaper-free", "reaper-busy"},
+        )
+        for prefix, post, approach in (
+            ("cross", "north", (47, 54)),
+            ("reaper", "south", (75, 29)),
+        ):
+            baseline = pressure(f"{prefix}-alone")
+            free = pressure(f"{prefix}-free")
+            busy = pressure(f"{prefix}-busy")
+            x, y = MARINE_POSTS[post]
+            marine = {
+                "tick": 1416,
+                "ally": True,
+                "kind": 48,
+                "count": 18,
+                "dx": x - HOME[0],
+                "dy": y - HOME[1],
+            }
+            x, y = approach
+            reaper = {
+                "tick": 1416,
+                "ally": False,
+                "kind": 49,
+                "count": 6,
+                "dx": x - HOME[0],
+                "dy": y - HOME[1],
+            }
+            self.assertEqual(free, {**baseline, "front": baseline["front"] + [marine]})
+            self.assertEqual(
+                busy,
+                {
+                    **free,
+                    "front": free["front"] + [reaper],
+                    "advance_points": [[64, 33]],
+                },
+            )
+
+        with patch("line_pressure.run_cases") as run, redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                pressure_main(["--cases", "cross-free", "--limit", "2016"])
+            run.assert_not_called()
+            pressure_main(["--cases", "reaper-busy", "--limit", "2464"])
+            self.assertIn("reaper-busy", run.call_args.kwargs["argv"])
+            pressure_main([])
+            self.assertTrue(
+                RECLAIM_CASES.keys().isdisjoint(run.call_args.kwargs["argv"])
+            )
+        with self.assertRaisesRegex(ValueError, "rescue cases require"):
+            review(Path("reaper-busy.json"), 2016, {})
+
+    def test_reclaim_response_tracks_the_late_squad_and_both_raid_groups(self):
+        samples = [{"units": [], "commands": [], "tick": t} for t in range(0, 1433, 4)]
+        squad = [[tag, False, 48, 60, 52, 45, 0] for tag in range(1, 19)]
+        north_raider = [38, True, 49, *NORTH, 60, 0]
+        south_raider = [24, True, 49, *SOUTH, 60, 0]
+        move = {"code": 1, "ability": 23, "tags": [1], "point": SOUTH}
+        samples[355]["units"] = squad
+        samples[355]["commands"] = [{**move, "tags": [90]}, {**move, "code": 2}]
+        samples[356]["units"] = [squad[0], north_raider, south_raider]
+        samples[356]["commands"] = [move]
+        samples[357]["units"] = [
+            [1, False, 48, *SOUTH, 45, 8],
+            north_raider,
+            south_raider,
+        ]
+        orders = (
+            [[304, tag, (57, 53)] for tag in range(20, 22)]
+            + [[724, tag, (64, 33)] for tag in range(23, 33)]
+            + [[1420, tag, (57, 53)] for tag in range(34, 40)]
+        )
+        result = reclaim_response(samples, "cross-busy", orders)
+        self.assertEqual(result["spawn_post"], "north")
+        self.assertEqual(
+            result["first_move"], {"tick": 1424, "point": SOUTH, "marines": 1}
+        )
+        self.assertEqual(result["south"]["first_reserve_order"], 1424)
+        self.assertEqual(result["south"]["first_reserve_contact"], 1428)
+        self.assertIsNone(result["north"]["first_reserve_contact"])
+
+        orders[-1][2] = (64, 33)
+        with self.assertRaisesRegex(ValueError, "unexpected reclaim raid destination"):
+            reclaim_response(samples, "cross-busy", orders)
+        orders[-1][2] = (57, 53)
+        samples[355]["units"] = squad[:-1]
+        with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
+            reclaim_response(samples, "cross-busy", orders)
+        samples[355]["units"] = [*squad[:-1], [18, False, 48, 60, 34, 45, 0]]
+        with self.assertRaisesRegex(ValueError, "missing or displaced rescue"):
+            reclaim_response(samples, "cross-busy", orders)
 
     def test_rescue_requires_all_thirty_new_marines_at_the_intended_post(self):
         samples = [{} for _ in range(356)]

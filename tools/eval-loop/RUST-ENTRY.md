@@ -223,6 +223,26 @@ assignment at cutoff. A surviving flyer cannot mine.
 SCV births in the tracker and total minerals separately. An accepted
 order can be interrupted and worker assignments do not prove deposits.
 
+### Test whether defenders can leave the other base
+
+Keep the 2464-loop limit. Run the same four cases for both binaries.
+
+```bash
+cases=(cross-free reaper-free cross-busy reaper-busy)
+```
+
+At loop 1416 the opposite base gets 18 Marines. The busy variant also
+sends six Reapers to that base. The earlier raid and the landing site
+stay fixed within each pair. Read `reclaim_response` for the first
+accepted point order by members of the new squad and their contact at
+each line. Contact uses nearby weapon cooldown changes. Check the
+replay for the targets. Compare `hall_recovery`, worker and defender
+deaths, and minerals across both bases before judging the rescue.
+
+For a separate check on worker escapes use 2016 loops and
+`cases=(pursuit pursuit-pair solo pair)`. These swap Reapers for
+Banshees at the same approach, singly and in pairs.
+
 ### Compare simultaneous air attacks
 
 Run both commands above with fresh output directories, 2016 loops and

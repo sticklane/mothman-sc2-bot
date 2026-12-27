@@ -202,7 +202,9 @@ pub fn can_relieve(
     // If no one else can join before first loss and still save the hall,
     // judge both sides under the same sustained fire assumption.
     let support = next_arrival.is_some_and(|t| t <= arrival + first && t + clear < deadline);
-    let window = if support {
+    // A raid that cannot damage a flying hall gives us time to wait for
+    // a group that can win even if the first defenders go down.
+    let window = if support || deadline.is_infinite() {
         (first + endurance) * 0.5
     } else {
         endurance

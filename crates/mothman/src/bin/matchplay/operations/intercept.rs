@@ -2,7 +2,7 @@
 use super::*;
 use mothman::{
     engagement::{can_intercept, can_relieve},
-    perception::{ground_range, town_hall, worker},
+    perception::{ground_range, lifted_hall, town_hall, worker},
 };
 
 const BURROWED_MINE: u32 = 500;
@@ -143,6 +143,58 @@ pub fn guard_air(
 }
 
 impl Operations {
+    // A new contact at the departure site can appear just after we
+    // started to reclaim a landing pad. Keep guards on that front and
+    // turn back only our own attack moves that have not entered combat.
+    fn guard_departure(
+        &self,
+        working: &[&Unit],
+        hovering: &[&Unit],
+        raiders: &[&Unit],
+        data: &UnitData,
+        force: &mut Vec<&Unit>,
+        external: &mut Vec<Candidate>,
+    ) {
+        if !hovering.iter().any(|h| {
+            raiders
+                .iter()
+                .any(|e| distance(xy(h), xy(e)) <= HOME_RADIUS)
+        }) {
+            return;
+        }
+        for &base in working {
+            let local = |p| distance(xy(base), p) <= HOME_RADIUS;
+            let mut recall = Vec::new();
+            force.retain(|u| {
+                let k = &data.units[&u.kind];
+                if !local(xy(u))
+                    || !raiders.iter().any(|e| {
+                        local(xy(e))
+                            && if e.flying {
+                                k.air_range > 0.
+                            } else {
+                                k.ground_range > 0.
+                            }
+                    })
+                {
+                    return true;
+                }
+                if self.retreat.owns_route(u)
+                    && u.orders[0].point.is_some_and(|p| {
+                        !local(p) && hovering.iter().any(|h| distance(xy(h), p) <= HOME_RADIUS)
+                    })
+                    && !in_local_combat(u, data, raiders)
+                {
+                    recall.push(u.tag);
+                }
+                false
+            });
+            if !recall.is_empty() {
+                group_route(external, ARMY, Intent::Reinforce, xy(base), recall);
+            }
+        }
+    }
+
     pub(super) fn intercept(
         &self,
         world: &World,
@@ -176,13 +228,25 @@ impl Operations {
         let mut bases: Vec<_> = world
             .allies
             .values()
-            .filter(|b| town_hall(b, world) && (b.progress >= 1. || self.wave_aborted))
+            .filter(|b| {
+                (town_hall(b, world) && (b.progress >= 1. || self.wave_aborted))
+                    || (lifted_hall(b, world) && b.orders.is_empty())
+            })
             .collect();
-        bases.sort_by_key(|u| u.tag);
+        bases.sort_by_key(|u| (u.flying, u.tag));
         // Allocate separate responders to simultaneous air and ground
         // contacts. A unit assigned in one pass is unavailable in the next.
-        for air in [true, false] {
-            for &base in &bases {
+        let (grounded, hovering) = bases.split_at(bases.partition_point(|b| !b.flying));
+        for (sites, air) in [
+            (grounded, true),
+            (grounded, false),
+            (hovering, true),
+            (hovering, false),
+        ] {
+            if air && sites.first().is_some_and(|b| b.flying) {
+                self.guard_departure(grounded, hovering, &raiders, data, force, external);
+            }
+            for &base in sites {
                 let local = |u: &Unit| distance(xy(base), xy(u)) <= HOME_RADIUS;
                 // An evacuated hall can still be saved. Require both damage
                 // and a weapon in reach before diverting guards to it.
@@ -198,6 +262,9 @@ impl Operations {
                     .filter(|e| {
                         if e.kind == BURROWED_MINE {
                             base.assigned_harvesters > 0
+                        } else if base.flying {
+                            // A hovering hall still needs its mineral line cleared.
+                            true
                         } else if air {
                             base.assigned_harvesters > 0 || under_fire(e)
                         } else {
@@ -209,7 +276,7 @@ impl Operations {
                     continue;
                 }
                 let mine = raid.iter().any(|e| e.kind == BURROWED_MINE);
-                let local_response = self.wave_aborted && !air && !mine;
+                let local_response = self.wave_aborted && !air && !mine && !base.flying;
                 let nearby = air || mine || guard::contestable(base, data, force, visible);
                 if !nearby {
                     if local_response {
@@ -322,7 +389,8 @@ impl Operations {
                 let mut assigned = Vec::new();
                 let mut send = vec![];
                 let mut arrival = 0_f32;
-                let mut local_help = nearby;
+                // There is time to assemble a winning group for a landing.
+                let mut local_help = nearby && !base.flying;
                 let mut commit = false;
                 let count = choices.len();
                 for (route, eta, u, remote) in choices.iter().copied() {
@@ -355,9 +423,13 @@ impl Operations {
                         break;
                     }
                 }
+                if commit || base.flying {
+                    // Do not redispatch an undersized force to this same
+                    // fight through the strategic nearest-target fallback.
+                    covered.extend(raid.iter().map(|e| e.tag));
+                }
                 if commit {
                     force.retain(|u| !assigned.iter().any(|a| a.tag == u.tag));
-                    covered.extend(raid.iter().map(|e| e.tag));
                     if let Some(lead) = send.first() {
                         let goal = if air {
                             firing_post(map, lead, data.units[&lead.kind].air_range, &raid, goal)

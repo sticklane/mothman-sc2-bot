@@ -85,11 +85,20 @@ pub fn ground_range(unit: &Unit, kind: &UnitType) -> f32 {
 /// A live grounded town hall, including a foundation under construction.
 pub fn town_hall(unit: &Unit, world: &World) -> bool {
     matches!(unit.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132)
-        && unit.tag != 0
+        && !unit.flying
+        && live_site(unit, world)
+}
+
+/// A hovering Command Center or Orbital reserves a site but cannot mine.
+pub fn lifted_hall(unit: &Unit, world: &World) -> bool {
+    matches!(unit.kind, 36 | 134) && unit.flying && live_site(unit, world)
+}
+
+fn live_site(unit: &Unit, world: &World) -> bool {
+    unit.tag != 0
         && unit.health.is_finite()
         && unit.health > 0.
         && !unit.hallucination
-        && !unit.flying
         && unit.x.is_finite()
         && unit.y.is_finite()
         && !world.dead_units.contains(&unit.tag)

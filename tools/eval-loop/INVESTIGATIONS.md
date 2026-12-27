@@ -42,9 +42,16 @@ decisions. Historical Racket experiments are outside the active queue.
    [recovery trials](RUST-ENTRY.md#check-whether-a-lifted-base-recovers)
    confirmed SCV births at all four rescued bases with scripted help.
    Total minerals fell in both sets. See `relief-0344/report.md`.
-   Next test whether available defenders can clear a lifted base's
-   landing site without leaving another line exposed. Require resumed
-   mining and compare total collection before considering a release.
+   In eight [opposite-base trials](RUST-ENTRY.md#test-whether-defenders-can-leave-the-other-base)
+   the follow-up grounded six targets against zero. Five produced an
+   SCV by cutoff. All four uncontested departures succeeded. Only two
+   of four simultaneous raids did. Workers lost fell from 48 to 43,
+   Marine losses rose from 115 to 120 and collection fell 60 minerals.
+   In 12 other raids worker deaths rose from 81 to 91, with 44 deaths
+   in a flank attack where the shadow reported no different commands.
+   Keep this out of the overnight rollout. Before promotion repeat the
+   concurrent raids and check worker survival, collection and how
+   often defenders switch destinations. See `reclaim-0411/report.md`.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

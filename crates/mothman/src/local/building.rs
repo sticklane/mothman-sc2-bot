@@ -1225,13 +1225,12 @@ fn grouped_expansion_sites(
         .filter(|u| town_hall(u, world))
         // A lifted hall still needs its pad when the raid clears. Reserve
         // this line without counting the flyer as a working base.
-        .chain(world.allies.values().filter(|u| {
-            matches!(u.kind, 36 | 134)
-                && u.flying
-                && u.health > 0.
-                && !u.hallucination
-                && !world.dead_units.contains(&u.tag)
-        }))
+        .chain(
+            world
+                .allies
+                .values()
+                .filter(|u| crate::perception::lifted_hall(u, world)),
+        )
         .chain(std::iter::once(hall))
         .collect();
     let separate = |point| {
