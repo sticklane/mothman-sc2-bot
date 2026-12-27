@@ -1026,22 +1026,31 @@ pub fn play(
         }
         let (slots, mut external) = production::proposals(plan.as_ref())?;
         external.extend(position);
-        if let Some(site) = &frame.natural
-            && let Some((tag, (x, y))) = expansion.expansion_retreat(&world, &data, site)
-            && game
-                .path_distances(tag, &[(x, y)])?
-                .into_iter()
-                .any(|length| length.is_finite() && length > 0.)
-        {
-            external.push(Candidate {
-                source: SUPPORT,
-                intent: mothman::arbitration::Intent::Escape,
-                ability: 16,
-                target: Target::Point { x, y },
-                tags: vec![tag],
-                value: 1,
-                events: std::num::NonZeroU32::MIN,
-            });
+        let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {
+            Pressure::between(before, &world)
+        });
+        if let Some(site) = &frame.natural {
+            let mut escape = expansion.builder_escape(&world, &data, site, &pressure);
+            if escape.is_none()
+                && let Some((tag, (x, y))) = expansion.expansion_retreat(&world, &data, site)
+                && game
+                    .path_distances(tag, &[(x, y)])?
+                    .into_iter()
+                    .any(|length| length.is_finite() && length > 0.)
+            {
+                escape = Some((tag, 16, Target::Point { x, y }));
+            }
+            if let Some((tag, ability, target)) = escape {
+                external.push(Candidate {
+                    source: SUPPORT,
+                    intent: mothman::arbitration::Intent::Escape,
+                    ability,
+                    target,
+                    tags: vec![tag],
+                    value: 1,
+                    events: std::num::NonZeroU32::MIN,
+                });
+            }
         }
         let mut lifting = None;
         if expand && let Some(before) = previous.as_deref() {
@@ -1052,9 +1061,6 @@ pub fn play(
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
         if active {
-            let pressure = previous.as_ref().map_or_else(Pressure::default, |before| {
-                Pressure::between(before, &world)
-            });
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
             let defense =
@@ -1357,6 +1363,11 @@ pub fn play(
                     chrono.accepted(world.tick, action);
                 }
                 if result.accepted() {
+                    expansion.builder_order_accepted(
+                        world.tick,
+                        action,
+                        origin.is_some_and(|o| o.source == SUPPORT),
+                    );
                     if origin.is_some_and(|o| o.source == 1)
                         && let Some(site) = &frame.natural
                     {

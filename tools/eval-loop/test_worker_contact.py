@@ -192,3 +192,15 @@ class WorkerContact(unittest.TestCase):
             contact(
                 [sample(100, probe(), drone(), drone(tag=4))], {}, start=100, end=100
             )
+
+    def test_unrelated_drones_discovered_later_do_not_replace_scout(self):
+        frames = [
+            sample(100, probe(), drone()),
+            sample(104, probe(hp=35), drone()),
+            sample(200, drone(tag=4), drone(tag=5)),
+        ]
+        report = contact(frames, {"worker_targets": [[100, 2, 1]]}, start=100, end=200)
+        self.assertEqual(report["actor_tag"], 2)
+        self.assertEqual(report["first_hit"]["tick"], 104)
+        with self.assertRaisesRegex(ValueError, "one Drone"):
+            contact(frames, {"worker_targets": [[100, 2, 1], [200, 4, 1]]}, start=100, end=200)

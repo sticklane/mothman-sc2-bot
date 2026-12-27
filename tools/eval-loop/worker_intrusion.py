@@ -4,6 +4,7 @@ import argparse
 from functools import partial
 from math import dist
 
+from builder_contact import builder_outcome
 from front_drill import checked_front, run_cases
 from probe_defense import START
 from worker_contact import contact
@@ -13,6 +14,7 @@ HOME = [38.5, 141.5]
 APPROACHES = {"line": -8, "main": -4, "side": 6}
 CASES = ["drone", "near", "probe", "pair", "pass", "scv", *APPROACHES]
 TORCHES = ["drone", "near", "probe", "pair", "pass", "scv", "contact", "hit-walk"]
+FOUNDATION = ["foundation", "foundation-walk", "foundation-pass"]
 ATTACKERS = {"Drone": 104, "Probe": 84, "SCV": 45}
 WORKERS = set(ATTACKERS.values())
 
@@ -52,7 +54,7 @@ def scenario(case, *, attacker="Drone", offset=0, attackers=13):
 
 def torches(case):
     """Mirror early scouts and isolate one Drone from match 5238463."""
-    if case not in TORCHES:
+    if case not in TORCHES + FOUNDATION:
         raise ValueError("unknown Torches case")
     spec = scenario(case)
     spec["home"] = START["home"]
@@ -64,7 +66,14 @@ def torches(case):
     if case in ("contact", "hit-walk"):
         wave.update(tick=2000, dx=-0.61, dy=-3.09)
         spec["natural"] = [123.172607421875, 156.1806640625]
-    if case == "hit-walk":
+    if case in FOUNDATION:
+        # Replay the end of the chase from the observed approach to the
+        # second base. The original 2000 arrival sometimes chose a miner.
+        wave.update(tick=2176, dx=-25.15, dy=-4.6)
+        spec["natural"] = [97.5, 156.0]
+        if case == "foundation-pass":
+            spec.update(focus=False, withdraw=[113.0, 151.0])
+    if case in ("hit-walk", "foundation-walk"):
         # The replay's mineral click at 2013 preceded a Gateway click at 2027.
         # Here both arms keep targeting workers to isolate the movement.
         spec["worker_walk"] = [
@@ -155,6 +164,9 @@ def review(path, limit, hashes, *, settings, build=scenario):
     ):
         report = contact(frames, evidence, start=raid["front"][0]["tick"], end=limit)
         details["contact"] = report
+        details["builder"] = builder_outcome(host, game, frames, report)
+        if path.stem in ("foundation", "foundation-walk") and not details["builder"]:
+            raise ValueError("no confirmed builder contact at the expansion")
         if path.stem == "contact" and not report["first_hit"]:
             raise ValueError("no worker contact in control")
         if raid.get("worker_walk"):
@@ -218,12 +230,15 @@ if __name__ == "__main__":
             parser.error("mass attacks require the default map")
         settings.update(seed=START["replay"], arena=START["map"])
         build = torches
+    cases = TORCHES if args.torches else CASES
+    if args.torches and args.standard and args.race != "Zerg":
+        cases = cases + FOUNDATION
     run_cases(
         __doc__,
         build,
         partial(review, settings=settings, build=build),
-        cases=TORCHES if args.torches else CASES,
-        limits=[2688, 3360],
+        cases=cases,
+        limits=[2688, 3360, 4704],
         argv=rest,
         **settings,
     )

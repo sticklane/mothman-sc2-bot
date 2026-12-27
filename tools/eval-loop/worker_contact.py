@@ -216,13 +216,16 @@ def contact(frames, evidence, *, start, end):
     actors.update(
         tag for tick, tag, _ in evidence.get("withdrawals", ()) if tick <= end
     )
-    actors.update(
-        u[0]
-        for tick, units, _ in samples
-        if tick >= start
-        for u in units.values()
-        if u[1] and u[2] == DRONE
-    )
+    # Longer observations may reach the rival mineral line after the
+    # scripted Drone is dead. Its own accepted orders identify it uniquely.
+    if not actors:
+        actors.update(
+            u[0]
+            for tick, units, _ in samples
+            if tick >= start
+            for u in units.values()
+            if u[1] and u[2] == DRONE
+        )
     if len(actors) > 1:
         raise ValueError("expected evidence for one Drone")
     actor = next(iter(actors), None)

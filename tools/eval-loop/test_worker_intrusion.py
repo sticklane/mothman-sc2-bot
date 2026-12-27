@@ -82,3 +82,21 @@ class TorchesContact(unittest.TestCase):
         self.frames[1]["units"][1][2] = 62
         with self.assertRaisesRegex(ValueError, "worker target"):
             self.review()
+
+
+    def test_foundation_cases_share_the_late_side_contact(self):
+        control = torches("foundation")
+        walk = torches("foundation-walk")
+        (plan,) = walk.pop("worker_walk")
+        self.assertEqual(control, walk)
+        (arrival,) = control["front"]
+        self.assertEqual((arrival["tick"], arrival["count"]), (2176, 1))
+        self.assertEqual(plan["spawn"], arrival["tick"])
+        self.assertEqual(plan["cycles"], [])
+        self.assertEqual(plan["after_hit"], 12)
+        passing = torches("foundation-pass")
+        self.assertEqual(passing["front"], control["front"])
+        self.assertTrue(control["focus"])
+        self.assertFalse(passing["focus"])
+        self.assertIn("withdraw", passing)
+        self.assertNotIn("worker_walk", passing)

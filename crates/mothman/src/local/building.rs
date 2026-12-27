@@ -1,4 +1,6 @@
 //! Native exercise for the first production structure in each macro opening.
+mod escape;
+
 use crate::{
     actions::{Action, Target},
     economy::*,
@@ -54,6 +56,7 @@ struct ExpansionRoute {
     ability: u32,
     placement: BuildingPlacement,
     origin: (f32, f32),
+    halted_at: Option<u32>,
 }
 
 fn clear_site(point: (f32, f32), visibility: Option<u8>, world: &World, data: &UnitData) -> bool {
@@ -103,6 +106,7 @@ impl FirstBuilding {
                         y: *y,
                     },
                     origin: (worker.x, worker.y),
+                    halted_at: None,
                 },
             )
         });

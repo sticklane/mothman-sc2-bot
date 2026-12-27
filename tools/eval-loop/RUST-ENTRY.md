@@ -303,6 +303,25 @@ For defenders, check recovery by worker tag. Seeing a Gather target
 and then a hall target suggests a return trip. Only credit actual
 deposits from the economy measurements.
 
+For a started expansion, repeat this command for Protoss and Terran.
+Use separate output directories for each race and build.
+
+```sh
+python3 -B tools/eval-loop/worker_intrusion.py "$base" "$raider" "$out/foundation-P" \
+  --arena-dir "$arena" --race Protoss --standard --torches --limit 4704 --jobs 2 \
+  --cases foundation foundation-walk foundation-pass
+```
+
+Check `builder` for the original worker tag, damage, clearance, replacement
+orders and completion at the same site. The passing scout controls for
+unnecessary responses. In the walking case, reject an attempt if the
+guest never moved toward its patch. A threatened SCV can Halt construction
+before gathering. The existing recovery controller assigns a replacement.
+These orders use the normal arbitration and command budget.
+The Dec 27 trial saved four of four attacked builders and completed
+their structures. The control lost four builders. One invalid attacking
+walk was repeated. Neither passing scout changed the response.
+
 ### Can the first wave fight together at home?
 
 Replay starts [pylon](https://aiarena.net/matches/5238528/),
