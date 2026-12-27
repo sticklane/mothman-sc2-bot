@@ -27,6 +27,24 @@ def record(mid, name, outcome="WIN"):
 
 
 class RefreshTests(unittest.TestCase):
+    def test_all_rush_accounts_are_required_and_keep_their_own_results(self):
+        session = Mock()
+        page = PaginationTests.page((15, "WIN", None))
+        edges = page["data"]["bots"]["edges"]
+        bot = edges.pop()["node"]
+        for suffix in ("", "2", "C", "R"):
+            for race in "ZTPX":
+                edges.append({"node": dict(bot, name=f"Mothman-{race}{suffix}")})
+        session.get.return_value.json.return_value = page
+        bots, entries = review.listing(session, review.DEFAULT_SINCE)
+        self.assertEqual(len(bots), 16)
+        for race in "ZTPX":
+            row, _ = entries[15, f"Mothman-{race}R"]
+            self.assertEqual((row["version"], row["outcome"]), ("vr", "WIN"))
+        edges.pop()
+        with self.assertRaisesRegex(RuntimeError, "missing expected"):
+            review.listing(session, review.DEFAULT_SINCE)
+
     def test_queued_entries_join_coverage_only_after_finishing(self):
         row = dict(record(22, "Mothman-Z2"), outcome=None, reason=None, time=None)
         key = row["id"], row["name"]

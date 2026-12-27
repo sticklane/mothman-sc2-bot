@@ -34,7 +34,7 @@ DEFAULT_SINCE = "2026-12-16T14:42:00Z"
 VERSIONS = {
     f"Mothman-{race}{suffix}": group
     for race in "ZTPX"
-    for suffix, group in [("", "v1"), ("2", "v2"), ("C", "vc")]
+    for suffix, group in [("", "v1"), ("2", "v2"), ("C", "vc"), ("R", "vr")]
 }
 PAGE = 50
 LISTING_FIELDS = ("id", "name", "version", "time", "reason", "outcome", "delta")
