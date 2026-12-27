@@ -293,6 +293,18 @@ impl MineralSupport {
         pressure: &Pressure,
         map: Option<&MapInfo>,
     ) -> Vec<Proposal> {
+        self.plan_with_exit(world, data, guards, pressure, map, None)
+    }
+
+    pub fn plan_with_exit(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        guards: &[u64],
+        pressure: &Pressure,
+        map: Option<&MapInfo>,
+        closing: Option<u64>,
+    ) -> Vec<Proposal> {
         self.contact_proposals.clear();
         let melee = |u: &Unit| {
             !u.flying
@@ -320,13 +332,21 @@ impl MineralSupport {
                     .is_some_and(|k| ground_range(e, k) > 0.)
             })
         {
-            let deadlines = mineral_escape::deadlines(world, data, pressure, map);
+            let mut deadlines = mineral_escape::deadlines(world, data, pressure, map);
+            if let Some(hall) = closing {
+                deadlines.insert(hall, mineral_escape::Deadline::immediate());
+            }
             let beam_map = map.filter(|_| crate::perception::visible_beams(world).next().is_some());
-            for w in world
+            let mut workers: Vec<_> = world
                 .allies
                 .values()
                 .filter(|u| crate::perception::worker(u))
-            {
+                .collect();
+            // Workers share available jobs in proposal order. Discard the
+            // reservations each observation, including rejected proposals.
+            workers.sort_unstable_by_key(|w| w.tag);
+            let mut incoming = BTreeMap::new();
+            for w in workers {
                 if claimed.contains(&w.tag)
                     || self.assignments.contains_key(&w.tag)
                     || world.dead_units.contains(&w.tag)
@@ -346,6 +366,7 @@ impl MineralSupport {
                     pressure.affects(&[w.tag]),
                     map,
                     &deadlines,
+                    &mut incoming,
                 ) {
                     out.push(harvest(w.tag, patch, Intent::Escape));
                     claimed.insert(w.tag);

@@ -302,6 +302,16 @@ pub(super) struct Deadline {
 }
 
 impl Deadline {
+    // A lifting hall stops accepting cargo immediately. Use the same
+    // route and worker eligibility checks as for an imminent loss.
+    pub(super) fn immediate() -> Self {
+        Self {
+            time: 0.,
+            front: None,
+            early_exits: Vec::new(),
+        }
+    }
+
     // Project the melee group's center onto the exit direction. Require
     // the group to be beyond the opposite edge of the hall. A side exit
     // alongside the attackers can lead them to the next line.
@@ -673,6 +683,18 @@ fn gas_diversion(world: &World, data: &UnitData, worker: &Unit) -> Option<u64> {
     withdraw(world, worker, hall, safe)
 }
 
+// Break ties between equally safe routes. Keep distance order while
+// both lines have room. After that, one extra miner on a depleted
+// line costs more than one extra miner on a fresh line.
+fn crowding(base: &Unit, incoming: &BTreeMap<u64, u32>) -> f64 {
+    if base.ideal_harvesters <= 0 {
+        return f64::INFINITY;
+    }
+    let assigned = f64::from(base.assigned_harvesters.max(0));
+    let pending = f64::from(incoming.get(&base.tag).copied().unwrap_or(0));
+    ((assigned + pending + 1.) / f64::from(base.ideal_harvesters)).max(1.)
+}
+
 /// Miners exposed to concentrated fire can mineral-walk to the
 /// next base. Leave builders and existing transfers alone.
 pub(super) fn refuge(
@@ -682,6 +704,7 @@ pub(super) fn refuge(
     hit: bool,
     map: Option<&MapInfo>,
     deadlines: &BTreeMap<u64, Deadline>,
+    incoming: &mut BTreeMap<u64, u32>,
 ) -> Option<u64> {
     if let Some(patch) = gas_diversion(world, data, worker) {
         return Some(patch);
@@ -759,8 +782,9 @@ pub(super) fn refuge(
             }
         }
     }
-    // A defended line can still be fighting. Prefer quiet sites on
-    // equally exposed paths, preserving distance order within each set.
+    // Stable sorts preserve distance on ties. A defended line can
+    // still be fighting, so a quiet destination wins over a free job.
+    exits.sort_by(|(_, a), (_, b)| crowding(a, incoming).total_cmp(&crowding(b, incoming)));
     exits.sort_by_key(|&(_, b)| {
         world.in_defender_zone(b)
             || threats
@@ -768,16 +792,20 @@ pub(super) fn refuge(
                 .any(|&(p, _)| distance_sq(xy(b), p) <= LOCAL_WORKER_RADIUS.powi(2))
     });
     let preemptive = !direct
-        && deadline.is_some_and(|t| t.early_exits.contains(&base.tag))
+        && deadline.is_some_and(|t| t.time == 0. || t.early_exits.contains(&base.tag))
         && threats
             .iter()
             .all(|&(e, r)| distance_sq(start, e) > r.powi(2));
-    if let Some(map) = map
+    let selected = if let Some(map) = map
         && (exits.len() > 1 || preemptive)
     {
-        return safer_patch(map, start, &exits, &threats, preemptive);
-    }
-    Some(exits[0].0.tag)
+        safer_patch(map, start, &exits, &threats, preemptive)?
+    } else {
+        exits[0].0.tag
+    };
+    let (_, destination) = exits.iter().find(|(p, _)| p.tag == selected)?;
+    *incoming.entry(destination.tag).or_default() += 1;
+    Some(selected)
 }
 
 /// A cliff can route a mineral walk past another line. Only interrupt
@@ -861,6 +889,25 @@ fn positioned(unit: &Unit) -> bool {
 mod tests {
     use super::*;
     use crate::world::{Order, UnitType};
+
+    fn refuge(
+        world: &World,
+        data: &UnitData,
+        worker: &Unit,
+        hit: bool,
+        map: Option<&MapInfo>,
+        deadlines: &BTreeMap<u64, Deadline>,
+    ) -> Option<u64> {
+        super::refuge(
+            world,
+            data,
+            worker,
+            hit,
+            map,
+            deadlines,
+            &mut BTreeMap::new(),
+        )
+    }
 
     #[test]
     fn retreat_segment_does_not_enter_threat_or_move_toward_engaged_attacker() {
@@ -1292,6 +1339,32 @@ mod tests {
             world.enemies.clear();
             world.enemies.insert(6, unit(6, 48, 6.));
             assert!(deadlines(&world, &data).is_empty());
+            if base == 18 {
+                let mut lifting = world.clone();
+                lifting.allies.insert(5, miner.clone());
+                let mut builder = miner.clone();
+                builder.tag = 7;
+                builder.orders[0].ability = 319;
+                lifting.allies.insert(7, builder);
+                let plan = |w: &World, closing| {
+                    super::super::MineralSupport::line_defense().plan_with_exit(
+                        w,
+                        &data,
+                        &[],
+                        &Default::default(),
+                        None,
+                        closing,
+                    )
+                };
+                assert!(plan(&lifting, None).is_empty());
+                let orders = plan(&lifting, Some(1));
+                assert_eq!(orders.len(), 1);
+                assert_eq!(orders[0].tags, [5]);
+                assert_eq!(orders[0].order.target, 4);
+                // A departing base cannot justify crossing a gun line.
+                lifting.enemies.get_mut(&6).unwrap().x = 25.;
+                assert!(plan(&lifting, Some(1)).is_empty());
+            }
             data.units.get_mut(&48).unwrap().structure = true;
             let times = deadlines(&world, &data);
             assert_eq!(times[&1].time, 8.);
@@ -1459,6 +1532,37 @@ mod tests {
             );
             assert_eq!(escape(&split), Some(14));
             split.dead_units.push(12);
+            assert_eq!(escape(&split), Some(4));
+            // One vacancy at the near base. The next miner needs to
+            // see the first proposal even before SC2 reports the trip.
+            let near = split.allies.get_mut(&2).unwrap();
+            near.assigned_harvesters = 7;
+            near.ideal_harvesters = 8;
+            split.allies.get_mut(&13).unwrap().ideal_harvesters = 16;
+            let mut incoming = BTreeMap::new();
+            for target in [4, 14] {
+                assert_eq!(
+                    super::refuge(
+                        &split,
+                        &data,
+                        &miner,
+                        true,
+                        None,
+                        &BTreeMap::new(),
+                        &mut incoming
+                    ),
+                    Some(target)
+                );
+            }
+            assert_eq!(incoming, BTreeMap::from([(2, 1), (13, 1)]));
+            // A rejected proposal does not take a job next frame.
+            assert_eq!(escape(&split), Some(4));
+            split.allies.get_mut(&2).unwrap().assigned_harvesters = 14;
+            split.allies.get_mut(&13).unwrap().assigned_harvesters = 17;
+            assert_eq!(escape(&split), Some(14));
+            // The richer line is contested. Keep the nearer shelter.
+            split.dead_units.clear();
+            split.enemies.get_mut(&12).unwrap().x = 52.;
             assert_eq!(escape(&split), Some(4));
             for tag in 7..12 {
                 world.enemies.insert(tag, unit(tag, 49, -2.));

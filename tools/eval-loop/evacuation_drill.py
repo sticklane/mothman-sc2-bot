@@ -225,6 +225,36 @@ def line(samples, center, *, worker=84, hall=59):
     }
 
 
+def mineral_jobs(host):
+    """Count mineral assignments at the endpoint, separately from actual income."""
+    rows = [c for c in host.get("checkpoints", []) if c["tick"] == host["end_tick"]]
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError("ambiguous final mining checkpoint")
+    covered = surplus = open_jobs = travelling = 0
+    seen = set()
+    for base in rows[0]["bases"]:
+        assigned, ideal, moving = (base[k] for k in ("assigned", "ideal", "in_transit"))
+        if (
+            any(type(n) is not int or n < 0 for n in (assigned, ideal, moving))
+            or moving > assigned
+            or base["base"] in seen
+        ):
+            raise ValueError("invalid final mining census")
+        seen.add(base["base"])
+        covered += min(assigned - moving, ideal)
+        surplus += max(assigned - ideal, 0)
+        open_jobs += max(ideal - assigned, 0)
+        travelling += moving
+    return {
+        "present_within_ideal": covered,
+        "assigned_above_ideal": surplus,
+        "unassigned": open_jobs,
+        "in_transit": travelling,
+    }
+
+
 def review(path, limit, hashes):
     host, game, samples, _ = checked_front(
         path, limit, hashes, scenario(path.stem), arena=MAP, seed=SEED, race="Protoss"
@@ -244,6 +274,7 @@ def review(path, limit, hashes):
         "probe_losses": losses.count("Probe"),
         "nexus_losses": losses.count("Nexus"),
         "minerals": host["score"]["collected_minerals"],
+        "mineral_jobs": mineral_jobs(host),
         "first_difference": (host.get("shadow", {}).get("first_difference") or {}).get(
             "tick"
         ),

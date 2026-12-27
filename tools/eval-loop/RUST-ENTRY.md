@@ -168,6 +168,36 @@ credit includes replacement SCVs. A low death count can mask lost
 bases or abandoned production, so compare the whole trial and repeat
 variable cases.
 
+### Where do the miners go when a Command Center lifts?
+
+Run the paired commands above at 1408 loops with the same two working
+lines, the same empty western base and two or four Banshees attacking
+from each direction.
+
+```bash
+cases=(exit-{nw,n,ne,e}-{2,4} exit-north)
+```
+
+The extra northern start shifts the attack three tiles west of
+`exit-n-2`. It exposed a case where SCVs counted as defenders against
+air units. Compare the first differing request, the actual lift order
+and the miners' gather orders. The first difference may be the query
+for available abilities. Read `hall_recovery` for the original hall.
+
+Run the same commands again at 2464 loops in fresh directories after
+changing the array with `cases=("${cases[@]/%/-rescue}")`. A squad
+of 30 Marines arrives at loop 1416. Check landing, mineral assignments
+and `scv_births_after_last_landing`. This field lists the tracker loops
+of SCVs born at that exact producer after it landed. Also compare SCV deaths
+and minerals at the same cutoff.
+
+Both evacuation drills report `mineral_jobs` at the final observation.
+Incoming workers reserve jobs, so they count toward assignments above
+ideal and reduce vacancies. The count present within ideal excludes
+workers still traveling and caps each line at its ideal. These are
+mineral orders. Use collected minerals to measure income. A missing
+final checkpoint leaves the job counts unavailable.
+
 ### Can guards protect miners while the other base is fighting?
 
 Use the same two `line_pressure.py` commands above with a cutoff of

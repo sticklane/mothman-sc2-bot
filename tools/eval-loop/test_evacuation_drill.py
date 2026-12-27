@@ -4,8 +4,10 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from evacuation_drill import NORTH, SOUTH, line, scenario
+from evacuation_drill import NORTH, SOUTH, line, mineral_jobs, scenario
 from line_pressure import (
+    EXIT_RAIDS,
+    EXIT_RESCUES,
     GROUND_RAIDS,
     HOME,
     MARINE_POSTS,
@@ -24,6 +26,7 @@ from line_pressure import (
     response_at_hall,
     return_raid,
     review,
+    scv_births,
 )
 from line_pressure import (
     main as pressure_main,
@@ -32,6 +35,64 @@ from line_pressure import scenario as pressure
 
 
 class EvacuationTests(unittest.TestCase):
+    def test_only_completed_workers_from_the_returned_hall_count(self):
+        event = {
+            "_event": "Tracker.SUnitBornEvent",
+            "_gameloop": 1200,
+            "m_controlPlayerId": 1,
+            "m_unitTypeName": b"SCV",
+            "m_creatorUnitTagIndex": 20,
+            "m_creatorUnitTagRecycle": 2,
+        }
+        events = [
+            dict(event, _gameloop=800),
+            event,
+            dict(event, m_creatorUnitTagRecycle=1),
+            dict(event, m_controlPlayerId=2),
+            dict(event, m_unitTypeName=b"Marine"),
+            dict(event, _gameloop=1600),
+        ]
+        hall = (1 << 32) | (20 << 18) | 2
+        self.assertEqual(scv_births(events, 1, hall, 900, 1408), [1200])
+
+    def test_exit_routes_change_the_attack_but_keep_the_mining_lines(self):
+        pair = pressure("pair")
+        for key, (wave,) in EXIT_RAIDS.items():
+            trial = pressure(key)
+            self.assertEqual(pair["front"][:-1], trial["front"][:-1])
+            raid = trial["front"][-1]
+            self.assertFalse(raid["ally"])
+            self.assertEqual(
+                (raid["tick"], raid["kind"], raid["count"]), (300, 55, wave[1])
+            )
+            self.assertEqual((raid["dx"] + HOME[0], raid["dy"] + HOME[1]), wave[2:])
+        with patch("line_pressure.run_cases") as run:
+            pressure_main([])
+            self.assertTrue(EXIT_RAIDS.keys().isdisjoint(run.call_args.kwargs["argv"]))
+
+    def test_transfer_reserves_a_job_but_is_not_yet_present(self):
+        host = {"end_tick": 896, "checkpoints": [{"tick": 448, "bases": []}]}
+        self.assertIsNone(mineral_jobs(host))
+        a = {"base": 1, "assigned": 12, "ideal": 8, "in_transit": 2}
+        b = {"base": 2, "assigned": 10, "ideal": 16, "in_transit": 4}
+        host["checkpoints"].append({"tick": 896, "bases": [a, b]})
+        self.assertEqual(
+            mineral_jobs(host),
+            {
+                "present_within_ideal": 14,
+                "assigned_above_ideal": 4,
+                "unassigned": 6,
+                "in_transit": 6,
+            },
+        )
+        for bad in (dict(b, in_transit=11), dict(b, assigned=-1), a):
+            host["checkpoints"][-1]["bases"] = [a, bad]
+            with self.assertRaises(ValueError):
+                mineral_jobs(host)
+        host["checkpoints"].append({"tick": 896, "bases": []})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            mineral_jobs(host)
+
     def test_covered_gas_adds_two_hellions_at_each_site_and_needs_the_late_wave(self):
         control, covered = pressure("reaper-away"), pressure("covered-gas")
         added = covered["front"][-4:]
@@ -261,7 +322,8 @@ class EvacuationTests(unittest.TestCase):
                 "reaper-near-rescue",
             },
         )
-        for key, parent in RESCUE_CASES.items():
+        self.assertEqual(set(EXIT_RESCUES.values()), set(EXIT_RAIDS))
+        for key, parent in (RESCUE_CASES | EXIT_RESCUES).items():
             with self.subTest(key=key):
                 spec = pressure(key)
                 x, y = MARINE_POSTS["south" if key.startswith("cross") else "north"]
@@ -294,7 +356,9 @@ class EvacuationTests(unittest.TestCase):
             )
             pressure_main([])
             self.assertTrue(
-                RESCUE_CASES.keys().isdisjoint(run.call_args.kwargs["argv"])
+                (RESCUE_CASES | EXIT_RESCUES)
+                .keys()
+                .isdisjoint(run.call_args.kwargs["argv"])
             )
         with self.assertRaisesRegex(ValueError, "rescue cases require"):
             review(Path("cross-alone-rescue.json"), 2016, {})

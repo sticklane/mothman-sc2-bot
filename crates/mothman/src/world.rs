@@ -700,6 +700,12 @@ pub struct Weapon {
     pub speed: f32,
 }
 
+impl Weapon {
+    pub fn targets(&self, unit: &Unit) -> bool {
+        self.target_type == 3 || self.target_type == if unit.flying { 2 } else { 1 }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UnitData {
     pub units: HashMap<u32, UnitType>,

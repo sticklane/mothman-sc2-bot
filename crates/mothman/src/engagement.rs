@@ -232,9 +232,7 @@ pub(crate) fn focused_fire(
             } else {
                 &kind.weapons
             };
-            let mut choices = weapons.iter().filter(|w| {
-                w.target_type == 3 || w.target_type == if target.flying { 2 } else { 1 }
-            });
+            let mut choices = weapons.iter().filter(|w| w.targets(target));
             let Some(weapon) = choices.next() else {
                 continue;
             };

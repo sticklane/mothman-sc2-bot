@@ -132,12 +132,25 @@ decisions. Historical Racket experiments are outside the active queue.
    repeats per build all started a Refinery with one order each.
    See `miners-0627/ladder/gas.md` and `miners-0627/gate/gas-check.log`.
 
-   **Next, evacuation destinations.** In 5238696 thirteen of 16
-   transferred SCVs reached the main, which had only 325 minerals
-   near the start of the transfer. In 5239784 the main fell with
-   46 SCVs on harvest orders while two distant bases still had room.
-   Compare journey safety, free jobs and time back to productive
-   mining under simultaneous pressure. See `miners-0627/ladder/report.md`.
+   **Dec 27, evacuation and lift.** In 5238696 thirteen of 16 SCVs
+   reached a nearly mined out main. Compare jobs and simultaneous
+   arrivals after checking route exposure. Ground weapons cannot
+   defend a hall against aircraft. Send miners toward safety as the
+   hall lifts, while their original base is still visible as a drop-off.
+   In 47 paired Terran drills including repeats, SCV losses fell from
+   242 to 174 and completed hall losses from 25 to zero. After scripted
+   relief all nine original halls landed and produced three SCVs each.
+   See [the drills](RUST-ENTRY.md#where-do-the-miners-go-when-a-command-center-lifts)
+   and `exits-0654/report.md`. Keep in source for the next comparison.
+
+   **Next, blocked routes and income.** In 5239784 neither surviving
+   base had a clear straight escape route for the remaining miners.
+   In four mixed ground attacks (`side`) SCV losses rose from 62 to
+   70. The nine relief pairs collected 36,290 minerals against 37,275
+   despite saving the bases. Trace the first exposed turn, orders
+   after the original hall disappears and time to the first deposit.
+   Check a safe intermediate route against a second attacker before
+   relaxing any clearance rule. See `exits-0654/vision/ladder-evacuation.md`.
 
    **Dec 27, defended entry.** Keep the group withdrawal in source.
    On three Tanuki repeats and one shifted start the new bot kept five

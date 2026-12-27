@@ -257,8 +257,16 @@ pub(super) fn losing_site(world: &World, data: &UnitData, hall: &Unit, advance: 
                     .is_some_and(|k| !k.weapons.is_empty())
         })
         .collect();
-    if hall.progress >= 1. && defenders.is_empty() {
-        return !attackers.is_empty();
+    // A completed hall cannot outlast an attacker no defender can
+    // shoot. In particular, nearby miners do not provide air cover.
+    if hall.progress >= 1.
+        && attackers.iter().any(|a| {
+            !defenders
+                .iter()
+                .any(|d| data.units[&d.kind].weapons.iter().any(|w| w.targets(a)))
+        })
+    {
+        return true;
     }
     attackers.sort_unstable_by_key(|u| u.tag);
     defenders.sort_unstable_by_key(|u| u.tag);

@@ -7,9 +7,12 @@ import argparse
 import sys
 from collections import Counter
 from math import dist
+from pathlib import Path
 
-from evacuation_drill import HOME, MAP, NORTH, SEED, SOUTH, WEST, line
+from clips import _streams
+from evacuation_drill import HOME, MAP, NORTH, SEED, SOUTH, WEST, line, mineral_jobs
 from front_drill import checked_front, run_cases
+from pair_events import tag as tracker_tag
 from replay_losses import completed_hall_losses
 
 # Pylon 5239779 had repeated Banshee attacks on SCVs. Magannatha 5239775
@@ -81,8 +84,17 @@ GROUND_RAIDS = {
     "bane-roach": {"north": (9, 6), "south": (110, 3)},
 }
 GROUND_RAIDS.update({f"{key}-24": raids for key, raids in GROUND_RAIDS.items()})
-LIMITED_CASES = RESCUE_CASES | RECLAIM_CASES
 LIMITS = (896, 1408, 2016, RESCUE_LIMIT)
+# Keep both working lines and the empty refuge fixed. Change which
+# approaches cut off the route to the empty line, and vary firepower.
+EXIT_RAIDS = {
+    f"exit-{side}-{size}": [(55, size, x, y)]
+    for side, x, y in (("nw", 56, 67), ("n", 63, 67), ("ne", 68, 65), ("e", 71, 60))
+    for size in (2, 4)
+}
+EXIT_RAIDS["exit-north"] = [(55, 2, 60, 67)]
+EXIT_RESCUES = {f"{key}-rescue": key for key in EXIT_RAIDS}
+LIMITED_CASES = RESCUE_CASES | RECLAIM_CASES | EXIT_RESCUES
 CASES = {
     "air": AIR,
     "far": [(55, 4, 66, 66)],
@@ -100,7 +112,11 @@ CASES = {
     "held": PACK,
     "two": AIR + [(105, 12, 75, 29), (110, 5, 73, 30)],
     "both": [front[0] for front in AIR_FRONTS.values()],
-    **{key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *LIMITED_CASES)},
+    **EXIT_RAIDS,
+    **{key: EXIT_RAIDS[parent] for key, parent in EXIT_RESCUES.items()},
+    **{
+        key: [(49, 2, 47, 54)] for key in (*REAPER_RAIDS, *RESCUE_CASES, *RECLAIM_CASES)
+    },
     **{key: [AIR_FRONTS[site][0] for site in sites] for key, sites in MOBILE.items()},
     **{
         key: [(*wave, *GROUND_APPROACHES[site]) for site, wave in raids.items()]
@@ -154,6 +170,8 @@ def scenario(key):
     for wave in CASES[key]:
         add(RAID_TICK, False, *wave)
     raid = LIMITED_CASES.get(key, key)
+    if key in EXIT_RESCUES:
+        add(RESCUE_TICK, True, 48, RESCUE_COUNT, *MARINE_POSTS["north"])
     if raid in REAPER_RAIDS:
         site, post = REAPER_RAIDS[raid]
         add(RESERVE_TICK, True, 48, 6, *MARINE_POSTS["north"])
@@ -720,6 +738,19 @@ def hall_recovery(samples, center, host, game, *, allow_missing_checkpoint=False
     }
 
 
+def scv_births(events, side, hall, landing, cutoff):
+    """Follow the original producer through the final landing, including tag reuse."""
+    return [
+        event["_gameloop"]
+        for event in events
+        if event["_event"].endswith(".SUnitBornEvent")
+        and event.get("m_unitTypeName") == b"SCV"
+        and event.get("m_controlPlayerId") == side
+        and tracker_tag(event, "m_creatorUnit") == (hall & 0xFFFFFFFF)
+        and landing <= event["_gameloop"] <= cutoff
+    ]
+
+
 def refinery_orders(samples, game, side):
     orders = [
         (frame["tick"], c)
@@ -771,6 +802,7 @@ def review(path, limit, hashes):
         "losses": Counter(k[2] for k in game["kills"] if k[1] == h["player_id"]),
         "kills": Counter(k[2] for k in game["kills"] if k[1] != h["player_id"]),
         "minerals": h["score"]["collected_minerals"],
+        "mineral_jobs": mineral_jobs(h),
         "charged": h["stats"]["charged_events"],
         "first_change": (h.get("shadow", {}).get("first_difference") or {}).get("tick"),
     }
@@ -796,6 +828,24 @@ def review(path, limit, hashes):
             )
             for site, (_, center) in GROUND_FRONTS.items()
         }
+    if raid in EXIT_RAIDS:
+        if key in EXIT_RESCUES:
+            check_rescue(samples, "north")
+        recovery = hall_recovery(samples, NORTH, h, game)
+        result["hall_recovery"] = recovery
+        flights = recovery["flights"]
+        if flights and flights[-1]["landing"] is not None:
+            with _streams(Path(h["replay_path"])) as (archive, _, protocol):
+                events = protocol.decode_replay_tracker_events(
+                    archive.read_file("replay.tracker.events")
+                )
+                recovery["scv_births_after_last_landing"] = scv_births(
+                    events,
+                    h["player_id"],
+                    recovery["tag"],
+                    flights[-1]["landing"],
+                    limit,
+                )
     if raid in REAPER_RAIDS:
         site = REAPER_RAIDS[raid][0]
         if key == GAS_RAID:
@@ -828,6 +878,7 @@ def main(argv=None):
                     for key in CASES
                     if key not in LIMITED_CASES
                     and key not in GROUND_RAIDS
+                    and key not in EXIT_RAIDS
                     and key != GAS_RAID
                 ),
             ]

@@ -1020,10 +1020,11 @@ pub fn play(
                 events: std::num::NonZeroU32::MIN,
             });
         }
+        let mut lifting = None;
         if expand && let Some(before) = previous.as_deref() {
             planner.salvage(&world, before, &data, &mut external);
             if race == WorkerRace::Terran {
-                flight.propose(&mut game, &world, before, &data, &mut external)?;
+                lifting = flight.propose(&mut game, &world, before, &data, &mut external)?;
             }
         }
         let active = study_start.is_none_or(|start| world.tick >= start);
@@ -1033,7 +1034,8 @@ pub fn play(
             });
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
-            let defense = support.plan_with_map(&world, &data, &guards, &pressure, Some(&map));
+            let defense =
+                support.plan_with_exit(&world, &data, &guards, &pressure, Some(&map), lifting);
             let recall = (race == WorkerRace::Protoss && runtime.recall_ready(world.tick))
                 .then(|| recall_miners(&world, &data, || mining.vacancies(&world, race)))
                 .flatten();

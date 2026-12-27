@@ -183,20 +183,21 @@ impl Rescue {
         before: &World,
         data: &UnitData,
         out: &mut Vec<Candidate>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<Option<u64>, Box<dyn Error>> {
         self.observe(world, before);
         if let Some(hall) = self.endangered(world, data) {
             let specific = if hall.kind == 18 { 417 } else { 1522 };
             let ready = game.available_abilities(&[hall.tag], false)?;
             if let Some(ability) = available(&ready, hall.tag, specific, LIFT) {
                 out.push(rescue_candidate(hall.tag, ability, Target::None));
+                return Ok(Some(hall.tag));
             }
-            return Ok(());
+            return Ok(None);
         }
 
         let halls = self.landing_halls(world, data);
         if halls.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let tags: Vec<_> = halls.iter().map(|hall| hall.tag).collect();
         let ready = game.available_abilities(&tags, false)?;
@@ -214,7 +215,7 @@ impl Rescue {
             &mut blocked,
         )? {
             out.push(candidate);
-            return Ok(());
+            return Ok(None);
         }
 
         let before_clear = out.len();
@@ -235,7 +236,7 @@ impl Rescue {
                 break;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -352,6 +353,34 @@ mod tests {
             assert_eq!(rescue.landing_halls(&next, &data)[0].tag, 2);
             next.tick = world.tick + CONFIRM_LOOPS;
             assert_eq!(rescue.landing_halls(&next, &data)[0].tag, 1);
+        }
+    }
+
+    #[test]
+    fn ground_only_workers_cannot_cover_a_hall_against_an_air_raid() {
+        let (mut world, mut data) = raid();
+        let mut rescue = Rescue::default();
+        rescue.damage.insert(1, world.tick);
+        let mut miner = world.allies[&1].clone();
+        miner.tag = 4;
+        miner.kind = 45;
+        world.allies.insert(4, miner);
+        data.units
+            .entry(45)
+            .or_default()
+            .weapons
+            .push(mothman::world::Weapon {
+                target_type: 1,
+                ..Default::default()
+            });
+        // Unknown damage estimates stay inconclusive when the target
+        // can be hit. Transfer the same threat to the air.
+        assert!(rescue.endangered(&world, &data).is_none());
+        world.enemies.get_mut(&3).unwrap().flying = true;
+        assert_eq!(rescue.endangered(&world, &data).unwrap().tag, 1);
+        for target in [2, 3] {
+            data.units.get_mut(&45).unwrap().weapons[0].target_type = target;
+            assert!(rescue.endangered(&world, &data).is_none());
         }
     }
 
