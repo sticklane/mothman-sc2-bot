@@ -15,6 +15,7 @@ import inspect
 import json
 import sys
 import tempfile
+import time
 from collections import Counter
 from datetime import UTC, datetime
 from functools import cache
@@ -37,6 +38,8 @@ VERSIONS = {
     for suffix, group in [("", "v1"), ("2", "v2"), ("C", "vc"), ("R", "vr")]
 }
 PAGE = 50
+LISTING_RETRY_DELAYS = (1, 2)
+LISTING_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 LISTING_FIELDS = ("id", "name", "version", "time", "reason", "outcome", "delta")
 RATED = ("WIN", "LOSS", "TIE")
 
@@ -47,6 +50,30 @@ def relay(kind, number):
 
 def progress(row):
     return row["outcome"] in RATED, bool(row["reason"]), bool(row["time"])
+
+
+def fetch_listing_page(session, query):
+    for delay in (*LISTING_RETRY_DELAYS, None):
+        try:
+            response = session.get(
+                "https://aiarena.net/graphql/", params={"query": query}, timeout=60
+            )
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            if (
+                delay is None
+                or exc.response is None
+                or exc.response.status_code not in LISTING_RETRY_STATUSES
+            ):
+                raise
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if delay is None:
+                raise
+        else:
+            return response.json()
+        time.sleep(delay)
 
 
 def listing(session, since):
@@ -73,11 +100,7 @@ def listing(session, since):
             competition=relay("Competition", 38),
             since=json.dumps(since),
         )
-        response = session.get(
-            "https://aiarena.net/graphql/", params={"query": query}, timeout=60
-        )
-        response.raise_for_status()
-        payload = response.json()
+        payload = fetch_listing_page(session, query)
         if payload.get("errors"):
             raise RuntimeError("AI Arena returned incomplete GraphQL data")
         more, seen = set(), set()

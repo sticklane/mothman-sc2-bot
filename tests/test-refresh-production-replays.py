@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from collections import defaultdict
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+import requests
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "refresh-production-replays.py"
 SPEC = importlib.util.spec_from_file_location("production_replays", SCRIPT)
@@ -336,6 +338,7 @@ class RefreshTests(unittest.TestCase):
             path.write_text("[]")
             with self.assertRaises(RuntimeError):
                 review.refresh(session, root, review.DEFAULT_SINCE)
+            session.get.assert_called_once()
             self.assertEqual(path.read_text(), "[]")
             self.assertFalse((root / "coverage.json").exists())
 
@@ -475,6 +478,67 @@ class PaginationTests(unittest.TestCase):
         self.assertIn(
             f"offset:{review.PAGE}", session.get.call_args.kwargs["params"]["query"]
         )
+
+    def test_transient_failures_retry_the_same_offset(self):
+        session = Mock()
+        first = Mock()
+        first.json.return_value = self.page((15, "WIN", None), more=True)
+        bad_gateway = requests.Response()
+        bad_gateway.status_code = 502
+        last = Mock()
+        last.json.return_value = self.page((11, "WIN", None))
+        session.get.side_effect = [
+            first,
+            requests.exceptions.ConnectionError("Temporary failure in name resolution"),
+            bad_gateway,
+            last,
+        ]
+
+        with patch.object(review.time, "sleep") as sleep:
+            _, entries = review.listing(session, review.DEFAULT_SINCE)
+
+        self.assertEqual(set(entries), {(11, "Mothman-PC"), (15, "Mothman-PC")})
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        initial, *retries = session.get.call_args_list
+        self.assertIn("offset:0", initial.kwargs["params"]["query"])
+        self.assertIn(f"offset:{review.PAGE}", retries[0].kwargs["params"]["query"])
+        self.assertEqual(retries, [retries[0]] * 3)
+
+    def test_retry_exhaustion_preserves_published_files(self):
+        session = Mock()
+        first = Mock()
+        first.json.return_value = self.page((15, "WIN", None), more=True)
+        failure = requests.exceptions.ReadTimeout("Timed out")
+        session.get.side_effect = [first, failure, failure, failure]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(review.time, "sleep") as sleep,
+        ):
+            root = Path(directory)
+            events = root / "all-events.json"
+            coverage = root / "coverage.json"
+            events.write_text("[]\n")
+            coverage.write_text("{}\n")
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                review.refresh(session, root, review.DEFAULT_SINCE)
+            self.assertEqual(events.read_text(), "[]\n")
+            self.assertEqual(coverage.read_text(), "{}\n")
+        self.assertEqual(session.get.call_count, 4)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_permanent_http_failure_is_not_retried(self):
+        session = Mock()
+        unauthorized = requests.Response()
+        unauthorized.status_code = 401
+        session.get.return_value = unauthorized
+        with (
+            patch.object(review.time, "sleep") as sleep,
+            self.assertRaises(requests.exceptions.HTTPError),
+        ):
+            review.listing(session, review.DEFAULT_SINCE)
+        sleep.assert_not_called()
+        session.get.assert_called_once()
 
     def test_incomplete_or_stalled_page_cannot_publish_partial_coverage(self):
         first = self.page((15, "WIN", None), more=True)
