@@ -302,6 +302,18 @@ Check the starting side, opponent build and exact setup counts. Compare
 both controllers on identical transcripts before attributing any change
 in trades to the model. Reruns can vary even with identical policies.
 
+### Decide which behavior to keep
+
+Compare each defending roster in `by_defender_roster` before using the
+combined result. Mixed groups count once. Check that the proposed order
+actually changed for the intended unit. Keep a narrower change when
+worker survival, army trades or mining improve without losing the
+objective. A tied pass count can still be useful progress. Check the
+affected units against another active opponent and replay unaffected
+units on the same inputs. Keep measuring regressions separately.
+[The Marine trial](COMBAT-RESULTS.md#when-marines-should-shoot-a-baneling)
+illustrates the comparison.
+
 ### Learn from the fight where an order changed
 
 Pass `--local-only` to the training sampler to ignore old whole-game

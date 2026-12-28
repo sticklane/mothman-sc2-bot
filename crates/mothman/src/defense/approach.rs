@@ -221,7 +221,9 @@ mod tests {
             ..Default::default()
         };
         let mut world = World::default();
-        world.enemies.insert(7, unit(7, 2, 11., 7.));
+        // Stay beyond the normal two-stride counterattack while the gun
+        // can still fire on the whole group. Only the assault can close.
+        world.enemies.insert(7, unit(7, 2, 12., 7.));
         world.enemies.insert(8, unit(8, 3, 5., 9.));
         for tag in 1..=3 {
             let mut actor = unit(tag, 1, 3., 5. + tag as f32);
@@ -254,6 +256,15 @@ mod tests {
         w.enemies.get_mut(&7).unwrap().health = 50.;
         d.units.get_mut(&2).unwrap().movement_speed = 1.;
         assert!(redirects(&w, &d, true).is_empty());
+    }
+
+    #[test]
+    fn ordinary_counterattack_can_still_reach_a_closer_gun() {
+        let (mut w, d) = setup();
+        let gun = w.enemies.get_mut(&7).unwrap();
+        gun.health = 1000.;
+        gun.x = 11.;
+        assert_eq!(redirects(&w, &d, true), [1, 2, 3]);
     }
 
     #[test]

@@ -7125,7 +7125,29 @@ Run cannon_review.py with an output directory and one or more replay directories
 
 ## Storage protection
 
-The mothman-storage-guard user timer checks available space every 30 seconds. It records service invocations it froze under XDG_RUNTIME_DIR. Below 40 GiB, selected writers pause and timer jobs using storage_guard.conf skip starts. At 55 GiB the guard thaws the same invocations. It cannot stop unrelated workloads or guarantee space for a separate container. Check the user journal for the guard before restarting services. The guard never removes replays. The native trial builder releases scratch Cargo objects after copying its binaries.
+The mothman-storage-guard user timer checks available space every 30 seconds. It records service invocations it froze under XDG_RUNTIME_DIR. Below 96 GiB, selected writers pause and timer jobs using storage_guard.conf skip starts. At 128 GiB the guard thaws the same invocations. It cannot stop unrelated workloads or guarantee space for a separate container. Check the user journal for the guard before restarting services. The guard never removes replays. The native trial builder releases scratch Cargo objects after copying its binaries.
+
+Each manual micro duel checks the same reserve on the arena volume before
+launching SC2. A blocked case writes its reason to the batch summary. Jobs
+already running can continue writing. Staging maps, bot packages and native
+executables uses copy on write when the filesystem supports it.
+
+For training on Btrfs, enable transparent compression on the output parents
+before creating new runs. This preserves the original observation bytes and
+paths for replay readers. Existing subdirectories keep their own settings.
+
+```sh
+cd ~/sc2-local-arena/eval-loop/runtime
+for dir in checks runs release play; do
+    btrfs property set "$dir" compression zstd
+    btrfs property get "$dir" compression
+done
+```
+
+Use `df -h` for usable capacity. Check exclusive bytes with
+`btrfs filesystem du -s` before removing a cache. Snapshot and package
+directories can refer to the same disk blocks. Avoid recursively
+recompressing shared files because this can break that sharing.
 
 ## Check stalled units against the pro motion model
 

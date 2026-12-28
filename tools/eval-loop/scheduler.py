@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import rust_lane
+import storage_guard
 from freeze import ARENA, BASE, REPO, ROOT, daemon, freeze
 from league_practice import credit_league
 from loop import HOME, digest, read
@@ -338,7 +339,9 @@ def run(lock, *, legacy=False):
         if draining and not live:
             break
         if not paused and not draining:
-            state["disk_blocked"] = shutil.disk_usage(STATE).free < 40 * 1024**3
+            state["disk_blocked"] = (
+                shutil.disk_usage(STATE).free < storage_guard.PAUSE_GIB * storage_guard.GIB
+            )
             if now >= check and not state["disk_blocked"]:
                 try:
                     refresh(state, base)

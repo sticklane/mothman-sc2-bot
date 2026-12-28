@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
+from storage_guard import stage_asset
+
 ARENA = Path(__file__).resolve().parents[1]
 LIVE_REPO = Path.home() / "repos/mothman-sc2-bot"
 RUN_ID = "ladder"
@@ -133,7 +135,8 @@ def reviewed_pairs(folder, comparison, docs=None):
                 excluded[key] = issue
     removed = [
         [p["fixture"], excluded[tuple(p["fixture"])]]
-        for p in comparison["pairs"] if tuple(p["fixture"]) in excluded
+        for p in comparison["pairs"]
+        if tuple(p["fixture"]) in excluded
     ]
     if not removed:
         return comparison
@@ -298,12 +301,12 @@ def _stage_assets(assets, arena, rows, runner):
     for name in sorted({r["map"] for r in rows}):
         path = assets / "maps" / f"{name}.SC2Map"
         staged = maps / path.name
-        shutil.copy2(path, staged)
+        stage_asset(path, staged)
         map_pins[name] = _sha(staged)
     bot_pins = {}
     for name in sorted({r["opponent"] for r in rows} - runner.MOTHMAN_VARIANTS.keys()):
         staged_bot = bots / name
-        shutil.copytree(assets / "bots" / name, staged_bot)
+        shutil.copytree(assets / "bots" / name, staged_bot, copy_function=stage_asset)
         files = [
             (file.relative_to(staged_bot).as_posix(), _sha(file))
             for file in sorted(staged_bot.rglob("*"))

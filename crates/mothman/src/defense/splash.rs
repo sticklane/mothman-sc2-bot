@@ -5,15 +5,22 @@ use std::collections::BTreeMap;
 pub(super) const BANELING: u32 = 9;
 pub(super) const BLAST: f32 = 2.2;
 
+pub(super) struct Contact {
+    first: u64,
+    pub(super) impact: Hazard,
+    pub(super) imminent: bool,
+}
+
 /// Banelings lack an ordinary weapon in ResponseData. Project contact
-/// with the nearest ground unit over one normal second, assuming a direct
-/// path and stationary defenders. Use the blast radius from
+/// with the nearest stationary ground unit along a direct path. Only the
+/// first second of approach warrants moving defenders. Use the radius from
 /// lib/plan/multitask-harass-and-proxy.rkt.
-fn projected_contact(
+pub(super) fn projected_contact(
     frame: &FramePerception<'_>,
     data: &UnitData,
     enemy: &Unit,
-) -> Option<(u64, Hazard)> {
+    firing_range: f32,
+) -> Option<Contact> {
     if enemy.kind != BANELING || enemy.flying || enemy.health <= 0. || enemy.hallucination {
         return None;
     }
@@ -25,10 +32,11 @@ fn projected_contact(
             && !u.lifted()
             && data.units.get(&u.kind).is_some_and(|k| !k.structure)
     };
-    let reach = kind.movement_speed + enemy.radius + frame.max_ally_radius;
+    let horizon = kind.movement_speed.max(firing_range);
+    let reach = horizon + enemy.radius + frame.max_ally_radius;
     let near = frame.nearest_with(Units::Allies, enemy.x, enemy.y, reach, exposed)?;
     let gap = ((near.x - enemy.x).hypot(near.y - enemy.y) - near.radius - enemy.radius).max(0.);
-    if gap > kind.movement_speed {
+    if gap > horizon {
         return None;
     }
     let impact = step(xy(enemy), direction(xy(enemy), xy(near)), gap.into());
@@ -42,23 +50,14 @@ fn projected_contact(
         .into_iter()
         .filter(|u| exposed(u) && distance_sq(impact, xy(u)) <= f64::from(BLAST + u.radius).powi(2))
         .nth(1)
-        .map(|_| {
-            (
-                near.tag,
-                Hazard {
-                    point: impact,
-                    radius: BLAST.into(),
-                },
-            )
+        .map(|_| Contact {
+            first: near.tag,
+            impact: Hazard {
+                point: impact,
+                radius: BLAST.into(),
+            },
+            imminent: gap <= kind.movement_speed,
         })
-}
-
-pub(super) fn shared_contact(
-    frame: &FramePerception<'_>,
-    data: &UnitData,
-    enemy: &Unit,
-) -> Option<Hazard> {
-    projected_contact(frame, data, enemy).map(|(_, impact)| impact)
 }
 
 /// Move bystanders away from the projected impact. Pulling the first unit
@@ -96,7 +95,7 @@ pub(super) fn scatter_miners(
             point: xy(enemy),
             radius: f64::from(kind.movement_speed + BLAST),
         });
-        let Some((first, impact)) = projected_contact(&frame, data, enemy) else {
+        let Some(Contact { first, impact, .. }) = projected_contact(&frame, data, enemy, 0.) else {
             continue;
         };
         for u in frame.query_radius(

@@ -1,6 +1,7 @@
-"""Pause arena writers below 40 GiB free and resume them at 55 GiB."""
+"""Pause arena writers below 96 GiB free and resume them at 128 GiB."""
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 
 ARENA = Path.home() / "sc2-local-arena"
 GIB = 1024**3
+PAUSE_GIB = 96
+RESUME_GIB = 128
 WRITERS = (
     "mothman-archive-vision.service",
     "mothman-air-contacts.service",
@@ -20,6 +23,26 @@ WRITERS = (
     "mothman-local-eval.service",
     "mothman-replay-review.service",
 )
+
+
+def stage_asset(source, destination):
+    """Give every package its own inode, sharing unchanged extents where possible."""
+    if not hasattr(fcntl, "FICLONE"):
+        return shutil.copy2(source, destination)
+    with open(source, "rb") as src, open(destination, "xb") as out:
+        try:
+            fcntl.ioctl(out, fcntl.FICLONE, src.fileno())
+        except OSError as error:
+            if error.errno not in (
+                errno.EXDEV,
+                errno.EOPNOTSUPP,
+                errno.ENOTTY,
+                errno.EINVAL,
+            ):
+                raise
+            shutil.copyfileobj(src, out)
+    shutil.copystat(source, destination)
+    return destination
 
 
 def systemctl(*args):
@@ -81,7 +104,7 @@ def check(root, condition=False):
             else {"paused": False, "owned": {}}
         )
         free = shutil.disk_usage(ARENA).free
-        paused = free < (55 if state["paused"] else 40) * GIB
+        paused = free < (RESUME_GIB if state["paused"] else PAUSE_GIB) * GIB
         if paused != state["paused"]:
             state["paused"] = paused
             save(path, state)

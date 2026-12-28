@@ -35,7 +35,7 @@ Check `runtime/runs/*-defense/fixtures.json` for the `selfplay` cohort. Match th
 - The bot checkout at `~/repos/mothman-sc2-bot` and an existing `~/sc2-local-arena` with its bot roster and packages, maps, and Python replay libraries.
 - Podman and a local copy of `docker.io/aiarena/arenaclient-combined:v0.8.0` for SC2 lanes.
 - Legacy Racket trials require Racket and `raco`, the portable runtime under `ladder/.cache/racket_runtime` and the portable configuration under `ladder/.cache/portable-etc`.
-- Space for snapshots, logs, and replays. The scheduler stops admitting new work below 40 GiB free.
+- Space for snapshots, logs, and replays. The scheduler and manual micro duels check for 96 GiB free on the arena volume before starting a job.
 
 ## Install or update
 

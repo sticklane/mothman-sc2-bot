@@ -54,11 +54,63 @@ class OutcomesTest(TestCase):
         invalid["updated"]["PvP", 3] = {"error": "missed attack"}
         data = summarize(arms, invalid, {})
         self.assertEqual(data["overall"]["common_valid_scenarios"], ["PvT@1"])
+        self.assertEqual(
+            data["by_defender_roster"]["unknown"]["common_valid_scenarios"], ["PvT@1"]
+        )
         self.assertEqual(data["by_race"]["Zerg"]["common_valid_scenarios"], [])
         self.assertEqual(data["missing"]["baseline"], ["ZvZ@7"])
         self.assertEqual(data["missing"]["updated"], [])
         self.assertEqual(data["inconsistent_fixtures"], ["changed-fixture@1"])
         self.assertEqual(data["invalid"]["updated"]["PvP@3"]["error"], "missed attack")
+
+    def test_defender_rosters_count_each_release_once_across_both_lines(self):
+        arms = {name: {} for name in ARMS}
+        for name in ARMS:
+            for seed, counts in enumerate(
+                [
+                    {"probe": 20, "pylon": 1, "stalker": 4},
+                    {"probe": 28, "stalker": 7},
+                    {"probe": 28, "zealot": 2, "stalker": 4},
+                    {"probe": 28, "shield-battery": 1},
+                    {"probe": 28, "adept": 2},
+                ]
+            ):
+                trial = run(f"{name}-{seed}", workers=seed)
+                trial["row"]["p1_start_types"] = counts
+                arms[name]["PvT", seed] = trial
+        arms["updated"]["PvT", 4]["row"]["p1_start_types"] = {"probe": 28}
+        arms["updated"]["PvT", 1]["setup"] = None
+        snapshot = arms["frozen"]["PvT", 2]["row"]
+        del snapshot["p1_start_types"]
+        snapshot["fight_snapshots"] = {
+            "start": {
+                "p1": [{"type": kind} for kind in ("probe", "stalker", "zealot")],
+                "p2": [{"type": "marine"}],
+            }
+        }
+        report = summarize(arms, {name: {} for name in ARMS}, {})
+        groups = report["by_defender_roster"]
+        self.assertEqual(
+            set(groups), {"stalker", "stalker + zealot", "no guards", "inconsistent"}
+        )
+        self.assertCountEqual(
+            [
+                key
+                for group in groups.values()
+                for key in group["common_valid_scenarios"]
+            ],
+            report["overall"]["common_valid_scenarios"],
+        )
+        self.assertEqual(groups["stalker"]["matched_recorded_setups"]["all_three"], 1)
+        self.assertEqual(groups["stalker"]["totals"]["baseline"]["worker_losses"], 1)
+        mixed = groups["stalker + zealot"]
+        self.assertEqual(mixed["common_valid_scenarios"], ["PvT@2"])
+        self.assertIs(type(mixed["totals"]["updated"]["economy_passes"]), int)
+        self.assertEqual(mixed["totals"]["updated"]["credited_trade"], 150)
+        self.assertEqual(mixed["totals"]["updated"]["minerals_gathered"], 100)
+        self.assertEqual(
+            mixed["totals"]["updated"]["hall_outcomes"]["natural"], {"destroyed": 1}
+        )
 
     def test_weighted_commands_use_only_shared_receipt_coverage(self):
         arms = {
@@ -133,6 +185,9 @@ class OutcomesTest(TestCase):
             result["overall"]["army_exchange_totals"]["baseline"]["score"], 5
         )
         self.assertIsNone(result["by_race"]["Zerg"]["army_exchange_totals"])
+        roster = result["by_defender_roster"]["unknown"]
+        self.assertEqual(roster["common_combat_scenarios"], ["a@1"])
+        self.assertEqual(roster["army_exchange_totals"]["baseline"]["score"], 5)
 
     def test_trade_does_not_charge_credited_worker_losses_twice(self):
         arms = {name: {("PvT", 1): run(name)} for name in ARMS}

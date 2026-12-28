@@ -24,11 +24,31 @@ df -h ~/sc2-local-arena/eval-loop/runtime
 python3 -B scheduler.py status
 ```
 
-The scheduler admits new jobs with at least 40 GiB free. Preserve active
+The scheduler admits new jobs with at least 96 GiB free. Preserve active
 work and replay evidence when reclaiming space. If `FreezerState=frozen`,
 check for coordinated host maintenance before resuming the service.
+The guard resumes its own paused services at 128 GiB free.
 After recovery verify that the heartbeat advances and a Rust lane starts
 or the status explains why it is waiting.
+
+## Keep builds and captures small
+
+Create new studies under `runtime/checks` to inherit the host's transparent
+compression. Reuse existing recordings for command comparisons. Launch
+a fresh SC2 game when a decision changes or when measuring variation.
+Group results by defending roster before combining race totals.
+
+Use `native_trial.py` for a frozen Rust build. It exports the binary and
+a source manifest, then releases its private Cargo target. For one-off
+test builds, use a temporary target per source tree, disable incremental
+compilation and remove that target when its owner finishes. Keep the
+executable used for each replay, the source revision and the results.
+Use the same Rattle cache path across proofs. The proof runner locks
+its shared Bazel output directory.
+
+Keep pro databases, models, replays, source history and active capture
+directories intact. Inspect physical usage using the
+[storage checks](SITUATION-TRAINING.md#storage-protection).
 
 ## Legacy Racket scheduler
 
@@ -50,7 +70,7 @@ The scheduler admits one SC2 batch at a time. Within each batch it uses one work
 
 The scheduler checks source every minute. Keep runtime/base-ec090125, the pinned control archive plus the host's portable Racket runtime and configuration. Native daemon helpers copy, prune, compile and check container availability. Exact scenario IDs and paired manifests use the underlying snapshot runners directly because the legacy tier queue cannot accept them. The old daemon stays paused. Nothing deploys or requests rated games.
 
-One CPU pair runs at a time. The macro and histogram suites each run once per revision. A completed comparison records regressions and waits for new inputs. A missing comparison still triggers a retry. Each arm gets 900 seconds. Failed jobs back off from one minute to an hour. Blocks stay pinned until both arms finish. Partial attempts retain evidence and retry both arms. New work stops below 40 GiB free. Archive old runs before this reserve is reached.
+One CPU pair runs at a time. The macro and histogram suites each run once per revision. A completed comparison records regressions and waits for new inputs. A missing comparison still triggers a retry. Each arm gets 900 seconds. Failed jobs back off from one minute to an hour. Blocks stay pinned until both arms finish. Partial attempts retain evidence and retry both arms. New work stops below 96 GiB free. Archive old runs before this reserve is reached.
 
 SC2 checks the local arena image and existing SC2 containers every two minutes while waiting. One paired SC2 job can run at a time. Each revision gets a screen and targeted drills. Other jobs rotate through tactical, external, attack and defense panels. Only a complete, positive screen opens reserved confirmation. Check individual comparisons for invalid matches and behavior failures. Local ladder reports include media jobs. GPU rendering and Sites publication remain separate. The 900 questions are coverage targets. They do not establish execution of every strategy.
 

@@ -1,3 +1,4 @@
+import errno
 import json
 import subprocess
 import tempfile
@@ -37,27 +38,47 @@ class StorageGuardTests(unittest.TestCase):
             return guard.check(self.root, condition)
 
     def test_condition_latches_and_new_jobs_pause_in_the_recovery_band(self):
-        self.assertEqual(self.check(40, condition=True), 0)
-        self.assertEqual(self.check(39, condition=True), 1)
+        self.assertEqual(self.check(96, condition=True), 0)
+        self.assertEqual(self.check(95, condition=True), 1)
         self.assertEqual(self.actions, [])
-        self.check(42)
+        self.check(100)
         self.units[self.second] = ("run2", "running")
-        self.check(54)
-        self.assertEqual(self.check(54, condition=True), 1)
+        self.check(127)
+        self.assertEqual(self.check(127, condition=True), 1)
         self.assertEqual(
             self.actions, [("freeze", self.first), ("freeze", self.second)]
         )
-        self.check(55)
+        self.check(128)
         self.assertEqual(
             self.actions[2:], [("thaw", self.first), ("thaw", self.second)]
         )
-        self.assertEqual(self.check(45, condition=True), 0)
+        self.assertEqual(self.check(105, condition=True), 0)
+
+    def test_staged_assets_are_independent_and_portable(self):
+        source = self.root / "map"
+        source.write_bytes(b"original")
+        source.chmod(0o750)
+        for name in ("native", "fallback"):
+            target = self.root / name
+            if name == "native":
+                guard.stage_asset(source, target)
+            else:
+                with patch.object(
+                    guard.fcntl,
+                    "ioctl",
+                    side_effect=OSError(errno.EXDEV, "cross-device"),
+                ):
+                    guard.stage_asset(source, target)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            self.assertEqual(target.stat().st_mode, source.stat().st_mode)
+            target.write_bytes(b"modified")
+            self.assertEqual(source.read_bytes(), b"original")
 
     def test_never_thaw_a_previously_frozen_unit_or_a_new_invocation(self):
         self.units[self.second] = ("run2", "frozen")
         self.check(30)
         self.units[self.first] = ("replacement", "frozen")
-        self.check(60)
+        self.check(130)
         self.assertEqual(self.actions, [("freeze", self.first)])
         self.assertEqual(
             json.loads((self.root / "state.json").read_text())["owned"], {}
@@ -68,7 +89,7 @@ class StorageGuardTests(unittest.TestCase):
         self.failing = {("freeze", self.first), ("thaw", self.second)}
         self.assertEqual(self.check(30), 1)
         self.units[self.first] = ("run1", "frozen")
-        self.assertEqual(self.check(60), 1)
+        self.assertEqual(self.check(130), 1)
         self.failing.clear()
-        self.assertEqual(self.check(60), 0)
+        self.assertEqual(self.check(130), 0)
         self.assertEqual(self.actions[2:], [("thaw", self.second)] * 2)

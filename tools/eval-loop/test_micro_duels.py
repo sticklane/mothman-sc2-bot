@@ -160,6 +160,32 @@ class MicroDuelsTest(TestCase):
         runner.assert_not_called()
         self.assertFalse(args.output.exists())
 
+    def test_low_space_fails_each_capture_before_writing_or_launching(self):
+        args = self.arguments("live")
+        args.dry_run = False
+        with (
+            patch("micro_duels.storage_guard.ARENA", self.root),
+            patch("micro_duels.shutil.disk_usage") as usage,
+            patch("micro_duels.subprocess.run") as runner,
+            patch("micro_duels.sys.stdout"),
+        ):
+            usage.return_value.free = 95 * 1024**3
+            self.assertEqual(micro_duels.run(args), 1)
+        runner.assert_not_called()
+        self.assertFalse((args.output / self.case["id"]).exists())
+        report = micro_duels.read_json(args.output / "summary.jsonl")
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("96 GiB", report["error"])
+
+    def test_separate_temp_volume_does_not_need_the_arena_reserve(self):
+        with (
+            patch("micro_duels.storage_guard.ARENA") as arena,
+            patch("micro_duels.shutil.disk_usage") as usage,
+        ):
+            arena.stat.return_value.st_dev = self.root.stat().st_dev + 1
+            micro_duels.require_capture_space(self.root)
+            usage.assert_not_called()
+
     def test_completed_capture_is_bound_to_the_scenario_and_replay(self):
         args = self.arguments("fixed")
         args.output.mkdir()
@@ -208,7 +234,12 @@ class MicroDuelsTest(TestCase):
             )
             return SimpleNamespace(returncode=0)
 
-        with patch("micro_duels.subprocess.run", side_effect=mock_engine) as runner:
+        with (
+            patch("micro_duels.storage_guard.ARENA", self.root),
+            patch("micro_duels.shutil.disk_usage") as usage,
+            patch("micro_duels.subprocess.run", side_effect=mock_engine) as runner,
+        ):
+            usage.return_value.free = 96 * 1024**3
             self.assertEqual(micro_duels.run_case(plan)["status"], "ok")
             self.assertEqual(micro_duels.run_case(plan)["status"], "failed")
         self.assertEqual(runner.call_count, 1)

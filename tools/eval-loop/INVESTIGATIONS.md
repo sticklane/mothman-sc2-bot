@@ -26,9 +26,21 @@ including local support, movement, reacquisition and losses. Start
 with [the paired sites](combat-practice/paired.csv) and
 [the early window](combat-practice/early.csv). Compare all actors across
 the five matched matchups and use the remaining four as solo checks.
-Require a working shared change before adding individual unit rules.
+Keep a proven improvement for the units it helps. Evaluate the other
+defenders separately when a shared change loses ground for them.
 
 ## Earlier decisions
+
+**Dec 27. Keep earlier Baneling targeting for Marines.** On all three
+recorded Terran openings the first changed order came at loop 380.
+The same build reproduced the original requests on three Stalker
+and three Hydralisk recordings. In six paired defenses against two
+active Zerg controllers, SCV losses fell from 163 to 98, mining rose
+from 2,050 to 2,625 minerals, and passes rose from zero to two. Three
+placements reuse one replay origin. The first opponent used archived
+controls and the second used fresh controls. Check new formations
+before extending this priority to other defenders. See
+`marine-storage-1905` and the [combat report](COMBAT-RESULTS.md).
 
 **Dec 27. Correct the apparent loss of solo wins.** Matching location
 and verdicts reduced the comparison from eight solo wins versus two

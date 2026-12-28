@@ -1,12 +1,12 @@
 # Rust combat results, Dec 27, 2026
 
-**Keep the current ladder controller.** Both controllers won three of
+**Keep the current ladder controller for simultaneous fights.** Both controllers won three of
 16 sites alone and two in parallel when we matched locations and scoring
 rules. Neither won a complete bundle. The first weapon cooldown reset
 occurred within four loops of its solo time in 31 of 32 comparisons.
 Updating the three neural heads changed probabilities without changing a
 command on the reserved comparison. No ladder gain has been established.
-The experiments retained normal APM limits.
+The experiments retained normal APM limits. The [Marine targeting change](#when-marines-should-shoot-a-baneling) is included in the default Rust source.
 
 [Per-unit comparison](combat-practice/roster.md) · [Practice sets and rerun commands](combat-practice/README.md) · [Individual results](combat-practice/results.csv) · [Simultaneous fights](combat-practice/fronts.csv) · [Training](PRO-MICRO.md)
 
@@ -201,9 +201,8 @@ valid training recordings. No shared combat win has been demonstrated.
   tags. In one run the released bot retained both Vipers, the learner
   lost both, and neither issued an order. Automatic movement was visible.
   A trial adding 16 moves also lost both. We removed that rule.
-* No individual target override was promoted. Verify improvement across
-  the full roster first. Keep unit-specific handling for residual errors
-  supported by evidence about that unit's mechanics.
+* The learned target overrides stayed off. A separate change to the
+  default Marine controller is described below.
 
 The local run directory is
 `~/sc2-local-arena/eval-loop/runtime/checks/foundation-1801/`.
@@ -212,3 +211,28 @@ See `combat/confirmed/feedback.json`, `combat/valid.json`,
 The repository includes the drill inputs, action breakdown and compact
 result tables. [The experimental combat heads](combat-practice/combat-heads.json)
 are available for comparison. Raw replays and staged binaries stay local.
+
+
+## When Marines should shoot a Baneling
+
+The default Rust defense now lets a Marine shoot a Baneling in range
+when its projected impact threatens several allies. The shot can come
+before the emergency scatter. Imminent impacts keep priority. Other
+defenders keep their original targeting rule.
+
+| Active Zerg rival | SCV deaths before / after | Minerals gathered | Defense passes |
+| --- | ---: | ---: | ---: |
+| Frozen pro policy | 81 / 46 | 1,090 / 1,290 | 0 / 1 of 3 |
+| Standard | 82 / 52 | 960 / 1,335 | 0 / 1 of 3 |
+
+Each pair used the same seed, rival, starting side and release loop.
+The first three controls came from `aim-1557/drills/variedbase`.
+The other controls and six new games are under `marine-storage-1905`.
+These are three variations of one fight on Acropolis. None of the six
+pairs lost more workers, but the closest start against the frozen
+opponent still lost all 28 and mined 105 fewer minerals. The game
+results can vary even when a nominal start matches.
+
+The first changed command appeared at loop 380 in all three saved
+Marine streams. All six saved Stalker and Hydralisk streams kept their
+commands. Those checks establish which commands changed. Ladder impact is unknown.

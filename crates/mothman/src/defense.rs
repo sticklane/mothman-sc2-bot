@@ -41,6 +41,7 @@ const BEAM_ON: u32 = 2375;
 const BEAM_OFF: u32 = 2376;
 pub(crate) const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
+const MARINE: u32 = 48;
 const LIBERATOR_AG: u32 = 734;
 const SHIELD_BATTERY: u32 = 1910;
 const NEXUS: u32 = 59;
@@ -479,13 +480,22 @@ pub(crate) fn plan_orders(
     let collateral = (directive != Directive::FocusFire && siege)
         .then(|| splash::Exposure::new(frame, &enemies));
     let mut impacts = Vec::new();
-    let mut shared_blasts = BTreeSet::new();
+    let marine_range = shooters
+        .iter()
+        .find(|(unit, _)| unit.kind == MARINE)
+        .map_or(0., |(_, kind)| kind.ground_range);
+    let mut blasts = BlastPriority::default();
     for enemy in &enemies {
-        if let Some(impact) = splash::shared_contact(frame, data, enemy) {
-            shared_blasts.insert(enemy.tag);
-            if (withdraw || exposed_volley) && !siege {
-                impacts.push(impact);
-            }
+        let Some(contact) = splash::projected_contact(frame, data, enemy, marine_range) else {
+            continue;
+        };
+        if !contact.imminent {
+            blasts.marine_only.insert(enemy.tag);
+            continue;
+        }
+        blasts.imminent.insert(enemy.tag);
+        if (withdraw || exposed_volley) && !siege {
+            impacts.push(contact.impact);
         }
     }
     let preferred = if let Some(casts) = dive {
@@ -497,20 +507,25 @@ pub(crate) fn plan_orders(
     };
     let group_tags = tags;
     let mut assigned_targets = BTreeSet::new();
-    while let Some((enemy, mut ready)) = focus(
+    while let Some(VolleyTarget {
+        enemy,
+        mut ready,
+        shared,
+        ..
+    }) = focus(
         data,
         enemies
             .iter()
             .copied()
             .filter(|enemy| !assigned_targets.contains(&enemy.tag)),
         &shooters,
-        &shared_blasts,
+        &blasts,
         &preferred,
         |target| directive == Directive::Hold && defer_hall_focus(world, data, target, &enemies),
     ) {
         // Assign shots against shared threats first. Recompute the next
         // volley if some of the remaining shooters can withdraw together.
-        if withdraw && !impacts.is_empty() && !shared_blasts.contains(&enemy.tag) {
+        if withdraw && !impacts.is_empty() && !shared {
             impacts.extend_from_slice(&hazards);
             let moved = splash::withdraw(world, data, map, &impacts, &mut shooters, &mut proposals);
             impacts.clear();
@@ -524,7 +539,7 @@ pub(crate) fn plan_orders(
             && ready
                 .iter()
                 .all(|u| weapon_range(&data.units[&u.kind], enemy) > 1.);
-        if split_fire || (!siege && (ranged || shared_blasts.contains(&enemy.tag))) {
+        if split_fire || (!siege && (ranged || shared)) {
             let exposure: &[Hazard] = if exposed_volley { &impacts } else { &[] };
             split_fire::limit_volley(data, enemy, &mut ready, exposure, |unit| {
                 enemies.iter().any(|other| {
@@ -595,7 +610,7 @@ pub(crate) fn plan_orders(
             && !siege
             && !contact_threat(world, enemy)
             && !enemy.flying
-            && !shared_blasts.contains(&enemy.tag)
+            && !shared
             && data.units.get(&enemy.kind).is_some_and(|k| !k.structure)
             && map.pathable(enemy.x.floor(), enemy.y.floor())
             && split_fire::lethal_prefix(data, enemy, &ready).is_none()
@@ -641,7 +656,7 @@ pub(crate) fn plan_orders(
         // the way to contact. Leave ongoing orders and shared hazards alone.
         if idle_attack_move
             && !siege
-            && !shared_blasts.contains(&enemy.tag)
+            && !shared
             && !enemy.flying
             && hazards.is_empty()
             && map.pathable(enemy.x.floor(), enemy.y.floor())
@@ -1248,6 +1263,12 @@ fn defer_hall_focus(world: &World, data: &UnitData, hall: &Unit, contacts: &[&Un
     hall.progress >= 1. && workers >= 2
 }
 
+#[derive(Default)]
+struct BlastPriority {
+    imminent: BTreeSet<u64>,
+    marine_only: BTreeSet<u64>,
+}
+
 struct VolleyTarget<'a> {
     enemy: &'a Unit,
     ready: Vec<&'a Unit>,
@@ -1263,20 +1284,28 @@ fn focus<'a>(
     data: &UnitData,
     enemies: impl Iterator<Item = &'a Unit>,
     shooters: &[(&'a Unit, &UnitType)],
-    shared_blasts: &BTreeSet<u64>,
+    blasts: &BlastPriority,
     preferred: &bonus_fire::Assignments,
     defer_melee: impl Fn(&Unit) -> bool,
-) -> Option<(&'a Unit, Vec<&'a Unit>)> {
+) -> Option<VolleyTarget<'a>> {
     let candidates: Vec<_> = enemies
         .filter_map(|enemy| {
             if !targetable(enemy) {
                 return None;
             }
+            // The extra shot is for Marines already in range. Once they have
+            // fired, other weapons use their ordinary priorities again.
+            let marine_only = blasts.marine_only.contains(&enemy.tag)
+                && shooters
+                    .iter()
+                    .any(|(unit, kind)| unit.kind == MARINE && in_reach(unit, kind, enemy));
+            let shared = marine_only || blasts.imminent.contains(&enemy.tag);
             let mut ready: Vec<_> = shooters
                 .iter()
                 .filter(|(unit, kind)| {
-                    in_reach(unit, kind, enemy)
-                        && (shared_blasts.contains(&enemy.tag)
+                    (!marine_only || unit.kind == MARINE)
+                        && in_reach(unit, kind, enemy)
+                        && (shared
                             || preferred
                                 .get(&unit.tag)
                                 .is_none_or(|targets| targets.contains(&enemy.tag)))
@@ -1311,7 +1340,6 @@ fn focus<'a>(
                 && split_fire::volley(data, enemy, &ready)
                     .is_some_and(|v| defer_shot(armed, v.minimum_only, v.lethal.is_some()));
             let hp = enemy.health + enemy.shield;
-            let shared = shared_blasts.contains(&enemy.tag);
             let remaining = if armed
                 && !shared
                 && ready.iter().all(|u| {
@@ -1347,6 +1375,12 @@ fn focus<'a>(
         .max_by(|(_, a), (_, b)| {
             a.shared
                 .cmp(&b.shared)
+                .then_with(|| {
+                    blasts
+                        .imminent
+                        .contains(&a.enemy.tag)
+                        .cmp(&blasts.imminent.contains(&b.enemy.tag))
+                })
                 .then(a.armed.cmp(&b.armed))
                 .then(b.defer.cmp(&a.defer))
                 .then_with(|| match (a.remaining, b.remaining) {
@@ -1362,8 +1396,7 @@ fn focus<'a>(
         .map(|(i, _)| i)?;
     #[cfg(feature = "target-rank")]
     let best = target_rank::choose(data, &candidates, best).unwrap_or(best);
-    let chosen = candidates.into_iter().nth(best)?;
-    Some((chosen.enemy, chosen.ready))
+    candidates.into_iter().nth(best)
 }
 
 pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
@@ -1864,11 +1897,11 @@ mod tests {
         };
         let shooters = [(&tank, &deployed), (&marine, &rifle)];
         let data = UnitData::default();
-        let (_, ready) = focus(
+        let VolleyTarget { ready, .. } = focus(
             &data,
             [&target].into_iter(),
             &shooters,
-            &BTreeSet::new(),
+            &BlastPriority::default(),
             &Default::default(),
             |_| false,
         )
@@ -3289,11 +3322,11 @@ mod raid_tests {
                 &data,
                 [hall].into_iter(),
                 &squad,
-                &BTreeSet::new(),
+                &BlastPriority::default(),
                 &Default::default(),
                 |_| line,
             )
-            .map(|(_, units)| units.into_iter().map(|u| u.tag).collect::<Vec<_>>())
+            .map(|target| target.ready.into_iter().map(|u| u.tag).collect::<Vec<_>>())
             .unwrap_or_default()
         };
         assert_eq!(fire(&hall, false), [1, 2]);
@@ -3303,7 +3336,7 @@ mod raid_tests {
                 &data,
                 [&hall].into_iter(),
                 &squad[..1],
-                &BTreeSet::new(),
+                &BlastPriority::default(),
                 &Default::default(),
                 |_| true
             )

@@ -199,6 +199,62 @@ mod tests {
     }
 
     #[test]
+    fn only_marines_take_the_early_shared_baneling_shot() {
+        let (mut world, mut data, map) = fixture();
+        let mut rifle = data.units[&74].clone();
+        rifle.ground_range = 5.;
+        rifle.weapons[0].range = 5.;
+        rifle.weapons[0].damage = 6.;
+        data.units.insert(48, rifle);
+        for tag in [1, 2] {
+            world.allies.get_mut(&tag).unwrap().kind = 48;
+        }
+        data.units.insert(
+            105,
+            UnitType {
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        world.enemies.get_mut(&4).unwrap().kind = 105;
+        data.units.insert(
+            9,
+            UnitType {
+                movement_speed: 2.5,
+                ..Default::default()
+            },
+        );
+        let bane = world.enemies.get_mut(&5).unwrap();
+        bane.kind = 9;
+        bane.x = 9.;
+        let shots = |world: &World| {
+            plan(world, &data, &map, &[1, 2, 3])
+                .into_iter()
+                .map(|p| (p.order.target, p.tags))
+                .collect::<Vec<_>>()
+        };
+        // Two rifles at maximum range. The Stalker still targets the Ling.
+        assert_eq!(shots(&world), [(5, vec![1, 2]), (4, vec![3])]);
+        world.enemies.get_mut(&5).unwrap().health = 5.;
+        assert_eq!(shots(&world), [(5, vec![1]), (4, vec![2, 3])]);
+        // The Stalker can still reach the Baneling. Neither Marine can.
+        world.enemies.get_mut(&5).unwrap().x = 9.1;
+        assert_eq!(shots(&world), [(4, vec![1, 2, 3])]);
+        // An imminent shared blast takes priority over a distant wounded one.
+        world.enemies.get_mut(&5).unwrap().x = 9.;
+        let mut imminent = world.enemies[&5].clone();
+        imminent.tag = 6;
+        imminent.health = 35.;
+        imminent.x = 6.;
+        world.enemies.insert(6, imminent);
+        assert_eq!(shots(&world), [(6, vec![1, 2, 3])]);
+        world.enemies.remove(&6);
+        world.allies.remove(&2);
+        world.allies.remove(&3);
+        assert_eq!(shots(&world), [(4, vec![1])]);
+    }
+
+    #[test]
     fn exposed_volley_only_changes_surplus_assignment_at_shared_contact() {
         let (mut world, mut data, map) = fixture();
         data.units.insert(
@@ -421,7 +477,7 @@ mod tests {
             |_| false,
         )
         .unwrap()
-        .0
+        .enemy
         .tag
     }
 

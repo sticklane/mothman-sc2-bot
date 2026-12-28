@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 from statistics import mean
@@ -10,7 +10,7 @@ from statistics import mean
 from loss_sources import UNITS, WORKERS
 from micro_imitation import ACTIONS, vocabulary
 from micro_receipts import capture_games, game_receipts, load
-from micro_transfer import read_run
+from micro_transfer import is_guard, read_run
 
 ARMS = ("baseline", "frozen", "updated")
 RACES = ("Protoss", "Terran", "Zerg")
@@ -157,6 +157,25 @@ def matched(runs):
     ) and len({run["outcome"]["replay_sha256"] for run in runs}) == len(runs)
 
 
+def defender_roster(row):
+    counts = row.get("p1_start_types")
+    if not counts:
+        units = row.get("fight_snapshots", {}).get("start", {}).get("p1", [])
+        counts = Counter(unit["type"] for unit in units)
+    if (
+        not isinstance(counts, dict)
+        or not counts
+        or any(type(count) is not int or count < 0 for count in counts.values())
+    ):
+        return "unknown"
+    guards = sorted(
+        kind
+        for kind, count in counts.items()
+        if count > 0 and is_guard({"side": "p1", "type": kind})
+    )
+    return " + ".join(guards) or "no guards"
+
+
 def summarize(arms, invalid, receipt_errors):
     present = set.union(*(set(arms[name]) | set(invalid[name]) for name in ARMS))
     missing = {
@@ -169,6 +188,7 @@ def summarize(arms, invalid, receipt_errors):
     conflicts = []
     fixture_conflicts = []
     groups = {race: [] for race in RACES}
+    rosters = defaultdict(list)
     for key in common:
         races = {arms[name][key]["row"]["race"] for name in ARMS}
         if len(races) != 1 or not races <= groups.keys():
@@ -200,6 +220,9 @@ def summarize(arms, invalid, receipt_errors):
             fixture_conflicts.append(key_text(key))
             continue
         groups[next(iter(races))].append(key)
+        labels = {defender_roster(arms[name][key]["row"]) for name in ARMS}
+        roster = labels.pop() if len(labels) == 1 else "inconsistent"
+        rosters[roster].append(key)
 
     def group(keys):
         combat = [
@@ -252,9 +275,34 @@ def summarize(arms, invalid, receipt_errors):
             },
         }
 
+    def roster_comparison(keys):
+        report = group(keys)
+        return {
+            "common_valid_scenarios": report["common_valid_scenarios"],
+            "matched_recorded_setups": report["matched_recorded_setups"],
+            "common_combat_scenarios": report["common_combat_scenarios"],
+            "army_exchange_totals": report["army_exchange_totals"],
+            "totals": {
+                name: {
+                    "economy_passes": int(data["totals"]["economy_passes"]),
+                    "worker_losses": data["totals"]["worker_losses"],
+                    "minerals_gathered": data["totals"]["minerals_gathered"],
+                    "hall_outcomes": {
+                        site: line["hall_outcomes"]
+                        for site, line in data["lines"].items()
+                    },
+                    "credited_trade": data["totals"]["credited_trade"],
+                }
+                for name, data in report["outcomes"].items()
+            },
+        }
+
     return {
         "overall": group(sorted(key for keys in groups.values() for key in keys)),
         "by_race": {race: group(keys) for race, keys in groups.items()},
+        "by_defender_roster": {
+            label: roster_comparison(keys) for label, keys in sorted(rosters.items())
+        },
         "invalid": {
             name: {key_text(key): issue for key, issue in invalid[name].items()}
             for name in ARMS
@@ -266,6 +314,7 @@ def summarize(arms, invalid, receipt_errors):
         "notes": [
             "Army exchange counts enemy-credited nonworker unit losses at estimated replacement cost. Positive favors the defender. Score averages the running advantage over ten seconds from release. Snapshots are cumulative.",
             "Outcomes use the same valid scenario and seed in all three arms. Exact recorded setup matches are counted separately.",
+            "Each scenario and seed counts once by friendly guard types present at release across both bases. Mixed groups share one result. Workers and structures are excluded from the roster.",
             "Receipt distributions use only scenarios with a verified capture in every arm. Each command with eligible recipients contributes total weight one.",
             "Direct unit targets, point attacks and directional moves use the eligibility rules in micro_receipts. The distribution excludes orders outside those rules.",
             "Credited trade subtracts friendly enemy-credited replacement cost from foe cost. The all-friendly-worker adjustment charges 50 for each additional reported worker loss.",

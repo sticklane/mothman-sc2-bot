@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+import storage_guard
+
 RACES = {"Protoss": "P", "Terran": "T", "Zerg": "Z"}
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_MAP = "AcropolisAIE.SC2Map"
@@ -90,7 +92,7 @@ def stage(arena, binary, out):
         )
         wrapper.chmod(0o755)
         matchplay = package / "matchplay"
-        shutil.copy2(binary, matchplay)
+        storage_guard.stage_asset(binary, matchplay)
         matchplay.chmod(0o755)
         if digest(matchplay) != checksum:
             raise ValueError("native matchplay changed during staging")
@@ -257,10 +259,25 @@ def validate_capture(target, case, result, *, requested_start=None):
         )
 
 
+def require_capture_space(output):
+    """Protect the arena volume without imposing its reserve on separate drives."""
+    arena = storage_guard.ARENA
+    if not arena.is_dir() or output.stat().st_dev != arena.stat().st_dev:
+        return
+    free = shutil.disk_usage(output).free
+    if free < storage_guard.PAUSE_GIB * storage_guard.GIB:
+        raise OSError(
+            f"Cannot start capture in {output}. The arena volume has "
+            f"{free / storage_guard.GIB:.2f} GiB free and requires at least "
+            f"{storage_guard.PAUSE_GIB} GiB."
+        )
+
+
 def run_case(plan):
     target, case, start, command = plan
     report = {"id": case["id"]}
     try:
+        require_capture_space(target.parent)
         target.mkdir()
         write_json(target / "case.json", {"schema_version": 3, "scenarios": [case]})
         write_json(target / "cmd.json", command)
@@ -383,7 +400,9 @@ def main(argv=None):
         help="case ID glob, repeat to select more",
     )
     launching.add_argument(
-        "--start-from", type=Path, help="earlier run matching each case's start_from_id or its own ID"
+        "--start-from",
+        type=Path,
+        help="earlier run matching each case's start_from_id or its own ID",
     )
     launching.add_argument(
         "--dry-run",
