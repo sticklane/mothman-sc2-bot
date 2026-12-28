@@ -1207,6 +1207,144 @@ class TestProCombatStage2(unittest.TestCase):
             self.assertTrue((out_ref / "golden_vectors.json").is_file())
             self.assertTrue((out_ref / "worker_v2_golden_vectors.json").is_file())
 
+    def test_v26_in_range_focus_hp_gated_blink_near_range_and_noop_share(self) -> None:
+        cfg = Stage2Config()
+        self.assertAlmostEqual(cfg.target_noop_weight_share, 0.35, places=5)
+
+        def _stalker_rec(
+            *,
+            hp_frac: float = 0.90,
+            weapon_ready: float = 1.0,
+            chosen_action: int = 3,
+            ability_idx: int = -1,
+            target_slot: int = -1,
+            e0_in_range: float = 1.0,
+            e0_hp: float = 0.90,
+            e1_in_range: float = 0.0,
+            e1_hp: float = 0.20,
+            nearest_dist: float = 5.0,
+            unit_kind: int = 74,
+        ) -> dict:
+            af = np.zeros(ACTOR_FEAT_DIM, dtype=np.float32)
+            af[4] = 1.0
+            af[37] = 1.0
+            af[38] = hp_frac
+            af[40] = weapon_ready
+            ef = np.zeros((K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32)
+            ef[0, 2] = nearest_dist / 16.0
+            ef[0, 4] = e0_in_range
+            ef[0, 13] = 1.0
+            ef[0, 14] = e0_hp
+            ef[1, 2] = (nearest_dist + 3.0) / 16.0
+            ef[1, 4] = e1_in_range
+            ef[1, 13] = 1.0
+            ef[1, 14] = e1_hp
+            return {
+                "side": 1,
+                "tick": 240,
+                "unit_tag": (1 << 32) | 8001,
+                "tag32": 8001,
+                "unit_kind": unit_kind,
+                "actor_feats": af,
+                "enemy_feats": ef,
+                "enemy_mask": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "enemy_idx": [unit_idx(74), unit_idx(74), 0, 0, 0, 0, 0, 0],
+                "chosen_action": chosen_action,
+                "ability_idx": ability_idx,
+                "emitted": True,
+                "x": 50.0,
+                "y": 50.0,
+                "nearest_enemy_dist": nearest_dist,
+                "prev_orders": [0, 0, 0],
+                "target_slot": target_slot,
+                "target_tag": None,
+                "enemy_tags": None,
+            }
+
+        # 1. DirectTarget chasing out-of-range low-HP slot 1 while slot 0 IS in range -> penalized!
+        _, _, foc_oor, _ = _dense_micro_shaping(
+            _stalker_rec(chosen_action=3, target_slot=1, e0_in_range=1.0, e1_in_range=0.0, e1_hp=0.20),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(foc_oor, -cfg.focus_out_of_range_penalty, places=5)
+
+        # In-range low-HP DirectTarget -> rewarded!
+        _, _, foc_in, _ = _dense_micro_shaping(
+            _stalker_rec(chosen_action=3, target_slot=1, e0_in_range=1.0, e1_in_range=1.0, e1_hp=0.20),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(foc_in, cfg.focus_intent_bonus, places=5)
+
+        # 2. HP-gated Blink: full-HP non-kill Blink penalized, wounded survival Blink rewarded,
+        # offensive kill Blink rewarded, and full-HP AdeptShade (ability_idx=14) STILL rewarded!
+        _, _, _, sp_full_blink = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.90, chosen_action=12, ability_idx=13),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(sp_full_blink, -cfg.wasted_healthy_blink_penalty, places=5)
+
+        _, _, _, sp_low_blink = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.35, chosen_action=12, ability_idx=13),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(sp_low_blink, cfg.spell_impact_bonus, places=5)
+
+        _, _, _, sp_kill_blink = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.90, chosen_action=12, ability_idx=13),
+            {},
+            {unit_idx(74): [(256, 54.0, 50.0)]},
+            cfg,
+        )
+        self.assertAlmostEqual(sp_kill_blink, cfg.spell_impact_bonus, places=5)
+
+        _, _, _, sp_adept_shade = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.95, chosen_action=12, ability_idx=14, unit_kind=311),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(sp_adept_shade, cfg.spell_impact_bonus, places=5)
+
+        # 3. Healthy near-out-of-range (8.5t for 6.0t Stalker, cd=0): close-in rewarded, MoveBack penalized!
+        _, w_close, _, _ = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.85, weapon_ready=1.0, chosen_action=1, e0_in_range=0.0, nearest_dist=8.5),
+            {},
+            {},
+            cfg,
+        )
+        _, w_back, _, _ = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.85, weapon_ready=1.0, chosen_action=6, e0_in_range=0.0, nearest_dist=8.5),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(w_close, cfg.near_range_close_bonus, places=5)
+        self.assertAlmostEqual(w_back, -cfg.near_range_retreat_penalty, places=5)
+
+        # 4. Healthy on-cooldown (cd>0, hp=0.85, in-range): MoveBackShort (5) rewarded vs MoveBackRetreat (6) penalized!
+        _, w_short_cd, _, _ = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.85, weapon_ready=0.0, chosen_action=5, e0_in_range=1.0, nearest_dist=5.0),
+            {},
+            {},
+            cfg,
+        )
+        _, w_long_cd, _, _ = _dense_micro_shaping(
+            _stalker_rec(hp_frac=0.85, weapon_ready=0.0, chosen_action=6, e0_in_range=1.0, nearest_dist=5.0),
+            {},
+            {},
+            cfg,
+        )
+        self.assertAlmostEqual(w_short_cd, cfg.weapon_cd_kite_bonus, places=5)
+        self.assertAlmostEqual(w_long_cd, -cfg.healthy_long_retreat_penalty, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

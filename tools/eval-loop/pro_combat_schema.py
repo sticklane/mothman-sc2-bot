@@ -422,7 +422,7 @@ DEFAULT_SPELL_THRESHOLDS: dict[str, float] = {
     "3676": 0.045,  # CloakOn
     "2588": 0.035,  # KD8Charge
     "2350": 0.022,  # LockOn
-    "3687": 0.15,  # Blink
+    "3687": 0.22,  # Blink (calibrated for HP-gated Stage-2 Stalker selectivity)
     "2544": 0.032,  # AdeptShade
     "1526": 0.11,  # ForceField
     "76": 0.055,  # GuardianShield

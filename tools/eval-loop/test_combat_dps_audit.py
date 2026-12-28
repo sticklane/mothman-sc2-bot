@@ -1,0 +1,239 @@
+"""Unit tests for tools/eval-loop/combat_dps_audit.py."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import combat_dps_audit as CDA
+
+
+def _unit(
+    tag: int,
+    unit_type: int,
+    alliance: int,
+    x: float,
+    y: float,
+    hp: float,
+    hp_max: float,
+    shield: float = 0.0,
+    shield_max: float = 0.0,
+    cd: float = 0.0,
+    order_ab: int = 0,
+    order_tgt: int = 0,
+    radius: float = 0.5,
+    flying: bool = False,
+) -> NS:
+    orders = [NS(ability_id=order_ab, target_unit_tag=order_tgt)] if order_ab else []
+    return NS(
+        tag=tag,
+        unit_type=unit_type,
+        alliance=alliance,
+        display_type=1,
+        is_hallucination=False,
+        is_flying=flying,
+        pos=NS(x=x, y=y),
+        health=hp,
+        health_max=hp_max,
+        shield=shield,
+        shield_max=shield_max,
+        weapon_cooldown=cd,
+        radius=radius,
+        orders=orders,
+    )
+
+
+def _obs(units: list[NS]) -> NS:
+    return NS(raw_data=NS(units=units))
+
+
+UID_NAMES = {
+    73: "Zealot",
+    74: "Stalker",
+    48: "Marine",
+    733: "DisruptorPhased",
+}
+WEAPON_TABLE = {
+    73: [(1, 0.1, 1.2, 8.0)],
+    74: [(3, 6.0, 1.87, 13.0)],
+    48: [(3, 5.0, 0.86, 6.0)],
+    733: [],
+}
+
+
+class TestCombatDpsAudit(unittest.TestCase):
+    def test_weapon_ready_move_waste_stride_and_stuck_lag(self) -> None:
+        # Stalker (range 6.0, r=0.5) vs enemy Stalker at x=55.5 (edge dist = 4.5 <= 6.0).
+        # Tick 100: cd=20.0 (reloading), bot sends Move 7.5t back to x=42.5.
+        # Ticks 104, 108, 112: cd=0.0 (weapon ready!), still executing Move(16) -> 3 ticks = 12L stuck lag.
+        # Tick 116: switches to Attack(23), fires (cd rises 0 -> 30).
+        enemy = _unit(200, 74, 4, 55.5, 50.0, 80.0, 80.0, 80.0, 80.0)
+        frames = [
+            (100, _obs([_unit(100, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0, cd=20.0, order_ab=16), enemy])),
+            (104, _obs([_unit(100, 74, 1, 49.5, 50.0, 80.0, 80.0, 80.0, 80.0, cd=0.0, order_ab=16), enemy])),
+            (108, _obs([_unit(100, 74, 1, 49.0, 50.0, 80.0, 80.0, 80.0, 80.0, cd=0.0, order_ab=16), enemy])),
+            (112, _obs([_unit(100, 74, 1, 48.6, 50.0, 80.0, 80.0, 80.0, 80.0, cd=0.0, order_ab=16), enemy])),
+            (116, _obs([_unit(100, 74, 1, 48.6, 50.0, 80.0, 80.0, 80.0, 80.0, cd=30.0, order_ab=23, order_tgt=200), enemy])),
+        ]
+        sent = {
+            "100": [{"ability": 16, "units": [100], "x": 42.5, "y": 50.0, "result": 1, "queued": False}],
+            "116": [{"ability": 23, "units": [100], "target": 200, "result": 1, "queued": False}],
+        }
+        res = CDA.analyze_p1_frames(frames, sent, UID_NAMES, WEAPON_TABLE, step_loops=4)
+        st = CDA.summarize_unit_bucket(
+            CDA.Counter(res["unit_stats"]["Stalker"]),
+            res["unit_streaks"]["Stalker"],
+            res["unit_reload_mv_dists"]["Stalker"],
+        )
+        self.assertEqual(st["in_range_ticks"], 5)
+        self.assertEqual(st["ready_in_range_ticks"], 3)
+        self.assertAlmostEqual(st["in_range_cd_uptime_pct"], 40.0, places=1)
+        self.assertAlmostEqual(st["ready_move_order_pct"], 100.0, places=1)
+        self.assertAlmostEqual(st["ready_move_from_reload_pct"], 100.0, places=1)
+        self.assertAlmostEqual(st["reload_move_stride_med_t"], 7.5, places=2)
+        self.assertEqual(st["stuck_moving_lag_med_loops"], 12)
+        self.assertEqual(st["shots_fired"], 1)
+
+    def test_focus_fire_and_damaged_enemy_persistence(self) -> None:
+        # Two enemies in range: e1 (30/160 = 18.8% low HP), e2 (160/160 = 100% HP).
+        # Tick 100: all 3 Stalkers focus e1 -> focus_conc=1.0, targeting_weakest=3/3.
+        # Tick 104: 2 Stalkers hit e1, 1 hits e2 -> focus_conc=2/3, distinct=2.
+        e1 = _unit(201, 74, 4, 55.0, 50.0, 30.0, 80.0, 0.0, 80.0)
+        e2 = _unit(202, 74, 4, 55.0, 51.0, 80.0, 80.0, 80.0, 80.0)
+        frames = [
+            (100, _obs([
+                _unit(101, 74, 1, 50.0, 49.0, 80.0, 80.0, 80.0, 80.0, cd=10.0, order_ab=23, order_tgt=201),
+                _unit(102, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0, cd=10.0, order_ab=23, order_tgt=201),
+                _unit(103, 74, 1, 50.0, 51.0, 80.0, 80.0, 80.0, 80.0, cd=10.0, order_ab=23, order_tgt=201),
+                e1, e2,
+            ])),
+            (104, _obs([
+                _unit(101, 74, 1, 50.0, 49.0, 80.0, 80.0, 80.0, 80.0, cd=6.0, order_ab=23, order_tgt=201),
+                _unit(102, 74, 1, 50.0, 50.0, 80.0, 80.0, 80.0, 80.0, cd=6.0, order_ab=23, order_tgt=201),
+                _unit(103, 74, 1, 50.0, 51.0, 80.0, 80.0, 80.0, 80.0, cd=6.0, order_ab=23, order_tgt=202),
+                e1, e2,
+            ])),
+        ]
+        res = CDA.analyze_p1_frames(frames, {}, UID_NAMES, WEAPON_TABLE)
+        self.assertEqual(res["focus_ticks"], 2)
+        self.assertAlmostEqual(res["focus_conc_sum"] / res["focus_ticks"], (1.0 + 2.0 / 3.0) / 2.0, places=3)
+        self.assertEqual(res["damaged_enemy_ticks"], 2)
+        st = CDA.summarize_unit_bucket(CDA.Counter(res["unit_stats"]["Stalker"]), [], [])
+        self.assertAlmostEqual(st["targeting_weakest_pct"], 83.3, places=1)
+
+    def test_blink_rescue_healthy_7s_cd_and_forward_melee(self) -> None:
+        # Enemy Zealot at (56, 50).
+        # Tag 101 (30% HP): rescue Blink back to (44, 50), survives through tick 260.
+        # Tag 102 (90% HP): forward Blink onto Zealot at (54.5, 50) (melee_after=1.5t), dies before tick 200 (< 157L CD).
+        # Tag 103 (90% HP): healthy Blink out of range from (50.5, 50) to (46.0, 50) (d 5.5 -> 10.0), survives.
+        zealot = _unit(300, 73, 4, 56.0, 50.0, 100.0, 100.0, 50.0, 50.0)
+        u101 = _unit(101, 74, 1, 50.0, 50.0, 48.0, 80.0, 0.0, 80.0, cd=10.0)
+        u102 = _unit(102, 74, 1, 49.0, 50.0, 80.0, 80.0, 64.0, 80.0, cd=0.0)
+        u103 = _unit(103, 74, 1, 50.5, 50.0, 80.0, 80.0, 64.0, 80.0, cd=10.0)
+        frames = [
+            (100, _obs([u101, u102, u103, zealot])),
+            (144, _obs([u101, u102, u103, zealot])),
+            (188, _obs([u101, u103, zealot])),  # 102 died at +88 < +157
+            (260, _obs([u101, u103, zealot])),
+        ]
+        sent = {
+            "100": [
+                {"ability": 3687, "units": [101], "x": 44.0, "y": 50.0, "result": 1, "queued": False},
+                {"ability": 3687, "units": [102], "x": 54.5, "y": 50.0, "result": 1, "queued": False},
+                {"ability": 3687, "units": [103], "x": 46.0, "y": 50.0, "result": 1, "queued": False},
+            ]
+        }
+        res = CDA.analyze_p1_frames(frames, sent, UID_NAMES, WEAPON_TABLE)
+        bl = CDA.summarize_blink_events(res["blink_events"])
+        self.assertEqual(bl["total"], 3)
+        self.assertEqual(bl["rescue_lt45"], 1)
+        self.assertAlmostEqual(bl["rescue_surv44_pct"], 100.0, places=1)
+        self.assertEqual(bl["healthy_ge75"], 2)
+        self.assertEqual(bl["healthy_out_of_range"], 1)
+        self.assertEqual(bl["healthy_died_on_7s_cd"], 1)
+        self.assertEqual(bl["forward_into_melee_lt4t"], 1)
+        self.assertAlmostEqual(bl["weapon_ready_blink_pct"], 33.3, places=1)
+
+    def test_disruptor_phased_orb_steer_and_hit_rate(self) -> None:
+        # Orb 701 steered twice onto 2 enemy Marines at (55, 50) -> kills both on detonation tick 112.
+        # Orb 702 unsteered, detonates at (50, 50) 5.0t away from Marines -> miss.
+        m1 = _unit(401, 48, 4, 55.0, 50.0, 45.0, 45.0)
+        m2 = _unit(402, 48, 4, 55.5, 50.5, 45.0, 45.0)
+        m3 = _unit(403, 48, 4, 60.0, 50.0, 45.0, 45.0)
+        frames = [
+            (100, _obs([_unit(701, 733, 1, 51.0, 50.0, 100.0, 100.0), _unit(702, 733, 1, 50.0, 50.0, 100.0, 100.0), m1, m2, m3])),
+            (104, _obs([_unit(701, 733, 1, 53.0, 50.0, 100.0, 100.0), _unit(702, 733, 1, 50.0, 50.0, 100.0, 100.0), m1, m2, m3])),
+            (108, _obs([_unit(701, 733, 1, 55.0, 50.2, 100.0, 100.0), _unit(702, 733, 1, 50.0, 50.0, 100.0, 100.0), m1, m2, m3])),
+            (112, _obs([m3])),  # Both orbs detonated; m1 & m2 died within 2.2t of orb 701
+        ]
+        sent = {
+            "100": [{"ability": 16, "units": [701], "x": 55.0, "y": 50.0, "result": 1, "queued": False}],
+            "104": [{"ability": 16, "units": [701], "x": 55.2, "y": 50.2, "result": 1, "queued": False}],
+        }
+        res = CDA.analyze_p1_frames(frames, sent, UID_NAMES, WEAPON_TABLE)
+        ob = CDA.summarize_orb_results(res["orb_results"])
+        self.assertEqual(ob["orbs_spawned"], 2)
+        self.assertEqual(ob["orbs_steered"], 1)
+        self.assertAlmostEqual(ob["steer_rate_pct"], 50.0, places=1)
+        self.assertEqual(ob["total_steer_cmds"], 2)
+        self.assertEqual(ob["orbs_detonated"], 2)
+        self.assertEqual(ob["orbs_hit"], 1)
+        self.assertAlmostEqual(ob["hit_rate_pct"], 50.0, places=1)
+        self.assertEqual(ob["enemy_units_hit"], 2)
+        self.assertEqual(ob["friendly_units_hit"], 0)
+
+    def test_swapped_trade_and_markdown_render(self) -> None:
+        a = {
+            "s1": {
+                "id": "s1",
+                "race": "Protoss",
+                "enemy_race": "Terran",
+                "matchup": "PvT",
+                "terrain": "open",
+                "scoring_mode": "combat",
+                "multifront": False,
+                "winner": "Mothman-P1",
+                "p1_net": 500.0,
+            }
+        }
+        b = {
+            "s1": {
+                "id": "s1",
+                "race": "Protoss",
+                "enemy_race": "Terran",
+                "matchup": "PvT",
+                "terrain": "open",
+                "scoring_mode": "combat",
+                "multifront": False,
+                "winner": "Mothman-P1",
+                "p1_net": 200.0,  # baseline won by 200 as P1 -> candidate net as P2 is -200
+            }
+        }
+        sw = CDA.summarize_swapped_trade(a, b)
+        self.assertEqual(sw["games"], 2)
+        self.assertEqual(sw["wins"], 1)
+        self.assertEqual(sw["losses"], 1)
+        self.assertAlmostEqual(sw["combined_net"], 300.0, places=1)
+        self.assertAlmostEqual(sw["by_controlled_race"]["Protoss"]["net"], 500.0, places=1)
+        self.assertAlmostEqual(sw["by_controlled_race"]["Terran"]["net"], -200.0, places=1)
+
+        empty_arm = CDA.summarize_arm({}, UID_NAMES)
+        md = CDA.render_markdown({
+            "primary_label": "v2.6",
+            "baseline_label": "default",
+            "swapped_trade": sw,
+            "arms": {"v2.6": empty_arm, "default": empty_arm},
+        })
+        self.assertIn("Swapped-Side Trade", md)
+        self.assertIn("Blink & DisruptorPhased Orb Summary", md)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
+
+if __name__ == "__main__":
+    unittest.main()

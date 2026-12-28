@@ -59,12 +59,14 @@ pub const BUILD_CREEP_TUMOR_ABILITY: u32 = 3691;
 const STOP_ABILITY: u32 = 4;
 const HOLD_ABILITY: u32 = 18;
 const HOLD_HOLD_ABILITY: u32 = 3793;
+const DISRUPTOR_NOVA_KIND: u32 = 733;
 const ADEPT_SHADE_KIND: u32 = 801;
 const SHADE_ABILITY: u32 = 2544;
 const BLINK_ABILITY: u32 = 3687;
 const BLINK_COOLDOWN_LOOPS: u32 = 160;
-const BLINK_RESCUE_STRIDE: f64 = 3.5;
 const BLINK_POST_REENGAGE_LOOPS: u32 = 20;
+const BLINK_RESCUE_STRIDE: f64 = 3.5;
+const VOLLEY_COOLDOWN_LOOPS: u32 = 12;
 const STIM_MARAUDER_ABILITY: u32 = 253;
 const STIM_MARINE_ABILITY: u32 = 380;
 const REPAIR_ABILITY: u32 = 316;
@@ -868,7 +870,26 @@ fn throttle_front_proposals(
             .then_with(|| a.tags.first().cmp(&b.tags.first()))
             .then_with(|| a.order.ability.cmp(&b.order.ability))
     });
-    routine.truncate(max_routine);
+    // Preserve ReadyShot > Routine strict ordering, while preventing multiple small ReadyShot
+    // proposals from starving a large (>= 3 unit) squad Routine order when max_routine >= 2.
+    if max_routine >= 2 && routine.len() > max_routine {
+        let kept_all_ready = routine[..max_routine]
+            .iter()
+            .all(|p| p.intent == Intent::ReadyShot);
+        if kept_all_ready
+            && let Some(squad_idx) = routine[max_routine..]
+                .iter()
+                .position(|p| p.intent != Intent::ReadyShot && p.tags.len() >= 3)
+        {
+            let squad = routine.remove(max_routine + squad_idx);
+            routine.truncate(max_routine - 1);
+            routine.push(squad);
+        } else {
+            routine.truncate(max_routine);
+        }
+    } else {
+        routine.truncate(max_routine);
+    }
     high.extend(routine);
     high
 }
@@ -2469,7 +2490,7 @@ impl ProPolicyState {
             }
         }
 
-        for tag in sorted_tags {
+        for &tag in &sorted_tags {
             if !seen.insert(tag) {
                 continue;
             }
@@ -2497,6 +2518,14 @@ impl ProPolicyState {
             // If a ground unit is already walking cleanly out of all AoE hazards, let that
             // escape complete instead of re-issuing MOVE or cancelling back into the hazard.
             if in_hazard && already_exiting_hazard(unit, hazards) {
+                continue;
+            }
+
+            // Steer spawned Disruptor Purification Nova orbs (733) into densest enemy ground cluster.
+            if unit.kind == DISRUPTOR_NOVA_KIND {
+                if let Some(dec) = steer_disruptor_nova(world, data, map, unit, &visible_enemies) {
+                    decisions.push(dec);
+                }
                 continue;
             }
 
@@ -2740,6 +2769,19 @@ impl ProPolicyState {
                 .is_some_and(|o| matches!(o.ability, MOVE | 3794));
             let ready_to_shoot_soon =
                 !zero_weapon && unit.cooldown <= 0.5 && nearest_dist <= max_reach + 2.5;
+            let min_return_dt = if nearest_dist <= max_reach + 1.5 {
+                8
+            } else {
+                12
+            };
+            let weapon_ready_return = !immobile
+                && !zero_weapon
+                && currently_moving
+                && unit.cooldown <= 0.5
+                && nearest_dist <= 12.0
+                && hp_frac >= 0.40
+                && ticks_since_routine >= min_return_dt;
+            let attack_bypass = current_target_dead || weapon_ready_return;
             let raw_chosen = if let Some(spell_slot) = triggered_spell {
                 spell_slot
             } else {
@@ -2751,11 +2793,6 @@ impl ProPolicyState {
                     && !zero_weapon
                     && unit.cooldown <= SIEGED_RETARGET_MAX_COOLDOWN
                     && (unit.orders.is_empty() || is_routine_phase_tick(world.tick, cadence));
-                let weapon_ready_return = !immobile
-                    && currently_moving
-                    && ready_to_shoot_soon
-                    && hp_frac >= 0.40
-                    && ticks_since_routine >= 12;
                 let nonspell_probs = softmax_nonspell_11(&action_logits);
                 let p_act = 1.0 - nonspell_probs[0];
                 let routine_should_act = phase_refresh
@@ -2801,12 +2838,13 @@ impl ProPolicyState {
             };
 
             // Unified live-state tactical execution layer (shared identically by ProImitation & ProHybrid):
-            // (1) exposed critical Stalker defensive Blink rescue (short 3.5t back-row stride,
-            //     never blinking into friendly miners, 160-loop CD),
-            // (2) home/mineral-line defense commitment + post-Blink re-engagement,
-            // (3) suicide forward-Blink suppression,
-            // (4) weapon-ready shot protection & healthy short-range commitment,
-            // (5) wounded enemy focus-finish inside weapon reach (cadence gated).
+            // (1) exposed critical Stalker cover-retaining defensive Blink rescue (preferring
+            //     !exposed && in_reach back-row tiles when covered by a healthier ally, 160-loop CD),
+            // (2) suicidal forward melee-dive Blink suppression,
+            // (3) post-Blink re-engagement & home/mineral-line defense commitment,
+            // (4) weapon-ready shot protection, healthy near-range commitment, range-asymmetry
+            //     anti-kite guard, and lone-flyer off-screen cap,
+            // (5) wounded enemy focus-finish + front-level split_fire volley coordination.
             let mut chosen = raw_chosen;
             let mut maybe_decision: Option<UnitDecision> = None;
             let mut hybrid_ability_idx: i8 = -1;
@@ -2824,10 +2862,11 @@ impl ProPolicyState {
                 let defending_mineral_line = home_workers_nearby >= 3;
                 let defending_workers = defending_mineral_line || worker_raider.is_some();
 
-                // (1) Exposed critical Stalker defensive Blink rescue:
+                // (1) Exposed critical Stalker cover-retaining defensive Blink rescue:
                 // require enemy in reach (<= 6.5t) or AoE hazard, critical HP (<= 0.35) or heavy
-                // active damage (>= 15), do not cancel ready shots unless critical/in-hazard,
-                // never blink into friendly mineral line, and enforce 160-loop per-unit CD.
+                // active damage (>= 15), do not cancel ready shots if unit survives the volley,
+                // prefer !exposed && in_reach back-row tiles, never blink into friendly miners,
+                // and enforce 160-loop per-unit CD.
                 let blink_ready_cd = track
                     .and_then(|t| t.last_blink_tick)
                     .is_none_or(|lt| world.tick.saturating_sub(lt) >= BLINK_COOLDOWN_LOOPS);
@@ -2839,6 +2878,25 @@ impl ProPolicyState {
                                 .is_some_and(|ek| !ek.structure && in_reach(e, ek, unit))
                         }));
                 let recent_dmg = track.map_or(0.0, |t| t.recent_damage);
+                // If enemy weapon data is available, check whether the visible enemies in range
+                // deal lethal damage in a single volley so a Stalker with a ready weapon Blinks
+                // immediately instead of dying mid-attack animation; otherwise let it fire first.
+                let incoming_volley_dmg: f64 = local_enemies
+                    .iter()
+                    .filter_map(|e| {
+                        let ek = data.units.get(&e.kind)?;
+                        if ek.structure || !in_reach(e, ek, unit) {
+                            return None;
+                        }
+                        let w = ek.weapons.iter().find(|w| matches!(w.target_type, 1 | 3))?;
+                        let (hit, _) = crate::engagement::damage_per_hit(w, kind)?;
+                        Some(f64::from(hit) * f64::from(w.attacks))
+                    })
+                    .sum();
+                let lethal_incoming_volley = incoming_volley_dmg > 0.0
+                    && incoming_volley_dmg >= f64::from(unit.health + unit.shield);
+                let may_cancel_shot =
+                    unit.cooldown > 4.0 || lethal_incoming_volley || hp_frac <= 0.30 || in_hazard;
                 if unit.kind == 74
                     && world.upgrades.contains(&87)
                     && blink_ready_cd
@@ -2846,42 +2904,40 @@ impl ProPolicyState {
                     && unit.shield <= 15.0
                     && unit.health < unit.health_max
                     && (recent_dmg >= 15.0 || hp_frac <= 0.35)
-                    && (unit.cooldown > 4.0 || hp_frac <= 0.30 || in_hazard)
+                    && may_cancel_shot
                     && let Some(blink_meta) =
                         best_point.filter(|a| a.base75689_api_id == BLINK_ABILITY)
-                {
-                    let away = direction(xy(nearest_enemy), xy(unit));
-                    if let Some((bx, by)) = resolve_move_destination(
+                    && let Some((bx, by)) = choose_defensive_blink_point(
                         world,
                         data,
                         map,
                         unit,
-                        away,
-                        BLINK_RESCUE_STRIDE,
+                        kind,
+                        &local_enemies,
+                        &local_allies,
                         hazards,
-                    ) && !point_in_hazards((bx, by), unit.radius, hazards)
-                        && !(defending_mineral_line
-                            && local_allies
-                                .iter()
-                                .any(|a| worker(a) && distance_sq((bx, by), xy(a)) <= 36.0))
-                    {
-                        chosen = 12;
-                        hybrid_ability_idx = blink_meta.index as i8;
-                        maybe_decision = Some(UnitDecision {
-                            tag,
-                            kind: unit.kind,
-                            ability: blink_meta.base75689_api_id,
-                            target: Target::Point {
-                                x: bx as f32,
-                                y: by as f32,
-                            },
-                            intent: Intent::Escape,
-                            move_dir: None,
-                        });
-                    }
+                        defending_mineral_line,
+                        hp_frac,
+                        in_hazard,
+                    )
+                {
+                    chosen = 12;
+                    hybrid_ability_idx = blink_meta.index as i8;
+                    maybe_decision = Some(UnitDecision {
+                        tag,
+                        kind: unit.kind,
+                        ability: blink_meta.base75689_api_id,
+                        target: Target::Point {
+                            x: bx as f32,
+                            y: by as f32,
+                        },
+                        intent: Intent::Escape,
+                        move_dir: None,
+                    });
                 }
 
-                // (2) Prevent ProHybrid suicide forward Blink into melee or larger enemy armies.
+                // (2) Prevent suicidal forward Blink into melee/short-range threats (<= 3.5t range,
+                //     incl. Archons & Zealots) or without clear local army advantage.
                 if maybe_decision.is_none()
                     && chosen == 12
                     && best_point.is_some_and(|a| a.base75689_api_id == BLINK_ABILITY)
@@ -2899,15 +2955,28 @@ impl ProPolicyState {
                     let dest = step(start, angle, len);
                     let dist_after = distance_sq(dest, xy(nearest_enemy)).sqrt() as f32;
                     let is_forward = dist_after + 1.0 < nearest_dist;
-                    let lands_near_melee = local_enemies.iter().any(|e| {
-                        distance_sq(dest, xy(e)) <= 25.0
-                            && data.units.get(&e.kind).is_some_and(|ek| {
-                                !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
-                            })
-                    });
                     let enemy_combat = local_enemies.iter().filter(|e| !worker(e)).count();
                     let ally_combat = 1 + local_allies.iter().filter(|a| !worker(a)).count();
-                    if is_forward && (lands_near_melee || enemy_combat >= ally_combat) {
+                    let lands_near_short = local_enemies.iter().any(|e| {
+                        let d2 = distance_sq(dest, xy(e));
+                        data.units.get(&e.kind).is_some_and(|ek| {
+                            !ek.structure
+                                && ((ek.ground_range > 0.0 && ek.ground_range <= 4.0 && d2 <= 16.0)
+                                    || ((ek.ground_range > 0.0 || ek.air_range > 0.0)
+                                        && d2 <= 12.25
+                                        && !(enemy_combat <= 2 && ally_combat >= enemy_combat + 2)))
+                        })
+                    });
+                    let has_finish_target = local_enemies.iter().any(|e| {
+                        distance_sq(dest, xy(e)) <= 36.0 && {
+                            let emax = (e.health_max + e.shield_max).max(1.0);
+                            (e.health + e.shield) / emax <= 0.35
+                        }
+                    });
+                    let safe_offensive = !lands_near_short
+                        && ally_combat >= enemy_combat + 2
+                        && (has_finish_target || enemy_combat <= 2);
+                    if is_forward && !safe_offensive {
                         chosen = 1;
                     }
                 }
@@ -2916,7 +2985,6 @@ impl ProPolicyState {
                     let any_in_reach = local_enemies
                         .iter()
                         .any(|e| targetable(e) && in_reach(unit, kind, e));
-                    let max_reach = kind.ground_range.max(kind.air_range);
                     let just_blinked = unit.kind == 74
                         && unit.orders.is_empty()
                         && track.and_then(|t| t.last_blink_tick).is_some_and(|lt| {
@@ -2947,8 +3015,29 @@ impl ProPolicyState {
                     {
                         chosen = 1;
                     }
-                    // (4b) Healthy short-range & melee commitment: close into weapon range rather
-                    // than running out of range at full HP before ever firing.
+                    // (4b) Healthy near-range & melee commitment: close into weapon range rather
+                    // than running out of range at high HP before ever firing (fixes tick-0 retreats
+                    // and ready-in-range Immortal/Ravager/Stalker back-pedaling).
+                    if unit.cooldown <= 0.5
+                        && hp_frac >= 0.55
+                        && max_reach > 0.0
+                        && nearest_dist <= max_reach + 3.0
+                        && matches!(chosen, 5 | 6)
+                    {
+                        chosen = 1;
+                    }
+                    // (4b-i) Late-reload micro-kite guard: do not start a brand-new backward kite
+                    // when weapon fires in < 9 loops (prevents immediate back->attack thrash and
+                    // wasted turn-rate right before the next shot).
+                    if hp_frac >= 0.35
+                        && unit.cooldown > 0.5
+                        && unit.cooldown < 9.0
+                        && max_reach > 0.0
+                        && nearest_dist <= max_reach + 1.0
+                        && matches!(chosen, 5 | 6)
+                    {
+                        chosen = if currently_attacking { 0 } else { 1 };
+                    }
                     if unit.cooldown <= 0.5
                         && hp_frac >= 0.65
                         && max_reach > 0.0
@@ -2967,6 +3056,24 @@ impl ProPolicyState {
                     {
                         chosen = 1;
                     }
+                    // (4b-ii) General range-asymmetry anti-kite guard: a ground unit outranged by
+                    // nearby threats (e.g., Zealot/Archon/Adept/Zergling/Roach vs longer-range foes)
+                    // cannot kite backward safely; close and fight unless critically escaping.
+                    if !unit.flying && max_reach > 0.0 && hp_frac >= 0.25 {
+                        let scan_r2 = f64::from(max_reach + 6.0).powi(2);
+                        let nearest_threat_reach = local_enemies
+                            .iter()
+                            .filter(|e| distance_sq(xy(unit), xy(e)) <= scan_r2)
+                            .filter_map(|e| {
+                                data.units.get(&e.kind).map(|ek| weapon_range(ek, unit))
+                            })
+                            .fold(0.0_f32, f32::max);
+                        if max_reach + 0.5 < nearest_threat_reach
+                            && (chosen == 5 || (chosen == 6 && hp_frac >= 0.35))
+                        {
+                            chosen = 1;
+                        }
+                    }
                     // (4c) Prevent endless off-screen flyer retreat/chase stalemates:
                     // an armed flyer already >= 10.5t from combat re-engages if healthy;
                     // a flyer with no shootable enemy parks instead of dragging armies off-map.
@@ -2980,9 +3087,9 @@ impl ProPolicyState {
                             chosen = 0;
                         }
                     }
-                    // (5) Wounded focus-finish: when firing a ready shot with a <=45% HP enemy in
-                    // reach (or a raider threatening nearby workers), focus-fire the lowest-HP
-                    // reachable target while respecting routine cadence.
+                    // (5) Wounded focus-finish: when firing a ready shot with a critically wounded
+                    // (<=30% HP) enemy in reach (or a raider threatening nearby workers), focus-fire
+                    // the lowest-HP reachable target while respecting routine cadence.
                     if unit.cooldown <= 0.5
                         && matches!(chosen, 1 | 2)
                         && (worker_raider.is_some() || ticks_since_routine >= 20)
@@ -2995,7 +3102,7 @@ impl ProPolicyState {
                                     .filter(|e| {
                                         targetable(e) && in_reach(unit, kind, e) && {
                                             let emax = (e.health_max + e.shield_max).max(1.0);
-                                            (e.health + e.shield) / emax <= 0.45
+                                            (e.health + e.shield) / emax <= 0.30
                                         }
                                     })
                                     .min_by(|a, b| {
@@ -3050,7 +3157,7 @@ impl ProPolicyState {
                     best_unit,
                     track,
                     distant_route,
-                    current_target_dead,
+                    attack_bypass,
                     cadence,
                 );
             }
@@ -3187,12 +3294,25 @@ impl ProPolicyState {
             }
         }
 
+        let front_unit_count = sorted_tags.len();
+        coordinate_focus_volleys(
+            world,
+            data,
+            &sorted_tags,
+            &visible_enemies,
+            hazards,
+            &self.tracks,
+            &mut decisions,
+        );
+
         self.flush_logger();
         let cadence = Cadence::for_temperature(self.config.temperature);
-        throttle_front_proposals(
-            batch_proposals(world, map, decisions),
-            cadence.max_routine_per_front,
-        )
+        let front_max_routine = if front_unit_count >= 8 {
+            cadence.max_routine_per_front.max(3)
+        } else {
+            cadence.max_routine_per_front
+        };
+        throttle_front_proposals(batch_proposals(world, map, decisions), front_max_routine)
     }
 }
 
@@ -3413,14 +3533,19 @@ fn is_repairable_terran_unit(u: &Unit, data: &UnitData) -> bool {
 }
 
 fn find_repair_target<'a>(world: &'a World, data: &UnitData, scv: &Unit) -> Option<&'a Unit> {
+    if world.minerals == 0 {
+        return None;
+    }
     let sp = xy(scv);
     world
         .allies
         .values()
         .filter(|u| {
+            let needs_vespene = data.units.get(&u.kind).is_some_and(|k| k.vespene_cost > 0);
             u.tag != scv.tag
                 && !world.dead_units.contains(&u.tag)
                 && is_repairable_terran_unit(u, data)
+                && (!needs_vespene || world.vespene > 0)
                 && distance_sq(sp, xy(u)) <= 100.0
         })
         .min_by(|a, b| {
@@ -4629,6 +4754,415 @@ fn routine_cooldown_blocks(
     }
 }
 
+fn steer_disruptor_nova(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    nova: &Unit,
+    visible_enemies: &[&Unit],
+) -> Option<UnitDecision> {
+    let start = xy(nova);
+    let r18_sq = 324.0_f64;
+    let ground_enemies: Vec<&Unit> = visible_enemies
+        .iter()
+        .copied()
+        .filter(|e| {
+            !e.flying
+                && !e.lifted()
+                && !is_passive_non_threat(e)
+                && data.units.get(&e.kind).is_some_and(|k| !k.structure)
+                && distance_sq(start, xy(e)) <= r18_sq
+        })
+        .collect();
+    if ground_enemies.is_empty() {
+        return None;
+    }
+    let ground_allies: Vec<&Unit> = world
+        .allies
+        .values()
+        .filter(|a| {
+            a.tag != nova.tag
+                && a.health > 0.0
+                && !a.flying
+                && !a.lifted()
+                && !a.hallucination
+                && !world.dead_units.contains(&a.tag)
+                && data.units.get(&a.kind).is_some_and(|k| !k.structure)
+                && distance_sq(start, xy(a)) <= r18_sq
+        })
+        .collect();
+
+    let mut candidates: Vec<Point> = Vec::with_capacity(ground_enemies.len() * 2);
+    for &e in &ground_enemies {
+        candidates.push(xy(e));
+    }
+    for i in 0..ground_enemies.len() {
+        let pi = xy(ground_enemies[i]);
+        for &ej in &ground_enemies[(i + 1)..] {
+            let pj = xy(ej);
+            if distance_sq(pi, pj) <= 9.0 {
+                candidates.push(((pi.0 + pj.0) * 0.5, (pi.1 + pj.1) * 0.5));
+            }
+        }
+    }
+
+    let blast_r = 1.5_f64;
+    let ff_r = 1.8_f64;
+    let mut best: Option<(Point, f64)> = None;
+    for pt in candidates {
+        let mut enemy_val = 0.0_f64;
+        for &e in &ground_enemies {
+            if distance_sq(pt, xy(e)) <= (blast_r + f64::from(e.radius)).powi(2) {
+                let v = f64::from((e.health_max + e.shield_max).max(40.0));
+                enemy_val += v;
+            }
+        }
+        if enemy_val <= 0.0 {
+            continue;
+        }
+        let mut ally_penalty = 0.0_f64;
+        for &a in &ground_allies {
+            if distance_sq(pt, xy(a)) <= (ff_r + f64::from(a.radius)).powi(2) {
+                let v = f64::from((a.health_max + a.shield_max).max(40.0));
+                ally_penalty += 2.5 * v;
+            }
+        }
+        let dist = distance_sq(start, pt).sqrt();
+        let score = (enemy_val - ally_penalty) / (1.0 + 0.15 * dist);
+        if score > 0.0 && best.is_none_or(|(_, bs)| score > bs) {
+            best = Some((pt, score));
+        }
+    }
+    let (dest, _) = best?;
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    let tx = dest.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+    let ty = dest.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+    let target = Target::Point {
+        x: tx as f32,
+        y: ty as f32,
+    };
+    if has_equivalent_active_order(nova, MOVE, target) {
+        return None;
+    }
+    Some(UnitDecision {
+        tag: nova.tag,
+        kind: nova.kind,
+        ability: MOVE,
+        target,
+        intent: Intent::Escape,
+        move_dir: unit_direction_vec(start, (tx, ty)),
+    })
+}
+
+/// Front-level coordinated non-overkilling focus-fire volley planner reusing `split_fire`.
+/// Operates strictly over ready mobile shooters on the front that are already attacking
+/// (or chose Attack this tick), assigning exact `lethal_prefix` shooter subsets to killable
+/// or critically weakened armed enemies so multiple units focus cleanly without overkill.
+fn coordinate_focus_volleys(
+    world: &World,
+    data: &UnitData,
+    sorted_tags: &[u64],
+    visible_enemies: &[&Unit],
+    hazards: &[Hazard],
+    tracks: &HashMap<u64, UnitTrack>,
+    decisions: &mut Vec<UnitDecision>,
+) {
+    let mut dec_idx_by_tag: HashMap<u64, usize> = HashMap::new();
+    let mut blocked_tags: BTreeSet<u64> = BTreeSet::new();
+    for (idx, d) in decisions.iter().enumerate() {
+        dec_idx_by_tag.insert(d.tag, idx);
+        if d.ability != ATTACK || d.intent == Intent::Escape {
+            blocked_tags.insert(d.tag);
+        }
+    }
+
+    let mut ready_pool: Vec<&Unit> = Vec::new();
+    for &tag in sorted_tags {
+        if blocked_tags.contains(&tag) {
+            continue;
+        }
+        let Some(u) = world.allies.get(&tag) else {
+            continue;
+        };
+        let Some(k) = data.units.get(&u.kind) else {
+            continue;
+        };
+        if u.health <= 0.0
+            || u.hallucination
+            || u.lifted()
+            || k.structure
+            || u.cooldown > 0.5
+            || is_immobile_deployed(u, k)
+            || is_zero_weapon_caster(u, k)
+        {
+            continue;
+        }
+        let emitting_attack = dec_idx_by_tag.contains_key(&tag);
+        let currently_attacking = u
+            .orders
+            .first()
+            .is_some_and(|o| matches!(o.ability, ATTACK | 3674));
+        if emitting_attack || currently_attacking {
+            ready_pool.push(u);
+        }
+    }
+    if ready_pool.is_empty() {
+        return;
+    }
+
+    let armed_enemies: Vec<&Unit> = visible_enemies
+        .iter()
+        .copied()
+        .filter(|e| {
+            targetable(e)
+                && !is_unarmed_structure(e, data)
+                && !is_passive_non_threat(e)
+                && data.units.get(&e.kind).is_some_and(|ek| {
+                    !ek.structure && (ek.ground_range > 0.0 || ek.air_range > 0.0)
+                })
+        })
+        .collect();
+    if armed_enemies.is_empty() {
+        return;
+    }
+
+    let mut available: Vec<&Unit> = ready_pool;
+    let mut assigned_enemies: BTreeSet<u64> = BTreeSet::new();
+    for _round in 0..3 {
+        if available.is_empty() {
+            break;
+        }
+        let mut best: Option<(&Unit, bool, f32, f32, Vec<&Unit>)> = None;
+        for &enemy in &armed_enemies {
+            if assigned_enemies.contains(&enemy.tag) {
+                continue;
+            }
+            let in_range: Vec<&Unit> = available
+                .iter()
+                .copied()
+                .filter(|u| {
+                    data.units
+                        .get(&u.kind)
+                        .is_some_and(|k| in_reach(u, k, enemy))
+                        && super::split_fire::volley(data, enemy, &[u]).is_some()
+                })
+                .collect();
+            if in_range.len() < 2 {
+                continue;
+            }
+            let Some(v) = super::split_fire::volley(data, enemy, &in_range) else {
+                continue;
+            };
+            let lethal = v.lethal.is_some();
+            let e_max = (enemy.health_max + enemy.shield_max).max(1.0);
+            let e_hp = enemy.health + enemy.shield;
+            let e_frac = e_hp / e_max;
+            let qualifies = lethal || (e_frac <= 0.60 && v.remaining_fraction <= 0.35);
+            if !qualifies {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((be, b_lethal, b_rem, b_hp, _)) => {
+                    lethal
+                        .cmp(b_lethal)
+                        .then_with(|| b_rem.total_cmp(&v.remaining_fraction))
+                        .then_with(|| b_hp.total_cmp(&e_hp))
+                        .then_with(|| be.tag.cmp(&enemy.tag))
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
+                best = Some((enemy, lethal, v.remaining_fraction, e_hp, in_range));
+            }
+        }
+        let Some((enemy, _lethal, _, _, mut chosen_shooters)) = best else {
+            break;
+        };
+        assigned_enemies.insert(enemy.tag);
+        super::split_fire::limit_volley(data, enemy, &mut chosen_shooters, hazards, |u| {
+            let Some(k) = data.units.get(&u.kind) else {
+                return false;
+            };
+            armed_enemies
+                .iter()
+                .any(|e| e.tag != enemy.tag && in_reach(u, k, e))
+        });
+        let e_max = (enemy.health_max + enemy.shield_max).max(1.0);
+        let e_frac = (enemy.health + enemy.shield) / e_max;
+        if chosen_shooters.len() < 2 && e_frac > 0.35 {
+            continue;
+        }
+
+        let mut used_tags: BTreeSet<u64> = BTreeSet::new();
+        for shooter in chosen_shooters {
+            used_tags.insert(shooter.tag);
+            if already_attacking(world, &[shooter.tag], enemy.tag) {
+                continue;
+            }
+            let emitting_this_tick = dec_idx_by_tag.contains_key(&shooter.tag);
+            let recent_order = tracks
+                .get(&shooter.tag)
+                .and_then(|t| t.last_routine_tick)
+                .is_some_and(|lt| world.tick.saturating_sub(lt) < VOLLEY_COOLDOWN_LOOPS);
+            if !emitting_this_tick && recent_order {
+                continue;
+            }
+            let new_dec = UnitDecision {
+                tag: shooter.tag,
+                kind: shooter.kind,
+                ability: ATTACK,
+                target: Target::Unit(enemy.tag),
+                intent: Intent::ReadyShot,
+                move_dir: None,
+            };
+            if let Some(&idx) = dec_idx_by_tag.get(&shooter.tag) {
+                decisions[idx] = new_dec;
+            } else {
+                dec_idx_by_tag.insert(shooter.tag, decisions.len());
+                decisions.push(new_dec);
+            }
+        }
+        available.retain(|u| !used_tags.contains(&u.tag));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_defensive_blink_point(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    kind: &crate::world::UnitType,
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    hazards: &[Hazard],
+    defending_mineral_line: bool,
+    hp_frac: f32,
+    in_hazard: bool,
+) -> Option<Point> {
+    let start = xy(unit);
+    let nearest = local_enemies[0];
+    let start_dist_nearest = distance_sq(start, xy(nearest)).sqrt();
+    let nearest_reach = data.units.get(&nearest.kind).map_or(6.0_f64, |nk| {
+        f64::from(if unit.flying {
+            nk.air_range
+        } else {
+            nk.ground_range
+        }) + f64::from(nearest.radius + unit.radius)
+    });
+    let max_tier2_dist = (nearest_reach + 3.5).max(9.5);
+    let unit_ehp = unit.health + unit.shield;
+    let my_ground_range = kind.ground_range;
+    let threats: Vec<(&Unit, &crate::world::UnitType)> = local_enemies
+        .iter()
+        .copied()
+        .filter_map(|e| {
+            let ek = data.units.get(&e.kind)?;
+            (!ek.structure && (ek.ground_range > 0.0 || ek.air_range > 0.0)).then_some((e, ek))
+        })
+        .collect();
+    let covering_allies: Vec<(&Unit, &crate::world::UnitType)> = local_allies
+        .iter()
+        .copied()
+        .filter_map(|a| {
+            if a.tag == unit.tag
+                || a.health <= 0.0
+                || worker(a)
+                || (a.health + a.shield) <= unit_ehp
+                || overlapping(a, hazards)
+            {
+                return None;
+            }
+            let ak = data.units.get(&a.kind)?;
+            (!ak.structure).then_some((a, ak))
+        })
+        .collect();
+    let covered_targets: Vec<&Unit> = threats
+        .iter()
+        .map(|&(e, _)| e)
+        .filter(|e| targetable(e) && covering_allies.iter().any(|&(a, ak)| in_reach(a, ak, e)))
+        .collect();
+
+    let mut landing = unit.clone();
+    let mut tier1: Option<(Point, f64)> = None; // Cover-retaining back-row tile (in reach, untouchable or behind covering ally)
+    let mut tier2: Option<(Point, f64)> = None; // Out of all enemy reach without overshooting
+    let mut tier3: Option<(Point, f64)> = None; // Emergency fallback (critical HP / hazard only)
+    let mut probe = |pt: Point, stride: f64| {
+        if !map.pathable(pt.0 as f32, pt.1 as f32)
+            || matches!(world.visibility(pt.0 as f32, pt.1 as f32), Some(0 | 1))
+            || !clear_footprint(world, data, pt)
+            || point_in_hazards(pt, unit.radius, hazards)
+        {
+            return;
+        }
+        let dist_nearest = distance_sq(pt, xy(nearest)).sqrt();
+        if !in_hazard && dist_nearest <= start_dist_nearest + 0.75 {
+            return;
+        }
+        if defending_mineral_line
+            && (stride > 4.0
+                || local_allies
+                    .iter()
+                    .any(|a| worker(a) && distance_sq(pt, xy(a)) <= 36.0))
+        {
+            return;
+        }
+        landing.x = pt.0 as f32;
+        landing.y = pt.1 as f32;
+        let exposing_threats: Vec<(&Unit, &crate::world::UnitType)> = threats
+            .iter()
+            .copied()
+            .filter(|&(e, ek)| in_reach(e, ek, &landing))
+            .collect();
+        let still_exposed = !exposing_threats.is_empty();
+        let can_shoot_covered = !covered_targets.is_empty()
+            && covered_targets.iter().any(|&e| in_reach(&landing, kind, e));
+        // Equal-range cover-retaining Blink (e.g. PvP Stalker vs Stalker): landing strictly
+        // behind a healthier frontline ally breaks target lock so enemies auto-retarget the
+        // closer healthy ally while our wounded Stalker keeps shooting from the back row.
+        let behind_covering_ally = hp_frac > 0.20
+            && !in_hazard
+            && can_shoot_covered
+            && exposing_threats.iter().all(|&(e, ek)| {
+                ek.ground_range >= my_ground_range - 0.1
+                    && covering_allies.iter().any(|&(a, _)| {
+                        distance_sq(xy(a), xy(e)).sqrt() + 1.0 < distance_sq(pt, xy(e)).sqrt()
+                    })
+            });
+        if !still_exposed && can_shoot_covered {
+            let score = 20.0 - stride;
+            if tier1.is_none_or(|(_, s)| score > s) {
+                tier1 = Some((pt, score));
+            }
+        } else if behind_covering_ally {
+            let score = 10.0 - stride;
+            if tier1.is_none_or(|(_, s)| score > s) {
+                tier1 = Some((pt, score));
+            }
+        } else if !still_exposed && dist_nearest <= max_tier2_dist {
+            let ideal = (nearest_reach + 1.5).max(6.5);
+            let score = 10.0 - (dist_nearest - ideal).abs() - 0.25 * stride;
+            if tier2.is_none_or(|(_, s)| score > s) {
+                tier2 = Some((pt, score));
+            }
+        } else if hp_frac <= 0.25 || in_hazard {
+            let score = dist_nearest;
+            if tier3.is_none_or(|(_, s)| score > s) {
+                tier3 = Some((pt, score));
+            }
+        }
+    };
+
+    for stride in [2.5_f64, BLINK_RESCUE_STRIDE, 4.5, 5.5] {
+        for idx in 0..16 {
+            let pt = step(start, f64::from(idx) * FRAC_PI_8, stride);
+            probe(pt, stride);
+        }
+    }
+    tier1.or(tier2).or(tier3).map(|(pt, _)| pt)
+}
+
 fn steer_adept_shade(
     world: &World,
     map: &MapInfo,
@@ -4844,7 +5378,7 @@ fn choose_transfuse_patient<'a>(
         .iter()
         .copied()
         .filter(|a| {
-            if a.health <= 0.0 || distance_sq(start, xy(a)) > r2 {
+            if a.health <= 0.0 || a.progress < 0.999 || distance_sq(start, xy(a)) > r2 {
                 return false;
             }
             let is_bio = data
@@ -4931,18 +5465,31 @@ fn spell_sanity_guard(
             let dest = step(start, wdy.atan2(wdx), stride.min(8.0));
             let dist_after = distance_sq(dest, xy(local_enemies[0])).sqrt() as f32;
             let is_forward = dist_after + 1.0 < nearest_dist;
-            let lands_near_melee = local_enemies.iter().any(|e| {
-                distance_sq(dest, xy(e)) <= 25.0
-                    && data.units.get(&e.kind).is_some_and(|ek| {
-                        !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
-                    })
-            });
             let enemy_combat = local_enemies.iter().filter(|e| !worker(e)).count();
             let ally_combat = 1 + local_allies.iter().filter(|a| !worker(a)).count();
-            // Offensive/chase Blink only when clearly advantaged, reloading, and not into melee.
+            let lands_near_short = local_enemies.iter().any(|e| {
+                let d2 = distance_sq(dest, xy(e));
+                data.units.get(&e.kind).is_some_and(|ek| {
+                    !ek.structure
+                        && ((ek.ground_range > 0.0 && ek.ground_range <= 4.0 && d2 <= 16.0)
+                            || ((ek.ground_range > 0.0 || ek.air_range > 0.0)
+                                && d2 <= 12.25
+                                && !(enemy_combat <= 2 && ally_combat >= enemy_combat + 2)))
+                })
+            });
+            let has_finish_target = local_enemies.iter().any(|e| {
+                distance_sq(dest, xy(e)) <= 36.0 && {
+                    let emax = (e.health_max + e.shield_max).max(1.0);
+                    (e.health + e.shield) / emax <= 0.35
+                }
+            });
+            // Offensive/chase Blink only when clearly advantaged (+2 combat), reloading,
+            // away from melee/short-range threats (<= 4.0t range) and point-blank dives (< 3.5t),
+            // and finishing/cleaning up.
             is_forward
-                && !lands_near_melee
-                && ally_combat > enemy_combat
+                && !lands_near_short
+                && ally_combat >= enemy_combat + 2
+                && (has_finish_target || enemy_combat <= 2)
                 && unit.cooldown > 4.0
                 && hp_frac >= 0.70
                 && nearest_dist > 6.5
@@ -5102,7 +5649,7 @@ fn try_trigger_calibrated_spell(
                 local_allies,
                 f64::from(meta.cast_range.max(4.0)) + 2.0,
             )
-            .is_some_and(|a| a.health_max >= 100.0 && a.health_max - a.health >= 50.0);
+            .is_some_and(|a| a.health_max >= 80.0 && a.health_max - a.health >= 50.0);
         if p < tau && !critical_transfuse {
             continue;
         }
@@ -5131,6 +5678,22 @@ fn try_trigger_calibrated_spell(
     best_slot.map(|(slot, _)| slot)
 }
 
+fn kd8_placement_valid(world: &World, data: &UnitData, map: &MapInfo, pt: Point) -> bool {
+    if !map.pathable(pt.0 as f32, pt.1 as f32) {
+        return false;
+    }
+    let blocks_footprint = |u: &Unit| -> bool {
+        !u.flying
+            && (u.mineral_contents > 0
+                || u.vespene_contents > 0
+                || data.units.get(&u.kind).is_some_and(|k| k.structure))
+            && distance_sq(pt, xy(u)) < (f64::from(u.radius) + 0.5).powi(2)
+    };
+    !world.allies.values().any(blocks_footprint)
+        && !world.enemies.values().any(blocks_footprint)
+        && !world.neutral.values().any(blocks_footprint)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_aoe_target_point(
     data: &UnitData,
@@ -5140,6 +5703,7 @@ fn choose_aoe_target_point(
     local_enemies: &[&Unit],
     local_allies: &[&Unit],
     front_ctx: &mut FrontContext<'_>,
+    placement_ctx: Option<(&World, &MapInfo)>,
 ) -> Option<Point> {
     let start = xy(unit);
     let (radius, lead, check_ff) = match api {
@@ -5206,7 +5770,23 @@ fn choose_aoe_target_point(
     }
 
     let mut best: Option<(Point, f64)> = None;
-    for pt in candidates {
+    for raw_pt in candidates {
+        let pt = if api == KD8_CHARGE_ABILITY
+            && let Some((world, map)) = placement_ctx
+        {
+            if kd8_placement_valid(world, data, map, raw_pt) {
+                raw_pt
+            } else {
+                let nudged = clamp_to_range(step(raw_pt, direction(raw_pt, start), 1.0));
+                if kd8_placement_valid(world, data, map, nudged) {
+                    nudged
+                } else {
+                    continue;
+                }
+            }
+        } else {
+            raw_pt
+        };
         if front_ctx
             .reserved_aoe_points
             .iter()
@@ -5375,7 +5955,7 @@ fn execute_action(
     best_unit: Option<&AbilityMeta>,
     track: Option<&UnitTrack>,
     distant_route: bool,
-    current_target_dead: bool,
+    attack_bypass: bool,
     cadence: Cadence,
 ) -> Option<UnitDecision> {
     let start = xy(unit);
@@ -5494,7 +6074,14 @@ fn execute_action(
                 });
             }
 
-            if routine_cooldown_blocks(world, unit, track, ATTACK, distant_route, cadence) {
+            if routine_cooldown_blocks(
+                world,
+                unit,
+                track,
+                ATTACK,
+                distant_route || attack_bypass,
+                cadence,
+            ) {
                 return None;
             }
             let along = wdx * ux + wdy * uy;
@@ -5544,7 +6131,7 @@ fn execute_action(
                 unit,
                 track,
                 ATTACK,
-                distant_route || current_target_dead,
+                distant_route || attack_bypass,
                 cadence,
             ) {
                 return None;
@@ -5577,6 +6164,32 @@ fn execute_action(
                     .map(|(_, e)| *e)
             });
             let enemy = target_enemy?;
+            // Block chasing an out-of-range wounded enemy past a much closer armed frontline foe.
+            if best_in_reach.is_none()
+                && !is_immobile_deployed(unit, kind)
+                && weapon_range(kind, nearest) > 0.0
+                && !is_unarmed_structure(nearest, data)
+            {
+                let d_near = distance_sq(start, xy(nearest)).sqrt();
+                let d_tgt = distance_sq(start, xy(enemy)).sqrt();
+                if d_tgt >= d_near + 2.0 {
+                    let target = Target::Point {
+                        x: nearest.x,
+                        y: nearest.y,
+                    };
+                    if has_equivalent_active_order(unit, ATTACK, target) {
+                        return None;
+                    }
+                    return Some(UnitDecision {
+                        tag: unit.tag,
+                        kind: unit.kind,
+                        ability: ATTACK,
+                        target,
+                        intent: Intent::Routine,
+                        move_dir: unit_direction_vec(start, xy(nearest)),
+                    });
+                }
+            }
             if already_attacking(world, &[unit.tag], enemy.tag) {
                 return None;
             }
@@ -5627,11 +6240,41 @@ fn execute_action(
             } else {
                 family_angle
             };
-            let step_len = match chosen {
-                5 => stride.clamp(1.5, 4.5),
-                6 if unit.flying => stride.clamp(2.0, 4.0),
-                6 => stride.clamp(5.0, 14.0),
-                _ => stride.clamp(1.5, 8.0),
+            let nearest_dist = distance_sq(start, xy(nearest)).sqrt();
+            let max_reach = f64::from(kind.ground_range.max(kind.air_range));
+            let step_len = if !is_low_hp_retreat
+                && !is_zero_weapon_caster(unit, kind)
+                && max_reach > 0.0
+                && unit.cooldown > 0.5
+                && nearest_dist <= max_reach + 4.0
+            {
+                // Compact reload movement across ALL 4..=8 directions: never overshoot reload
+                // completion with an 8t forward/lateral/back move while weapon is cycling.
+                let reload_travel =
+                    f64::from(kind.movement_speed * unit.cooldown / 16.0).clamp(1.25, 3.5);
+                if matches!(chosen, 5 | 6) {
+                    let range_headroom = (max_reach - nearest_dist + 1.0).max(1.25);
+                    stride
+                        .min(reload_travel)
+                        .min(range_headroom)
+                        .clamp(1.25, 3.5)
+                } else {
+                    stride.min(reload_travel).clamp(1.25, 3.5)
+                }
+            } else if !is_low_hp_retreat
+                && matches!(chosen, 5 | 6)
+                && !is_zero_weapon_caster(unit, kind)
+                && max_reach > 0.0
+            {
+                stride.clamp(1.5, 4.0)
+            } else {
+                match chosen {
+                    5 => stride.clamp(1.5, 3.5),
+                    6 if unit.flying => stride.clamp(2.0, 4.0),
+                    6 if hp_frac < 0.20 => stride.clamp(3.0, 5.5),
+                    6 => stride.clamp(2.5, 4.5),
+                    _ => stride.clamp(1.5, 8.0),
+                }
             };
             let (mut x, mut y) =
                 resolve_move_destination(world, data, map, unit, angle, step_len, hazards)?;
@@ -5742,7 +6385,30 @@ fn execute_action(
                 BLINK_ABILITY => {
                     let angle = wdy.atan2(wdx);
                     let len = stride.min(range);
-                    resolve_move_destination(world, data, map, unit, angle, len, hazards)?
+                    let pt = resolve_move_destination(world, data, map, unit, angle, len, hazards)?;
+                    if hp_frac >= 0.65 {
+                        let d_now = distance_sq(start, xy(nearest)).sqrt();
+                        let d_after = distance_sq(pt, xy(nearest)).sqrt();
+                        let enemy_combat = local_enemies.iter().filter(|e| !worker(e)).count();
+                        let ally_combat = 1 + local_allies.iter().filter(|a| !worker(a)).count();
+                        let lands_near_danger = local_enemies.iter().any(|e| {
+                            let d2 = distance_sq(pt, xy(e));
+                            data.units.get(&e.kind).is_some_and(|ek| {
+                                !ek.structure
+                                    && ((ek.ground_range > 0.0
+                                        && ek.ground_range <= 4.0
+                                        && d2 <= 16.0)
+                                        || ((ek.ground_range > 0.0 || ek.air_range > 0.0)
+                                            && d2 <= 12.25
+                                            && !(enemy_combat <= 2
+                                                && ally_combat >= enemy_combat + 2)))
+                            })
+                        });
+                        if d_after + 1.0 < d_now && lands_near_danger {
+                            return None;
+                        }
+                    }
+                    pt
                 }
                 SHADE_ABILITY => choose_adept_shade_target(
                     world,
@@ -5793,6 +6459,7 @@ fn execute_action(
                     local_enemies,
                     local_allies,
                     front_ctx,
+                    Some((world, map)),
                 )?,
                 _ => {
                     // Other offensive ground/zone casts: target best enemy within cast_range.
@@ -5857,6 +6524,7 @@ fn execute_action(
                         .copied()
                         .filter(|a| {
                             a.health > 0.0
+                                && a.progress >= 0.999
                                 && a.health + 15.0 < a.health_max
                                 && distance_sq(start, xy(a)) <= r2
                         })
@@ -8087,6 +8755,7 @@ mod tests {
             &[&e1, &e2, &e3],
             &[&ultra, &hydra],
             &mut ctx,
+            None,
         )
         .expect("first Fungal picks cluster");
         assert!(
@@ -8101,6 +8770,7 @@ mod tests {
             &[&e1, &e2, &e3],
             &[&ultra, &hydra],
             &mut ctx,
+            None,
         )
         .expect("second Fungal picks unreserved cluster");
         assert!(
@@ -8421,6 +9091,7 @@ mod tests {
                 &[&ling],
                 &[&z1, &z2, &z3, &z4, &z5],
                 &mut ctx,
+                None,
             )
             .is_none(),
             "Storm must NOT cast onto 1 Zergling surrounded by 5 friendly Zealots"
@@ -8436,6 +9107,7 @@ mod tests {
             &[&ling, &ling2],
             &[],
             &mut ctx,
+            None,
         )
         .expect("clean enemy cluster fires Storm");
         assert!((pt.0 - 10.0).abs() < 1.5);
@@ -8980,6 +9652,748 @@ mod tests {
                 .iter()
                 .any(|p| p.order.ability == REPAIR_ABILITY && p.order.target == 70),
             "SCV behind damaged Bunker must emit Repair (316) even when enemies sit 13t away"
+        );
+    }
+
+    #[test]
+    fn v26_zero_lag_reload_exit_compact_kite_and_range_asymmetry_guard() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, gr, ar, spd) in &[
+            (74u32, 3i32, 6.0f32, 6.0f32, 4.13f32), // Stalker
+            (141, 3, 3.0, 3.0, 3.94),               // Archon
+            (73, 3, 0.1, 0.0, 3.15),                // Zealot
+            (110, 2, 4.0, 0.0, 3.15),               // Roach
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1. Zero-lag reload-exit: a Stalker currently MOVEing at off-phase tick 252
+        //    (252 % 16 = 12 >= 4) hits cooldown == 0.0 with dt == 12 -> must bypass
+        //    routine_cooldown_blocks and emit ATTACK immediately instead of waiting for tick 256.
+        let mut retreat_bias = [-10.0_f32; NUM_ACTIONS];
+        retreat_bias[6] = 4.0; // MoveBackRetreat
+        retreat_bias[1] = 1.0; // AttackPointNear
+        let mut st =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+        let mut world = World {
+            tick: 252,
+            ..World::default()
+        };
+        let mut stalker = unit(1, 74, 8.0, 8.0);
+        stalker.health = 80.0;
+        stalker.health_max = 80.0;
+        stalker.shield = 80.0;
+        stalker.shield_max = 80.0;
+        stalker.cooldown = 0.0;
+        stalker.orders.push(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((1.0, 8.0)),
+        });
+        world.allies.insert(1, stalker);
+        world.enemies.insert(100, unit(100, 110, 13.5, 8.0)); // 5.5t away (in 6t range)
+        st.observe(&world);
+        st.accepted(
+            240,
+            MOVE,
+            Target::Point { x: 1.0, y: 8.0 },
+            Intent::Routine,
+            &[1],
+        );
+        let props = st.plan_front(&FramePerception::new(&world), &data, &map, &[1], &[], true);
+        assert!(
+            props.iter().any(|p| p.order.ability == ATTACK),
+            "ready MOVEing unit on off-phase tick 252 (dt=12) must fire ATTACK immediately"
+        );
+
+        // 2. Healthy near-range commitment: fresh tick-0 healthy Stalker at 7.5t does not
+        //    retreat with MoveBackRetreat (6) when weapon is ready; it commits to ATTACK.
+        let mut st_t0 =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+        let mut w_t0 = World {
+            tick: 0,
+            ..World::default()
+        };
+        let mut s_t0 = unit(2, 74, 6.0, 8.0);
+        s_t0.health = 80.0;
+        s_t0.health_max = 80.0;
+        s_t0.shield = 80.0;
+        s_t0.shield_max = 80.0;
+        s_t0.cooldown = 0.0;
+        w_t0.allies.insert(2, s_t0);
+        w_t0.enemies.insert(101, unit(101, 74, 13.5, 8.0)); // 7.5t <= reach(6.8)+5.0
+        st_t0.observe(&w_t0);
+        let props_t0 = st_t0.plan_front(&FramePerception::new(&w_t0), &data, &map, &[2], &[], true);
+        assert!(
+            props_t0.iter().any(|p| p.order.ability == ATTACK),
+            "healthy tick-0 Stalker near range must ATTACK instead of MoveBackRetreat"
+        );
+
+        // 3. Compact reload-kite stride: healthy reloading Stalker choosing MoveBackRetreat (6)
+        //    caps stride to <= 3.5t (keeping weapon reach instead of walking 10-14t away).
+        let mut st_kite =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+        let mut w_kite = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut s_kite = unit(3, 74, 8.0, 8.0);
+        s_kite.health = 80.0;
+        s_kite.health_max = 80.0;
+        s_kite.shield = 80.0;
+        s_kite.shield_max = 80.0;
+        s_kite.cooldown = 16.0; // reloading
+        w_kite.allies.insert(3, s_kite);
+        w_kite.enemies.insert(102, unit(102, 110, 12.5, 8.0)); // 4.5t away
+        st_kite.observe(&w_kite);
+        let props_kite =
+            st_kite.plan_front(&FramePerception::new(&w_kite), &data, &map, &[3], &[], true);
+        let mv = props_kite
+            .iter()
+            .find(|p| p.order.ability == MOVE)
+            .expect("reloading Stalker should emit compact MoveBack kite");
+        let (mx, my) = mv.order.point.expect("move point");
+        let stride = f64::from(mx - 8.0).hypot(f64::from(my - 8.0));
+        assert!(
+            (1.1..=3.6).contains(&stride),
+            "healthy reloading kite stride must stay compact in [1.25, 3.5], got {stride:.2}"
+        );
+
+        // 4. General range-asymmetry / melee anti-kite guard: Archon (3t) and Zealot (0.1t)
+        //    reloading at hp_frac=0.40 against longer-range Stalker (6t) must NOT MoveBackShort.
+        let mut kite_short_bias = [-10.0_f32; NUM_ACTIONS];
+        kite_short_bias[5] = 4.0; // MoveBackShort
+        kite_short_bias[1] = 1.0; // AttackPointNear
+        let mut st_asym =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, kite_short_bias, None);
+        let mut w_asym = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut archon = unit(4, 141, 9.0, 8.0);
+        archon.health = 10.0;
+        archon.health_max = 10.0;
+        archon.shield = 135.0;
+        archon.shield_max = 350.0; // ~0.40 hp_frac
+        archon.cooldown = 12.0;
+        w_asym.allies.insert(4, archon);
+        let mut zealot = unit(5, 73, 9.0, 7.0);
+        zealot.health = 40.0;
+        zealot.health_max = 100.0;
+        zealot.shield = 20.0;
+        zealot.shield_max = 50.0; // 0.40 hp_frac
+        zealot.cooldown = 10.0;
+        w_asym.allies.insert(5, zealot);
+        w_asym.enemies.insert(103, unit(103, 74, 13.5, 8.0)); // Stalker 6t range at 4.5t away
+        st_asym.observe(&w_asym);
+        let props_asym = st_asym.plan_front(
+            &FramePerception::new(&w_asym),
+            &data,
+            &map,
+            &[4, 5],
+            &[],
+            true,
+        );
+        assert!(
+            !props_asym.is_empty() && props_asym.iter().all(|p| p.order.ability == ATTACK),
+            "shorter-range Archon/Zealot must close/attack vs 6t Stalker instead of futile MoveBackShort"
+        );
+
+        // 5. Compact reload stride across ALL 4..=8 directions (MoveForward 4 & MoveLeft 7
+        //    must stay <= 3.5t while reloading near combat instead of 8.0t) AND late-reload
+        //    micro-kite guard (cd=6.0 < 9.0 must not start a brand-new MoveBackShort).
+        let mut fwd_bias = [-10.0_f32; NUM_ACTIONS];
+        fwd_bias[4] = 5.0; // MoveForward
+        let mut st_fwd_mv =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, fwd_bias, None);
+        let mut w_fwd_mv = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut s_fwd_mv = unit(6, 74, 6.0, 8.0);
+        s_fwd_mv.health = 80.0;
+        s_fwd_mv.health_max = 80.0;
+        s_fwd_mv.shield = 80.0;
+        s_fwd_mv.shield_max = 80.0;
+        s_fwd_mv.cooldown = 16.0;
+        w_fwd_mv.allies.insert(6, s_fwd_mv);
+        w_fwd_mv.enemies.insert(104, unit(104, 74, 13.5, 8.0)); // 7.5t <= reach(6)+4
+        st_fwd_mv.observe(&w_fwd_mv);
+        let fwd_mv_props = st_fwd_mv.plan_front(
+            &FramePerception::new(&w_fwd_mv),
+            &data,
+            &map,
+            &[6],
+            &[],
+            true,
+        );
+        let fmv = fwd_mv_props
+            .iter()
+            .find(|p| p.order.ability == MOVE)
+            .expect("reloading Stalker MoveForward should emit compact move");
+        let (fx, fy) = fmv.order.point.expect("fwd point");
+        let fstride = f64::from(fx - 6.0).hypot(f64::from(fy - 8.0));
+        assert!(
+            (1.1..=3.6).contains(&fstride),
+            "reloading MoveForward stride near combat must be <= 3.5t (not 8t), got {fstride:.2}"
+        );
+
+        let mut st_late =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, kite_short_bias, None);
+        let mut w_late = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut s_late = unit(7, 74, 8.0, 8.0);
+        s_late.health = 80.0;
+        s_late.health_max = 80.0;
+        s_late.shield = 80.0;
+        s_late.shield_max = 80.0;
+        s_late.cooldown = 6.0; // < 9.0 loops left before next shot!
+        w_late.allies.insert(7, s_late);
+        w_late.enemies.insert(105, unit(105, 110, 13.0, 8.0)); // 5.0t <= reach(6)+1
+        st_late.observe(&w_late);
+        let late_props =
+            st_late.plan_front(&FramePerception::new(&w_late), &data, &map, &[7], &[], true);
+        assert!(
+            late_props.iter().all(|p| p.order.ability != MOVE),
+            "Stalker with cd=6.0 (< 9.0) must not start a brand-new backward kite right before shooting"
+        );
+    }
+
+    #[test]
+    fn v26_focus_volley_no_overkill_and_no_out_of_range_frontline_chase() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        let stalker_weapon = crate::world::Weapon {
+            target_type: 3,
+            damage: 13.0,
+            attacks: 1,
+            range: 6.0,
+            speed: 1.34,
+            ..Default::default()
+        };
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                weapons: vec![stalker_weapon],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                ..Default::default()
+            },
+        );
+
+        // 1. Coordinated non-overkilling focus-fire volley: 5 ready Stalkers face two enemies:
+        //    Enemy 100 has 25 HP (lethal in 2 Stalker shots of 13 dmg), Enemy 101 has 38 HP
+        //    (lethal in 3 Stalker shots). Exactly 2 Stalkers focus Enemy 100 and 3 focus Enemy 101!
+        let mut atk_bias = [-10.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 4.0; // AttackPointNear
+        let mut st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        for i in 0..5u64 {
+            let mut s = unit(1 + i, 74, 5.0, 6.0 + i as f32 * 0.8);
+            s.health = 80.0;
+            s.health_max = 80.0;
+            s.shield = 80.0;
+            s.shield_max = 80.0;
+            s.cooldown = 0.0;
+            world.allies.insert(1 + i, s);
+        }
+        let mut e1 = unit(100, 48, 10.0, 8.0);
+        e1.health = 25.0;
+        e1.health_max = 45.0;
+        world.enemies.insert(100, e1);
+        let mut e2 = unit(101, 48, 10.0, 7.2);
+        e2.health = 38.0;
+        e2.health_max = 45.0;
+        world.enemies.insert(101, e2);
+
+        st.observe(&world);
+        let props = st.plan_front(
+            &FramePerception::new(&world),
+            &data,
+            &map,
+            &[1, 2, 3, 4, 5],
+            &[],
+            true,
+        );
+        let on_e1: usize = props
+            .iter()
+            .filter(|p| p.order.ability == ATTACK && p.order.target == 100)
+            .map(|p| p.tags.len())
+            .sum();
+        let on_e2: usize = props
+            .iter()
+            .filter(|p| p.order.ability == ATTACK && p.order.target == 101)
+            .map(|p| p.tags.len())
+            .sum();
+        assert_eq!(
+            on_e1, 2,
+            "exactly 2 Stalkers should finish 25 HP enemy without overkill"
+        );
+        assert_eq!(
+            on_e2, 3,
+            "remaining 3 Stalkers should volley the 38 HP secondary enemy"
+        );
+
+        // 2. DirectTarget (3) must NOT chase an out-of-range wounded enemy past a closer (>=2t)
+        //    frontline armed enemy.
+        let mut dt_bias = [-10.0_f32; NUM_ACTIONS];
+        dt_bias[3] = 5.0; // DirectTarget
+        let mut st_dt =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, dt_bias, None);
+        let mut w_dt = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut s = unit(10, 74, 4.0, 8.0);
+        s.health = 80.0;
+        s.health_max = 80.0;
+        s.shield = 80.0;
+        s.shield_max = 80.0;
+        s.cooldown = 0.0;
+        w_dt.allies.insert(10, s);
+        let mut front_enemy = unit(200, 48, 8.5, 8.0); // 4.5t away (in range!)
+        front_enemy.health = 45.0;
+        front_enemy.health_max = 45.0;
+        w_dt.enemies.insert(200, front_enemy);
+        let mut back_wounded = unit(201, 48, 13.5, 8.0); // 9.5t away (out of range, >=2t farther!)
+        back_wounded.health = 5.0;
+        back_wounded.health_max = 45.0;
+        w_dt.enemies.insert(201, back_wounded);
+
+        st_dt.observe(&w_dt);
+        let dt_props =
+            st_dt.plan_front(&FramePerception::new(&w_dt), &data, &map, &[10], &[], true);
+        assert!(
+            !dt_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 201),
+            "DirectTarget must not chase out-of-range wounded enemy 201 past closer frontline enemy 200"
+        );
+    }
+
+    #[test]
+    fn v26_throttle_squad_preservation_blink_cover_and_disruptor_nova() {
+        // 1. throttle_front_proposals with max_routine == 2 preserves a large (>=3 unit) squad
+        //    Routine proposal when 2 small ReadyShot proposals would otherwise crowd it out.
+        let p_shot1 = super::super::Proposal {
+            order: Order {
+                ability: ATTACK,
+                target: 100,
+                point: None,
+            },
+            tags: vec![1],
+            intent: Intent::ReadyShot,
+        };
+        let p_shot2 = super::super::Proposal {
+            order: Order {
+                ability: ATTACK,
+                target: 101,
+                point: None,
+            },
+            tags: vec![2],
+            intent: Intent::ReadyShot,
+        };
+        let p_squad = super::super::Proposal {
+            order: Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some((10.0, 8.0)),
+            },
+            tags: vec![3, 4, 5, 6],
+            intent: Intent::Routine,
+        };
+        let kept = throttle_front_proposals(vec![p_shot1, p_shot2, p_squad], 2);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].intent, Intent::ReadyShot);
+        assert_eq!(kept[1].intent, Intent::Routine);
+        assert_eq!(kept[1].tags, vec![3, 4, 5, 6]);
+
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, gr, ar, spd) in &[
+            (74u32, 3i32, 6.0f32, 6.0f32, 4.13f32), // Stalker
+            (141, 3, 3.0, 3.0, 3.94),               // Archon
+            (733, 3, 0.0, 0.0, 5.95),               // DisruptorPhased (Nova orb)
+            (48, 1, 5.0, 5.0, 3.15),                // Marine
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 2. Cover-retaining defensive Blink in PvP Stalker-vs-Stalker: wounded front Stalker
+        //    covered by healthier frontline ally blinks to a back-row tile strictly behind ally
+        //    while staying inside 6t weapon reach!
+        let mut w_cov = World {
+            tick: 240,
+            ..World::default()
+        };
+        w_cov.upgrades.push(87);
+        let mut wounded = unit(1, 74, 8.5, 8.0);
+        wounded.health = 50.0;
+        wounded.health_max = 80.0;
+        wounded.shield = 0.0;
+        wounded.shield_max = 80.0;
+        wounded.cooldown = 16.0;
+        wounded.ready = Some(vec![BLINK_ABILITY]);
+        let mut cover_ally = unit(2, 74, 7.5, 8.8);
+        cover_ally.health = 80.0;
+        cover_ally.health_max = 80.0;
+        cover_ally.shield = 80.0;
+        cover_ally.shield_max = 80.0;
+        let mut enemy_s = unit(100, 74, 12.0, 8.0);
+        enemy_s.health = 80.0;
+        enemy_s.health_max = 80.0;
+        enemy_s.shield = 80.0;
+        enemy_s.shield_max = 80.0;
+        w_cov.allies.insert(1, wounded.clone());
+        w_cov.allies.insert(2, cover_ally.clone());
+        w_cov.enemies.insert(100, enemy_s.clone());
+        let blink_pt = choose_defensive_blink_point(
+            &w_cov,
+            &data,
+            &map,
+            &wounded,
+            data.units.get(&74).unwrap(),
+            &[&enemy_s],
+            &[&wounded, &cover_ally],
+            &[],
+            false,
+            50.0 / 160.0,
+            false,
+        )
+        .expect("wounded Stalker covered by healthy ally should find back-row Blink tile");
+        let dist_to_enemy = distance_sq(blink_pt, xy(&enemy_s)).sqrt();
+        let cover_dist = distance_sq(xy(&cover_ally), xy(&enemy_s)).sqrt();
+        assert!(
+            dist_to_enemy <= 6.8 + 0.05 && dist_to_enemy > cover_dist + 0.9,
+            "Tier-1B Blink must land behind covering ally ({cover_dist:.2}t) yet inside 6.8t reach, got {dist_to_enemy:.2}t"
+        );
+
+        // 3. Suicidal healthy forward Blink into Archon (range 3.0 <= 3.5) within 4.0t is blocked!
+        let mut blink_fwd_bias = [-10.0_f32; NUM_ACTIONS];
+        blink_fwd_bias[12] = 6.0; // CastMovement (Blink)
+        let mut st_fwd =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, blink_fwd_bias, None);
+        let mut w_fwd = World {
+            tick: 240,
+            ..World::default()
+        };
+        w_fwd.upgrades.push(87);
+        for i in 0..4u64 {
+            let mut s = unit(10 + i, 74, 4.0, 6.5 + i as f32 * 0.9);
+            s.health = 80.0;
+            s.health_max = 80.0;
+            s.shield = 80.0;
+            s.shield_max = 80.0;
+            s.cooldown = 0.0;
+            s.ready = Some(vec![BLINK_ABILITY]);
+            w_fwd.allies.insert(10 + i, s);
+        }
+        let mut archon = unit(200, 141, 10.0, 8.0);
+        archon.health = 10.0;
+        archon.health_max = 10.0;
+        archon.shield = 60.0;
+        archon.shield_max = 350.0; // low HP finish target, yet an Archon!
+        w_fwd.enemies.insert(200, archon);
+        st_fwd.observe(&w_fwd);
+        let fwd_props = st_fwd.plan_front(
+            &FramePerception::new(&w_fwd),
+            &data,
+            &map,
+            &[10, 11, 12, 13],
+            &[],
+            true,
+        );
+        assert!(
+            fwd_props.iter().all(|p| p.order.ability != BLINK_ABILITY),
+            "healthy Stalker must never Blink forward into <4t of an Archon (ground_range 3.0)"
+        );
+
+        // 4. DisruptorPhased (733) is included in perception::combat_units AND steers toward
+        //    the clustered enemy ground squad while avoiding friendly ground units!
+        let mut w_nova = World {
+            tick: 240,
+            ..World::default()
+        };
+        w_nova
+            .allies
+            .insert(30, unit(30, DISRUPTOR_NOVA_KIND, 5.0, 8.0));
+        // Friendly Stalker near solo enemy at (9.0, 5.0) -> friendly-fire penalized!
+        w_nova.allies.insert(31, unit(31, 74, 9.2, 5.0));
+        w_nova.enemies.insert(300, unit(300, 48, 9.0, 5.0));
+        // Dense enemy cluster of 3 Marines at (10.0, 11.0) with no allies nearby -> optimal target!
+        w_nova.enemies.insert(301, unit(301, 48, 10.0, 10.8));
+        w_nova.enemies.insert(302, unit(302, 48, 10.2, 11.2));
+        w_nova.enemies.insert(303, unit(303, 48, 9.8, 11.2));
+        let frame_nova = FramePerception::new(&w_nova);
+        assert!(
+            crate::perception::combat_units(&w_nova, &data).contains(&30),
+            "perception::combat_units must include active DisruptorPhased (733) orbs"
+        );
+        let mut st_nova =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, blink_fwd_bias, None);
+        st_nova.observe(&w_nova);
+        let nova_props = st_nova.plan_front(&frame_nova, &data, &map, &[30], &[], true);
+        let nova_mv = nova_props
+            .iter()
+            .find(|p| p.order.ability == MOVE && p.tags == vec![30])
+            .expect("DisruptorPhased (733) must emit MOVE steering toward enemy cluster");
+        let (nx, ny) = nova_mv.order.point.expect("nova steer point");
+        assert!(
+            ny > 9.5 && nx > 8.5,
+            "Disruptor Nova must steer toward clean 3-Marine cluster near (10, 11), not ally-adjacent solo Marine near (9, 5); got ({nx:.2}, {ny:.2})"
+        );
+    }
+
+    #[test]
+    fn v26b_full_game_reject_guards_and_midpoint_in_range_return() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            126,
+            UnitType {
+                race: 2,
+                ground_range: 5.0,
+                air_range: 7.0,
+                movement_speed: 2.62,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                race: 1,
+                ground_range: 0.1,
+                movement_speed: 3.94,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            24,
+            UnitType {
+                race: 1,
+                structure: true,
+                mineral_cost: 100,
+                vespene_cost: 0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            27,
+            UnitType {
+                race: 1,
+                structure: true,
+                mineral_cost: 150,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            49,
+            UnitType {
+                race: 1,
+                ground_range: 5.0,
+                movement_speed: 5.25,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 4.13,
+                ..Default::default()
+            },
+        );
+
+        // 1. Transfuse (1664) must ignore under-construction allies (progress < 0.999)
+        //    to avoid SC2 ActionResult(150) CantTargetUnderConstructionUnits.
+        let queen = unit(1, 126, 6.0, 8.0);
+        let mut morphing_hatch = unit(2, 86, 8.0, 8.0);
+        morphing_hatch.health = 400.0;
+        morphing_hatch.health_max = 1500.0;
+        morphing_hatch.progress = 0.45;
+        assert!(
+            choose_transfuse_patient(&queen, &data, &[&morphing_hatch], 9.0).is_none(),
+            "Transfuse must skip under-construction Hatchery (progress=0.45)"
+        );
+        let mut ready_hatch = morphing_hatch.clone();
+        ready_hatch.tag = 3;
+        ready_hatch.progress = 1.0;
+        assert_eq!(
+            choose_transfuse_patient(&queen, &data, &[&morphing_hatch, &ready_hatch], 9.0)
+                .map(|u| u.tag),
+            Some(3),
+            "Transfuse must pick completed damaged Hatchery (progress=1.0)"
+        );
+
+        // 2. Repair (316) must require minerals >= 1 AND (vespene >= 1 if target costs gas)
+        //    to avoid SC2 ActionResult(10) NotEnoughVespene.
+        let mut w_rep = World {
+            minerals: 100,
+            vespene: 0,
+            ..World::default()
+        };
+        let scv = unit(10, 45, 5.0, 8.0);
+        let mut factory = unit(11, 27, 7.0, 8.0);
+        factory.health = 600.0;
+        factory.health_max = 1250.0;
+        factory.progress = 1.0;
+        w_rep.allies.insert(10, scv.clone());
+        w_rep.allies.insert(11, factory.clone());
+        assert!(
+            find_repair_target(&w_rep, &data, &scv).is_none(),
+            "Repair must skip gas-costing Factory (vespene_cost=100) when vespene == 0"
+        );
+        // Add a mineral-only Bunker -> SCV repairs Bunker even at 0 gas!
+        let mut bunker = unit(12, 24, 7.0, 9.0);
+        bunker.health = 200.0;
+        bunker.health_max = 400.0;
+        bunker.progress = 1.0;
+        w_rep.allies.insert(12, bunker);
+        assert_eq!(
+            find_repair_target(&w_rep, &data, &scv).map(|u| u.tag),
+            Some(12),
+            "Repair must still pick mineral-only Bunker when minerals=100, vespene=0"
+        );
+        // With vespene > 0, Factory becomes eligible too; with minerals == 0, nothing is eligible.
+        w_rep.vespene = 25;
+        assert!(find_repair_target(&w_rep, &data, &scv).is_some());
+        w_rep.minerals = 0;
+        assert!(
+            find_repair_target(&w_rep, &data, &scv).is_none(),
+            "Repair must return None when minerals == 0"
+        );
+
+        // 3. KD8Charge (2588) must skip unpathable tiles to avoid SC2 ActionResult(41).
+        let unpathable_map = test_map([0x00; 32]);
+        let pathable_map = test_map([0xff; 32]);
+        let w_kd8 = World::default();
+        let reaper = unit(20, 49, 4.0, 8.0);
+        let target_q = unit(200, 126, 8.0, 8.0);
+        let mut ctx = FrontContext {
+            ranged_center: None,
+            frontline_center: None,
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
+        assert!(
+            choose_aoe_target_point(
+                &data,
+                &reaper,
+                KD8_CHARGE_ABILITY,
+                5.0,
+                &[&target_q],
+                &[],
+                &mut ctx,
+                Some((&w_kd8, &unpathable_map)),
+            )
+            .is_none(),
+            "KD8Charge must return None on fully unpathable terrain"
+        );
+        assert!(
+            choose_aoe_target_point(
+                &data,
+                &reaper,
+                KD8_CHARGE_ABILITY,
+                5.0,
+                &[&target_q],
+                &[],
+                &mut ctx,
+                Some((&w_kd8, &pathable_map)),
+            )
+            .is_some(),
+            "KD8Charge must succeed on clear pathable ground"
+        );
+
+        // 4. Midpoint weapon_ready_return: in-range ready MOVEing Stalker (dist=5.5 <= reach+1.5)
+        //    fires immediately at dt=8 (off-phase tick 248), whereas out-of-range (dist=9.5) waits until dt=12.
+        let mut retreat_bias = [-10.0_f32; NUM_ACTIONS];
+        retreat_bias[6] = 4.0;
+        retreat_bias[1] = 1.0;
+        let mut st_in =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+        let mut w_in = World {
+            tick: 248,
+            ..World::default()
+        };
+        let mut s_in = unit(30, 74, 6.0, 8.0);
+        s_in.health = 80.0;
+        s_in.health_max = 80.0;
+        s_in.shield = 80.0;
+        s_in.shield_max = 80.0;
+        s_in.cooldown = 0.0;
+        s_in.orders.push(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((1.0, 8.0)),
+        });
+        w_in.allies.insert(30, s_in);
+        w_in.enemies.insert(300, unit(300, 74, 11.5, 8.0)); // 5.5t <= reach(6)+1.5
+        st_in.observe(&w_in);
+        st_in.accepted(
+            240,
+            MOVE,
+            Target::Point { x: 1.0, y: 8.0 },
+            Intent::Routine,
+            &[30],
+        );
+        let in_props = st_in.plan_front(
+            &FramePerception::new(&w_in),
+            &data,
+            &pathable_map,
+            &[30],
+            &[],
+            true,
+        );
+        assert!(
+            in_props.iter().any(|p| p.order.ability == ATTACK),
+            "in-range ready MOVEing Stalker must fire at dt=8 (4L lag)"
         );
     }
 }

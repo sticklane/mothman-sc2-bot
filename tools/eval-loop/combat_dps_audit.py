@@ -1,0 +1,1005 @@
+"""Quantitative combat DPS, weapon-uptime, focus-fire, Blink, and Disruptor Nova audit.
+
+Reads captured arena runs (arena.json, data.pb, <loop>.pb, sent.json, p2_sent.json) and
+reports per-race and per-unit-type weapon efficiency, reload-move stride, stuck-moving lag,
+focus-fire concentration, damaged-enemy persistence, Blink survival/CD burn, DisruptorPhased
+orb steering/hit rate, and swapped-side trade breakdowns.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+PROTOSS_UIDS: frozenset[int] = frozenset({
+    4, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 136, 141, 311, 495, 496, 694,
+})
+TERRAN_UIDS: frozenset[int] = frozenset({
+    32, 33, 34, 35, 45, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 484, 498, 500, 689, 691, 692, 734,
+})
+ZERG_UIDS: frozenset[int] = frozenset({
+    9, 104, 105, 106, 107, 108, 109, 110, 111, 112, 114, 126, 489, 493, 494, 499, 502, 503, 504, 688, 693,
+})
+WORKER_UIDS: frozenset[int] = frozenset({45, 84, 104})
+BLINK_ABILS: frozenset[int] = frozenset({1442, 3687})
+MOVE_ABILS: frozenset[int] = frozenset({16, 3794})
+ATTACK_ABILS: frozenset[int] = frozenset({23, 3674})
+DISRUPTOR_PHASED_UID: int = 733
+BLINK_COOLDOWN_LOOPS: int = 157
+NOVA_HIT_RADIUS: float = 2.2
+NOVA_HIT_DAMAGE_MIN: float = 80.0
+LOOPS_PER_SEC: float = 22.4
+
+
+def race_of_uid(uid: int) -> str:
+    if uid in PROTOSS_UIDS:
+        return "Protoss"
+    if uid in TERRAN_UIDS:
+        return "Terran"
+    if uid in ZERG_UIDS:
+        return "Zerg"
+    return "Other"
+
+
+def quantile(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(q * len(ordered))))
+    return float(ordered[idx])
+
+
+def max_weapon_range_for(
+    weapons: list[tuple[int, float, float, float]],
+    target_flying: bool,
+) -> float | None:
+    """Return max applicable weapon range for ground (1), air (2), or any (3) targets."""
+    best: float | None = None
+    for wtype, wrange, _, _ in weapons:
+        if (wtype == 3 or (wtype == 2 and target_flying) or (wtype == 1 and not target_flying)) and (
+            best is None or wrange > best
+        ):
+            best = wrange
+    return best
+
+
+def load_weapon_table(
+    data_pb_path: Path,
+) -> tuple[dict[int, str], dict[int, list[tuple[int, float, float, float]]]]:
+    """Parse exact unit names and weapon profiles (type, range, speed, damage) from data.pb."""
+    from s2clientprotocol import sc2api_pb2
+
+    resp = sc2api_pb2.Response.FromString(data_pb_path.read_bytes())
+    names: dict[int, str] = {}
+    weapons: dict[int, list[tuple[int, float, float, float]]] = {}
+    for u in resp.data.units:
+        names[int(u.unit_id)] = str(u.name)
+        weapons[int(u.unit_id)] = [
+            (int(w.type), float(w.range), float(w.speed), float(w.damage))
+            for w in u.weapons
+        ]
+    return names, weapons
+
+
+def find_capture_dir(case_dir: Path) -> Path | None:
+    replays = case_dir / "replays"
+    if not replays.is_dir():
+        return None
+    for inp in sorted(replays.glob("*.inputs-*")):
+        for sub in sorted(inp.iterdir()):
+            if sub.is_dir() and (sub / "data.pb").is_file():
+                return sub
+    return None
+
+
+def parse_obs(path: Path) -> Any:
+    from s2clientprotocol import sc2api_pb2
+
+    resp = sc2api_pb2.Response.FromString(path.read_bytes())
+    if resp.HasField("observation"):
+        return resp.observation.observation
+    return None
+
+
+def summarize_wire_cmd_mix(
+    payload: dict[str, Any],
+    start_loop: int,
+    end_loop: int,
+) -> dict[str, int]:
+    """Count accepted unit-commands by action class across [start_loop, end_loop]."""
+    c: Counter[str] = Counter()
+    for t_str, cmds in payload.items():
+        t = int(t_str)
+        if not (start_loop <= t <= end_loop):
+            continue
+        for cmd in cmds:
+            if cmd.get("result") != 1:
+                continue
+            ab = int(cmd.get("ability") or 0)
+            n_u = max(1, len(cmd.get("units") or ()))
+            if ab in ATTACK_ABILS:
+                if int(cmd.get("target") or 0) > 0:
+                    c["direct_target_cmds"] += 1
+                    c["direct_target_unit_cmds"] += n_u
+                else:
+                    c["attack_point_cmds"] += 1
+                    c["attack_point_unit_cmds"] += n_u
+            elif ab in MOVE_ABILS:
+                c["move_cmds"] += 1
+                c["move_unit_cmds"] += n_u
+            elif ab in BLINK_ABILS:
+                c["blink_cmds"] += 1
+                c["blink_unit_cmds"] += n_u
+            else:
+                c["other_cmds"] += 1
+                c["other_unit_cmds"] += n_u
+    return dict(c)
+
+
+def analyze_p1_frames(
+    frames: list[tuple[int, Any]],
+    sent_raw: dict[str, Any],
+    uid_names: dict[int, str],
+    weapon_table: dict[int, list[tuple[int, float, float, float]]],
+    step_loops: int = 4,
+) -> dict[str, Any]:
+    """Compute exact P1 frame-by-frame weapon-uptime, focus-fire, Blink, and Disruptor metrics."""
+    unit_stats: dict[str, Counter[str]] = defaultdict(Counter)
+    unit_streaks: dict[str, list[int]] = defaultdict(list)
+    race_streaks: dict[str, list[int]] = defaultdict(list)
+    all_mv_dists: list[float] = []
+    reload_mv_dists: list[float] = []
+    race_reload_mv_dists: dict[str, list[float]] = defaultdict(list)
+    unit_reload_mv_dists: dict[str, list[float]] = defaultdict(list)
+
+    focus_conc_sum = 0.0
+    focus_ticks = 0
+    distinct_tgt_sum = 0
+    damaged_enemy_ticks = 0
+
+    blink_events: list[dict[str, Any]] = []
+    orb_tracks: dict[int, dict[str, Any]] = {}
+
+    prev_cd: dict[int, float] = {}
+    prev_pos: dict[int, tuple[float, float]] = {}
+    last_mv_origin: dict[int, tuple[str, int, float]] = {}
+    cur_streak: dict[int, tuple[int, str, str]] = {}  # tag -> (ticks, uname, race)
+
+    ticks: list[int] = []
+    alive_at_tick: dict[int, set[int]] = {}
+    ground_ehp_at_tick: dict[int, dict[int, tuple[int, float, float, float]]] = {}
+
+    for tick, obs in frames:
+        if obs is None:
+            continue
+        ticks.append(tick)
+        own_combat: list[Any] = []
+        enemies: list[Any] = []
+        own_tags: set[int] = set()
+        ground_ehp: dict[int, tuple[int, float, float, float]] = {}
+
+        for u in obs.raw_data.units:
+            if getattr(u, "display_type", 1) != 1 or getattr(u, "is_hallucination", False) or u.health <= 0:
+                continue
+            ehp = float(u.health + getattr(u, "shield", 0.0))
+            ux, uy = float(u.pos.x), float(u.pos.y)
+            if not getattr(u, "is_flying", False) and int(u.unit_type) != DISRUPTOR_PHASED_UID:
+                ground_ehp[int(u.tag)] = (int(u.alliance), ux, uy, ehp)
+            if u.alliance == 1:
+                own_tags.add(int(u.tag))
+                if int(u.unit_type) == DISRUPTOR_PHASED_UID:
+                    tr = orb_tracks.setdefault(
+                        int(u.tag),
+                        {
+                            "tag": int(u.tag),
+                            "spawn_tick": tick,
+                            "last_tick": tick,
+                            "last_pos": (ux, uy),
+                            "steer_cmds": 0,
+                        },
+                    )
+                    tr["last_tick"] = tick
+                    tr["last_pos"] = (ux, uy)
+                elif int(u.unit_type) not in WORKER_UIDS and weapon_table.get(int(u.unit_type)):
+                    own_combat.append(u)
+            elif u.alliance == 4:
+                enemies.append(u)
+
+        alive_at_tick[tick] = own_tags
+        ground_ehp_at_tick[tick] = ground_ehp
+
+        sent_mv: dict[int, tuple[float, float]] = {}
+        sent_atk_tgt: set[int] = set()
+        sent_atk_pt: set[int] = set()
+        sent_blinks: list[tuple[int, float, float]] = []
+        for cmd in sent_raw.get(str(tick), ()):
+            if cmd.get("result") != 1 or cmd.get("queued"):
+                continue
+            ab = int(cmd.get("ability") or 0)
+            utags = [int(x) for x in (cmd.get("units") or ())]
+            if ab in MOVE_ABILS:
+                mx, my = float(cmd.get("x") or 0.0), float(cmd.get("y") or 0.0)
+                for ut in utags:
+                    sent_mv[ut] = (mx, my)
+                    if ut in orb_tracks:
+                        orb_tracks[ut]["steer_cmds"] += 1
+            elif ab in ATTACK_ABILS:
+                if int(cmd.get("target") or 0) > 0:
+                    sent_atk_tgt.update(utags)
+                else:
+                    sent_atk_pt.update(utags)
+            elif ab in BLINK_ABILS:
+                bx, by = float(cmd.get("x") or 0.0), float(cmd.get("y") or 0.0)
+                for ut in utags:
+                    sent_blinks.append((ut, bx, by))
+
+        enemy_by_tag = {int(e.tag): e for e in enemies}
+        tick_targets: list[int] = []
+
+        for u in own_combat:
+            utag = int(u.tag)
+            uid = int(u.unit_type)
+            uname = uid_names.get(uid, f"uid_{uid}")
+            urace = race_of_uid(uid)
+            st = unit_stats[uname]
+            st["alive_ticks"] += 1
+
+            cd = float(u.weapon_cooldown)
+            pcd = prev_cd.get(utag)
+            if pcd is not None and cd > pcd + 0.05:
+                st["shots_fired"] += 1
+            prev_cd[utag] = cd
+
+            u_weps = weapon_table.get(uid, [])
+            ux, uy, ur = float(u.pos.x), float(u.pos.y), float(u.radius)
+
+            in_range_enemies: list[tuple[Any, float, float]] = []
+            near_enemies: list[tuple[Any, float, float]] = []
+            for e in enemies:
+                wrange = max_weapon_range_for(u_weps, bool(getattr(e, "is_flying", False)))
+                if wrange is None:
+                    continue
+                edge_d = math.hypot(ux - float(e.pos.x), uy - float(e.pos.y)) - ur - float(e.radius)
+                margin = edge_d - wrange
+                ehp = float(e.health + getattr(e, "shield", 0.0))
+                if margin <= 0.15:
+                    in_range_enemies.append((e, edge_d, ehp))
+                elif margin <= 3.0:
+                    near_enemies.append((e, edge_d, ehp))
+
+            if utag in sent_mv:
+                mx, my = sent_mv[utag]
+                mdist = math.hypot(mx - ux, my - uy)
+                all_mv_dists.append(mdist)
+                if cd > 0.0:
+                    reload_mv_dists.append(mdist)
+                    race_reload_mv_dists[urace].append(mdist)
+                    unit_reload_mv_dists[uname].append(mdist)
+                if not in_range_enemies:
+                    orig = "sent_out_of_range"
+                elif cd > 0.0:
+                    orig = "sent_in_range_reloading"
+                else:
+                    orig = "sent_in_range_ready"
+                last_mv_origin[utag] = (orig, tick, mdist)
+
+            cur_ab = int(u.orders[0].ability_id) if u.orders else 0
+            cur_tgt = int(getattr(u.orders[0], "target_unit_tag", 0)) if u.orders else 0
+
+            def _flush_streak(tag_key: int) -> None:
+                prev_st = cur_streak.pop(tag_key, None)
+                if prev_st and prev_st[0] > 0:
+                    dur_loops = prev_st[0] * step_loops
+                    unit_streaks[prev_st[1]].append(dur_loops)
+                    race_streaks[prev_st[2]].append(dur_loops)
+                    race_streaks["ALL"].append(dur_loops)
+
+            if in_range_enemies:
+                st["in_range_ticks"] += 1
+                if cd > 0.0:
+                    _flush_streak(utag)
+                    st["cd_active_in_range"] += 1
+                    if cur_ab in MOVE_ABILS:
+                        st["reloading_move_order"] += 1
+                    if utag in sent_mv:
+                        st["reloading_sent_move"] += 1
+                else:
+                    st["ready_in_range"] += 1
+                    if cur_ab in MOVE_ABILS:
+                        st["ready_move_order"] += 1
+                        orig, st0, mdist = last_mv_origin.get(utag, ("prior_unknown", tick, 0.0))
+                        st[orig] += 1
+                        st["ready_move_age_sum"] += max(0, tick - st0)
+                        if mdist >= 5.0:
+                            st["ready_move_ge5t"] += 1
+                        prev_cnt = cur_streak.get(utag, (0, uname, urace))[0]
+                        cur_streak[utag] = (prev_cnt + 1, uname, urace)
+                        pp = prev_pos.get(utag)
+                        if pp is not None:
+                            ne = min(in_range_enemies, key=lambda x: x[1])[0]
+                            d_prev = math.hypot(pp[0] - float(ne.pos.x), pp[1] - float(ne.pos.y))
+                            d_now = math.hypot(ux - float(ne.pos.x), uy - float(ne.pos.y))
+                            if d_now > d_prev + 0.05:
+                                st["ready_move_dir_away"] += 1
+                            elif d_now < d_prev - 0.05:
+                                st["ready_move_dir_fwd"] += 1
+                            else:
+                                st["ready_move_dir_lat"] += 1
+                    else:
+                        _flush_streak(utag)
+                        if cur_ab in ATTACK_ABILS:
+                            st["ready_atk_order"] += 1
+                        else:
+                            st["ready_other_order"] += 1
+                    if utag in sent_mv:
+                        st["ready_sent_move"] += 1
+                    if utag in sent_atk_tgt:
+                        st["ready_sent_direct_tgt"] += 1
+                    if utag in sent_atk_pt:
+                        st["ready_sent_atk_pt"] += 1
+
+                if cur_ab in ATTACK_ABILS and cur_tgt in enemy_by_tag:
+                    tick_targets.append(cur_tgt)
+                    st["atk_with_tag_ticks"] += 1
+                    min_ehp = min(x[2] for x in in_range_enemies)
+                    tgt_e = enemy_by_tag[cur_tgt]
+                    tgt_ehp = float(tgt_e.health + getattr(tgt_e, "shield", 0.0))
+                    if tgt_ehp <= min_ehp + 15.0:
+                        st["targeting_weakest_ticks"] += 1
+            else:
+                _flush_streak(utag)
+                if near_enemies:
+                    st["near_range_ticks"] += 1
+                    if cd <= 0.0:
+                        st["near_ready_ticks"] += 1
+                        if cur_ab in MOVE_ABILS:
+                            st["near_ready_move_order"] += 1
+                            pp = prev_pos.get(utag)
+                            if pp is not None:
+                                ne = min(near_enemies, key=lambda x: x[1])[0]
+                                d_prev = math.hypot(pp[0] - float(ne.pos.x), pp[1] - float(ne.pos.y))
+                                d_now = math.hypot(ux - float(ne.pos.x), uy - float(ne.pos.y))
+                                if d_now > d_prev + 0.05:
+                                    st["near_ready_retreating"] += 1
+                        elif cur_ab in ATTACK_ABILS:
+                            st["near_ready_atk_order"] += 1
+
+            prev_pos[utag] = (ux, uy)
+
+        for e in enemies:
+            ehp = float(e.health + getattr(e, "shield", 0.0))
+            emax = max(1.0, float(getattr(e, "health_max", e.health) + getattr(e, "shield_max", getattr(e, "shield", 0.0))))
+            if 0.0 < ehp / emax < 0.40:
+                for u in own_combat:
+                    wrange = max_weapon_range_for(weapon_table.get(int(u.unit_type), []), bool(getattr(e, "is_flying", False)))
+                    if wrange is None:
+                        continue
+                    edge_d = (
+                        math.hypot(float(u.pos.x) - float(e.pos.x), float(u.pos.y) - float(e.pos.y))
+                        - float(u.radius)
+                        - float(e.radius)
+                    )
+                    if edge_d <= wrange + 1.0:
+                        damaged_enemy_ticks += 1
+                        break
+
+        if len(tick_targets) >= 2:
+            tc = Counter(tick_targets)
+            focus_conc_sum += tc.most_common(1)[0][1] / len(tick_targets)
+            distinct_tgt_sum += len(tc)
+            focus_ticks += 1
+
+        own_map = {int(u.tag): u for u in own_combat}
+        for btag, bx, by in sent_blinks:
+            u = own_map.get(btag)
+            if u is None or not enemies:
+                continue
+            ehp = float(u.health + getattr(u, "shield", 0.0))
+            emax = max(1.0, float(getattr(u, "health_max", u.health) + getattr(u, "shield_max", getattr(u, "shield", 0.0))))
+            ux, uy = float(u.pos.x), float(u.pos.y)
+            d_before = min(math.hypot(ux - float(e.pos.x), uy - float(e.pos.y)) for e in enemies)
+            d_after = min(math.hypot(bx - float(e.pos.x), by - float(e.pos.y)) for e in enemies)
+            melee_after = min(
+                (
+                    math.hypot(bx - float(e.pos.x), by - float(e.pos.y))
+                    for e in enemies
+                    if max((w[1] for w in weapon_table.get(int(e.unit_type), [])), default=0.0) <= 4.5
+                ),
+                default=99.0,
+            )
+            blink_events.append({
+                "tick": tick,
+                "tag": btag,
+                "ehp_frac": ehp / emax,
+                "weapon_ready": float(u.weapon_cooldown) <= 0.0,
+                "d_before": d_before,
+                "d_after": d_after,
+                "delta_d": d_after - d_before,
+                "melee_after": melee_after,
+            })
+
+    # Flush remaining open streaks
+    for _, (cnt, uname, urace) in list(cur_streak.items()):
+        if cnt > 0:
+            dur = cnt * step_loops
+            unit_streaks[uname].append(dur)
+            race_streaks[urace].append(dur)
+            race_streaks["ALL"].append(dur)
+
+    # Resolve Blink survival at +44, +88, +157 loops (7.0s Blink CD)
+    if ticks:
+        last_t = ticks[-1]
+        for ev in blink_events:
+            t0 = ev["tick"]
+            t44 = min((t for t in ticks if t >= t0 + 44), default=last_t)
+            t88 = min((t for t in ticks if t >= t0 + 88), default=last_t)
+            t157 = min((t for t in ticks if t >= t0 + BLINK_COOLDOWN_LOOPS), default=last_t)
+            ev["survived_44"] = ev["tag"] in alive_at_tick.get(t44, set())
+            ev["survived_88"] = ev["tag"] in alive_at_tick.get(t88, set())
+            ev["survived_157"] = ev["tag"] in alive_at_tick.get(t157, set())
+
+    # Resolve DisruptorPhased (733) orb detonations & hit rate
+    orb_results: list[dict[str, Any]] = []
+    for tr in orb_tracks.values():
+        lt = tr["last_tick"]
+        ox, oy = tr["last_pos"]
+        next_t = min((t for t in ticks if t > lt), default=None)
+        prev_g = ground_ehp_at_tick.get(lt, {})
+        next_g = ground_ehp_at_tick.get(next_t, {}) if next_t is not None else None
+        nearest_enemy_d = min(
+            (math.hypot(ox - gx, oy - gy) for al, gx, gy, _ in prev_g.values() if al == 4),
+            default=99.0,
+        )
+        enemy_hits = 0
+        friendly_hits = 0
+        if next_g is not None:
+            for gtag, (al, gx, gy, ehp0) in prev_g.items():
+                if math.hypot(ox - gx, oy - gy) > NOVA_HIT_RADIUS:
+                    continue
+                if gtag not in next_g:
+                    dmg = ehp0
+                else:
+                    dmg = ehp0 - next_g[gtag][3]
+                if dmg >= NOVA_HIT_DAMAGE_MIN or (gtag not in next_g and ehp0 > 0):
+                    if al == 4:
+                        enemy_hits += 1
+                    elif al == 1:
+                        friendly_hits += 1
+        orb_results.append({
+            "tag": tr["tag"],
+            "spawn_tick": tr["spawn_tick"],
+            "detonate_tick": lt,
+            "steer_cmds": tr["steer_cmds"],
+            "steered": tr["steer_cmds"] > 0,
+            "detonated": next_g is not None,
+            "hit": enemy_hits > 0,
+            "enemy_units_hit": enemy_hits,
+            "friendly_units_hit": friendly_hits,
+            "nearest_enemy_dist": round(nearest_enemy_d, 2),
+        })
+
+    return {
+        "unit_stats": {k: dict(v) for k, v in unit_stats.items()},
+        "unit_streaks": {k: list(v) for k, v in unit_streaks.items()},
+        "race_streaks": {k: list(v) for k, v in race_streaks.items()},
+        "all_mv_dists": all_mv_dists,
+        "reload_mv_dists": reload_mv_dists,
+        "race_reload_mv_dists": {k: list(v) for k, v in race_reload_mv_dists.items()},
+        "unit_reload_mv_dists": {k: list(v) for k, v in unit_reload_mv_dists.items()},
+        "focus_ticks": focus_ticks,
+        "focus_conc_sum": focus_conc_sum,
+        "distinct_tgt_sum": distinct_tgt_sum,
+        "damaged_enemy_ticks": damaged_enemy_ticks,
+        "blink_events": blink_events,
+        "orb_results": orb_results,
+    }
+
+
+def analyze_case_dir(
+    case_dir: Path,
+    uid_names: dict[int, str],
+    weapon_table: dict[int, list[tuple[int, float, float, float]]],
+) -> dict[str, Any]:
+    arena = json.loads((case_dir / "arena.json").read_bytes())
+    sc = arena["scenarios"][0]
+    start_loop = int(sc["start_loop"])
+    end_loop = int(sc["end_loop"])
+    cap_dir = find_capture_dir(case_dir)
+    if cap_dir is None:
+        return {"id": sc["id"], "error": "no_capture"}
+
+    sent_raw = json.loads((cap_dir / "sent.json").read_bytes()) if (cap_dir / "sent.json").is_file() else {}
+    p2_sent_raw = json.loads((cap_dir / "p2_sent.json").read_bytes()) if (cap_dir / "p2_sent.json").is_file() else {}
+
+    ticks = sorted(
+        int(p.stem)
+        for p in cap_dir.glob("*.pb")
+        if p.stem.isdigit() and start_loop <= int(p.stem) <= end_loop
+    )
+    frames = [(t, parse_obs(cap_dir / f"{t}.pb")) for t in ticks]
+    metrics = analyze_p1_frames(frames, sent_raw, uid_names, weapon_table)
+    metrics.update({
+        "id": sc["id"],
+        "race": sc["race"],
+        "enemy_race": sc["enemy_race"],
+        "matchup": f"{sc['race'][0]}v{sc['enemy_race'][0]}",
+        "terrain": sc.get("terrain", ""),
+        "scoring_mode": sc.get("scoring_mode", "combat"),
+        "multifront": bool(sc.get("concurrent_fights") or "multifront" in sc["id"]),
+        "winner": sc["winner"],
+        "p1_lost": float(sc["p1_lost_val"]),
+        "p2_lost": float(sc["p2_lost_val"]),
+        "p1_net": float(sc["p2_lost_val"]) - float(sc["p1_lost_val"]),
+        "loops": int(end_loop - start_loop),
+        "p1_cmd_mix": summarize_wire_cmd_mix(sent_raw, start_loop, end_loop),
+        "p2_cmd_mix": summarize_wire_cmd_mix(p2_sent_raw, start_loop, end_loop),
+    })
+    return metrics
+
+
+def summarize_unit_bucket(
+    c: Counter[str],
+    streaks: list[int],
+    reload_dists: list[float],
+    step_loops: int = 4,
+) -> dict[str, Any]:
+    ir = int(c.get("in_range_ticks", 0))
+    rr = int(c.get("ready_in_range", 0))
+    cd_up = int(c.get("cd_active_in_range", 0))
+    rmv = int(c.get("ready_move_order", 0))
+    al = int(c.get("alive_ticks", 0))
+    at = int(c.get("atk_with_tag_ticks", 0))
+    nr = int(c.get("near_ready_ticks", 0))
+    shots = int(c.get("shots_fired", 0))
+    rm_denom = max(1, rmv)
+    return {
+        "in_range_ticks": ir,
+        "ready_in_range_ticks": rr,
+        "in_range_cd_uptime_pct": round(100.0 * cd_up / max(1, ir), 1),
+        "ready_move_order_pct": round(100.0 * rmv / max(1, rr), 1),
+        "ready_move_from_reload_pct": round(100.0 * c.get("sent_in_range_reloading", 0) / rm_denom, 1),
+        "ready_move_from_ready_pct": round(100.0 * c.get("sent_in_range_ready", 0) / rm_denom, 1),
+        "ready_move_from_out_of_range_pct": round(100.0 * c.get("sent_out_of_range", 0) / rm_denom, 1),
+        "reloading_move_order_pct": round(100.0 * c.get("reloading_move_order", 0) / max(1, cd_up), 1),
+        "reload_move_stride_med_t": round(quantile(reload_dists, 0.5), 2),
+        "reload_move_stride_p90_t": round(quantile(reload_dists, 0.9), 2),
+        "stuck_moving_lag_med_loops": round(quantile([float(x) for x in streaks], 0.5)),
+        "stuck_moving_lag_p90_loops": round(quantile([float(x) for x in streaks], 0.9)),
+        "mean_move_age_loops": round(c.get("ready_move_age_sum", 0) / rm_denom, 1),
+        "shots_fired": shots,
+        "shots_per_alive_sec": round(shots / max(1e-6, al * step_loops / LOOPS_PER_SEC), 2),
+        "shots_per_in_range_sec": round(shots / max(1e-6, ir * step_loops / LOOPS_PER_SEC), 2),
+        "near_range_ready_retreat_pct": round(100.0 * c.get("near_ready_retreating", 0) / max(1, nr), 1),
+        "targeting_weakest_pct": round(100.0 * c.get("targeting_weakest_ticks", 0) / max(1, at), 1),
+    }
+
+
+def summarize_blink_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(events)
+    if not n:
+        return {"total": 0}
+    rescue = [e for e in events if e["ehp_frac"] < 0.45]
+    mid = [e for e in events if 0.45 <= e["ehp_frac"] < 0.75]
+    healthy = [e for e in events if e["ehp_frac"] >= 0.75]
+    away = [e for e in events if e["delta_d"] > 1.5]
+    fwd = [e for e in events if e["delta_d"] < -1.5]
+    fwd_melee = [e for e in fwd if e["ehp_frac"] >= 0.65 and e.get("melee_after", 99.0) < 4.0]
+    hlth_out = [e for e in healthy if e["d_before"] <= 7.0 and e["d_after"] > 7.0]
+    hlth_died_cd = [e for e in healthy if not e.get("survived_157", True)]
+    rdy = [e for e in events if e["weapon_ready"]]
+    return {
+        "total": n,
+        "rescue_lt45": len(rescue),
+        "rescue_surv44_pct": round(100.0 * sum(1 for e in rescue if e.get("survived_44")) / max(1, len(rescue)), 1),
+        "mid_45_75": len(mid),
+        "healthy_ge75": len(healthy),
+        "healthy_out_of_range": len(hlth_out),
+        "healthy_died_on_7s_cd": len(hlth_died_cd),
+        "healthy_died_on_7s_cd_pct": round(100.0 * len(hlth_died_cd) / max(1, len(healthy)), 1),
+        "away": len(away),
+        "forward": len(fwd),
+        "forward_into_melee_lt4t": len(fwd_melee),
+        "forward_surv44_pct": round(100.0 * sum(1 for e in fwd if e.get("survived_44")) / max(1, len(fwd)), 1),
+        "weapon_ready_blink_pct": round(100.0 * len(rdy) / n, 1),
+        "surv44_pct": round(100.0 * sum(1 for e in events if e.get("survived_44")) / n, 1),
+        "surv88_pct": round(100.0 * sum(1 for e in events if e.get("survived_88")) / n, 1),
+    }
+
+
+def summarize_orb_results(orbs: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(orbs)
+    if not n:
+        return {"orbs_spawned": 0}
+    steered = sum(1 for o in orbs if o["steered"])
+    detonated = [o for o in orbs if o["detonated"]]
+    hits = sum(1 for o in detonated if o["hit"])
+    return {
+        "orbs_spawned": n,
+        "orbs_steered": steered,
+        "steer_rate_pct": round(100.0 * steered / n, 1),
+        "total_steer_cmds": sum(int(o["steer_cmds"]) for o in orbs),
+        "orbs_detonated": len(detonated),
+        "orbs_hit": hits,
+        "hit_rate_pct": round(100.0 * hits / max(1, len(detonated)), 1),
+        "enemy_units_hit": sum(int(o["enemy_units_hit"]) for o in detonated),
+        "friendly_units_hit": sum(int(o["friendly_units_hit"]) for o in detonated),
+        "mean_detonation_nearest_enemy_dist": round(
+            sum(float(o["nearest_enemy_dist"]) for o in orbs) / n, 2
+        ),
+    }
+
+
+def summarize_arm(
+    records: dict[str, dict[str, Any]],
+    uid_names: dict[int, str],
+    min_unit_ir: int = 80,
+) -> dict[str, Any]:
+    name_to_race = {uname: race_of_uid(uid) for uid, uname in uid_names.items()}
+    by_race_c: dict[str, Counter[str]] = defaultdict(Counter)
+    by_unit_c: dict[str, Counter[str]] = defaultdict(Counter)
+    by_race_s: dict[str, list[int]] = defaultdict(list)
+    by_unit_s: dict[str, list[int]] = defaultdict(list)
+    by_race_d: dict[str, list[float]] = defaultdict(list)
+    by_unit_d: dict[str, list[float]] = defaultdict(list)
+    all_mv: list[float] = []
+    rel_mv: list[float] = []
+    blinks: list[dict[str, Any]] = []
+    orbs: list[dict[str, Any]] = []
+
+    focus_by_race: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    p1_wire: Counter[str] = Counter()
+
+    for rec in records.values():
+        if rec.get("error"):
+            continue
+        all_mv.extend(rec["all_mv_dists"])
+        rel_mv.extend(rec["reload_mv_dists"])
+        blinks.extend(rec["blink_events"])
+        orbs.extend(rec["orb_results"])
+        p1_wire.update(rec.get("p1_cmd_mix") or {})
+
+        for r, ls in rec["race_streaks"].items():
+            by_race_s[r].extend(ls)
+        for u, ls in rec["unit_streaks"].items():
+            by_unit_s[u].extend(ls)
+        for r, ds in rec["race_reload_mv_dists"].items():
+            by_race_d[r].extend(ds)
+        for u, ds in rec["unit_reload_mv_dists"].items():
+            by_unit_d[u].extend(ds)
+        for uname, st in rec["unit_stats"].items():
+            r = name_to_race.get(uname, "Other")
+            by_unit_c[uname].update(st)
+            by_race_c[r].update(st)
+            by_race_c["ALL"].update(st)
+
+        for grp in ("ALL", rec["race"]):
+            focus_by_race[grp]["ticks"] += rec["focus_ticks"]
+            focus_by_race[grp]["conc_sum"] += rec["focus_conc_sum"]
+            focus_by_race[grp]["dtgt_sum"] += rec["distinct_tgt_sum"]
+            focus_by_race[grp]["damaged_enemy_ticks"] += rec["damaged_enemy_ticks"]
+
+    races_out = {}
+    for r in ("Protoss", "Terran", "Zerg", "ALL"):
+        dists = rel_mv if r == "ALL" else by_race_d[r]
+        races_out[r] = summarize_unit_bucket(by_race_c[r], by_race_s[r], dists)
+
+    units_out = {}
+    for uname in sorted(by_unit_c, key=lambda u: -by_unit_c[u].get("in_range_ticks", 0)):
+        if by_unit_c[uname].get("in_range_ticks", 0) < min_unit_ir:
+            continue
+        units_out[uname] = summarize_unit_bucket(by_unit_c[uname], by_unit_s[uname], by_unit_d[uname])
+
+    focus_out = {}
+    for grp in ("ALL", "Protoss", "Terran", "Zerg"):
+        d = focus_by_race[grp]
+        ft = max(1.0, d["ticks"])
+        focus_out[grp] = {
+            "focus_ticks": int(d["ticks"]),
+            "focus_concentration": round(d["conc_sum"] / ft, 3),
+            "mean_distinct_targets": round(d["dtgt_sum"] / ft, 2),
+            "damaged_enemy_persistence_ticks": int(d["damaged_enemy_ticks"]),
+        }
+
+    tot_u = max(
+        1,
+        p1_wire["direct_target_unit_cmds"]
+        + p1_wire["attack_point_unit_cmds"]
+        + p1_wire["move_unit_cmds"]
+        + p1_wire["blink_unit_cmds"]
+        + p1_wire["other_unit_cmds"],
+    )
+    wire_out = {
+        "total_unit_cmds": tot_u,
+        "direct_target_pct": round(100.0 * p1_wire["direct_target_unit_cmds"] / tot_u, 1),
+        "attack_point_pct": round(100.0 * p1_wire["attack_point_unit_cmds"] / tot_u, 1),
+        "move_pct": round(100.0 * p1_wire["move_unit_cmds"] / tot_u, 1),
+        "blink_pct": round(100.0 * p1_wire["blink_unit_cmds"] / tot_u, 1),
+        "other_pct": round(100.0 * p1_wire["other_unit_cmds"] / tot_u, 1),
+    }
+
+    return {
+        "cases": sum(1 for r in records.values() if not r.get("error")),
+        "all_move_stride_med_t": round(quantile(all_mv, 0.5), 2),
+        "all_move_stride_p90_t": round(quantile(all_mv, 0.9), 2),
+        "reload_move_stride_med_t": round(quantile(rel_mv, 0.5), 2),
+        "reload_move_stride_p90_t": round(quantile(rel_mv, 0.9), 2),
+        "by_race": races_out,
+        "by_unit": units_out,
+        "focus": focus_out,
+        "p1_wire_cmd_mix": wire_out,
+        "blink": summarize_blink_events(blinks),
+        "disruptor_orbs": summarize_orb_results(orbs),
+    }
+
+
+def summarize_swapped_trade(
+    arm_p1_recs: dict[str, dict[str, Any]],
+    base_p1_recs: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize 2N-game swapped-side trade (arm minus baseline) across matched scenario IDs."""
+    shared = sorted(set(arm_p1_recs) & set(base_p1_recs))
+    by_race: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    by_mu: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    by_mode: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    per_scenario: list[dict[str, Any]] = []
+
+    for cid in shared:
+        a = arm_p1_recs[cid]
+        b = base_p1_recs[cid]
+        if a.get("error") or b.get("error"):
+            continue
+        net_p1 = float(a["p1_net"])
+        net_p2 = -float(b["p1_net"])
+        comb = net_p1 + net_p2
+        mu = a["matchup"]
+        mode = (
+            "multifront"
+            if a["multifront"]
+            else (a["scoring_mode"] if a["scoring_mode"] != "combat" else f"combat-{a['terrain']}")
+        )
+        w1 = 1 if a["winner"] == "Mothman-P1" else 0
+        l1 = 1 if a["winner"] == "Mothman-P2" else 0
+        w2 = 1 if b["winner"] == "Mothman-P2" else 0
+        l2 = 1 if b["winner"] == "Mothman-P1" else 0
+
+        by_race[a["race"]]["games"] += 1
+        by_race[a["race"]]["net"] += net_p1
+        by_race[a["race"]]["wins"] += w1
+        by_race[a["race"]]["losses"] += l1
+
+        by_race[a["enemy_race"]]["games"] += 1
+        by_race[a["enemy_race"]]["net"] += net_p2
+        by_race[a["enemy_race"]]["wins"] += w2
+        by_race[a["enemy_race"]]["losses"] += l2
+
+        for bucket, key in ((by_mu, mu), (by_mode, mode)):
+            bucket[key]["games"] += 2
+            bucket[key]["net"] += comb
+            bucket[key]["wins"] += w1 + w2
+            bucket[key]["losses"] += l1 + l2
+
+        per_scenario.append({
+            "id": cid,
+            "matchup": mu,
+            "mode": mode,
+            "net_as_p1": round(net_p1, 1),
+            "net_as_p2": round(net_p2, 1),
+            "combined_net": round(comb, 1),
+            "winner_as_p1": a["winner"],
+            "winner_as_p2": b["winner"],
+        })
+
+    per_scenario.sort(key=lambda r: r["combined_net"])
+    total_net = sum(r["combined_net"] for r in per_scenario)
+    total_games = 2 * len(per_scenario)
+    total_wins = sum(int(d["wins"]) for d in by_race.values())
+    total_losses = sum(int(d["losses"]) for d in by_race.values())
+
+    def _clean(m: dict[str, dict[str, float]]) -> dict[str, dict[str, Any]]:
+        return {
+            k: {
+                "games": int(v["games"]),
+                "wins": int(v["wins"]),
+                "losses": int(v["losses"]),
+                "net": round(v["net"], 1),
+                "net_per_game": round(v["net"] / max(1, v["games"]), 1),
+            }
+            for k, v in sorted(m.items())
+        }
+
+    return {
+        "games": total_games,
+        "wins": total_wins,
+        "losses": total_losses,
+        "draws": total_games - total_wins - total_losses,
+        "combined_net": round(total_net, 1),
+        "net_per_game": round(total_net / max(1, total_games), 1),
+        "by_controlled_race": _clean(by_race),
+        "by_matchup": _clean(by_mu),
+        "by_mode": _clean(by_mode),
+        "worst_scenarios": per_scenario[:10],
+        "best_scenarios": list(reversed(per_scenario[-5:])),
+    }
+
+
+def load_arm_dir(
+    run_dir: Path,
+    uid_names: dict[int, str],
+    weapon_table: dict[int, list[tuple[int, float, float, float]]],
+) -> dict[str, dict[str, Any]]:
+    recs: dict[str, dict[str, Any]] = {}
+    for p in sorted(run_dir.iterdir()):
+        if p.is_dir() and (p / "arena.json").is_file():
+            recs[p.name] = analyze_case_dir(p, uid_names, weapon_table)
+    return recs
+
+
+def render_markdown(report: dict[str, Any], top_units: int = 12) -> str:
+    lines: list[str] = ["# Combat DPS, Focus-Fire, Blink, and Disruptor Audit", ""]
+    swapped = report.get("swapped_trade")
+    if swapped:
+        lines.append(
+            f"## Swapped-Side Trade ({report['primary_label']} vs {report['baseline_label']}: "
+            f"{swapped['games']} games, {swapped['wins']}W-{swapped['losses']}L-{swapped['draws']}D, "
+            f"net {swapped['combined_net']:+.1f} / {swapped['net_per_game']:+.1f}/g)"
+        )
+        lines.append("")
+        lines.append("| Controlled Race | Games | W-L | Net Trade | Net/Game |")
+        lines.append("| :--- | ---: | :---: | ---: | ---: |")
+        for r in ("Protoss", "Terran", "Zerg"):
+            d = swapped["by_controlled_race"].get(r, {})
+            if d:
+                lines.append(f"| {r} | {d['games']} | {d['wins']}-{d['losses']} | {d['net']:+.1f} | {d['net_per_game']:+.1f} |")
+        lines.append("")
+
+    arms = report["arms"]
+    lines.append("## Per-Race Weapon Uptime, Ready-Move Waste, Stride, Lag, Focus, Blink & Disruptor")
+    lines.append("")
+    lines.append(
+        "| Arm | Race | CD Uptime | RdyMvOrd | FromReload | RelStride med/p90 | Lag med/p90 | Shots/s | Focus | LowHP Ticks |"
+    )
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for label, arm in arms.items():
+        for r in ("ALL", "Protoss", "Terran", "Zerg"):
+            b = arm["by_race"][r]
+            f = arm["focus"][r]
+            lines.append(
+                f"| {label} | {r} | {b['in_range_cd_uptime_pct']:.1f}% | {b['ready_move_order_pct']:.1f}% "
+                f"| {b['ready_move_from_reload_pct']:.1f}% | {b['reload_move_stride_med_t']:.2f}/{b['reload_move_stride_p90_t']:.2f}t "
+                f"| {b['stuck_moving_lag_med_loops']}/{b['stuck_moving_lag_p90_loops']}L | {b['shots_per_alive_sec']:.2f} "
+                f"| {f['focus_concentration']:.3f} | {f['damaged_enemy_persistence_ticks']} |"
+            )
+    lines.append("")
+
+    lines.append("## Blink & DisruptorPhased Orb Summary")
+    lines.append("")
+    lines.append(
+        "| Arm | Blinks | Rescue (<45%) surv44 | Healthy (>=75%) | Died on 7s CD | Fwd Melee (<4t) | Orbs | Steer % | Hit % | Det Dist |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for label, arm in arms.items():
+        bl = arm["blink"]
+        ob = arm["disruptor_orbs"]
+        b_tot = bl.get("total", 0)
+        b_res = f"{bl.get('rescue_lt45', 0)} ({bl.get('rescue_surv44_pct', 0.0):.1f}%)" if b_tot else "-"
+        b_hlth = str(bl.get("healthy_ge75", 0)) if b_tot else "-"
+        b_cd = f"{bl.get('healthy_died_on_7s_cd', 0)} ({bl.get('healthy_died_on_7s_cd_pct', 0.0):.1f}%)" if bl.get("healthy_ge75") else "-"
+        b_fm = str(bl.get("forward_into_melee_lt4t", 0)) if b_tot else "-"
+        o_tot = ob.get("orbs_spawned", 0)
+        o_st = f"{ob.get('steer_rate_pct', 0.0):.1f}%" if o_tot else "-"
+        o_ht = f"{ob.get('hit_rate_pct', 0.0):.1f}%" if o_tot else "-"
+        o_dt = f"{ob.get('mean_detonation_nearest_enemy_dist', 0.0):.2f}t" if o_tot else "-"
+        lines.append(f"| {label} | {b_tot} | {b_res} | {b_hlth} | {b_cd} | {b_fm} | {o_tot} | {o_st} | {o_ht} | {o_dt} |")
+    lines.append("")
+
+    # Per-unit table for the primary arm (or all arms side-by-side)
+    arm_labels = list(arms.keys())
+    all_units = sorted(
+        {u for a in arms.values() for u in a["by_unit"]},
+        key=lambda u: -sum(a["by_unit"].get(u, {}).get("in_range_ticks", 0) for a in arms.values()),
+    )[:top_units]
+    if all_units:
+        lines.append(f"## Top {len(all_units)} Unit Types (P1 Matched Metrics)")
+        lines.append("")
+        lines.append("| Unit | Arm | IR Ticks | CD Uptime | RdyMvOrd | RelStride med | Lag med/p90 | Shots | Shots/s | NearRet | WeakTgt |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for uname in all_units:
+            for label in arm_labels:
+                b = arms[label]["by_unit"].get(uname)
+                if not b:
+                    continue
+                lines.append(
+                    f"| {uname} | {label} | {b['in_range_ticks']} | {b['in_range_cd_uptime_pct']:.1f}% "
+                    f"| {b['ready_move_order_pct']:.1f}% | {b['reload_move_stride_med_t']:.2f}t "
+                    f"| {b['stuck_moving_lag_med_loops']}/{b['stuck_moving_lag_p90_loops']}L | {b['shots_fired']} "
+                    f"| {b['shots_per_alive_sec']:.2f} | {b['near_range_ready_retreat_pct']:.1f}% | {b['targeting_weakest_pct']:.1f}% |"
+                )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--arm",
+        action="append",
+        default=[],
+        help="Arm run directory in LABEL=PATH format (repeatable).",
+    )
+    parser.add_argument(
+        "--v-vs-base",
+        type=Path,
+        default=None,
+        help="Swapped-side run dir where candidate is P1 and baseline is P2.",
+    )
+    parser.add_argument(
+        "--base-vs-v",
+        type=Path,
+        default=None,
+        help="Swapped-side run dir where baseline is P1 and candidate is P2.",
+    )
+    parser.add_argument("--label", default="candidate", help="Candidate label for swapped-side mode.")
+    parser.add_argument("--base-label", default="default", help="Baseline label for swapped-side mode.")
+    parser.add_argument("--min-unit-ir", type=int, default=80, help="Min in-range ticks to include unit type.")
+    parser.add_argument("--top-units", type=int, default=12, help="Max unit types in Markdown table.")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path.")
+    parser.add_argument("--md-out", type=Path, default=None, help="Optional Markdown output path.")
+    args = parser.parse_args(argv)
+
+    arm_specs: list[tuple[str, Path]] = []
+    if args.v_vs_base is not None:
+        arm_specs.append((args.label, args.v_vs_base))
+    if args.base_vs_v is not None:
+        arm_specs.append((args.base_label, args.base_vs_v))
+    for raw in args.arm:
+        if "=" not in raw:
+            parser.error(f"--arm requires LABEL=PATH, got {raw!r}")
+        lbl, pth = raw.split("=", 1)
+        arm_specs.append((lbl.strip(), Path(pth.strip())))
+    if not arm_specs:
+        parser.error("Provide --v-vs-base/--base-vs-v and/or at least one --arm LABEL=PATH")
+
+    # Locate data.pb from any arm directory
+    data_pb: Path | None = None
+    for _, rdir in arm_specs:
+        found = next(rdir.glob("*/replays/*.inputs-*/*-1/data.pb"), None)
+        if found is not None:
+            data_pb = found
+            break
+    if data_pb is None:
+        raise FileNotFoundError("Could not find data.pb inside any supplied arm directory")
+
+    uid_names, weapon_table = load_weapon_table(data_pb)
+    loaded: dict[str, dict[str, dict[str, Any]]] = {}
+    arms_summary: dict[str, Any] = {}
+    for lbl, rdir in arm_specs:
+        recs = load_arm_dir(rdir, uid_names, weapon_table)
+        loaded[lbl] = recs
+        arms_summary[lbl] = summarize_arm(recs, uid_names, min_unit_ir=args.min_unit_ir)
+
+    report: dict[str, Any] = {
+        "primary_label": arm_specs[0][0],
+        "baseline_label": arm_specs[1][0] if len(arm_specs) > 1 else "",
+        "arms": arms_summary,
+    }
+    if args.v_vs_base is not None and args.base_vs_v is not None:
+        report["swapped_trade"] = summarize_swapped_trade(loaded[args.label], loaded[args.base_label])
+
+    md = render_markdown(report, top_units=args.top_units)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md + "\n", encoding="utf-8")
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

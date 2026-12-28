@@ -382,25 +382,12 @@ pub fn combat_units(world: &World, data: &UnitData) -> Vec<u64> {
                 && !worker(u)
                 && !matches!(
                     u.kind,
-                    8 | 16
-                        | 85
-                        | 103
-                        | 106
-                        | 151
-                        | 268
-                        | 501
-                        | 687
-                        | 733
-                        | 824
-                        | 830
-                        | 892
-                        | 1911
-                        | 2588
+                    8 | 16 | 85 | 103 | 106 | 151 | 268 | 501 | 687 | 824 | 830 | 892 | 1911 | 2588
                 )
                 && data.units.get(&u.kind).is_some_and(|k| {
                     !k.structure
                         && (k.food_required > 0.
-                            || matches!(u.kind, 82 | 129 | 801 | 893)
+                            || matches!(u.kind, 82 | 129 | 733 | 801 | 893)
                             || k.ground_range > 0.
                             || k.air_range > 0.)
                 })

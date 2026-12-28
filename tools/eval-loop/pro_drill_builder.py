@@ -2645,7 +2645,7 @@ def build_noncombat_v25_suite(maps_dir: Path) -> dict[str, Any]:
                 {"transport": "bunker", "dx": -4.5, "dy": 2.0, "cargo": [["marine", 4]]},
             ],
             "p1_units": [["scv", 6, -6.8, 0.0]],
-            "p2_units": [["roach", 6, 5.5, 0.0], ["ravager", 1, 6.8, 0.0]],
+            "p2_units": [["roach", 6, 2.2, 0.0], ["ravager", 1, 3.5, 0.0]],
             "patterns": ["repair-hold", "bunker-load", "scv-repair"],
         },
         # 2. Repair hold: Planetary Fortress + 12 SCVs vs Ling/Bane (t12)

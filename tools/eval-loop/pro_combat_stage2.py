@@ -104,6 +104,7 @@ RACE_STR_TO_IDX: dict[str, int] = {
     "ZERG": 2,
 }
 ESCAPE_SELF_ABILITIES = frozenset({3, 7, 10})  # BurrowDown, MedivacBoost, CloakOn
+BLINK_ABILITIES = frozenset({13})  # Blink / ShadowStride (HP-gated in Stage-2)
 MOBILITY_POINT_ABILITIES = frozenset({13, 14})  # Blink, AdeptShade
 ECON_SCORING_MODES = frozenset({"mineral-defense", "worker-runby"})
 ECON_CATEGORIES = frozenset({"runby-defense", "mineral-defense", "worker-runby"})
@@ -153,6 +154,10 @@ class Stage2Config:
     weapon_ready_cancel_penalty: float = 0.90
     weapon_ready_idle_move_penalty: float = 0.45
     weapon_cd_kite_bonus: float = 0.40
+    healthy_long_retreat_penalty: float = 0.30
+    near_range_margin: float = 5.0
+    near_range_close_bonus: float = 0.30
+    near_range_retreat_penalty: float = 0.45
     melee_commit_bonus: float = 0.45
     melee_dance_penalty: float = 0.70
     focus_hp_thresh: float = 0.40
@@ -160,9 +165,13 @@ class Stage2Config:
     focus_kill_bonus: float = 1.25
     focus_intent_bonus: float = 0.30
     focus_missed_low_hp_penalty: float = 0.65
+    focus_out_of_range_penalty: float = 0.45
     spell_horizon: int = 64
     spell_impact_bonus: float = 0.65
     spell_base_cast_bonus: float = 0.25
+    blink_low_hp_thresh: float = 0.55
+    blink_healthy_hp_thresh: float = 0.75
+    wasted_healthy_blink_penalty: float = 0.55
     caster_death_horizon: int = 48
     caster_unused_energy_death_penalty: float = 0.85
     worker_save_bonus: float = 0.50
@@ -171,7 +180,7 @@ class Stage2Config:
     keep_unemitted_awr: bool = False
     apply_emission_ipw: bool = True
     ipw_max_factor: float = 2.5
-    target_noop_weight_share: float = 0.50
+    target_noop_weight_share: float = 0.35
 
     # Optimization & regularization
     epochs: int = 12
@@ -973,10 +982,26 @@ def _dense_micro_shaping(
                     weapon_credit = -cfg.weapon_ready_cancel_penalty
                 elif act == 0 and rec["prev_orders"][0] in (5, 6, 7, 8, 9, 11):
                     weapon_credit = -cfg.weapon_ready_idle_move_penalty
-            elif my_range >= 3.0 and act in (5, 6, 7, 8):
-                weapon_credit = cfg.weapon_cd_kite_bonus
+            elif my_range >= 3.0:
+                if act in (5, 7, 8):
+                    weapon_credit = cfg.weapon_cd_kite_bonus
+                elif act == 6:
+                    if hp_frac >= 0.55:
+                        weapon_credit = -cfg.healthy_long_retreat_penalty
+                    else:
+                        weapon_credit = 0.5 * cfg.weapon_cd_kite_bonus
+        elif (
+            my_range >= 3.0
+            and hp_frac >= 0.55
+            and weapon_ready
+            and rec["nearest_enemy_dist"] <= my_range + cfg.near_range_margin
+        ):
+            if act in (1, 2, 4):
+                weapon_credit = cfg.near_range_close_bonus
+            elif act in (5, 6):
+                weapon_credit = -cfg.near_range_retreat_penalty
 
-    # (c) Target-focus credit on low-HP enemy deaths within focus_horizon
+    # (c) Target-focus credit on low-HP IN-RANGE enemy deaths + out-of-range DirectTarget guard
     focus_credit = 0.0
     tslot = rec["target_slot"]
     if (
@@ -986,6 +1011,10 @@ def _dense_micro_shaping(
         and float(ef[tslot, 13]) > 0.5
     ):
         tgt_hp = float(ef[tslot, 14])
+        tgt_in_range = float(ef[tslot, 4]) > 0.5
+        any_enemy_in_reach = any(
+            e_mask[k] > 0.5 and float(ef[k, 4]) > 0.5 for k in range(K_ENEMIES)
+        )
         died_within = False
         tgt_tag = rec["target_tag"]
         if tgt_tag is None and rec["enemy_tags"] is not None:
@@ -1007,7 +1036,9 @@ def _dense_micro_shaping(
                     died_within = True
                     break
 
-        if tgt_hp < cfg.focus_hp_thresh:
+        if act == 3 and (not tgt_in_range) and any_enemy_in_reach:
+            focus_credit = -cfg.focus_out_of_range_penalty
+        elif tgt_hp < cfg.focus_hp_thresh and (tgt_in_range or not any_enemy_in_reach):
             focus_credit = (
                 cfg.focus_kill_bonus if died_within else cfg.focus_intent_bonus
             )
@@ -1023,7 +1054,7 @@ def _dense_micro_shaping(
             if has_low_hp_alt:
                 focus_credit = -cfg.focus_missed_low_hp_penalty
 
-    # (d) Spell-impact credit and unused-energy caster death penalty
+    # (d) Spell-impact credit (HP-gated for Blink) and unused-energy caster death penalty
     spell_credit = 0.0
     d_self = deaths.get(tag32)
     d_self_loop = int(d_self["loop"]) if d_self is not None else None
@@ -1043,7 +1074,15 @@ def _dense_micro_shaping(
         caster_survived = (
             d_self_loop is None or d_self_loop > tick + cfg.spell_horizon
         )
-        if enemy_killed_soon or caster_survived:
+        is_blink = act == 12 and rec["ability_idx"] in BLINK_ABILITIES
+        if is_blink:
+            if enemy_killed_soon or (hp_frac < cfg.blink_low_hp_thresh and caster_survived):
+                spell_credit = cfg.spell_impact_bonus
+            elif hp_frac >= cfg.blink_healthy_hp_thresh:
+                spell_credit = -cfg.wasted_healthy_blink_penalty
+            else:
+                spell_credit = 0.0
+        elif enemy_killed_soon or caster_survived:
             spell_credit = cfg.spell_impact_bonus
         else:
             spell_credit = cfg.spell_base_cast_bonus
@@ -1980,6 +2019,39 @@ def probe_live_sensitivity(
         )[2].softmax(dim=-1)
         focus_delta = float((t_low1[:, 1] - t_eq[:, 1]).mean().item())
 
+    # Probe 4 (v2.6): Stalker live p_act (ready), Blink HP selectivity, and out-of-range target rate
+    stalker_m = ak == unit_idx(74)
+    stalker_p_act_ready = 0.0
+    stalker_blink_hp_sel = 0.0
+    if stalker_m.any():
+        p11_st_rd = l_rd[stalker_m, :11].softmax(dim=-1)
+        stalker_p_act_ready = float((1.0 - p11_st_rd[:, 0]).mean().item())
+        st_hi_cast = p13_hi[stalker_m, 10:13].sum(dim=-1).mean().item()
+        st_lo_cast = p13_lo[stalker_m, 10:13].sum(dim=-1).mean().item()
+        stalker_blink_hp_sel = float(st_lo_cast - st_hi_cast)
+
+    has_in_range = ((em > 0.5) & (ef[:, :, 4] > 0.5)).any(dim=1)
+    multi_in = (em.sum(dim=1) >= 2.0) & has_in_range
+    target_oor_rate = 0.0
+    if multi_in.any():
+        t_lg = net(
+            race[multi_in],
+            ak[multi_in],
+            prev[multi_in],
+            af_rd[multi_in],
+            ek[multi_in],
+            em[multi_in],
+            ef[multi_in],
+            fk[multi_in],
+            fm[multi_in],
+            ff[multi_in],
+        )[2]
+        t_lg = t_lg.masked_fill(em[multi_in] <= 0.5, -1e9)
+        picks = t_lg.argmax(dim=-1)
+        row_i = torch.arange(picks.shape[0], device=device)
+        picked_in = ef[multi_in][row_i, picks, 4] > 0.5
+        target_oor_rate = float((~picked_in).float().mean().item())
+
     return {
         "live_weight_norms": live_column_norms(net),
         "live_noop_prob_anchor": round(live_noop_anchor, 5),
@@ -1995,6 +2067,9 @@ def probe_live_sensitivity(
         "weapon_ready_fire_active13_delta": round(fire13_rd - fire13_cd, 5),
         "weapon_ready_move_active13_delta": round(move13_rd - move13_cd, 5),
         "low_hp_slot1_focus_delta": round(focus_delta, 5),
+        "stalker_live_p_act_ready": round(stalker_p_act_ready, 5),
+        "stalker_blink_hp_selectivity": round(stalker_blink_hp_sel, 5),
+        "target_out_of_range_rate": round(target_oor_rate, 5),
     }
 
 
@@ -2841,6 +2916,18 @@ def train_stage2(
     (out_dir / "golden_vectors.json").write_text(
         json.dumps(golden, indent=2, allow_nan=False) + "\n"
     )
+    if golden.get("worker_v2_cases"):
+        (out_dir / "worker_v2_golden_vectors.json").write_text(
+            json.dumps(
+                {
+                    "worker_v2_cases": golden["worker_v2_cases"],
+                    "max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
+                },
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n"
+        )
 
     report = {
         "schema": bundle["schema"],
@@ -3461,6 +3548,18 @@ def refresh_worker_v2_stage2_bundle(
     (out_dir / "golden_vectors.json").write_text(
         json.dumps(golden, indent=2, allow_nan=False) + "\n"
     )
+    if golden.get("worker_v2_cases"):
+        (out_dir / "worker_v2_golden_vectors.json").write_text(
+            json.dumps(
+                {
+                    "worker_v2_cases": golden["worker_v2_cases"],
+                    "max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
+                },
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n"
+        )
 
     # Also write dedicated worker_v2_golden_vectors.json covering real val + live Drone-vs-Drone.
     wnet_cpu = WorkerPolicyV2Net()
@@ -3600,7 +3699,7 @@ def main() -> None:
     parser.add_argument("--unfreeze-unit-emb", action="store_true")
     parser.add_argument("--keep-v21-calibration", action="store_true")
     parser.add_argument("--keep-unemitted-awr", action="store_true")
-    parser.add_argument("--noop-weight-share", type=float, default=0.50)
+    parser.add_argument("--noop-weight-share", type=float, default=0.35)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
