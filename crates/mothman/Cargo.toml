@@ -14,6 +14,7 @@ pro-micro = []
 drill-feedback = ["pro-micro"]
 drill-choices = ["drill-feedback"]
 pro-sparring = []
+pro-hybrid = ["pro-sparring"]
 
 [dependencies]
 prost = "0.14"

@@ -980,4 +980,38 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn ladder_profiles_resolve_build_feature_default_policy() {
+        let expected = if cfg!(feature = "pro-hybrid") {
+            CombatPolicy::ProHybrid
+        } else if cfg!(feature = "pro-sparring") {
+            CombatPolicy::ProImitation
+        } else {
+            CombatPolicy::Default
+        };
+        let profiles = [
+            "--race Terran --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support",
+            "--race Terran --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
+            "--race Protoss --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support",
+            "--race Protoss --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
+            "--race Zerg --caps 540.0 260.0 900.0 --expand --gas --wait-for-support",
+            "--race Zerg --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
+            "--race Random --caps 540.0 260.0 900.0 --expand --gas --support-tech --wait-for-support",
+            "--race Random --caps 540.0 260.0 900.0 --expand --gas --rush-goal",
+        ];
+        for profile in profiles {
+            let line = format!(
+                "{profile} --GamePort 10002 --StartPort 10002 --LadderServer 127.0.0.1 --OpponentId opaque-id"
+            );
+            let cfg = options(&line);
+            assert!(matches!(cfg.mode, Mode::Join { start: 10002 }));
+            assert!(cfg.pro_policy.weights_path.is_none());
+            if std::env::var_os("MOTHMAN_COMBAT_POLICY").is_none() {
+                assert_eq!(cfg.pro_policy.policy, expected, "profile={profile}");
+            }
+            let override_default = options(&format!("{line} --combat-policy default"));
+            assert_eq!(override_default.pro_policy.policy, CombatPolicy::Default);
+        }
+    }
 }

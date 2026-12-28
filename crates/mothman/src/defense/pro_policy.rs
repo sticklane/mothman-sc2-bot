@@ -178,6 +178,8 @@ impl ProPolicyConfig {
             && !raw.trim().is_empty()
         {
             CombatPolicy::parse(&raw)?
+        } else if cfg!(feature = "pro-hybrid") {
+            CombatPolicy::ProHybrid
         } else if cfg!(feature = "pro-sparring") {
             CombatPolicy::ProImitation
         } else {
