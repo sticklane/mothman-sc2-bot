@@ -6,7 +6,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
-from fight_history import read_replay
+from fight_history import check_opening, read_replay
 from micro_duels import basename, select_cases, write_json
 from micro_receipts import capture_games
 from mix_drills import arena_module, isolated_drill
@@ -44,6 +44,7 @@ def recorded(folder):
         or not row.get("rival_sha256")
     ):
         raise ValueError(f"invalid combat recording in {folder}")
+    check_opening(replay, game["start"])
     return game_map, row, replay
 
 
@@ -174,33 +175,49 @@ def comparison(arena, bundle, name, pairs, limit=None):
         yield result
 
 
+def bundles(case, folders):
+    """Load each bundle once and validate site membership before either score."""
+    bundle = case["id"]
+    names = [f["source"]["drill_id"] for f in case["fights"]]
+    if (
+        not basename(bundle)
+        or not names
+        or not all(map(basename, names))
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError(f"invalid solo references in {bundle}")
+    runs = {arm: recorded(path / bundle) for arm, path in folders.items()}
+    if len({tuple(r["p1_start_xy"]) for _, r, _ in runs.values()}) != 1:
+        raise ValueError(f"controller starts differ for {bundle}")
+    for _, row, _ in runs.values():
+        fights = row["concurrent"]["fights"]
+        if [f["source"]["drill_id"] for f in fights] != names:
+            raise ValueError(f"site list differs from {bundle}")
+        tags = [tag for f in fights for side in f["starting_tags"] for tag in side]
+        if len(tags) != len(set(tags)):
+            raise ValueError(f"repeated starting tag in {bundle}")
+    return names, runs
+
+
+def paired_recordings(case, arms):
+    names, runs = bundles(case, {arm: path for arm, (_, path) in arms.items()})
+    for index, name in enumerate(names):
+        pairs = {
+            arm: (
+                recorded(arms[arm][0] / name),
+                rec,
+                rec[1]["concurrent"]["fights"][index],
+            )
+            for arm, rec in runs.items()
+        }
+        yield name, pairs
+
+
 def compare(cases, arms, limit):
     arena = arena_module()
     for case in cases:
-        bundle = case["id"]
-        names = [f["source"]["drill_id"] for f in case["fights"]]
-        if not names or not all(map(basename, names)) or len(set(names)) != len(names):
-            raise ValueError(f"invalid solo references in {bundle}")
-        runs = {arm: recorded(parallel / bundle) for arm, (_, parallel) in arms.items()}
-        if len({tuple(r["p1_start_xy"]) for _, r, _ in runs.values()}) != 1:
-            raise ValueError(f"controller starts differ for {bundle}")
-        for _, row, _ in runs.values():
-            fights = row["concurrent"]["fights"]
-            if [f["source"]["drill_id"] for f in fights] != names:
-                raise ValueError(f"site list differs from {bundle}")
-            tags = [tag for f in fights for side in f["starting_tags"] for tag in side]
-            if len(tags) != len(set(tags)):
-                raise ValueError(f"repeated starting tag in {bundle}")
-        for index, name in enumerate(names):
-            pairs = {
-                arm: (
-                    recorded(arms[arm][0] / name),
-                    rec,
-                    rec[1]["concurrent"]["fights"][index],
-                )
-                for arm, rec in runs.items()
-            }
-            yield from comparison(arena, bundle, name, pairs, limit)
+        for name, pairs in paired_recordings(case, arms):
+            yield from comparison(arena, case["id"], name, pairs, limit)
 
 
 def main():

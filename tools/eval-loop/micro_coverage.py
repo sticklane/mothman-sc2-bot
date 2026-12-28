@@ -107,6 +107,27 @@ def supports_fire(own, other):
     )
 
 
+def mixed_contact(own, foes):
+    """A mixed force can have both shared and incompatible local targets."""
+    domains = [u["domain"] for u in own.values() if u["domain"]]
+    return (
+        {u["air"] for u in foes.values()} == {False, True}
+        and len(domains) > 1
+        and any(3 not in d and len(d) == 1 for d in domains)
+        and any(d.intersection({1, 3}) for d in domains)
+        and any(d.intersection({2, 3}) for d in domains)
+    )
+
+
+def research_grants(commands, roster):
+    """Apply the same access rule when screening and emitting a contact."""
+    return sorted(
+        upgrade
+        for order, (upgrade, casters) in ACCESS.items()
+        if order in commands and casters.intersection(roster)
+    )
+
+
 def layout(own, direction):
     budget = 450 / len(own)
     return [
@@ -120,10 +141,35 @@ def layout(own, direction):
     ]
 
 
+def catalog_origins(value):
+    """Read replay provenance from flat cases and nested legacy catalog records."""
+    if isinstance(value, dict):
+        if origin := value.get("origin_match_id"):
+            yield origin
+        key = value.get("key")
+        if isinstance(key, str) and re.fullmatch(r"pro[0-9a-f]{64}", key):
+            yield key[3:]
+        for child in value.values():
+            yield from catalog_origins(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from catalog_origins(child)
+
+
 def supplement(
-    battles, splits, existing, units, per_matchup=5, *, related=False, support=False
+    battles,
+    splits,
+    existing,
+    units,
+    per_matchup=5,
+    *,
+    related=False,
+    support=False,
+    parallel=False,
 ):
     used_origins = {s.get("origin_match_id") for s in existing}
+    if parallel:
+        used_origins.update(catalog_origins(existing))
     signatures = set()
     covered = set()
     for case in existing:
@@ -161,6 +207,8 @@ def supplement(
             roster = frozenset(own), frozenset(foes)
             observed_keys.update(keys(matchup, roster))
             train_abilities.update(row[9])
+            if parallel and research_grants(row[9], own):
+                continue
             if (
                 (not related and origin in used_origins)
                 or (matchup, roster) in signatures
@@ -189,9 +237,10 @@ def supplement(
                 break
 
             def rank(item, matchup=matchup):
-                player, row, _, _, roster = item
+                player, row, own, foes, roster = item
                 new = keys(matchup, roster) - covered - additions
                 return (
+                    parallel and not mixed_contact(own, foes),
                     -len(new),
                     not bool(row[9]),
                     -len(roster[0]) - len(roster[1]),
@@ -203,20 +252,14 @@ def supplement(
 
             player, row, own, foes, roster = min(choices, key=rank)
             new = keys(matchup, roster) - covered - additions
-            if not new and (index >= 1 or related or support):
+            if not new and not parallel and (index >= 1 or related or support):
                 break
             origin = player["sha"]
             used_origins.add(origin)
             signatures.add((matchup, roster))
             additions.update(new)
             names = sorted({name for mu, side, name in new})
-            upgrades = sorted(
-                {
-                    upgrade
-                    for order, (upgrade, casters) in ACCESS.items()
-                    if order in row[9] and casters.intersection(own)
-                }
-            )
+            upgrades = research_grants(row[9], own)
             case = {
                 "id": f"coverage-{matchup.lower()}-{origin[:10]}",
                 "our_race": RACES[matchup[0]],
@@ -379,7 +422,16 @@ def main():
         action="store_true",
         help="diagnose vulnerable unarmed units separately from two-sided combat",
     )
+    cli.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Sample additional independent fronts, preferring mixed air and ground contacts without special research grants.",
+    )
     args = cli.parse_args()
+    if args.parallel and (args.related or args.support or args.per_matchup < 2):
+        cli.error(
+            "--parallel requires independent combat cases and at least two per matchup"
+        )
     if args.per_matchup < 1:
         cli.error("--per-matchup must be positive")
     arena = arena_module()
@@ -396,6 +448,7 @@ def main():
         args.per_matchup,
         related=args.related,
         support=args.support,
+        parallel=args.parallel,
     )
     if args.orders:
         report["whole_pro_roster"] = archive_roster(args.orders, splits, units)

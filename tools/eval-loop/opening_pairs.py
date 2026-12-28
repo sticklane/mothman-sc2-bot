@@ -63,6 +63,25 @@ def changes(left, right):
     ]
 
 
+def opponent_evidence(game):
+    """Keep the full-game evidence separate from the two-minute comparison."""
+    events = {"starts": {}, "completed": {}, "kills_by": {}}
+
+    def first(group, unit, tick):
+        if tick and unit:
+            events[group][unit] = min(tick, events[group].get(unit, tick))
+
+    for tick, player, unit, *rest in game["buildings"]:
+        if player == 2 and tick and not unit.startswith("CreepTumor"):
+            first("starts", unit, tick)
+            if len(rest) >= 3:
+                first("completed", unit, rest[2])
+    for tick, player, _, _, _, killer, *_ in game["kills"]:
+        if player == 1:
+            first("kills_by", killer, tick)
+    return events
+
+
 def inspect_game(root, row):
     path = Path(row["replay_path"])
     if not path.is_file():
@@ -75,7 +94,10 @@ def inspect_game(root, row):
     result = opening(game)
     if result:
         result["sha"] = key
-    return result
+    # A proxy can omit production at home or start after the comparison
+    # window. Keep its tracker evidence even if the opening is unknown.
+    evidence = opponent_evidence(game) if row.get("bot2_cheese_profile") else None
+    return result, evidence
 
 
 def matches(root):
@@ -99,7 +121,14 @@ def matches(root):
             record = {"run": folder.name, **pair}
             for arm in ARMS:
                 try:
-                    record[arm] = inspect_game(root, index[arm, fixture])
+                    row = index[arm, fixture]
+                    if row.get("bot2_cheese_profile"):
+                        record.setdefault("requested", {})[arm] = row[
+                            "bot2_cheese_profile"
+                        ]
+                    record[arm], evidence = inspect_game(root, row)
+                    if evidence:
+                        record.setdefault("evidence", {})[arm] = evidence
                 except (
                     OSError,
                     ValueError,
@@ -126,6 +155,37 @@ def arm_cell(item):
     return (
         f'<a href="{link}">{escape(item["opening"])} ↗</a><br>'
         f"{counts(item['production']) or 'No other tracked buildings'}<br>{location} · {item['distance']} tiles from start<br>{expand}"
+    )
+
+
+def evidence_cell(row, arm):
+    requested = row["requested"].get(arm)
+    if not requested:
+        return "No strategy requested"
+    evidence = row.get("evidence", {}).get(arm)
+    heading = f"<strong>{escape(requested)}</strong>"
+    if not evidence:
+        return heading + "<br>Replay evidence unavailable"
+
+    def listing(group):
+        items = sorted(evidence[group].items(), key=lambda x: x[1])
+        return (
+            ", ".join(
+                f"{escape(unit)} {sec // 60}:{sec % 60:02d}"
+                for unit, tick in items
+                for sec in [int(tick / FPS)]
+            )
+            or "None recorded"
+        )
+
+    return (
+        heading
+        + "<br>Started "
+        + listing("starts")
+        + "<br>Completed "
+        + listing("completed")
+        + "<br>First credited kills by unit type "
+        + listing("kills_by")
     )
 
 
@@ -169,7 +229,28 @@ Distances refer to the building furthest along that line. These checks can miss 
             f"<br>{escape(arena)}<br><small>{escape(label)}</small></td>"
             f"<td>{arm_cell(row['baseline'])}</td><td>{arm_cell(row['candidate'])}</td></tr>"
         )
-    return "".join(page) + "</tbody></table></section></html>"
+    page.append("</tbody></table></section>")
+    drills = [r for r in rows if r.get("requested")]
+    if drills:
+        page.append(
+            "<h2>Scheduled attacks and replay evidence</h2>"
+            "<p>Each pair lists the requested opponent strategy, first building starts, "
+            "first completions and first credited kills over the entire game. "
+            "A building alone cannot establish that an attack reached our base. "
+            "These events do not change the opening comparison or match score.</p>"
+            "<section><table><thead><tr><th>Fixture</th><th>Reference opponent</th>"
+            "<th>Test opponent</th></tr></thead><tbody>"
+        )
+        for row in drills:
+            bot, opp, arena, _ = row["fixture"]
+            page.append(
+                f"<tr><td>{escape(bot)} vs {escape(opp)}<br>{escape(arena)}"
+                f"<br><small>{escape(row['run'])}</small></td>"
+                f"<td>{evidence_cell(row, 'baseline')}</td>"
+                f"<td>{evidence_cell(row, 'candidate')}</td></tr>"
+            )
+        page.append("</tbody></table></section>")
+    return "".join(page) + "</html>"
 
 
 def publish(root):

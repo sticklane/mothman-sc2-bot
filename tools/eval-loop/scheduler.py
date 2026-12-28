@@ -16,8 +16,8 @@ import rust_lane
 import storage_guard
 from freeze import ARENA, BASE, REPO, ROOT, daemon, freeze
 from league_practice import credit_league
-from loop import HOME, digest, read
-from pair import make_plan, save
+from loop import HOME, digest, read, require, sha
+from pair import chunk, make_plan, save
 
 STATE = HOME / "runtime"
 STATUS = STATE / "status.json"
@@ -26,6 +26,7 @@ LANES = {
     "sc2": ["target", "screen", "drill", "external", "attack", "defense", "confirm"],
 }
 IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
+INPUTS = ("revision", "baseline", "candidate", "plan")
 
 
 def utc():
@@ -111,10 +112,13 @@ def choose(pool, state, now):
 
     def due(k):
         j = jobs.get(k, {})
+        if k == "confirm":
+            queue = state.get("confirmations")
+            return bool(queue) and (
+                j.get("target") != queue[0]["revision"] or j.get("retry", 0) <= now
+            )
         if j.get("retry", 0) > now and j.get("target") == revision:
             return False
-        if k == "confirm":
-            return state.get("confirm") == revision and j.get("confirmed") != revision
         # Fixed CPU suites replay identical inputs. Only a completed
         # comparison records the revision, so failed attempts still retry.
         if pool == "cpu" or k in ("screen", "target"):
@@ -193,6 +197,93 @@ def refresh(state, base):
     )
 
 
+def complete_pairs(result):
+    return result["valid"] == result["expected"] > 0 and not result["faults"]
+
+
+def panel_inputs(meta):
+    """Pin the screen's holdout fixtures and both immutable source identities."""
+    plan = Path(meta["plan"])
+    require((plan / "ready").is_file(), "missing plan")
+    # The active revision also includes mutable tactical incident lists.
+    # Only check inputs used for the archived ladder fixtures here.
+    details = read(plan / "details.json")
+    rows = read(plan / "confirm.json")["matches"]
+    require(
+        rows and len({digest(r) for r in rows}) == len(rows),
+        "invalid confirmation panel",
+    )
+    require(digest(read(HOME / "policy.json")) == details["policy"], "policy changed")
+    roster = {r["name"]: r for r in read(ARENA / "bots/roster.json")}
+    require(digest(roster) == details["roster"], "roster changed")
+    for name in {r["map"] for r in rows}:
+        require(
+            sha(ARENA / "maps" / f"{name}.SC2Map") == details["maps"][name],
+            "map changed",
+        )
+    pins = [
+        sha(ROOT / meta[arm] / "identity.json") for arm in ("baseline", "candidate")
+    ]
+    return digest([pins, rows, details]), rows
+
+
+def queue_confirmation(state, meta):
+    # New screens can finish between batches of an older panel. Each
+    # passing revision keeps its own plan and cursor through restarts.
+    queue = state.setdefault("confirmations", [])
+    revision = meta["revision"]
+    if state["jobs"].get("confirm", {}).get("confirmed") == revision or any(
+        p["revision"] == revision for p in queue
+    ):
+        return
+    try:
+        stamp, rows = panel_inputs(meta)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        event("confirmation_unavailable", reason=str(exc), **meta)
+        return
+    panel = {k: meta[k] for k in INPUTS}
+    panel.update(stamp=stamp, count=0, played=0, total=len(rows))
+    queue.append(panel)
+    state["confirm"] = queue[0]["revision"]
+
+
+def retire_panel(state):
+    queue = state["confirmations"]
+    queue.pop(0)
+    state["confirm"] = (
+        queue[0]["revision"] if queue else state["jobs"]["confirm"].get("confirmed")
+    )
+
+
+def migrate_confirmation(state):
+    """Recover an unstarted screen from the old single revision marker once."""
+    if "confirmations" in state:
+        return
+    state["confirmations"] = []
+    revision = state.get("confirm")
+    if not revision or state["jobs"].get("confirm", {}).get("confirmed") == revision:
+        return
+    try:
+        runs = STATE / "runs"
+        for path in runs.glob("*-confirm/job.json"):
+            if read(path)["revision"] == revision:
+                raise ValueError("legacy panel already started")
+        for path in sorted(runs.glob("*-screen/job.json"), reverse=True):
+            meta = read(path)
+            if meta["revision"] != revision:
+                continue
+            result = read(path.parent / "comparison.json")
+            require(
+                meta["lane"] == "screen" and complete_pairs(result) and result["delta"] > 0,
+                "screen did not qualify",
+            )
+            queue_confirmation(state, meta)
+            return
+        raise ValueError("missing screen")
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        event("confirmation_unavailable", reason=str(exc), revision=revision)
+
+
 def launch(pool, lane, state, lock):
     job = state["jobs"].setdefault(lane, {})
     if lane == "rust":
@@ -201,11 +292,19 @@ def launch(pool, lane, state, lock):
         details, command = rust_lane.prepare(state, job, path)
         meta = dict(lane=lane, path=str(path), start=time.time(), **details)
         return start_worker(pool, state, lock, meta, command)
-    n = job.get("count", 0)
-    if job.get("target") != state["revision"]:
+    source = state
+    if lane == "confirm":
+        source = state["confirmations"][0]
+        try:
+            stamp, _ = panel_inputs(source)
+            require(stamp == source["stamp"], "confirmation plan or snapshot changed")
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            event("confirmation_unavailable", reason=str(exc), **source)
+            retire_panel(state)
+            return None
+    n = source["count"] if lane == "confirm" else job.get("count", 0)
+    if job.get("target") != source["revision"]:
         job.update(failures=0, retry=0)
-        if lane == "confirm":
-            n = 0
     path = STATE / "runs" / f"{time.time_ns()}-{lane}"
     path.mkdir(parents=True)
     meta = dict(
@@ -213,7 +312,7 @@ def launch(pool, lane, state, lock):
         number=n,
         path=str(path),
         start=time.time(),
-        **{k: state[k] for k in ["revision", "baseline", "candidate", "plan"]},
+        **{k: source[k] for k in INPUTS},
     )
     command = [
         sys.executable,
@@ -248,6 +347,50 @@ def start_worker(pool, state, lock, meta, command):
     return proc
 
 
+def finish_confirmation(state, meta, out):
+    queue = state.get("confirmations", [])
+    if not queue or any(queue[0][k] != meta[k] for k in INPUTS):
+        # A pre-upgrade job has no frozen panel to advance.
+        event("confirmation_unavailable", reason="untracked panel", **meta)
+        return
+    panel = queue[0]
+    try:
+        stamp, rows = panel_inputs(panel)
+        require(stamp == panel["stamp"], "confirmation plan or snapshot changed")
+        require(panel["count"] == meta["number"], "unexpected confirmation batch")
+        batch = chunk(rows, meta["number"])
+        result = read(out / "comparison.json")
+        require(
+            read(out / "fixtures.json")["matches"] == batch
+            and result["expected"] == len(batch)
+            and complete_pairs(result),
+            "incomplete or invalid confirmation pairs",
+        )
+        # pair.py checks equal assets between arms. Also reject changes
+        # between batches of the same panel, including opponent packages.
+        pins = read(out / "baseline/summary.json")["ladder_worker"]["asset_pins"]
+        require(
+            panel.setdefault("roster", pins["roster_sha256"]) == pins["roster_sha256"],
+            "roster changed",
+        )
+        for group in ("maps", "opponents"):
+            seen = panel.setdefault(group, {})
+            require(isinstance(pins[group], dict) and pins[group], f"missing {group}")
+            for name, value in pins[group].items():
+                require(seen.setdefault(name, value) == value, f"{group} changed")
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        # Retain censored or invalid comparisons without rerolling them.
+        event("confirmation_incomplete", reason=str(exc), **meta)
+    else:
+        panel["count"] += 1
+        panel["played"] += len(batch)
+        if panel["played"] < len(rows):
+            return
+        state["jobs"]["confirm"]["confirmed"] = panel["revision"]
+        event("confirmation_complete", **meta)
+    retire_panel(state)
+
+
 def finish(state, pool, code):
     meta = state["active"].pop(pool)
     lane = meta["lane"]
@@ -273,16 +416,12 @@ def finish(state, pool, code):
             retry=0,
             latest=str(out),
         )
-        if lane == "confirm" and job["count"] == 6:
-            job["confirmed"] = meta["revision"]
+        if lane == "confirm":
+            finish_confirmation(state, meta, out)
         if lane == "screen":
             cmp = read(out / "comparison.json")
-            if (
-                cmp["valid"] == cmp["expected"]
-                and not cmp["faults"]
-                and cmp["delta"] > 0
-            ):
-                state["confirm"] = meta["revision"]
+            if complete_pairs(cmp) and cmp["delta"] > 0:
+                queue_confirmation(state, meta)
     else:
         fails = job.get("failures", 0) + 1
         job.update(
@@ -303,6 +442,7 @@ def publish(state):
 
 def run(lock, *, legacy=False):
     state = read(STATUS) if STATUS.exists() else {"jobs": {}, "active": {}}
+    migrate_confirmation(state)
     for pool in list(state["active"]):
         path = STATE / state["active"][pool]["path"]
         finish(state, pool, 0 if (path / "comparison.json").is_file() else -1)
@@ -361,7 +501,9 @@ def run(lock, *, legacy=False):
                         continue
                     lane = choose(pool, state, now)
                     if lane:
-                        live[pool] = launch(pool, lane, state, lock)
+                        proc = launch(pool, lane, state, lock)
+                        if proc is not None:
+                            live[pool] = proc
         publish(state)
         time.sleep(5)
     state.update(status="stopped", heartbeat=utc())

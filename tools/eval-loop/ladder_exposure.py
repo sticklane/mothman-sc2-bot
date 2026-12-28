@@ -36,7 +36,7 @@ def _checked_games(snapshot):
         or type(pair[0]) is not int
         or pair[0] <= 0
         or not isinstance(pair[1], str)
-        or pair[1] not in ENTRIES
+        or pair[1] not in doc["bots"]
         for pair in expected
     ):
         raise ValueError("Missing or invalid expected ladder match list")
@@ -103,13 +103,13 @@ def evaluate(runtime: Path, *, minimum=10, max_age_seconds=1800, now=None) -> di
         if not snapshot:
             raise ValueError("No complete verified listing for all 12 active entries")
         at, _, bots, _ = snapshot
-        uploads = {b["name"]: b["updated"] for b in bots}
+        uploads = {b["name"]: b["updated"] for b in bots if b["name"] in counts}
         age = (now - at).total_seconds()
         if age < 0 or age > max_age_seconds:
             raise ValueError(f"Stale or future ladder listing from {at.isoformat()}")
         for game in _checked_games(snapshot):
             name = game["bot"]
-            if utc_time(game["at"]) > utc_time(uploads[name]):
+            if name in counts and utc_time(game["at"]) > utc_time(uploads[name]):
                 counts[name] += 1
         for bot, n in counts.items():
             if n < minimum:

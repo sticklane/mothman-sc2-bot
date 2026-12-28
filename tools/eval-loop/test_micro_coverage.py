@@ -1,7 +1,8 @@
+import json
 import unittest
 from pathlib import Path
 
-from micro_coverage import concurrent, supplement
+from micro_coverage import catalog_origins, concurrent, mixed_contact, supplement
 from mix_drills import arena_module
 
 MARINE = {
@@ -173,3 +174,84 @@ class MicroCoverageTests(unittest.TestCase):
         self.assertEqual(case["origin_match_id"], "fresh")
         self.assertEqual(case["evidence"]["new_roster_coverage"], [])
         self.assertEqual(report["matchups"]["PvT"]["p1"]["supplemental"], 0)
+
+    def test_parallel_excludes_legacy_catalog_origins(self):
+        origins = {letter * 64 for letter in "abc"}
+        fixtures = [player(sha, ["Zealot"], ["Marine"]) for sha in sorted(origins)]
+        existing = [
+            {
+                "our_race": "Protoss",
+                "enemy_race": "Terran",
+                "fights": [
+                    {"source": {"origin_match_id": "a" * 64}},
+                    {"source": {"key": "pro" + "b" * 64}},
+                ],
+                "reference": {"pro": {"key": "pro" + "c" * 64}},
+            },
+        ]
+        splits = dict.fromkeys(origins, "train")
+        self.assertEqual(set(catalog_origins(existing)), origins)
+        self.assertEqual(
+            supplement(fixtures, splits, existing, UNITS, parallel=True)[0], []
+        )
+        self.assertTrue(supplement(fixtures, splits, existing, UNITS)[0])
+
+    def test_parallel_prefers_mixed_contacts_and_avoids_research_grants(self):
+        mixed = player(
+            "mixed", ["Zealot", "Stalker"], ["Stalker", "Phoenix"], matchup="PvP"
+        )
+        research = player(
+            "research",
+            ["Zealot", "Stalker", "Phoenix"],
+            ["Zealot", "Phoenix"],
+            ["Blink"],
+            matchup="PvP",
+        )
+        fallback = player(
+            "fallback",
+            ["Zealot", "Stalker", "Phoenix"],
+            ["Stalker"],
+            matchup="PvP",
+        )
+        splits = dict.fromkeys(("mixed", "research", "fallback"), "train")
+        cases, _ = supplement(
+            [fallback, mixed, research], splits, [], UNITS, parallel=True
+        )
+        self.assertEqual([r["origin_match_id"] for r in cases], ["mixed", "fallback"])
+        self.assertTrue(all("p1_upgrades" not in case for case in cases))
+
+    def test_mixed_contact_requires_a_restricted_shooter_and_both_domains(self):
+        targets = {"ground": ZEALOT, "air": PHOENIX}
+        self.assertTrue(mixed_contact({"a": ZEALOT, "b": PHOENIX}, targets))
+        self.assertFalse(mixed_contact({"a": STALKER, "b": MARINE}, targets))
+        self.assertFalse(mixed_contact({"a": ZEALOT, "b": ZEALOT}, targets))
+        self.assertFalse(mixed_contact(targets, {"ground": ZEALOT}))
+
+    def test_parallel_skips_stim_only_for_units_that_can_use_it(self):
+        units = dict(
+            UNITS, reaper=dict(MARINE, name="Reaper", slug="reaper", domain={1})
+        )
+        players = [
+            player(key, [kind], ["Zealot"], ["Stim"], matchup="TvP")
+            for key, kind in (("a", "Marine"), ("b", "Reaper"))
+        ]
+        cases, _ = supplement(
+            players, dict.fromkeys("ab", "train"), [], units, parallel=True
+        )
+        self.assertEqual([case["origin_match_id"] for case in cases], ["b"])
+        self.assertNotIn("p1_upgrades", cases[0])
+
+    def test_transfer_contains_nine_bundles_without_research_grants(self):
+        path = Path(__file__).with_name("combat-practice") / "transfer.json"
+        arena = arena_module()
+        self.assertFalse(arena.validate_scenarios(arena.load_scenarios(str(path))))
+        cases = json.loads(path.read_text())["scenarios"]
+        self.assertCountEqual(
+            [(case["our_race"][0], case["enemy_race"][0]) for case in cases],
+            [(ours, enemy) for ours in "PTZ" for enemy in "PTZ"],
+        )
+        for case in cases:
+            self.assertEqual(len(case["fights"]), 3)
+            self.assertFalse(case.get("p1_upgrades"))
+            self.assertFalse(case.get("p2_upgrades"))
+        self.assertEqual(len(set(catalog_origins(cases))), 27)

@@ -257,6 +257,10 @@ def validate_capture(target, case, result, *, requested_start=None):
         raise ValueError(
             f"two-base validation failed: {result.get('two_base_errors', [])}"
         )
+    if "Zerg" in (case["our_race"], case["enemy_race"]):
+        from fight_history import check_opening, read_replay
+
+        check_opening(read_replay(replays[0]), start)
 
 
 def require_capture_space(output):

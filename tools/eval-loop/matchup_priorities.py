@@ -192,21 +192,21 @@ def lookup(session, missing):
     return {n: pregame(p) for n, p in pages.items()}
 
 
-def join(session, games, cache):
+def join(session, games, cache, *, cached_only=False):
     found = {}
     missing = []
     for g in games:
-        if not g["after_upload"]:
-            continue
         existing = cache.get(str(g["id"]), {})
         if (
             type(existing.get("elo")) is int
             and existing["elo"] > 0
-            and all(existing.get(k) == v for k, v in g.items())
+            and all(existing.get(k) == v for k, v in g.items() if k != "after_upload")
         ):
-            found[str(g["id"])] = existing
+            found[str(g["id"])] = dict(g, elo=existing["elo"])
         else:
             missing.append(g)
+    if cached_only:
+        return found
     records = lookup(session, missing)
     for g in missing:
         elo, delta, result = records[g["opp"]][g["id"]]
@@ -221,6 +221,84 @@ def join(session, games, cache):
     return found
 
 
+WINDOWS = (25, 50, 100)
+
+
+def windows(games):
+    # Select by verified start time before joining opponent ratings. Never
+    # replace a missing recent result with an easier-to-rate older one.
+    grouped = defaultdict(list)
+    for g in games:
+        grouped[g["bot"]].append(g)
+    return {
+        name: sorted(rows, key=lambda g: (g["at"], g["id"]), reverse=True)[
+            : max(WINDOWS)
+        ]
+        for name, rows in grouped.items()
+    }
+
+
+def rolling(games, rated):
+    report = {}
+    for name, rows in windows(games).items():
+        scores = {}
+        for n in WINDOWS:
+            sample = [rated.get(str(g["id"])) for g in rows[:n]]
+            if None not in sample:
+                scores[str(n)] = estimate(sample)["elo"]
+        report[name] = {"count": len(rows), "scores": scores}
+    return report
+
+
+def rolling_panel(report, bots):
+    from html import escape
+
+    from scorecard import utc_time
+
+    if not report.get("rolling"):
+        return ""
+    current_games = defaultdict(list)
+    for game in report["games"].values():
+        if game["after_upload"]:
+            current_games[game["bot"]].append(game)
+    rows = []
+    for bot in sorted(bots, key=lambda b: b["name"]):
+        name = bot["name"]
+        record = report["rolling"].get(name, {})
+        count = record.get("count", 0)
+        release = "&mdash;"
+        uploaded = utc_time(report["uploads"].get(name))
+        if (
+            uploaded
+            and uploaded == utc_time(bot.get("updated"))
+            and current_games[name]
+        ):
+            result = estimate(current_games[name])
+            release = f"{result['elo']} ({result['games']})"
+        cells = []
+        previous = 0
+        for n in WINDOWS:
+            rating = record.get("scores", {}).get(str(n))
+            value = "&mdash;" if rating is None else str(rating)
+            if count <= previous:
+                value = "&mdash;"
+            elif rating is None:
+                value = "Incomplete"
+            elif count < n:
+                value = f"{rating} ({count})"
+            previous = n
+            cells.append(f"<td>{value}</td>")
+        rows.append(
+            f"<tr><th>{escape(name.removeprefix('Mothman-'))}</th><td>{bot.get('elo') or '&mdash;'}</td><td>{release}</td>{''.join(cells)}</tr>"
+        )
+    date = escape(report["at"][:19].replace("T", " "))
+    return f"""<details open><summary>Synthetic Elo across releases</summary>
+    <p>External games through {date} UTC, ordered by start time. Each window uses opponent pregame ratings and one added draw at the average opponent rating. Account history can span engine changes.</p>
+    <div style="overflow-x:auto"><table><thead><tr><th>Bot</th><th>Ladder</th><th>Since upload</th><th>Last 25</th><th>Last 50</th><th>Last 100</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody></table></div>
+    <p>Parentheses show sample size. A short sample appears once. Incomplete means a pregame rating is missing. A dash means no additional games or an unverified upload.</p></details>"""
+
+
 def refresh(root, session, write):
     from games import document
     from performance import recent
@@ -233,19 +311,34 @@ def refresh(root, session, write):
     if not data:
         return
     path = root / "matchup-priorities.json"
-    games = join(session, data["games"], document(path).get("games", {}))
+    cache = document(path).get("games", {})
+    games = join(session, [g for g in data["games"] if g["after_upload"]], cache)
+    history = [
+        g
+        for rows in windows(data["games"]).values()
+        for g in rows
+        if not g["after_upload"]
+    ]
+    # Historical lookup failures must not discard the release report or
+    # cached pregame ratings that still match the refreshed result.
+    games.update(join(session, history, cache, cached_only=True))
+    try:
+        games.update(join(session, history, cache))
+    except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+        print(f"Rolling Elo backfill incomplete ({type(error).__name__})")
     report = {
         "at": data["at"],
         "target": TARGET,
         "uploads": data["uploads"],
         "games": games,
         "entries": priorities(games.values()),
+        "rolling": rolling(data["games"], games),
     }
     write(path, report)
     print(f"Matchup priorities from {len(games)} rated external games")
 
 
-def current(snapshot):
+def current_report(snapshot):
     from games import document
 
     if not snapshot:
@@ -258,7 +351,11 @@ def current(snapshot):
         or report.get("uploads") != {b["name"]: b["updated"] for b in bots}
     ):
         return {}
-    return report.get("entries", {})
+    return report
+
+
+def current(snapshot):
+    return current_report(snapshot).get("entries", {})
 
 
 def supplement(entries, items, candidates, block=0):

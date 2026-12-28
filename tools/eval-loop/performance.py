@@ -230,7 +230,7 @@ def _confirmed_interruption(folder, row):
 
 def recent(snapshot):
     """Return only recorded outcomes. The listing lacks opponent pregame Elo."""
-    from scorecard import ENTRIES, utc_time
+    from scorecard import REPLAY_ENTRIES, utc_time
 
     at, coverage, bots, doc = snapshot
     since = utc_time(doc.get("since"))
@@ -255,7 +255,8 @@ def recent(snapshot):
             type(mid) is not int
             or mid < 1
             or not isinstance(bot, str)
-            or bot not in ENTRIES
+            or bot not in REPLAY_ENTRIES
+            or bot not in uploaded
         ):
             rejected["Invalid entry"] += 1
             continue
@@ -270,7 +271,7 @@ def recent(snapshot):
         if (
             (mid, bot) not in expected
             or (mid, bot) in unverified
-            or r["version"] != ENTRIES[bot]
+            or r["version"] != REPLAY_ENTRIES[bot]
             or not started
             or not since <= started <= at
             or not isinstance(mu, str)

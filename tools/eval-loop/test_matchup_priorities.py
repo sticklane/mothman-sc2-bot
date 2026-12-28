@@ -142,3 +142,120 @@ class MatchupTests(unittest.TestCase):
             priority.supplement(labels, items, set(items), n)[0] for n in range(4)
         ]
         self.assertEqual(selected, list("PTPZ"))
+
+    def test_rolling_windows_keep_history_and_exclude_older_games(self):
+        rows = [
+            game(i, result="win" if i > 75 else "loss")
+            | {"at": f"{i:04}", "after_upload": i == 100}
+            for i in range(101)
+        ]
+        rows.reverse()
+        rated = {str(g["id"]): g for g in rows}
+        scores = priority.rolling(rows, rated)["Mothman-X2"]["scores"]
+        for n in (25, 50, 100):
+            self.assertEqual(scores[str(n)], priority.estimate(rows[:n])["elo"])
+        self.assertEqual(
+            priority.priorities(rows)["Mothman-X2"]["cells"]["T"]["games"], 1
+        )
+        del rated["70"]
+        self.assertEqual(
+            priority.rolling(rows, rated)["Mothman-X2"]["scores"], {"25": scores["25"]}
+        )
+
+    def test_reuse_opponent_rating_across_deployments(self):
+        old = game()
+        before = old | {"after_upload": False}
+        del before["elo"]
+        result = priority.join(None, [before], {"1": old})
+        self.assertEqual(result["1"]["elo"], 1700)
+        self.assertFalse(result["1"]["after_upload"])
+        self.assertEqual(priority.priorities(result.values()), {})
+        self.assertFalse(
+            priority.join(None, [before | {"opp": "B"}], {"1": old}, cached_only=True)
+        )
+
+    def test_rolling_panel_short_sample_survives_changed_upload(self):
+        stamp = "2026-12-24T00:00:00Z"
+        row = game() | {"at": stamp, "bot": "Mothman-XR"}
+        rated = {"1": row}
+        report = {
+            "at": stamp,
+            "games": rated,
+            "rolling": priority.rolling([row], rated),
+            "uploads": {row["bot"]: stamp},
+        }
+        bot = {"name": row["bot"], "elo": 1535, "updated": stamp}
+        score = str(priority.estimate([row])["elo"]) + " (1)"
+        self.assertEqual(priority.rolling_panel(report, [bot]).count(score), 2)
+        page = priority.rolling_panel(
+            report, [bot | {"updated": "2026-12-25T00:00:00Z"}]
+        )
+        self.assertEqual(page.count(score), 1)
+        self.assertIn("Last 100", page)
+
+    def test_expanded_dashboard_rolls_forward_without_changing_training_priority(self):
+        import scorecard
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            review = root / "replay-review-test"
+            runtime = root / "eval-loop/runtime"
+            ratings = runtime / "ratings"
+            review.mkdir()
+            ratings.mkdir(parents=True)
+            stamp = "2026-12-24T01:00:00+00:00"
+            roster = {
+                name: {
+                    "version": version,
+                    "active": True,
+                    "elo": 1500,
+                    "uploaded_at": stamp,
+                }
+                for name, version in scorecard.REPLAY_ENTRIES.items()
+            }
+            coverage = {
+                "bots": roster,
+                "updated_at": stamp,
+                "since": "2026-12-23T00:00:00Z",
+                "expected": [[1, "Mothman-XR"]],
+            }
+            (review / "coverage.json").write_text(json.dumps(coverage))
+            event = {
+                "id": 1,
+                "name": "Mothman-XR",
+                "version": "vr",
+                "enemy": "A",
+                "race": "P",
+                "matchup": "PvT",
+                "time": "2026-12-24T00:00:00Z",
+                "outcome": "LOSS",
+                "reason": "PLAYER2WIN",
+                "delta": -4,
+            }
+            (review / "all-events.json").write_text(json.dumps([event]))
+            bots = [
+                {
+                    "name": name,
+                    "active": True,
+                    "engine": engine,
+                    "elo": 1500,
+                    "updated": stamp,
+                }
+                for name, engine in scorecard.ENGINES.items()
+            ]
+            current = ratings / "current.json"
+            current.write_text(
+                json.dumps({"at": "2026-12-24T02:00:00+00:00", "bots": bots})
+            )
+            with patch.object(
+                priority, "lookup", return_value={"A": {1: (1700, 4, "WIN")}}
+            ):
+                priority.refresh(review, None, lambda p, d: p.write_text(json.dumps(d)))
+            report = priority.current_report(scorecard.replay_snapshot(root))
+            self.assertEqual(report["entries"], {})
+            self.assertEqual(report["rolling"]["Mothman-XR"]["count"], 1)
+            self.assertIn("Synthetic Elo across releases", scorecard.ladder(runtime))
+            current.unlink()
+            page = scorecard.ladder(runtime)
+            self.assertIn("0 of 16 entries", page)
+            self.assertIn("Rust cheese", page)

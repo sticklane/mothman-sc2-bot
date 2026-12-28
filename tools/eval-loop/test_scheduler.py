@@ -838,12 +838,16 @@ class SchedulerTests(unittest.TestCase):
             state["jobs"][k] = {"retry": 200, "target": "r"}
         self.assertIsNone(s.choose("sc2", state, 100))
         state["confirm"] = "r"
+        # A revision string from an older scheduler cannot pin a plan.
+        self.assertIsNone(s.choose("sc2", state, 100))
+        state["confirmations"] = [{"revision": "r"}]
         self.assertEqual(s.choose("sc2", state, 100), "confirm")
-        state["jobs"]["confirm"] = {"confirmed": "r"}
+        state["jobs"]["confirm"] = {"target": "r", "retry": 200}
         self.assertIsNone(s.choose("sc2", state, 100))
 
     @patch("scheduler.event")
-    def test_completion(self, _):
+    @patch("scheduler.queue_confirmation")
+    def test_completion(self, queue, _):
         with tempfile.TemporaryDirectory() as tmp:
             state = self.state
             job = state["jobs"]["screen"] = {"target": "r"}
@@ -852,14 +856,15 @@ class SchedulerTests(unittest.TestCase):
             s.finish(state, "sc2", 2)
             self.assertEqual(job["failures"], 1)
             self.assertNotIn("count", job)
-            for valid in (1, 2):
+            for valid, faults in [(1, []), (2, ["crash"]), (2, [])]:
                 state["active"]["sc2"] = meta
                 save(
                     Path(tmp) / "comparison.json",
-                    {"valid": valid, "expected": 2, "delta": 1, "faults": []},
+                    {"valid": valid, "expected": 2, "delta": 1, "faults": faults},
                 )
                 s.finish(state, "sc2", 0)
-                self.assertEqual(state.get("confirm"), "r" if valid == 2 else None)
+                self.assertEqual(queue.called, valid == 2 and not faults)
+            queue.assert_called_once_with(state, meta)
             self.assertEqual(job["failures"], 0)
             state["sc2_blocker"] = "<script>unsafe</script>"
             render(state, s.LANES, Path(tmp))
@@ -876,6 +881,14 @@ class SchedulerTests(unittest.TestCase):
             page = (root / "index.html").read_text()
             self.assertIn('href="opening-review-2026-12-15.html"', page)
             self.assertNotIn("opening-review-2026-12-12.html", page)
+
+    def test_earlier_follow_up_remains_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.state["confirmations"] = [{"revision": "earlier", "played": 4, "total": 36}]
+            render(self.state, s.LANES, Path(tmp))
+            page = (Path(tmp) / "index.html").read_text()
+            self.assertIn("Follow-up matchups</td><td>queued", page)
+            self.assertIn("<code>earlier</code> · 4 / 36 pairs", page)
 
     def test_macro_failure_is_data(self):
         row = {
@@ -1104,6 +1117,179 @@ class GameTests(unittest.TestCase):
             self.assertEqual(early, 1)
             self.assertIn("0:05", text)
             self.assertIn("Mothman 2", text)
+
+
+class ConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(
+            patch.multiple(
+                s, STATE=self.root, ROOT=self.root, HOME=self.root, ARENA=self.root
+            )
+        )
+        self.worker = self.enterContext(patch("scheduler.subprocess.Popen"))
+        for folder in ("bots", "maps", "base", "candidate", "new"):
+            (self.root / folder).mkdir()
+        for filename in (
+            "bots/roster.json",
+            "policy.json",
+            "maps/m.SC2Map",
+            "base/identity.json",
+            "candidate/identity.json",
+            "new/identity.json",
+        ):
+            save(self.root / filename, {})
+        self.state = {"active": {}, "jobs": {"screen": {}}}
+        self.screen("candidate", 36)
+
+    def screen(self, name, n):
+        plan = self.root / (name + "-plan")
+        plan.mkdir()
+        (plan / "ready").touch()
+        save(
+            plan / "details.json",
+            {
+                "maps": {"m": s.sha(self.root / "maps/m.SC2Map")},
+                "policy": digest({}),
+                "roster": digest({}),
+            },
+        )
+        save(
+            plan / "confirm.json",
+            {"matches": [{"map": "m", "random_seed": i} for i in range(n)]},
+        )
+        save(
+            plan / "comparison.json",
+            {"valid": 12, "expected": 12, "delta": 1, "faults": []},
+        )
+        self.state["active"]["sc2"] = {
+            "lane": "screen",
+            "number": 0,
+            "revision": "revision-" + name,
+            "candidate": name,
+            "baseline": "base",
+            "plan": str(plan),
+            "path": str(plan),
+        }
+        # The working tree and the screen plan have already advanced.
+        self.state.update(
+            revision="latest", baseline="base", candidate="edited", plan="next"
+        )
+        s.finish(self.state, "sc2", 0)
+
+    def launch(self):
+        with (self.root / "lock").open("a") as lock:
+            return s.launch("sc2", "confirm", self.state, lock)
+
+    def batch(self, name, n, *, invalid=False, package="pkg"):
+        self.launch()
+        meta = self.state["active"]["sc2"]
+        self.assertEqual((meta["candidate"], meta["number"]), (name, n))
+        plan = self.root / (name + "-plan")
+        command = self.worker.call_args.args[0]
+        self.assertEqual(command[-5:-3], [self.root / "base", self.root / name])
+        self.assertEqual(command[-2:], [str(n), str(plan)])
+        out = Path(meta["path"])
+        rows = chunk(read(plan / "confirm.json")["matches"], n)
+        save(out / "fixtures.json", {"matches": rows})
+        save(
+            out / "comparison.json",
+            {
+                "valid": len(rows) - int(invalid),
+                "expected": len(rows),
+                "faults": [],
+            },
+        )
+        (out / "baseline").mkdir()
+        pins = {
+            "roster_sha256": "r",
+            "maps": {"m": "a"},
+            "opponents": {"enemy": package},
+        }
+        save(out / "baseline/summary.json", {"ladder_worker": {"asset_pins": pins}})
+        s.finish(self.state, "sc2", 0)
+
+    def test_migrate_unstarted_qualified_revision_only_once(self):
+        panel = self.state.pop("confirmations")[0]
+        screen = self.root / "runs" / "001-screen"
+        screen.mkdir(parents=True)
+        meta = {k: panel[k] for k in s.INPUTS}
+        save(screen / "job.json", dict(meta, lane="screen"))
+        result = read(Path(meta["plan"]) / "comparison.json")
+        save(screen / "comparison.json", result)
+        s.migrate_confirmation(self.state)
+        self.assertEqual(self.state["confirmations"], [panel])
+        self.state["confirmations"].clear()
+        s.migrate_confirmation(self.state)
+        self.assertFalse(self.state["confirmations"])
+        del self.state["confirmations"]
+        save(screen / "comparison.json", dict(result, valid=11))
+        s.migrate_confirmation(self.state)
+        self.assertFalse(self.state["confirmations"])
+        del self.state["confirmations"]
+        save(screen / "comparison.json", result)
+        prior = screen.parent / "002-confirm"
+        prior.mkdir()
+        save(prior / "job.json", dict(meta, lane="confirm"))
+        s.migrate_confirmation(self.state)
+        self.assertFalse(self.state["confirmations"])
+
+    def test_pinned_panel_survives_edits_retry_restart_and_a_second_screen(self):
+        for lane in s.LANES["sc2"][:-1]:
+            self.state["jobs"].setdefault(lane, {})["started"] = 1
+        self.assertEqual(s.choose("sc2", self.state, 100), "confirm")
+        self.launch()
+        s.finish(self.state, "sc2", 1)
+        self.assertNotEqual(s.choose("sc2", self.state, 100), "confirm")
+        self.batch("candidate", 0)
+        self.screen("new", 5)
+        save(self.root / "incidents.json", ["another tactical drill"])
+        save(self.root / "status.json", self.state)
+        self.state = read(self.root / "status.json")
+        job = self.state["jobs"]["confirm"]
+        for n in range(1, 9):
+            self.assertNotIn("confirmed", job)
+            self.batch("candidate", n)
+        self.assertEqual(job["confirmed"], "revision-candidate")
+        self.batch("new", 0)
+        self.batch("new", 1)
+        self.assertEqual(job["confirmed"], "revision-new")
+        self.assertFalse(self.state["confirmations"])
+
+    def test_missing_snapshot_never_substitutes_current_source(self):
+        self.screen("new", 4)
+        (self.root / "candidate/identity.json").unlink()
+        self.assertIsNone(self.launch())
+        self.worker.assert_not_called()
+        self.assertFalse(self.state["active"])
+        self.assertIn(
+            "confirmation_unavailable", (self.root / "events.jsonl").read_text()
+        )
+        self.batch("new", 0)
+
+    def test_changed_plan_never_launches(self):
+        save(
+            self.root / "candidate-plan/confirm.json",
+            {"matches": [{"map": "m", "random_seed": 900}]},
+        )
+        self.assertIsNone(self.launch())
+        self.worker.assert_not_called()
+
+    def test_changed_map_never_launches(self):
+        (self.root / "maps/m.SC2Map").write_bytes(b"new")
+        self.assertIsNone(self.launch())
+        self.worker.assert_not_called()
+
+    def test_invalid_pair_cannot_complete_panel(self):
+        self.batch("candidate", 0, invalid=True)
+        self.assertNotIn("confirmed", self.state["jobs"]["confirm"])
+        self.assertFalse(self.state["confirmations"])
+
+    def test_changed_opponent_between_batches_disqualifies_panel(self):
+        self.batch("candidate", 0)
+        self.batch("candidate", 1, package="updated")
+        self.assertFalse(self.state["confirmations"])
+        self.assertIn("opponents changed", (self.root / "events.jsonl").read_text())
 
 
 if __name__ == "__main__":

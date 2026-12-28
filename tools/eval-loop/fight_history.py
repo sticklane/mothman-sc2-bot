@@ -151,11 +151,20 @@ def eligible(row, spec):
             return "unconfirmed upgrades"
 
 
+def check_opening(game, start):
+    # Killing Zerg structures during setup can spawn unlisted attackers.
+    # Check the tracker because the setup filter can hide them from a bot.
+    for tag, (born, _, kind, _, _) in game.births.items():
+        if kind == "broodling" and born <= start < game.deaths.get(tag, math.inf):
+            raise ValueError("setup Broodling alive at release")
+
+
 def reconstruct(game, row, spec, estimate):
     start = row["start_loop"]
     stop = min(start + HORIZON, row["end_loop"])
     if game.end < row["end_loop"]:
         raise ValueError("truncated replay")
+    check_opening(game, start)
     if tuple(game.bases.get(z, (None,))[0] for z in (1, 2)) != (
         row["race"],
         row["enemy_race"],

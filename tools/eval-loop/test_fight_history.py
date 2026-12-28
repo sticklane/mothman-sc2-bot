@@ -55,6 +55,14 @@ class FightHistoryTest(unittest.TestCase):
     def sample(self, estimate=False):
         return reconstruct(self.game, self.row, self.spec, estimate)
 
+    def test_setup_attackers_must_be_gone_at_release(self):
+        self.game.births[333] = (12, 2, "broodling", 79, 88)
+        with self.assertRaisesRegex(ValueError, "Broodling alive"):
+            self.sample()
+        self.game.deaths[333] = self.row["start_loop"]
+        self.game.births[444] = (21, 2, "broodling", 79, 88)
+        self.assertEqual(self.sample()["start_loop"], 20)
+
     def test_boundary_and_estimates(self):
         self.assertIsNone(eligible(self.row, self.spec))
         self.game.changes.append((200, 111, "archon"))

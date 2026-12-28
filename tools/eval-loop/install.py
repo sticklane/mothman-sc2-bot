@@ -99,6 +99,8 @@ FILES = (
     "ladder_worker.py",
     "league_practice.py",
     "loop.py",
+    "opening_pairs.py",
+    "test_opening_pairs.py",
     "media.py",
     "mothman-local-eval.service",
     "mothman-replay-review.service",

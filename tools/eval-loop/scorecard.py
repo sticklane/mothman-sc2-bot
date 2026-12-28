@@ -151,6 +151,9 @@ ENGINES = {
 RUSH_ENTRIES = ENGINES.keys() - ENTRIES.keys()
 
 
+REPLAY_ENTRIES = ENTRIES | dict.fromkeys(RUSH_ENTRIES, "vr")
+
+
 def utc_time(value):
     """Normalize offset-aware AI Arena timestamps before comparing snapshots."""
     if not isinstance(value, str):
@@ -175,7 +178,7 @@ def replay_snapshot(arena):
             not at
             or doc.get("competition_id", 38) != 38
             or not isinstance(roster, dict)
-            or roster.keys() != ENTRIES.keys()
+            or roster.keys() not in (ENTRIES.keys(), REPLAY_ENTRIES.keys())
             or (best and at <= best[0])
         ):
             continue
@@ -188,7 +191,7 @@ def replay_snapshot(arena):
                 row.get("active") is not True
                 or type(row.get("elo")) is not int
                 or row["elo"] <= 0
-                or row.get("version", ENTRIES[name]) != ENTRIES[name]
+                or row.get("version", REPLAY_ENTRIES[name]) != REPLAY_ENTRIES[name]
                 or not uploaded
                 or uploaded > at
             ):
@@ -289,9 +292,14 @@ def standings(root, snapshot=None):
                     "bots": bots,
                 },
             )
-    if snapshot and (not latest or snapshot[0] >= latest[0]):
+    if snapshot:
         at, path, bots, _ = snapshot
-        latest = at, {"at": at.isoformat(), "source": path.parent.name, "bots": bots}
+        report = {"at": at.isoformat(), "source": path.parent.name, "bots": bots}
+        if len(bots) == len(ENGINES):
+            if not expanded or at >= expanded[0]:
+                expanded = at, report | {"roster_size": len(ENGINES)}
+        elif not latest or at >= latest[0]:
+            latest = at, report
     if expanded:
         expanded[1]["bots"].sort(key=lambda b: -(b["elo"] or 0))
         return expanded[1]
@@ -338,13 +346,15 @@ def latest_report(root, target):
     latest = standings(root)
     if not latest:
         return None
-    from matchup_priorities import TARGET, current, panel
+    from matchup_priorities import TARGET, current_report, panel, rolling_panel
 
     priorities = ""
-    if "source" in latest and target == TARGET:
+    if target == TARGET:
         snapshot = replay_snapshot(root.resolve().parent.parent)
-        if snapshot and snapshot[0].isoformat() == latest["at"]:
-            priorities = panel(current(snapshot))
+        report = current_report(snapshot)
+        priorities = rolling_panel(report, latest["bots"])
+        if snapshot and snapshot[0] == utc_time(latest["at"]):
+            priorities += panel(report.get("entries", {}))
     bots = latest["bots"]
     ratings = {b["name"]: b["elo"] for b in bots}
     expanded = latest.get("roster_size") == len(ENGINES)

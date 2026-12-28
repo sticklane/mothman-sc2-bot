@@ -4,7 +4,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from opening_pairs import changes, matches, opening, report
+from opening_pairs import (
+    changes,
+    inspect_game,
+    matches,
+    opening,
+    opponent_evidence,
+    report,
+)
 
 
 def game(*buildings):
@@ -21,6 +28,54 @@ def game(*buildings):
 
 
 class OpeningTests(unittest.TestCase):
+    def test_no_early_production_still_records_late_attack(self):
+        doc = game((3200, "PhotonCannon", 120, 15))
+        row = {"replay_path": __file__, "bot2_cheese_profile": "cannon-rush"}
+        with patch("opening_pairs.load", return_value=doc):
+            early, evidence = inspect_game(Path("."), row)
+        self.assertIsNone(early)
+        self.assertEqual(evidence["starts"], {"PhotonCannon": 3200})
+
+    def test_requested_attack_keeps_full_game_evidence_separate_from_opening(self):
+        doc = game((430, "SpawningPool", 15, 15))
+        doc["bases"]["2"][0] = "Z"
+        doc["end"] = 19000
+        doc["buildings"].extend(
+            [
+                [6000, 1, "NydusCanal", 12, 15, 6200],
+                [9000, 2, "NydusNetwork", 10, 10, 10000],
+                [11500, 2, "NydusCanal", 121, 17, None],
+            ]
+        )
+        doc["kills"] = [
+            [15100, 1, "Probe", 42, 53, "Zergling", False],
+            [15200, 2, "Drone", 42, 53, "Marine", False],
+        ]
+        evidence = opponent_evidence(doc)
+        self.assertEqual(evidence["starts"]["NydusCanal"], 11500)
+        self.assertEqual(evidence["completed"], {"NydusNetwork": 10000})
+        self.assertEqual(evidence["kills_by"], {"Zergling": 15100})
+        left = opening(doc)
+        right = dict(left)
+        self.assertEqual(changes(left, right), [])
+        html = report(
+            [
+                {
+                    "fixture": ["Bot", "Other", "Map", 9],
+                    "delta": 0,
+                    "run": "1-defense",
+                    "requested": {"baseline": "<nydus>", "candidate": "nydus"},
+                    "baseline": left,
+                    "candidate": right,
+                    "evidence": {"candidate": evidence},
+                    "differences": [],
+                }
+            ]
+        )
+        self.assertIn("NydusCanal 8:33", html)
+        self.assertIn("&lt;nydus&gt;", html)
+        self.assertIn("Replay evidence unavailable", html)
+
     def test_production_near_midfield(self):
         proxy = opening(
             game(

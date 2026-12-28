@@ -323,8 +323,8 @@ def render(state, lanes, root, filename="index.html"):
             label = "waiting"
             if pool == "sc2" and state.get("sc2_blocker"):
                 label = "blocked"
-            if lane == "confirm" and state.get("confirm") != state.get("revision"):
-                label = "held back"
+            if lane == "confirm" and label == "waiting":
+                label = "queued" if state.get("confirmations") else "held back"
             if job.get("failures"):
                 label = "retry pending"
             if lane in active:
@@ -342,6 +342,12 @@ def render(state, lanes, root, filename="index.html"):
             if state["status"] != "running" and lane not in active:
                 label = "on hold"
             evidence = []
+            if lane == "confirm":
+                for panel in state.get("confirmations", []):
+                    revision = escape(panel["revision"][:8])
+                    played = int(panel["played"])
+                    total = int(panel["total"])
+                    evidence.append(f"<code>{revision}</code> · {played} / {total} pairs")
             if lane in active:
                 evidence.append(
                     link(Path(active[lane]["path"]) / "worker.log", "Live log")

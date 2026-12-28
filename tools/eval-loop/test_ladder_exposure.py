@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import ladder_exposure
-from scorecard import ENTRIES
+from scorecard import ENTRIES, REPLAY_ENTRIES
 
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 
@@ -94,6 +94,21 @@ class ExposureTest(unittest.TestCase):
         self.assertFalse(result["eligible"])
         self.assertEqual(result["counts"]["Mothman-XC"], 1)
         self.assertIn("Mothman-XC", result["reasons"][0])
+
+    def test_complete_refresh_can_also_include_rush_entries(self):
+        for name in REPLAY_ENTRIES.keys() - ENTRIES.keys():
+            self.listing["bots"][name] = self.listing["bots"]["Mothman-Z"] | {
+                "version": "vr",
+            }
+        self.games.append(
+            next(g for g in self.games if g["name"] == "Mothman-Z")
+            | {"id": 222, "name": "Mothman-ZR", "version": "vr"}
+        )
+        self.save()
+        result = self.check()
+        self.assertTrue(result["eligible"])
+        self.assertEqual(result["counts"], dict.fromkeys(ENTRIES, 1))
+        self.assertEqual(result["uploads"].keys(), ENTRIES.keys())
 
     def test_before_and_simultaneous_starts_and_self_play_do_not_count(self):
         self.listing["bots"]["Mothman-P"]["uploaded_at"] = "2026-12-17T10:30:00Z"
