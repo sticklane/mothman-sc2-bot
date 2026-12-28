@@ -7,8 +7,9 @@ For combat, start with [results across the roster](COMBAT-RESULTS.md),
 The service runs [paired Rust tests](SITUATION-TRAINING.md#compare-rust-releases)
 across the eight profiles. Create `runtime/rust-practice.json` under the
 installed scheduler with a `project` entry pointing to the absolute path
-of the checkout. A missing file blocks launches. Check the Rust practice
-panel on the [local dashboard](runtime/index.html#rust-practice).
+of the checkout. A missing file blocks launches. The scheduler writes the
+Rust practice panel to `~/sc2-local-arena/eval-loop/runtime/index.html#rust-practice`.
+See the [runbook](RUNBOOK.md) for service controls.
 
 For replay selection, practice coverage and paired two-base drills, see [How to choose and test a situation](SITUATION-TRAINING.md). Run these tools from the checkout.
 
@@ -30,11 +31,10 @@ Check `runtime/runs/*-defense/fixtures.json` for the `selfplay` cohort. Match th
 
 ## Prerequisites
 
-The Racket dependencies below apply only to historical experiments.
-
-- Linux with Python 3.10 or newer, Bash, Racket and `raco`, Git and `tar`. The host service also uses systemd user services and `flock`.
+- Linux with Python 3.10 or newer for the scheduler, Bash, Git and `tar`. The host service also uses systemd user services and `flock`. Combat practice and model training use Python 3.11 or newer.
 - The bot checkout at `~/repos/mothman-sc2-bot` and an existing `~/sc2-local-arena` with its bot roster and packages, maps, and Python replay libraries.
-- Podman and a local copy of `docker.io/aiarena/arenaclient-combined:v0.8.0` for SC2 lanes. The bot checkout needs its portable Racket runtime under `ladder/.cache/racket_runtime` and its portable configuration under `ladder/.cache/portable-etc`.
+- Podman and a local copy of `docker.io/aiarena/arenaclient-combined:v0.8.0` for SC2 lanes.
+- Legacy Racket trials require Racket and `raco`, the portable runtime under `ladder/.cache/racket_runtime` and the portable configuration under `ladder/.cache/portable-etc`.
 - Space for snapshots, logs, and replays. The scheduler stops admitting new work below 40 GiB free.
 
 ## Install or update
@@ -47,7 +47,7 @@ python3 -B tools/eval-loop/install.py
 
 The installer copies an explicit list of source, configuration, and service files into `~/sc2-local-arena/eval-loop`. It leaves runtime state, input data, and reports in place. An installation with differing files reports their names before copying anything. Review the differences before running `install.py --update`, which authorizes replacement of those allowlisted files, including any edited policy and incident configuration. Drain and stop the installed scheduler before updating source or policy. See [RUNBOOK.md](RUNBOOK.md) for the service and foreground controls.
 
-## Create the pinned control archive
+## Create the pinned control archive for legacy Racket trials
 
 Reuse an existing `~/sc2-local-arena/eval-loop/runtime/base-ec090125` created from commit `ec090125`. For a fresh arena, run the following in Bash. Jujutsu handles normal version control. Use Git for this archive because Jujutsu has no archive command.
 

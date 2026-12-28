@@ -1,0 +1,33 @@
+arm,bundle,solo,loops,placement_verified,solo_winner,solo_site_result,site_result,site_reason,site_end,solo_first_reset,parallel_first_reset,first_local_order,distant_attacks,solo_start,solo_spawn,solo_gap,solo_lost,solo_killed,solo_points,parallel_start,parallel_spawn,parallel_gap,parallel_lost,parallel_killed,parallel_points
+released,coverage-parallel-pvp-71762d5bba,coverage-pvp-71762d5bba,128,True,Draw,unresolved,unresolved,,,4,4,0,0,28,"[33.5, 138.5]",6.0,200.0,200.0,draw,28,"[33.5, 138.5]",6.0,200.0,200.0,draw
+learner,coverage-parallel-pvp-71762d5bba,coverage-pvp-71762d5bba,128,True,Draw,unresolved,unresolved,,,4,4,0,0,28,"[33.5, 138.5]",6.0,200.0,200.0,draw,28,"[33.5, 138.5]",6.0,200.0,200.0,draw
+released,coverage-parallel-pvp-71762d5bba,coverage-pvp-6c31178547,128,True,Mothman-P2,loss,loss,position conceded,272,8,8,0,1,28,"[33.5, 138.5]",5.5,137.5,137.5,draw,28,"[33.5, 138.5]",4.88,137.5,137.5,draw
+learner,coverage-parallel-pvp-71762d5bba,coverage-pvp-6c31178547,128,True,Mothman-P2,loss,loss,position conceded,272,8,8,0,1,28,"[33.5, 138.5]",5.5,137.5,137.5,draw,28,"[33.5, 138.5]",4.88,137.5,137.5,draw
+released,coverage-parallel-pvp-71762d5bba,coverage-pvp-18c4f47f11,128,True,Draw,unresolved,unresolved,,,8,8,0,3,28,"[33.5, 138.5]",5.16,100.0,137.5,win,28,"[33.5, 138.5]",5.22,300.0,137.5,loss
+learner,coverage-parallel-pvp-71762d5bba,coverage-pvp-18c4f47f11,128,True,Mothman-P2,loss,loss,position conceded,428,8,8,0,3,28,"[33.5, 138.5]",5.53,100.0,137.5,win,28,"[33.5, 138.5]",5.3,100.0,137.5,win
+released,coverage-parallel-pvp-71762d5bba,coverage-pvp-d162be3ee2,128,True,Mothman-P2,loss,loss,position conceded,360,8,8,0,1,28,"[33.5, 138.5]",5.22,137.5,137.5,draw,28,"[33.5, 138.5]",5.06,137.5,137.5,draw
+learner,coverage-parallel-pvp-71762d5bba,coverage-pvp-d162be3ee2,128,True,Mothman-P2,loss,win,elimination,360,8,8,0,1,28,"[33.5, 138.5]",5.22,137.5,137.5,draw,28,"[33.5, 138.5]",5.06,137.5,137.5,draw
+released,coverage-parallel-tvt-49401b9544,coverage-tvt-49401b9544,128,True,Draw,unresolved,unresolved,,,8,8,0,1,28,"[33.5, 138.5]",5.92,0,237.5,win,28,"[33.5, 138.5]",5.92,0,237.5,win
+learner,coverage-parallel-tvt-49401b9544,coverage-tvt-49401b9544,128,True,Draw,unresolved,unresolved,,,20,20,0,1,28,"[33.5, 138.5]",5.92,0,575.0,win,28,"[33.5, 138.5]",5.92,0,575.0,win
+released,coverage-parallel-tvt-49401b9544,coverage-tvt-f944382281,128,True,Draw,unresolved,unresolved,,,4,4,0,9,28,"[33.5, 138.5]",4.49,50.0,150.0,win,28,"[33.5, 138.5]",4.59,50.0,150.0,win
+learner,coverage-parallel-tvt-49401b9544,coverage-tvt-f944382281,128,True,Draw,unresolved,unresolved,,,4,8,0,11,28,"[33.5, 138.5]",4.41,50.0,150.0,win,28,"[33.5, 138.5]",4.59,50.0,487.5,win
+released,coverage-parallel-tvt-49401b9544,coverage-tvt-7229037acd,128,True,Mothman-P2,loss,loss,elimination,208,4,4,0,1,28,"[33.5, 138.5]",5.3,225.0,0,loss,28,"[33.5, 138.5]",5.53,225.0,125.0,loss
+learner,coverage-parallel-tvt-49401b9544,coverage-tvt-7229037acd,128,True,Mothman-P2,loss,loss,elimination,244,8,4,0,1,28,"[33.5, 138.5]",6.0,225.0,0,loss,28,"[33.5, 138.5]",5.53,225.0,125.0,loss
+released,coverage-parallel-tvz-c064d1de5a,coverage-tvz-c064d1de5a,128,True,Draw,unresolved,unresolved,,,4,4,0,0,28,"[142.5, 33.5]",6.0,50.0,0,loss,28,"[142.5, 33.5]",6.0,50.0,0,loss
+learner,coverage-parallel-tvz-c064d1de5a,coverage-tvz-c064d1de5a,128,True,Draw,unresolved,unresolved,,,4,4,0,1,28,"[142.5, 33.5]",6.0,50.0,0,loss,28,"[142.5, 33.5]",6.0,50.0,0,loss
+released,coverage-parallel-tvz-c064d1de5a,coverage-tvz-673af1f2ee,128,True,Mothman-P1,win,win,elimination,212,4,4,0,2,28,"[142.5, 33.5]",5.42,0,150.0,win,28,"[142.5, 33.5]",5.42,0,150.0,win
+learner,coverage-parallel-tvz-c064d1de5a,coverage-tvz-673af1f2ee,128,True,Mothman-P1,win,win,elimination,224,4,4,0,1,28,"[142.5, 33.5]",5.42,50.0,150.0,win,28,"[142.5, 33.5]",5.42,50.0,150.0,win
+released,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-4b39ef65d3,128,True,Draw,unresolved,unresolved,,,16,20,0,1,28,"[33.5, 138.5]",6.0,75.0,0,loss,64,"[33.5, 138.5]",6.0,0,0,draw
+learner,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-4b39ef65d3,128,True,Draw,unresolved,unresolved,,,16,16,0,0,28,"[33.5, 138.5]",6.0,75.0,0,loss,64,"[33.5, 138.5]",6.0,0,0,draw
+released,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-940f009c1b,128,True,Mothman-P2,loss,loss,position conceded,416,8,8,0,0,64,"[33.5, 138.5]",5.72,175.0,275.0,win,64,"[33.5, 138.5]",5.72,175.0,275.0,win
+learner,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-940f009c1b,128,True,Mothman-P2,loss,loss,elimination,400,8,8,0,0,64,"[33.5, 138.5]",5.72,175.0,275.0,win,64,"[33.5, 138.5]",5.72,175.0,275.0,win
+released,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-451913080f,128,True,Mothman-P2,loss,unresolved,,,8,8,0,1,28,"[33.5, 138.5]",5.83,75.0,100.0,win,64,"[33.5, 138.5]",5.74,75.0,0,loss
+learner,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-451913080f,128,True,Mothman-P2,loss,loss,position conceded,476,8,8,0,1,28,"[33.5, 138.5]",5.61,75.0,0,loss,64,"[33.5, 138.5]",5.74,200.0,0,loss
+released,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-076eb90ecc,128,True,Mothman-P1,win,loss,position conceded,452,8,8,0,1,28,"[33.5, 138.5]",6.0,75.0,100.0,win,64,"[33.5, 138.5]",6.0,0,0,draw
+learner,coverage-parallel-zvp-4b39ef65d3,coverage-zvp-076eb90ecc,128,True,Mothman-P1,win,loss,position conceded,456,8,8,0,1,28,"[33.5, 138.5]",6.0,50.0,100.0,win,64,"[33.5, 138.5]",6.0,0,0,draw
+released,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-5ddf0776ee,128,True,Mothman-P2,loss,unresolved,,,8,8,0,0,28,"[142.5, 33.5]",5.44,75.0,175.0,win,28,"[142.5, 33.5]",5.16,75.0,112.5,win
+learner,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-5ddf0776ee,128,True,Draw,unresolved,loss,elimination,440,12,8,0,0,28,"[142.5, 33.5]",5.3,75.0,0,loss,28,"[142.5, 33.5]",5.72,75.0,0,loss
+released,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-87f496b37d,128,True,Mothman-P1,win,win,elimination,292,8,8,0,0,28,"[142.5, 33.5]",4.92,0,175.0,win,28,"[142.5, 33.5]",5.11,0,175.0,win
+learner,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-87f496b37d,128,True,Mothman-P1,win,unresolved,,,4,8,0,1,28,"[142.5, 33.5]",5.04,0,175.0,win,28,"[142.5, 33.5]",5.11,0,175.0,win
+released,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-810b09bc9f,128,True,Mothman-P2,loss,loss,elimination,364,20,24,,1,28,"[142.5, 33.5]",6.0,0,0,draw,28,"[142.5, 33.5]",6.0,0,0,draw
+learner,coverage-parallel-zvz-5ddf0776ee,coverage-zvz-810b09bc9f,128,True,Mothman-P2,loss,loss,elimination,324,16,24,208,1,28,"[142.5, 33.5]",6.0,0,0,draw,28,"[142.5, 33.5]",6.0,0,0,draw

@@ -12,6 +12,28 @@ The script checks Podman, the cached image and systemd before handing off. It wa
 
 For a foreground session use python3 -B scheduler.py run. The exclusive lock disallows duplicate schedulers. Use scheduler.py pause and resume to control admission. Stop the user service with systemctl --user stop mothman-local-eval.service. Use scheduler.py stop to drain a foreground instance. Check runtime/status.json, runtime/events.jsonl and the attempt's worker.log before treating a result as current.
 
+## If the scheduler appears idle
+
+Check `runtime/status.json` for a recent `heartbeat` before trusting
+`disk_blocked`, `sc2_blocker`, `intake_error` or `active`. The service
+can show as running while systemd has frozen its processes.
+
+```bash
+systemctl --user show mothman-local-eval.service -p ActiveState -p SubState -p FreezerState
+df -h ~/sc2-local-arena/eval-loop/runtime
+python3 -B scheduler.py status
+```
+
+The scheduler admits new jobs with at least 40 GiB free. Preserve active
+work and replay evidence when reclaiming space. If `FreezerState=frozen`,
+check for coordinated host maintenance before resuming the service.
+After recovery verify that the heartbeat advances and a Rust lane starts
+or the status explains why it is waiting.
+
+## Legacy Racket scheduler
+
+The drill floor, league credit and batch rotation in this section apply to `scheduler.py run-legacy`.
+
 For intensive drill practice run `python3 -B scheduler.py drills-first` in the installed directory. Use `python3 -B scheduler.py balanced` to restore the ordinary rotation. The service reads `runtime/drills-first` every cycle and finishes active work. The setting survives restarts. Check `drills_first`, `practice_seconds` and `drill_floor_seconds` in `runtime/status.json`.
 
 In this mode every full-match batch, including a confirmation or failed attempt, spends the shared match slot. Before another can start, successful targeted, rotating and registered league drills must accumulate at least 24 hours of worker time and at least 19 times the previous full batch duration. Idle time and CPU simulation do not count. A fresh targeted drill suite gets priority. Repeating the catalog cannot open the slot early. A batch can include several games and a release trial. Release decisions can take longer. The required evidence stays the same.

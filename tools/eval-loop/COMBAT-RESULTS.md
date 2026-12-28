@@ -1,10 +1,12 @@
 # Rust combat results, Dec 27, 2026
 
-**Keep the current ladder controller.** The pro-trained model won one
-more solo drill than the released bot. Both struggled when several fights
-shared a clock. Updating the three neural heads changed probabilities
-without changing a command on the reserved comparison. No ladder gain
-has been established. The experiments retained normal APM limits.
+**Keep the current ladder controller.** Both controllers won three of
+16 sites alone and two in parallel when we matched locations and scoring
+rules. Neither won a complete bundle. The first weapon cooldown reset
+occurred within four loops of its solo time in 31 of 32 comparisons.
+Updating the three neural heads changed probabilities without changing a
+command on the reserved comparison. No ladder gain has been established.
+The experiments retained normal APM limits.
 
 [Per-unit comparison](combat-practice/roster.md) · [Practice sets and rerun commands](combat-practice/README.md) · [Individual results](combat-practice/results.csv) · [Simultaneous fights](combat-practice/fronts.csv) · [Training](PRO-MICRO.md)
 
@@ -65,14 +67,72 @@ rosters and one run per arm. They are descriptive.
 | Seven related cases | 4-3-0 | 4-3-0 | +712.5 / +1,525 |
 
 Trade totals use the arena's estimate of opposing losses minus friendly
-losses. Sixteen solo fights reappear in the bundles. Both controllers
-won eight of those sixteen in isolation. In parallel, the released
-controller won two sites, lost six and left eight unresolved. The learner
-won two, lost eight and left six unresolved. Both converted only two of
-their eight solo wins to site wins. The learner issued local orders at
-all 16 sites. Giving a site an order alone did not preserve the win.
-Solo and concurrent completion rules differ. Check each site's first
-shot, damage and surviving force before diagnosing an attention problem.
+losses. Sixteen solo fights reappear in the bundles. Both controllers won
+eight of those solo drills. The original solo rubric can award a win for
+a favorable trade or an opponent left unable to fight. A simultaneous site
+can remain unresolved or be lost by conceding the position. Comparing the
+eight wins directly with site wins overstated the drop.
+
+## Does fighting on several fronts delay combat?
+
+We ran [32 new solo controls](combat-practice/README.md#compare-the-same-fights-alone-and-in-parallel)
+with each site's original placement and starting side, using the same
+site rules and frozen rival. The five bundles cover PvP, TvT, TvZ, ZvP
+and ZvZ. The other four matchups have solo evidence only in this set.
+
+| Controller | Solo wins / losses / unresolved | Parallel wins / losses / unresolved | Solo wins retained |
+| --- | ---: | ---: | ---: |
+| Released | 3 / 7 / 6 | 2 / 6 / 8 | 2 of 3 |
+| Pro learner | 3 / 7 / 6 | 2 / 8 / 6 | 1 of 3 |
+
+Of 32 comparisons, 25 had identical first weapon reset timing. Every
+parallel site showed a reset within 24 loops. A unit can acquire an
+enemy automatically under a distant attack order. A reset is evidence
+of firing, independent of whether the bot issued a local command.
+
+We also priced explicit tracker deaths of the original units up to the
+same elapsed cutoff for all four recordings of each fight. This follows
+units after they leave the site, including deaths after concession.
+Estimated net trade is enemy losses minus our losses. Positive favors us.
+
+| Observation window | Released solo | Released parallel | Learner solo | Learner parallel |
+| --- | ---: | ---: | ---: | ---: |
+| [First 128 loops](combat-practice/early.csv) | +600 | +412.5 | +637.5 | +1,000 |
+| [Shortest recording per site, 132 to 480 loops](combat-practice/paired.csv) | -2,450 | +575 | -1,837.5 | +562.5 |
+
+Six comparisons started 36 loops earlier in isolation. Facing and rival
+decisions can also differ. The fixed placements changed the trade
+comparison materially. Neither a general attention failure nor a benefit
+from fighting in parallel follows from these samples. The clearest shared
+reversal came in ZvP. Both controllers won alone and conceded the site
+in parallel after nine healthy melee units received another site's
+objective. That pair also had different release clocks.
+
+### What happened when we changed routing?
+
+Across both controllers, 54 unit assignments sent actors at active sites
+to another site. Of those, 33 were within 2.2 map units of a compatible
+shot or already within nominal enemy reach. They covered all three races.
+These are recipient counts. One command can select several recipients.
+The pro archive contains examples of players issuing separate commands
+to distant groups within 36 loops. SmoothBrain reserves nearby defenders,
+ModBot evaluates local squad contacts, and Chance compares nearby opposing
+groups. We tested smaller changes to the shared Rust strategic route.
+
+| Fresh run on five bundles | Distant attack orders counted by site | Net trade at 128 loops | Net trade at each game's end |
+| --- | ---: | ---: | ---: |
+| Default Rust | 24 | +225 | -25 |
+| Attack a nearby threat | 7 | +125 | -1,887.5 |
+| Support an ally already in range | 14 | +725 | -562.5 |
+| Withhold the distant route during contact | 13 | +25 | -1,212.5 |
+
+All four finished 0-4-1. The support change improved early trade, then
+gave it back. The nearby-threat variant ended one game 52 loops earlier.
+These trials used the default controller at 26df839c04b8 and one run per
+variant. We kept the normal scheduler and rejected all three changes for
+release. No unit override was added. Local evidence and scratch builds
+are in `checks/sites-1843/{controller,shots,score,drills,candidates}` under
+the evaluation runtime.
 
 ## What the model learned
 

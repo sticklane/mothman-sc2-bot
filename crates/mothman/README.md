@@ -1956,7 +1956,9 @@ observations differ at or before the first changed unit command. Treat
 those comparisons as repeated scenarios. Repeat both builds before
 drawing conclusions about a particular command.
 
-### Deploy the four v1 packages together
+### Historical rollout of the four v1 packages
+
+For current releases, [refresh the eight Rust entries](#refresh-the-eight-rust-entries).
 
 Use four plans staged from the same verified Racket roster.
 `python3 -B -m tools.native_deploy deploy-v1` checks the packages and
@@ -2019,7 +2021,7 @@ python3 -B -m tools.native_refresh sync "$action" "$READBACK" \
   "$ARENA/eval-loop/runtime/release"
 ```
 
-### Rehearse an independent v1 change
+### Historical rehearsal of an independent v1 change
 
 Use one numeric v1 ID, its exact previous Racket archive and a complete
 competition 38 snapshot from the release verifier. The ID mapping is
@@ -2040,7 +2042,7 @@ roster. For reversal, pass `--rollback` with a fresh verified snapshot
 of the post-change roster. A changed control invalidates that plan.
 Both commands run offline. They do not upload or authorize promotion.
 
-### Run one independent v1 trial
+### Historical independent v1 trial
 
 The release workflow uses the shared Racket archives as long as
 `ladder/native` is absent. Once a reviewed plan is tracked under
@@ -3129,7 +3131,7 @@ python3 -B tools/eval-loop/study_formations.py "$RUN/opening" "$RUN/range" "$RUN
     --chunk-size 5 --jobs 3 --timeout 240 --alternative passive
 ```
 
-## Paired live defense
+## Historical paired Racket defense
 
 Use an immutable Racket snapshot for both sides. Build a static experiment
 binary outside the source tree. Give every build its own run directory.
@@ -3158,7 +3160,7 @@ builds, duplicate starts, failed restarts and rejected commands. A missing
 enemy can be out of vision. Count confirmed deaths using SC2 events and
 report the number of trials that supplied those events.
 
-## Send the combined orders through Rust
+## Historical Rust dispatcher rehearsal
 
 Build the dispatch binary and run the same fixture. These rates come from
 the default pro fairplay profile in the Racket bot.
@@ -3194,7 +3196,5 @@ then issues a move. The check reports the two result codes separately. If
 no dead target or worker exists, the check reports that it was unavailable.
 Only a rejection followed by success qualifies as verified.
 
-Before promotion, integrate live macro and belief updates, check
-simultaneous assaults with competing macro spending, and cover all nine matchups, Random,
-variant and cheese profiles. Retain the existing release gates and verify
-all twelve live entries before retiring any Racket implementation.
+These results covered the dispatcher during the Rust rollout. For the
+current release procedure, see [Refresh the eight Rust entries](#refresh-the-eight-rust-entries).

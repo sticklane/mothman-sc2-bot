@@ -9,7 +9,9 @@ use the normal command scheduler, targeting checks and APM limits.
 The optional `drill-choices` feature tests an additional direct attack
 preference. Leave this feature off for ladder games. It lost more workers
 in the first repeated evaluation.
-Training needs Python, NumPy and PyTorch. Rust inference runs without Python.
+Training needs Python 3.11 or newer, NumPy and PyTorch. Rust inference runs without Python.
+Use [same-location controls](combat-practice/README.md#compare-the-same-fights-alone-and-in-parallel)
+to check simultaneous fights before treating a lost site as a training label.
 
 ## What the models decide
 

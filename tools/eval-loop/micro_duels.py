@@ -127,6 +127,8 @@ def select_cases(path, names):
 def starting_position(reference, name):
     if reference is None:
         return None
+    if not basename(name):
+        raise ValueError("invalid reference case ID")
     scenarios = read_json(reference / name / "arena.json")["scenarios"]
     if len(scenarios) != 1 or scenarios[0]["id"] != name:
         raise ValueError(f"expected one reference result for {name}")
@@ -209,7 +211,8 @@ def prepare_case(args, row, own, rivals):
             args.rival_arena, rivals, case["enemy_race"], args.rival_profile_suffix
         )
         command.extend(["--rival-arena", str(args.rival_arena), "--rival", opponent])
-    start = starting_position(args.start_from, name)
+    # Isolated controls inherit the parent battle's map orientation.
+    start = starting_position(args.start_from, case.get("start_from_id", name))
     if start is not None:
         command.extend(["--start-file", str(target / "start.json")])
     return target, case, start, command
@@ -380,7 +383,7 @@ def main(argv=None):
         help="case ID glob, repeat to select more",
     )
     launching.add_argument(
-        "--start-from", type=Path, help="earlier run output with matching case IDs"
+        "--start-from", type=Path, help="earlier run matching each case's start_from_id or its own ID"
     )
     launching.add_argument(
         "--dry-run",

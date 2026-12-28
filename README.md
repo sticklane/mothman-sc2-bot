@@ -11,6 +11,9 @@ policies and historical controls are separate builds.
   decisions, command scheduling and local builds.
 * [Combat findings and decisions](tools/eval-loop/COMBAT-RESULTS.md) covers
   all nine matchups, unit coverage and what the last training changes did.
+* [Simultaneous combat drills](tools/eval-loop/combat-practice/README.md#compare-the-same-fights-alone-and-in-parallel)
+  shows how to isolate each fight at its original location and compare
+  first shots, position losses and trades over equal time windows.
 * [Pro imitation and drill feedback](tools/eval-loop/PRO-MICRO.md) explains how
   to train and test the three race models on separate replays.
 * [Local evaluation](tools/eval-loop/README.md), [entry drills](tools/eval-loop/RUST-ENTRY.md)

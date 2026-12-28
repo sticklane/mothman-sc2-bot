@@ -92,6 +92,16 @@ class MicroDuelsTest(TestCase):
                 micro_duels.run(args)
             self.assertFalse(args.output.exists())
 
+    def test_isolated_case_can_use_parent_start(self):
+        case = {**self.case, "id": "single", "start_from_id": self.case["id"]}
+        target, _, start, _ = micro_duels.prepare_case(
+            self.arguments("live"), case, self.own, self.rivals
+        )
+        self.assertEqual(target.name, "single")
+        self.assertEqual(start, [10.5, 20.5])
+        with self.assertRaisesRegex(ValueError, "invalid reference"):
+            micro_duels.starting_position(self.reference, "../outside")
+
     def test_live_and_fixed_both_record_inputs_and_reuse_the_reference_start(self):
         for mode in ("live", "fixed"):
             args = self.arguments(mode)

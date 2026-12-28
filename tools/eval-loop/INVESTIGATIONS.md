@@ -20,16 +20,25 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Why do solo wins disappear in simultaneous combat?**
-Across all nine matchups, track eligible actions, first accepted commands,
-actual firing, movement and early trades. Compare the
-[16 sites with their solo counterparts](combat-practice/fronts.csv).
-Separate a different site outcome rule from delayed or interrupted orders.
-Use the [whole roster](combat-practice/roster.md) to check shared effects
-before introducing unit-specific behavior. The new pro head changed no
-requests against the prior head on identical held-out inputs.
+**Dec 27. Which local orders preserve the next exchange?**
+Trace the first changed order through the next two weapon cycles,
+including local support, movement, reacquisition and losses. Start
+with [the paired sites](combat-practice/paired.csv) and
+[the early window](combat-practice/early.csv). Compare all actors across
+the five matched matchups and use the remaining four as solo checks.
+Require a working shared change before adding individual unit rules.
 
 ## Earlier decisions
+
+**Dec 27. Correct the apparent loss of solo wins.** Matching location
+and verdicts reduced the comparison from eight solo wins versus two
+site wins to three versus two for both controllers. First cooldown
+resets matched within four loops on 31 of 32 recordings. Three routing
+changes reduced distant orders but failed to improve the five bundle
+outcomes. Keep the current controller. See the
+[comparison](COMBAT-RESULTS.md#does-fighting-on-several-fronts-delay-combat)
+and `sites-1843/`. The pro learner and released controller use different
+policies. The new pro head alone changed no requests versus its predecessor.
 
 **Dec 27. Keep trained combat changes local.** The [combat report](COMBAT-RESULTS.md)
 covers the full comparison, control variants, training and test splits.

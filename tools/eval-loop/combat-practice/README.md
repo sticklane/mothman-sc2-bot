@@ -12,6 +12,8 @@ origins only. See the [results](../COMBAT-RESULTS.md) and the
 | [support.json](support.json) | Survival of unarmed support under fire. Exclude this case from the army win rate. |
 
 The [match results](results.csv) and [site results](fronts.csv) cover the Dec 27 runs.
+For a fairer comparison, use the [new solo controls](paired.csv)
+and [first 128 loops](early.csv). They use the original site locations.
 The source map, patch, side, game loop and nearby commands explain
 where a roster came from. Tracker casualties sample the fight. They do
 not establish the complete army, ability readiness or the right action.
@@ -40,16 +42,27 @@ candidate="$work/learner-arena"
 
 ## Replay the fixtures
 
+Use Python 3.11 or newer with the [arena dependencies](../README.md#prerequisites).
 From the repo root, set `arena` to the local arena, `baseline` to a
 staged Rust roster, `candidate` to the staged candidate, `rival` to a
 frozen opponent roster and `work` to a fresh output directory.
 [Build and stage the rosters](../PRO-MICRO.md#run-practice-and-learn-from-the-results)
 first. Each run starts actual SC2 and retains its inputs.
+The commands below use the current runner. The original combat tables
+and same-location controls used the local archive. To select that runner,
+add the following options to `common` before the loop on the archive host.
+
+```bash
+archived=(--runner "$arena/eval-loop/runtime/checks/aim-1557/arena2.py"
+          --repo-dir "$arena/snapshots/eval-loop/candidate-b3183eb0c1a1135ffbac")
+```
 
 ```bash
 scripts=tools/eval-loop
 mkdir -p "$work"
 common=(--maps-dir "$arena/maps" --mode live --rival-arena "$rival" --seed 8193 --jobs 4)
+# For the archived runner only, uncomment the next line.
+# common+=("${archived[@]}")
 for set in supplement parallel related support; do
   cases="$scripts/combat-practice/$set.json"
   python3 -B "$scripts/micro_duels.py" run "$candidate" "$cases" "$work/$set-trial" "${common[@]}"
@@ -63,6 +76,44 @@ rosters, upgrades and seed. A matching seed alone cannot fix differences
 in facing or release time. Inspect release snapshots before attributing
 a trade to a specific command. These are open fights. Keep them separate
 from the two-base trainer, which requires reconciled mining lines.
+
+## Compare the same fights alone and in parallel
+
+Run after the fixture loop in the same shell. Each isolated control keeps
+one site's armies, reserves the space taken by earlier formations and
+inherits the parent bundle's spawn through `start_from_id`. Keep the
+original opponent and controller packages for each arm.
+
+```bash
+bundles="$scripts/combat-practice/parallel.json"
+python3 -B "$scripts/micro_parallel.py" "$bundles" "$work/alone.json" --isolate
+python3 -B "$scripts/micro_duels.py" run "$baseline" "$work/alone.json" "$work/alone-control" \
+  "${common[@]}" --start-from "$work/parallel-control"
+python3 -B "$scripts/micro_duels.py" run "$candidate" "$work/alone.json" "$work/alone-trial" \
+  "${common[@]}" --start-from "$work/parallel-trial"
+arms=(--arm released "$work/alone-control" "$work/parallel-control"
+      --arm learner "$work/alone-trial" "$work/parallel-trial")
+python3 -B "$scripts/micro_parallel.py" "$bundles" "$work/paired.csv" "${arms[@]}"
+python3 -B "$scripts/micro_parallel.py" "$bundles" "$work/early.csv" "${arms[@]}" --loops 128
+```
+
+The scorer checks replay hashes against captures, engine, map, seed,
+rosters, applied upgrades, opponent digest and starting tags. It rejects
+an isolated control if the recorded placement or spawn differs. Check
+the staged controller binaries separately. The recorded profile name
+alone cannot identify the candidate build. For a retrospective review
+of ordinary solo runs, supply the supplement directories as the solo
+inputs. Those rows have `placement_verified=False`.
+
+Read the site verdict separately from the material score. The verdict
+can freeze on concession. The material score follows the units that
+started there, including deaths elsewhere. It ignores replacements.
+The shared window ends at the shortest elapsed duration for that site
+across all supplied arms. A fixed window rejects short observations.
+The arena's points thresholds grade the trade at that window. No deaths
+means a draw. The gap is the closest pair of opposing unit centers in
+the opening snapshot. Cooldown resets and order times are relative to
+release. Compare absolute release loops before drawing conclusions.
 
 ## Rebuild coverage from the local archive
 
