@@ -13,6 +13,7 @@ target-rank = []
 pro-micro = []
 drill-feedback = ["pro-micro"]
 drill-choices = ["drill-feedback"]
+pro-sparring = []
 
 [dependencies]
 prost = "0.14"

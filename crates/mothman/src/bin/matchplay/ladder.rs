@@ -1,8 +1,8 @@
 //! Loopback-only ladder-style arguments for the native match runner.
 
-use std::{collections::HashSet, slice::Iter, str::FromStr};
+use std::{collections::HashSet, path::PathBuf, slice::Iter, str::FromStr};
 
-use mothman::{scheduler::Caps, transport::game::Sc2Race};
+use mothman::{defense::pro_policy::CombatPolicy, scheduler::Caps, transport::game::Sc2Race};
 
 #[derive(Debug)]
 pub struct Options {
@@ -35,6 +35,14 @@ pub struct Options {
     pub pylon_only: bool,
     pub batch_waves: bool,
     pub intercept: bool,
+    #[allow(dead_code)]
+    pub combat_policy: Option<CombatPolicy>,
+    #[allow(dead_code)]
+    pub pro_weights: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub pro_temperature: Option<f32>,
+    #[allow(dead_code)]
+    pub pro_seed: Option<u64>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -42,6 +50,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut seen = HashSet::new();
     let (mut port, mut start_port, mut race, mut caps, mut map, mut seed) =
         (None, None, None, None, None, None);
+    let (mut combat_policy, mut pro_weights, mut pro_temperature, mut pro_seed) =
+        (None, None, None, None);
     let mut limit = u32::MAX - 3;
     let mut study_start = None;
 
@@ -86,6 +96,22 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             // Ladder managers may pass metadata that does not affect play.
             "--OpponentId" | "--BotName" => {
                 value(&mut args, flag)?;
+            }
+            "--combat-policy" => {
+                combat_policy = Some(CombatPolicy::parse(value(&mut args, flag)?)?);
+            }
+            "--pro-weights" => {
+                pro_weights = Some(PathBuf::from(value(&mut args, flag)?));
+            }
+            "--pro-temperature" => {
+                let t = number::<f32>(&mut args, flag)?;
+                if !t.is_finite() || t < 0.0 {
+                    return Err("pro temperature must be finite and nonnegative".into());
+                }
+                pro_temperature = Some(t);
+            }
+            "--pro-seed" => {
+                pro_seed = Some(number::<u64>(&mut args, flag)?);
             }
             "--gas"
             | "--wait-for-support"
@@ -278,6 +304,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         expand: seen.contains("--expand"),
         cohesion: seen.contains("--cohesion"),
         intercept: seen.contains("--intercept"),
+        combat_policy,
+        pro_weights,
+        pro_temperature,
+        pro_seed,
     })
 }
 

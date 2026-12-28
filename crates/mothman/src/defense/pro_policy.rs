@@ -1,0 +1,3819 @@
+//! Expressive pro-combat-v2 imitation policy runtime, front-scoped clustering,
+//! angular pathability fan, masked ability casting, and deterministic squad batching.
+use super::{
+    ATTACK, Hazard, MOVE, Point, clear_footprint, direction, distance_sq, in_reach, opens_hazards,
+    overlapping, splash, step, targetable, weapon_range, xy,
+};
+use crate::actions::Target;
+use crate::arbitration::Intent;
+use crate::perception::{FramePerception, Units, beam_active, enemy_visible, town_hall, worker};
+use crate::tactics::already_attacking;
+use crate::world::{MapInfo, Order, Unit, UnitData, World};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::env;
+use std::f64::consts::FRAC_PI_8;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_NAME: &str = "pro-combat-v2";
+pub const ENGAGEMENT_RADIUS: f32 = 16.0;
+pub const WORKER_THREAT_RADIUS: f32 = 10.0;
+pub const ALLY_LINK_RADIUS: f32 = 6.0;
+pub const FRONT_GROUP_BASE: u32 = 100;
+const GATHER_ABILITY: u32 = 3666;
+
+pub const K_ENEMIES: usize = 8;
+pub const K_ALLIES: usize = 8;
+pub const NUM_ACTIONS: usize = 14;
+pub const NUM_ABILITIES: usize = 28;
+pub const NUM_WORKER_ACTIONS: usize = 5;
+pub const PREV_HISTORY_LEN: usize = 3;
+pub const ACTOR_FEAT_DIM: usize = 42;
+pub const ENEMY_FEAT_DIM: usize = 16;
+pub const ALLY_FEAT_DIM: usize = 9;
+pub const WORKER_FEAT_DIM: usize = 18;
+pub const UNIT_EMB_DIM: usize = 16;
+pub const PREV_EMB_DIM: usize = 8;
+pub const ENEMY_HIDDEN_DIM: usize = 48;
+pub const ALLY_HIDDEN_DIM: usize = 32;
+pub const BACKBONE_DIM: usize = 192;
+pub const HEAD_HIDDEN_DIM: usize = 128;
+pub const WORKER_HIDDEN_DIM: usize = 48;
+pub const LN_EPS: f32 = 1e-5;
+
+const STOP_ABILITY: u32 = 4;
+const HOLD_ABILITY: u32 = 18;
+const HOLD_HOLD_ABILITY: u32 = 3793;
+const ADEPT_SHADE_KIND: u32 = 801;
+const BATCH_POINT_TOLERANCE: f64 = 6.0;
+const BATCH_UNIT_RADIUS: f64 = 8.0;
+const BATCH_COS_THRESHOLD: f64 = 0.82;
+const DEDUP_POINT_TOLERANCE: f64 = 3.5;
+const DEDUP_COS_THRESHOLD: f64 = 0.85;
+const ROUTINE_SAME_ABILITY_COOLDOWN: u32 = 12;
+const ROUTINE_SWITCH_COOLDOWN: u32 = 8;
+const SAMPLE_EPOCH_LOOPS: u32 = 20;
+const STOCHASTIC_SAME_ABILITY_COOLDOWN: u32 = 24;
+const STOCHASTIC_SWITCH_COOLDOWN: u32 = 20;
+const STOCHASTIC_SAMPLE_EPOCH_LOOPS: u32 = 32;
+const DISTANT_ROUTE_RADIUS: f64 = 20.0;
+const MAX_ROUTINE_PROPOSALS_PER_FRONT: usize = 2;
+const STOCHASTIC_MAX_ROUTINE_PROPOSALS_PER_FRONT: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cadence {
+    epoch_loops: u32,
+    same_ability_cooldown: u32,
+    switch_cooldown: u32,
+    max_routine_per_front: usize,
+}
+
+impl Cadence {
+    fn for_temperature(temperature: f32) -> Self {
+        if temperature.is_finite() && temperature > 1e-4 {
+            Self {
+                epoch_loops: STOCHASTIC_SAMPLE_EPOCH_LOOPS,
+                same_ability_cooldown: STOCHASTIC_SAME_ABILITY_COOLDOWN,
+                switch_cooldown: STOCHASTIC_SWITCH_COOLDOWN,
+                max_routine_per_front: STOCHASTIC_MAX_ROUTINE_PROPOSALS_PER_FRONT,
+            }
+        } else {
+            Self {
+                epoch_loops: SAMPLE_EPOCH_LOOPS,
+                same_ability_cooldown: ROUTINE_SAME_ABILITY_COOLDOWN,
+                switch_cooldown: ROUTINE_SWITCH_COOLDOWN,
+                max_routine_per_front: MAX_ROUTINE_PROPOSALS_PER_FRONT,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CombatPolicy {
+    #[default]
+    Default,
+    ProImitation,
+    ProHybrid,
+}
+
+impl CombatPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "pro-imitation" | "pro_imitation" | "imitation" => Ok(Self::ProImitation),
+            "pro-hybrid" | "pro_hybrid" | "hybrid" => Ok(Self::ProHybrid),
+            other => Err(format!(
+                "invalid combat policy '{other}' (expected default, pro-imitation, or pro-hybrid)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::ProImitation => "pro-imitation",
+            Self::ProHybrid => "pro-hybrid",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != Self::Default
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProPolicyConfig {
+    pub policy: CombatPolicy,
+    pub weights_path: Option<PathBuf>,
+    pub temperature: f32,
+    pub seed: u64,
+}
+
+impl Default for ProPolicyConfig {
+    fn default() -> Self {
+        Self {
+            policy: CombatPolicy::Default,
+            weights_path: None,
+            temperature: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl ProPolicyConfig {
+    /// Resolve runtime config with precedence: CLI flag > environment variable > compile-time default.
+    pub fn resolve(
+        cli_policy: Option<CombatPolicy>,
+        cli_weights: Option<PathBuf>,
+        cli_temperature: Option<f32>,
+        cli_seed: Option<u64>,
+    ) -> Result<Self, String> {
+        let policy = if let Some(p) = cli_policy {
+            p
+        } else if let Ok(raw) = env::var("MOTHMAN_COMBAT_POLICY")
+            && !raw.trim().is_empty()
+        {
+            CombatPolicy::parse(&raw)?
+        } else if cfg!(feature = "pro-sparring") {
+            CombatPolicy::ProImitation
+        } else {
+            CombatPolicy::Default
+        };
+
+        let weights_path = cli_weights.or_else(|| {
+            env::var_os("MOTHMAN_PRO_WEIGHTS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+
+        let temperature = if let Some(t) = cli_temperature {
+            t
+        } else if let Ok(raw) = env::var("MOTHMAN_PRO_TEMPERATURE")
+            && !raw.trim().is_empty()
+        {
+            raw.trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid MOTHMAN_PRO_TEMPERATURE: {raw}"))?
+        } else {
+            0.0
+        };
+        if !temperature.is_finite() || temperature < 0.0 {
+            return Err(format!(
+                "pro policy temperature must be finite and >= 0, got {temperature}"
+            ));
+        }
+
+        let seed = if let Some(s) = cli_seed {
+            s
+        } else if let Ok(raw) = env::var("MOTHMAN_PRO_SEED")
+            && !raw.trim().is_empty()
+        {
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid MOTHMAN_PRO_SEED: {raw}"))?
+        } else {
+            0
+        };
+
+        Ok(Self {
+            policy,
+            weights_path,
+            temperature,
+            seed,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrontCluster {
+    pub tags: Vec<u64>,
+    pub center: (f32, f32),
+}
+
+/// Partition live combat units into active local combat fronts BEFORE global strategic routing.
+/// Any unit seeing a visible enemy within `ENGAGEMENT_RADIUS` (or weapon reach + 4) seeds a front;
+/// allies connected within `ALLY_LINK_RADIUS` join the same local front.
+pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> Vec<FrontCluster> {
+    let mut enemies: Vec<&Unit> = world
+        .enemies
+        .values()
+        .filter(|e| {
+            e.tag != 0
+                && e.health > 0.0
+                && !e.hallucination
+                && e.cloak != 1
+                && !world.dead_units.contains(&e.tag)
+                && enemy_visible(world, e)
+        })
+        .collect();
+    if enemies.is_empty() || units.is_empty() {
+        return Vec::new();
+    }
+    enemies.sort_unstable_by_key(|e| e.tag);
+
+    let mut members: Vec<&Unit> = units
+        .iter()
+        .filter_map(|tag| world.allies.get(tag))
+        .filter(|u| {
+            u.tag != 0
+                && u.health > 0.0
+                && !u.hallucination
+                && !u.lifted()
+                && !world.dead_units.contains(&u.tag)
+        })
+        .collect();
+    members.sort_unstable_by_key(|u| u.tag);
+    members.dedup_by_key(|u| u.tag);
+    if members.is_empty() {
+        return Vec::new();
+    }
+
+    let n = members.len();
+    let mut is_seed = vec![false; n];
+    for (idx, unit) in members.iter().enumerate() {
+        let weapon_span = data
+            .units
+            .get(&unit.kind)
+            .map_or(0.0_f32, |k| k.ground_range.max(k.air_range) + 4.0);
+        let radius = ENGAGEMENT_RADIUS.max(weapon_span);
+        let r2 = f64::from(radius).powi(2);
+        let up = xy(unit);
+        is_seed[idx] = enemies.iter().any(|e| distance_sq(up, xy(e)) <= r2);
+    }
+
+    let link_r2 = f64::from(ALLY_LINK_RADIUS).powi(2);
+    let mut visited = vec![false; n];
+    let mut clusters = Vec::new();
+    for start in 0..n {
+        if visited[start] || !is_seed[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = VecDeque::from([start]);
+        let mut group = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            group.push(cur);
+            let p = xy(members[cur]);
+            for next in 0..n {
+                if !visited[next] && distance_sq(p, xy(members[next])) <= link_r2 {
+                    visited[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        let mut tags: Vec<u64> = group.iter().map(|&i| members[i].tag).collect();
+        tags.sort_unstable();
+        let count = group.len() as f32;
+        let (sx, sy) = group.iter().fold((0.0_f32, 0.0_f32), |(ax, ay), &i| {
+            (ax + members[i].x, ay + members[i].y)
+        });
+        clusters.push(FrontCluster {
+            tags,
+            center: (sx / count, sy / count),
+        });
+    }
+    clusters.sort_unstable_by_key(|c| c.tags[0]);
+    clusters
+}
+
+/// Active-front unit tags that have combat abilities worth querying via SC2 `available_abilities`.
+pub fn caster_query_tags(world: &World, tags: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = tags
+        .iter()
+        .copied()
+        .filter(|tag| {
+            world.allies.get(tag).is_some_and(|u| {
+                u.health > 0.0
+                    && !u.hallucination
+                    && !u.lifted()
+                    && matches!(
+                        u.kind,
+                        9 | 32
+                            | 33
+                            | 48
+                            | 49
+                            | 50
+                            | 51
+                            | 54
+                            | 55
+                            | 56
+                            | 57
+                            | 74
+                            | 75
+                            | 76
+                            | 77
+                            | 78
+                            | 80
+                            | 81
+                            | 105
+                            | 107
+                            | 110
+                            | 111
+                            | 115
+                            | 117
+                            | 118
+                            | 119
+                            | 126
+                            | 127
+                            | 311
+                            | 495
+                            | 498
+                            | 499
+                            | 500
+                            | 502
+                            | 503
+                            | 688
+                            | 689
+                            | 690
+                            | 692
+                            | 694
+                            | 734
+                            | 893
+                    )
+            })
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Resolve a movement vector using an angular pathability fan `[0, +/-22.5, +/-45, +/-67.5 deg]`,
+/// falling back to `0.6 * stride` if full stride is blocked. Does not clamp to weapon range.
+pub(super) fn resolve_move_destination(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    angle: f64,
+    stride: f64,
+    hazards: &[Hazard],
+) -> Option<Point> {
+    let start = xy(unit);
+    let stride = stride.clamp(0.5, 20.0);
+    if unit.flying {
+        let dest = step(start, angle, stride);
+        let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+        let x = dest.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+        let y = dest.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+        return Some((x, y));
+    }
+    let offsets = [0, 1, -1, 2, -2, 3, -3];
+    for scale in [1.0, 0.6] {
+        let len = (stride * scale).max(0.5);
+        for offset in offsets {
+            let dest = step(start, angle + f64::from(offset) * FRAC_PI_8, len);
+            if map.walkable(start, dest)
+                && clear_footprint(world, data, dest)
+                && (hazards.is_empty()
+                    || overlapping(unit, hazards)
+                    || opens_hazards(start, dest, unit, hazards))
+            {
+                return Some(dest);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct UnitDecision {
+    pub tag: u64,
+    pub kind: u32,
+    pub ability: u32,
+    pub target: Target,
+    pub intent: Intent,
+    /// Unit-length desired direction for `MOVE` batch compatibility, if applicable.
+    pub move_dir: Option<(f64, f64)>,
+}
+
+/// Deterministically batch compatible per-unit decisions into squad-level commands
+/// to match pro box/control-group EPM and APM cadence.
+pub fn batch_proposals(
+    world: &World,
+    map: &MapInfo,
+    mut decisions: Vec<UnitDecision>,
+) -> Vec<super::Proposal> {
+    decisions.sort_unstable_by_key(|d| d.tag);
+    let mut exact = BTreeMap::<(u8, u32, u64), (Intent, Target, Vec<u64>)>::new();
+    let mut point_groups: Vec<PointBucket> = Vec::new();
+    let unit_radius_sq = BATCH_UNIT_RADIUS * BATCH_UNIT_RADIUS;
+    let point_tol_sq = BATCH_POINT_TOLERANCE * BATCH_POINT_TOLERANCE;
+
+    for d in decisions {
+        let intent_key = match d.intent {
+            Intent::Escape => 0,
+            Intent::ReadyShot => 1,
+            Intent::Routine => 2,
+            Intent::Reinforce => 3,
+            Intent::Production => 4,
+            Intent::Queue => 5,
+        };
+        match d.target {
+            Target::None => {
+                exact
+                    .entry((intent_key, d.ability, 0))
+                    .or_insert_with(|| (d.intent, Target::None, Vec::new()))
+                    .2
+                    .push(d.tag);
+            }
+            Target::Unit(target_tag) => {
+                exact
+                    .entry((intent_key, d.ability, target_tag))
+                    .or_insert_with(|| (d.intent, Target::Unit(target_tag), Vec::new()))
+                    .2
+                    .push(d.tag);
+            }
+            Target::Point { x, y } => {
+                let p = (f64::from(x), f64::from(y));
+                let unit_pos = world.allies.get(&d.tag).map_or(p, xy);
+                let mixed_army_ok = matches!(d.ability, ATTACK | MOVE);
+                let compatible = point_groups.iter_mut().find(|bucket| {
+                    if bucket.intent_key != intent_key || bucket.ability != d.ability {
+                        return false;
+                    }
+                    if !mixed_army_ok && bucket.kind != d.kind {
+                        return false;
+                    }
+                    let units_near = distance_sq(bucket.unit_anchor, unit_pos) <= unit_radius_sq;
+                    let points_near = distance_sq(bucket.anchor, p) <= point_tol_sq;
+                    let dir_aligned = match (bucket.dir, d.move_dir) {
+                        (Some((bx, by)), Some((dx, dy))) => {
+                            bx * dx + by * dy >= BATCH_COS_THRESHOLD
+                        }
+                        (None, None) => points_near,
+                        _ => false,
+                    };
+                    if mixed_army_ok {
+                        units_near && dir_aligned
+                    } else {
+                        units_near && points_near && dir_aligned
+                    }
+                });
+                if let Some(bucket) = compatible {
+                    bucket.tags.push(d.tag);
+                    bucket.sum_x += p.0;
+                    bucket.sum_y += p.1;
+                } else {
+                    point_groups.push(PointBucket {
+                        intent_key,
+                        intent: d.intent,
+                        ability: d.ability,
+                        kind: d.kind,
+                        unit_anchor: unit_pos,
+                        anchor: p,
+                        sum_x: p.0,
+                        sum_y: p.1,
+                        dir: d.move_dir,
+                        tags: vec![d.tag],
+                    });
+                }
+            }
+        }
+    }
+
+    let mut proposals = Vec::new();
+    for ((_, ability, _), (intent, target, mut tags)) in exact {
+        tags.sort_unstable();
+        let order = match target {
+            Target::None => Order {
+                ability,
+                target: 0,
+                point: None,
+            },
+            Target::Unit(target) => Order {
+                ability,
+                target,
+                point: None,
+            },
+            Target::Point { x, y } => Order {
+                ability,
+                target: 0,
+                point: Some((x, y)),
+            },
+        };
+        proposals.push(super::Proposal {
+            tags,
+            order,
+            intent,
+        });
+    }
+    for mut bucket in point_groups {
+        bucket.tags.sort_unstable();
+        let count = bucket.tags.len() as f64;
+        let centroid = (bucket.sum_x / count, bucket.sum_y / count);
+        let point = if bucket.tags.len() == 1 {
+            bucket.anchor
+        } else if bucket.ability == MOVE {
+            let all_walkable = bucket.tags.iter().all(|tag| {
+                world
+                    .allies
+                    .get(tag)
+                    .is_some_and(|u| u.flying || map.walkable(xy(u), centroid))
+            });
+            if all_walkable {
+                centroid
+            } else {
+                bucket.anchor
+            }
+        } else if map.pathable(centroid.0 as f32, centroid.1 as f32) {
+            centroid
+        } else {
+            bucket.anchor
+        };
+        proposals.push(super::Proposal {
+            tags: bucket.tags,
+            order: Order {
+                ability: bucket.ability,
+                target: 0,
+                point: Some((point.0 as f32, point.1 as f32)),
+            },
+            intent: bucket.intent,
+        });
+    }
+    proposals
+}
+
+struct PointBucket {
+    intent_key: u8,
+    intent: Intent,
+    ability: u32,
+    kind: u32,
+    unit_anchor: Point,
+    anchor: Point,
+    sum_x: f64,
+    sum_y: f64,
+    dir: Option<(f64, f64)>,
+    tags: Vec<u64>,
+}
+
+fn throttle_front_proposals(
+    proposals: Vec<super::Proposal>,
+    max_routine: usize,
+) -> Vec<super::Proposal> {
+    let mut high = Vec::new();
+    let mut routine = Vec::new();
+    for p in proposals {
+        let is_spell = !matches!(
+            p.order.ability,
+            ATTACK | 3674 | MOVE | 3794 | HOLD_ABILITY | HOLD_HOLD_ABILITY | STOP_ABILITY
+        );
+        if is_spell || p.intent == Intent::Escape {
+            high.push(p);
+        } else {
+            routine.push(p);
+        }
+    }
+    routine.sort_by(|a, b| {
+        b.tags
+            .len()
+            .cmp(&a.tags.len())
+            .then_with(|| a.tags.first().cmp(&b.tags.first()))
+            .then_with(|| a.order.ability.cmp(&b.order.ability))
+    });
+    routine.truncate(max_routine);
+    high.extend(routine);
+    high
+}
+
+/// Deterministic argmax (temperature <= 0) or match-seeded softmax sample (temperature > 0).
+pub fn deterministic_sample(
+    logits: &[f32],
+    temperature: f32,
+    seed: u64,
+    tick: u32,
+    tag: u64,
+) -> usize {
+    if logits.is_empty() {
+        return 0;
+    }
+    if !temperature.is_finite() || temperature <= 1e-4 {
+        let mut best_i = 0;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() && v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i;
+    }
+    let max_logit = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return 0;
+    }
+    let inv_t = f64::from(1.0 / temperature);
+    let mut sum = 0.0_f64;
+    let mut weights = Vec::with_capacity(logits.len());
+    for &v in logits {
+        let w = if v.is_finite() {
+            ((f64::from(v) - f64::from(max_logit)) * inv_t).exp()
+        } else {
+            0.0
+        };
+        sum += w;
+        weights.push(w);
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return 0;
+    }
+    let u = splitmix_unit(seed, tick, tag) * sum;
+    let mut acc = 0.0_f64;
+    for (i, w) in weights.into_iter().enumerate() {
+        acc += w;
+        if u <= acc {
+            return i;
+        }
+    }
+    logits.len() - 1
+}
+
+fn splitmix_unit(seed: u64, tick: u32, tag: u64) -> f64 {
+    let mut z = seed
+        .wrapping_add(u64::from(tick).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(tag.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+}
+
+/// Convert raw `move_params` logits `(cos_raw, sin_raw, log_stride_raw)` in local enemy-axis
+/// frame `(ux, uy)` into world-space `(dx, dy, stride)`.
+pub fn decode_move_world(
+    cos_raw: f32,
+    sin_raw: f32,
+    log_stride_raw: f32,
+    ux: f64,
+    uy: f64,
+) -> (f64, f64, f64) {
+    let c = f64::from(cos_raw);
+    let s = f64::from(sin_raw);
+    let norm = c.hypot(s);
+    let (ca, sa) = if norm > 1e-6 {
+        (c / norm, s / norm)
+    } else {
+        (1.0, 0.0)
+    };
+    let stride = f64::from(log_stride_raw.clamp(0.0, 4.0))
+        .exp_m1()
+        .clamp(1.0, 20.0);
+    let wdx = (ca * ux - sa * uy) * stride;
+    let wdy = (ca * uy + sa * ux) * stride;
+    (wdx, wdy, stride)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LinearLayer {
+    w: Vec<Vec<f32>>,
+    b: Vec<f32>,
+}
+
+impl LinearLayer {
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        self.w
+            .iter()
+            .zip(&self.b)
+            .map(|(row, &bias)| row.iter().zip(x).fold(bias, |acc, (&w, &v)| acc + w * v))
+            .collect()
+    }
+
+    fn apply_into(&self, x: &[f32], out: &mut [f32]) {
+        for (dst, (row, &bias)) in out.iter_mut().zip(self.w.iter().zip(&self.b)) {
+            *dst = row.iter().zip(x).fold(bias, |acc, (&w, &v)| acc + w * v);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LayerNormParams {
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl LayerNormParams {
+    fn apply_in_place(&self, x: &mut [f32], eps: f32) {
+        let n = x.len() as f32;
+        if n <= 0.0 {
+            return;
+        }
+        let mean = x.iter().copied().sum::<f32>() / n;
+        let var = x
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / n;
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for ((v, &g), &b) in x.iter_mut().zip(&self.w).zip(&self.b) {
+            *v = (*v - mean) * inv_std * g + b;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AbilityMeta {
+    pub index: usize,
+    pub name: String,
+    pub target_kind: String,
+    pub base75689_api_id: u32,
+    pub actor_unit_ids: Vec<u32>,
+    pub cast_range: f32,
+    pub energy_cost: i32,
+    pub upgrade_id: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RaceCalibration {
+    #[serde(default)]
+    pub noop_bias: f32,
+    #[serde(default)]
+    pub cast_bias: f32,
+    #[serde(default = "default_one")]
+    pub temperature: f32,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ModelWeights {
+    unit_emb: Vec<Vec<f32>>,
+    prev_emb: Vec<Vec<f32>>,
+    enemy_fc1: LinearLayer,
+    enemy_fc2: LinearLayer,
+    ally_fc1: LinearLayer,
+    fc0: LinearLayer,
+    ln0: LayerNormParams,
+    fc1: LinearLayer,
+    ln1: LayerNormParams,
+    fc2: LinearLayer,
+    action_heads: [LinearLayer; 3],
+    move_heads: [LinearLayer; 3],
+    target_q: LinearLayer,
+    target_k: LinearLayer,
+    target_b: LinearLayer,
+    ability_head: LinearLayer,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct WorkerPolicyWeights {
+    fc1: LinearLayer,
+    fc2: LinearLayer,
+    out: LinearLayer,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProCombatBundle {
+    pub schema: u32,
+    pub name: String,
+    #[serde(default = "default_ln_eps")]
+    pub ln_eps: f32,
+    pub unit_ids: Vec<u32>,
+    pub unit_props: Vec<[f32; 8]>,
+    pub abilities: Vec<AbilityMeta>,
+    #[serde(default)]
+    pub calibration: BTreeMap<String, RaceCalibration>,
+    weights: ModelWeights,
+    #[serde(default)]
+    worker_policy: Option<WorkerPolicyWeights>,
+}
+
+fn default_ln_eps() -> f32 {
+    LN_EPS
+}
+
+#[derive(Clone, Debug)]
+pub struct ForwardInput {
+    pub race_idx: usize,
+    pub actor_kind_idx: usize,
+    pub prev_orders: [usize; PREV_HISTORY_LEN],
+    pub actor_feats: [f32; ACTOR_FEAT_DIM],
+    pub enemy_kind_idx: [usize; K_ENEMIES],
+    pub enemy_mask: [f32; K_ENEMIES],
+    pub enemy_feats: [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
+    pub ally_kind_idx: [usize; K_ALLIES],
+    pub ally_mask: [f32; K_ALLIES],
+    pub ally_feats: [[f32; ALLY_FEAT_DIM]; K_ALLIES],
+}
+
+#[derive(Clone, Debug)]
+pub struct ForwardOutput {
+    pub action_logits: [f32; NUM_ACTIONS],
+    pub move_params: [f32; 3],
+    pub target_logits: [f32; K_ENEMIES],
+    pub ability_logits: [f32; NUM_ABILITIES],
+}
+
+impl ProCombatBundle {
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let bundle: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("failed to parse pro-combat-v2 JSON: {e}"))?;
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.schema != SCHEMA_VERSION || self.name != SCHEMA_NAME {
+            return Err(format!(
+                "unexpected schema {}/{} (expected {SCHEMA_VERSION}/{SCHEMA_NAME})",
+                self.schema, self.name
+            ));
+        }
+        if self.unit_ids.len() != self.weights.unit_emb.len() {
+            return Err("unit_ids length mismatch with unit_emb".into());
+        }
+        if self.unit_ids.len() != self.unit_props.len() {
+            return Err("unit_ids length mismatch with unit_props".into());
+        }
+        if self.weights.prev_emb.len() != NUM_ACTIONS + 1 {
+            return Err("prev_emb row count mismatch".into());
+        }
+        if self.weights.enemy_fc1.w.len() != ENEMY_HIDDEN_DIM
+            || self.weights.enemy_fc2.w.len() != ENEMY_HIDDEN_DIM
+            || self.weights.ally_fc1.w.len() != ALLY_HIDDEN_DIM
+            || self.weights.fc0.w.len() != BACKBONE_DIM
+            || self.weights.fc1.w.len() != BACKBONE_DIM
+            || self.weights.fc2.w.len() != HEAD_HIDDEN_DIM
+        {
+            return Err("pro-combat-v2 hidden dimension mismatch".into());
+        }
+        for head in &self.weights.action_heads {
+            if head.w.len() != NUM_ACTIONS {
+                return Err("action head output dimension mismatch".into());
+            }
+        }
+        for head in &self.weights.move_heads {
+            if head.w.len() != 3 {
+                return Err("move head output dimension mismatch".into());
+            }
+        }
+        if self.weights.ability_head.w.len() != NUM_ABILITIES {
+            return Err("ability head output dimension mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub fn unit_idx(&self, unit_id: u32) -> usize {
+        self.unit_ids.binary_search(&unit_id).unwrap_or(0)
+    }
+
+    pub fn unit_prop(&self, unit_id: u32) -> [f32; 8] {
+        let idx = self.unit_idx(unit_id);
+        self.unit_props[idx]
+    }
+
+    /// Exact pure-Rust forward pass matching `pro_combat_schema.py::reference_forward`.
+    pub fn forward(&self, input: &ForwardInput, apply_calibration: bool) -> ForwardOutput {
+        let w = &self.weights;
+        let eps = self.ln_eps;
+
+        // 1. Enemy entity encoder: (K_ENEMIES, 16 + 16) -> 48 -> 48 * mask
+        let mut e2 = [[0.0_f32; ENEMY_HIDDEN_DIM]; K_ENEMIES];
+        let mut e_sum = [0.0_f32; ENEMY_HIDDEN_DIM];
+        let mut e_max = [f32::NEG_INFINITY; ENEMY_HIDDEN_DIM];
+        let mut e_count = 0.0_f32;
+        let mut e_in = [0.0_f32; UNIT_EMB_DIM + ENEMY_FEAT_DIM];
+        let mut e1 = [0.0_f32; ENEMY_HIDDEN_DIM];
+
+        for (k, e2_slot) in e2.iter_mut().enumerate() {
+            let idx = input.enemy_kind_idx[k].min(w.unit_emb.len() - 1);
+            e_in[..UNIT_EMB_DIM].copy_from_slice(&w.unit_emb[idx]);
+            e_in[UNIT_EMB_DIM..].copy_from_slice(&input.enemy_feats[k]);
+            w.enemy_fc1.apply_into(&e_in, &mut e1);
+            for v in &mut e1 {
+                *v = v.max(0.0);
+            }
+            w.enemy_fc2.apply_into(&e1, e2_slot);
+            let m = input.enemy_mask[k];
+            for j in 0..ENEMY_HIDDEN_DIM {
+                let val = e2_slot[j].max(0.0) * m;
+                e2_slot[j] = val;
+                e_sum[j] += val;
+                if m > 0.5 && val > e_max[j] {
+                    e_max[j] = val;
+                }
+            }
+            e_count += m;
+        }
+        let mut e_mean = [0.0_f32; ENEMY_HIDDEN_DIM];
+        if e_count > 0.0 {
+            let inv = 1.0 / e_count;
+            for j in 0..ENEMY_HIDDEN_DIM {
+                e_mean[j] = e_sum[j] * inv;
+                if !e_max[j].is_finite() {
+                    e_max[j] = 0.0;
+                }
+            }
+        } else {
+            e_max = [0.0; ENEMY_HIDDEN_DIM];
+        }
+
+        // 2. Ally entity encoder: (K_ALLIES, 16 + 9) -> 32 * mask
+        let mut a_sum = [0.0_f32; ALLY_HIDDEN_DIM];
+        let mut a_max = [f32::NEG_INFINITY; ALLY_HIDDEN_DIM];
+        let mut a_count = 0.0_f32;
+        let mut f_in = [0.0_f32; UNIT_EMB_DIM + ALLY_FEAT_DIM];
+        let mut a1 = [0.0_f32; ALLY_HIDDEN_DIM];
+
+        for k in 0..K_ALLIES {
+            let idx = input.ally_kind_idx[k].min(w.unit_emb.len() - 1);
+            f_in[..UNIT_EMB_DIM].copy_from_slice(&w.unit_emb[idx]);
+            f_in[UNIT_EMB_DIM..].copy_from_slice(&input.ally_feats[k]);
+            w.ally_fc1.apply_into(&f_in, &mut a1);
+            let m = input.ally_mask[k];
+            for j in 0..ALLY_HIDDEN_DIM {
+                let val = a1[j].max(0.0) * m;
+                a_sum[j] += val;
+                if m > 0.5 && val > a_max[j] {
+                    a_max[j] = val;
+                }
+            }
+            a_count += m;
+        }
+        let mut a_mean = [0.0_f32; ALLY_HIDDEN_DIM];
+        if a_count > 0.0 {
+            let inv = 1.0 / a_count;
+            for j in 0..ALLY_HIDDEN_DIM {
+                a_mean[j] = a_sum[j] * inv;
+                if !a_max[j].is_finite() {
+                    a_max[j] = 0.0;
+                }
+            }
+        } else {
+            a_max = [0.0; ALLY_HIDDEN_DIM];
+        }
+
+        // 3. Backbone fusion (242 -> 192 -> ResBlock(192) -> 128)
+        let mut fused = Vec::with_capacity(
+            UNIT_EMB_DIM
+                + PREV_HISTORY_LEN * PREV_EMB_DIM
+                + ACTOR_FEAT_DIM
+                + 2 * ENEMY_HIDDEN_DIM
+                + 2 * ALLY_HIDDEN_DIM,
+        );
+        let a_idx = input.actor_kind_idx.min(w.unit_emb.len() - 1);
+        fused.extend_from_slice(&w.unit_emb[a_idx]);
+        for &p in &input.prev_orders {
+            let pi = p.min(w.prev_emb.len() - 1);
+            fused.extend_from_slice(&w.prev_emb[pi]);
+        }
+        fused.extend_from_slice(&input.actor_feats);
+        fused.extend_from_slice(&e_max);
+        fused.extend_from_slice(&e_mean);
+        fused.extend_from_slice(&a_max);
+        fused.extend_from_slice(&a_mean);
+
+        let mut h0 = w.fc0.apply(&fused);
+        w.ln0.apply_in_place(&mut h0, eps);
+        for v in &mut h0 {
+            *v = v.max(0.0);
+        }
+
+        let mut h1 = w.fc1.apply(&h0);
+        for (dst, &src) in h1.iter_mut().zip(&h0) {
+            *dst += src;
+        }
+        w.ln1.apply_in_place(&mut h1, eps);
+        for v in &mut h1 {
+            *v = v.max(0.0);
+        }
+
+        let mut h2 = w.fc2.apply(&h1);
+        for v in &mut h2 {
+            *v = v.max(0.0);
+        }
+
+        // 4. Four heads
+        let race = input.race_idx.min(2);
+        let mut action_logits = [0.0_f32; NUM_ACTIONS];
+        w.action_heads[race].apply_into(&h2, &mut action_logits);
+        if apply_calibration {
+            let race_key = ["T", "P", "Z"][race];
+            if let Some(cal) = self.calibration.get(race_key) {
+                action_logits[0] += cal.noop_bias;
+                if cal.cast_bias != 0.0 {
+                    action_logits[11] += cal.cast_bias;
+                    action_logits[12] += cal.cast_bias;
+                    action_logits[13] += cal.cast_bias;
+                }
+                let temp = cal.temperature.max(1e-4);
+                for v in &mut action_logits {
+                    *v /= temp;
+                }
+            }
+        }
+
+        let mut move_params = [0.0_f32; 3];
+        w.move_heads[race].apply_into(&h2, &mut move_params);
+
+        let mut q = [0.0_f32; ENEMY_HIDDEN_DIM];
+        w.target_q.apply_into(&h2, &mut q);
+        let scale = 1.0 / (ENEMY_HIDDEN_DIM as f32).sqrt();
+        let mut target_logits = [-1e9_f32; K_ENEMIES];
+        let mut k_vec = [0.0_f32; ENEMY_HIDDEN_DIM];
+        let mut b_vec = [0.0_f32; 1];
+        for (k, tgt_slot) in target_logits.iter_mut().enumerate() {
+            if input.enemy_mask[k] > 0.5 {
+                w.target_k.apply_into(&e2[k], &mut k_vec);
+                w.target_b.apply_into(&e2[k], &mut b_vec);
+                let dot = k_vec
+                    .iter()
+                    .zip(&q)
+                    .fold(0.0_f32, |acc, (&a, &b)| acc + a * b);
+                *tgt_slot = dot * scale + b_vec[0];
+            }
+        }
+
+        let mut ability_logits = [0.0_f32; NUM_ABILITIES];
+        w.ability_head.apply_into(&h2, &mut ability_logits);
+
+        ForwardOutput {
+            action_logits,
+            move_params,
+            target_logits,
+            ability_logits,
+        }
+    }
+
+    pub fn worker_forward(
+        &self,
+        enemy_kind_idx: usize,
+        worker_feats: &[f32; WORKER_FEAT_DIM],
+    ) -> Option<[f32; NUM_WORKER_ACTIONS]> {
+        let wp = self.worker_policy.as_ref()?;
+        let idx = enemy_kind_idx.min(self.weights.unit_emb.len() - 1);
+        let mut x = [0.0_f32; UNIT_EMB_DIM + WORKER_FEAT_DIM];
+        x[..UNIT_EMB_DIM].copy_from_slice(&self.weights.unit_emb[idx]);
+        x[UNIT_EMB_DIM..].copy_from_slice(worker_feats);
+        let mut h1 = [0.0_f32; WORKER_HIDDEN_DIM];
+        wp.fc1.apply_into(&x, &mut h1);
+        for v in &mut h1 {
+            *v = v.max(0.0);
+        }
+        let mut h2 = [0.0_f32; WORKER_HIDDEN_DIM];
+        wp.fc2.apply_into(&h1, &mut h2);
+        for v in &mut h2 {
+            *v = v.max(0.0);
+        }
+        let mut out = [0.0_f32; NUM_WORKER_ACTIONS];
+        wp.out.apply_into(&h2, &mut out);
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecordedOrder {
+    tick: u32,
+    action_token: usize, // 1..=14 (ACTION_FAMILIES index + 1)
+}
+
+#[derive(Default, Clone, Debug)]
+struct UnitTrack {
+    last_tick: u32,
+    prev_pos: Option<(f32, f32)>,
+    last_axis: Option<(f64, f64)>,
+    vel: (f32, f32),
+    prev_vitals: Option<f32>,
+    recent_damage: f32,
+    prev_cooldown: f32,
+    last_shot_tick: Option<u32>,
+    last_routine_tick: Option<u32>,
+    last_routine_ability: Option<u32>,
+    last_worker_cls: Option<usize>,
+    orders: [Option<RecordedOrder>; PREV_HISTORY_LEN],
+}
+
+#[derive(Default)]
+pub struct ProPolicyState {
+    config: ProPolicyConfig,
+    model: Option<Arc<ProCombatBundle>>,
+    tracks: HashMap<u64, UnitTrack>,
+}
+
+impl ProPolicyState {
+    pub fn is_active(&self) -> bool {
+        self.config.policy.is_active()
+    }
+
+    pub fn config(&self) -> &ProPolicyConfig {
+        &self.config
+    }
+
+    pub fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+
+    pub fn has_worker_policy(&self) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|m| m.worker_policy.is_some())
+    }
+
+    pub fn configure(&mut self, config: ProPolicyConfig) -> Result<(), String> {
+        let model = if config.policy.is_active() {
+            if let Some(path) = &config.weights_path {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    format!("failed to read pro policy weights {}: {e}", path.display())
+                })?;
+                Some(Arc::new(ProCombatBundle::from_json_str(&raw)?))
+            } else {
+                load_embedded_bundle()?
+            }
+        } else {
+            None
+        };
+        self.config = config;
+        self.model = model;
+        Ok(())
+    }
+
+    pub fn observe(&mut self, world: &World) {
+        if !self.is_active() {
+            return;
+        }
+        let tick = world.tick;
+        let visible_enemies: Vec<&Unit> = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.tag != 0
+                    && e.health > 0.0
+                    && !e.hallucination
+                    && e.cloak != 1
+                    && !world.dead_units.contains(&e.tag)
+                    && enemy_visible(world, e)
+            })
+            .collect();
+        self.tracks
+            .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
+        for (&tag, u) in &world.allies {
+            if u.health <= 0.0 || u.hallucination {
+                continue;
+            }
+            let entry = self.tracks.entry(tag).or_default();
+            let vitals = u.health + u.shield;
+            if let Some(prev) = entry.prev_pos {
+                let dt = tick.saturating_sub(entry.last_tick);
+                if (1..=8).contains(&dt) {
+                    let inv = 1.0 / (dt as f32);
+                    entry.vel = ((u.x - prev.0) * inv, (u.y - prev.1) * inv);
+                } else if dt > 8 {
+                    entry.vel = (0.0, 0.0);
+                }
+            }
+            if let Some(prev_v) = entry.prev_vitals {
+                let dmg = (prev_v - vitals).max(0.0);
+                entry.recent_damage = entry.recent_damage * 0.5 + dmg;
+            }
+            if u.cooldown > entry.prev_cooldown + 0.5 {
+                entry.last_shot_tick = Some(tick);
+            }
+            entry.last_axis = visible_enemies
+                .iter()
+                .copied()
+                .min_by(|a, b| super::by_distance(xy(u), a, b))
+                .map(|e| local_frame(xy(u), xy(e)));
+            entry.prev_pos = Some((u.x, u.y));
+            entry.prev_vitals = Some(vitals);
+            entry.prev_cooldown = u.cooldown;
+            entry.last_tick = tick;
+        }
+    }
+
+    pub fn accepted(&mut self, tick: u32, ability: u32, target: Target, tags: &[u64]) {
+        if !self.is_active() {
+            return;
+        }
+        for &tag in tags {
+            let entry = self.tracks.entry(tag).or_default();
+            let token = classify_accepted_token(ability, target, entry.prev_pos, entry.last_axis);
+            let rec = RecordedOrder {
+                tick,
+                action_token: token,
+            };
+            entry.orders[2] = entry.orders[1];
+            entry.orders[1] = entry.orders[0];
+            entry.orders[0] = Some(rec);
+            if matches!(ability, ATTACK | 3674 | MOVE | 3794) {
+                entry.last_routine_tick = Some(tick);
+                entry.last_routine_ability = Some(if matches!(ability, ATTACK | 3674) {
+                    ATTACK
+                } else {
+                    MOVE
+                });
+            }
+            entry.last_worker_cls = classify_accepted_worker_cls(ability, target);
+        }
+    }
+
+    /// Execute the companion pro-imitation worker-defense MLP on threatened workers.
+    pub(super) fn plan_workers(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        hazards: &[Hazard],
+    ) -> Vec<super::Proposal> {
+        let Some(bundle) = &self.model else {
+            return Vec::new();
+        };
+        if bundle.worker_policy.is_none() {
+            return Vec::new();
+        }
+        let mut visible_enemies: Vec<&Unit> = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.tag != 0
+                    && e.health > 0.0
+                    && !e.hallucination
+                    && e.cloak != 1
+                    && !world.dead_units.contains(&e.tag)
+                    && enemy_visible(world, e)
+            })
+            .collect();
+        if visible_enemies.is_empty() {
+            return Vec::new();
+        }
+        visible_enemies.sort_unstable_by_key(|e| e.tag);
+
+        let home_halls: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| town_hall(u, world))
+            .map(|h| (h.x, h.y))
+            .collect();
+
+        let mut workers: Vec<&Unit> = world
+            .allies
+            .values()
+            .filter(|u| worker(u) && !u.lifted() && !world.dead_units.contains(&u.tag))
+            .collect();
+        workers.sort_unstable_by_key(|w| w.tag);
+        if workers.is_empty() {
+            return Vec::new();
+        }
+
+        let r2 = f64::from(WORKER_THREAT_RADIUS).powi(2);
+        let r12_sq = 144.0_f64;
+        let mut decisions = Vec::new();
+        for w in workers {
+            let wp = xy(w);
+            let mut near_e: Vec<&Unit> = visible_enemies
+                .iter()
+                .copied()
+                .filter(|e| distance_sq(wp, xy(e)) <= r2)
+                .collect();
+            if near_e.is_empty() {
+                continue;
+            }
+            near_e.sort_by(|a, b| super::by_distance(wp, a, b));
+            let nearest = near_e[0];
+            let nd = distance_sq(wp, xy(nearest)).sqrt() as f32;
+            let (ux, uy) = local_frame(wp, xy(nearest));
+
+            let mut ally_w = 0usize;
+            let mut ally_a = 0usize;
+            for ally in world.allies.values() {
+                if ally.tag == w.tag
+                    || ally.health <= 0.0
+                    || ally.hallucination
+                    || world.dead_units.contains(&ally.tag)
+                {
+                    continue;
+                }
+                if distance_sq(wp, xy(ally)) <= r12_sq {
+                    let ap = bundle.unit_prop(ally.kind);
+                    if ap[5] > 0.5 || worker(ally) {
+                        ally_w += 1;
+                    } else if ap[7] <= 0.5 {
+                        ally_a += 1;
+                    }
+                }
+            }
+
+            let mut home_dist_norm = 1.0_f32;
+            let mut home_along = 0.0_f32;
+            let mut home_across = 0.0_f32;
+            if let Some(&(hx, hy)) = home_halls.iter().min_by(|a, b| {
+                let da = (f64::from(a.0) - wp.0).powi(2) + (f64::from(a.1) - wp.1).powi(2);
+                let db = (f64::from(b.0) - wp.0).powi(2) + (f64::from(b.1) - wp.1).powi(2);
+                da.total_cmp(&db)
+            }) {
+                let hd = (f64::from(hx) - wp.0).hypot(f64::from(hy) - wp.1) as f32;
+                home_dist_norm = (hd / 16.0).min(1.0);
+                if hd > 1e-5 {
+                    let (hl, hc) = project_local((f64::from(hx), f64::from(hy)), wp, ux, uy);
+                    home_along = hl / hd;
+                    home_across = hc / hd;
+                }
+            }
+
+            let race_idx = match w.kind {
+                45 => 0,
+                84 => 1,
+                _ => 2,
+            };
+            let es = bundle.unit_prop(nearest.kind);
+            let mut vec = [0.0_f32; WORKER_FEAT_DIM];
+            vec[race_idx] = 1.0;
+            vec[3] = (nd / ENGAGEMENT_RADIUS).min(1.0);
+            vec[4] = (near_e.len() as f32).ln_1p() / 4.0;
+            vec[5] = (ally_w as f32).ln_1p() / 4.0;
+            vec[6] = (ally_a as f32).ln_1p() / 4.0;
+            vec[7] = if es[5] > 0.5 || worker(nearest) {
+                1.0
+            } else {
+                0.0
+            };
+            vec[8] = if es[4] > 0.5 || nearest.flying {
+                1.0
+            } else {
+                0.0
+            };
+            vec[9] = if es[6] > 0.5 { 1.0 } else { 0.0 };
+            vec[10] = es[3].min(1.0);
+            vec[11] = home_dist_norm;
+            vec[12] = home_along;
+            vec[13] = home_across;
+            if let Some(prev_cls) = self.tracks.get(&w.tag).and_then(|t| t.last_worker_cls) {
+                match prev_cls {
+                    0 => vec[14] = 1.0,
+                    1 => vec[15] = 1.0,
+                    2 | 3 => vec[16] = 1.0,
+                    4 => vec[17] = 1.0,
+                    _ => {}
+                }
+            }
+
+            let enemy_idx = bundle.unit_idx(nearest.kind);
+            let Some(logits) = bundle.worker_forward(enemy_idx, &vec) else {
+                continue;
+            };
+            let worker_cadence = Cadence::for_temperature(self.config.temperature);
+            let cls = deterministic_sample(
+                &logits,
+                self.config.temperature,
+                self.config.seed,
+                world.tick / worker_cadence.epoch_loops,
+                w.tag,
+            );
+            match cls {
+                0 => {} // ContinueMine
+                1 => {
+                    // MineralWalkEscape
+                    if let Some(patch) =
+                        super::mineral_escape::escape_patch(world, data, w, nearest)
+                    {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: GATHER_ABILITY,
+                            target: Target::Unit(patch),
+                            intent: Intent::Escape,
+                            move_dir: None,
+                        });
+                    }
+                }
+                2 => {
+                    // PullTarget
+                    if !nearest.flying
+                        && targetable(nearest)
+                        && !already_attacking(world, &[w.tag], nearest.tag)
+                    {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: ATTACK,
+                            target: Target::Unit(nearest.tag),
+                            intent: Intent::Routine,
+                            move_dir: None,
+                        });
+                    }
+                }
+                3 => {
+                    // PullAttackPoint
+                    if !nearest.flying && map.pathable(nearest.x, nearest.y) {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: ATTACK,
+                            target: Target::Point {
+                                x: nearest.x,
+                                y: nearest.y,
+                            },
+                            intent: Intent::Routine,
+                            move_dir: None,
+                        });
+                    }
+                }
+                4 => {
+                    // FleeAway
+                    let away = direction(xy(nearest), wp);
+                    if let Some((x, y)) =
+                        resolve_move_destination(world, data, map, w, away, 3.5, hazards)
+                    {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: MOVE,
+                            target: Target::Point {
+                                x: x as f32,
+                                y: y as f32,
+                            },
+                            intent: Intent::Escape,
+                            move_dir: Some((away.cos(), away.sin())),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        batch_proposals(world, map, decisions)
+    }
+
+    /// Execute the pro-imitation (or hybrid) policy for one active combat front.
+    /// Zero legacy micro gates (`focus()`, `spacing::kite`, `READY_COOLDOWN=5.5`) apply here.
+    pub(super) fn plan_front(
+        &self,
+        frame: &FramePerception<'_>,
+        data: &UnitData,
+        map: &MapInfo,
+        tags: &[u64],
+        hazards: &[Hazard],
+        hybrid: bool,
+    ) -> Vec<super::Proposal> {
+        let world = frame.world;
+        if tags.is_empty() {
+            return Vec::new();
+        }
+        let mut sorted_tags: Vec<u64> = tags.to_vec();
+        sorted_tags.sort_unstable();
+        sorted_tags.dedup();
+
+        let mut visible_enemies: Vec<&Unit> = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.tag != 0
+                    && e.health > 0.0
+                    && !e.hallucination
+                    && e.cloak != 1
+                    && !world.dead_units.contains(&e.tag)
+                    && enemy_visible(world, e)
+            })
+            .collect();
+        visible_enemies.sort_unstable_by_key(|e| e.tag);
+        if visible_enemies.is_empty() {
+            return Vec::new();
+        }
+
+        let Some(bundle) = &self.model else {
+            return fallback_point_engage(
+                world,
+                data,
+                map,
+                &sorted_tags,
+                &visible_enemies,
+                hazards,
+            );
+        };
+
+        let own_race_idx = detect_own_race_idx(world, data, &sorted_tags);
+        let enemy_race_idx = detect_enemy_race_idx(data, &visible_enemies);
+        let home_halls: Vec<(f32, f32)> = world
+            .allies
+            .values()
+            .filter(|u| town_hall(u, world))
+            .map(|h| (h.x, h.y))
+            .collect();
+        let home_pos = nearest_friendly_hall_center(world, &sorted_tags)
+            .or_else(|| map.start_locations.first().copied());
+        let enemy_base_pos = estimate_enemy_base(world, map, home_pos);
+        let front_id = sorted_tags[0];
+
+        let mut decisions = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for tag in sorted_tags {
+            if !seen.insert(tag) {
+                continue;
+            }
+            let Some(unit) = world.allies.get(&tag) else {
+                continue;
+            };
+            let Some(kind) = data.units.get(&unit.kind) else {
+                continue;
+            };
+            if unit.health <= 0.0
+                || unit.hallucination
+                || unit.lifted()
+                || kind.structure
+                || is_morphing(unit)
+            {
+                continue;
+            }
+
+            // Steer spawned Adept Phase Shift Shades (801) independently toward enemy workers/backline.
+            if unit.kind == ADEPT_SHADE_KIND {
+                if let Some(dec) =
+                    steer_adept_shade(world, map, unit, &visible_enemies, enemy_base_pos)
+                {
+                    decisions.push(dec);
+                }
+                continue;
+            }
+
+            // Collect local visible enemies within ENGAGEMENT_RADIUS (or weapon reach + 4).
+            let span = ENGAGEMENT_RADIUS.max(kind.ground_range.max(kind.air_range) + 4.0);
+            let span_sq = f64::from(span).powi(2);
+            let mut local_enemies: Vec<&Unit> = visible_enemies
+                .iter()
+                .copied()
+                .filter(|e| distance_sq(xy(unit), xy(e)) <= span_sq)
+                .collect();
+            if local_enemies.is_empty() {
+                local_enemies = visible_enemies
+                    .iter()
+                    .copied()
+                    .filter(|e| distance_sq(xy(unit), xy(e)) <= 24.0_f64.powi(2))
+                    .collect();
+            }
+            if local_enemies.is_empty() {
+                continue;
+            }
+            local_enemies.sort_by(|a, b| super::by_distance(xy(unit), a, b));
+            let nearest_enemy = local_enemies[0];
+            let (ux, uy) = local_frame(xy(unit), xy(nearest_enemy));
+
+            // Hybrid-only safety overlays: (a) imminent Baneling splash defense,
+            // (b) Stimpack when researched & worthwhile in combat,
+            // (c) ready-shot defense against raiders actively threatening nearby miners.
+            if hybrid && !is_zero_weapon_caster(unit, kind) {
+                if !unit.flying
+                    && let Some(bane) = local_enemies.iter().copied().find(|e| {
+                        e.kind == 9
+                            && in_reach(unit, kind, e)
+                            && splash::projected_contact(frame, data, e, kind.ground_range)
+                                .is_some()
+                    })
+                {
+                    if !already_attacking(world, &[tag], bane.tag) {
+                        decisions.push(UnitDecision {
+                            tag,
+                            kind: unit.kind,
+                            ability: ATTACK,
+                            target: Target::Unit(bane.tag),
+                            intent: Intent::ReadyShot,
+                            move_dir: None,
+                        });
+                    }
+                    continue;
+                }
+                if world.upgrades.contains(&15)
+                    && super::stim::worthwhile(unit, kind, &local_enemies, data)
+                    && unit
+                        .ready
+                        .as_ref()
+                        .is_none_or(|r| r.iter().any(|&id| matches!(id, 3675 | 253 | 380)))
+                {
+                    decisions.push(UnitDecision {
+                        tag,
+                        kind: unit.kind,
+                        ability: super::stim::ACTIVATE,
+                        target: Target::None,
+                        intent: Intent::Routine,
+                        move_dir: None,
+                    });
+                    continue;
+                }
+            }
+
+            // Build local ally list within ENGAGEMENT_RADIUS (excluding self).
+            let mut local_allies: Vec<&Unit> = frame
+                .query_radius(Units::Allies, unit.x, unit.y, ENGAGEMENT_RADIUS)
+                .into_iter()
+                .filter(|a| {
+                    a.tag != unit.tag
+                        && a.health > 0.0
+                        && !a.hallucination
+                        && !a.lifted()
+                        && !world.dead_units.contains(&a.tag)
+                })
+                .collect();
+            local_allies.sort_by(|a, b| super::by_distance(xy(unit), a, b));
+
+            let race_idx = race_idx_from_unit(kind.race).unwrap_or(own_race_idx);
+            let track = self.tracks.get(&tag);
+            let input = build_features(
+                bundle,
+                world,
+                map,
+                unit,
+                race_idx,
+                enemy_race_idx,
+                (ux, uy),
+                &local_enemies,
+                &local_allies,
+                &home_halls,
+                enemy_base_pos,
+                track,
+            );
+            let output = bundle.forward(&input, true);
+
+            // Mask illegal Cast* and unit-class actions before sampling.
+            let mut action_logits = output.action_logits;
+            let best_self =
+                select_legal_ability(bundle, world, unit, &output.ability_logits, "self");
+            let best_point =
+                select_legal_ability(bundle, world, unit, &output.ability_logits, "point");
+            let best_unit = select_legal_unit_ability(bundle, world, unit, &output.ability_logits);
+            if best_self.is_none() {
+                action_logits[11] = -1e9;
+            }
+            if best_point.is_none() {
+                action_logits[12] = -1e9;
+            }
+            if best_unit.is_none() {
+                action_logits[13] = -1e9;
+            }
+
+            let zero_weapon = is_zero_weapon_caster(unit, kind);
+            let immobile = is_immobile_deployed(unit, kind);
+            let distant_route = has_distant_route_order(unit, nearest_enemy);
+            // In v2.1 (spam-deduped NoOp ~50.5%), an idle mobile unit or a unit still on a
+            // cross-map Operations route (>20t away from local combat) should immediately break
+            // off and engage locally instead of selecting NoOp under greedy T=0.0.
+            // Keep NoOp available for immobile deployed units (e.g. Sieged Tank auto-firing)
+            // and for units that already have a local combat order.
+            if (unit.orders.is_empty() || distant_route) && !immobile {
+                action_logits[0] = -1e9;
+            }
+            if zero_weapon {
+                action_logits[3] = -1e9; // DirectTarget impossible on 0-weapon casters
+            }
+            if immobile {
+                action_logits[1] = -1e9; // AttackPointNear (MustTargetUnit on Sieged Tank)
+                action_logits[2] = -1e9; // AttackPointAdvance
+                for slot in &mut action_logits[4..=9] {
+                    *slot = -1e9; // Move* / HoldPosition (NotSupported on immobile deployed)
+                }
+                let has_target_in_reach = !zero_weapon
+                    && local_enemies
+                        .iter()
+                        .take(K_ENEMIES)
+                        .any(|e| targetable(e) && in_reach(unit, kind, e));
+                if !has_target_in_reach {
+                    action_logits[3] = -1e9;
+                }
+            }
+
+            let has_legal_cast = best_self.is_some() || best_point.is_some() || best_unit.is_some();
+            let cadence = Cadence::for_temperature(self.config.temperature);
+            let sample_key = correlated_sample_key(front_id, unit, kind, has_legal_cast);
+            let sample_epoch = world.tick / cadence.epoch_loops;
+            let chosen = deterministic_sample(
+                &action_logits,
+                self.config.temperature,
+                self.config.seed,
+                sample_epoch,
+                sample_key,
+            );
+
+            let maybe_decision = execute_action(
+                world,
+                data,
+                map,
+                unit,
+                kind,
+                chosen,
+                &output,
+                (ux, uy),
+                &local_enemies,
+                &local_allies,
+                home_pos,
+                hazards,
+                best_self,
+                best_point,
+                best_unit,
+                track,
+                distant_route,
+                cadence,
+            );
+            if let Some(dec) = maybe_decision {
+                decisions.push(dec);
+            } else if hybrid
+                && !zero_weapon
+                && unit.cooldown <= 0.5
+                && let Some(raider) = local_enemies.iter().copied().find(|e| {
+                    targetable(e)
+                        && in_reach(unit, kind, e)
+                        && local_allies
+                            .iter()
+                            .any(|a| worker(a) && distance_sq(xy(a), xy(e)) <= 64.0)
+                })
+                && !already_attacking(world, &[tag], raider.tag)
+            {
+                decisions.push(UnitDecision {
+                    tag,
+                    kind: unit.kind,
+                    ability: ATTACK,
+                    target: Target::Unit(raider.tag),
+                    intent: Intent::ReadyShot,
+                    move_dir: None,
+                });
+            } else if !unit.flying && !immobile && overlapping(unit, hazards) {
+                // Emergency AoE-hazard step only when model emitted NoOp / no action while standing in hazard.
+                let away = direction(xy(nearest_enemy), xy(unit));
+                if let Some((x, y)) =
+                    resolve_move_destination(world, data, map, unit, away, 2.5, hazards)
+                {
+                    decisions.push(UnitDecision {
+                        tag,
+                        kind: unit.kind,
+                        ability: MOVE,
+                        target: Target::Point {
+                            x: x as f32,
+                            y: y as f32,
+                        },
+                        intent: Intent::Escape,
+                        move_dir: Some((away.cos(), away.sin())),
+                    });
+                }
+            }
+        }
+
+        let cadence = Cadence::for_temperature(self.config.temperature);
+        throttle_front_proposals(
+            batch_proposals(world, map, decisions),
+            cadence.max_routine_per_front,
+        )
+    }
+}
+
+#[cfg(feature = "pro-sparring")]
+fn load_embedded_bundle() -> Result<Option<Arc<ProCombatBundle>>, String> {
+    const EMBEDDED_JSON: &str =
+        include_str!(concat!(env!("OUT_DIR"), "/embedded_pro_combat_v2.json"));
+    if EMBEDDED_JSON.trim().is_empty() {
+        return Ok(None);
+    }
+    static EMBEDDED: std::sync::OnceLock<Result<Arc<ProCombatBundle>, String>> =
+        std::sync::OnceLock::new();
+    match EMBEDDED.get_or_init(|| ProCombatBundle::from_json_str(EMBEDDED_JSON).map(Arc::new)) {
+        Ok(bundle) => Ok(Some(Arc::clone(bundle))),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(not(feature = "pro-sparring"))]
+fn load_embedded_bundle() -> Result<Option<Arc<ProCombatBundle>>, String> {
+    Ok(None)
+}
+
+fn fallback_point_engage(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    sorted_tags: &[u64],
+    visible_enemies: &[&Unit],
+    hazards: &[Hazard],
+) -> Vec<super::Proposal> {
+    let mut decisions = Vec::new();
+    for &tag in sorted_tags {
+        let Some(unit) = world.allies.get(&tag) else {
+            continue;
+        };
+        let Some(kind) = data.units.get(&unit.kind) else {
+            continue;
+        };
+        if unit.health <= 0.0
+            || unit.hallucination
+            || unit.lifted()
+            || is_morphing(unit)
+            || is_immobile_deployed(unit, kind)
+        {
+            continue;
+        }
+        if !unit.flying && overlapping(unit, hazards) {
+            let angle = visible_enemies
+                .iter()
+                .min_by(|a, b| super::by_distance(xy(unit), a, b))
+                .map_or(0.0, |e| direction(xy(e), xy(unit)));
+            if let Some((x, y)) =
+                resolve_move_destination(world, data, map, unit, angle, 2.5, hazards)
+            {
+                decisions.push(UnitDecision {
+                    tag,
+                    kind: unit.kind,
+                    ability: MOVE,
+                    target: Target::Point {
+                        x: x as f32,
+                        y: y as f32,
+                    },
+                    intent: Intent::Escape,
+                    move_dir: Some((angle.cos(), angle.sin())),
+                });
+                continue;
+            }
+        }
+        if unit.orders.is_empty()
+            && let Some(nearest) = visible_enemies
+                .iter()
+                .copied()
+                .min_by(|a, b| super::by_distance(xy(unit), a, b))
+        {
+            let ability = if is_zero_weapon_caster(unit, kind) {
+                MOVE
+            } else {
+                ATTACK
+            };
+            decisions.push(UnitDecision {
+                tag,
+                kind: unit.kind,
+                ability,
+                target: Target::Point {
+                    x: nearest.x,
+                    y: nearest.y,
+                },
+                intent: Intent::Routine,
+                move_dir: None,
+            });
+        }
+    }
+    batch_proposals(world, map, decisions)
+}
+
+fn classify_accepted_worker_cls(ability: u32, target: Target) -> Option<usize> {
+    match ability {
+        1 | 295 | 298 | 1183 | 3666 => Some(1), // MineralWalkEscape / Gather
+        ATTACK | 3674 => match target {
+            Target::Unit(_) => Some(2),      // PullTarget
+            Target::Point { .. } => Some(3), // PullAttackPoint
+            Target::None => Some(3),
+        },
+        MOVE | 3794 => Some(4), // FleeAway
+        _ => None,
+    }
+}
+
+fn classify_move_action(along: f64, across: f64, dist: f64) -> usize {
+    if dist <= 1e-5 {
+        return 5; // MoveBackShort
+    }
+    let cos = along / dist;
+    if cos >= 0.5 {
+        4 // MoveForward
+    } else if cos <= -0.5 {
+        if dist < 5.0 { 5 } else { 6 } // MoveBackShort / MoveBackRetreat
+    } else if across >= 0.0 {
+        7 // MoveLeft
+    } else {
+        8 // MoveRight
+    }
+}
+
+fn classify_accepted_token(
+    ability: u32,
+    target: Target,
+    prev_pos: Option<(f32, f32)>,
+    last_axis: Option<(f64, f64)>,
+) -> usize {
+    match ability {
+        ATTACK | 3674 => match target {
+            Target::Unit(_) => 4, // DirectTarget (idx 3 + 1)
+            Target::Point { x, y } => {
+                if let Some((ax, ay)) = prev_pos
+                    && f64::from(x - ax).hypot(f64::from(y - ay)) >= 6.0
+                {
+                    3 // AttackPointAdvance (idx 2 + 1)
+                } else {
+                    2 // AttackPointNear (idx 1 + 1)
+                }
+            }
+            Target::None => 2,
+        },
+        MOVE | 3794 => match (target, prev_pos, last_axis) {
+            (Target::Point { x, y }, Some((ax, ay)), Some((ux, uy))) => {
+                let dx = f64::from(x - ax);
+                let dy = f64::from(y - ay);
+                let dist = dx.hypot(dy);
+                let along = dx * ux + dy * uy;
+                let across = -dx * uy + dy * ux;
+                classify_move_action(along, across, dist) + 1
+            }
+            _ => 6,
+        },
+        HOLD_ABILITY | HOLD_HOLD_ABILITY => 10, // HoldPosition (idx 9 + 1)
+        STOP_ABILITY => 11,                     // Stop (idx 10 + 1)
+        _ => match target {
+            Target::None => 12,         // CastSelf (idx 11 + 1)
+            Target::Point { .. } => 13, // CastPoint (idx 12 + 1)
+            Target::Unit(_) => 14,      // CastUnit (idx 13 + 1)
+        },
+    }
+}
+
+fn race_idx_from_unit(race: i32) -> Option<usize> {
+    // SC2 protobuf Race enum: 1 = Terran, 2 = Zerg, 3 = Protoss -> schema RACES = ("T", "P", "Z")
+    match race {
+        1 => Some(0), // T
+        3 => Some(1), // P
+        2 => Some(2), // Z
+        _ => None,
+    }
+}
+
+fn detect_own_race_idx(world: &World, data: &UnitData, tags: &[u64]) -> usize {
+    for &tag in tags {
+        if let Some(u) = world.allies.get(&tag)
+            && let Some(k) = data.units.get(&u.kind)
+            && let Some(r) = race_idx_from_unit(k.race)
+        {
+            return r;
+        }
+    }
+    0
+}
+
+fn detect_enemy_race_idx(data: &UnitData, enemies: &[&Unit]) -> usize {
+    for &e in enemies {
+        if let Some(k) = data.units.get(&e.kind)
+            && let Some(r) = race_idx_from_unit(k.race)
+        {
+            return r;
+        }
+    }
+    0
+}
+
+fn nearest_friendly_hall_center(world: &World, tags: &[u64]) -> Option<(f32, f32)> {
+    let first = tags.first().and_then(|t| world.allies.get(t))?;
+    world
+        .allies
+        .values()
+        .filter(|u| town_hall(u, world))
+        .min_by(|a, b| super::by_distance(xy(first), a, b))
+        .map(|h| (h.x, h.y))
+}
+
+fn estimate_enemy_base(
+    world: &World,
+    map: &MapInfo,
+    home: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if let Some(hall) = world
+        .enemies
+        .values()
+        .filter(|u| matches!(u.kind, 18 | 59 | 86 | 100 | 101 | 130 | 132) && u.health > 0.0)
+        .min_by_key(|u| u.tag)
+    {
+        return Some((hall.x, hall.y));
+    }
+    let home = home?;
+    map.start_locations
+        .iter()
+        .copied()
+        .filter(|&(x, y)| (x - home.0).hypot(y - home.1) > 20.0)
+        .min_by(|a, b| {
+            let da = (a.0 - home.0).hypot(a.1 - home.1);
+            let db = (b.0 - home.0).hypot(b.1 - home.1);
+            da.total_cmp(&db)
+        })
+}
+
+fn local_frame(actor: Point, nearest: Point) -> (f64, f64) {
+    let dx = nearest.0 - actor.0;
+    let dy = nearest.1 - actor.1;
+    let d = dx.hypot(dy);
+    if d > 1e-5 {
+        (dx / d, dy / d)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+fn project_local(p: Point, actor: Point, ux: f64, uy: f64) -> (f32, f32) {
+    let dx = p.0 - actor.0;
+    let dy = p.1 - actor.1;
+    ((dx * ux + dy * uy) as f32, (-dx * uy + dy * ux) as f32)
+}
+
+fn effective_reach_from_props(actor_prop: [f32; 8], target_id: u32, target_prop: [f32; 8]) -> f32 {
+    if target_id == 4 {
+        actor_prop[0].max(actor_prop[1])
+    } else if target_prop[4] > 0.5 {
+        actor_prop[1]
+    } else {
+        actor_prop[0]
+    }
+}
+
+/// Build exact pro-combat-v2 actor, K=8 enemy, and K=8 ally feature tensors matching
+/// `tools/eval-loop/pro_combat_extract.py::build_combat_features` column-for-column.
+#[allow(clippy::too_many_arguments)]
+fn build_features(
+    bundle: &ProCombatBundle,
+    world: &World,
+    map: &MapInfo,
+    unit: &Unit,
+    race_idx: usize,
+    enemy_race_idx: usize,
+    (ux, uy): (f64, f64),
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    home_halls: &[(f32, f32)],
+    enemy_base_pos: Option<(f32, f32)>,
+    track: Option<&UnitTrack>,
+) -> ForwardInput {
+    let mut actor_feats = [0.0_f32; ACTOR_FEAT_DIM];
+    // [0..9]: matchup 1-hot (TvT, TvP, TvZ, PvT, PvP, PvZ, ZvT, ZvP, ZvZ)
+    let matchup = (race_idx * 3 + enemy_race_idx).min(8);
+    actor_feats[matchup] = 1.0;
+
+    let actor_prop = bundle.unit_prop(unit.kind);
+    let actor_pos = xy(unit);
+    let nearest = local_enemies[0];
+    let nearest_dist = distance_sq(actor_pos, xy(nearest)).sqrt() as f32;
+
+    // Allies within ENGAGEMENT_RADIUS (excluding self).
+    let mut ally_combat = 0usize;
+    let mut ally_packed = 0usize;
+    let mut ally_workers = 0usize;
+    let mut ally_front = 0usize;
+    let mut ally_val = actor_prop[3];
+    let mut ally_cx = 0.0_f32;
+    let mut ally_cy = 0.0_f32;
+    for &a in local_allies {
+        let p = bundle.unit_prop(a.kind);
+        let d2 = distance_sq(actor_pos, xy(a));
+        if p[5] > 0.5 {
+            ally_workers += 1;
+        } else if p[7] <= 0.5 {
+            ally_combat += 1;
+        }
+        if d2 <= 9.0 {
+            ally_packed += 1;
+        }
+        let (al, ac) = project_local(xy(a), actor_pos, ux, uy);
+        if al > 0.0 {
+            ally_front += 1;
+        }
+        ally_val += p[3];
+        ally_cx += al;
+        ally_cy += ac;
+    }
+    if !local_allies.is_empty() {
+        let inv = 1.0 / (local_allies.len() as f32);
+        ally_cx *= inv;
+        ally_cy *= inv;
+    }
+
+    // Enemy summary across all local enemies.
+    let mut enemy_combat = 0usize;
+    let mut enemy_close4 = 0usize;
+    let mut enemy_workers = 0usize;
+    let mut enemy_val = 0.0_f32;
+    let mut enemy_cx = 0.0_f32;
+    let mut enemy_cy = 0.0_f32;
+    for &e in local_enemies {
+        let p = bundle.unit_prop(e.kind);
+        let d2 = distance_sq(actor_pos, xy(e));
+        if p[5] > 0.5 {
+            enemy_workers += 1;
+        } else if p[7] <= 0.5 {
+            enemy_combat += 1;
+        }
+        if d2 <= 16.0 {
+            enemy_close4 += 1;
+        }
+        enemy_val += p[3];
+        let (al, ac) = project_local(xy(e), actor_pos, ux, uy);
+        enemy_cx += al;
+        enemy_cy += ac;
+    }
+    if !local_enemies.is_empty() {
+        let inv = 1.0 / (local_enemies.len() as f32);
+        enemy_cx *= inv;
+        enemy_cy *= inv;
+    }
+
+    // Home base direction (nearest friendly town hall) and enemy starting base direction.
+    let mut home_along = 0.0_f32;
+    let mut home_across = 0.0_f32;
+    let mut home_dist_norm = 1.0_f32;
+    if let Some(&(hx, hy)) = home_halls.iter().min_by(|a, b| {
+        let da = (f64::from(a.0) - actor_pos.0).powi(2) + (f64::from(a.1) - actor_pos.1).powi(2);
+        let db = (f64::from(b.0) - actor_pos.0).powi(2) + (f64::from(b.1) - actor_pos.1).powi(2);
+        da.total_cmp(&db)
+    }) {
+        let hd = (f64::from(hx) - actor_pos.0).hypot(f64::from(hy) - actor_pos.1) as f32;
+        home_dist_norm = (hd / 40.0).min(1.0);
+        if hd > 1e-5 {
+            let (hl, hc) = project_local((f64::from(hx), f64::from(hy)), actor_pos, ux, uy);
+            home_along = hl / hd;
+            home_across = hc / hd;
+        }
+    }
+
+    let mut ebase_along = 0.0_f32;
+    let mut ebase_across = 0.0_f32;
+    if let Some((ebx, eby)) = enemy_base_pos {
+        let ebd = (f64::from(ebx) - actor_pos.0).hypot(f64::from(eby) - actor_pos.1) as f32;
+        if ebd > 1e-5 {
+            let (el, ec) = project_local((f64::from(ebx), f64::from(eby)), actor_pos, ux, uy);
+            ebase_along = el / ebd;
+            ebase_across = ec / ebd;
+        }
+    }
+
+    let scale_cnt = |k: usize| (k as f32).ln_1p() / 4.0;
+    actor_feats[9] = (nearest_dist / ENGAGEMENT_RADIUS).min(1.0);
+    actor_feats[10] = scale_cnt(ally_combat);
+    actor_feats[11] = scale_cnt(enemy_combat);
+    actor_feats[12] = scale_cnt(ally_packed);
+    actor_feats[13] = scale_cnt(enemy_close4);
+    actor_feats[14] = scale_cnt(ally_workers);
+    actor_feats[15] = scale_cnt(enemy_workers);
+    actor_feats[16] = scale_cnt(ally_front);
+    actor_feats[17] = ((ally_combat + 1) as f32 - enemy_combat as f32)
+        / ((ally_combat + 1 + enemy_combat) as f32 + 1e-5);
+    actor_feats[18] = (ally_val - enemy_val) / (ally_val + enemy_val + 0.1);
+    actor_feats[19] = (enemy_cx / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0);
+    actor_feats[20] = (enemy_cy / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0);
+    actor_feats[21] = (ally_cx / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0);
+    actor_feats[22] = (ally_cy / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0);
+    actor_feats[23] = home_along;
+    actor_feats[24] = home_across;
+    actor_feats[25] = home_dist_norm;
+    actor_feats[26] = ebase_along;
+    actor_feats[27] = ebase_across;
+    let same_type_local_count = 1 + local_allies.iter().filter(|a| a.kind == unit.kind).count();
+    actor_feats[28] = (same_type_local_count.min(20) as f32) / 20.0;
+    let loops_since = track
+        .and_then(|t| t.orders[0])
+        .map_or(48.0, |o| world.tick.saturating_sub(o.tick) as f32);
+    actor_feats[29] = (loops_since / 48.0).clamp(0.0, 1.0);
+    actor_feats[30] = actor_prop[0] / 13.0;
+    actor_feats[31] = actor_prop[1] / 14.0;
+    actor_feats[32] = if actor_prop[4] > 0.5 { 1.0 } else { 0.0 };
+    actor_feats[33] = if actor_prop[6] > 0.5 { 1.0 } else { 0.0 };
+
+    // [34..37]: race-specific upgrade flags
+    let upgrade_ids: [u32; 3] = match race_idx {
+        0 => [15, 16, 17],
+        1 => [87, 86, 52],
+        _ => [66, 2, 75],
+    };
+    for (slot, uid) in upgrade_ids.into_iter().enumerate() {
+        actor_feats[34 + slot] = if world.upgrades.contains(&uid) {
+            1.0
+        } else {
+            0.0
+        };
+    }
+
+    // [37..42]: live-only slots (zero-weight in Stage-1 BC, populated live for Stage-2)
+    let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
+    let hp_frac = ((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
+    let energy_frac = if unit.energy_max > 0.0 {
+        (unit.energy / unit.energy_max).clamp(0.0, 1.0)
+    } else {
+        (unit.energy / 200.0).clamp(0.0, 1.0)
+    };
+    let weapon_ready = if unit.cooldown <= 0.5 { 1.0 } else { 0.0 };
+    let high_ground_adv = match (
+        map.elevation(unit.x, unit.y),
+        map.elevation(nearest.x, nearest.y),
+    ) {
+        (Some(a), Some(b)) => ((f32::from(a) - f32::from(b)) / 32.0).clamp(-1.0, 1.0),
+        _ => 0.0,
+    };
+    actor_feats[37] = 1.0;
+    actor_feats[38] = hp_frac;
+    actor_feats[39] = energy_frac;
+    actor_feats[40] = weapon_ready;
+    actor_feats[41] = high_ground_adv;
+
+    // Previous 3 orders (index 0 = most recent)
+    let prev_orders = track.map_or([0; PREV_HISTORY_LEN], |t| {
+        [
+            t.orders[0].map_or(0, |o| o.action_token),
+            t.orders[1].map_or(0, |o| o.action_token),
+            t.orders[2].map_or(0, |o| o.action_token),
+        ]
+    });
+
+    // K_ENEMIES entity features (exact match to pro_combat_extract.py:345-367)
+    let mut enemy_kind_idx = [0usize; K_ENEMIES];
+    let mut enemy_mask = [0.0_f32; K_ENEMIES];
+    let mut enemy_feats = [[0.0_f32; ENEMY_FEAT_DIM]; K_ENEMIES];
+    let prior_target_tag = unit
+        .orders
+        .first()
+        .filter(|o| matches!(o.ability, ATTACK | 3674))
+        .map(|o| o.target)
+        .filter(|&t| t != 0)
+        .or_else(|| (unit.engaged_target_tag != 0).then_some(unit.engaged_target_tag));
+
+    for (k, &e) in local_enemies.iter().take(K_ENEMIES).enumerate() {
+        enemy_kind_idx[k] = bundle.unit_idx(e.kind);
+        enemy_mask[k] = 1.0;
+        let ep = bundle.unit_prop(e.kind);
+        let (al, ac) = project_local(xy(e), actor_pos, ux, uy);
+        let d = distance_sq(actor_pos, xy(e)).sqrt() as f32;
+        let my_reach = effective_reach_from_props(actor_prop, e.kind, ep);
+        let foe_reach = effective_reach_from_props(ep, unit.kind, actor_prop);
+        let e_max_v = (e.health_max + e.shield_max).max(1.0);
+        let e_hp_frac = ((e.health + e.shield) / e_max_v).clamp(0.0, 1.0);
+        let e_sh_frac = if e.shield_max > 0.0 {
+            (e.shield / e.shield_max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        enemy_feats[k] = [
+            (al / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
+            (ac / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
+            (d / ENGAGEMENT_RADIUS).min(1.0),
+            if my_reach > 0.0 {
+                (d / my_reach.max(1.0)).min(2.0) / 2.0
+            } else {
+                1.0
+            },
+            if my_reach > 0.0 && d <= my_reach + 1.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if foe_reach > 0.0 && d <= foe_reach + 1.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if ep[5] > 0.5 || worker(e) { 1.0 } else { 0.0 },
+            if ep[4] > 0.5 || e.flying { 1.0 } else { 0.0 },
+            if ep[6] > 0.5 { 1.0 } else { 0.0 },
+            if ep[7] > 0.5 { 1.0 } else { 0.0 },
+            ep[3].min(1.0),
+            if prior_target_tag == Some(e.tag) {
+                1.0
+            } else {
+                0.0
+            },
+            if e.kind == nearest.kind { 1.0 } else { 0.0 },
+            // Live-only cols [13..16]
+            1.0,
+            e_hp_frac,
+            e_sh_frac,
+        ];
+    }
+
+    // K_ALLIES entity features (exact match to pro_combat_extract.py:372-386)
+    let mut ally_kind_idx = [0usize; K_ALLIES];
+    let mut ally_mask = [0.0_f32; K_ALLIES];
+    let mut ally_feats = [[0.0_f32; ALLY_FEAT_DIM]; K_ALLIES];
+    for (k, &a) in local_allies.iter().take(K_ALLIES).enumerate() {
+        ally_kind_idx[k] = bundle.unit_idx(a.kind);
+        ally_mask[k] = 1.0;
+        let ap = bundle.unit_prop(a.kind);
+        let (al, ac) = project_local(xy(a), actor_pos, ux, uy);
+        let d = distance_sq(actor_pos, xy(a)).sqrt() as f32;
+        let a_max_v = (a.health_max + a.shield_max).max(1.0);
+        let a_hp_frac = ((a.health + a.shield) / a_max_v).clamp(0.0, 1.0);
+        ally_feats[k] = [
+            (al / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
+            (ac / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
+            (d / ENGAGEMENT_RADIUS).min(1.0),
+            if ap[5] > 0.5 || worker(a) { 1.0 } else { 0.0 },
+            if ap[0].max(ap[1]) >= 3.0 { 1.0 } else { 0.0 },
+            if ap[4] > 0.5 || a.flying { 1.0 } else { 0.0 },
+            if al > 0.0 { 1.0 } else { 0.0 },
+            if a.kind == unit.kind { 1.0 } else { 0.0 },
+            // Live-only col [8]
+            a_hp_frac,
+        ];
+    }
+
+    ForwardInput {
+        race_idx,
+        actor_kind_idx: bundle.unit_idx(unit.kind),
+        prev_orders,
+        actor_feats,
+        enemy_kind_idx,
+        enemy_mask,
+        enemy_feats,
+        ally_kind_idx,
+        ally_mask,
+        ally_feats,
+    }
+}
+
+fn ability_is_legal(world: &World, unit: &Unit, meta: &AbilityMeta) -> bool {
+    if !meta.actor_unit_ids.contains(&unit.kind) {
+        return false;
+    }
+    if meta.energy_cost > 0 && unit.energy < meta.energy_cost as f32 {
+        return false;
+    }
+    if meta.upgrade_id != 0 && !world.upgrades.contains(&meta.upgrade_id) {
+        return false;
+    }
+    // Stim safety: do not re-stim while active or suicide below cost.
+    if meta.base75689_api_id == 3675 {
+        let cost = if unit.kind == 51 { 20.0 } else { 10.0 };
+        if unit.health <= cost + 5.0 || unit.buffs.iter().any(|b| matches!(*b, 24 | 27)) {
+            return false;
+        }
+    }
+    // Oracle Pulsar Beam On: skip if already active.
+    if meta.base75689_api_id == 2375 && beam_active(unit) {
+        return false;
+    }
+    // Cloak On: skip if already cloaked.
+    if meta.base75689_api_id == 3676 && unit.cloak != 0 {
+        return false;
+    }
+    // Burrow Down / Burrow Up state guards.
+    if meta.base75689_api_id == 3661 && unit.is_burrowed {
+        return false;
+    }
+    if meta.base75689_api_id == 3662
+        && !unit.is_burrowed
+        && !matches!(unit.kind, 500 | 503 | 118 | 115 | 127 | 119 | 117 | 690)
+    {
+        return false;
+    }
+    // If SC2 available_abilities was queried for this unit, enforce exact engine readiness.
+    if let Some(ready) = &unit.ready {
+        let api = meta.base75689_api_id;
+        let ok = ready.iter().any(|&id| {
+            id == api
+                || (api == 3687 && matches!(id, 1442 | 3700))
+                || (api == 3675 && matches!(id, 253 | 380))
+                || (api == 3676 && matches!(id, 382 | 392))
+                || (api == 3661
+                    && matches!(
+                        id,
+                        1360 | 1372 | 1374 | 1376 | 1380 | 1382 | 1386 | 2095 | 2108 | 2332
+                    ))
+                || (api == 3662
+                    && matches!(id, 1362 | 1370 | 1378 | 1384 | 1388 | 2097 | 2110 | 2334))
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn select_legal_ability<'a>(
+    bundle: &'a ProCombatBundle,
+    world: &World,
+    unit: &Unit,
+    ability_logits: &[f32; NUM_ABILITIES],
+    target_kind: &str,
+) -> Option<&'a AbilityMeta> {
+    bundle
+        .abilities
+        .iter()
+        .filter(|a| a.target_kind == target_kind && ability_is_legal(world, unit, a))
+        .max_by(|a, b| {
+            let la = ability_logits.get(a.index).copied().unwrap_or(-1e9);
+            let lb = ability_logits.get(b.index).copied().unwrap_or(-1e9);
+            la.total_cmp(&lb).then(b.index.cmp(&a.index))
+        })
+}
+
+fn select_legal_unit_ability<'a>(
+    bundle: &'a ProCombatBundle,
+    world: &World,
+    unit: &Unit,
+    ability_logits: &[f32; NUM_ABILITIES],
+) -> Option<&'a AbilityMeta> {
+    bundle
+        .abilities
+        .iter()
+        .filter(|a| {
+            matches!(a.target_kind.as_str(), "unit_enemy" | "unit_ally")
+                && ability_is_legal(world, unit, a)
+        })
+        .max_by(|a, b| {
+            let la = ability_logits.get(a.index).copied().unwrap_or(-1e9);
+            let lb = ability_logits.get(b.index).copied().unwrap_or(-1e9);
+            la.total_cmp(&lb).then(b.index.cmp(&a.index))
+        })
+}
+
+fn is_morphing(unit: &Unit) -> bool {
+    unit.orders.first().is_some_and(|o| {
+        matches!(
+            o.ability,
+            388 | 390
+                | 2558
+                | 2560
+                | 3661
+                | 3662
+                | 1360
+                | 1362
+                | 1370
+                | 1372
+                | 1374
+                | 1376
+                | 1378
+                | 1380
+                | 1382
+                | 1384
+                | 1386
+                | 1388
+                | 2095
+                | 2097
+                | 2108
+                | 2110
+                | 2332
+                | 2334
+        )
+    })
+}
+
+/// True if `unit` cannot accept generic ground/air `MOVE` orders (sieged, burrowed,
+/// phasing, mid-morph, or zero movement speed). Used by `pro_policy` and `player.rs`
+/// when `CombatPolicy` is active so immobile units never receive `NotSupported` moves.
+pub fn is_immobile_unit(unit: &Unit, data: &UnitData) -> bool {
+    unit.is_burrowed
+        || is_morphing(unit)
+        || matches!(
+            unit.kind,
+            32 | 136 | 500 | 503 | 734 | 912 | 115 | 117 | 119 | 690
+        )
+        || data
+            .units
+            .get(&unit.kind)
+            .is_some_and(|k| k.movement_speed <= 0.0)
+}
+
+fn is_immobile_deployed(unit: &Unit, kind: &crate::world::UnitType) -> bool {
+    kind.movement_speed <= 0.0
+        || matches!(
+            unit.kind,
+            32 | 136 | 500 | 503 | 734 | 912 | 115 | 117 | 119 | 690
+        )
+        || (unit.is_burrowed && !matches!(unit.kind, 118 | 127))
+}
+
+/// True if `unit` has an active cross-map `ATTACK`/`MOVE` point order targeting > 20 tiles
+/// from both the unit and its nearest local enemy (e.g. an Operations route from before
+/// local contact). Such orders must be broken immediately upon entering an active front.
+fn has_distant_route_order(unit: &Unit, nearest_enemy: &Unit) -> bool {
+    let pos = xy(unit);
+    let epos = xy(nearest_enemy);
+    let r2 = DISTANT_ROUTE_RADIUS * DISTANT_ROUTE_RADIUS;
+    unit.orders.iter().any(|o| {
+        matches!(o.ability, ATTACK | 3674 | MOVE | 3794)
+            && o.target == 0
+            && o.point.is_some_and(|(px, py)| {
+                let pt = (f64::from(px), f64::from(py));
+                distance_sq(pt, pos) > r2 && distance_sq(pt, epos) > r2
+            })
+    })
+}
+
+fn is_zero_weapon_caster(unit: &Unit, kind: &crate::world::UnitType) -> bool {
+    (kind.ground_range <= 0.0 && kind.air_range <= 0.0 && !matches!(unit.kind, 9 | 79 | 495))
+        || (unit.kind == 495 && !beam_active(unit))
+}
+
+fn correlated_sample_key(
+    front_id: u64,
+    unit: &Unit,
+    kind: &crate::world::UnitType,
+    has_legal_cast: bool,
+) -> u64 {
+    let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
+    let hp_frac = (unit.health + unit.shield) / max_vitals;
+    let role_bucket: u64 = if hp_frac < 0.45 {
+        0 // wounded sub-squad
+    } else if has_legal_cast {
+        1 // caster hotkey group
+    } else if unit.flying {
+        4 // air squad
+    } else if kind.ground_range <= 1.5 {
+        2 // melee squad
+    } else {
+        3 // ranged ground squad
+    };
+    front_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(role_bucket)
+}
+
+fn unit_direction_vec(from: Point, to: Point) -> Option<(f64, f64)> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = dx.hypot(dy);
+    (len > 1e-4).then(|| (dx / len, dy / len))
+}
+
+fn has_equivalent_active_order(unit: &Unit, ability: u32, target: Target) -> bool {
+    let pos = xy(unit);
+    let tol_sq = DEDUP_POINT_TOLERANCE * DEDUP_POINT_TOLERANCE;
+    let distant_sq = DISTANT_ROUTE_RADIUS * DISTANT_ROUTE_RADIUS;
+    match (ability, target) {
+        (ATTACK, Target::Point { x, y }) => {
+            let new_pt = (f64::from(x), f64::from(y));
+            let new_dx = new_pt.0 - pos.0;
+            let new_dy = new_pt.1 - pos.1;
+            let new_len = new_dx.hypot(new_dy);
+            unit.orders.iter().any(|o| {
+                if !matches!(o.ability, ATTACK | 3674) || o.target != 0 {
+                    return false;
+                }
+                let Some((px, py)) = o.point else {
+                    return false;
+                };
+                let old_pt = (f64::from(px), f64::from(py));
+                if distance_sq(old_pt, new_pt) <= tol_sq {
+                    return true;
+                }
+                // Never treat a distant cross-map route (>20t away) as equivalent to a local order.
+                if distance_sq(old_pt, pos) > distant_sq && distance_sq(old_pt, new_pt) > distant_sq
+                {
+                    return false;
+                }
+                let old_dx = old_pt.0 - pos.0;
+                let old_dy = old_pt.1 - pos.1;
+                let old_len = old_dx.hypot(old_dy);
+                if old_len >= 2.0 && new_len >= 2.0 {
+                    let cos = (old_dx * new_dx + old_dy * new_dy) / (old_len * new_len);
+                    return cos >= DEDUP_COS_THRESHOLD;
+                }
+                false
+            })
+        }
+        (MOVE, Target::Point { x, y }) => {
+            let new_pt = (f64::from(x), f64::from(y));
+            let new_dx = new_pt.0 - pos.0;
+            let new_dy = new_pt.1 - pos.1;
+            let new_len = new_dx.hypot(new_dy);
+            unit.orders.iter().any(|o| {
+                if !matches!(o.ability, MOVE | 3794) {
+                    return false;
+                }
+                let Some((px, py)) = o.point else {
+                    return false;
+                };
+                let old_pt = (f64::from(px), f64::from(py));
+                if distance_sq(old_pt, new_pt) <= tol_sq {
+                    return true;
+                }
+                if distance_sq(old_pt, pos) > distant_sq && distance_sq(old_pt, new_pt) > distant_sq
+                {
+                    return false;
+                }
+                let old_dx = old_pt.0 - pos.0;
+                let old_dy = old_pt.1 - pos.1;
+                let old_len = old_dx.hypot(old_dy);
+                if old_len >= 1.5 && new_len >= 1.5 {
+                    let cos = (old_dx * new_dx + old_dy * new_dy) / (old_len * new_len);
+                    return cos >= DEDUP_COS_THRESHOLD;
+                }
+                false
+            })
+        }
+        (ATTACK, Target::Unit(tgt)) => unit
+            .orders
+            .iter()
+            .any(|o| matches!(o.ability, ATTACK | 3674) && o.target == tgt),
+        _ => false,
+    }
+}
+
+fn routine_cooldown_blocks(
+    world: &World,
+    unit: &Unit,
+    track: Option<&UnitTrack>,
+    ability: u32,
+    bypass: bool,
+    cadence: Cadence,
+) -> bool {
+    if unit.orders.is_empty() || bypass || !matches!(ability, ATTACK | MOVE) {
+        return false;
+    }
+    let Some(t) = track else {
+        return false;
+    };
+    let Some((last_tick, last_ab)) = t.last_routine_tick.zip(t.last_routine_ability) else {
+        return false;
+    };
+    let dt = world.tick.saturating_sub(last_tick);
+    if last_ab == ability {
+        dt < cadence.same_ability_cooldown
+    } else {
+        dt < cadence.switch_cooldown
+    }
+}
+
+fn steer_adept_shade(
+    world: &World,
+    map: &MapInfo,
+    shade: &Unit,
+    visible_enemies: &[&Unit],
+    enemy_base_pos: Option<(f32, f32)>,
+) -> Option<UnitDecision> {
+    let pos = xy(shade);
+    let r2_workers = 28.0_f64.powi(2);
+    let workers: Vec<&Unit> = visible_enemies
+        .iter()
+        .copied()
+        .filter(|e| worker(e) && !e.flying && distance_sq(pos, xy(e)) <= r2_workers)
+        .collect();
+
+    let dest = if !workers.is_empty() {
+        let count = workers.len() as f64;
+        let (sx, sy) = workers.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), e| {
+            (ax + f64::from(e.x), ay + f64::from(e.y))
+        });
+        (sx / count, sy / count)
+    } else if let Some(hall) = visible_enemies
+        .iter()
+        .copied()
+        .filter(|e| town_hall(e, world))
+        .min_by(|a, b| super::by_distance(pos, a, b))
+    {
+        xy(hall)
+    } else if let Some(backline) = visible_enemies
+        .iter()
+        .copied()
+        .filter(|e| !e.flying && distance_sq(pos, xy(e)) <= 24.0_f64.powi(2))
+        .max_by(|a, b| super::by_distance(pos, a, b))
+    {
+        xy(backline)
+    } else if let Some((bx, by)) = enemy_base_pos {
+        (f64::from(bx), f64::from(by))
+    } else {
+        return None;
+    };
+
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+    let tx = dest.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+    let ty = dest.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+    let target = Target::Point {
+        x: tx as f32,
+        y: ty as f32,
+    };
+    if has_equivalent_active_order(shade, MOVE, target) {
+        return None;
+    }
+    Some(UnitDecision {
+        tag: shade.tag,
+        kind: shade.kind,
+        ability: MOVE,
+        target,
+        intent: Intent::Routine,
+        move_dir: unit_direction_vec(pos, (tx, ty)),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    kind: &crate::world::UnitType,
+    chosen: usize,
+    output: &ForwardOutput,
+    (ux, uy): (f64, f64),
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    home_pos: Option<(f32, f32)>,
+    hazards: &[Hazard],
+    best_self: Option<&AbilityMeta>,
+    best_point: Option<&AbilityMeta>,
+    best_unit: Option<&AbilityMeta>,
+    track: Option<&UnitTrack>,
+    distant_route: bool,
+    cadence: Cadence,
+) -> Option<UnitDecision> {
+    let start = xy(unit);
+    let nearest = local_enemies[0];
+    let (wdx, wdy, stride) = decode_move_world(
+        output.move_params[0],
+        output.move_params[1],
+        output.move_params[2],
+        ux,
+        uy,
+    );
+    let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
+    let hp_frac = (unit.health + unit.shield) / max_vitals;
+
+    match chosen {
+        // 0: NoOp (authentic pro cadence; let existing order run)
+        0 => None,
+
+        // 1: AttackPointNear, 2: AttackPointAdvance
+        1 | 2 => {
+            if is_immobile_deployed(unit, kind) {
+                return None;
+            }
+            // Zero-weapon support/casters (Medivac, Infestor, Viper, WarpPrism, Disruptor)
+            // cannot execute SC2 Attack(point) (returns NotSupported); move toward safe support.
+            if is_zero_weapon_caster(unit, kind) {
+                if routine_cooldown_blocks(world, unit, track, MOVE, distant_route, cadence) {
+                    return None;
+                }
+                let support_pt = if !local_allies.is_empty() {
+                    let armed: Vec<&Unit> = local_allies
+                        .iter()
+                        .copied()
+                        .filter(|a| {
+                            data.units
+                                .get(&a.kind)
+                                .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0)
+                        })
+                        .collect();
+                    if !armed.is_empty() {
+                        let inv = 1.0 / (armed.len() as f64);
+                        let (sx, sy) = armed.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), a| {
+                            (ax + f64::from(a.x), ay + f64::from(a.y))
+                        });
+                        (sx * inv, sy * inv)
+                    } else {
+                        (
+                            f64::from(nearest.x) - ux * 6.5,
+                            f64::from(nearest.y) - uy * 6.5,
+                        )
+                    }
+                } else {
+                    (
+                        f64::from(nearest.x) - ux * 6.5,
+                        f64::from(nearest.y) - uy * 6.5,
+                    )
+                };
+                let angle = direction(start, support_pt);
+                let dist = distance_sq(start, support_pt).sqrt().min(6.0);
+                if dist < 1.5 {
+                    return None;
+                }
+                let (x, y) =
+                    resolve_move_destination(world, data, map, unit, angle, dist, hazards)?;
+                let target = Target::Point {
+                    x: x as f32,
+                    y: y as f32,
+                };
+                if has_equivalent_active_order(unit, MOVE, target) {
+                    return None;
+                }
+                return Some(UnitDecision {
+                    tag: unit.tag,
+                    kind: unit.kind,
+                    ability: MOVE,
+                    target,
+                    intent: Intent::Routine,
+                    move_dir: Some((angle.cos(), angle.sin())),
+                });
+            }
+
+            if routine_cooldown_blocks(world, unit, track, ATTACK, distant_route, cadence) {
+                return None;
+            }
+            let mut tx = start.0 + wdx;
+            let mut ty = start.1 + wdy;
+            if chosen == 1 && stride > 8.0 {
+                tx = f64::from(nearest.x);
+                ty = f64::from(nearest.y);
+            }
+            let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+            tx = tx.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+            ty = ty.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+            if !unit.flying && !map.pathable(tx as f32, ty as f32) {
+                tx = f64::from(nearest.x);
+                ty = f64::from(nearest.y);
+            }
+            let target = Target::Point {
+                x: tx as f32,
+                y: ty as f32,
+            };
+            if has_equivalent_active_order(unit, ATTACK, target) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: ATTACK,
+                target,
+                intent: Intent::Routine,
+                move_dir: unit_direction_vec(start, (tx, ty)),
+            })
+        }
+
+        // 3: DirectTarget (ranked by target_logits over legal enemies)
+        3 => {
+            if is_zero_weapon_caster(unit, kind) {
+                return None;
+            }
+            let best_in_reach = local_enemies
+                .iter()
+                .take(K_ENEMIES)
+                .enumerate()
+                .filter(|(_, e)| targetable(e) && in_reach(unit, kind, e))
+                .max_by(|(ia, ea), (ib, eb)| {
+                    output.target_logits[*ia]
+                        .total_cmp(&output.target_logits[*ib])
+                        .then(eb.tag.cmp(&ea.tag))
+                })
+                .map(|(_, e)| *e);
+            let target_enemy = best_in_reach.or_else(|| {
+                if is_immobile_deployed(unit, kind) {
+                    return None;
+                }
+                local_enemies
+                    .iter()
+                    .take(K_ENEMIES)
+                    .enumerate()
+                    .filter(|(_, e)| targetable(e) && weapon_range(kind, e) > 0.0)
+                    .max_by(|(ia, ea), (ib, eb)| {
+                        output.target_logits[*ia]
+                            .total_cmp(&output.target_logits[*ib])
+                            .then(eb.tag.cmp(&ea.tag))
+                    })
+                    .map(|(_, e)| *e)
+            });
+            let enemy = target_enemy?;
+            if already_attacking(world, &[unit.tag], enemy.tag) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: ATTACK,
+                target: Target::Unit(enemy.tag),
+                intent: Intent::ReadyShot,
+                move_dir: None,
+            })
+        }
+
+        // 4..=8: MoveForward, MoveBackShort, MoveBackRetreat, MoveLeft, MoveRight
+        4..=8 => {
+            if is_immobile_deployed(unit, kind) {
+                return None;
+            }
+            let is_low_hp_retreat = hp_frac < 0.35 && matches!(chosen, 5 | 6);
+            if routine_cooldown_blocks(
+                world,
+                unit,
+                track,
+                MOVE,
+                is_low_hp_retreat || distant_route,
+                cadence,
+            ) {
+                return None;
+            }
+            let forward_angle = uy.atan2(ux);
+            let family_angle = match chosen {
+                4 => forward_angle,
+                5 | 6 => {
+                    if chosen == 6
+                        && let Some((hx, hy)) = home_pos
+                        && distance_sq(start, (f64::from(hx), f64::from(hy))) > 9.0
+                    {
+                        direction(start, (f64::from(hx), f64::from(hy)))
+                    } else {
+                        forward_angle + std::f64::consts::PI
+                    }
+                }
+                7 => forward_angle + std::f64::consts::FRAC_PI_2,
+                _ => forward_angle - std::f64::consts::FRAC_PI_2,
+            };
+            let decoded_angle = wdy.atan2(wdx);
+            let cos_align = (decoded_angle - family_angle).cos();
+            let angle = if cos_align >= 0.35 {
+                decoded_angle
+            } else {
+                family_angle
+            };
+            let step_len = match chosen {
+                5 => stride.clamp(1.5, 4.5),
+                6 => stride.clamp(5.0, 14.0),
+                _ => stride.clamp(1.5, 8.0),
+            };
+            let (x, y) =
+                resolve_move_destination(world, data, map, unit, angle, step_len, hazards)?;
+            let target = Target::Point {
+                x: x as f32,
+                y: y as f32,
+            };
+            if has_equivalent_active_order(unit, MOVE, target) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: MOVE,
+                target,
+                intent: if is_low_hp_retreat {
+                    Intent::Escape
+                } else {
+                    Intent::Routine
+                },
+                move_dir: Some((angle.cos(), angle.sin())),
+            })
+        }
+
+        // 9: HoldPosition
+        9 => {
+            if is_immobile_deployed(unit, kind)
+                || unit
+                    .orders
+                    .first()
+                    .is_some_and(|o| matches!(o.ability, HOLD_ABILITY | HOLD_HOLD_ABILITY))
+            {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: HOLD_ABILITY,
+                target: Target::None,
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
+
+        // 10: Stop
+        10 => {
+            if unit.orders.is_empty() {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: STOP_ABILITY,
+                target: Target::None,
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
+
+        // 11: CastSelf
+        11 => {
+            let meta = best_self?;
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: meta.base75689_api_id,
+                target: Target::None,
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
+
+        // 12: CastPoint
+        12 => {
+            let meta = best_point?;
+            let range = f64::from(meta.cast_range.max(4.0));
+            let target_pt = if matches!(meta.base75689_api_id, 3687 | 2544) {
+                // Mobility casts (Blink, Adept Shade): use move vector clamped to cast_range.
+                let angle = wdy.atan2(wdx);
+                let len = stride.min(range);
+                resolve_move_destination(world, data, map, unit, angle, len, hazards)?
+            } else {
+                // Offensive ground/zone casts: target best enemy within cast_range.
+                let best_enemy = local_enemies
+                    .iter()
+                    .take(K_ENEMIES)
+                    .enumerate()
+                    .filter(|(_, e)| distance_sq(start, xy(e)) <= (range + 2.0).powi(2))
+                    .max_by(|(ia, ea), (ib, eb)| {
+                        output.target_logits[*ia]
+                            .total_cmp(&output.target_logits[*ib])
+                            .then(eb.tag.cmp(&ea.tag))
+                    })
+                    .map(|(_, e)| *e)?;
+                let ep = xy(best_enemy);
+                let d = distance_sq(start, ep).sqrt();
+                if d <= range {
+                    ep
+                } else {
+                    step(start, direction(start, ep), range)
+                }
+            };
+            Some(UnitDecision {
+                tag: unit.tag,
+                kind: unit.kind,
+                ability: meta.base75689_api_id,
+                target: Target::Point {
+                    x: target_pt.0 as f32,
+                    y: target_pt.1 as f32,
+                },
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
+
+        // 13: CastUnit
+        13 => {
+            let meta = best_unit?;
+            let range = f64::from(meta.cast_range.max(4.0)) + 2.0;
+            let r2 = range * range;
+            if meta.target_kind == "unit_ally" {
+                let patient = local_allies
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        a.health > 0.0
+                            && a.health + 15.0 < a.health_max
+                            && distance_sq(start, xy(a)) <= r2
+                    })
+                    .min_by(|a, b| {
+                        (a.health / a.health_max.max(1.0))
+                            .total_cmp(&(b.health / b.health_max.max(1.0)))
+                            .then(a.tag.cmp(&b.tag))
+                    })?;
+                Some(UnitDecision {
+                    tag: unit.tag,
+                    kind: unit.kind,
+                    ability: meta.base75689_api_id,
+                    target: Target::Unit(patient.tag),
+                    intent: Intent::Routine,
+                    move_dir: None,
+                })
+            } else {
+                let target_enemy = local_enemies
+                    .iter()
+                    .take(K_ENEMIES)
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        targetable(e)
+                            && distance_sq(start, xy(e)) <= r2
+                            && (meta.base75689_api_id != 140 || e.energy > 0.0)
+                            && (meta.base75689_api_id != 2542 || e.flying)
+                            && (meta.base75689_api_id != 173 || !e.flying)
+                    })
+                    .max_by(|(ia, ea), (ib, eb)| {
+                        output.target_logits[*ia]
+                            .total_cmp(&output.target_logits[*ib])
+                            .then(eb.tag.cmp(&ea.tag))
+                    })
+                    .map(|(_, e)| *e)?;
+                Some(UnitDecision {
+                    tag: unit.tag,
+                    kind: unit.kind,
+                    ability: meta.base75689_api_id,
+                    target: Target::Unit(target_enemy.tag),
+                    intent: Intent::Routine,
+                    move_dir: None,
+                })
+            }
+        }
+
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::UnitType;
+
+    fn test_map(pathing: [u8; 32]) -> MapInfo {
+        let mut raw = vec![
+            0x4a, 46, 0x22, 44, 0x12, 42, 0x08, 1, 0x12, 4, 0x08, 16, 0x10, 16, 0x1a, 32,
+        ];
+        raw.extend(pathing);
+        MapInfo::decode(&raw).unwrap()
+    }
+
+    fn unit(tag: u64, kind: u32, x: f32, y: f32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            x,
+            y,
+            radius: 0.4,
+            health: 45.0,
+            health_max: 45.0,
+            progress: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clusters_separate_simultaneous_fronts_and_link_nearby_allies() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                movement_speed: 3.15,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            499,
+            UnitType {
+                movement_speed: 4.13,
+                food_required: 3.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(1, unit(1, 48, 10.0, 10.0));
+        world.allies.insert(2, unit(2, 499, 14.5, 10.0));
+        world.enemies.insert(100, unit(100, 48, 22.0, 10.0));
+        world.allies.insert(3, unit(3, 48, 100.0, 100.0));
+        world.enemies.insert(101, unit(101, 48, 110.0, 100.0));
+        world.allies.insert(4, unit(4, 48, 50.0, 50.0));
+
+        let clusters = active_front_clusters(&world, &data, &[1, 2, 3, 4]);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].tags, vec![1, 2]);
+        assert_eq!(clusters[1].tags, vec![3]);
+    }
+
+    #[test]
+    fn angular_fan_finds_walkable_route_around_blocked_ray() {
+        let mut pathing = [0xff; 32];
+        pathing[8] &= !(1 << 1);
+        let map = test_map(pathing);
+        let world = World::default();
+        let data = UnitData::default();
+        let actor = unit(1, 48, 4.5, 4.5);
+        let dest = resolve_move_destination(&world, &data, &map, &actor, 0.0, 2.0, &[]).unwrap();
+        assert!(map.walkable((4.5, 4.5), dest));
+        assert!((dest.1 - 4.5).abs() > 0.1);
+    }
+
+    #[test]
+    fn batch_proposals_merges_compatible_squad_moves_and_keeps_opposing_separate() {
+        let map = test_map([0xff; 32]);
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 48, 4.0, 4.0));
+        world.allies.insert(2, unit(2, 48, 4.0, 5.0));
+        world.allies.insert(3, unit(3, 48, 4.0, 6.0));
+        let decisions = vec![
+            UnitDecision {
+                tag: 1,
+                kind: 48,
+                ability: MOVE,
+                target: Target::Point { x: 2.0, y: 4.0 },
+                intent: Intent::Routine,
+                move_dir: Some((-1.0, 0.0)),
+            },
+            UnitDecision {
+                tag: 2,
+                kind: 48,
+                ability: MOVE,
+                target: Target::Point { x: 2.0, y: 5.0 },
+                intent: Intent::Routine,
+                move_dir: Some((-1.0, 0.0)),
+            },
+            UnitDecision {
+                tag: 3,
+                kind: 48,
+                ability: MOVE,
+                target: Target::Point { x: 6.0, y: 6.0 },
+                intent: Intent::Routine,
+                move_dir: Some((1.0, 0.0)),
+            },
+        ];
+        let out = batch_proposals(&world, &map, decisions);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].tags, vec![1, 2]);
+        assert_eq!(out[1].tags, vec![3]);
+    }
+
+    #[test]
+    fn deterministic_sampling_is_repeatable() {
+        let logits = [0.1, 1.5, 1.4, -0.5, 0.0];
+        assert_eq!(deterministic_sample(&logits, 0.0, 42, 100, 7), 1);
+        let a = deterministic_sample(&logits, 0.8, 42, 100, 7);
+        let b = deterministic_sample(&logits, 0.8, 42, 100, 7);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn combat_policy_parsing_and_move_decoding_work() {
+        assert_eq!(
+            CombatPolicy::parse("default").unwrap(),
+            CombatPolicy::Default
+        );
+        assert_eq!(
+            CombatPolicy::parse("pro-imitation").unwrap(),
+            CombatPolicy::ProImitation
+        );
+        assert_eq!(
+            CombatPolicy::parse("pro-hybrid").unwrap(),
+            CombatPolicy::ProHybrid
+        );
+        assert!(CombatPolicy::parse("bogus").is_err());
+
+        let (dx, dy, stride) = decode_move_world(0.0, 1.0, 1.0, 1.0, 0.0);
+        assert!(dx.abs() < 1e-6);
+        assert!((dy - stride).abs() < 1e-6);
+        assert!((stride - 1.0_f64.exp_m1()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pro_combat_v2_golden_vectors_match_python_when_exported() {
+        #[derive(Deserialize)]
+        struct ExpectedForward {
+            action_logits: Vec<f32>,
+            move_params: Vec<f32>,
+            target_logits: Vec<f32>,
+            ability_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct CombatCase {
+            name: String,
+            race_idx: usize,
+            actor_kind_idx: usize,
+            prev_orders: [usize; PREV_HISTORY_LEN],
+            actor_feats: Vec<f32>,
+            enemy_kind_idx: [usize; K_ENEMIES],
+            enemy_mask: [f32; K_ENEMIES],
+            enemy_feats: [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
+            ally_kind_idx: [usize; K_ALLIES],
+            ally_mask: [f32; K_ALLIES],
+            ally_feats: [[f32; ALLY_FEAT_DIM]; K_ALLIES],
+            expected_raw: ExpectedForward,
+            expected_calibrated: ExpectedForward,
+        }
+        #[derive(Deserialize)]
+        struct WorkerCase {
+            name: String,
+            enemy_kind_idx: usize,
+            worker_feats: [f32; WORKER_FEAT_DIM],
+            expected_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct GoldenFile {
+            schema: u32,
+            name: String,
+            combat_cases: Vec<CombatCase>,
+            #[serde(default)]
+            worker_cases: Vec<WorkerCase>,
+        }
+
+        let dir = env::var_os("MOTHMAN_PRO_GOLDEN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let v21 = PathBuf::from(
+                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1",
+                );
+                if v21.join("pro_combat_v2.json").is_file()
+                    && v21.join("golden_vectors.json").is_file()
+                {
+                    v21
+                } else {
+                    PathBuf::from(
+                        "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models",
+                    )
+                }
+            });
+        let model_path = dir.join("pro_combat_v2.json");
+        let golden_path = dir.join("golden_vectors.json");
+        if !model_path.is_file() || !golden_path.is_file() {
+            return;
+        }
+        let bundle = ProCombatBundle::from_json_str(
+            &std::fs::read_to_string(&model_path).expect("read pro_combat_v2.json"),
+        )
+        .expect("parse pro_combat_v2.json");
+        let golden: GoldenFile = serde_json::from_str(
+            &std::fs::read_to_string(&golden_path).expect("read golden_vectors.json"),
+        )
+        .expect("parse golden_vectors.json");
+        assert_eq!(golden.schema, SCHEMA_VERSION);
+        assert_eq!(golden.name, SCHEMA_NAME);
+        assert!(golden.combat_cases.len() >= 10);
+
+        let mut global_max_diff = 0.0_f32;
+        let mut check_slice = |label: &str, field: &str, actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len(), "{label}:{field} len mismatch");
+            let max_diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            global_max_diff = global_max_diff.max(max_diff);
+            assert!(
+                max_diff < 1e-4,
+                "{label}:{field} max_diff {max_diff} >= 1e-4 (actual={actual:?}, expected={expected:?})"
+            );
+        };
+
+        for case in &golden.combat_cases {
+            let actor_feats: [f32; ACTOR_FEAT_DIM] = case
+                .actor_feats
+                .clone()
+                .try_into()
+                .expect("actor_feats len 42");
+            let input = ForwardInput {
+                race_idx: case.race_idx,
+                actor_kind_idx: case.actor_kind_idx,
+                prev_orders: case.prev_orders,
+                actor_feats,
+                enemy_kind_idx: case.enemy_kind_idx,
+                enemy_mask: case.enemy_mask,
+                enemy_feats: case.enemy_feats,
+                ally_kind_idx: case.ally_kind_idx,
+                ally_mask: case.ally_mask,
+                ally_feats: case.ally_feats,
+            };
+            let raw = bundle.forward(&input, false);
+            check_slice(
+                &case.name,
+                "raw.action",
+                &raw.action_logits,
+                &case.expected_raw.action_logits,
+            );
+            check_slice(
+                &case.name,
+                "raw.move",
+                &raw.move_params,
+                &case.expected_raw.move_params,
+            );
+            check_slice(
+                &case.name,
+                "raw.target",
+                &raw.target_logits,
+                &case.expected_raw.target_logits,
+            );
+            check_slice(
+                &case.name,
+                "raw.ability",
+                &raw.ability_logits,
+                &case.expected_raw.ability_logits,
+            );
+
+            let cal = bundle.forward(&input, true);
+            check_slice(
+                &case.name,
+                "cal.action",
+                &cal.action_logits,
+                &case.expected_calibrated.action_logits,
+            );
+            check_slice(
+                &case.name,
+                "cal.move",
+                &cal.move_params,
+                &case.expected_calibrated.move_params,
+            );
+            check_slice(
+                &case.name,
+                "cal.target",
+                &cal.target_logits,
+                &case.expected_calibrated.target_logits,
+            );
+            check_slice(
+                &case.name,
+                "cal.ability",
+                &cal.ability_logits,
+                &case.expected_calibrated.ability_logits,
+            );
+        }
+
+        for wcase in &golden.worker_cases {
+            let actual = bundle
+                .worker_forward(wcase.enemy_kind_idx, &wcase.worker_feats)
+                .expect("worker_policy present in bundle");
+            check_slice(&wcase.name, "worker", &actual, &wcase.expected_logits);
+        }
+        assert!(global_max_diff < 1e-4);
+        eprintln!(
+            "pro_combat_v2 golden parity: {} combat cases + {} worker cases, max_abs_diff = {:.3e}",
+            golden.combat_cases.len(),
+            golden.worker_cases.len(),
+            global_max_diff
+        );
+    }
+
+    #[cfg(feature = "pro-sparring")]
+    #[test]
+    fn embedded_pro_combat_v2_plans_front_and_workers_across_races() {
+        let mut state = ProPolicyState::default();
+        let fallback_path = {
+            let v21 = PathBuf::from(
+                "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
+            );
+            if v21.is_file() {
+                v21
+            } else {
+                PathBuf::from(
+                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models/pro_combat_v2.json",
+                )
+            }
+        };
+        state
+            .configure(ProPolicyConfig {
+                policy: CombatPolicy::ProImitation,
+                weights_path: None,
+                temperature: 0.0,
+                seed: 7,
+            })
+            .expect("configure embedded pro_combat_v2 bundle");
+        if !state.has_model() {
+            if !fallback_path.is_file() {
+                return;
+            }
+            state
+                .configure(ProPolicyConfig {
+                    policy: CombatPolicy::ProImitation,
+                    weights_path: Some(fallback_path),
+                    temperature: 0.0,
+                    seed: 7,
+                })
+                .expect("load fallback pro_combat_v2 bundle");
+        }
+        assert!(state.has_model());
+        assert!(state.has_worker_policy());
+
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, range, speed) in &[
+            (48, 1, 5.0, 3.15),  // Marine
+            (74, 3, 6.0, 4.13),  // Stalker
+            (105, 2, 0.1, 4.13), // Zergling
+            (110, 2, 4.0, 3.15), // Roach
+            (45, 1, 0.1, 3.94),  // SCV
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    movement_speed: speed,
+                    ground_range: range,
+                    air_range: if id == 48 || id == 74 { range } else { 0.0 },
+                    food_required: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Equal-range Stalker vs Stalker mirror at cooldown == 0.0: verify policy runs cleanly.
+        let mut world = World {
+            tick: 120,
+            ..World::default()
+        };
+        let mut s1 = unit(1, 74, 6.0, 8.0);
+        s1.health = 80.0;
+        s1.health_max = 80.0;
+        s1.shield = 80.0;
+        s1.shield_max = 80.0;
+        let mut s2 = unit(2, 74, 6.5, 9.0);
+        s2.health = 80.0;
+        s2.health_max = 80.0;
+        s2.shield = 80.0;
+        s2.shield_max = 80.0;
+        let scv = unit(3, 45, 4.0, 8.0);
+        world.allies.insert(1, s1);
+        world.allies.insert(2, s2);
+        world.allies.insert(3, scv);
+
+        let mut e1 = unit(101, 74, 11.0, 8.0);
+        e1.health = 80.0;
+        e1.health_max = 80.0;
+        e1.shield = 80.0;
+        e1.shield_max = 80.0;
+        let mut e2 = unit(102, 105, 6.0, 8.5);
+        e2.health = 35.0;
+        e2.health_max = 35.0;
+        world.enemies.insert(101, e1);
+        world.enemies.insert(102, e2);
+
+        state.observe(&world);
+        let frame = FramePerception::new(&world);
+        let proposals = state.plan_front(&frame, &data, &map, &[1, 2], &[], false);
+        assert!(
+            proposals.iter().all(|p| !p.tags.is_empty()),
+            "proposals must have non-empty tags"
+        );
+        let worker_proposals = state.plan_workers(&world, &data, &map, &[]);
+        assert!(
+            worker_proposals.iter().all(|p| p.tags == vec![3]),
+            "worker proposals must target threatened SCV only"
+        );
+    }
+
+    #[test]
+    fn v21_legality_dedup_mixed_batching_throttle_and_shade_steering() {
+        let map = test_map([0xff; 32]);
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            51,
+            UnitType {
+                movement_speed: 3.15,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            54,
+            UnitType {
+                movement_speed: 3.5,
+                ground_range: 0.0,
+                air_range: 0.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            32,
+            UnitType {
+                movement_speed: 0.0,
+                ground_range: 13.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            33,
+            UnitType {
+                movement_speed: 3.15,
+                ground_range: 7.0,
+                ..Default::default()
+            },
+        );
+
+        // 1. Mixed-army batching merges Marine (48) + Marauder (51) within 8t moving same direction
+        //    even if their unit-relative target points are > 2.5 tiles apart.
+        world.allies.insert(1, unit(1, 48, 3.0, 4.0));
+        world.allies.insert(2, unit(2, 51, 3.0, 9.0));
+        let mixed = batch_proposals(
+            &world,
+            &map,
+            vec![
+                UnitDecision {
+                    tag: 1,
+                    kind: 48,
+                    ability: ATTACK,
+                    target: Target::Point { x: 10.0, y: 4.0 },
+                    intent: Intent::Routine,
+                    move_dir: Some((1.0, 0.0)),
+                },
+                UnitDecision {
+                    tag: 2,
+                    kind: 51,
+                    ability: ATTACK,
+                    target: Target::Point { x: 10.0, y: 9.0 },
+                    intent: Intent::Routine,
+                    move_dir: Some((1.0, 0.0)),
+                },
+            ],
+        );
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].tags, vec![1, 2]);
+
+        // 2. Order-persistence dedup inspects ALL unit.orders (auto-acquired target at orders[0]
+        //    with AttackPoint at orders[1] still deduplicates).
+        let mut adept = unit(10, 311, 5.0, 5.0);
+        adept.orders = vec![
+            Order {
+                ability: ATTACK,
+                target: 999,
+                point: None,
+            },
+            Order {
+                ability: ATTACK,
+                target: 0,
+                point: Some((12.0, 5.0)),
+            },
+        ];
+        assert!(has_equivalent_active_order(
+            &adept,
+            ATTACK,
+            Target::Point { x: 13.5, y: 5.5 }
+        ));
+        assert!(!has_equivalent_active_order(
+            &adept,
+            ATTACK,
+            Target::Point { x: 1.0, y: 5.0 }
+        ));
+
+        // 3. Routine cadence cooldown: T=0 uses 12t/8t; T>0 uses 24t/20t (bypassed by idle/low-HP).
+        let greedy_cadence = Cadence::for_temperature(0.0);
+        let stoch_cadence = Cadence::for_temperature(0.7);
+        assert_eq!(greedy_cadence.epoch_loops, 20);
+        assert_eq!(greedy_cadence.max_routine_per_front, 2);
+        assert_eq!(stoch_cadence.epoch_loops, 32);
+        assert_eq!(stoch_cadence.same_ability_cooldown, 24);
+        assert_eq!(stoch_cadence.switch_cooldown, 20);
+        assert_eq!(stoch_cadence.max_routine_per_front, 1);
+
+        let track = UnitTrack {
+            last_routine_tick: Some(232),
+            last_routine_ability: Some(ATTACK),
+            ..Default::default()
+        };
+        assert!(routine_cooldown_blocks(
+            &world,
+            &adept,
+            Some(&track),
+            ATTACK,
+            false,
+            greedy_cadence,
+        ));
+        assert!(!routine_cooldown_blocks(
+            &world,
+            &adept,
+            Some(&track),
+            MOVE,
+            false,
+            greedy_cadence,
+        ));
+        assert!(routine_cooldown_blocks(
+            &world,
+            &adept,
+            Some(&track),
+            MOVE,
+            false,
+            stoch_cadence,
+        ));
+        assert!(!routine_cooldown_blocks(
+            &world,
+            &adept,
+            Some(&track),
+            ATTACK,
+            true,
+            stoch_cadence,
+        ));
+        let idle = unit(11, 311, 5.0, 5.0);
+        assert!(!routine_cooldown_blocks(
+            &world,
+            &idle,
+            Some(&track),
+            ATTACK,
+            false,
+            stoch_cadence,
+        ));
+
+        // 4. Legality predicates: morphing tank, sieged tank, zero-weapon Medivac.
+        let mut morphing_tank = unit(20, 33, 6.0, 6.0);
+        morphing_tank.orders.push(Order {
+            ability: 388,
+            target: 0,
+            point: None,
+        });
+        assert!(is_morphing(&morphing_tank));
+        let sieged = unit(21, 32, 6.0, 6.0);
+        assert!(is_immobile_deployed(&sieged, &data.units[&32]));
+        let medivac = unit(22, 54, 6.0, 6.0);
+        assert!(is_zero_weapon_caster(&medivac, &data.units[&54]));
+
+        // 5. Per-front throttle keeps ALL spells and escapes, caps routine proposals to 2 largest.
+        let throttled = throttle_front_proposals(
+            vec![
+                super::super::Proposal {
+                    tags: vec![1],
+                    order: Order {
+                        ability: 2714, // Snipe spell
+                        target: 500,
+                        point: None,
+                    },
+                    intent: Intent::Routine,
+                },
+                super::super::Proposal {
+                    tags: vec![2],
+                    order: Order {
+                        ability: MOVE,
+                        target: 0,
+                        point: Some((1.0, 1.0)),
+                    },
+                    intent: Intent::Escape,
+                },
+                super::super::Proposal {
+                    tags: vec![3],
+                    order: Order {
+                        ability: MOVE,
+                        target: 0,
+                        point: Some((2.0, 2.0)),
+                    },
+                    intent: Intent::Routine,
+                },
+                super::super::Proposal {
+                    tags: vec![4, 5, 6],
+                    order: Order {
+                        ability: ATTACK,
+                        target: 0,
+                        point: Some((8.0, 8.0)),
+                    },
+                    intent: Intent::Routine,
+                },
+                super::super::Proposal {
+                    tags: vec![7, 8],
+                    order: Order {
+                        ability: MOVE,
+                        target: 0,
+                        point: Some((9.0, 9.0)),
+                    },
+                    intent: Intent::Routine,
+                },
+            ],
+            greedy_cadence.max_routine_per_front,
+        );
+        assert_eq!(throttled.len(), 4); // 1 spell + 1 escape + 2 largest routine squads
+        assert_eq!(throttled[0].order.ability, 2714);
+        assert_eq!(throttled[1].intent, Intent::Escape);
+        assert_eq!(throttled[2].tags, vec![4, 5, 6]);
+        assert_eq!(throttled[3].tags, vec![7, 8]);
+        let stoch_throttled =
+            throttle_front_proposals(throttled.clone(), stoch_cadence.max_routine_per_front);
+        assert_eq!(stoch_throttled.len(), 3); // 1 spell + 1 escape + 1 largest routine squad
+
+        // 6. Adept Shade (801) steers directly toward enemy workers.
+        let shade = unit(30, ADEPT_SHADE_KIND, 4.0, 4.0);
+        let drone1 = unit(200, 104, 12.0, 10.0);
+        let drone2 = unit(201, 104, 14.0, 10.0);
+        let queen = unit(202, 126, 7.0, 5.0);
+        let shade_dec =
+            steer_adept_shade(&world, &map, &shade, &[&queen, &drone1, &drone2], None).unwrap();
+        assert_eq!(shade_dec.ability, MOVE);
+        match shade_dec.target {
+            Target::Point { x, y } => {
+                assert!((x - 13.0).abs() < 0.1 && (y - 10.0).abs() < 0.1);
+            }
+            other => panic!("expected MOVE to worker centroid, got {other:?}"),
+        }
+
+        // 7. v2.1.1: is_immobile_unit catches burrowed WidowMine (500), Lurker (503),
+        //    SiegedTank (32), WarpPrismPhasing (136), and any is_burrowed flag.
+        let mut burrowed_mine = unit(40, 500, 6.0, 6.0);
+        burrowed_mine.is_burrowed = true;
+        let mut burrowed_lurker = unit(41, 503, 6.0, 6.0);
+        burrowed_lurker.is_burrowed = true;
+        let phasing_prism = unit(42, 136, 6.0, 6.0);
+        assert!(is_immobile_unit(&burrowed_mine, &data));
+        assert!(is_immobile_unit(&burrowed_lurker, &data));
+        assert!(is_immobile_unit(&sieged, &data));
+        assert!(is_immobile_unit(&phasing_prism, &data));
+        assert!(is_immobile_unit(&morphing_tank, &data));
+        assert!(!is_immobile_unit(&medivac, &data));
+
+        // 8. v2.1.1: distant cross-map route (>20t from unit & enemy) triggers immediate break-off
+        //    and does NOT deduplicate against a local front AttackPoint in the same rough direction.
+        let mut zealot = unit(50, 73, 84.0, 90.0);
+        zealot.orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((131.9, 26.0)),
+        });
+        let local_ling = unit(300, 105, 92.0, 86.0);
+        assert!(has_distant_route_order(&zealot, &local_ling));
+        assert!(!has_equivalent_active_order(
+            &zealot,
+            ATTACK,
+            Target::Point { x: 92.0, y: 86.0 }
+        ));
+
+        // 9. v2.1.1: 20-loop decision epoch keeps correlated sampling steady within an epoch.
+        let logits = [0.4, 0.5, 0.6, 0.3, 0.55, 0.45];
+        let e1 = deterministic_sample(&logits, 0.7, 101, 200 / SAMPLE_EPOCH_LOOPS, 999);
+        let e2 = deterministic_sample(&logits, 0.7, 101, 204 / SAMPLE_EPOCH_LOOPS, 999);
+        let e3 = deterministic_sample(&logits, 0.7, 101, 216 / SAMPLE_EPOCH_LOOPS, 999);
+        assert_eq!(e1, e2);
+        assert_eq!(e2, e3);
+    }
+}

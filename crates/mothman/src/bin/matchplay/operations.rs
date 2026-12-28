@@ -370,6 +370,18 @@ impl Operations {
         army: &[u64],
         external: &mut Vec<Candidate>,
     ) -> Vec<Group> {
+        self.plan_excluding_fronts(world, data, map, army, &BTreeSet::new(), external)
+    }
+
+    pub fn plan_excluding_fronts(
+        &mut self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        army: &[u64],
+        active_fronts: &BTreeSet<u64>,
+        external: &mut Vec<Candidate>,
+    ) -> Vec<Group> {
         self.spines.observe(world);
         let lost = self.retreat.observe_deaths(world);
         self.outbound.retain(|tag, point| {
@@ -448,6 +460,12 @@ impl Operations {
         }
         if force.is_empty() {
             return Vec::new();
+        }
+        if !active_fronts.is_empty() {
+            force.retain(|u| !active_fronts.contains(&u.tag));
+            if force.is_empty() {
+                return Vec::new();
+            }
         }
         let mut groups = vec![Group {
             id: ARMY,

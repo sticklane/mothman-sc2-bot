@@ -67,19 +67,30 @@ pub struct Unit {
     pub kind: u32,
     pub x: f32,
     pub y: f32,
+    pub z: f32,
+    pub facing: f32,
     pub radius: f32,
     pub health: f32,
     pub health_max: f32,
     pub shield: f32,
     pub shield_max: f32,
     pub energy: f32,
+    pub energy_max: f32,
     pub progress: f32,
     pub cooldown: f32,
     pub powered: bool,
     pub flying: bool,
+    pub is_burrowed: bool,
     pub add_on_tag: u64,
+    pub engaged_target_tag: u64,
     pub hallucination: bool,
+    pub is_active: bool,
     pub cloak: u32,
+    pub attack_upgrade_level: i32,
+    pub armor_upgrade_level: i32,
+    pub shield_upgrade_level: i32,
+    pub cargo_space_taken: i32,
+    pub cargo_space_max: i32,
     pub buffs: Vec<u32>,
     /// SC2 reports at most one timer for the whole unit. Zero can mean unavailable.
     pub buff_remaining: Option<u32>,
@@ -465,6 +476,7 @@ pub struct World {
     pub placement_failures: PlacementFailures,
     pub score: Option<PlayerScore>,
     pub visibility_map: Option<VisibilityMap>,
+    pub creep_map: Option<CreepMap>,
 }
 
 impl World {
@@ -472,6 +484,11 @@ impl World {
     /// Values are 0 (unseen), 1 (fog), and 2 (currently visible).
     pub fn visibility(&self, x: f32, y: f32) -> Option<u8> {
         self.visibility_map.as_ref()?.at(x, y)
+    }
+
+    /// True if SC2 reports Zerg creep at the cell containing this world point.
+    pub fn on_creep(&self, x: f32, y: f32) -> bool {
+        self.creep_map.as_ref().is_some_and(|map| map.at(x, y))
     }
 
     /// Decode an outer SC2 Response. Only units controlled by `owner` enter
@@ -488,6 +505,13 @@ impl World {
             .ok_or(DecodeError::Missing("raw observation"))?;
         let player = observation.player.unwrap_or_default();
         let owner = if owner == 0 { player.player_id } else { owner };
+        let (visibility_map, creep_map) = match raw.map_state {
+            Some(state) => (
+                state.visibility.and_then(VisibilityMap::from_wire),
+                state.creep.and_then(CreepMap::from_wire),
+            ),
+            None => (None, None),
+        };
         let mut world = Self {
             tick: observation.tick,
             minerals: player.minerals,
@@ -497,10 +521,8 @@ impl World {
             score: observation
                 .score
                 .map(|score| PlayerScore::from_wire(score, player.player_id)),
-            visibility_map: raw
-                .map_state
-                .and_then(|state| state.visibility)
-                .and_then(VisibilityMap::from_wire),
+            visibility_map,
+            creep_map,
             effects: raw
                 .effects
                 .into_iter()
@@ -595,6 +617,59 @@ impl VisibilityMap {
     }
 }
 
+/// The 1-bit or 8-bit creep image supplied with this player observation.
+#[derive(Debug, Clone)]
+pub struct CreepMap {
+    width: usize,
+    height: usize,
+    packed: bool,
+    pixels: Vec<u8>,
+}
+
+impl CreepMap {
+    fn from_wire(image: wire::Image) -> Option<Self> {
+        let size = image.size?;
+        let width = usize::try_from(size.width).ok()?;
+        let height = usize::try_from(size.height).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let count = width.checked_mul(height)?;
+        let (packed, expected) = match image.bits_per_pixel {
+            1 => (true, count.div_ceil(8)),
+            8 => (false, count),
+            _ => return None,
+        };
+        if image.pixels.len() != expected {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            packed,
+            pixels: image.pixels,
+        })
+    }
+
+    fn at(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return false;
+        }
+        let (x, y) = (x.floor() as usize, y.floor() as usize);
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        // Raw map_state rows follow increasing SC2 world y; 1-bit images are MSB-first.
+        let index = y * self.width + x;
+        if self.packed {
+            let bit = 7 - (index % 8);
+            self.pixels[index / 8] & (1 << bit) != 0
+        } else {
+            self.pixels[index] != 0
+        }
+    }
+}
+
 impl Unit {
     /// Test the mobile unit's collision disk against a square footprint.
     pub fn overlaps_square(&self, center: (f32, f32), half: f32) -> bool {
@@ -618,25 +693,36 @@ impl Unit {
     }
 
     fn from_wire(unit: wire::Unit) -> Option<Self> {
-        let (x, y) = unit.pos?.xy();
+        let (x, y, z) = unit.pos?.xyz();
         Some(Self {
             tag: unit.tag,
             kind: unit.kind,
             x,
             y,
+            z,
+            facing: unit.facing,
             radius: unit.radius,
             health: unit.health,
             health_max: unit.health_max,
             shield: unit.shield,
             shield_max: unit.shield_max,
             energy: unit.energy,
+            energy_max: unit.energy_max,
             progress: unit.progress,
             cooldown: unit.cooldown,
             powered: unit.powered,
             flying: unit.flying,
+            is_burrowed: unit.is_burrowed,
             add_on_tag: unit.add_on_tag,
+            engaged_target_tag: unit.engaged_target_tag,
             hallucination: unit.hallucination,
+            is_active: unit.is_active,
             cloak: unit.cloak,
+            attack_upgrade_level: unit.attack_upgrade_level,
+            armor_upgrade_level: unit.armor_upgrade_level,
+            shield_upgrade_level: unit.shield_upgrade_level,
+            cargo_space_taken: unit.cargo_space_taken,
+            cargo_space_max: unit.cargo_space_max,
             buff_remaining: unit
                 .buff_remaining
                 .and_then(|n| (n > 0 && unit.buffs.len() == 1).then_some(n as u32)),
@@ -1187,7 +1273,11 @@ mod tests {
             alliance: ENEMY,
             owner: 2,
             passengers: vec![wire::Passenger { tag: 100 + tag }],
-            pos: has_pos.then_some(wire::Point { x: 3.5, y: 4.5 }),
+            pos: has_pos.then_some(wire::Point {
+                x: 3.5,
+                y: 4.5,
+                z: 0.0,
+            }),
             ..wire::Unit::default()
         };
         let observation = wire::Response {
@@ -1261,5 +1351,84 @@ mod tests {
         assert!(!map.pathable(-0.1, 0.5));
         assert!(!map.pathable(4.0, 1.5));
         assert!(!map.pathable(0.0, f32::NAN));
+    }
+
+    #[test]
+    fn decodes_extended_combat_unit_fields_and_creep_map() {
+        let observation = wire::Response {
+            observation: Some(wire::ResponseObservation {
+                observation: Some(wire::Observation {
+                    tick: 44,
+                    raw: Some(wire::ObservationRaw {
+                        map_state: Some(wire::MapState {
+                            visibility: None,
+                            creep: Some(wire::Image {
+                                bits_per_pixel: 1,
+                                size: Some(wire::Size {
+                                    width: 4,
+                                    height: 2,
+                                }),
+                                // Row 0: 1000, Row 1: 0100 (MSB-first)
+                                pixels: vec![0b1000_0100],
+                            }),
+                        }),
+                        units: vec![wire::Unit {
+                            display_type: VISIBLE,
+                            alliance: SELF,
+                            owner: 1,
+                            tag: 99,
+                            kind: 110,
+                            pos: Some(wire::Point {
+                                x: 1.5,
+                                y: 1.5,
+                                z: 11.98,
+                            }),
+                            facing: 1.25,
+                            radius: 0.5,
+                            progress: 1.0,
+                            health: 120.0,
+                            health_max: 145.0,
+                            energy: 50.0,
+                            energy_max: 200.0,
+                            is_burrowed: true,
+                            cargo_space_taken: 2,
+                            cargo_space_max: 8,
+                            engaged_target_tag: 777,
+                            is_active: true,
+                            attack_upgrade_level: 2,
+                            armor_upgrade_level: 1,
+                            shield_upgrade_level: 3,
+                            ..wire::Unit::default()
+                        }],
+                        ..wire::ObservationRaw::default()
+                    }),
+                    ..wire::Observation::default()
+                }),
+                ..wire::ResponseObservation::default()
+            }),
+            ..wire::Response::default()
+        };
+        let world = World::decode(&observation.encode_to_vec(), 1).unwrap();
+        assert!(world.on_creep(0.2, 0.2));
+        assert!(!world.on_creep(1.2, 0.2));
+        assert!(world.on_creep(1.5, 1.5));
+        assert!(!world.on_creep(0.2, 1.5));
+        assert!(!world.on_creep(-1.0, 0.0));
+        let u = &world.allies[&99];
+        assert!((u.z - 11.98).abs() < 1e-4);
+        assert!((u.facing - 1.25).abs() < 1e-6);
+        assert_eq!(u.energy_max, 200.0);
+        assert!(u.is_burrowed);
+        assert!(u.is_active);
+        assert_eq!(u.engaged_target_tag, 777);
+        assert_eq!(
+            (
+                u.attack_upgrade_level,
+                u.armor_upgrade_level,
+                u.shield_upgrade_level
+            ),
+            (2, 1, 3)
+        );
+        assert_eq!((u.cargo_space_taken, u.cargo_space_max), (2, 8));
     }
 }

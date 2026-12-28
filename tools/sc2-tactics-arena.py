@@ -385,6 +385,99 @@ MACRO_ALL_ABILITY_IDS: set[int] = (
 )
 # Abilities absent on Blizzard 4.10 (`Base75689`) that require SC2 5.0.14+
 PATCH_5014_ONLY_ABILITIES: set[int] = {4111, 4126, 4107}
+PATCH_5014_INCOMPATIBLE_UNITS: dict[str, str] = {
+    "cyclone": "Cyclone stats and Lock-On reworked in 5.0.12+",
+    "raven": "Raven spells reworked in 5.0.11+ (Anti-Armor Missile / Interference Matrix)",
+    "mothership": "Mothership cloak, Time Warp, and abductable status reworked in 5.0.12+",
+}
+PATCH_5014_CAVEAT_UNITS: dict[str, str] = {
+    "infestor": "Infested Terran removed / Microbial Shroud added post-4.10 (Fungal/Neural usable)",
+    "void-ray": "Void Ray speed/cost and Prismatic Alignment changed post-4.10",
+    "shield-battery": "Battery Overcharge added and later replaced post-4.10",
+    "widow-mine": "Widow Mine targeting/cloak delay adjusted post-4.10",
+}
+PATCH_5014_INCOMPATIBLE_UPGRADES: dict[str, str] = {
+    "HydraliskFrenzy": "Hydralisk Lunge/Frenzy absent on Base75689",
+    "InterferenceMatrix": "Raven Interference Matrix research changed post-4.10",
+    "CycloneLockOnDamage": "Cyclone upgrade changed with 5.0.12 rework",
+    "TempestGroundAttackUpgrade": "Tempest Tectonic Destabilizers changed post-4.10",
+    "FluxVanes": "Void Ray Flux Vanes upgrade absent on Base75689",
+}
+
+
+def classify_base75689_compat(spec: SkirmishSpec | dict[str, Any]) -> dict[str, Any]:
+    """Tag Patch 4.10 (Base75689) vs 5.0.14+ compatibility for pro-imitation scoring."""
+    is_dict = isinstance(spec, dict)
+    get = (lambda k, d=None: spec.get(k, d)) if is_dict else (lambda k, d=None: getattr(spec, k, d))
+    incompatible_reasons: list[str] = []
+    caveat_reasons: list[str] = []
+
+    if get("requires_5014", False):
+        incompatible_reasons.append("requires_5014 flag set")
+
+    exp_abs = [int(x) for x in (get("expected_abilities") or [])]
+    for ab in exp_abs:
+        if ab in PATCH_5014_ONLY_ABILITIES:
+            incompatible_reasons.append(f"ability {ab} requires 5.0.14+")
+        elif ab == 3747:
+            incompatible_reasons.append("ability 3747 (Interference Matrix) changed post-4.10")
+
+    upgrades = list(get("p1_upgrades") or []) + list(get("p2_upgrades") or []) + list(get("upgrades") or [])
+    for upg in sorted(set(upgrades)):
+        if upg in PATCH_5014_INCOMPATIBLE_UPGRADES:
+            incompatible_reasons.append(f"upgrade {upg}: {PATCH_5014_INCOMPATIBLE_UPGRADES[upg]}")
+
+    unit_names: set[str] = set()
+    for field_name in ("p1_units", "p2_units", "p1_natural_units", "p2_natural_units"):
+        for entry in (get(field_name) or []):
+            if entry:
+                unit_names.add(str(entry[0]).lower())
+    for lt_field in ("p1_loaded_transports", "p2_loaded_transports"):
+        for lt in (get(lt_field) or []):
+            if isinstance(lt, dict):
+                if lt.get("transport"):
+                    unit_names.add(str(lt["transport"]).lower())
+                for cargo in (lt.get("cargo") or []):
+                    if cargo:
+                        unit_names.add(str(cargo[0]).lower())
+    for fight in (get("fights") or []):
+        if isinstance(fight, dict):
+            sides = (fight.get("p1_units") or [], fight.get("p2_units") or [])
+        elif isinstance(fight, (list, tuple)) and len(fight) >= 3:
+            sides = (fight[1] or [], fight[2] or [])
+        else:
+            sides = ()
+        for side_entries in sides:
+            for entry in side_entries:
+                if entry:
+                    unit_names.add(str(entry[0]).lower())
+
+    for uname in sorted(unit_names):
+        if uname in PATCH_5014_INCOMPATIBLE_UNITS:
+            incompatible_reasons.append(f"unit {uname}: {PATCH_5014_INCOMPATIBLE_UNITS[uname]}")
+        elif uname in PATCH_5014_CAVEAT_UNITS:
+            caveat_reasons.append(f"unit {uname}: {PATCH_5014_CAVEAT_UNITS[uname]}")
+
+    if incompatible_reasons:
+        return {
+            "compatible": False,
+            "tier": "incompatible",
+            "quarantine_pro_imitation": True,
+            "reasons": incompatible_reasons + caveat_reasons,
+        }
+    if caveat_reasons:
+        return {
+            "compatible": True,
+            "tier": "caveat",
+            "quarantine_pro_imitation": False,
+            "reasons": caveat_reasons,
+        }
+    return {
+        "compatible": True,
+        "tier": "clean",
+        "quarantine_pro_imitation": False,
+        "reasons": [],
+    }
 
 
 def compute_macro_leak_metrics(ability_accepted: dict[str, int]) -> dict[str, Any]:
@@ -666,6 +759,7 @@ class DuelInputs:
         self.frames.mkdir()
         self.ticks = []
         self.sent = {}
+        self.p2_sent = {}
         self.data_requests = 0
         self.exchanges = []
 
@@ -676,6 +770,18 @@ class DuelInputs:
             cmd = action.action_raw.unit_command
             point = cmd.target_world_space_pos
             self.sent.setdefault(self.ticks[-1], []).append(dict(
+                ability=cmd.ability_id, units=sorted(cmd.unit_tags), queued=cmd.queue_command,
+                target=cmd.target_unit_tag, x=point.x, y=point.y,
+                result=results[i] if i < len(results) else None,
+            ))
+
+    def receipt_p2(self, tick, actions, results):
+        for i, action in enumerate(actions):
+            if not action.action_raw.HasField("unit_command"):
+                continue
+            cmd = action.action_raw.unit_command
+            point = cmd.target_world_space_pos
+            self.p2_sent.setdefault(int(tick), []).append(dict(
                 ability=cmd.ability_id, units=sorted(cmd.unit_tags), queued=cmd.queue_command,
                 target=cmd.target_unit_tag, x=point.x, y=point.y,
                 result=results[i] if i < len(results) else None,
@@ -721,6 +827,8 @@ class DuelInputs:
                     start=scenario["start_loop"], wire_ticks=self.ticks,
                     source="duel-proxy", allow_macro=macro)
         (self.frames / "sent.json").write_text(json.dumps(self.sent))
+        if self.p2_sent:
+            (self.frames / "p2_sent.json").write_text(json.dumps(self.p2_sent))
         if self.exchanges:
             (self.frames / "exchanges.json").write_text(json.dumps(self.exchanges))
         self.frames.rename(self.root / game["mid"])
@@ -1305,6 +1413,65 @@ def strip_hidden_enemy_townhall_from_obs(
         del units[idx]
     return len(rm_idxs)
 
+
+def protect_anchor_townhalls(scen: Any) -> bool:
+    """Return True when hidden corner anchor TownHalls should stay indestructible.
+
+    Applies strictly to pure open combat drills with no base/economy/breach objective,
+    preventing stray units from ending a fight via SC2 base-race victory/defeat.
+    """
+    return (
+        getattr(scen, "scoring_mode", "combat") == "combat"
+        and not getattr(scen, "use_main_base", False)
+        and not getattr(scen, "use_p2_main_base", False)
+        and not getattr(scen, "allow_macro", False)
+        and not getattr(scen, "home_workers", False)
+        and not getattr(scen, "p1_starter_buildings", False)
+        and not getattr(scen, "breach_anchor", False)
+    )
+
+
+def anchor_townhall_heal_commands(
+    scen: Any,
+    units: list[Any],
+    anchor_tag: int | None,
+    debug_pb2_mod: Any,
+) -> list[Any]:
+    """Emit DebugSetUnitValue commands to restore any scratch on a hidden anchor TownHall."""
+    if anchor_tag is None or not protect_anchor_townhalls(scen):
+        return []
+    cmds: list[Any] = []
+    target_tag = int(anchor_tag)
+    for u in units:
+        if int(getattr(u, "tag", -1)) != target_tag:
+            continue
+        h_max = float(getattr(u, "health_max", 0.0))
+        h_cur = float(getattr(u, "health", h_max))
+        if h_max > 0.0 and h_cur < h_max - 1.0:
+            cmds.append(
+                debug_pb2_mod.DebugCommand(
+                    unit_value=debug_pb2_mod.DebugSetUnitValue(
+                        unit_value=debug_pb2_mod.DebugSetUnitValue.Life,
+                        value=h_max,
+                        unit_tag=target_tag,
+                    )
+                )
+            )
+        s_max = float(getattr(u, "shield_max", 0.0))
+        s_cur = float(getattr(u, "shield", s_max))
+        if s_max > 0.0 and s_cur < s_max - 1.0:
+            cmds.append(
+                debug_pb2_mod.DebugCommand(
+                    unit_value=debug_pb2_mod.DebugSetUnitValue(
+                        unit_value=debug_pb2_mod.DebugSetUnitValue.Shields,
+                        value=s_max,
+                        unit_tag=target_tag,
+                    )
+                )
+            )
+        break
+    return cmds
+
 TOWNHALL_IDS = {18, 59, 86, 100, 101, 130, 132}
 STRUCTURE_IDS = {
     31, 130, 132, 18, 23, 24, 19, 47, 21, 27, 28, 29, 25,
@@ -1674,7 +1841,12 @@ def quiet_stalemate(scen, elapsed, quiet, live_wave):
     # the next engagement through the requested window or an elimination.
     if scen.replay_origin is not None or scen.home_workers or live_wave or (scen.expected_abilities and scen.min_expected_casts > 1):
         return False
-    return min(elapsed, quiet) >= STALEMATE_NO_DAMAGE_LOOPS
+    limit = getattr(scen, "stalemate_no_damage_loops", None)
+    if limit is None:
+        limit = STALEMATE_NO_DAMAGE_LOOPS
+    if limit <= 0:
+        return False
+    return min(elapsed, quiet) >= limit
 
 
 def combat_stop(p1u: list[Any], p2u: list[Any], p2_is_dummy: bool,
@@ -2226,7 +2398,12 @@ class SkirmishSpec:
     expected_abilities: list[int] = field(default_factory=list)  # accepted P1 SC2 ability IDs verifying target spell/ability
     min_expected_casts: int = 1          # minimum total accepted casts across expected_abilities
     p1_energy: float | dict[str, float] | None = None  # optional starting energy override (scalar or {unit_name: energy})
+    p2_energy: float | dict[str, float] | None = None  # optional P2 starting energy override (scalar or {unit_name: energy})
     p1_hp_pct: float | dict[str, float] | None = None  # optional starting HP fraction in (0.05, 1.0] (scalar or {unit_name: pct})
+    disperse_spawns: bool = False        # expand multi-unit mobile entries into a concave arc instead of single-point stacking
+    stalemate_no_damage_loops: int | None = None  # optional override for STALEMATE_NO_DAMAGE_LOOPS (0 disables quiet stop)
+    concede_grace_loops: int = 0         # loops off-site before concurrent front concedes (0 = legacy immediate)
+    allow_disengage: bool = False        # disable concurrent position-conceded auto-loss so kiting/retreats play out
     requires_5014: bool = False          # True for 5.0.14 abilities/upgrades (InterferenceMatrix, MicrobialShroud, EnergyRecharge, etc.)
     map: str = ""                        # optional per-scenario SC2Map filename override (empty -> CLI --map)
     non_combat_objective: str = ""       # required when scoring_mode == "non-combat"
@@ -2284,13 +2461,61 @@ def open_formation(scen):
             and all(UNIT_IDS[name] not in STRUCTURE_IDS for name, *_ in scen.p1_units + scen.p2_units))
 
 
+def disperse_spawn_offsets(
+    count: int,
+    dx: float,
+    dy: float,
+    spacing: float = 1.05,
+    facing_x: float | None = None,
+    facing_y: float | None = None,
+) -> list[tuple[float, float]]:
+    """Expand a multi-unit group into a curved concave arc instead of stacking on one point."""
+    if count <= 1:
+        return [(float(dx), float(dy))]
+    if facing_x is not None and facing_y is not None:
+        fx, fy = float(facing_x), float(facing_y)
+    else:
+        fx, fy = -float(dx), -float(dy)
+    norm = math.hypot(fx, fy)
+    if norm < 1e-6:
+        fx, fy = 1.0, 0.0
+    else:
+        fx, fy = fx / norm, fy / norm
+    lx, ly = -fy, fx
+    per_row = min(7, max(3, int(math.ceil(math.sqrt(count * 2.0)))))
+    points: list[tuple[float, float]] = []
+    remaining = count
+    row = 0
+    while remaining > 0:
+        n_row = min(per_row, remaining)
+        mid = (n_row - 1) / 2.0
+        for col in range(n_row):
+            lat = (col - mid) * spacing
+            curve = 0.16 * (abs(col - mid) ** 1.3)
+            depth = -row * spacing * 1.1 + curve
+            px = float(dx) + lx * lat + fx * depth
+            py = float(dy) + ly * lat + fy * depth
+            points.append((round(px, 3), round(py, 3)))
+        remaining -= n_row
+        row += 1
+    return points
+
+
 def formation_check(scen, site, ours, theirs):
     """Flag remote spawns even when the roster count is correct."""
     errors = []
+    disperse = bool(getattr(scen, "disperse_spawns", False))
     for side, entries, observed in ((1, scen.p1_units, ours), (2, scen.p2_units, theirs)):
         positions = {}
-        for name, _, dx, dy in entries:
-            positions.setdefault(UNIT_IDS[name], []).append((site.cx + dx, site.cy + dy))
+        for name, cnt, dx, dy in entries:
+            uid = UNIT_IDS[name]
+            sub = (
+                disperse_spawn_offsets(cnt, dx, dy)
+                if (disperse and cnt > 1 and uid not in WORKER_IDS and uid not in STRUCTURE_IDS)
+                else [(dx, dy)]
+            )
+            for odx, ody in sub:
+                positions.setdefault(uid, []).append((site.cx + odx, site.cy + ody))
         for u in observed:
             targets = positions.get(u.unit_type)
             if targets:
@@ -2849,9 +3074,10 @@ def parse_fights(sc):
             if not legacy:
                 allowed -= PURE_UNARMED_IDS
             # A mineral-line approach can start farther out. The actual
-            # spawn must still pass the 11-tile check in ConcurrentFights.
-            staggered = group.get("source", {}).get("formation") == "staggered"
-            radius = 11 if legacy and home else 9 if legacy or staggered else 6
+            # spawn must still pass the spawn-radius check in ConcurrentFights.
+            formation = group.get("source", {}).get("formation")
+            staggered = formation in ("staggered", "concave")
+            radius = 12 if formation == "concave" else 11 if legacy and home else 9 if legacy or staggered else 6
             if not any(UNIT_IDS[name] not in PURE_UNARMED_IDS for name, *_ in entries) or any(
                 UNIT_IDS[name] not in allowed or n < 1
                 or not math.hypot(dx, dy) <= radius
@@ -2890,7 +3116,7 @@ def fight_sites(terrain, count, home=None, *, formations=()):
         available = candidates
         if formations:
             src, own, enemy = formations[len(selected)]
-            if src.get("drill_id") or src.get("formation") == "staggered":
+            if src.get("drill_id") or src.get("formation") in ("staggered", "concave"):
                 extra = {(round(dx), round(dy)) for name, _, dx, dy in own + enemy
                          if UNIT_IDS[name] not in AIR_UNIT_IDS
                          and (abs(dx) > 7 or abs(dy) > 4)}
@@ -2974,6 +3200,7 @@ class ConcurrentFights:
         self.fired = set()
         self.workers = set()
         self.start_loop = None
+        self.off_site_since: dict[int, int] = {}
 
     def production_arrivals(self, elapsed, home, units, site=None):
         """Schedule once at the first step past the deadline. Track actual tags on later steps."""
@@ -3068,8 +3295,9 @@ class ConcurrentFights:
             for side, units, plan in (("ours", ours, own), ("enemy", theirs, enemy)):
                 local = [u for u in units if self.nearest(u) == i]
                 expected = Counter(UNIT_IDS[name] for name, n, *_ in plan for _ in range(n))
+                max_spawn_r = 14 if (source.get("formation") == "concave" or getattr(self.spec, "disperse_spawns", False)) else 11
                 if Counter(u.unit_type for u in local) != expected or any(
-                    math.dist((u.pos.x, u.pos.y), self.centers[i]) > 11 for u in local
+                    math.dist((u.pos.x, u.pos.y), self.centers[i]) > max_spawn_r for u in local
                 ):
                     self.errors.add(f"fight {i+1} {side} spawn mismatch")
                 static = [u for u in local if u.unit_type in STATIC_TRAP_IDS]
@@ -3282,7 +3510,16 @@ class ConcurrentFights:
                 row["result"] = "win" if row["ours_alive"] else "loss" if row["enemy_alive"] else "draw"
                 row["reason"] = "elimination"
             elif not row["ours_on_site"] and row["enemy_on_site"]:
-                row.update(end_loop=elapsed, result="loss", reason="position conceded")
+                if not getattr(self.spec, "allow_disengage", False):
+                    grace = int(getattr(self.spec, "concede_grace_loops", 0) or 0)
+                    if grace <= 0:
+                        row.update(end_loop=elapsed, result="loss", reason="position conceded")
+                    else:
+                        since = self.off_site_since.setdefault(i, elapsed)
+                        if elapsed - since >= grace:
+                            row.update(end_loop=elapsed, result="loss", reason="position conceded")
+            else:
+                self.off_site_since.pop(i, None)
         self.previous = hp
         self.cooldowns = {t: u.weapon_cooldown for t,u in live.items()}
         # One 22-loop window of observed damage. Spawns alone do not count.
@@ -4766,6 +5003,19 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_en = {str(k): float(v) for k, v in raw_p1_en.items()}
         else:
             p1_en = float(raw_p1_en)
+        raw_p2_en = sc.get("p2_energy", None)
+        p2_en: float | dict[str, float] | None
+        if raw_p2_en is None:
+            p2_en = None
+        elif isinstance(raw_p2_en, dict):
+            p2_en = {str(k): float(v) for k, v in raw_p2_en.items()}
+        else:
+            p2_en = float(raw_p2_en)
+        raw_stalemate = sc.get("stalemate_no_damage_loops", None)
+        stalemate_loops = None if raw_stalemate is None else int(raw_stalemate)
+        concede_grace = int(sc.get("concede_grace_loops", 0) or 0)
+        allow_disengage = bool(sc.get("allow_disengage", False))
+        disperse_spawns = bool(sc.get("disperse_spawns", False))
         raw_p1_hp = sc.get("p1_hp_pct", None)
         p1_hp: float | dict[str, float] | None
         if raw_p1_hp is None:
@@ -4850,7 +5100,12 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             expected_abilities=exp_abs,
             min_expected_casts=min_exp_casts,
             p1_energy=p1_en,
+            p2_energy=p2_en,
             p1_hp_pct=p1_hp,
+            disperse_spawns=disperse_spawns,
+            stalemate_no_damage_loops=stalemate_loops,
+            concede_grace_loops=concede_grace,
+            allow_disengage=allow_disengage,
             requires_5014=req_5014,
             map=scen_map,
             non_combat_objective=nc_obj,
@@ -5118,6 +5373,21 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             for ev in en_vals:
                 if ev < 0.0 or ev > 200.0:
                     errs.append(f"{s.id}: p1_energy value {ev} out of [0, 200]")
+        if s.p2_energy is not None:
+            en_vals2 = list(s.p2_energy.values()) if isinstance(s.p2_energy, dict) else [s.p2_energy]
+            for ev in en_vals2:
+                if ev < 0.0 or ev > 200.0:
+                    errs.append(f"{s.id}: p2_energy value {ev} out of [0, 200]")
+        if s.stalemate_no_damage_loops is not None and (
+            type(s.stalemate_no_damage_loops) is not int or s.stalemate_no_damage_loops < 0
+        ):
+            errs.append(f"{s.id}: stalemate_no_damage_loops must be a nonnegative integer")
+        if type(s.concede_grace_loops) is not int or s.concede_grace_loops < 0:
+            errs.append(f"{s.id}: concede_grace_loops must be a nonnegative integer")
+        if not isinstance(s.allow_disengage, bool):
+            errs.append(f"{s.id}: allow_disengage must be a boolean")
+        if not isinstance(s.disperse_spawns, bool):
+            errs.append(f"{s.id}: disperse_spawns must be a boolean")
         if s.p1_hp_pct is not None:
             hp_vals = list(s.p1_hp_pct.values()) if isinstance(s.p1_hp_pct, dict) else [s.p1_hp_pct]
             for hv in hp_vals:
@@ -5409,8 +5679,11 @@ def runby_stop(scen: SkirmishSpec, state: dict[str, Any], raiders: list[Any],
     if elapsed >= scen.max_loops:
         return "runby_complete", 0
     # Record what the previous no-damage rule would have scored once per raid.
+    lull_limit = getattr(scen, "stalemate_no_damage_loops", None)
+    if lull_limit is None:
+        lull_limit = STALEMATE_NO_DAMAGE_LOOPS
     if (not (warp or nydus) and "runby_first_lull" not in state
-            and min(elapsed, quiet) >= STALEMATE_NO_DAMAGE_LOOPS):
+            and lull_limit > 0 and min(elapsed, quiet) >= lull_limit):
         state["runby_first_lull"] = {
             "elapsed_frames": elapsed,
             "our_surviving_val": round(state["p1_rem_val"], 1),
@@ -5726,6 +5999,69 @@ def launch_paired_duel(command, expected, launch):
     raise RuntimeError("No final duel")
 
 
+PRO_POLICY_CHOICES = ("default", "pro-imitation", "pro-hybrid")
+PRO_POLICY_ENV_MAP = (
+    ("COMBAT_POLICY", "MOTHMAN_COMBAT_POLICY"),
+    ("PRO_WEIGHTS", "MOTHMAN_PRO_WEIGHTS"),
+    ("PRO_TEMPERATURE", "MOTHMAN_PRO_TEMPERATURE"),
+    ("PRO_SEED", "MOTHMAN_PRO_SEED"),
+)
+
+
+def pro_policy_mounts(args: argparse.Namespace) -> tuple[list[str], dict[str, Any]]:
+    """Build container mounts and DRILL_P1_*/DRILL_P2_* env vars for dual-side pro policy execution."""
+    mounts: list[str] = []
+    meta: dict[str, Any] = {}
+    shared_weights = str(getattr(args, "pro_weights", "") or "").strip()
+    for side, tag in (("p1", "P1"), ("p2", "P2")):
+        policy = str(getattr(args, f"{side}_policy", "") or "").strip()
+        if policy:
+            if policy not in PRO_POLICY_CHOICES:
+                raise ValueError(f"Invalid --{side}-policy {policy!r}; expected one of {PRO_POLICY_CHOICES}")
+            mounts.extend(["-e", f"DRILL_{tag}_COMBAT_POLICY={policy}"])
+            meta[f"{side}_combat_policy"] = policy
+        w_raw = str(getattr(args, f"{side}_pro_weights", "") or "").strip() or shared_weights
+        if w_raw:
+            w_path = Path(w_raw).resolve()
+            if not w_path.is_file():
+                raise FileNotFoundError(f"Pro weights file not found for {side}: {w_path}")
+            c_path = f"/pro-weights-{side}/{w_path.name}"
+            mounts.extend(["-v", f"{w_path}:{c_path}:ro", "-e", f"DRILL_{tag}_PRO_WEIGHTS={c_path}"])
+            meta[f"{side}_pro_weights_sha256"] = hashlib.sha256(w_path.read_bytes()).hexdigest()
+        t_raw = getattr(args, f"{side}_temperature", "")
+        if t_raw is not None and str(t_raw).strip() != "":
+            t_val = float(t_raw)
+            if not math.isfinite(t_val) or t_val < 0.0:
+                raise ValueError(f"--{side}-temperature must be a finite number >= 0, got {t_raw!r}")
+            mounts.extend(["-e", f"DRILL_{tag}_PRO_TEMPERATURE={t_val:g}"])
+            meta[f"{side}_pro_temperature"] = t_val
+        s_raw = getattr(args, f"{side}_pro_seed", "")
+        if s_raw is not None and str(s_raw).strip() != "":
+            s_val = int(s_raw)
+            if s_val < 0:
+                raise ValueError(f"--{side}-pro-seed must be a non-negative integer, got {s_raw!r}")
+            mounts.extend(["-e", f"DRILL_{tag}_PRO_SEED={s_val}"])
+            meta[f"{side}_pro_seed"] = s_val
+    return mounts, meta
+
+
+def apply_pro_policy_env(
+    base_env: dict[str, str],
+    side: str,
+    source_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Map container DRILL_P1_*/DRILL_P2_* env vars to MOTHMAN_* vars for one bot side."""
+    src = os.environ if source_env is None else source_env
+    env = dict(base_env)
+    tag = "P1" if side == "p1" else "P2"
+    for suffix, target_key in PRO_POLICY_ENV_MAP:
+        env.pop(target_key, None)
+        val = src.get(f"DRILL_{tag}_{suffix}", "")
+        if val != "":
+            env[target_key] = val
+    return env
+
+
 def run_single_container(
     args: argparse.Namespace,
     race: str,
@@ -5763,6 +6099,8 @@ def run_single_container(
             rival = live_rival(rival_arena, enemy_race, args.duel_seed, scenario_ids[0])
         mounts.extend(challenger_mount(rival_arena, rival, enemy_race, second=True))
         package = rival_digest(rival_arena, rival)
+    policy_mounts, policy_meta = pro_policy_mounts(args)
+    mounts.extend(policy_mounts)
     custom_scenarios_in_container = ""
     if getattr(args, "scenarios", ""):
         custom_sc = Path(args.scenarios).resolve()
@@ -5883,6 +6221,9 @@ def run_single_container(
     if getattr(args, "challenger", ""):
         for row in out.get("scenarios", []):
             row["challenger"] = args.challenger
+    if policy_meta:
+        for row in out.get("scenarios", []):
+            row.update(policy_meta)
     if getattr(args, "rival", ""):
         if rival_digest(rival_arena, rival) != package:
             raise ValueError("Live opponent package changed during the game")
@@ -8674,6 +9015,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             if dstate["p2_pre_cloak_pending"]:
                                 await _issue_pre_cloak(sc2_ws2, obs)
                                 dstate["p2_pre_cloak_pending"] = False
+                            p2_th_heal = anchor_townhall_heal_commands(
+                                scen_hk, obs.raw_data.units, dstate["p2_orig_th_tag"], debug_pb2
+                            )
+                            if p2_th_heal:
+                                await rpc(sc2_ws2, sc2api_pb2.Request(
+                                    debug=sc2api_pb2.RequestDebug(debug=p2_th_heal)
+                                ))
 
                     def _encode_worker_rush_actions(
                         my_workers: list[Any],
@@ -9278,6 +9626,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         })
                             await duel_step(sc2_ws2, sc2api_pb2.Request(step=sc2api_pb2.RequestStep(count=step_n)), obs.game_loop)
 
+                    capture = DuelInputs(args.save_replay_path) if args.capture_inputs else None
+
                     async def duel_ws_handler_p2(http_req: web.Request) -> web.WebSocketResponse:
                         """Live Mothman-P2 WebSocket proxy for --opponent self."""
                         bot_ws2 = web.WebSocketResponse(max_msg_size=128 * 1024 * 1024)
@@ -9399,7 +9749,10 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     dual = dstate.get("dual")
                                     loop = dstate["p2_own_units_loop"]
                                     elapsed = loop - dstate["fight_start_loop"]
-                                    for action, result in zip(req.action.actions, [r for i, r in enumerate(resp.action.result) if i not in blocked]):
+                                    eff_results = [r for i, r in enumerate(resp.action.result) if i not in blocked]
+                                    if capture is not None and duel_playable(dstate) and req.action.actions:
+                                        capture.receipt_p2(dstate.get("p2_obs_loop", loop), req.action.actions, eff_results)
+                                    for action, result in zip(req.action.actions, eff_results):
                                         if result == 1 and action.action_raw.HasField("unit_command"):
                                             dstate["rival_accepted"] = dstate.get("rival_accepted", 0) + 1
                                             if dual is not None and elapsed >= 0:
@@ -9784,6 +10137,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 rec["spell_unconfirmed"] = True
                         if scen.requires_5014:
                             rec["requires_5014"] = True
+                        rec["base75689_compat"] = classify_base75689_compat(scen)
                         if scen.origin_match_id:
                             rec["origin_match_id"] = scen.origin_match_id
                         if scen.p2_worker_micro != "brawl":
@@ -9852,8 +10206,6 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             finalize_current_round(end_gl, end_reason=reason, ko_winner_side=ko_side)
                             dstate["scen_idx"] += 1
                             dstate["phase"] = "done"
-
-                    capture = DuelInputs(args.save_replay_path) if args.capture_inputs else None
 
                     async def duel_ws_handler(http_req: web.Request) -> web.WebSocketResponse:
                         bot_ws = web.WebSocketResponse(max_msg_size=128 * 1024 * 1024)
@@ -11177,25 +11529,32 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     ))
                                             for uname, cnt, dx, dy in mobile_items:
                                                 uid = UNIT_IDS[uname]
-                                                sx, sy = an.resolve_spawn_point(scen, uname, dx, dy, site_override=site_ov) if an is not None else (site.cx + dx, site.cy + dy)
-                                                if uid not in AIR_UNIT_IDS and placed_structs and not scen.p2_breach:
-                                                    for stx, sty, st_rad in placed_structs:
-                                                        min_clr = st_rad - 0.5
-                                                        d_st = math.hypot(sx - stx, sy - sty)
-                                                        if d_st < min_clr:
-                                                            vx = (sx - stx) if d_st > 0.05 else (1.0 if dx >= 0 else -1.0)
-                                                            vy = (sy - sty) if d_st > 0.05 else 0.0
-                                                            vn = max(0.05, math.hypot(vx, vy))
-                                                            sx = stx + (vx / vn) * (min_clr + 0.4)
-                                                            sy = sty + (vy / vn) * (min_clr + 0.4)
-                                                            if an is not None:
-                                                                sx, sy = an.snap_pathable(sx, sy, max_rad=4)
-                                                dbg.append(debug_pb2.DebugCommand(
-                                                    create_unit=debug_pb2.DebugCreateUnit(
-                                                        unit_type=uid, owner=owner,
-                                                        pos=common_pb2.Point2D(x=sx, y=sy), quantity=cnt,
-                                                    )
-                                                ))
+                                                sub_offsets = (
+                                                    disperse_spawn_offsets(cnt, dx, dy)
+                                                    if (scen.disperse_spawns and cnt > 1 and uid not in WORKER_IDS)
+                                                    else [(dx, dy)]
+                                                )
+                                                per_qty = 1 if len(sub_offsets) > 1 else cnt
+                                                for odx, ody in sub_offsets:
+                                                    sx, sy = an.resolve_spawn_point(scen, uname, odx, ody, site_override=site_ov) if an is not None else (site.cx + odx, site.cy + ody)
+                                                    if uid not in AIR_UNIT_IDS and placed_structs and not scen.p2_breach:
+                                                        for stx, sty, st_rad in placed_structs:
+                                                            min_clr = st_rad - 0.5
+                                                            d_st = math.hypot(sx - stx, sy - sty)
+                                                            if d_st < min_clr:
+                                                                vx = (sx - stx) if d_st > 0.05 else (1.0 if odx >= 0 else -1.0)
+                                                                vy = (sy - sty) if d_st > 0.05 else 0.0
+                                                                vn = max(0.05, math.hypot(vx, vy))
+                                                                sx = stx + (vx / vn) * (min_clr + 0.4)
+                                                                sy = sty + (vy / vn) * (min_clr + 0.4)
+                                                                if an is not None:
+                                                                    sx, sy = an.snap_pathable(sx, sy, max_rad=4)
+                                                    dbg.append(debug_pb2.DebugCommand(
+                                                        create_unit=debug_pb2.DebugCreateUnit(
+                                                            unit_type=uid, owner=owner,
+                                                            pos=common_pb2.Point2D(x=sx, y=sy), quantity=per_qty,
+                                                        )
+                                                    ))
 
                                         dual = dstate.get("dual")
                                         if dual:
@@ -11580,13 +11939,24 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                             )
                                                         )
                                                     )
+                                            def _p2_energy_target(u_e: Any) -> float:
+                                                e_max = float(u_e.energy_max)
+                                                default_e = 140.0 if int(u_e.unit_type) == 499 else 120.0
+                                                if scen.p2_energy is None:
+                                                    return min(default_e, e_max)
+                                                if isinstance(scen.p2_energy, dict):
+                                                    cname_e = CANONICAL_UNIT_NAMES.get(int(u_e.unit_type), "")
+                                                    val_e = scen.p2_energy.get(cname_e, scen.p2_energy.get("default", default_e))
+                                                    return max(0.0, min(float(val_e), e_max))
+                                                return max(0.0, min(float(scen.p2_energy), e_max))
+
                                             for u_e in p2u:
                                                 if getattr(u_e, "energy_max", 0.0) > 0.0:
                                                     init_val_cmds.append(
                                                         debug_pb2.DebugCommand(
                                                             unit_value=debug_pb2.DebugSetUnitValue(
                                                                 unit_value=debug_pb2.DebugSetUnitValue.Energy,
-                                                                value=min(140.0 if u_e.unit_type == 499 else 120.0, float(u_e.energy_max)),
+                                                                value=_p2_energy_target(u_e),
                                                                 unit_tag=u_e.tag,
                                                             )
                                                         )
@@ -11768,6 +12138,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             if scen.p2_pre_cloaked:
                                                 dstate["p2_pre_cloak_pending"] = True
                                         if dstate["p1_start_cnt"] > 0:
+                                            p1_th_heal = anchor_townhall_heal_commands(
+                                                scen, obs.raw_data.units, dstate["p1_orig_th_tag"], debug_pb2
+                                            )
+                                            if p1_th_heal:
+                                                await rpc(sc2_ws, sc2api_pb2.Request(
+                                                    debug=sc2api_pb2.RequestDebug(debug=p1_th_heal)
+                                                ))
                                             p2_is_dummy = (opp_mode != "self")
                                             if scen.fights:
                                                 if scen.home_production:
@@ -12181,7 +12558,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     bot_env = dict(os.environ)
                     bot_env["MOTHMAN_TRACE_SQUADS"] = "1"
                     def player_env(side: str, marker: Path) -> dict[str, str]:
-                        env = dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(marker))
+                        env = apply_pro_policy_env(dict(bot_env, MOTHMAN_TRACE_PLAYABLE=str(marker)), side)
                         env.pop("MOTHMAN_TRACE_ORDERS_FILE", None)
                         if env.get("MOTHMAN_TRACE_ORDERS") == "1" and args.stream_jsonl:
                             # Concurrent containers may share a progress stream.
@@ -12507,6 +12884,15 @@ def main() -> int:
     parser.add_argument("--challenger", default="", help="Use a roster bot as player one")
     parser.add_argument("--rival-arena", default="", help="Optional frozen opponent package directory")
     parser.add_argument("--rival", default="", help="Use a live roster bot as player two in a seeded self-play duel")
+    parser.add_argument("--p1-policy", choices=["", *PRO_POLICY_CHOICES], default="", help="Optional combat policy override for P1 (MOTHMAN_COMBAT_POLICY)")
+    parser.add_argument("--p2-policy", choices=["", *PRO_POLICY_CHOICES], default="", help="Optional combat policy override for P2 (MOTHMAN_COMBAT_POLICY)")
+    parser.add_argument("--pro-weights", default="", help="Optional host JSON weights file mounted read-only for both P1 and P2")
+    parser.add_argument("--p1-pro-weights", default="", help="Optional host JSON weights file mounted read-only for P1 (overrides --pro-weights)")
+    parser.add_argument("--p2-pro-weights", default="", help="Optional host JSON weights file mounted read-only for P2 (overrides --pro-weights)")
+    parser.add_argument("--p1-temperature", default="", help="Optional sampling temperature for P1 (MOTHMAN_PRO_TEMPERATURE)")
+    parser.add_argument("--p2-temperature", default="", help="Optional sampling temperature for P2 (MOTHMAN_PRO_TEMPERATURE)")
+    parser.add_argument("--p1-pro-seed", default="", help="Optional policy RNG seed for P1 (MOTHMAN_PRO_SEED)")
+    parser.add_argument("--p2-pro-seed", default="", help="Optional policy RNG seed for P2 (MOTHMAN_PRO_SEED)")
     parser.add_argument("--scenarios", default="", help="Optional path to arena scenarios JSON catalog (defaults to tools/arena-scenarios.json)")
     parser.add_argument("--scenario", default="", help="Optional case-insensitive substring filter on scenario ID (e.g. 'p04' or 'burrow')")
     parser.add_argument("--terrain", default="", help=f"Optional filter on scenario terrain ({' | '.join(VALID_TERRAINS)})")

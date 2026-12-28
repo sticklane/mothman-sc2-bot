@@ -15,6 +15,7 @@ pub use recall::recall_miners;
 mod formation;
 #[cfg(feature = "pro-micro")]
 mod pro_micro;
+pub mod pro_policy;
 mod skirmish;
 mod spacing;
 mod splash;
@@ -88,6 +89,8 @@ pub enum Directive {
     PursueWorker,
     MaintainAttack,
     ReachBattery,
+    ProImitation,
+    ProHybrid,
 }
 
 pub fn activate_beam(active: bool, funded: bool, reachable: bool, committed: bool) -> bool {
@@ -160,6 +163,7 @@ pub fn plan_frame(
 pub struct Memory {
     #[cfg(feature = "pro-micro")]
     pub(crate) micro: pro_micro::History,
+    pub(crate) pro_policy: pro_policy::ProPolicyState,
     pub(crate) blink: blink::Casts,
     contacts: contact::Motion,
     #[cfg(feature = "formation")]
@@ -167,10 +171,27 @@ pub struct Memory {
 }
 
 impl Memory {
+    pub fn configure_pro_policy(
+        &mut self,
+        config: pro_policy::ProPolicyConfig,
+    ) -> Result<(), String> {
+        self.pro_policy.configure(config)
+    }
+
+    pub fn has_pro_worker_policy(&self) -> bool {
+        self.pro_policy.has_worker_policy()
+    }
+
+    pub fn plan_pro_workers(&self, world: &World, data: &UnitData, map: &MapInfo) -> Vec<Proposal> {
+        let hazards = hazards(world);
+        self.pro_policy.plan_workers(world, data, map, &hazards)
+    }
+
     pub fn observe(&mut self, world: &World, track_contacts: bool) {
         self.blink.expire(world.tick);
         #[cfg(feature = "pro-micro")]
         self.micro.expire(world.tick);
+        self.pro_policy.observe(world);
         #[cfg(feature = "formation")]
         self.movement.observe(world);
         if track_contacts {
@@ -201,6 +222,19 @@ pub(crate) fn plan_orders(
     tags: &[u64],
     directive: Directive,
 ) -> Vec<Proposal> {
+    if matches!(directive, Directive::ProImitation | Directive::ProHybrid) {
+        let hazards = hazards(frame.world);
+        return memory.map_or_else(Vec::new, |m| {
+            m.pro_policy.plan_front(
+                frame,
+                data,
+                map,
+                tags,
+                &hazards,
+                directive == Directive::ProHybrid,
+            )
+        });
+    }
     // A stateless observation cannot establish Blink availability.
     #[cfg(feature = "formation")]
     let formation = memory.filter(|_| directive == Directive::Hold);

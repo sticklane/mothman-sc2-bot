@@ -1,7 +1,11 @@
 //! The guest has no map, seed or create-game path. All modes run the
 //! same observation, arbitration and acknowledgement loop.
 use super::ladder;
-use mothman::defense::Directive;
+use mothman::defense::{
+    Directive,
+    pro_policy::{CombatPolicy, ProPolicyConfig},
+};
+use std::path::PathBuf;
 
 fn combat_flag(flag: &str) -> Option<Directive> {
     match flag {
@@ -61,6 +65,7 @@ pub(super) struct Launch {
     pub batch_waves: bool,
     pub study_start: Option<u32>,
     pub directive: Option<Directive>,
+    pub pro_policy: ProPolicyConfig,
 }
 
 impl Launch {
@@ -100,6 +105,15 @@ impl Launch {
         ] {
             if enabled {
                 report[name] = json!(true);
+            }
+        }
+        if self.pro_policy.policy.is_active() {
+            report["combat_policy"] = json!(self.pro_policy.policy.as_str());
+            if self.pro_policy.temperature > 0.0 {
+                report["pro_temperature"] = json!(self.pro_policy.temperature);
+            }
+            if self.pro_policy.seed != 0 {
+                report["pro_seed"] = json!(self.pro_policy.seed);
             }
         }
         if self.guard_expansion {
@@ -193,6 +207,12 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             Some((map, seed)) => Mode::Host { start, map, seed },
             None => Mode::Join { start },
         };
+        let pro_policy = ProPolicyConfig::resolve(
+            opts.combat_policy,
+            opts.pro_weights,
+            opts.pro_temperature,
+            opts.pro_seed,
+        )?;
         return Ok(Launch {
             mode,
             port: opts.port,
@@ -238,8 +258,12 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             } else {
                 opts.intercept.then_some(Directive::Intercept)
             },
+            pro_policy,
         });
     }
+    let flags = extract_pro_flags(&mut args)?;
+    let pro_policy =
+        ProPolicyConfig::resolve(flags.policy, flags.weights, flags.temperature, flags.seed)?;
     let directive = args.last().and_then(|s| combat_flag(s));
     if directive.is_some() {
         args.pop();
@@ -494,6 +518,76 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         } else {
             directive
         },
+        pro_policy,
+    })
+}
+
+struct ProFlags {
+    policy: Option<CombatPolicy>,
+    weights: Option<PathBuf>,
+    temperature: Option<f32>,
+    seed: Option<u64>,
+}
+
+fn extract_pro_flags(args: &mut Vec<String>) -> Result<ProFlags, Box<dyn Error>> {
+    let mut policy = None;
+    let mut weights = None;
+    let mut temperature = None;
+    let mut seed = None;
+    let mut kept = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--combat-policy" => {
+                if policy.is_some() {
+                    return Err("duplicate --combat-policy".into());
+                }
+                let val = args.get(i + 1).ok_or("missing value for --combat-policy")?;
+                policy = Some(CombatPolicy::parse(val)?);
+                i += 2;
+            }
+            "--pro-weights" => {
+                if weights.is_some() {
+                    return Err("duplicate --pro-weights".into());
+                }
+                let val = args.get(i + 1).ok_or("missing value for --pro-weights")?;
+                weights = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--pro-temperature" => {
+                if temperature.is_some() {
+                    return Err("duplicate --pro-temperature".into());
+                }
+                let val = args
+                    .get(i + 1)
+                    .ok_or("missing value for --pro-temperature")?;
+                let parsed: f32 = val.parse()?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err("invalid --pro-temperature".into());
+                }
+                temperature = Some(parsed);
+                i += 2;
+            }
+            "--pro-seed" => {
+                if seed.is_some() {
+                    return Err("duplicate --pro-seed".into());
+                }
+                let val = args.get(i + 1).ok_or("missing value for --pro-seed")?;
+                seed = Some(val.parse::<u64>()?);
+                i += 2;
+            }
+            _ => {
+                kept.push(std::mem::take(&mut args[i]));
+                i += 1;
+            }
+        }
+    }
+    *args = kept;
+    Ok(ProFlags {
+        policy,
+        weights,
+        temperature,
+        seed,
     })
 }
 
@@ -818,5 +912,48 @@ mod tests {
             let args = format!("{base} {other} --intercept");
             assert!(parse(args.split_whitespace().map(String::from).collect()).is_err());
         }
+    }
+
+    #[test]
+    fn pro_policy_flags_parse_for_computer_and_ladder_modes() {
+        let comp = options(
+            "5001 Map.SC2Map Terran 789 540 260 900 Zerg 2 5600 --combat-policy pro-imitation --pro-weights /tmp/w.json --pro-temperature 0.75 --pro-seed 1337",
+        );
+        assert_eq!(comp.pro_policy.policy, CombatPolicy::ProImitation);
+        assert_eq!(
+            comp.pro_policy.weights_path.as_deref(),
+            Some(std::path::Path::new("/tmp/w.json"))
+        );
+        assert!((comp.pro_policy.temperature - 0.75).abs() < 1e-6);
+        assert_eq!(comp.pro_policy.seed, 1337);
+        let mut report = json!({});
+        comp.annotate(&mut report);
+        assert_eq!(report["combat_policy"], "pro-imitation");
+        assert_eq!(report["pro_seed"], 1337);
+
+        let ladder = options(
+            "--GamePort 5002 --StartPort 5100 --race Protoss --caps 540 260 900 --combat-policy pro-hybrid --pro-temperature 0.0 --pro-seed 9",
+        );
+        assert_eq!(ladder.pro_policy.policy, CombatPolicy::ProHybrid);
+        assert_eq!(ladder.pro_policy.seed, 9);
+
+        assert!(
+            parse(
+                "5001 Map.SC2Map Terran 789 540 260 900 Zerg 2 5600 --combat-policy invalid"
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "5001 Map.SC2Map Terran 789 540 260 900 Zerg 2 5600 --pro-temperature -0.5"
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect()
+            )
+            .is_err()
+        );
     }
 }

@@ -1,0 +1,655 @@
+"""Shared schema, feature specification, and reference forward pass for pro-combat-v2.
+
+This module is the single source of truth shared between the Python extraction/training
+pipeline (`pro_combat_extract.py`, `train_pro_combat_v2.py`) and the pure-Rust runtime
+controller (`crates/mothman/src/defense/pro_policy.rs`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+SCHEMA_VERSION = 2
+SCHEMA_NAME = "pro-combat-v2"
+
+RACES = ("T", "P", "Z")
+MATCHUPS = ("TvT", "TvP", "TvZ", "PvT", "PvP", "PvZ", "ZvT", "ZvP", "ZvZ")
+
+ENGAGEMENT_RADIUS = 16.0
+K_ENEMIES = 8
+K_ALLIES = 8
+LN_EPS = 1e-5
+
+# 14 coordinated tactical action families.
+# Index 0 is NoOp so the policy learns authentic pro micro cadence (4-loop step).
+ACTION_FAMILIES = (
+    "NoOp",
+    "AttackPointNear",
+    "AttackPointAdvance",
+    "DirectTarget",
+    "MoveForward",
+    "MoveBackShort",
+    "MoveBackRetreat",
+    "MoveLeft",
+    "MoveRight",
+    "HoldPosition",
+    "Stop",
+    "CastSelf",
+    "CastPoint",
+    "CastUnit",
+)
+ACTION_TO_IDX = {name: i for i, name in enumerate(ACTION_FAMILIES)}
+NUM_ACTIONS = len(ACTION_FAMILIES)
+
+# Previous order token vocabulary: 0 = Unknown, 1..14 = ACTION_FAMILIES index + 1.
+PREV_VOCAB_SIZE = NUM_ACTIONS + 1
+PREV_HISTORY_LEN = 3
+
+# Spatial actions whose target point supervises the move_params head (cos, sin, log1p(stride)).
+SPATIAL_ACTION_INDICES = frozenset(
+    {
+        ACTION_TO_IDX["AttackPointNear"],
+        ACTION_TO_IDX["AttackPointAdvance"],
+        ACTION_TO_IDX["MoveForward"],
+        ACTION_TO_IDX["MoveBackShort"],
+        ACTION_TO_IDX["MoveBackRetreat"],
+        ACTION_TO_IDX["MoveLeft"],
+        ACTION_TO_IDX["MoveRight"],
+        ACTION_TO_IDX["CastPoint"],
+    }
+)
+
+# Companion worker-under-threat micro policy classes.
+WORKER_ACTIONS = (
+    "ContinueMine",
+    "MineralWalkEscape",
+    "PullTarget",
+    "PullAttackPoint",
+    "FleeAway",
+)
+WORKER_ACTION_TO_IDX = {name: i for i, name in enumerate(WORKER_ACTIONS)}
+NUM_WORKER_ACTIONS = len(WORKER_ACTIONS)
+WORKER_FEAT_DIM = 18
+
+# Feature dimensions (fixed contract with Rust).
+# actor_feats[28] is action-independent same_type_local_count:
+# min(count_of_same_unit_id_within_16t_including_self, 20) / 20.0.
+ACTOR_FEAT_DIM = 42
+ENEMY_FEAT_DIM = 16
+ALLY_FEAT_DIM = 9
+
+# Live-only feature column indices zeroed during Stage-1 s2protocol pretraining
+# so populating real HP/shield/energy/cooldown/elevation in Rust causes zero OOD drift.
+ACTOR_LIVE_COLS = (37, 38, 39, 40, 41)
+ENEMY_LIVE_COLS = (13, 14, 15)
+ALLY_LIVE_COLS = (8,)
+
+# Network architecture dimensions.
+UNIT_EMB_DIM = 16
+PREV_EMB_DIM = 8
+ENEMY_HIDDEN_DIM = 48
+ALLY_HIDDEN_DIM = 32
+BACKBONE_DIM = 192
+HEAD_HIDDEN_DIM = 128
+WORKER_HIDDEN_DIM = 48
+
+# Fusion input width:
+# unit_emb(16) + 3*prev_emb(24) + actor_feats(42) + enemy_pool(96) + ally_pool(64) = 242.
+FUSION_IN_DIM = (
+    UNIT_EMB_DIM
+    + PREV_HISTORY_LEN * PREV_EMB_DIM
+    + ACTOR_FEAT_DIM
+    + 2 * ENEMY_HIDDEN_DIM
+    + 2 * ALLY_HIDDEN_DIM
+)
+
+
+@dataclass(frozen=True)
+class UnitSpec:
+    unit_id: int
+    name: str
+    ground_range: float
+    air_range: float
+    speed_faster: float
+    value_k: float
+    is_air: bool
+    is_worker: bool
+    is_caster_or_splash: bool
+    is_structure: bool
+
+
+# Index 0 is UNK (unit_id=0); indices 1..85 are sorted SC2 integer unit type IDs.
+# Speeds are in Faster game speed (1.4x Normal, tiles/sec). Ranges and costs from Base75689 data.pb.
+_RAW_UNIT_SPECS: tuple[UnitSpec, ...] = (
+    UnitSpec(0, "Unknown", 0.0, 0.0, 3.15, 0.10, False, False, False, False),
+    UnitSpec(4, "Colossus", 7.0, 0.0, 3.15, 0.50, False, False, True, False),
+    UnitSpec(9, "Baneling", 0.5, 0.0, 3.50, 0.075, False, False, True, False),
+    UnitSpec(10, "Mothership", 7.0, 7.0, 2.83, 0.60, True, False, True, False),
+    UnitSpec(23, "MissileTurret", 0.0, 7.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(24, "Bunker", 6.0, 6.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(31, "AutoTurret", 6.0, 6.0, 0.0, 0.05, False, False, False, True),
+    UnitSpec(32, "SiegeTankSieged", 13.0, 0.0, 0.0, 0.275, False, False, True, False),
+    UnitSpec(33, "SiegeTank", 7.0, 0.0, 3.15, 0.275, False, False, True, False),
+    UnitSpec(34, "VikingAssault", 6.0, 0.0, 3.15, 0.225, False, False, False, False),
+    UnitSpec(35, "VikingFighter", 0.0, 9.0, 3.85, 0.225, True, False, False, False),
+    UnitSpec(45, "SCV", 0.2, 0.0, 3.94, 0.05, False, True, False, False),
+    UnitSpec(48, "Marine", 5.0, 5.0, 3.15, 0.05, False, False, False, False),
+    UnitSpec(49, "Reaper", 5.0, 0.0, 5.25, 0.10, False, False, False, False),
+    UnitSpec(50, "Ghost", 6.0, 6.0, 3.94, 0.275, False, False, True, False),
+    UnitSpec(51, "Marauder", 6.0, 0.0, 3.15, 0.125, False, False, False, False),
+    UnitSpec(52, "Thor", 7.0, 10.0, 2.63, 0.50, False, False, True, False),
+    UnitSpec(53, "Hellion", 5.0, 0.0, 5.95, 0.10, False, False, True, False),
+    UnitSpec(54, "Medivac", 0.0, 0.0, 3.50, 0.20, True, False, True, False),
+    UnitSpec(55, "Banshee", 6.0, 0.0, 3.85, 0.25, True, False, False, False),
+    UnitSpec(56, "Raven", 0.0, 0.0, 4.13, 0.25, True, False, True, False),
+    UnitSpec(57, "Battlecruiser", 6.0, 6.0, 2.63, 0.70, True, False, True, False),
+    UnitSpec(66, "PhotonCannon", 7.0, 7.0, 0.0, 0.15, False, False, False, True),
+    UnitSpec(73, "Zealot", 0.1, 0.0, 3.15, 0.10, False, False, False, False),
+    UnitSpec(74, "Stalker", 6.0, 6.0, 4.13, 0.175, False, False, False, False),
+    UnitSpec(75, "HighTemplar", 6.0, 0.0, 2.83, 0.20, False, False, True, False),
+    UnitSpec(76, "DarkTemplar", 0.1, 0.0, 3.94, 0.25, False, False, False, False),
+    UnitSpec(77, "Sentry", 5.0, 5.0, 3.50, 0.15, False, False, True, False),
+    UnitSpec(78, "Phoenix", 0.0, 5.0, 5.95, 0.25, True, False, True, False),
+    UnitSpec(79, "Carrier", 8.0, 8.0, 2.63, 0.60, True, False, False, False),
+    UnitSpec(80, "VoidRay", 6.0, 6.0, 3.85, 0.40, True, False, False, False),
+    UnitSpec(81, "WarpPrism", 0.0, 0.0, 4.13, 0.25, True, False, True, False),
+    UnitSpec(82, "Observer", 0.0, 0.0, 2.83, 0.10, True, False, False, False),
+    UnitSpec(83, "Immortal", 6.0, 0.0, 3.15, 0.375, False, False, False, False),
+    UnitSpec(84, "Probe", 0.2, 0.0, 3.94, 0.05, False, True, False, False),
+    UnitSpec(85, "Interceptor", 2.0, 2.0, 10.50, 0.015, True, False, False, False),
+    UnitSpec(98, "SpineCrawler", 7.0, 0.0, 0.0, 0.15, False, False, False, True),
+    UnitSpec(99, "SporeCrawler", 0.0, 7.0, 0.0, 0.125, False, False, False, True),
+    UnitSpec(104, "Drone", 0.2, 0.0, 3.94, 0.05, False, True, False, False),
+    UnitSpec(105, "Zergling", 0.1, 0.0, 4.13, 0.025, False, False, False, False),
+    UnitSpec(106, "Overlord", 0.0, 0.0, 0.90, 0.10, True, False, False, False),
+    UnitSpec(107, "Hydralisk", 5.0, 5.0, 3.15, 0.15, False, False, False, False),
+    UnitSpec(108, "Mutalisk", 3.0, 3.0, 5.60, 0.20, True, False, False, False),
+    UnitSpec(109, "Ultralisk", 1.0, 0.0, 4.13, 0.475, False, False, True, False),
+    UnitSpec(110, "Roach", 4.0, 0.0, 3.15, 0.10, False, False, False, False),
+    UnitSpec(111, "Infestor", 0.0, 0.0, 3.15, 0.25, False, False, True, False),
+    UnitSpec(112, "Corruptor", 0.0, 6.0, 4.73, 0.25, True, False, False, False),
+    UnitSpec(114, "BroodLord", 10.0, 0.0, 2.63, 0.55, True, False, True, False),
+    UnitSpec(115, "BanelingBurrowed", 0.0, 0.0, 0.0, 0.075, False, False, True, False),
+    UnitSpec(116, "DroneBurrowed", 0.0, 0.0, 0.0, 0.05, False, True, False, False),
+    UnitSpec(117, "HydraliskBurrowed", 0.0, 0.0, 0.0, 0.15, False, False, False, False),
+    UnitSpec(118, "RoachBurrowed", 0.0, 0.0, 2.80, 0.10, False, False, False, False),
+    UnitSpec(119, "ZerglingBurrowed", 0.0, 0.0, 0.0, 0.025, False, False, False, False),
+    UnitSpec(125, "QueenBurrowed", 0.0, 0.0, 0.0, 0.15, False, False, True, False),
+    UnitSpec(126, "Queen", 5.0, 8.0, 1.31, 0.15, False, False, True, False),
+    UnitSpec(127, "InfestorBurrowed", 0.0, 0.0, 2.80, 0.25, False, False, True, False),
+    UnitSpec(129, "Overseer", 0.0, 0.0, 2.63, 0.20, True, False, False, False),
+    UnitSpec(131, "UltraliskBurrowed", 0.0, 0.0, 0.0, 0.475, False, False, True, False),
+    UnitSpec(136, "WarpPrismPhasing", 0.0, 0.0, 0.0, 0.25, True, False, True, False),
+    UnitSpec(141, "Archon", 3.0, 3.0, 3.94, 0.40, False, False, True, False),
+    UnitSpec(289, "Broodling", 0.1, 0.0, 4.13, 0.01, False, False, False, False),
+    UnitSpec(311, "Adept", 4.0, 0.0, 3.50, 0.125, False, False, True, False),
+    UnitSpec(484, "Hellbat", 2.0, 0.0, 3.15, 0.10, False, False, True, False),
+    UnitSpec(489, "LocustMP", 3.0, 0.0, 2.63, 0.02, False, False, False, False),
+    UnitSpec(494, "SwarmHostMP", 0.0, 0.0, 4.13, 0.175, False, False, True, False),
+    UnitSpec(495, "Oracle", 4.0, 0.0, 5.60, 0.30, True, False, True, False),
+    UnitSpec(496, "Tempest", 10.0, 14.0, 3.15, 0.425, True, False, False, False),
+    UnitSpec(498, "WidowMine", 0.0, 0.0, 3.94, 0.10, False, False, True, False),
+    UnitSpec(499, "Viper", 0.0, 0.0, 4.13, 0.30, True, False, True, False),
+    UnitSpec(500, "WidowMineBurrowed", 5.0, 5.0, 0.0, 0.10, False, False, True, False),
+    UnitSpec(502, "LurkerMP", 0.0, 0.0, 4.13, 0.30, False, False, True, False),
+    UnitSpec(503, "LurkerMPBurrowed", 8.0, 0.0, 0.0, 0.30, False, False, True, False),
+    UnitSpec(688, "Ravager", 6.0, 0.0, 3.85, 0.20, False, False, True, False),
+    UnitSpec(689, "Liberator", 0.0, 5.0, 4.73, 0.275, True, False, True, False),
+    UnitSpec(690, "RavagerBurrowed", 0.0, 0.0, 0.0, 0.20, False, False, True, False),
+    UnitSpec(691, "ThorAP", 7.0, 11.0, 2.63, 0.50, False, False, False, False),
+    UnitSpec(692, "Cyclone", 6.0, 6.0, 3.94, 0.175, False, False, True, False),
+    UnitSpec(693, "LocustMPFlying", 0.0, 0.0, 3.68, 0.02, True, False, False, False),
+    UnitSpec(694, "Disruptor", 0.0, 0.0, 3.15, 0.30, False, False, True, False),
+    UnitSpec(733, "DisruptorPhased", 0.0, 0.0, 5.95, 0.05, False, False, True, False),
+    UnitSpec(734, "LiberatorAG", 10.0, 0.0, 0.0, 0.275, True, False, True, False),
+    UnitSpec(801, "AdeptPhaseShift", 0.0, 0.0, 5.60, 0.01, False, False, True, False),
+    UnitSpec(893, "OverlordTransport", 0.0, 0.0, 1.27, 0.15, True, False, False, False),
+    UnitSpec(1910, "ShieldBattery", 0.0, 0.0, 0.0, 0.10, False, False, True, True),
+    UnitSpec(1911, "ObserverSiegeMode", 0.0, 0.0, 0.0, 0.10, True, False, False, False),
+    UnitSpec(1912, "OverseerSiegeMode", 0.0, 0.0, 0.0, 0.20, True, False, False, False),
+)
+
+UNIT_SPECS: tuple[UnitSpec, ...] = _RAW_UNIT_SPECS
+UNIT_IDS: tuple[int, ...] = tuple(u.unit_id for u in UNIT_SPECS)
+UNIT_VOCAB_SIZE = len(UNIT_IDS)
+UNIT_ID_TO_IDX: dict[int, int] = {uid: i for i, uid in enumerate(UNIT_IDS)}
+UNIT_SPEC_BY_ID: dict[int, UnitSpec] = {u.unit_id: u for u in UNIT_SPECS}
+
+# Normalized lowercase name -> unit_id for tracker string lookup.
+NAME_TO_UNIT_ID: dict[str, int] = {
+    u.name.lower(): u.unit_id for u in UNIT_SPECS if u.unit_id != 0
+}
+NAME_TO_UNIT_ID.update(
+    {
+        "helliontank": 484,
+        "swarmhost": 494,
+        "lurker": 502,
+        "lurkerburrowed": 503,
+        "ghostalternate": 50,
+    }
+)
+
+WORKER_UNIT_IDS = frozenset({45, 84, 104})
+NON_COMBAT_ACTOR_IDS = frozenset({45, 84, 104, 106, 893, 82, 1911, 129, 1912, 116})
+
+# Race-specific upgrade flag triplets (matching ACTOR_FEAT_DIM[34..37]).
+RACE_UPGRADE_IDS: dict[str, tuple[int, int, int]] = {
+    "T": (15, 16, 17),  # Stimpack, ShieldWall, PunisherGrenades
+    "P": (87, 86, 52),  # BlinkTech, Charge, PsiStormTech
+    "Z": (66, 2, 75),  # zerglingmovementspeed, GlialReconstitution, CentrificalHooks
+}
+UPGRADE_NAME_TO_ID: dict[str, int] = {
+    "Stimpack": 15,
+    "ShieldWall": 16,
+    "PunisherGrenades": 17,
+    "BlinkTech": 87,
+    "Charge": 86,
+    "PsiStormTech": 52,
+    "zerglingmovementspeed": 66,
+    "GlialReconstitution": 2,
+    "CentrificalHooks": 75,
+    "Burrow": 64,
+    "ExtendedThermalLance": 50,
+    "AdeptPiercingAttack": 130,
+    "EvolveGroovedSpines": 134,
+    "EvolveMuscularAugments": 135,
+}
+
+
+@dataclass(frozen=True)
+class AbilitySpec:
+    index: int
+    name: str
+    target_kind: str  # "self", "point", "unit_enemy", "unit_ally"
+    base75689_api_id: int
+    actor_unit_ids: tuple[int, ...]
+    cast_range: float
+    energy_cost: int
+    upgrade_id: int
+    timeline_names: tuple[str, ...]
+    patch_50x_note: str = ""
+
+
+# 28 combat abilities covering all 3 races, verified against Base75689 data.pb and spell_timeline.py.
+ABILITIES: tuple[AbilitySpec, ...] = (
+    AbilitySpec(0, "Stimpack", "self", 3675, (48, 51), 0.0, 0, 15, ("Stimpack",)),
+    AbilitySpec(1, "SiegeMode", "self", 388, (33,), 0.0, 0, 0, ("Siege Mode",)),
+    AbilitySpec(2, "Unsiege", "self", 390, (32,), 0.0, 0, 0, ("Unsiege",)),
+    AbilitySpec(
+        3,
+        "BurrowDown",
+        "self",
+        3661,
+        (498, 502, 110, 9, 111, 105, 107, 688),
+        0.0,
+        0,
+        0,
+        ("Burrow",),
+    ),
+    AbilitySpec(
+        4,
+        "BurrowUp",
+        "self",
+        3662,
+        (500, 503, 118, 115, 127, 119, 117, 690),
+        0.0,
+        0,
+        0,
+        ("Unburrow",),
+    ),
+    AbilitySpec(5, "LiberatorAG", "point", 2558, (689,), 5.0, 0, 0, ("Defender Mode",)),
+    AbilitySpec(6, "LiberatorAA", "self", 2560, (734,), 0.0, 0, 0, ("Fighter Mode",)),
+    AbilitySpec(
+        7, "MedivacBoost", "self", 2116, (54,), 0.0, 0, 0, ("Ignite Afterburners",)
+    ),
+    AbilitySpec(8, "EMP", "point", 1628, (50,), 10.0, 75, 0, ("EMP Round",)),
+    AbilitySpec(
+        9, "Snipe", "unit_enemy", 2714, (50,), 10.0, 50, 0, ("Steady Targeting",)
+    ),
+    AbilitySpec(10, "CloakOn", "self", 3676, (50, 55), 0.0, 25, 0, ("Cloak",)),
+    AbilitySpec(11, "KD8Charge", "point", 2588, (49,), 5.0, 0, 0, ("KD8 Charge",)),
+    AbilitySpec(12, "LockOn", "unit_enemy", 2350, (692,), 7.0, 0, 0, ("Lock On",)),
+    AbilitySpec(
+        13, "Blink", "point", 3687, (74, 76), 8.0, 0, 87, ("Blink", "Shadow Stride")
+    ),
+    AbilitySpec(
+        14, "AdeptShade", "point", 2544, (311,), 12.0, 0, 0, ("Psionic Transfer",)
+    ),
+    AbilitySpec(15, "ForceField", "point", 1526, (77,), 9.0, 50, 0, ("Force Field",)),
+    AbilitySpec(
+        16, "GuardianShield", "self", 76, (77,), 0.0, 75, 0, ("Guardian Shield",)
+    ),
+    AbilitySpec(17, "PsiStorm", "point", 1036, (75,), 9.0, 75, 52, ("Psionic Storm",)),
+    AbilitySpec(18, "Feedback", "unit_enemy", 140, (75,), 10.0, 50, 0, ("Feedback",)),
+    AbilitySpec(
+        19,
+        "PurificationNova",
+        "point",
+        2346,
+        (694,),
+        11.0,
+        0,
+        0,
+        ("Purification Nova",),
+    ),
+    AbilitySpec(
+        20, "GravitonBeam", "unit_enemy", 173, (78,), 4.0, 50, 0, ("Graviton Beam",)
+    ),
+    AbilitySpec(
+        21, "PulsarBeamOn", "self", 2375, (495,), 0.0, 25, 0, ("Pulsar Beam On",)
+    ),
+    AbilitySpec(
+        22, "CorrosiveBile", "point", 2338, (688,), 9.0, 0, 0, ("Corrosive Bile",)
+    ),
+    AbilitySpec(23, "Transfuse", "unit_ally", 1664, (126,), 7.0, 50, 0, ("Transfuse",)),
+    AbilitySpec(
+        24, "FungalGrowth", "point", 74, (111, 127), 10.0, 75, 0, ("Fungal Growth",)
+    ),
+    AbilitySpec(25, "Abduct", "unit_enemy", 2067, (499,), 9.0, 75, 0, ("Abduct",)),
+    AbilitySpec(
+        26, "BlindingCloud", "point", 2063, (499,), 10.0, 100, 0, ("Blinding Cloud",)
+    ),
+    AbilitySpec(
+        27, "ParasiticBomb", "unit_enemy", 2542, (499,), 8.0, 125, 0, ("Parasitic Bomb",)
+    ),
+)
+NUM_ABILITIES = len(ABILITIES)
+ABILITY_BY_NAME: dict[str, AbilitySpec] = {a.name: a for a in ABILITIES}
+TIMELINE_TO_ABILITY: dict[str, AbilitySpec] = {
+    tname: a for a in ABILITIES for tname in a.timeline_names
+}
+
+
+def unit_idx(unit_id: int) -> int:
+    return UNIT_ID_TO_IDX.get(unit_id, 0)
+
+
+def unit_spec(unit_id: int) -> UnitSpec:
+    return UNIT_SPEC_BY_ID.get(unit_id, UNIT_SPECS[0])
+
+
+def effective_reach(actor_id: int, target_id: int) -> float:
+    """Weapon reach of actor_id against target_id (Colossus is hit by both ground and air)."""
+    a = unit_spec(actor_id)
+    t = unit_spec(target_id)
+    if target_id == 4:
+        return max(a.ground_range, a.air_range)
+    return a.air_range if t.is_air else a.ground_range
+
+
+def local_frame(ax: float, ay: float, nx: float, ny: float) -> tuple[float, float]:
+    """Unit forward axis (ux, uy) from actor toward nearest enemy; left axis is (-uy, ux)."""
+    dx, dy = nx - ax, ny - ay
+    d = math.hypot(dx, dy)
+    if d > 1e-5:
+        return dx / d, dy / d
+    return 1.0, 0.0
+
+
+def project_local(
+    px: float, py: float, ax: float, ay: float, ux: float, uy: float
+) -> tuple[float, float]:
+    dx, dy = px - ax, py - ay
+    return dx * ux + dy * uy, -dx * uy + dy * ux
+
+
+def decode_move_world(
+    cos_raw: float,
+    sin_raw: float,
+    log_stride_raw: float,
+    ux: float,
+    uy: float,
+) -> tuple[float, float, float]:
+    """Convert raw move_params logits into world-space (dx, dy, stride)."""
+    norm = math.hypot(cos_raw, sin_raw)
+    if norm > 1e-6:
+        ca, sa = cos_raw / norm, sin_raw / norm
+    else:
+        ca, sa = 1.0, 0.0
+    stride = min(20.0, max(1.0, math.expm1(max(0.0, min(4.0, log_stride_raw)))))
+    wdx = (ca * ux - sa * uy) * stride
+    wdy = (ca * uy + sa * ux) * stride
+    return wdx, wdy, stride
+
+
+def classify_move_action(along: float, across: float, dist: float) -> int:
+    """Map a move click vector in local enemy-axis coordinates to one of the 5 Move families."""
+    if dist <= 1e-5:
+        return ACTION_TO_IDX["MoveBackShort"]
+    cos = along / dist
+    if cos >= 0.5:
+        return ACTION_TO_IDX["MoveForward"]
+    if cos <= -0.5:
+        return (
+            ACTION_TO_IDX["MoveBackShort"]
+            if dist < 5.0
+            else ACTION_TO_IDX["MoveBackRetreat"]
+        )
+    return ACTION_TO_IDX["MoveLeft"] if across >= 0.0 else ACTION_TO_IDX["MoveRight"]
+
+
+def schema_metadata() -> dict[str, Any]:
+    """Static metadata block embedded inside exported `pro_combat_v2.json` files."""
+    return {
+        "schema": SCHEMA_VERSION,
+        "name": SCHEMA_NAME,
+        "races": list(RACES),
+        "matchups": list(MATCHUPS),
+        "engagement_radius": ENGAGEMENT_RADIUS,
+        "k_enemies": K_ENEMIES,
+        "k_allies": K_ALLIES,
+        "ln_eps": LN_EPS,
+        "actions": list(ACTION_FAMILIES),
+        "prev_vocab_size": PREV_VOCAB_SIZE,
+        "prev_history_len": PREV_HISTORY_LEN,
+        "actor_feat_dim": ACTOR_FEAT_DIM,
+        "enemy_feat_dim": ENEMY_FEAT_DIM,
+        "ally_feat_dim": ALLY_FEAT_DIM,
+        "actor_live_cols": list(ACTOR_LIVE_COLS),
+        "enemy_live_cols": list(ENEMY_LIVE_COLS),
+        "ally_live_cols": list(ALLY_LIVE_COLS),
+        "unit_ids": list(UNIT_IDS),
+        "unit_props": [
+            [
+                u.ground_range,
+                u.air_range,
+                u.speed_faster,
+                u.value_k,
+                int(u.is_air),
+                int(u.is_worker),
+                int(u.is_caster_or_splash),
+                int(u.is_structure),
+            ]
+            for u in UNIT_SPECS
+        ],
+        "race_upgrade_ids": {r: list(ids) for r, ids in RACE_UPGRADE_IDS.items()},
+        "abilities": [
+            {
+                "index": a.index,
+                "name": a.name,
+                "target_kind": a.target_kind,
+                "base75689_api_id": a.base75689_api_id,
+                "actor_unit_ids": list(a.actor_unit_ids),
+                "cast_range": a.cast_range,
+                "energy_cost": a.energy_cost,
+                "upgrade_id": a.upgrade_id,
+            }
+            for a in ABILITIES
+        ],
+        "worker_actions": list(WORKER_ACTIONS),
+        "worker_feat_dim": WORKER_FEAT_DIM,
+        "dims": {
+            "unit_emb": UNIT_EMB_DIM,
+            "prev_emb": PREV_EMB_DIM,
+            "enemy_hidden": ENEMY_HIDDEN_DIM,
+            "ally_hidden": ALLY_HIDDEN_DIM,
+            "fusion_in": FUSION_IN_DIM,
+            "backbone": BACKBONE_DIM,
+            "head_hidden": HEAD_HIDDEN_DIM,
+            "worker_hidden": WORKER_HIDDEN_DIM,
+        },
+    }
+
+
+def _linear(x: np.ndarray, layer: dict[str, Any]) -> np.ndarray:
+    w = np.asarray(layer["w"], dtype=np.float32)
+    b = np.asarray(layer["b"], dtype=np.float32)
+    return x @ w.T + b
+
+
+def _layernorm(x: np.ndarray, layer: dict[str, Any], eps: float = LN_EPS) -> np.ndarray:
+    g = np.asarray(layer["w"], dtype=np.float32)
+    b = np.asarray(layer["b"], dtype=np.float32)
+    mean = x.mean(axis=-1, keepdims=True)
+    var = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
+    return (x - mean) / np.sqrt(var + eps) * g + b
+
+
+def _relu(x: np.ndarray) -> np.ndarray:
+    return np.maximum(x, 0.0)
+
+
+def reference_forward(
+    bundle: dict[str, Any],
+    race_idx: int,
+    actor_kind_idx: int,
+    prev_orders: list[int] | tuple[int, ...],
+    actor_feats: list[float] | np.ndarray,
+    enemy_kind_idx: list[int] | np.ndarray,
+    enemy_mask: list[float] | np.ndarray,
+    enemy_feats: list[list[float]] | np.ndarray,
+    ally_kind_idx: list[int] | np.ndarray,
+    ally_mask: list[float] | np.ndarray,
+    ally_feats: list[list[float]] | np.ndarray,
+    *,
+    apply_calibration: bool = False,
+) -> dict[str, list[float]]:
+    """Pure-NumPy single-example reference forward pass matching Rust bit-for-bit (<1e-5)."""
+    weights = bundle["weights"]
+    unit_emb = np.asarray(weights["unit_emb"], dtype=np.float32)
+    prev_emb = np.asarray(weights["prev_emb"], dtype=np.float32)
+
+    a_vec = np.asarray(actor_feats, dtype=np.float32)
+    e_idx = np.asarray(enemy_kind_idx, dtype=np.int64)
+    e_msk = np.asarray(enemy_mask, dtype=np.float32)
+    e_ft = np.asarray(enemy_feats, dtype=np.float32)
+    f_idx = np.asarray(ally_kind_idx, dtype=np.int64)
+    f_msk = np.asarray(ally_mask, dtype=np.float32)
+    f_ft = np.asarray(ally_feats, dtype=np.float32)
+
+    # Enemy encoder: (K_ENEMIES, 16 + 16) -> 48 -> 48
+    e_in = np.concatenate([unit_emb[e_idx], e_ft], axis=-1)
+    e1 = _relu(_linear(e_in, weights["enemy_fc1"]))
+    e2 = _relu(_linear(e1, weights["enemy_fc2"])) * e_msk[:, None]
+    e_count = float(e_msk.sum())
+    if e_count > 0.0:
+        e_mean = e2.sum(axis=0) / e_count
+        e_masked_max = np.where(e_msk[:, None] > 0.5, e2, -1e9)
+        e_max = e_masked_max.max(axis=0)
+    else:
+        e_mean = np.zeros(ENEMY_HIDDEN_DIM, dtype=np.float32)
+        e_max = np.zeros(ENEMY_HIDDEN_DIM, dtype=np.float32)
+
+    # Ally encoder: (K_ALLIES, 16 + 9) -> 32
+    f_in = np.concatenate([unit_emb[f_idx], f_ft], axis=-1)
+    a1 = _relu(_linear(f_in, weights["ally_fc1"])) * f_msk[:, None]
+    a_count = float(f_msk.sum())
+    if a_count > 0.0:
+        a_mean = a1.sum(axis=0) / a_count
+        a_masked_max = np.where(f_msk[:, None] > 0.5, a1, -1e9)
+        a_max = a_masked_max.max(axis=0)
+    else:
+        a_mean = np.zeros(ALLY_HIDDEN_DIM, dtype=np.float32)
+        a_max = np.zeros(ALLY_HIDDEN_DIM, dtype=np.float32)
+
+    # Fusion backbone
+    p_vecs = [prev_emb[int(p)] for p in prev_orders]
+    fused = np.concatenate(
+        [unit_emb[int(actor_kind_idx)], *p_vecs, a_vec, e_max, e_mean, a_max, a_mean],
+        axis=0,
+    )
+    h0 = _relu(_layernorm(_linear(fused, weights["fc0"]), weights["ln0"]))
+    h1 = _relu(_layernorm(_linear(h0, weights["fc1"]) + h0, weights["ln1"]))
+    h2 = _relu(_linear(h1, weights["fc2"]))
+
+    # 4 heads
+    act_logits = _linear(h2, weights["action_heads"][race_idx]).astype(np.float32)
+    if apply_calibration and "calibration" in bundle:
+        cal = bundle["calibration"][RACES[race_idx]]
+        act_logits = act_logits.copy()
+        act_logits[0] += float(cal.get("noop_bias", 0.0))
+        cast_bias = float(cal.get("cast_bias", 0.0))
+        if cast_bias != 0.0:
+            act_logits[11] += cast_bias
+            act_logits[12] += cast_bias
+            act_logits[13] += cast_bias
+        temp = max(float(cal.get("temperature", 1.0)), 1e-4)
+        act_logits = act_logits / temp
+
+    move_params = _linear(h2, weights["move_heads"][race_idx]).astype(np.float32)
+
+    # Target rank cross-attention over K_ENEMIES
+    q = _linear(h2, weights["target_q"])
+    k = _linear(e2, weights["target_k"])
+    tb = _linear(e2, weights["target_b"]).squeeze(-1)
+    scale = 1.0 / math.sqrt(ENEMY_HIDDEN_DIM)
+    tgt_logits = (k @ q) * scale + tb
+    tgt_logits = np.where(e_msk > 0.5, tgt_logits, -1e9).astype(np.float32)
+
+    abil_logits = _linear(h2, weights["ability_head"]).astype(np.float32)
+    return {
+        "action_logits": act_logits.tolist(),
+        "move_params": move_params.tolist(),
+        "target_logits": tgt_logits.tolist(),
+        "ability_logits": abil_logits.tolist(),
+    }
+
+
+def reference_worker_forward(
+    bundle: dict[str, Any],
+    enemy_kind_idx: int,
+    worker_feats: list[float] | np.ndarray,
+) -> list[float]:
+    """Pure-NumPy forward pass for the optional companion worker-defense MLP."""
+    wmod = bundle["worker_policy"]
+    unit_emb = np.asarray(bundle["weights"]["unit_emb"], dtype=np.float32)
+    x = np.concatenate(
+        [unit_emb[int(enemy_kind_idx)], np.asarray(worker_feats, dtype=np.float32)],
+        axis=0,
+    )
+    h1 = _relu(_linear(x, wmod["fc1"]))
+    h2 = _relu(_linear(h1, wmod["fc2"]))
+    return _linear(h2, wmod["out"]).astype(np.float32).tolist()
+
+
+def validate_bundle(bundle: dict[str, Any]) -> None:
+    """Validate structure and tensor shapes of an exported `pro_combat_v2.json` bundle."""
+    if bundle.get("schema") != SCHEMA_VERSION or bundle.get("name") != SCHEMA_NAME:
+        raise ValueError("unexpected pro-combat-v2 schema header")
+    if tuple(bundle.get("actions", ())) != ACTION_FAMILIES:
+        raise ValueError("action family mismatch")
+    if tuple(bundle.get("unit_ids", ())) != UNIT_IDS:
+        raise ValueError("unit_ids vocabulary mismatch")
+    w = bundle["weights"]
+    expected = {
+        "unit_emb": (UNIT_VOCAB_SIZE, UNIT_EMB_DIM),
+        "prev_emb": (PREV_VOCAB_SIZE, PREV_EMB_DIM),
+    }
+    for key, shape in expected.items():
+        arr = np.asarray(w[key])
+        if arr.shape != shape:
+            raise ValueError(f"{key} shape {arr.shape} != {shape}")
+    if len(w["action_heads"]) != 3 or len(w["move_heads"]) != 3:
+        raise ValueError("expected 3 race heads")
+
+
+def load_bundle(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_bytes())
+    validate_bundle(data)
+    return data

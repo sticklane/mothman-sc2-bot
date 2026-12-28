@@ -143,6 +143,8 @@ pub(super) struct ObservationRaw {
 pub(super) struct MapState {
     #[prost(message, optional, tag = "1")]
     pub visibility: Option<Image>,
+    #[prost(message, optional, tag = "2")]
+    pub creep: Option<Image>,
 }
 
 #[derive(Message)]
@@ -185,6 +187,8 @@ pub(super) struct Unit {
     pub owner: i32,
     #[prost(message, optional, tag = "6")]
     pub pos: Option<Point>,
+    #[prost(float, tag = "7")]
+    pub facing: f32,
     #[prost(float, tag = "8")]
     pub radius: f32,
     #[prost(float, tag = "9")]
@@ -207,12 +211,18 @@ pub(super) struct Unit {
     pub vespene_contents: i32,
     #[prost(bool, tag = "20")]
     pub flying: bool,
+    #[prost(bool, tag = "21")]
+    pub is_burrowed: bool,
     #[prost(message, repeated, tag = "22")]
     pub orders: Vec<Order>,
     #[prost(uint64, tag = "23")]
     pub add_on_tag: u64,
     #[prost(message, repeated, tag = "24")]
     pub passengers: Vec<Passenger>,
+    #[prost(int32, tag = "25")]
+    pub cargo_space_taken: i32,
+    #[prost(int32, tag = "26")]
+    pub cargo_space_max: i32,
     #[prost(uint32, repeated, packed = "false", tag = "27")]
     pub buffs: Vec<u32>,
     #[prost(int32, optional, tag = "43")]
@@ -223,12 +233,24 @@ pub(super) struct Unit {
     pub ideal_harvesters: i32,
     #[prost(float, tag = "30")]
     pub cooldown: f32,
+    #[prost(uint64, tag = "34")]
+    pub engaged_target_tag: u64,
     #[prost(bool, tag = "35")]
     pub powered: bool,
     #[prost(float, tag = "36")]
     pub shield_max: f32,
+    #[prost(float, tag = "37")]
+    pub energy_max: f32,
     #[prost(bool, tag = "38")]
     pub hallucination: bool,
+    #[prost(bool, tag = "39")]
+    pub is_active: bool,
+    #[prost(int32, tag = "40")]
+    pub attack_upgrade_level: i32,
+    #[prost(int32, tag = "41")]
+    pub armor_upgrade_level: i32,
+    #[prost(int32, tag = "42")]
+    pub shield_upgrade_level: i32,
 }
 
 #[derive(Message)]
@@ -237,11 +259,17 @@ pub(super) struct Point {
     pub x: f32,
     #[prost(float, tag = "2")]
     pub y: f32,
+    #[prost(float, tag = "3")]
+    pub z: f32,
 }
 
 impl Point {
     pub(super) fn xy(self) -> (f32, f32) {
         (self.x, self.y)
+    }
+
+    pub(super) fn xyz(self) -> (f32, f32, f32) {
+        (self.x, self.y, self.z)
     }
 }
 

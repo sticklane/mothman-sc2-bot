@@ -74,6 +74,33 @@ const SUPPORT: u32 = 7;
 
 // An army group owns its members exclusively. Release only the units
 // temporarily assigned a route task, including a guard already on Hold.
+fn attach_front_clusters(
+    groups: &mut Vec<mothman::runtime::Group>,
+    directives: &mut Vec<(u32, mothman::defense::Directive)>,
+    front_clusters: Vec<mothman::defense::pro_policy::FrontCluster>,
+    active_front_tags: &std::collections::BTreeSet<u64>,
+    front_directive: mothman::defense::Directive,
+) {
+    if front_clusters.is_empty() {
+        return;
+    }
+    // Strip active-front tags from legacy groups ONCE before pushing front groups,
+    // so multi-front clusters (id=100, 101, 102, ...) never erase earlier fronts.
+    for g in groups.iter_mut() {
+        g.tags.retain(|t| !active_front_tags.contains(t));
+    }
+    groups.retain(|g| !g.tags.is_empty());
+    for (idx, cluster) in front_clusters.into_iter().enumerate() {
+        let id = mothman::defense::pro_policy::FRONT_GROUP_BASE + idx as u32;
+        groups.push(mothman::runtime::Group {
+            id,
+            value: 2,
+            tags: cluster.tags,
+        });
+        directives.push((id, front_directive));
+    }
+}
+
 fn release_route_claims(
     groups: &mut [mothman::runtime::Group],
     external: &[Candidate],
@@ -349,6 +376,7 @@ pub fn play(
         cohesion,
         study_start,
         mut directive,
+        ref pro_policy,
     } = launch;
     if let Some(book) = maxout_book {
         if !maxout || !matches!(mode, launch::Mode::Host { .. }) {
@@ -385,6 +413,9 @@ pub fn play(
         return Err("continued play requires a seeded computer drill".into());
     }
     let mut runtime = Runtime::new(caps)?;
+    if pro_policy.policy.is_active() {
+        runtime.configure_pro_policy(pro_policy.clone())?;
+    }
     let mut game = mode.connect(port, requested)?;
     if maxout && matches!(mode, launch::Mode::Join { .. }) {
         // The two clients share one isolated container. A last lockstep advance
@@ -768,6 +799,31 @@ pub fn play(
         }
         frame.counter_air(&world, &data, stats.lair_order, &structures, &contacts);
         let mut army = mothman::perception::field_army(&world, &data);
+        let (front_clusters, active_front_tags, all_combat_tags) = if pro_policy.policy.is_active()
+        {
+            let combat = mothman::perception::combat_units(&world, &data);
+            let clusters =
+                mothman::defense::pro_policy::active_front_clusters(&world, &data, &combat);
+            let active_tags: std::collections::BTreeSet<u64> = clusters
+                .iter()
+                .flat_map(|c| c.tags.iter().copied())
+                .collect();
+            if !active_tags.is_empty() {
+                let tag_vec: Vec<u64> = active_tags.iter().copied().collect();
+                let casters = mothman::defense::pro_policy::caster_query_tags(&world, &tag_vec);
+                if !casters.is_empty() {
+                    let ready = game.available_abilities(&casters, false)?;
+                    for (tag, ids) in ready {
+                        if let Some(u) = world.allies.get_mut(&tag) {
+                            u.ready = Some(ids);
+                        }
+                    }
+                }
+            }
+            (clusters, active_tags, combat)
+        } else {
+            (Vec::new(), std::collections::BTreeSet::new(), Vec::new())
+        };
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
@@ -1065,8 +1121,14 @@ pub fn play(
         if active {
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
-            let defense =
-                support.plan_with_exit(&world, &data, &guards, &pressure, Some(&map), lifting);
+            let defense = if pro_policy.policy
+                == mothman::defense::pro_policy::CombatPolicy::ProImitation
+                && runtime.has_pro_worker_policy()
+            {
+                runtime.plan_pro_workers(&world, &data, &map)
+            } else {
+                support.plan_with_exit(&world, &data, &guards, &pressure, Some(&map), lifting)
+            };
             let recall = (race == WorkerRace::Protoss && runtime.recall_ready(world.tick))
                 .then(|| recall_miners(&world, &data, || mining.vacancies(&world, race)))
                 .flatten();
@@ -1074,6 +1136,12 @@ pub fn play(
                 MineralSupport::available_orders(defense.into_iter().chain(recall), |tag| {
                     slots.iter().any(|slot| slot.producer.0 == tag)
                 });
+            let support_value =
+                if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProHybrid {
+                    3
+                } else {
+                    1
+                };
             for proposal in orders {
                 external.push(Candidate {
                     source: SUPPORT,
@@ -1086,7 +1154,7 @@ pub fn play(
                         .map_or(Target::Unit(proposal.order.target), |(x, y)| {
                             Target::Point { x, y }
                         }),
-                    value: 1,
+                    value: support_value,
                     events: std::num::NonZeroU32::MIN,
                 });
             }
@@ -1134,8 +1202,21 @@ pub fn play(
             {
                 scanner::propose(&world, previous.as_deref(), &data, &mut external);
             }
+            let start_ext = external.len();
             let excluded = siege.propose(&world, &data, &mut external);
-            army.retain(|tag| excluded.binary_search(tag).is_err());
+            if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProImitation
+                && !active_front_tags.is_empty()
+            {
+                for order in &mut external[start_ext..] {
+                    if matches!(order.source, siege_mode::SOURCE | siege_mode::FIRE) {
+                        order.tags.retain(|t| !active_front_tags.contains(t));
+                    }
+                }
+                external.retain(|c| !c.tags.is_empty());
+            }
+            army.retain(|tag| {
+                excluded.binary_search(tag).is_err() || active_front_tags.contains(tag)
+            });
         }
         operations.protect_growth = !twelve_pool
             && !guard_expansion
@@ -1151,21 +1232,49 @@ pub fn play(
                 &data,
                 occupancy.assigned > 0 || occupancy.hidden > 0,
             );
-        let mut groups = operations.plan(&world, &data, &map, &army, &mut external);
-        if !queens.is_empty() {
+        if pro_policy.policy.is_active() {
+            army.retain(|tag| {
+                world
+                    .allies
+                    .get(tag)
+                    .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
+            });
+        }
+        let mut groups = if active_front_tags.is_empty() {
+            operations.plan(&world, &data, &map, &army, &mut external)
+        } else {
+            operations.plan_excluding_fronts(
+                &world,
+                &data,
+                &map,
+                &army,
+                &active_front_tags,
+                &mut external,
+            )
+        };
+        let free_queens: Vec<u64> = if active_front_tags.is_empty() {
+            queens.to_vec()
+        } else {
+            queens
+                .iter()
+                .copied()
+                .filter(|t| !active_front_tags.contains(t))
+                .collect()
+        };
+        if !free_queens.is_empty() {
             operations::guard_air(
                 &world,
                 &data,
                 &map,
                 operations::QUEENS,
-                queens,
+                &free_queens,
                 &mut external,
             );
-            inject::propose(&world, queens, &mut external);
+            inject::propose(&world, &free_queens, &mut external);
             groups.push(mothman::runtime::Group {
                 id: operations::QUEENS,
                 value: 1,
-                tags: queens.to_vec(),
+                tags: free_queens,
             });
         }
         if race == WorkerRace::Zerg {
@@ -1250,6 +1359,7 @@ pub fn play(
             );
         }
         if active && race == WorkerRace::Protoss {
+            let start_shades = external.len();
             shades.propose(
                 &world,
                 &data,
@@ -1257,9 +1367,110 @@ pub fn play(
                 |tags| game.available_abilities(tags, false),
                 &mut external,
             )?;
+            if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProImitation {
+                for order in &mut external[start_shades..] {
+                    if order.source == shade::SOURCE {
+                        order.tags.retain(|t| {
+                            !active_front_tags.contains(t)
+                                && !world.allies.get(t).is_some_and(|u| u.kind == 801)
+                        });
+                    }
+                }
+                external.retain(|c| !c.tags.is_empty());
+            }
             shades.keep_retreats(&mut groups, &mut external);
         }
         release_route_claims(&mut groups, &external, routes.guard_tag());
+        if pro_policy.policy.is_active() {
+            let front_directive = match pro_policy.policy {
+                mothman::defense::pro_policy::CombatPolicy::ProHybrid => Directive::ProHybrid,
+                _ => Directive::ProImitation,
+            };
+            // Route idle mobile 0-weapon casters / Banelings outside active fronts toward
+            // their nearest front or visible enemy. Never issue MOVE to immobile/burrowed/sieged units.
+            let mut owned_tags: std::collections::BTreeSet<u64> = active_front_tags.clone();
+            for g in &groups {
+                owned_tags.extend(g.tags.iter().copied());
+            }
+            let stranded: Vec<u64> = all_combat_tags
+                .iter()
+                .copied()
+                .filter(|t| {
+                    !owned_tags.contains(t)
+                        && world.allies.get(t).is_some_and(|u| {
+                            u.orders.is_empty()
+                                && !u.lifted()
+                                && !mothman::defense::pro_policy::is_immobile_unit(u, &data)
+                        })
+                })
+                .collect();
+            if !stranded.is_empty() {
+                type GoalBucket = ((f32, f32), Vec<u64>);
+                let mut by_goal: std::collections::BTreeMap<(i32, i32), GoalBucket> =
+                    std::collections::BTreeMap::new();
+                let fallback_enemy = world
+                    .enemies
+                    .values()
+                    .filter(|e| {
+                        e.health > 0.0
+                            && !e.hallucination
+                            && mothman::perception::enemy_visible(&world, e)
+                    })
+                    .min_by_key(|e| e.tag)
+                    .map(|e| (e.x, e.y));
+                for tag in stranded {
+                    let Some(u) = world.allies.get(&tag) else {
+                        continue;
+                    };
+                    let goal = front_clusters
+                        .iter()
+                        .map(|c| c.center)
+                        .min_by(|a, b| {
+                            let da = (a.0 - u.x).hypot(a.1 - u.y);
+                            let db = (b.0 - u.x).hypot(b.1 - u.y);
+                            da.total_cmp(&db)
+                        })
+                        .or(fallback_enemy);
+                    if let Some((gx, gy)) = goal {
+                        let key = (gx.round() as i32, gy.round() as i32);
+                        by_goal
+                            .entry(key)
+                            .or_insert(((gx, gy), Vec::new()))
+                            .1
+                            .push(tag);
+                    }
+                }
+                for (_, ((gx, gy), tags)) in by_goal {
+                    external.push(Candidate {
+                        source: mothman::defense::pro_policy::FRONT_GROUP_BASE + 900,
+                        intent: mothman::arbitration::Intent::Routine,
+                        ability: 16,
+                        target: Target::Point { x: gx, y: gy },
+                        tags,
+                        value: 1,
+                        events: std::num::NonZeroU32::MIN,
+                    });
+                }
+            }
+            // Guard: never let any external MOVE order touch an immobile/burrowed/sieged unit.
+            for order in &mut external {
+                if matches!(order.ability, 16 | 3794) {
+                    order.tags.retain(|t| {
+                        world.allies.get(t).is_some_and(|u| {
+                            !mothman::defense::pro_policy::is_immobile_unit(u, &data)
+                        })
+                    });
+                }
+            }
+            external.retain(|c| !c.tags.is_empty());
+            attach_front_clusters(
+                &mut groups,
+                &mut directives,
+                front_clusters,
+                &active_front_tags,
+                front_directive,
+            );
+        }
         let input = FrameInput {
             world: &world,
             data: &data,
@@ -1414,15 +1625,16 @@ pub fn play(
                 } else if origin.is_none() {
                     stats.camera_moves += 1
                 } else if origin.is_some_and(|o| {
-                    matches!(
-                        o.source,
-                        operations::ARMY
-                            | operations::GUARDS
-                            | operations::divert::RAIDERS
-                            | operations::ESCORT
-                            | siege_mode::SOURCE
-                            | siege_mode::FIRE
-                    )
+                    o.source >= mothman::defense::pro_policy::FRONT_GROUP_BASE
+                        || matches!(
+                            o.source,
+                            operations::ARMY
+                                | operations::GUARDS
+                                | operations::divert::RAIDERS
+                                | operations::ESCORT
+                                | siege_mode::SOURCE
+                                | siege_mode::FIRE
+                        )
                 }) {
                     stats.combat_actions += 1
                 } else if origin.is_some_and(|o| o.source == 3) {
@@ -1698,5 +1910,85 @@ mod rejection_tests {
         assert_eq!(sample["actors"].as_array().unwrap().len(), 3);
         assert_eq!(sample["target"]["flying"], true);
         assert_eq!(stats.rejected_samples[1]["target"], json!({"tag":5}));
+    }
+
+    #[test]
+    fn attach_front_clusters_preserves_two_and_three_simultaneous_fronts() {
+        use mothman::defense::Directive;
+        use mothman::defense::pro_policy::{FRONT_GROUP_BASE, FrontCluster};
+        use std::collections::BTreeSet;
+
+        // 2-front scenario: legacy group retains non-front unit 99, both id=100 and id=101 preserved.
+        let mut groups = vec![mothman::runtime::Group {
+            id: 2,
+            value: 2,
+            tags: vec![1, 2, 10, 11, 99],
+        }];
+        let mut directives = Vec::new();
+        let active: BTreeSet<u64> = [1, 2, 10, 11].into_iter().collect();
+        attach_front_clusters(
+            &mut groups,
+            &mut directives,
+            vec![
+                FrontCluster {
+                    tags: vec![1, 2],
+                    center: (30.0, 30.0),
+                },
+                FrontCluster {
+                    tags: vec![10, 11],
+                    center: (120.0, 90.0),
+                },
+            ],
+            &active,
+            Directive::ProImitation,
+        );
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].id, 2);
+        assert_eq!(groups[0].tags, vec![99]);
+        assert_eq!(groups[1].id, FRONT_GROUP_BASE);
+        assert_eq!(groups[1].tags, vec![1, 2]);
+        assert_eq!(groups[2].id, FRONT_GROUP_BASE + 1);
+        assert_eq!(groups[2].tags, vec![10, 11]);
+        assert_eq!(
+            directives,
+            vec![
+                (FRONT_GROUP_BASE, Directive::ProImitation),
+                (FRONT_GROUP_BASE + 1, Directive::ProImitation),
+            ]
+        );
+
+        // 3-front scenario: legacy group emptied cleanly, all 3 fronts (100, 101, 102) preserved.
+        let mut groups3 = vec![mothman::runtime::Group {
+            id: 2,
+            value: 2,
+            tags: vec![1, 2, 3],
+        }];
+        let mut directives3 = Vec::new();
+        let active3: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        attach_front_clusters(
+            &mut groups3,
+            &mut directives3,
+            vec![
+                FrontCluster {
+                    tags: vec![1],
+                    center: (10.0, 10.0),
+                },
+                FrontCluster {
+                    tags: vec![2],
+                    center: (50.0, 50.0),
+                },
+                FrontCluster {
+                    tags: vec![3],
+                    center: (90.0, 90.0),
+                },
+            ],
+            &active3,
+            Directive::ProHybrid,
+        );
+        assert_eq!(groups3.len(), 3);
+        assert_eq!(
+            groups3.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![FRONT_GROUP_BASE, FRONT_GROUP_BASE + 1, FRONT_GROUP_BASE + 2]
+        );
     }
 }

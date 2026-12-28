@@ -15,6 +15,7 @@ from pathlib import Path
 import storage_guard
 
 RACES = {"Protoss": "P", "Terran": "T", "Zerg": "Z"}
+POLICY_CHOICES = ("default", "pro-imitation", "pro-hybrid")
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_MAP = "AcropolisAIE.SC2Map"
 
@@ -159,9 +160,19 @@ def prepare_case(args, row, own, rivals):
     seed = args.seed
     if seed is None:
         origin = case.get("origin_match_id", "")
-        if not re.fullmatch("[a-fA-F0-9]{7,64}", origin):
+        if re.fullmatch("[a-fA-F0-9]{7,64}", origin):
+            seed = int(origin[:7], 16) or 1
+        elif isinstance(case.get("duel_seed"), int) and 0 < case["duel_seed"] < 2**32:
+            seed = case["duel_seed"]
+        else:
             raise ValueError(f"{name} requires a replay hash or --seed")
-        seed = int(origin[:7], 16) or 1
+    case_map = case.get("map") or args.map
+    if (
+        not basename(case_map)
+        or not case_map.endswith(".SC2Map")
+        or not (args.maps_dir / case_map).is_file()
+    ):
+        raise ValueError(f"expected an existing SC2Map basename in --maps-dir for {name}: {case_map}")
     target = args.output / name
     bot = profile(args.arena, own, case["our_race"], args.profile_suffix)
     rival = args.mode == "live"
@@ -176,7 +187,7 @@ def prepare_case(args, row, own, rivals):
         "--maps-dir",
         str(args.maps_dir),
         "--map",
-        args.map,
+        case_map,
         "--mode",
         "duel",
         "--opponent",
@@ -213,6 +224,20 @@ def prepare_case(args, row, own, rivals):
             args.rival_arena, rivals, case["enemy_race"], args.rival_profile_suffix
         )
         command.extend(["--rival-arena", str(args.rival_arena), "--rival", opponent])
+    for attr, flag in (
+        ("p1_policy", "--p1-policy"),
+        ("p2_policy", "--p2-policy"),
+        ("pro_weights", "--pro-weights"),
+        ("p1_pro_weights", "--p1-pro-weights"),
+        ("p2_pro_weights", "--p2-pro-weights"),
+        ("p1_temperature", "--p1-temperature"),
+        ("p2_temperature", "--p2-temperature"),
+        ("p1_pro_seed", "--p1-pro-seed"),
+        ("p2_pro_seed", "--p2-pro-seed"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None and str(val) != "":
+            command.extend([flag, str(val)])
     # Isolated controls inherit the parent battle's map orientation.
     start = starting_position(args.start_from, case.get("start_from_id", name))
     if start is not None:
@@ -335,6 +360,18 @@ def run(args):
         raise ValueError("expected an existing SC2Map basename in --maps-dir")
     if args.output.exists():
         raise ValueError("choose a fresh output directory")
+    for attr in ("pro_weights", "p1_pro_weights", "p2_pro_weights"):
+        wpath = getattr(args, attr, None)
+        if wpath is not None and not Path(wpath).is_file():
+            raise ValueError(f"missing pro weights file for --{attr.replace('_', '-')}: {wpath}")
+    for attr in ("p1_temperature", "p2_temperature"):
+        temp = getattr(args, attr, None)
+        if temp is not None and (not math.isfinite(temp) or temp < 0.0):
+            raise ValueError(f"--{attr.replace('_', '-')} must be finite and >= 0")
+    for attr in ("p1_pro_seed", "p2_pro_seed"):
+        pseed = getattr(args, attr, None)
+        if pseed is not None and pseed < 0:
+            raise ValueError(f"--{attr.replace('_', '-')} must be non-negative")
     own = load_roster(args.arena)
     rivals = load_roster(args.rival_arena) if args.rival_arena is not None else {}
     plans = [
@@ -388,6 +425,15 @@ def main(argv=None):
     launching.add_argument("--rival-arena", type=Path)
     launching.add_argument("--profile-suffix", default="", choices=("", "R"))
     launching.add_argument("--rival-profile-suffix", default="", choices=("", "R"))
+    launching.add_argument("--p1-policy", choices=POLICY_CHOICES, default=None)
+    launching.add_argument("--p2-policy", choices=POLICY_CHOICES, default=None)
+    launching.add_argument("--pro-weights", type=Path, default=None)
+    launching.add_argument("--p1-pro-weights", type=Path, default=None)
+    launching.add_argument("--p2-pro-weights", type=Path, default=None)
+    launching.add_argument("--p1-temperature", type=float, default=None)
+    launching.add_argument("--p2-temperature", type=float, default=None)
+    launching.add_argument("--p1-pro-seed", type=int, default=None)
+    launching.add_argument("--p2-pro-seed", type=int, default=None)
     launching.add_argument("--jobs", type=int, default=1)
     launching.add_argument(
         "--two-base-release-loop",
@@ -426,6 +472,9 @@ def main(argv=None):
             "maps_dir",
             "rival_arena",
             "start_from",
+            "pro_weights",
+            "p1_pro_weights",
+            "p2_pro_weights",
         ):
             if getattr(args, key) is not None:
                 setattr(args, key, getattr(args, key).resolve())

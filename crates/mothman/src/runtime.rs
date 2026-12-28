@@ -145,6 +145,26 @@ impl Runtime {
         self.targeting.transitions(previous, now);
     }
 
+    pub fn configure_pro_policy(
+        &mut self,
+        config: defense::pro_policy::ProPolicyConfig,
+    ) -> Result<(), String> {
+        self.tactical.configure_pro_policy(config)
+    }
+
+    pub fn has_pro_worker_policy(&self) -> bool {
+        self.tactical.has_pro_worker_policy()
+    }
+
+    pub fn plan_pro_workers(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+    ) -> Vec<defense::Proposal> {
+        self.tactical.plan_pro_workers(world, data, map)
+    }
+
     pub fn recall_ready(&self, tick: u32) -> bool {
         self.recall.ready(tick)
     }
@@ -388,6 +408,12 @@ impl Runtime {
                         .accepted(primary.ability, primary.tick, intent, &tags);
                     #[cfg(feature = "pro-micro")]
                     self.tactical.micro.accepted(
+                        primary.tick,
+                        primary.ability,
+                        primary.target,
+                        &tags,
+                    );
+                    self.tactical.pro_policy.accepted(
                         primary.tick,
                         primary.ability,
                         primary.target,

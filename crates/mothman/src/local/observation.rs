@@ -34,6 +34,7 @@ pub fn digest(world: &World) -> String {
         wall: _,               // Derived from the initial terrain.
         score,
         visibility_map,
+        creep_map,
         upgrades,
     } = world;
     let mut digest = Digest(DefaultHasher::new());
@@ -70,7 +71,7 @@ pub fn digest(world: &World) -> String {
     }
     write!(
         digest,
-        "{effects:?}{upgrades:?}{dead_units:?}{action_errors:?}{score:?}{visibility_map:?}",
+        "{effects:?}{upgrades:?}{dead_units:?}{action_errors:?}{score:?}{visibility_map:?}{creep_map:?}",
     )
     .unwrap();
     format!("{:016x}", digest.0.finish())

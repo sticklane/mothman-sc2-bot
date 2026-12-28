@@ -365,3 +365,102 @@ pub fn field_army(world: &World, data: &UnitData) -> Vec<u64> {
     tags.sort_unstable();
     tags
 }
+
+/// All live, commandable non-worker combat units including 0-weapon casters,
+/// Banelings, deployed Siege Tanks/Lurkers, Queens, and combat transports.
+/// Used by pro-imitation policy modes without altering `field_army`.
+pub fn combat_units(world: &World, data: &UnitData) -> Vec<u64> {
+    let mut tags: Vec<_> = world
+        .allies
+        .values()
+        .filter(|u| {
+            u.tag != 0
+                && u.progress >= 1.
+                && u.health > 0.
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+                && !worker(u)
+                && !matches!(
+                    u.kind,
+                    8 | 16
+                        | 85
+                        | 103
+                        | 106
+                        | 151
+                        | 268
+                        | 501
+                        | 687
+                        | 733
+                        | 824
+                        | 830
+                        | 892
+                        | 1911
+                        | 2588
+                )
+                && data.units.get(&u.kind).is_some_and(|k| {
+                    !k.structure
+                        && (k.food_required > 0.
+                            || matches!(u.kind, 82 | 129 | 801 | 893)
+                            || k.ground_range > 0.
+                            || k.air_range > 0.)
+                })
+        })
+        .map(|u| u.tag)
+        .collect();
+    tags.sort_unstable();
+    tags
+}
+
+#[cfg(test)]
+mod combat_unit_tests {
+    use super::*;
+    use crate::world::UnitType;
+
+    #[test]
+    fn combat_units_include_casters_and_banelings_without_altering_field_army() {
+        let mut world = World::default();
+        let mut data = UnitData::default();
+        let add = |world: &mut World,
+                   data: &mut UnitData,
+                   tag: u64,
+                   kind: u32,
+                   food: f32,
+                   speed: f32,
+                   range: f32,
+                   structure: bool| {
+            world.allies.insert(
+                tag,
+                Unit {
+                    tag,
+                    kind,
+                    health: 50.0,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+            );
+            data.units.insert(
+                kind,
+                UnitType {
+                    food_required: food,
+                    movement_speed: speed,
+                    ground_range: range,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        };
+        add(&mut world, &mut data, 1, 48, 1.0, 3.15, 5.0, false); // Marine
+        add(&mut world, &mut data, 2, 499, 3.0, 4.13, 0.0, false); // Viper (0 weapon)
+        add(&mut world, &mut data, 3, 9, 0.5, 3.5, 0.0, false); // Baneling (0 weapon)
+        add(&mut world, &mut data, 4, 32, 3.0, 0.0, 13.0, false); // Sieged Tank (0 speed)
+        add(&mut world, &mut data, 5, 126, 2.0, 1.31, 5.0, false); // Queen
+        add(&mut world, &mut data, 6, 45, 1.0, 3.94, 0.2, false); // SCV (worker)
+        add(&mut world, &mut data, 7, 151, 0.0, 0.0, 0.0, false); // Larva
+        add(&mut world, &mut data, 8, 106, 0.0, 0.9, 0.0, false); // Overlord
+        add(&mut world, &mut data, 9, 18, 0.0, 0.0, 0.0, true); // Command Center
+        add(&mut world, &mut data, 10, 893, 0.0, 1.27, 0.0, false); // Overlord Transport
+
+        assert_eq!(field_army(&world, &data), vec![1]);
+        assert_eq!(combat_units(&world, &data), vec![1, 2, 3, 4, 5, 10]);
+    }
+}
