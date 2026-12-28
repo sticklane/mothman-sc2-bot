@@ -12,10 +12,10 @@ import json
 import math
 import os
 import re
-import sqlite3
-import threading
 import shutil
+import sqlite3
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -24,9 +24,9 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import film_copy
 import film_feedback
 import film_media
-import film_copy
 from drill_camera import opening, refocus
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -646,6 +646,7 @@ def handler(root):
         root / n
         for n in (
             "refocused/media",
+            "pro-comparison/media",
             "live-duels/media",
             "featured-drills/media",
             "full-rate",

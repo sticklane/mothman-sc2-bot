@@ -40,6 +40,8 @@ pub struct Options {
     #[allow(dead_code)]
     pub pro_weights: Option<PathBuf>,
     #[allow(dead_code)]
+    pub pro_log_path: Option<PathBuf>,
+    #[allow(dead_code)]
     pub pro_temperature: Option<f32>,
     #[allow(dead_code)]
     pub pro_seed: Option<u64>,
@@ -50,8 +52,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut seen = HashSet::new();
     let (mut port, mut start_port, mut race, mut caps, mut map, mut seed) =
         (None, None, None, None, None, None);
-    let (mut combat_policy, mut pro_weights, mut pro_temperature, mut pro_seed) =
-        (None, None, None, None);
+    let (mut combat_policy, mut pro_weights, mut pro_log_path, mut pro_temperature, mut pro_seed) =
+        (None, None, None, None, None);
     let mut limit = u32::MAX - 3;
     let mut study_start = None;
 
@@ -102,6 +104,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--pro-weights" => {
                 pro_weights = Some(PathBuf::from(value(&mut args, flag)?));
+            }
+            "--pro-log-path" => {
+                pro_log_path = Some(PathBuf::from(value(&mut args, flag)?));
             }
             "--pro-temperature" => {
                 let t = number::<f32>(&mut args, flag)?;
@@ -306,6 +311,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         intercept: seen.contains("--intercept"),
         combat_policy,
         pro_weights,
+        pro_log_path,
         pro_temperature,
         pro_seed,
     })

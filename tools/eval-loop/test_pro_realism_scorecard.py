@@ -19,6 +19,7 @@ from pro_realism_scorecard import (
     compare_against_pro,
     compare_reports,
     direct_to_attack_ratio,
+    is_thrash_reversal,
     js_divergence_bits,
     kl_divergence,
     main,
@@ -395,6 +396,44 @@ class TestLeakageAndSymmetricScorecard(unittest.TestCase):
             self.assertNotIn("\u2014", text)
             self.assertNotIn("\u2013", text)
             self.assertTrue(all(ord(ch) < 128 for ch in text))
+
+    def test_thrash_reversal_preserves_directional_history_and_median_case_rate(self):
+        # Symmetric reversal detection: close<->back and attack/target<->back within THRASH_WINDOW.
+        for prev_dir, cur_dir in (
+            ("close", "back"),
+            ("back", "close"),
+            ("attack", "back"),
+            ("back", "attack"),
+            ("target", "back"),
+            ("back", "target"),
+        ):
+            self.assertTrue(is_thrash_reversal(prev_dir, cur_dir, 8))
+            self.assertTrue(is_thrash_reversal(prev_dir, cur_dir, 16))
+            self.assertFalse(is_thrash_reversal(prev_dir, cur_dir, 20))
+        self.assertFalse(is_thrash_reversal("side", "back", 4))
+        self.assertFalse(is_thrash_reversal("back", "back", 4))
+        self.assertFalse(is_thrash_reversal("move", "back", 4))
+
+        # Median per-case thrash rate resists a single outlier drill.
+        pro_rows = [
+            make_contact_row("p1", "validation", "TvZ", 1, 1, 48, 105, 5 / 12, "attack"),
+            make_contact_row("p2", "validation", "TvZ", 1, 2, 48, 105, 5 / 12, "attack"),
+        ]
+        pro_cells, pro_shas = collect_cells(pro_rows)
+        cases = []
+        for idx, th in enumerate((60, 0, 0, 0, 0)):
+            c = make_synthetic_case(
+                f"c{idx}",
+                f"s{idx}",
+                p1_rows=[make_contact_row(f"s{idx}", "drill", "TvZ", 1, 1, 48, 105, 5 / 12, "attack")],
+                p2_rows=[],
+            )
+            c["active_loops"] = 1000
+            c["thrash_events"] = {1: th, 2: 0}
+            cases.append(c)
+        fid = _aggregate_side_fidelity(cases, (1,), pro_cells, pro_shas)
+        self.assertAlmostEqual(fid["command_thrash"]["thrash_per_100_loops"], 1.2, places=3)
+        self.assertAlmostEqual(fid["command_thrash"]["median_case_thrash_per_100_loops"], 0.0, places=3)
 
 
 if __name__ == "__main__":

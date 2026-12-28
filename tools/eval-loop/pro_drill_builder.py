@@ -215,7 +215,9 @@ CASTER_ENERGY: dict[str, float] = {
     "viper": 125.0,
 }
 
-# Units disallowed in concurrent fights[] (PURE_UNARMED_IDS in sc2-tactics-arena.py).
+# Units disallowed in concurrent fights[] (PURE_UNARMED_IDS in sc2-tactics-arena.py,
+# plus carrier which triggers stage_carrier_opening single-tick RequestDebug dispatch
+# and cannot refill Interceptors cleanly across simultaneous fronts).
 CONCURRENT_DISALLOWED_UNITS = {
     "medivac",
     "observer",
@@ -223,6 +225,7 @@ CONCURRENT_DISALLOWED_UNITS = {
     "overseer",
     "lurker-mp-burrowed",
     "widow-mine-burrowed",
+    "carrier",
 }
 
 ABILITY_TO_EXPECTED_ID: dict[str, int] = {
@@ -508,13 +511,14 @@ def build_concave_entries(
     spacing: float = 1.15,
     min_front_x: float = 3.75,
     max_radius: float = 17.5,
+    max_per_row: int = 7,
 ) -> list[list[Any]]:
     """Lay out units into explicit per-unit dispersed concave entries [name, 1, dx, dy].
 
     side == 1 faces +x from negative x; side == 2 faces -x from positive x.
-    Normalizes depth layers relative to each side's front-most present layer so frontline
-    lead units always spawn within mutual loop-0 SC2 sight (~7.5-8.0 tiles edge-to-edge),
-    while deeper ranged/caster/support layers spread back into a dispersed pro concave.
+    Normalizes depth layers relative to each side's front-most present layer and advances
+    row depth monotonically so frontline lead units always spawn within mutual loop-0 SC2
+    sight (~7.5-8.0 tiles edge-to-edge) while deeper rows/layers never crowd or overlap.
     """
     sign = -1.0 if side == 1 else 1.0
     by_layer: dict[int, list[str]] = defaultdict(list)
@@ -523,12 +527,17 @@ def build_concave_entries(
         by_layer[layer].extend([uname] * cnt)
 
     present_layers = sorted(by_layer)
+    layer_extra = max(0.15, layer_step - row_step)
     entries: list[list[Any]] = []
+    depth_cursor = base_x
     for rel_layer, layer_idx in enumerate(present_layers):
         units = by_layer[layer_idx]
-        # Keep rows compact enough so every unit stays well inside max_radius.
-        per_row = min(7, max(3, math.ceil(math.sqrt(len(units) * 2.0))))
-        row = 0
+        if rel_layer > 0:
+            depth_cursor = max(depth_cursor + layer_extra, base_x + rel_layer * layer_step)
+        # Keep rows wide enough to avoid pushing multifront layers beyond map clearance.
+        per_row = min(max_per_row, max(3, math.ceil(math.sqrt(len(units) * 2.2))))
+        if max_per_row >= 8 and len(units) <= max_per_row:
+            per_row = len(units)
         cursor = 0
         while cursor < len(units):
             chunk = units[cursor : cursor + per_row]
@@ -537,10 +546,7 @@ def build_concave_entries(
                 lat = (col - mid) * spacing
                 # Bow edges gently inward toward opponent while clamping lead depth >= min_front_x.
                 arc_in = min(0.20, 0.12 * (abs(col - mid) ** 1.2))
-                depth = max(
-                    min_front_x,
-                    base_x + rel_layer * layer_step + row * row_step - arc_in,
-                )
+                depth = max(min_front_x, depth_cursor - arc_in)
                 dx = sign * depth
                 dy = lat
                 rad = math.hypot(dx, dy)
@@ -550,7 +556,7 @@ def build_concave_entries(
                     dy *= shrink
                 entries.append([uname, 1, round(dx, 2), round(dy, 2)])
             cursor += per_row
-            row += 1
+            depth_cursor += row_step
     return entries
 
 
@@ -1165,9 +1171,12 @@ def _make_concave_scenario(
     arena_mod: Any,
     terrain: str = "open",
     id_prefix: str = "pro-v2",
+    slot_tag: str = "",
 ) -> dict[str, Any]:
-    own = cap_roster_proportionally(contact["own"], max_units=20)
-    enemy = cap_roster_proportionally(contact["enemy"], max_units=20)
+    # Carrier mirrors defer all units into one RequestDebug batch; cap at 18/side (<=36 cmds).
+    cap_n = 18 if ("carrier" in contact["own"] and "carrier" in contact["enemy"]) else 20
+    own = cap_roster_proportionally(contact["own"], max_units=cap_n)
+    enemy = cap_roster_proportionally(contact["enemy"], max_units=cap_n)
     p1_entries = build_concave_entries(
         own, side=1, base_x=3.95, layer_step=1.9, row_step=1.25, spacing=1.15, min_front_x=3.75, max_radius=17.5
     )
@@ -1179,8 +1188,9 @@ def _make_concave_scenario(
     p2_upgs = infer_upgrades(contact["enemy_race"], enemy, contact["loop"], abil_set, own)
     exp_abs = _expected_abilities_from_names(contact["abilities"], own)
     cat = _pick_skirmish_category(own, enemy, contact["abilities"])
+    tag_part = f"-{slot_tag}" if slot_tag else ""
     sc: dict[str, Any] = {
-        "id": f"{id_prefix}-{contact['match'].lower()}-skirmish-{contact['sha'][:8]}",
+        "id": f"{id_prefix}-{contact['match'].lower()}-skirmish{tag_part}-{contact['sha'][:8]}",
         "our_race": contact["our_race"],
         "enemy_race": contact["enemy_race"],
         "description": (
@@ -1234,6 +1244,7 @@ def _make_multifront_scenario(
     local_map: str,
     arena_mod: Any,
     id_prefix: str = "pro-v2",
+    slot_tag: str = "",
 ) -> dict[str, Any]:
     our_race = RACE_NAME[mu[0]]
     enemy_race = RACE_NAME[mu[2]]
@@ -1249,11 +1260,29 @@ def _make_multifront_scenario(
         enemy = cap_roster_proportionally(en_raw, max_units=12)
         p1_counts_all.update(own)
         p2_counts_all.update(enemy)
+        # Compact 3-layer concave keeping ground footprints inside fight_sites' core
+        # [-7, +7] x [-4, +4] walkable patch while preserving 7.5-7.9t loop-0 sight gap.
         p1_e = build_concave_entries(
-            own, side=1, base_x=3.95, layer_step=1.65, row_step=1.15, spacing=1.05, min_front_x=3.75, max_radius=11.5
+            own,
+            side=1,
+            base_x=3.95,
+            layer_step=1.10,
+            row_step=0.95,
+            spacing=0.90,
+            min_front_x=3.75,
+            max_radius=11.0,
+            max_per_row=8,
         )
         p2_e = build_concave_entries(
-            enemy, side=2, base_x=3.95, layer_step=1.65, row_step=1.15, spacing=1.05, min_front_x=3.75, max_radius=11.5
+            enemy,
+            side=2,
+            base_x=3.95,
+            layer_step=1.10,
+            row_step=0.95,
+            spacing=0.90,
+            min_front_x=3.75,
+            max_radius=11.0,
+            max_per_row=8,
         )
         fight_specs.append(
             {
@@ -1275,8 +1304,9 @@ def _make_multifront_scenario(
             if u not in p2_upgs_all:
                 p2_upgs_all.append(u)
 
+    tag_part = f"-{slot_tag}" if slot_tag else ""
     sc: dict[str, Any] = {
-        "id": f"{id_prefix}-{mu.lower()}-multifront-{origin_sha[:8]}",
+        "id": f"{id_prefix}-{mu.lower()}-multifront{tag_part}-{origin_sha[:8]}",
         "our_race": our_race,
         "enemy_race": enemy_race,
         "description": (
@@ -1323,6 +1353,7 @@ def _make_mineral_scenario(
     *,
     mode: str,
     id_prefix: str = "pro-v2",
+    slot_tag: str = "",
 ) -> dict[str, Any]:
     """Build either a mineral-defense or worker-runby drill from a real base-pressure contact."""
     own = cap_roster_proportionally(contact["own"], max_units=12)
@@ -1332,13 +1363,14 @@ def _make_mineral_scenario(
     p2_upgs = infer_upgrades(contact["enemy_race"], enemy, contact["loop"], abil_set, own)
     w_p1 = WORKER_NAME[contact["match"][0]]
     w_p2 = WORKER_NAME[contact["match"][2]]
+    tag_part = f"-{slot_tag}" if slot_tag else ""
 
     if mode == "worker-runby":
         p1_entries = build_mineral_line_entries(own, anchor_x=12.2, spacing=1.1, max_radius=19.0, depth_dir=1.0)
         p2_def = build_mineral_line_entries(enemy, anchor_x=4.5, spacing=1.1, max_radius=12.0, depth_dir=-1.0)
         p2_entries = [[w_p2, 14, -3.2, 0.0]] + p2_def
         sc: dict[str, Any] = {
-            "id": f"{id_prefix}-{contact['match'].lower()}-runby-{contact['sha'][:8]}",
+            "id": f"{id_prefix}-{contact['match'].lower()}-runby{tag_part}-{contact['sha'][:8]}",
             "our_race": contact["our_race"],
             "enemy_race": contact["enemy_race"],
             "description": (
@@ -1369,7 +1401,7 @@ def _make_mineral_scenario(
         p1_entries = [[w_p1, 14, -3.2, 0.0]] + p1_def
         p2_entries = build_mineral_line_entries(enemy, anchor_x=12.2, spacing=1.1, max_radius=19.0, depth_dir=1.0)
         sc = {
-            "id": f"{id_prefix}-{contact['match'].lower()}-defense-{contact['sha'][:8]}",
+            "id": f"{id_prefix}-{contact['match'].lower()}-defense{tag_part}-{contact['sha'][:8]}",
             "our_race": contact["our_race"],
             "enemy_race": contact["enemy_race"],
             "description": (
@@ -1870,11 +1902,13 @@ def build_pro_authentic_test_blind_suite(
     expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
     exclude_paths: list[Path] | None = None,
     dev_origins: set[str] | None = None,
+    id_prefix: str = "pro-v2-blind",
+    suite_name: str = "pro-authentic-test-blind",
 ) -> dict[str, Any]:
-    """Automatically build 18-27 blind Tier-2 test drills strictly from virgin 2026 test replays.
+    """Automatically build blind Tier-2 test drills strictly from untouched virgin 2026 test replays.
 
     Uses the identical spatial-contact and geometry logic as pro-authentic-dev without manual
-    fight inspection, excluding all reserved and previously peeked test origins.
+    fight inspection, excluding all reserved and previously peeked/spent test origins.
     """
     arena_mod = load_arena_module()
     virgin_shas, peeked_shas = load_virgin_test_origins(
@@ -1918,7 +1952,7 @@ def build_pro_authentic_test_blind_suite(
         terrain_a = "high-ground-ramp" if mu_idx % 3 == 1 else "open"
         map_a = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
         map_cursor += 1
-        sc_a = _make_concave_scenario(pick_a, map_a, arena_mod, terrain=terrain_a, id_prefix="pro-v2-blind")
+        sc_a = _make_concave_scenario(pick_a, map_a, arena_mod, terrain=terrain_a, id_prefix=id_prefix)
         sc_a["virgin_test_verified"] = True
         scenarios.append(sc_a)
 
@@ -1938,7 +1972,7 @@ def build_pro_authentic_test_blind_suite(
                 pick_b["map_replay"],
                 map_b,
                 arena_mod,
-                id_prefix="pro-v2-blind",
+                id_prefix=id_prefix,
             )
             sc_b["virgin_test_verified"] = True
             scenarios.append(sc_b)
@@ -1972,7 +2006,7 @@ def build_pro_authentic_test_blind_suite(
                     f1["map_replay"],
                     map_b,
                     arena_mod,
-                    id_prefix="pro-v2-blind",
+                    id_prefix=id_prefix,
                 )
                 sc_b["virgin_test_verified"] = True
                 scenarios.append(sc_b)
@@ -2012,7 +2046,7 @@ def build_pro_authentic_test_blind_suite(
                 map_c,
                 arena_mod,
                 mode="worker-runby" if want_runby else "mineral-defense",
-                id_prefix="pro-v2-blind",
+                id_prefix=id_prefix,
             )
             sc_c["virgin_test_verified"] = True
             scenarios.append(sc_c)
@@ -2020,12 +2054,307 @@ def build_pro_authentic_test_blind_suite(
     assert_blind_test_integrity(scenarios, splits_path, peeked_shas, dev_origins=dev_origins)
     return {
         "schema_version": 3,
-        "suite_name": "pro-authentic-test-blind",
+        "suite_name": suite_name,
         "splits_used": ["test"],
         "virgin_test_verified": True,
         "virgin_pool_size": len(virgin_shas),
         "peeked_excluded_count": len(peeked_shas),
         "skipped_matchups_no_virgin_test": skipped_matchups,
+        "scenarios": scenarios,
+    }
+
+
+def assert_train_only_integrity(
+    scenarios: list[dict[str, Any]],
+    splits_path: Path,
+    expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
+) -> None:
+    """Hard-assert every scenario and front comes strictly from canonical train origins."""
+    splits = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved = load_reserved_origins(expansion_contacts_path)
+    for sc in scenarios:
+        if sc.get("pro_origin_split") != "train":
+            raise ValueError(f"Train-only split metadata violation on {sc['id']}: {sc.get('pro_origin_split')!r}")
+        origins: list[str] = []
+        if sc.get("origin_match_id"):
+            origins.append(str(sc["origin_match_id"]))
+        for f in sc.get("fights") or []:
+            src = f.get("source") if isinstance(f, dict) else None
+            if isinstance(src, dict) and src.get("origin_sha"):
+                origins.append(str(src["origin_sha"]))
+        if not origins:
+            raise ValueError(f"Train-only scenario {sc['id']} has no origin_match_id")
+        for sha in origins:
+            if sha in reserved:
+                raise ValueError(f"Train-only reserved leakage: {sc['id']} uses reserved origin {sha}")
+            sp = splits.get(sha)
+            if sp != "train":
+                raise ValueError(f"Train-only split leakage: {sc['id']} origin {sha} has split {sp!r}")
+
+
+def build_pro_authentic_train_suite(
+    battles_path: Path,
+    orders_path: Path,
+    splits_path: Path,
+    maps_dir: Path,
+    expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
+    per_matchup: int = 10,
+) -> dict[str, Any]:
+    """Build a large 100%-train-only Stage-2 rollout pool across all 9 matchups.
+
+    Default per_matchup=10 yields 90 scenarios: 4 single-front concaves (spell/air/open/ramp),
+    3 two-front concurrent skirmishes, 2 mineral-defense drills, and 1 worker-runby drill per
+    matchup, drawn strictly from canonical train origins (0 validation, 0 test, 0 RESERVED).
+    """
+    if per_matchup < 4:
+        raise ValueError("per_matchup must be >= 4 to cover all drill modes")
+    arena_mod = load_arena_module()
+    allowed_shas, reserved = load_allowed_origins(
+        splits_path, expansion_contacts_path, allowed_splits=("train",)
+    )
+    available_maps = discover_maps(maps_dir)
+    single_by_mu, multi_by_mu = extract_pro_contacts(battles_path, orders_path, allowed_shas)
+
+    # Distribute slots per matchup: 40% skirmish, 30% multifront, 20% mineral-defense, 10% runby.
+    n_runby = max(1, round(per_matchup * 0.1))
+    n_defense = max(1, round(per_matchup * 0.2))
+    n_multi = max(1, round(per_matchup * 0.3))
+    n_skirmish = per_matchup - n_multi - n_defense - n_runby
+
+    scenarios: list[dict[str, Any]] = []
+    used_global: set[str] = set()
+    map_cursor = 0
+    def_locs = ("Home expansion", "Home main", "Enemy expansion")
+    run_locs = ("Enemy expansion", "Enemy main", "Home expansion")
+
+    def _select_pool(
+        pool_cands: list[dict[str, Any]],
+        mu_used: set[str],
+        predicate: Any,
+        *,
+        allow_global_reuse: bool = False,
+    ) -> list[dict[str, Any]]:
+        primary = [
+            c for c in pool_cands
+            if c["sha"] not in used_global and c["sha"] not in mu_used and predicate(c)
+        ]
+        if primary:
+            return primary
+        if allow_global_reuse:
+            secondary = [c for c in pool_cands if c["sha"] not in mu_used and predicate(c)]
+            if secondary:
+                return secondary
+        return (
+            [c for c in pool_cands if c["sha"] not in used_global and c["sha"] not in mu_used]
+            or [c for c in pool_cands if c["sha"] not in mu_used]
+            or list(pool_cands)
+        )
+
+    for mu_idx, mu in enumerate(MATCHUPS):
+        cands = single_by_mu.get(mu, [])
+        if not cands:
+            raise ValueError(f"No canonical train pro contacts found for {mu}")
+        used_mu: set[str] = set()
+
+        # 1. Single-front dispersed concaves (spell/caster, air/mixed, open & high-ground-ramp).
+        for slot in range(n_skirmish):
+            pool = _select_pool(
+                cands,
+                used_mu,
+                lambda c: 0.50 <= c["value_ratio"] <= 2.0,
+                allow_global_reuse=True,
+            )
+            if slot == 0:
+                pool.sort(
+                    key=lambda c: (
+                        -min(3, len(c["abilities"])),
+                        -(1 if _pick_skirmish_category(c["own"], c["enemy"], c["abilities"]) == "spellcasters" else 0),
+                        -min(5, len(c["own"]) + len(c["enemy"])),
+                        abs(math.log(max(0.1, c["value_ratio"]))),
+                        c["sha"],
+                        c["loop"],
+                    )
+                )
+            elif slot == 1:
+                pool.sort(
+                    key=lambda c: (
+                        -(1 if _pick_skirmish_category(c["own"], c["enemy"], c["abilities"]) in ("air-superiority", "stalker-blink") else 0),
+                        -min(3, len(c["abilities"])),
+                        -min(5, len(c["own"]) + len(c["enemy"])),
+                        abs(math.log(max(0.1, c["value_ratio"]))),
+                        c["sha"],
+                        c["loop"],
+                    )
+                )
+            else:
+                pool.sort(
+                    key=lambda c: (
+                        abs(math.log(max(0.1, c["value_ratio"]))),
+                        -min(4, len(c["own"]) + len(c["enemy"])),
+                        -min(2500.0, c["score_val"]),
+                        c["sha"],
+                        c["loop"],
+                    )
+                )
+            pick = pool[0]
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            terrain = "high-ground-ramp" if (slot + mu_idx) % 4 == 1 else "open"
+            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+            map_cursor += 1
+            scenarios.append(
+                _make_concave_scenario(
+                    pick,
+                    local_map,
+                    arena_mod,
+                    terrain=terrain,
+                    id_prefix="pro-train",
+                    slot_tag=f"s{slot + 1:02d}",
+                )
+            )
+
+        # 2. Two-front concurrent skirmishes (prefer native multi-front games, else paired distinct contacts).
+        for slot in range(n_multi):
+            multi_cands = [
+                m for m in multi_by_mu.get(mu, [])
+                if m["sha"] not in used_global and m["sha"] not in used_mu
+            ]
+            if not multi_cands:
+                multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_mu]
+            multi_cands.sort(key=lambda m: (-m["rank"][1], -m["rank"][2], m["sha"]))
+            if multi_cands:
+                pick_m = multi_cands[0]
+                used_global.add(pick_m["sha"])
+                used_mu.add(pick_m["sha"])
+                local_map = choose_local_map(pick_m["map_replay"], available_maps, map_cursor)
+                map_cursor += 1
+                scenarios.append(
+                    _make_multifront_scenario(
+                        mu,
+                        pick_m["fronts"],
+                        pick_m["sha"],
+                        pick_m["split"],
+                        pick_m["map_replay"],
+                        local_map,
+                        arena_mod,
+                        id_prefix="pro-train",
+                        slot_tag=f"m{slot + 1:02d}",
+                    )
+                )
+            else:
+                pair_pool = _select_pool(
+                    cands,
+                    used_mu,
+                    lambda c: (
+                        0.50 <= c["value_ratio"] <= 2.0
+                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
+                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
+                    ),
+                    allow_global_reuse=True,
+                )
+                pair_pool.sort(key=lambda c: (-min(3, len(c["abilities"])), -c["score_val"], c["sha"]))
+                f1 = pair_pool[0]
+                f2 = next((c for c in pair_pool[1:] if c["sha"] != f1["sha"]), None)
+                if f2 is None:
+                    alt = [
+                        c for c in cands
+                        if c["sha"] != f1["sha"]
+                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
+                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
+                    ]
+                    alt.sort(key=lambda c: (-c["score_val"], c["sha"]))
+                    f2 = alt[0] if alt else f1
+                used_global.add(f1["sha"])
+                used_mu.add(f1["sha"])
+                local_map = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                map_cursor += 1
+                scenarios.append(
+                    _make_multifront_scenario(
+                        mu,
+                        [f1, f2],
+                        f1["sha"],
+                        f1["split"],
+                        f1["map_replay"],
+                        local_map,
+                        arena_mod,
+                        id_prefix="pro-train",
+                        slot_tag=f"m{slot + 1:02d}",
+                    )
+                )
+
+        # 3. Mineral-line defense drills.
+        for slot in range(n_defense):
+            pool = _select_pool(
+                cands,
+                used_mu,
+                lambda c: c["loc"] in def_locs and 0.40 <= c["value_ratio"] <= 2.4,
+                allow_global_reuse=True,
+            )
+            pool.sort(
+                key=lambda c: (
+                    def_locs.index(c["loc"]) if c["loc"] in def_locs else 9,
+                    -min(2, len(c["abilities"])),
+                    abs(math.log(max(0.1, c["value_ratio"]))),
+                    c["sha"],
+                    c["loop"],
+                )
+            )
+            pick = pool[0]
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+            map_cursor += 1
+            scenarios.append(
+                _make_mineral_scenario(
+                    pick,
+                    local_map,
+                    arena_mod,
+                    mode="mineral-defense",
+                    id_prefix="pro-train",
+                    slot_tag=f"d{slot + 1:02d}",
+                )
+            )
+
+        # 4. Worker-runby harass drills.
+        for slot in range(n_runby):
+            pool = _select_pool(
+                cands,
+                used_mu,
+                lambda c: c["loc"] in run_locs and 0.40 <= c["value_ratio"] <= 2.4,
+                allow_global_reuse=True,
+            )
+            pool.sort(
+                key=lambda c: (
+                    run_locs.index(c["loc"]) if c["loc"] in run_locs else 9,
+                    -min(2, len(c["abilities"])),
+                    abs(math.log(max(0.1, c["value_ratio"]))),
+                    c["sha"],
+                    c["loop"],
+                )
+            )
+            pick = pool[0]
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+            map_cursor += 1
+            scenarios.append(
+                _make_mineral_scenario(
+                    pick,
+                    local_map,
+                    arena_mod,
+                    mode="worker-runby",
+                    id_prefix="pro-train",
+                    slot_tag=f"r{slot + 1:02d}",
+                )
+            )
+
+    assert_train_only_integrity(scenarios, splits_path, expansion_contacts_path)
+    return {
+        "schema_version": 3,
+        "suite_name": "pro-authentic-train",
+        "splits_used": ["train"],
+        "reserved_excluded_count": len(reserved),
+        "per_matchup": per_matchup,
         "scenarios": scenarios,
     }
 
@@ -2062,51 +2391,43 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Prior exam JSON file/directory whose test SHAs must be excluded from virgin test suite",
     )
-    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSON drill suites")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for dev/film/blind JSON drill suites")
+    parser.add_argument("--train-out", type=Path, default=None, help="Optional output JSON path for 100%-train-only Stage-2 rollout pool")
+    parser.add_argument("--train-per-matchup", type=int, default=10, help="Scenarios per matchup for --train-out (default: 10 -> 90 total)")
+    parser.add_argument("--blind-out", type=Path, default=None, help="Optional standalone output JSON path for a fresh virgin blind 2026 test suite")
+    parser.add_argument("--blind-id-prefix", default="pro-v2-blind", help="Scenario ID prefix for --blind-out (default: pro-v2-blind)")
+    parser.add_argument("--blind-suite-name", default="pro-authentic-test-blind", help="Suite name metadata for --blind-out")
     args = parser.parse_args(argv)
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    dev_suite = build_pro_authentic_dev_suite(
-        args.battles,
-        args.orders,
-        args.splits,
-        args.maps_dir,
-        args.expansion_contacts,
-    )
-    film_suite = build_film_room_repro_suite(args.maps_dir)
+    if args.out_dir is None and args.train_out is None and args.blind_out is None:
+        parser.error("Specify --out-dir, --train-out, and/or --blind-out")
+    if args.blind_out is not None and args.test_replays_dir is None:
+        parser.error("--blind-out requires --test-replays-dir")
 
-    dev_path = args.out_dir / "pro-authentic-dev.json"
-    film_path = args.out_dir / "film-room-repro.json"
-    dev_path.write_text(json.dumps(dev_suite, indent=2) + "\n", encoding="utf-8")
-    film_path.write_text(json.dumps(film_suite, indent=2) + "\n", encoding="utf-8")
+    to_validate: list[tuple[str, Path]] = []
+    summary: dict[str, Any] = {}
 
-    to_validate: list[tuple[str, Path]] = [
-        ("pro-authentic-dev", dev_path),
-        ("film-room-repro", film_path),
-    ]
-    blind_suite: dict[str, Any] | None = None
-    blind_path: Path | None = None
-    if args.test_replays_dir is not None:
-        blind_suite = build_pro_authentic_test_blind_suite(
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        dev_suite = build_pro_authentic_dev_suite(
             args.battles,
-            args.test_replays_dir,
+            args.orders,
             args.splits,
             args.maps_dir,
             args.expansion_contacts,
-            exclude_paths=list(args.exclude_origin_path),
-            dev_origins=_collect_scenario_origins(dev_suite["scenarios"]),
         )
-        blind_path = args.out_dir / "pro-authentic-test-blind.json"
-        blind_path.write_text(json.dumps(blind_suite, indent=2) + "\n", encoding="utf-8")
-        to_validate.append(("pro-authentic-test-blind", blind_path))
+        film_suite = build_film_room_repro_suite(args.maps_dir)
 
-    for label, path in to_validate:
-        errs = validate_catalog_file(path)
-        if errs:
-            raise ValueError(f"Validation failed for {label}: {errs}")
+        dev_path = args.out_dir / "pro-authentic-dev.json"
+        film_path = args.out_dir / "film-room-repro.json"
+        dev_path.write_text(json.dumps(dev_suite, indent=2) + "\n", encoding="utf-8")
+        film_path.write_text(json.dumps(film_suite, indent=2) + "\n", encoding="utf-8")
 
-    summary: dict[str, Any] = {
-        "pro_authentic_dev": {
+        to_validate.extend([
+            ("pro-authentic-dev", dev_path),
+            ("film-room-repro", film_path),
+        ])
+        summary["pro_authentic_dev"] = {
             "path": str(dev_path),
             "count": len(dev_suite["scenarios"]),
             "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in dev_suite["scenarios"])),
@@ -2116,32 +2437,110 @@ def main(argv: list[str] | None = None) -> int:
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in dev_suite["scenarios"])),
             "multifront_count": sum(1 for s in dev_suite["scenarios"] if s.get("fights")),
             "geometry": suite_gap_summary(dev_suite["scenarios"]),
-        },
-        "film_room_repro": {
+        }
+        summary["film_room_repro"] = {
             "path": str(film_path),
             "count": len(film_suite["scenarios"]),
             "notes_covered": film_suite["notes_covered"],
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in film_suite["scenarios"])),
             "geometry": suite_gap_summary(film_suite["scenarios"]),
-        },
-    }
-    if blind_suite is not None and blind_path is not None:
-        # Print aggregate structural/integrity stats only (never individual blind test fights).
-        summary["pro_authentic_test_blind"] = {
-            "path": str(blind_path),
-            "count": len(blind_suite["scenarios"]),
-            "virgin_test_verified": blind_suite["virgin_test_verified"],
-            "virgin_pool_size": blind_suite["virgin_pool_size"],
-            "peeked_excluded_count": blind_suite["peeked_excluded_count"],
-            "skipped_matchups_no_virgin_test": blind_suite["skipped_matchups_no_virgin_test"],
-            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in blind_suite["scenarios"])),
-            "by_split": dict(Counter(s["pro_origin_split"] for s in blind_suite["scenarios"])),
-            "by_map": dict(Counter(s["map"] for s in blind_suite["scenarios"])),
-            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in blind_suite["scenarios"])),
-            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in blind_suite["scenarios"])),
-            "multifront_count": sum(1 for s in blind_suite["scenarios"] if s.get("fights")),
-            "geometry": suite_gap_summary(blind_suite["scenarios"]),
         }
+
+        if args.test_replays_dir is not None:
+            blind_suite = build_pro_authentic_test_blind_suite(
+                args.battles,
+                args.test_replays_dir,
+                args.splits,
+                args.maps_dir,
+                args.expansion_contacts,
+                exclude_paths=list(args.exclude_origin_path),
+                dev_origins=_collect_scenario_origins(dev_suite["scenarios"]),
+            )
+            blind_path = args.out_dir / "pro-authentic-test-blind.json"
+            blind_path.write_text(json.dumps(blind_suite, indent=2) + "\n", encoding="utf-8")
+            to_validate.append(("pro-authentic-test-blind", blind_path))
+            # Print aggregate structural/integrity stats only (never individual blind test fights).
+            summary["pro_authentic_test_blind"] = {
+                "path": str(blind_path),
+                "count": len(blind_suite["scenarios"]),
+                "virgin_test_verified": blind_suite["virgin_test_verified"],
+                "virgin_pool_size": blind_suite["virgin_pool_size"],
+                "peeked_excluded_count": blind_suite["peeked_excluded_count"],
+                "skipped_matchups_no_virgin_test": blind_suite["skipped_matchups_no_virgin_test"],
+                "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in blind_suite["scenarios"])),
+                "by_split": dict(Counter(s["pro_origin_split"] for s in blind_suite["scenarios"])),
+                "by_map": dict(Counter(s["map"] for s in blind_suite["scenarios"])),
+                "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in blind_suite["scenarios"])),
+                "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in blind_suite["scenarios"])),
+                "multifront_count": sum(1 for s in blind_suite["scenarios"] if s.get("fights")),
+                "geometry": suite_gap_summary(blind_suite["scenarios"]),
+            }
+
+    if args.train_out is not None:
+        args.train_out.parent.mkdir(parents=True, exist_ok=True)
+        train_suite = build_pro_authentic_train_suite(
+            args.battles,
+            args.orders,
+            args.splits,
+            args.maps_dir,
+            args.expansion_contacts,
+            per_matchup=args.train_per_matchup,
+        )
+        args.train_out.write_text(json.dumps(train_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("pro-authentic-train", args.train_out))
+        summary["pro_authentic_train"] = {
+            "path": str(args.train_out),
+            "count": len(train_suite["scenarios"]),
+            "unique_origins": len(_collect_scenario_origins(train_suite["scenarios"])),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in train_suite["scenarios"])),
+            "by_split": dict(Counter(s["pro_origin_split"] for s in train_suite["scenarios"])),
+            "by_map": dict(Counter(s["map"] for s in train_suite["scenarios"])),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in train_suite["scenarios"])),
+            "by_category": dict(Counter(s["category"] for s in train_suite["scenarios"])),
+            "by_terrain": dict(Counter(s["terrain"] for s in train_suite["scenarios"])),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in train_suite["scenarios"])),
+            "multifront_count": sum(1 for s in train_suite["scenarios"] if s.get("fights")),
+            "geometry": suite_gap_summary(train_suite["scenarios"]),
+        }
+
+    if args.blind_out is not None:
+        args.blind_out.parent.mkdir(parents=True, exist_ok=True)
+        blind_standalone = build_pro_authentic_test_blind_suite(
+            args.battles,
+            args.test_replays_dir,
+            args.splits,
+            args.maps_dir,
+            args.expansion_contacts,
+            exclude_paths=list(args.exclude_origin_path),
+            id_prefix=args.blind_id_prefix,
+            suite_name=args.blind_suite_name,
+        )
+        args.blind_out.write_text(json.dumps(blind_standalone, indent=2) + "\n", encoding="utf-8")
+        to_validate.append((args.blind_suite_name, args.blind_out))
+        # Aggregate structural/integrity stats only (never individual blind test fights).
+        summary["pro_authentic_test_blind_standalone"] = {
+            "path": str(args.blind_out),
+            "suite_name": args.blind_suite_name,
+            "count": len(blind_standalone["scenarios"]),
+            "unique_origins": len(_collect_scenario_origins(blind_standalone["scenarios"])),
+            "virgin_test_verified": blind_standalone["virgin_test_verified"],
+            "virgin_pool_size": blind_standalone["virgin_pool_size"],
+            "peeked_excluded_count": blind_standalone["peeked_excluded_count"],
+            "skipped_matchups_no_virgin_test": blind_standalone["skipped_matchups_no_virgin_test"],
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in blind_standalone["scenarios"])),
+            "by_split": dict(Counter(s["pro_origin_split"] for s in blind_standalone["scenarios"])),
+            "by_map": dict(Counter(s["map"] for s in blind_standalone["scenarios"])),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in blind_standalone["scenarios"])),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in blind_standalone["scenarios"])),
+            "multifront_count": sum(1 for s in blind_standalone["scenarios"] if s.get("fights")),
+            "geometry": suite_gap_summary(blind_standalone["scenarios"]),
+        }
+
+    for label, path in to_validate:
+        errs = validate_catalog_file(path)
+        if errs:
+            raise ValueError(f"Validation failed for {label}: {errs}")
+
     print(json.dumps(summary, indent=2))
     return 0
 

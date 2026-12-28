@@ -109,6 +109,9 @@ impl Launch {
         }
         if self.pro_policy.policy.is_active() {
             report["combat_policy"] = json!(self.pro_policy.policy.as_str());
+            if let Some(path) = &self.pro_policy.log_path {
+                report["pro_log_path"] = json!(path.display().to_string());
+            }
             if self.pro_policy.temperature > 0.0 {
                 report["pro_temperature"] = json!(self.pro_policy.temperature);
             }
@@ -210,6 +213,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         let pro_policy = ProPolicyConfig::resolve(
             opts.combat_policy,
             opts.pro_weights,
+            opts.pro_log_path,
             opts.pro_temperature,
             opts.pro_seed,
         )?;
@@ -262,8 +266,13 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
         });
     }
     let flags = extract_pro_flags(&mut args)?;
-    let pro_policy =
-        ProPolicyConfig::resolve(flags.policy, flags.weights, flags.temperature, flags.seed)?;
+    let pro_policy = ProPolicyConfig::resolve(
+        flags.policy,
+        flags.weights,
+        flags.log_path,
+        flags.temperature,
+        flags.seed,
+    )?;
     let directive = args.last().and_then(|s| combat_flag(s));
     if directive.is_some() {
         args.pop();
@@ -525,6 +534,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
 struct ProFlags {
     policy: Option<CombatPolicy>,
     weights: Option<PathBuf>,
+    log_path: Option<PathBuf>,
     temperature: Option<f32>,
     seed: Option<u64>,
 }
@@ -532,6 +542,7 @@ struct ProFlags {
 fn extract_pro_flags(args: &mut Vec<String>) -> Result<ProFlags, Box<dyn Error>> {
     let mut policy = None;
     let mut weights = None;
+    let mut log_path = None;
     let mut temperature = None;
     let mut seed = None;
     let mut kept = Vec::with_capacity(args.len());
@@ -552,6 +563,14 @@ fn extract_pro_flags(args: &mut Vec<String>) -> Result<ProFlags, Box<dyn Error>>
                 }
                 let val = args.get(i + 1).ok_or("missing value for --pro-weights")?;
                 weights = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--pro-log-path" => {
+                if log_path.is_some() {
+                    return Err("duplicate --pro-log-path".into());
+                }
+                let val = args.get(i + 1).ok_or("missing value for --pro-log-path")?;
+                log_path = Some(PathBuf::from(val));
                 i += 2;
             }
             "--pro-temperature" => {
@@ -586,6 +605,7 @@ fn extract_pro_flags(args: &mut Vec<String>) -> Result<ProFlags, Box<dyn Error>>
     Ok(ProFlags {
         policy,
         weights,
+        log_path,
         temperature,
         seed,
     })
@@ -932,9 +952,13 @@ mod tests {
         assert_eq!(report["pro_seed"], 1337);
 
         let ladder = options(
-            "--GamePort 5002 --StartPort 5100 --race Protoss --caps 540 260 900 --combat-policy pro-hybrid --pro-temperature 0.0 --pro-seed 9",
+            "--GamePort 5002 --StartPort 5100 --race Protoss --caps 540 260 900 --combat-policy pro-hybrid --pro-log-path /tmp/traj.jsonl --pro-temperature 0.0 --pro-seed 9",
         );
         assert_eq!(ladder.pro_policy.policy, CombatPolicy::ProHybrid);
+        assert_eq!(
+            ladder.pro_policy.log_path.as_deref(),
+            Some(std::path::Path::new("/tmp/traj.jsonl"))
+        );
         assert_eq!(ladder.pro_policy.seed, 9);
 
         assert!(

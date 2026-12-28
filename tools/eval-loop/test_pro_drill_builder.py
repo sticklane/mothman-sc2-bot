@@ -368,6 +368,35 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
             self.assertEqual(env2["MOTHMAN_PRO_WEIGHTS"], "/pro-weights-p2/v2_p2.json")
             self.assertEqual(env2["MOTHMAN_PRO_TEMPERATURE"], "0.75")
             self.assertEqual(env2["MOTHMAN_PRO_SEED"], "22")
+            self.assertNotIn("MOTHMAN_PRO_LOG_PATH", env1)
+            self.assertNotIn("MOTHMAN_PRO_LOG_PATH", env2)
+
+            # Opt-in --log-pro-trajectories mounts writable log dir and maps per-side MOTHMAN_PRO_LOG_PATH.
+            traj_dir = root / "case-traj"
+            ns_log = Namespace(
+                **vars(ns),
+                log_pro_trajectories=True,
+                pro_traj_dir=str(traj_dir),
+            )
+            log_mounts, log_meta = ARENA.pro_policy_mounts(ns_log)
+            self.assertIn(f"{traj_dir.resolve()}:/out-pro-traj:rw", log_mounts)
+            self.assertIn("DRILL_P1_PRO_LOG_PATH=/out-pro-traj/p1_pro_traj.jsonl", log_mounts)
+            self.assertIn("DRILL_P2_PRO_LOG_PATH=/out-pro-traj/p2_pro_traj.jsonl", log_mounts)
+            self.assertEqual(log_meta["p1_pro_traj_path"], str(traj_dir.resolve() / "p1_pro_traj.jsonl"))
+            self.assertEqual(log_meta["p2_pro_traj_path"], str(traj_dir.resolve() / "p2_pro_traj.jsonl"))
+            log_env = {}
+            for i in range(len(log_mounts) - 1):
+                if log_mounts[i] == "-e" and "=" in log_mounts[i + 1]:
+                    k, v = log_mounts[i + 1].split("=", 1)
+                    log_env[k] = v
+            self.assertEqual(
+                ARENA.apply_pro_policy_env({}, "p1", log_env)["MOTHMAN_PRO_LOG_PATH"],
+                "/out-pro-traj/p1_pro_traj.jsonl",
+            )
+            self.assertEqual(
+                ARENA.apply_pro_policy_env({}, "p2", log_env)["MOTHMAN_PRO_LOG_PATH"],
+                "/out-pro-traj/p2_pro_traj.jsonl",
+            )
 
             # Verify DuelInputs writes p2_sent.json alongside sent.json without breaking sent.json.
             capture = ARENA.DuelInputs(root / "dual.SC2Replay")
@@ -457,6 +486,142 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--pro-weights") + 1], str(weights))
             self.assertEqual(cmd[cmd.index("--p2-temperature") + 1], "0.75")
             self.assertEqual(cmd[cmd.index("--p2-pro-seed") + 1], "20")
+            self.assertNotIn("--log-pro-trajectories", cmd)
+
+            args_log = Namespace(**vars(args), log_pro_trajectories=True)
+            target_log, _, _, cmd_log = micro_duels.prepare_case(
+                args_log, case, micro_duels.load_roster(arena_dir), micro_duels.load_roster(rival_dir)
+            )
+            self.assertIn("--log-pro-trajectories", cmd_log)
+            self.assertEqual(cmd_log[cmd_log.index("--pro-traj-dir") + 1], str(target_log))
+
+    def test_multifront_concave_footprint_clearance(self):
+        # Verify 3-layer 12-unit multifront concave avoids row/layer collisions and fits tight clearance.
+        p1 = pdb.build_concave_entries(
+            {"marauder": 2, "marine": 7, "ghost": 3},
+            side=1,
+            base_x=3.95,
+            layer_step=1.10,
+            row_step=0.95,
+            spacing=0.90,
+            min_front_x=3.75,
+            max_radius=11.0,
+            max_per_row=8,
+        )
+        p2 = pdb.build_concave_entries(
+            {"zealot": 3, "stalker": 6, "high-templar": 3},
+            side=2,
+            base_x=3.95,
+            layer_step=1.10,
+            row_step=0.95,
+            spacing=0.90,
+            min_front_x=3.75,
+            max_radius=11.0,
+            max_per_row=8,
+        )
+        self.assertGreaterEqual(pdb.min_frontline_gap(p1, p2), 7.5)
+        self.assertLessEqual(pdb.min_frontline_gap(p1, p2), 8.2)
+        for group in (p1, p2):
+            self.assertTrue(all(abs(e[2]) <= 6.5 and abs(e[3]) <= 3.5 for e in group))
+            for i in range(len(group)):
+                for j in range(i + 1, len(group)):
+                    d = math.hypot(group[i][2] - group[j][2], group[i][3] - group[j][3])
+                    self.assertGreaterEqual(d, 0.85, f"crowded pair {group[i]} vs {group[j]}: {d:.2f}")
+
+        # Verify fight_sites checks 1-tile padded footprint around fractional concave offsets (e.g. dx=-7.25).
+        class _CliffTerrain:
+            w = 160
+            h = 160
+
+            def near_start(self, x, y, min_dist=26):
+                return False
+
+            def is_pathable(self, x, y, margin=10):
+                # Block x <= 28 so candidate site (36, 66) passes [-7..+7] (x=29..43)
+                # but fails padded footprint at dx=-7.25 (floor(-8.25)=-9, x=27..28).
+                return margin <= x <= self.w - margin and margin <= y <= self.h - margin and x > 28
+
+        formations = [
+            ({"formation": "concave"}, [("ghost", 1, -7.25, 0.0)], [("stalker", 1, 3.95, 0.0)]),
+            ({"formation": "concave"}, [("ghost", 1, -7.25, 0.0)], [("stalker", 1, 3.95, 0.0)]),
+        ]
+        sites = ARENA.fight_sites(_CliffTerrain(), 2, formations=formations)
+        self.assertEqual(len(sites), 2)
+        for site in sites:
+            self.assertGreaterEqual(site.cx - 9, 29, f"site {site} too close to cliff at x<=28")
+
+    def test_carrier_excluded_from_multifront_and_mirror_capped(self):
+        self.assertIn("carrier", pdb.CONCURRENT_DISALLOWED_UNITS)
+        f1 = {
+            "sha": "e" * 64,
+            "split": "train",
+            "loop": 12000,
+            "own": {"marine": 8, "marauder": 4},
+            "enemy": {"stalker": 6, "carrier": 2, "high-templar": 2},
+            "abilities": ["Stimpack"],
+        }
+        f2 = {
+            "sha": "e" * 64,
+            "split": "train",
+            "loop": 12240,
+            "own": {"marine": 6, "marauder": 4},
+            "enemy": {"stalker": 10, "zealot": 2},
+            "abilities": [],
+        }
+        sc = pdb._make_multifront_scenario(
+            "TvP",
+            [f1, f2],
+            "e" * 64,
+            "train",
+            "TestMap",
+            "AcropolisAIE.SC2Map",
+            ARENA,
+        )
+        for front in sc["fights"]:
+            all_names = {u for u, *_ in front["p1_units"] + front["p2_units"]}
+            self.assertNotIn("carrier", all_names)
+
+        # Single-front Carrier mirror stays capped <= 18/side (<= 36 total debug create cmds).
+        mirror_contact = {
+            "sha": "f" * 64,
+            "split": "train",
+            "side": 1,
+            "match": "PvP",
+            "our_race": "Protoss",
+            "enemy_race": "Protoss",
+            "map_replay": "TestMap",
+            "loop": 14000,
+            "own": {"carrier": 4, "stalker": 20},
+            "enemy": {"carrier": 4, "stalker": 20},
+            "abilities": [],
+        }
+        sc_mirror = pdb._make_concave_scenario(mirror_contact, "AcropolisAIE.SC2Map", ARENA)
+        self.assertLessEqual(len(sc_mirror["p1_units"]) + len(sc_mirror["p2_units"]), 36)
+
+    def test_train_only_integrity_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            splits_p = root / "splits.json"
+            ec_p = root / "ec.json"
+            s_tr = "a" * 64
+            s_res = "b" * 64
+            s_val = "c" * 64
+            s_tst = "d" * 64
+            splits_p.write_text(json.dumps({s_tr: "train", s_res: "train", s_val: "validation", s_tst: "test"}))
+            ec_p.write_text(json.dumps({"scenarios": [{"id": "res", "origin_match_id": s_res}]}))
+
+            pdb.assert_train_only_integrity(
+                [{"id": "ok", "origin_match_id": s_tr, "pro_origin_split": "train"}],
+                splits_p,
+                ec_p,
+            )
+            for label, sha in (("validation", s_val), ("test", s_tst), ("reserved", s_res)):
+                with self.assertRaisesRegex(ValueError, "leakage"):
+                    pdb.assert_train_only_integrity(
+                        [{"id": f"bad-{label}", "origin_match_id": sha, "pro_origin_split": "train"}],
+                        splits_p,
+                        ec_p,
+                    )
 
 
 class TestGeneratedSuitesAndSyntheticBuild(unittest.TestCase):
@@ -577,6 +742,67 @@ class TestGeneratedSuitesAndSyntheticBuild(unittest.TestCase):
                 for row in sc["p1_units"] + sc["p2_units"]:
                     if row[0] not in ("scv", "probe", "drone"):
                         self.assertLess(row[1], 4, f"{sc['id']} stacked combat entry {row}")
+
+        train_p = runtime / "checks/pro-combat-v2.2-stage2/drills/pro-authentic-train.json"
+        if train_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(train_p), [], f"validation failed: {train_p}")
+            train_doc = json.loads(train_p.read_text(encoding="utf-8"))
+            train_scens = train_doc["scenarios"]
+            pdb.assert_train_only_integrity(train_scens, splits_p)
+            self.assertEqual(len(train_scens), 90)
+            self.assertEqual(len({s["id"] for s in train_scens}), 90)
+            self.assertEqual(
+                {f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in train_scens},
+                set(pdb.MATCHUPS),
+            )
+            train_origins = pdb._collect_scenario_origins(train_scens)
+            self.assertEqual(train_origins & dev_origins, set())
+            for sc in train_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                if sc.get("fights"):
+                    for f in sc["fights"]:
+                        gap = pdb.min_frontline_gap(f["p1_units"], f["p2_units"])
+                        self.assertGreaterEqual(gap, 7.0, f"{sc['id']} front gap {gap}")
+                        self.assertLessEqual(gap, 8.5, f"{sc['id']} front gap {gap}")
+                        self.assertTrue(all(row[1] == 1 for row in f["p1_units"] + f["p2_units"]))
+                else:
+                    gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
+                    self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
+                    self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
+                    for row in sc["p1_units"] + sc["p2_units"]:
+                        if row[0] not in ("scv", "probe", "drone"):
+                            self.assertLess(row[1], 4, f"{sc['id']} stacked combat entry {row}")
+
+        blind_v2_p = runtime / "checks/pro-combat-v2.2-stage2/drills/pro-authentic-test-blind-v2.json"
+        if blind_v2_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(blind_v2_p), [], f"validation failed: {blind_v2_p}")
+            blind_v2 = json.loads(blind_v2_p.read_text(encoding="utf-8"))
+            v2_scens = blind_v2["scenarios"]
+            peeked_v2 = pdb.load_peeked_test_origins(
+                splits_p, pdb.DEFAULT_EXPANSION_CONTACTS, [*exclude_paths, blind_p]
+            )
+            pdb.assert_blind_test_integrity(v2_scens, splits_p, peeked_v2, dev_origins=dev_origins)
+            blind_v1_origins = pdb._collect_scenario_origins(blind["scenarios"])
+            blind_v2_origins = pdb._collect_scenario_origins(v2_scens)
+            self.assertEqual(blind_v1_origins & blind_v2_origins, set())
+            self.assertGreaterEqual(len(v2_scens), 18)
+            for sc in v2_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                if sc.get("fights"):
+                    for f in sc["fights"]:
+                        all_names = {u for u, *_ in f["p1_units"] + f["p2_units"]}
+                        self.assertNotIn("carrier", all_names)
+                        gap = pdb.min_frontline_gap(f["p1_units"], f["p2_units"])
+                        self.assertGreaterEqual(gap, 7.0, f"{sc['id']} front gap {gap}")
+                        self.assertLessEqual(gap, 8.5, f"{sc['id']} front gap {gap}")
+                        self.assertTrue(all(row[1] == 1 for row in f["p1_units"] + f["p2_units"]))
+                else:
+                    gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
+                    self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
+                    self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
+                    for row in sc["p1_units"] + sc["p2_units"]:
+                        if row[0] not in ("scv", "probe", "drone"):
+                            self.assertLess(row[1], 4, f"{sc['id']} stacked combat entry {row}")
 
 
 if __name__ == "__main__":

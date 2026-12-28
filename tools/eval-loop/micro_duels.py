@@ -238,6 +238,8 @@ def prepare_case(args, row, own, rivals):
         val = getattr(args, attr, None)
         if val is not None and str(val) != "":
             command.extend([flag, str(val)])
+    if getattr(args, "log_pro_trajectories", False):
+        command.extend(["--log-pro-trajectories", "--pro-traj-dir", str(target)])
     # Isolated controls inherit the parent battle's map orientation.
     start = starting_position(args.start_from, case.get("start_from_id", name))
     if start is not None:
@@ -434,6 +436,12 @@ def main(argv=None):
     launching.add_argument("--p2-temperature", type=float, default=None)
     launching.add_argument("--p1-pro-seed", type=int, default=None)
     launching.add_argument("--p2-pro-seed", type=int, default=None)
+    launching.add_argument(
+        "--log-pro-trajectories",
+        action="store_true",
+        default=False,
+        help="Opt-in live policy trajectory logging (saves p1_pro_traj.jsonl and p2_pro_traj.jsonl per case)",
+    )
     launching.add_argument("--jobs", type=int, default=1)
     launching.add_argument(
         "--two-base-release-loop",

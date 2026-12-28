@@ -1,0 +1,934 @@
+"""Unit tests for pro_combat_stage2.py (Stage-2 live-state KL-AWR trainer)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from pro_combat_schema import (
+    ACTOR_FEAT_DIM,
+    ACTOR_LIVE_COLS,
+    ALLY_FEAT_DIM,
+    ALLY_LIVE_COLS,
+    ENEMY_FEAT_DIM,
+    ENEMY_LIVE_COLS,
+    K_ALLIES,
+    K_ENEMIES,
+    NUM_ACTIONS,
+    PREV_EMB_DIM,
+    PREV_HISTORY_LEN,
+    RACES,
+    UNIT_EMB_DIM,
+    WORKER_FEAT_DIM,
+    load_bundle,
+    reference_forward,
+    reference_worker_forward,
+    unit_idx,
+    validate_bundle,
+)
+from pro_combat_stage2 import (
+    Stage2Config,
+    build_live_dataset,
+    discover_duels,
+    kl_categorical,
+    live_column_norms,
+    load_bundle_into_net,
+    parse_traj_jsonl,
+    register_live_grad_hooks,
+    stage2_live_awr_loss,
+    train_stage2,
+    unlock_live_columns,
+    validate_duel_origin,
+)
+from train_pro_combat_v2 import ProCombatV2Net, WorkerDefenseNet, export_bundle
+
+
+def _make_splits_and_reserved(tmp: Path) -> tuple[Path, Path, dict[str, str]]:
+    shas = {
+        "train_a": "a" * 64,
+        "train_b": "b" * 64,
+        "train_reserved": "c" * 64,
+        "val_a": "d" * 64,
+        "test_2026": "e" * 64,
+    }
+    splits = {
+        shas["train_a"]: "train",
+        shas["train_b"]: "train",
+        shas["train_reserved"]: "train",
+        shas["val_a"]: "validation",
+        shas["test_2026"]: "test",
+    }
+    reserved = {
+        "scenarios": [
+            {"id": "res_1", "origin_match_id": shas["train_reserved"]},
+            {"id": "res_2", "origin_match_id": shas["test_2026"]},
+        ]
+    }
+    sp = tmp / "splits.json"
+    rp = tmp / "reserved.json"
+    sp.write_text(json.dumps(splits))
+    rp.write_text(json.dumps(reserved))
+    return sp, rp, shas
+
+
+def _combat_row(
+    *,
+    tick: int = 240,
+    front_id: int = 1,
+    unit_tag: int = (1 << 32) | 101,
+    unit_kind: int = 74,
+    race: str = "P",
+    chosen_action: int = 1,
+    prev_orders: list[int] | None = None,
+    hp_frac: float = 0.90,
+    energy_frac: float = 0.0,
+    weapon_ready: float = 1.0,
+    high_ground: float = 0.25,
+    enemy_specs: list[tuple[int, int, float, float, float, float]] | None = None,
+    target_slot: int = -1,
+    target_unit_tag: int = 0,
+    ability_idx: int = -1,
+    emitted: bool = True,
+    x: float = 20.0,
+    y: float = 20.0,
+    nearest_enemy_dist: float = 4.5,
+    move_pred: list[float] | None = None,
+) -> dict:
+    """Build one Rust-exact CombatLogRecord dictionary."""
+    af = [0.0] * ACTOR_FEAT_DIM
+    r_i = {"T": 0, "P": 1, "Z": 2}[race]
+    af[r_i * 3] = 1.0
+    af[9] = min(nearest_enemy_dist / 16.0, 1.0)
+    af[28] = 0.25
+    af[37] = 1.0
+    af[38] = hp_frac
+    af[39] = energy_frac
+    af[40] = weapon_ready
+    af[41] = high_ground
+
+    e_specs = enemy_specs or [
+        (48, (1 << 32) | 201, 4.5, 1.0, 0.90, 0.0),
+        (48, (1 << 32) | 202, 5.0, 1.0, 0.20, 0.0),
+    ]
+    e_idx = [0] * K_ENEMIES
+    e_mask = [0.0] * K_ENEMIES
+    e_feats = [[0.0] * ENEMY_FEAT_DIM for _ in range(K_ENEMIES)]
+    e_tags = [0] * K_ENEMIES
+    for k, (ekind, etag, edist, in_reach, ehp, esh) in enumerate(e_specs[:K_ENEMIES]):
+        e_idx[k] = unit_idx(ekind)
+        e_mask[k] = 1.0
+        e_tags[k] = etag
+        e_feats[k][0] = min(edist / 16.0, 1.0)
+        e_feats[k][2] = min(edist / 16.0, 1.0)
+        e_feats[k][4] = in_reach
+        e_feats[k][13] = 1.0
+        e_feats[k][14] = ehp
+        e_feats[k][15] = esh
+
+    a_idx = [0] * K_ALLIES
+    a_mask = [0.0] * K_ALLIES
+    a_feats = [[0.0] * ALLY_FEAT_DIM for _ in range(K_ALLIES)]
+    a_idx[0] = unit_idx(unit_kind)
+    a_mask[0] = 1.0
+    a_feats[0][0] = -0.1
+    a_feats[0][2] = 0.15
+    a_feats[0][8] = 0.75
+
+    return {
+        "kind": "combat",
+        "tick": tick,
+        "front_id": front_id,
+        "unit_tag": unit_tag,
+        "unit_kind": unit_kind,
+        "race": race,
+        "actor_idx": unit_idx(unit_kind),
+        "prev_orders": prev_orders or [0, 0, 0],
+        "actor_feats": af,
+        "enemy_idx": e_idx,
+        "enemy_mask": e_mask,
+        "enemy_feats": e_feats,
+        "enemy_tags": e_tags,
+        "ally_idx": a_idx,
+        "ally_mask": a_mask,
+        "ally_feats": a_feats,
+        "chosen_action": chosen_action,
+        "action_logits": [0.0] * NUM_ACTIONS,
+        "move_pred": move_pred or [1.0, 0.0, 1.2],
+        "target_slot": target_slot,
+        "target_unit_tag": target_unit_tag,
+        "ability_idx": ability_idx,
+        "emitted": emitted,
+        "hp": hp_frac * 80.0,
+        "shield": hp_frac * 80.0,
+        "energy": energy_frac * 200.0,
+        "cooldown": 0.0 if weapon_ready >= 0.5 else 15.0,
+        "x": x,
+        "y": y,
+        "nearest_enemy_dist": nearest_enemy_dist,
+    }
+
+
+def _write_duel(
+    duel_dir: Path,
+    *,
+    scenario_id: str,
+    origin_match_id: str,
+    p1_rows: list[dict],
+    p2_rows: list[dict],
+    deaths: list[dict] | None = None,
+    scoring_mode: str = "combat",
+    category: str = "kiting-concave",
+    arena_extra: dict | None = None,
+    fights: list[dict] | None = None,
+) -> None:
+    duel_dir.mkdir(parents=True, exist_ok=True)
+    case_item: dict = {
+        "id": scenario_id,
+        "origin_match_id": origin_match_id,
+        "scoring_mode": scoring_mode,
+        "category": category,
+    }
+    if fights is not None:
+        case_item["fights"] = fights
+    (duel_dir / "case.json").write_text(
+        json.dumps({"schema_version": 3, "scenarios": [case_item]})
+    )
+    arena_item: dict = {
+        "id": scenario_id,
+        "origin_match_id": origin_match_id,
+        "start_loop": 200,
+        "scoring_mode": scoring_mode,
+        "category": category,
+    }
+    if arena_extra:
+        arena_item.update(arena_extra)
+    (duel_dir / "arena.json").write_text(json.dumps({"scenarios": [arena_item]}))
+    (duel_dir / "p1_pro_traj.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in p1_rows)
+    )
+    (duel_dir / "p2_pro_traj.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in p2_rows)
+    )
+    if deaths is not None:
+        (duel_dir / "deaths.json").write_text(json.dumps({"deaths": deaths}))
+
+
+def _write_synthetic_offline_npz(
+    out_dir: Path,
+    shas: dict[str, str],
+) -> None:
+    rng = np.random.default_rng(77)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for split_name, game_sha, n_rows in (
+        ("train", shas["train_a"], 96),
+        ("validation", shas["val_a"], 48),
+    ):
+        race = np.array([i % 3 for i in range(n_rows)], dtype=np.int64)
+        ak = np.array(
+            [[unit_idx(48), unit_idx(74), unit_idx(110)][r] for r in race],
+            dtype=np.int64,
+        )
+        prev = rng.integers(0, 6, size=(n_rows, PREV_HISTORY_LEN), dtype=np.int64)
+        af = np.zeros((n_rows, ACTOR_FEAT_DIM), dtype=np.float32)
+        for i, r in enumerate(race):
+            af[i, r * 3] = 1.0
+            af[i, 9] = float(rng.uniform(0.15, 0.75))
+            af[i, 28] = 0.25
+        # Strictly offline: live columns [37..42] remain exact 0.0.
+        ek = np.zeros((n_rows, K_ENEMIES), dtype=np.int64)
+        em = np.zeros((n_rows, K_ENEMIES), dtype=np.float32)
+        ef = np.zeros((n_rows, K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32)
+        ek[:, 0] = unit_idx(48)
+        ek[:, 1] = unit_idx(74)
+        em[:, :2] = 1.0
+        ef[:, 0, :5] = [0.25, 0.0, 0.25, 0.4, 1.0]
+        ef[:, 1, :5] = [0.35, 0.1, 0.36, 0.6, 1.0]
+        fk = np.zeros((n_rows, K_ALLIES), dtype=np.int64)
+        fm = np.zeros((n_rows, K_ALLIES), dtype=np.float32)
+        ff = np.zeros((n_rows, K_ALLIES, ALLY_FEAT_DIM), dtype=np.float32)
+        fk[:, 0] = ak
+        fm[:, 0] = 1.0
+        ff[:, 0, :3] = [-0.1, 0.05, 0.12]
+
+        y_act = np.array([i % NUM_ACTIONS for i in range(n_rows)], dtype=np.int64)
+        y_mv = np.zeros((n_rows, 3), dtype=np.float32)
+        y_mv[:, 0] = 1.0
+        y_mv[:, 2] = 1.2
+        m_mv = np.isin(y_act, [1, 2, 4, 5, 6, 7, 8, 12]).astype(np.float32)
+        y_tgt = np.where(y_act == 3, 0, -1).astype(np.int64)
+        y_ab = np.where(y_act == 11, 0, np.where(y_act == 12, 13, np.where(y_act == 13, 9, -1))).astype(
+            np.int64
+        )
+        np.savez_compressed(
+            out_dir / f"{split_name}_combat.npz",
+            race_idx=race,
+            actor_kind_idx=ak,
+            prev_orders=prev,
+            actor_feats=af,
+            enemy_kind_idx=ek,
+            enemy_mask=em,
+            enemy_feats=ef,
+            ally_kind_idx=fk,
+            ally_mask=fm,
+            ally_feats=ff,
+            action_label=y_act,
+            move_target=y_mv,
+            move_mask=m_mv,
+            target_slot=y_tgt,
+            ability_label=y_ab,
+            weight=np.ones(n_rows, dtype=np.float32),
+            game_idx=np.zeros(n_rows, dtype=np.int64),
+            tracker_lag=np.full(n_rows, 12, dtype=np.int64),
+            game_shas=np.array([game_sha]),
+        )
+        np.savez_compressed(
+            out_dir / f"{split_name}_worker.npz",
+            race_idx=np.array([0, 1, 2], dtype=np.int64),
+            enemy_kind_idx=np.array([unit_idx(48), unit_idx(74), unit_idx(105)], dtype=np.int64),
+            worker_feats=np.zeros((3, WORKER_FEAT_DIM), dtype=np.float32),
+            worker_label=np.array([0, 1, 2], dtype=np.int64),
+            weight=np.ones(3, dtype=np.float32),
+        )
+
+
+def _make_stage1_bundle(path: Path) -> dict:
+    torch.manual_seed(123)
+    net = ProCombatV2Net(dropout=0.0)
+    wnet = WorkerDefenseNet()
+    cal = {r: {"temperature": 1.0, "noop_bias": 0.0, "cast_bias": 0.0} for r in RACES}
+    bundle = export_bundle(net, cal, wnet)
+    path.write_text(json.dumps(bundle))
+    return bundle
+
+
+class TestProCombatStage2(unittest.TestCase):
+    def test_leakage_guard_rejects_validation_test_reserved_and_secondary_origins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            splits = json.loads(sp.read_text())
+            reserved = {
+                s["origin_match_id"] for s in json.loads(rp.read_text())["scenarios"]
+            }
+
+            # Valid train origin passes
+            self.assertEqual(
+                validate_duel_origin(shas["train_a"], splits, reserved, "ok"),
+                shas["train_a"],
+            )
+            # Validation, test, RESERVED (even in train), missing, unknown all fail
+            for bad in (
+                shas["val_a"],
+                shas["test_2026"],
+                shas["train_reserved"],
+                "",
+                None,
+                "f" * 64,
+            ):
+                with self.assertRaises(ValueError):
+                    validate_duel_origin(bad, splits, reserved, "bad")
+
+            # Multi-front duel with train primary but test secondary fight origin must fail
+            bad_mf = tmp / "arm" / "mf_bad"
+            _write_duel(
+                bad_mf,
+                scenario_id="mf_bad",
+                origin_match_id=shas["train_a"],
+                p1_rows=[_combat_row()],
+                p2_rows=[_combat_row()],
+                fights=[
+                    {"source": {"origin_sha": shas["train_b"]}},
+                    {"source": {"origin_sha": shas["test_2026"]}},
+                ],
+            )
+            with self.assertRaises(ValueError):
+                discover_duels([tmp / "arm"], splits, reserved)
+
+            # case.json vs arena.json origin_match_id mismatch must fail
+            mismatch_dir = tmp / "arm_mm" / "mm_1"
+            _write_duel(
+                mismatch_dir,
+                scenario_id="mm_1",
+                origin_match_id=shas["train_a"],
+                p1_rows=[_combat_row()],
+                p2_rows=[_combat_row()],
+            )
+            arena = json.loads((mismatch_dir / "arena.json").read_text())
+            arena["scenarios"][0]["origin_match_id"] = shas["train_b"]
+            (mismatch_dir / "arena.json").write_text(json.dumps(arena))
+            with self.assertRaises(ValueError):
+                discover_duels([tmp / "arm_mm"], splits, reserved)
+
+    def test_jsonl_ingestion_exact_rust_schema_and_worker_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "p1_pro_traj.jsonl"
+            r_target = _combat_row(
+                chosen_action=3,
+                target_slot=1,
+                target_unit_tag=(1 << 32) | 202,
+                emitted=True,
+            )
+            r_blink_override = _combat_row(
+                chosen_action=12,
+                ability_idx=13,
+                hp_frac=0.22,
+                move_pred=[0.95, 0.05, 1.8],  # forward pre-override pred on wounded Blink
+                target_unit_tag=0,
+                emitted=True,
+            )
+            r_worker = {
+                "kind": "worker",
+                "tick": 244,
+                "unit_tag": (1 << 32) | 501,
+                "unit_kind": 84,
+                "race": "P",
+                "enemy_idx": 12,
+                "worker_feats": [0.0] * WORKER_FEAT_DIM,
+                "chosen_action": 1,
+                "worker_logits": [0.0] * 5,
+                "emitted": True,
+                "hp": 20.0,
+                "shield": 20.0,
+                "x": 15.0,
+                "y": 15.0,
+                "nearest_enemy_dist": 4.0,
+            }
+            p.write_text(
+                json.dumps(r_target)
+                + "\n"
+                + json.dumps(r_worker)
+                + "\n"
+                + json.dumps(r_blink_override)
+                + "\n"
+                + '{"truncated_json": \n'
+            )
+            rows, stats = parse_traj_jsonl(p, side=1)
+            self.assertEqual(stats["combat_rows"], 2)
+            self.assertEqual(stats["worker_skipped"], 1)
+            self.assertEqual(stats["malformed_skipped"], 1)
+            self.assertEqual(rows[0]["target_slot"], 1)
+            self.assertEqual(rows[0]["target_tag"], (1 << 32) | 202)
+            self.assertEqual(rows[0]["race_idx"], 1)
+            self.assertIsNone(rows[1]["target_tag"])
+            self.assertEqual(rows[1]["ability_idx"], 13)
+            # Forward pre-override move_pred on wounded Blink must be masked out.
+            self.assertEqual(rows[1]["move_mask"], 0.0)
+
+    def test_per_front_isolation_paired_credit_and_dense_micro_shaping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+
+            # Paired 2-arm multi-front scenario:
+            # Front A at (20, 20): Arm 1 WINS trade; Arm 2 LOSES trade.
+            # Front B at (100, 100): Arm 1 LOSES trade; Arm 2 WINS trade.
+            # Also deliberately use different front_id numbers between arms (10/20 vs 88/99)
+            # to verify spatial-centroid front pairing!
+            p1_a1 = [
+                # Row 0: Front A wounded Stalker retreats and survives -> high credit
+                _combat_row(
+                    tick=240,
+                    front_id=10,
+                    unit_tag=(1 << 32) | 1001,
+                    hp_frac=0.25,
+                    chosen_action=6,
+                    x=20.0,
+                    y=20.0,
+                    emitted=True,
+                ),
+                # Row 1: Front A DirectTarget on low-HP enemy that dies within 24 loops
+                _combat_row(
+                    tick=240,
+                    front_id=10,
+                    unit_tag=(1 << 32) | 1002,
+                    hp_frac=0.90,
+                    weapon_ready=1.0,
+                    chosen_action=3,
+                    target_slot=1,
+                    target_unit_tag=(1 << 32) | 2002,
+                    enemy_specs=[
+                        (48, (1 << 32) | 2001, 4.5, 1.0, 0.95, 0.0),
+                        (48, (1 << 32) | 2002, 5.0, 1.0, 0.20, 0.0),
+                    ],
+                    x=21.0,
+                    y=20.0,
+                    emitted=True,
+                ),
+                # Row 2: Front A healthy weapon-ready unit cancels shot with Move (penalized)
+                _combat_row(
+                    tick=244,
+                    front_id=10,
+                    unit_tag=(1 << 32) | 1002,
+                    hp_frac=0.90,
+                    weapon_ready=1.0,
+                    chosen_action=7,
+                    x=21.0,
+                    y=20.0,
+                    emitted=True,
+                ),
+                # Row 3: Front B wounded Stalker stays and dies within 36 loops -> low credit
+                _combat_row(
+                    tick=240,
+                    front_id=20,
+                    unit_tag=(1 << 32) | 1003,
+                    hp_frac=0.25,
+                    chosen_action=1,
+                    x=100.0,
+                    y=100.0,
+                    emitted=True,
+                ),
+                # Row 4: Front A unemitted suppressed Move -> awr_weight == 0.0
+                _combat_row(
+                    tick=248,
+                    front_id=10,
+                    unit_tag=(1 << 32) | 1002,
+                    chosen_action=4,
+                    emitted=False,
+                    x=21.0,
+                    y=20.0,
+                ),
+                # Row 5: Front A NoOp (emitted=False is normal for NoOp -> awr_weight > 0)
+                _combat_row(
+                    tick=252,
+                    front_id=10,
+                    unit_tag=(1 << 32) | 1002,
+                    chosen_action=0,
+                    emitted=False,
+                    x=21.0,
+                    y=20.0,
+                ),
+            ]
+            deaths_a1 = [
+                # Front A enemy kills (P1 wins Front A)
+                {"tag": 2002, "loop": 252, "owner": 2, "unit_id": 74, "x": 22.0, "y": 20.0, "value": 175.0},
+                {"tag": 2003, "loop": 260, "owner": 2, "unit_id": 74, "x": 22.0, "y": 20.0, "value": 175.0},
+                # Front B friendly death (P1 loses Front B; tag 1003 dies at 256 <= 240+36)
+                {"tag": 1003, "loop": 256, "owner": 1, "unit_id": 74, "x": 100.0, "y": 100.0, "value": 175.0},
+            ]
+            _write_duel(
+                tmp / "arm1" / "mf_scen",
+                scenario_id="mf_scen",
+                origin_match_id=shas["train_a"],
+                p1_rows=p1_a1,
+                p2_rows=[],
+                deaths=deaths_a1,
+            )
+
+            p1_a2 = [
+                # Row 6: Front A (labeled front_id=88) loses trade in Arm 2
+                _combat_row(
+                    tick=240,
+                    front_id=88,
+                    unit_tag=(1 << 32) | 3001,
+                    hp_frac=0.90,
+                    weapon_ready=1.0,
+                    chosen_action=1,
+                    x=20.5,
+                    y=20.5,
+                    emitted=True,
+                ),
+                # Row 7: Front B (labeled front_id=99) wins trade in Arm 2
+                _combat_row(
+                    tick=240,
+                    front_id=99,
+                    unit_tag=(1 << 32) | 3002,
+                    hp_frac=0.90,
+                    weapon_ready=1.0,
+                    chosen_action=1,
+                    x=99.5,
+                    y=100.5,
+                    emitted=True,
+                ),
+            ]
+            deaths_a2 = [
+                {"tag": 3001, "loop": 260, "owner": 1, "unit_id": 74, "x": 20.5, "y": 20.5, "value": 175.0},
+                {"tag": 4001, "loop": 260, "owner": 2, "unit_id": 74, "x": 100.0, "y": 100.0, "value": 175.0},
+            ]
+            _write_duel(
+                tmp / "arm2" / "mf_scen",
+                scenario_id="mf_scen",
+                origin_match_id=shas["train_a"],
+                p1_rows=p1_a2,
+                p2_rows=[],
+                deaths=deaths_a2,
+            )
+
+            # Econ mineral-defense scenario: Arm 1 loses 0 workers, Arm 2 loses 3 workers
+            _write_duel(
+                tmp / "arm1" / "econ_scen",
+                scenario_id="econ_scen",
+                origin_match_id=shas["train_b"],
+                p1_rows=[_combat_row(tick=240, front_id=1, unit_tag=(1 << 32) | 5001, chosen_action=1)],
+                p2_rows=[],
+                deaths=[],
+                scoring_mode="mineral-defense",
+                category="runby-defense",
+                arena_extra={"workers_lost": 0, "net_econ_score": 1400.0, "pass_net_econ_min": 900.0},
+            )
+            _write_duel(
+                tmp / "arm2" / "econ_scen",
+                scenario_id="econ_scen",
+                origin_match_id=shas["train_b"],
+                p1_rows=[_combat_row(tick=240, front_id=1, unit_tag=(1 << 32) | 5002, chosen_action=1)],
+                p2_rows=[],
+                deaths=[
+                    {"tag": 6001, "loop": 250, "owner": 1, "unit_id": 84, "x": 20.0, "y": 20.0, "value": 50.0, "is_worker": True},
+                    {"tag": 6002, "loop": 254, "owner": 1, "unit_id": 84, "x": 20.0, "y": 20.0, "value": 50.0, "is_worker": True},
+                    {"tag": 6003, "loop": 258, "owner": 1, "unit_id": 84, "x": 20.0, "y": 20.0, "value": 50.0, "is_worker": True},
+                ],
+                scoring_mode="mineral-defense",
+                category="runby-defense",
+                arena_extra={"workers_lost": 3, "net_econ_score": 400.0, "pass_net_econ_min": 900.0},
+            )
+
+            tensors, summary = build_live_dataset(
+                [tmp / "arm1", tmp / "arm2"], splits_path=sp, reserved_path=rp
+            )
+            adv = tensors["advantage"].numpy()
+            w = tensors["awr_weight"].numpy()
+
+            # Arm order is arm1/econ_scen (row 0), arm1/mf_scen (rows 1..6),
+            # arm2/econ_scen (row 7), arm2/mf_scen (rows 8..9).
+            # Check paired groups matched cleanly across arms (econ + Front A + Front B = 3).
+            self.assertEqual(summary["paired_front_groups"], 3)
+            # Econ: 0 workers lost (row 0) > 3 workers lost (row 7)
+            self.assertGreater(adv[0], adv[7] + 1.0)
+            # Wounded retreat+survive (row 1) > wounded stay+die on losing Front B (row 4)
+            self.assertGreater(adv[1], adv[4] + 2.0)
+            # Low-HP lethal focus-fire (row 2) > healthy weapon-ready Move cancel (row 3)
+            self.assertGreater(adv[2], adv[3] + 1.0)
+            # Cross-front isolation in Arm 2: winning Front B (row 9) > losing Front A (row 8)
+            self.assertGreater(adv[9], adv[8] + 1.0)
+            # Unemitted non-NoOp (row 5) gets awr_weight == 0.0; NoOp (row 6) keeps awr_weight > 0
+            self.assertEqual(float(w[5]), 0.0)
+            self.assertGreater(float(w[6]), 0.0)
+
+    def test_live_column_unlock_zero_offline_drift_and_nonzero_gradient_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bundle = _make_stage1_bundle(tmp / "stage1.json")
+            net, _, _ = load_bundle_into_net(bundle, dropout=0.0)
+            anchor = copy.deepcopy(net).eval()
+
+            # Stage-1 live column norms start at exact 0.0
+            self.assertEqual(live_column_norms(net), {
+                "actor_live_l2": 0.0,
+                "enemy_live_l2": 0.0,
+                "ally_live_l2": 0.0,
+            })
+
+            norms = unlock_live_columns(net, init_std=0.02, seed=42)
+            self.assertGreater(norms["actor_live_l2"], 0.0)
+            self.assertGreater(norms["enemy_live_l2"], 0.0)
+            self.assertGreater(norms["ally_live_l2"], 0.0)
+
+            # Offline input (live cols == 0) must have EXACT 0.0 drift after unlock!
+            af_off = torch.zeros(4, ACTOR_FEAT_DIM)
+            af_off[:, 0] = 1.0
+            ef_off = torch.zeros(4, K_ENEMIES, ENEMY_FEAT_DIM)
+            ef_off[:, 0, 2] = 0.3
+            ff_off = torch.zeros(4, K_ALLIES, ALLY_FEAT_DIM)
+            ff_off[:, 0, 2] = 0.2
+            args_off = (
+                torch.tensor([0, 1, 2, 0]),
+                torch.tensor([unit_idx(48), unit_idx(74), unit_idx(110), unit_idx(50)]),
+                torch.zeros(4, PREV_HISTORY_LEN, dtype=torch.long),
+                af_off,
+                torch.full((4, K_ENEMIES), unit_idx(48), dtype=torch.long),
+                torch.tensor([[1, 1, 0, 0, 0, 0, 0, 0]] * 4, dtype=torch.float32),
+                ef_off,
+                torch.full((4, K_ALLIES), unit_idx(48), dtype=torch.long),
+                torch.tensor([[1, 0, 0, 0, 0, 0, 0, 0]] * 4, dtype=torch.float32),
+                ff_off,
+            )
+            net.eval()
+            with torch.no_grad():
+                o1 = net(*args_off)[0]
+                o0 = anchor(*args_off)[0]
+            self.assertLess(float((o1 - o0).abs().max()), 1e-6)
+
+            # Live input must flow non-zero gradients into ALL unlocked live columns!
+            af_live = af_off.clone()
+            af_live[:, 37:42] = torch.tensor([1.0, 0.25, 0.60, 1.0, 0.50])
+            ef_live = ef_off.clone()
+            ef_live[:, :2, 13:16] = torch.tensor([[1.0, 0.9, 0.4], [1.0, 0.2, 0.1]])
+            ff_live = ff_off.clone()
+            ff_live[:, 0, 8] = 0.55
+            live_batch = {
+                "race_idx": args_off[0],
+                "actor_kind_idx": args_off[1],
+                "prev_orders": args_off[2],
+                "actor_feats": af_live,
+                "enemy_kind_idx": args_off[4],
+                "enemy_mask": args_off[5],
+                "enemy_feats": ef_live,
+                "ally_kind_idx": args_off[7],
+                "ally_mask": args_off[8],
+                "ally_feats": ff_live,
+                "action_label": torch.tensor([3, 6, 1, 13]),
+                "move_target": torch.tensor([[1.0, 0.0, 1.0]] * 4),
+                "move_mask": torch.tensor([0.0, 1.0, 1.0, 0.0]),
+                "target_slot": torch.tensor([1, -1, -1, 0]),
+                "ability_label": torch.tensor([-1, -1, -1, 9]),
+                "awr_weight": torch.tensor([2.5, 3.0, 0.8, 1.5]),
+            }
+            cfg = Stage2Config()
+            net.train()
+            loss_awr, kl_live, _ = stage2_live_awr_loss(
+                net, anchor, live_batch, torch.arange(4), torch.device("cpu"), cfg
+            )
+            (loss_awr + 0.25 * kl_live).backward()
+
+            actor_offset = UNIT_EMB_DIM + PREV_HISTORY_LEN * PREV_EMB_DIM
+            a_cols = [actor_offset + c for c in ACTOR_LIVE_COLS]
+            e_cols = [UNIT_EMB_DIM + c for c in ENEMY_LIVE_COLS]
+            f_cols = [UNIT_EMB_DIM + c for c in ALLY_LIVE_COLS]
+
+            g_actor = float(net.fc0.weight.grad[:, a_cols].norm())
+            g_enemy = float(net.enemy_fc1.weight.grad[:, e_cols].norm())
+            g_ally = float(net.ally_fc1.weight.grad[:, f_cols].norm())
+            g_off_before = float(net.fc0.weight.grad[:, 0].norm())
+            self.assertGreater(g_actor, 1e-6)
+            self.assertGreater(g_enemy, 1e-6)
+            self.assertGreater(g_ally, 1e-6)
+
+            # Verify live_lr_mult hook scales ONLY live columns by 4x!
+            net.zero_grad()
+            hooks = register_live_grad_hooks(net, live_lr_mult=4.0)
+            try:
+                loss_awr2, kl_live2, _ = stage2_live_awr_loss(
+                    net, anchor, live_batch, torch.arange(4), torch.device("cpu"), cfg
+                )
+                (loss_awr2 + 0.25 * kl_live2).backward()
+                self.assertAlmostEqual(
+                    float(net.fc0.weight.grad[:, a_cols].norm()) / g_actor, 4.0, places=4
+                )
+                self.assertAlmostEqual(
+                    float(net.fc0.weight.grad[:, 0].norm()), g_off_before, places=5
+                )
+            finally:
+                for h in hooks:
+                    h.remove()
+
+    def test_kl_anchor_constraint_and_safe_masked_kl(self) -> None:
+        # Masked KL must be finite and exact 0.0 on identical logits or single-enemy rows.
+        logits = torch.tensor([[1.0, 2.0, -1e9, -1e9], [0.5, -1e9, -1e9, -1e9]])
+        mask = torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+        kl_zero = kl_categorical(logits, logits, mask=mask)
+        self.assertTrue(torch.isfinite(kl_zero))
+        self.assertLess(float(kl_zero.abs()), 1e-6)
+
+        # Higher kl_weight must strictly bound policy drift vs frozen anchor.
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _make_stage1_bundle(Path(td) / "stage1.json")
+            base_net, _, _ = load_bundle_into_net(bundle, dropout=0.0)
+            anchor = copy.deepcopy(base_net).eval()
+
+            rows = [
+                _combat_row(
+                    tick=240 + 4 * i,
+                    race=["T", "P", "Z"][i % 3],
+                    unit_kind=[48, 74, 110][i % 3],
+                    hp_frac=0.20,
+                    chosen_action=6,
+                )
+                for i in range(16)
+            ]
+            batch = {
+                "race_idx": torch.tensor([i % 3 for i in range(16)], dtype=torch.long),
+                "actor_kind_idx": torch.tensor([r["actor_idx"] for r in rows], dtype=torch.long),
+                "prev_orders": torch.tensor([r["prev_orders"] for r in rows], dtype=torch.long),
+                "actor_feats": torch.tensor([r["actor_feats"] for r in rows], dtype=torch.float32),
+                "enemy_kind_idx": torch.tensor([r["enemy_idx"] for r in rows], dtype=torch.long),
+                "enemy_mask": torch.tensor([r["enemy_mask"] for r in rows], dtype=torch.float32),
+                "enemy_feats": torch.tensor([r["enemy_feats"] for r in rows], dtype=torch.float32),
+                "ally_kind_idx": torch.tensor([r["ally_idx"] for r in rows], dtype=torch.long),
+                "ally_mask": torch.tensor([r["ally_mask"] for r in rows], dtype=torch.float32),
+                "ally_feats": torch.tensor([r["ally_feats"] for r in rows], dtype=torch.float32),
+                "action_label": torch.full((16,), 6, dtype=torch.long),
+                "move_target": torch.tensor([[-1.0, 0.0, 1.8]] * 16, dtype=torch.float32),
+                "move_mask": torch.ones(16, dtype=torch.float32),
+                "target_slot": torch.full((16,), -1, dtype=torch.long),
+                "ability_label": torch.full((16,), -1, dtype=torch.long),
+                "awr_weight": torch.full((16,), 3.0, dtype=torch.float32),
+            }
+
+            kls = {}
+            for kl_w in (0.0, 3.0):
+                net = copy.deepcopy(base_net)
+                unlock_live_columns(net, init_std=0.01, seed=7)
+                opt = torch.optim.AdamW(net.parameters(), lr=5e-3)
+                cfg = Stage2Config(kl_weight=kl_w)
+                for _ in range(15):
+                    l_awr, kl_l, _ = stage2_live_awr_loss(
+                        net, anchor, batch, torch.arange(16), torch.device("cpu"), cfg
+                    )
+                    opt.zero_grad()
+                    (l_awr + kl_w * kl_l).backward()
+                    opt.step()
+                net.eval()
+                with torch.no_grad():
+                    _, kl_final, _ = stage2_live_awr_loss(
+                        net, anchor, batch, torch.arange(16), torch.device("cpu"), cfg
+                    )
+                    kls[kl_w] = float(kl_final)
+            self.assertLess(kls[3.0], kls[0.0] * 0.5)
+
+    def test_end_to_end_stage2_export_and_live_golden_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            offline_dir = tmp / "offline"
+            _write_synthetic_offline_npz(offline_dir, shas)
+            base_model = tmp / "stage1.json"
+            base_bundle = _make_stage1_bundle(base_model)
+
+            # Build synthetic train-only rollouts across all 3 races with live signals
+            p1_rows = []
+            p2_rows = []
+            for i in range(24):
+                race = ["T", "P", "Z"][i % 3]
+                uk = [48, 74, 110][i % 3]
+                p1_rows.append(
+                    _combat_row(
+                        tick=220 + 4 * i,
+                        unit_tag=(1 << 32) | (700 + i),
+                        unit_kind=uk,
+                        race=race,
+                        hp_frac=0.22 if i % 2 == 0 else 0.90,
+                        energy_frac=0.50,
+                        weapon_ready=1.0 if i % 2 == 1 else 0.0,
+                        high_ground=0.5 if i % 3 == 0 else -0.5,
+                        chosen_action=6 if i % 2 == 0 else 3,
+                        target_slot=1 if i % 2 == 1 else -1,
+                        target_unit_tag=((1 << 32) | 802) if i % 2 == 1 else 0,
+                        enemy_specs=[
+                            (48, (1 << 32) | 801, 4.0, 1.0, 0.95, 0.0),
+                            (74, (1 << 32) | 802, 4.8, 1.0, 0.18, 0.0),
+                        ],
+                    )
+                )
+                p2_rows.append(
+                    _combat_row(
+                        tick=220 + 4 * i,
+                        unit_tag=(1 << 32) | (800 + i),
+                        unit_kind=uk,
+                        race=race,
+                        hp_frac=0.80,
+                        weapon_ready=1.0,
+                        chosen_action=1,
+                    )
+                )
+            _write_duel(
+                tmp / "rollouts" / "arm1" / "train_s1",
+                scenario_id="train_s1",
+                origin_match_id=shas["train_a"],
+                p1_rows=p1_rows,
+                p2_rows=p2_rows,
+                deaths=[
+                    {"tag": 802, "loop": 240, "owner": 2, "unit_id": 74, "x": 22.0, "y": 20.0, "value": 175.0}
+                ],
+            )
+
+            out_dir = tmp / "out_stage2"
+            cfg = Stage2Config(
+                epochs=3,
+                batch_size=16,
+                offline_batch_size=32,
+                lr=1e-3,
+                live_lr_mult=4.0,
+                bc_weight=1.0,
+                kl_weight=0.5,
+                max_val_jsd=0.25,
+                max_val_ll_drift_pct=25.0,
+            )
+            report = train_stage2(
+                [tmp / "rollouts" / "arm1"],
+                out_dir,
+                base_model_path=base_model,
+                offline_data_dir=offline_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                config=cfg,
+                device_str="cpu",
+            )
+
+            # Verify exported bundle schema & unlocked live weights
+            bundle = load_bundle(out_dir / "pro_combat_v2.json")
+            validate_bundle(bundle)
+            net_loaded, _, _ = load_bundle_into_net(bundle, dropout=0.0)
+            norms = live_column_norms(net_loaded)
+            self.assertGreater(norms["actor_live_l2"], 0.0)
+            self.assertGreater(norms["enemy_live_l2"], 0.0)
+            self.assertGreater(norms["ally_live_l2"], 0.0)
+
+            # Frozen unit_emb preserves worker_policy bit-identical to Stage-1!
+            w_out_base = reference_worker_forward(base_bundle, 12, [0.1] * WORKER_FEAT_DIM)
+            w_out_s2 = reference_worker_forward(bundle, 12, [0.1] * WORKER_FEAT_DIM)
+            self.assertLess(
+                float(np.max(np.abs(np.asarray(w_out_base) - np.asarray(w_out_s2)))),
+                1e-6,
+            )
+
+            # Verify golden vectors include BOTH offline (live_known=0) and live (live_known=1)
+            golden = json.loads((out_dir / "golden_vectors.json").read_text())
+            self.assertLess(golden["pytorch_numpy_max_abs_diff"], 1e-4)
+            self.assertGreater(golden["live_vs_offline_max_logit_delta"], 1e-5)
+            has_offline = any(
+                c["actor_feats"][37] == 0.0 for c in golden["combat_cases"]
+            )
+            has_live = any(
+                c["actor_feats"][37] == 1.0 for c in golden["combat_cases"]
+            )
+            self.assertTrue(has_offline)
+            self.assertTrue(has_live)
+            self.assertEqual(len(golden["worker_cases"]), 3)
+
+            # Re-verify every single golden vector via pure-NumPy reference_forward
+            for case in golden["combat_cases"]:
+                out = reference_forward(
+                    bundle,
+                    case["race_idx"],
+                    case["actor_kind_idx"],
+                    case["prev_orders"],
+                    case["actor_feats"],
+                    case["enemy_kind_idx"],
+                    case["enemy_mask"],
+                    case["enemy_feats"],
+                    case["ally_kind_idx"],
+                    case["ally_mask"],
+                    case["ally_feats"],
+                    apply_calibration=False,
+                )
+                diff = float(
+                    np.max(
+                        np.abs(
+                            np.asarray(out["action_logits"])
+                            - np.asarray(case["expected_raw"]["action_logits"])
+                        )
+                    )
+                )
+                self.assertLess(diff, 1e-5)
+
+            # Verify audit & probe fields in evaluation.json
+            ev = json.loads((out_dir / "evaluation.json").read_text())
+            self.assertEqual(ev["stage"], 2)
+            self.assertEqual(ev["live_dataset_summary"]["leakage_audit"]["test_origins_used"], 0)
+            self.assertEqual(ev["live_dataset_summary"]["leakage_audit"]["reserved_origins_used"], 0)
+            self.assertIn("wounded_retreat_delta", ev["live_sensitivity_probes"])
+            self.assertEqual(report["model_sha256"], ev["model_sha256"])
+
+
+if __name__ == "__main__":
+    unittest.main()

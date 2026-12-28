@@ -3116,7 +3116,21 @@ def fight_sites(terrain, count, home=None, *, formations=()):
         available = candidates
         if formations:
             src, own, enemy = formations[len(selected)]
-            if src.get("drill_id") or src.get("formation") in ("staggered", "concave"):
+            if src.get("formation") == "concave":
+                # Check a 1-tile padded ground footprint so edge units at fractional
+                # offsets (e.g. dx=-7.25) never collide with unpathable borders/cliffs.
+                extra = {
+                    (ix, iy)
+                    for name, _, dx, dy in own + enemy
+                    if UNIT_IDS[name] not in AIR_UNIT_IDS
+                    for ix in range(math.floor(dx - 1.0), math.ceil(dx + 1.0) + 1)
+                    for iy in range(math.floor(dy - 1.0), math.ceil(dy + 1.0) + 1)
+                    if abs(ix) > 7 or abs(iy) > 4
+                }
+                available = [(x, y) for x, y in candidates
+                             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
+                                    for dx, dy in extra)]
+            elif src.get("drill_id") or src.get("formation") == "staggered":
                 extra = {(round(dx), round(dy)) for name, _, dx, dy in own + enemy
                          if UNIT_IDS[name] not in AIR_UNIT_IDS
                          and (abs(dx) > 7 or abs(dy) > 4)}
@@ -6005,6 +6019,7 @@ PRO_POLICY_ENV_MAP = (
     ("PRO_WEIGHTS", "MOTHMAN_PRO_WEIGHTS"),
     ("PRO_TEMPERATURE", "MOTHMAN_PRO_TEMPERATURE"),
     ("PRO_SEED", "MOTHMAN_PRO_SEED"),
+    ("PRO_LOG_PATH", "MOTHMAN_PRO_LOG_PATH"),
 )
 
 
@@ -6042,6 +6057,25 @@ def pro_policy_mounts(args: argparse.Namespace) -> tuple[list[str], dict[str, An
                 raise ValueError(f"--{side}-pro-seed must be a non-negative integer, got {s_raw!r}")
             mounts.extend(["-e", f"DRILL_{tag}_PRO_SEED={s_val}"])
             meta[f"{side}_pro_seed"] = s_val
+    if getattr(args, "log_pro_trajectories", False):
+        traj_raw = str(getattr(args, "pro_traj_dir", "") or "").strip()
+        if traj_raw:
+            traj_dir = Path(traj_raw).resolve()
+        elif str(getattr(args, "out", "") or "").strip():
+            traj_dir = Path(str(args.out)).resolve().parent
+        elif str(getattr(args, "save_replays_dir", "") or "").strip():
+            traj_dir = Path(str(args.save_replays_dir)).resolve().parent
+        else:
+            raise ValueError("--log-pro-trajectories requires --pro-traj-dir, --out, or --save-replays-dir")
+        traj_dir.mkdir(parents=True, exist_ok=True)
+        mounts.extend([
+            "-v", f"{traj_dir}:/out-pro-traj:rw",
+            "-e", "DRILL_P1_PRO_LOG_PATH=/out-pro-traj/p1_pro_traj.jsonl",
+            "-e", "DRILL_P2_PRO_LOG_PATH=/out-pro-traj/p2_pro_traj.jsonl",
+        ])
+        meta["pro_traj_dir"] = str(traj_dir)
+        meta["p1_pro_traj_path"] = str(traj_dir / "p1_pro_traj.jsonl")
+        meta["p2_pro_traj_path"] = str(traj_dir / "p2_pro_traj.jsonl")
     return mounts, meta
 
 
@@ -6203,6 +6237,11 @@ def run_single_container(
             inner_cmd.extend(["--rev-label", str(rev_meta["rev_label"])])
     cmd = ["podman", "run", "--rm", "--network", "none", *mounts, args.image, *inner_cmd]
     def launch(command):
+        # Clear any partial JSONL logs before each attempt so spawn-flip retries stay clean.
+        for log_key in ("p1_pro_traj_path", "p2_pro_traj_path"):
+            lp = policy_meta.get(log_key)
+            if lp:
+                Path(lp).unlink(missing_ok=True)
         proc = subprocess.run(command, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(
@@ -12893,6 +12932,8 @@ def main() -> int:
     parser.add_argument("--p2-temperature", default="", help="Optional sampling temperature for P2 (MOTHMAN_PRO_TEMPERATURE)")
     parser.add_argument("--p1-pro-seed", default="", help="Optional policy RNG seed for P1 (MOTHMAN_PRO_SEED)")
     parser.add_argument("--p2-pro-seed", default="", help="Optional policy RNG seed for P2 (MOTHMAN_PRO_SEED)")
+    parser.add_argument("--log-pro-trajectories", action="store_true", default=False, help="Opt-in dual-side live policy JSONL trajectory logging (p1_pro_traj.jsonl, p2_pro_traj.jsonl)")
+    parser.add_argument("--pro-traj-dir", default="", help="Optional host output directory for p1_pro_traj.jsonl and p2_pro_traj.jsonl (defaults to --out parent dir)")
     parser.add_argument("--scenarios", default="", help="Optional path to arena scenarios JSON catalog (defaults to tools/arena-scenarios.json)")
     parser.add_argument("--scenario", default="", help="Optional case-insensitive substring filter on scenario ID (e.g. 'p04' or 'burrow')")
     parser.add_argument("--terrain", default="", help=f"Optional filter on scenario terrain ({' | '.join(VALID_TERRAINS)})")

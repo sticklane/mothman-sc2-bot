@@ -9,12 +9,14 @@ use crate::arbitration::Intent;
 use crate::perception::{FramePerception, Units, beam_active, enemy_visible, town_hall, worker};
 use crate::tactics::already_attacking;
 use crate::world::{MapInfo, Order, Unit, UnitData, World};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::env;
 use std::f64::consts::FRAC_PI_8;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const SCHEMA_VERSION: u32 = 2;
 pub const SCHEMA_NAME: &str = "pro-combat-v2";
@@ -52,8 +54,8 @@ const BATCH_UNIT_RADIUS: f64 = 8.0;
 const BATCH_COS_THRESHOLD: f64 = 0.82;
 const DEDUP_POINT_TOLERANCE: f64 = 3.5;
 const DEDUP_COS_THRESHOLD: f64 = 0.85;
-const ROUTINE_SAME_ABILITY_COOLDOWN: u32 = 12;
-const ROUTINE_SWITCH_COOLDOWN: u32 = 8;
+const ROUTINE_SAME_ABILITY_COOLDOWN: u32 = 16;
+const ROUTINE_SWITCH_COOLDOWN: u32 = 14;
 const SAMPLE_EPOCH_LOOPS: u32 = 20;
 const STOCHASTIC_SAME_ABILITY_COOLDOWN: u32 = 24;
 const STOCHASTIC_SWITCH_COOLDOWN: u32 = 20;
@@ -127,6 +129,7 @@ impl CombatPolicy {
 pub struct ProPolicyConfig {
     pub policy: CombatPolicy,
     pub weights_path: Option<PathBuf>,
+    pub log_path: Option<PathBuf>,
     pub temperature: f32,
     pub seed: u64,
 }
@@ -136,6 +139,7 @@ impl Default for ProPolicyConfig {
         Self {
             policy: CombatPolicy::Default,
             weights_path: None,
+            log_path: None,
             temperature: 0.0,
             seed: 0,
         }
@@ -147,6 +151,7 @@ impl ProPolicyConfig {
     pub fn resolve(
         cli_policy: Option<CombatPolicy>,
         cli_weights: Option<PathBuf>,
+        cli_log_path: Option<PathBuf>,
         cli_temperature: Option<f32>,
         cli_seed: Option<u64>,
     ) -> Result<Self, String> {
@@ -164,6 +169,12 @@ impl ProPolicyConfig {
 
         let weights_path = cli_weights.or_else(|| {
             env::var_os("MOTHMAN_PRO_WEIGHTS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+
+        let log_path = cli_log_path.or_else(|| {
+            env::var_os("MOTHMAN_PRO_LOG_PATH")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
@@ -200,6 +211,7 @@ impl ProPolicyConfig {
         Ok(Self {
             policy,
             weights_path,
+            log_path,
             temperature,
             seed,
         })
@@ -1113,10 +1125,64 @@ struct UnitTrack {
     orders: [Option<RecordedOrder>; PREV_HISTORY_LEN],
 }
 
+#[derive(Serialize)]
+struct CombatLogRecord<'a> {
+    kind: &'static str,
+    tick: u32,
+    front_id: u64,
+    unit_tag: u64,
+    unit_kind: u32,
+    race: &'static str,
+    actor_idx: usize,
+    prev_orders: [u8; PREV_HISTORY_LEN],
+    actor_feats: &'a [f32],
+    enemy_idx: [u16; K_ENEMIES],
+    enemy_mask: [f32; K_ENEMIES],
+    enemy_feats: &'a [[f32; ENEMY_FEAT_DIM]; K_ENEMIES],
+    enemy_tags: [u64; K_ENEMIES],
+    ally_idx: [u16; K_ALLIES],
+    ally_mask: [f32; K_ALLIES],
+    ally_feats: &'a [[f32; ALLY_FEAT_DIM]; K_ALLIES],
+    chosen_action: u8,
+    action_logits: [f32; NUM_ACTIONS],
+    move_pred: [f32; 3],
+    target_slot: i8,
+    target_unit_tag: u64,
+    ability_idx: i8,
+    emitted: bool,
+    hp: f32,
+    shield: f32,
+    energy: f32,
+    cooldown: f32,
+    x: f32,
+    y: f32,
+    nearest_enemy_dist: f32,
+}
+
+#[derive(Serialize)]
+struct WorkerLogRecord<'a> {
+    kind: &'static str,
+    tick: u32,
+    unit_tag: u64,
+    unit_kind: u32,
+    race: &'static str,
+    enemy_idx: usize,
+    worker_feats: &'a [f32],
+    chosen_action: u8,
+    worker_logits: [f32; NUM_WORKER_ACTIONS],
+    emitted: bool,
+    hp: f32,
+    shield: f32,
+    x: f32,
+    y: f32,
+    nearest_enemy_dist: f32,
+}
+
 #[derive(Default)]
 pub struct ProPolicyState {
     config: ProPolicyConfig,
     model: Option<Arc<ProCombatBundle>>,
+    logger: Option<Mutex<BufWriter<File>>>,
     tracks: HashMap<u64, UnitTrack>,
 }
 
@@ -1152,9 +1218,56 @@ impl ProPolicyState {
         } else {
             None
         };
+        let logger = if config.policy.is_active()
+            && let Some(log_path) = &config.log_path
+        {
+            if let Some(parent) = log_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create pro trajectory log dir {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+                .map_err(|e| {
+                    format!(
+                        "failed to open pro trajectory log {}: {e}",
+                        log_path.display()
+                    )
+                })?;
+            Some(Mutex::new(BufWriter::with_capacity(64 * 1024, file)))
+        } else {
+            None
+        };
         self.config = config;
         self.model = model;
+        self.logger = logger;
         Ok(())
+    }
+
+    fn log_json_line<T: Serialize>(&self, record: &T) {
+        let Some(logger) = &self.logger else {
+            return;
+        };
+        if let Ok(mut writer) = logger.lock()
+            && serde_json::to_writer(&mut *writer, record).is_ok()
+        {
+            let _ = writer.write_all(b"\n");
+        }
+    }
+
+    fn flush_logger(&self) {
+        if let Some(logger) = &self.logger
+            && let Ok(mut writer) = logger.lock()
+        {
+            let _ = writer.flush();
+        }
     }
 
     pub fn observe(&mut self, world: &World) {
@@ -1388,6 +1501,7 @@ impl ProPolicyState {
                 world.tick / worker_cadence.epoch_loops,
                 w.tag,
             );
+            let before_len = decisions.len();
             match cls {
                 0 => {} // ContinueMine
                 1 => {
@@ -1458,7 +1572,28 @@ impl ProPolicyState {
                 }
                 _ => {}
             }
+            if self.logger.is_some() {
+                let rec = WorkerLogRecord {
+                    kind: "worker",
+                    tick: world.tick,
+                    unit_tag: w.tag,
+                    unit_kind: w.kind,
+                    race: ["T", "P", "Z"][race_idx.min(2)],
+                    enemy_idx,
+                    worker_feats: &vec,
+                    chosen_action: cls as u8,
+                    worker_logits: logits,
+                    emitted: decisions.len() > before_len,
+                    hp: finite_or_zero(w.health),
+                    shield: finite_or_zero(w.shield),
+                    x: finite_or_zero(w.x),
+                    y: finite_or_zero(w.y),
+                    nearest_enemy_dist: finite_or_zero(nd),
+                };
+                self.log_json_line(&rec);
+            }
         }
+        self.flush_logger();
         batch_proposals(world, map, decisions)
     }
 
@@ -1702,37 +1837,134 @@ impl ProPolicyState {
             let cadence = Cadence::for_temperature(self.config.temperature);
             let sample_key = correlated_sample_key(front_id, unit, kind, has_legal_cast);
             let sample_epoch = world.tick / cadence.epoch_loops;
-            let chosen = deterministic_sample(
+            let raw_chosen = deterministic_sample(
                 &action_logits,
                 self.config.temperature,
                 self.config.seed,
                 sample_epoch,
                 sample_key,
             );
+            let nearest_dist = distance_sq(xy(unit), xy(nearest_enemy)).sqrt() as f32;
+            let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
+            let hp_frac = ((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
 
-            let maybe_decision = execute_action(
-                world,
-                data,
-                map,
-                unit,
-                kind,
-                chosen,
-                &output,
-                (ux, uy),
-                &local_enemies,
-                &local_allies,
-                home_pos,
-                hazards,
-                best_self,
-                best_point,
-                best_unit,
-                track,
-                distant_route,
-                cadence,
-            );
-            if let Some(dec) = maybe_decision {
-                decisions.push(dec);
-            } else if hybrid
+            // Surgical ProHybrid-only live-state overlays grounded in dev27 forensics:
+            // (1) wounded Stalker defensive Blink rescue,
+            // (2) weapon-ready shot protection (avoid cancelling ready shots with routine Move),
+            // (3) healthy melee commitment (avoid Zealot/Ling sideways dancing),
+            // (4) wounded enemy focus-finish inside weapon reach.
+            let mut chosen = raw_chosen;
+            let mut maybe_decision: Option<UnitDecision> = None;
+            let mut hybrid_ability_idx: i8 = -1;
+            if hybrid && !immobile {
+                // (1) Wounded Stalker defensive Blink rescue
+                if unit.kind == 74
+                    && world.upgrades.contains(&87)
+                    && unit.shield <= 15.0
+                    && unit.health < unit.health_max
+                    && nearest_dist <= 9.0
+                    && let Some(blink_meta) = best_point.filter(|a| a.base75689_api_id == 3687)
+                {
+                    let away = direction(xy(nearest_enemy), xy(unit));
+                    if let Some((bx, by)) =
+                        resolve_move_destination(world, data, map, unit, away, 7.0, hazards)
+                    {
+                        chosen = 12;
+                        hybrid_ability_idx = blink_meta.index as i8;
+                        maybe_decision = Some(UnitDecision {
+                            tag,
+                            kind: unit.kind,
+                            ability: blink_meta.base75689_api_id,
+                            target: Target::Point {
+                                x: bx as f32,
+                                y: by as f32,
+                            },
+                            intent: Intent::Escape,
+                            move_dir: None,
+                        });
+                    }
+                }
+                if maybe_decision.is_none() && !zero_weapon && !overlapping(unit, hazards) {
+                    let any_in_reach = local_enemies
+                        .iter()
+                        .any(|e| targetable(e) && in_reach(unit, kind, e));
+                    // (2) Weapon-ready shot protection: healthy armed unit in reach at cd == 0
+                    // should take its shot first, then kite during weapon reload.
+                    if unit.cooldown <= 0.5
+                        && hp_frac >= 0.45
+                        && any_in_reach
+                        && matches!(chosen, 4..=8)
+                    {
+                        chosen = 1;
+                    }
+                    // (3) Healthy melee commitment: close & attack rather than dancing sideways/short back.
+                    if !unit.flying
+                        && kind.ground_range > 0.0
+                        && kind.ground_range <= 1.5
+                        && hp_frac >= 0.50
+                        && nearest_dist <= 8.0
+                        && matches!(chosen, 5 | 7 | 8)
+                    {
+                        chosen = 1;
+                    }
+                    // (4) Wounded focus-finish: when firing a ready shot with a <=45% HP enemy in reach,
+                    // focus-fire the lowest-HP reachable target instead of spreading damage.
+                    if unit.cooldown <= 0.5
+                        && matches!(chosen, 1 | 2)
+                        && let Some(wounded) = local_enemies
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                targetable(e) && in_reach(unit, kind, e) && {
+                                    let emax = (e.health_max + e.shield_max).max(1.0);
+                                    (e.health + e.shield) / emax <= 0.45
+                                }
+                            })
+                            .min_by(|a, b| {
+                                (a.health + a.shield)
+                                    .total_cmp(&(b.health + b.shield))
+                                    .then(a.tag.cmp(&b.tag))
+                            })
+                    {
+                        chosen = 3;
+                        if !already_attacking(world, &[tag], wounded.tag) {
+                            maybe_decision = Some(UnitDecision {
+                                tag,
+                                kind: unit.kind,
+                                ability: ATTACK,
+                                target: Target::Unit(wounded.tag),
+                                intent: Intent::ReadyShot,
+                                move_dir: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if maybe_decision.is_none() {
+                maybe_decision = execute_action(
+                    world,
+                    data,
+                    map,
+                    unit,
+                    kind,
+                    chosen,
+                    &output,
+                    (ux, uy),
+                    &local_enemies,
+                    &local_allies,
+                    home_pos,
+                    hazards,
+                    best_self,
+                    best_point,
+                    best_unit,
+                    track,
+                    distant_route,
+                    cadence,
+                );
+            }
+            if maybe_decision.is_none()
+                && hybrid
                 && !zero_weapon
                 && unit.cooldown <= 0.5
                 && let Some(raider) = local_enemies.iter().copied().find(|e| {
@@ -1744,7 +1976,7 @@ impl ProPolicyState {
                 })
                 && !already_attacking(world, &[tag], raider.tag)
             {
-                decisions.push(UnitDecision {
+                maybe_decision = Some(UnitDecision {
                     tag,
                     kind: unit.kind,
                     ability: ATTACK,
@@ -1752,13 +1984,17 @@ impl ProPolicyState {
                     intent: Intent::ReadyShot,
                     move_dir: None,
                 });
-            } else if !unit.flying && !immobile && overlapping(unit, hazards) {
+            } else if maybe_decision.is_none()
+                && !unit.flying
+                && !immobile
+                && overlapping(unit, hazards)
+            {
                 // Emergency AoE-hazard step only when model emitted NoOp / no action while standing in hazard.
                 let away = direction(xy(nearest_enemy), xy(unit));
                 if let Some((x, y)) =
                     resolve_move_destination(world, data, map, unit, away, 2.5, hazards)
                 {
-                    decisions.push(UnitDecision {
+                    maybe_decision = Some(UnitDecision {
                         tag,
                         kind: unit.kind,
                         ability: MOVE,
@@ -1771,8 +2007,87 @@ impl ProPolicyState {
                     });
                 }
             }
+
+            if self.logger.is_some() {
+                let mut enemy_idx = [0u16; K_ENEMIES];
+                let mut enemy_tags = [0u64; K_ENEMIES];
+                for (k, &idx) in input.enemy_kind_idx.iter().enumerate() {
+                    enemy_idx[k] = idx as u16;
+                }
+                for (k, &e) in local_enemies.iter().take(K_ENEMIES).enumerate() {
+                    enemy_tags[k] = e.tag;
+                }
+                let mut ally_idx = [0u16; K_ALLIES];
+                for (k, &idx) in input.ally_kind_idx.iter().enumerate() {
+                    ally_idx[k] = idx as u16;
+                }
+                let (target_slot, target_unit_tag) = match maybe_decision.as_ref().map(|d| d.target)
+                {
+                    Some(Target::Unit(tgt)) => {
+                        let slot = local_enemies
+                            .iter()
+                            .take(K_ENEMIES)
+                            .position(|e| e.tag == tgt)
+                            .map_or(-1_i8, |i| i as i8);
+                        (slot, tgt)
+                    }
+                    _ => (-1_i8, 0_u64),
+                };
+                let ability_idx = if hybrid_ability_idx >= 0 {
+                    hybrid_ability_idx
+                } else {
+                    match chosen {
+                        11 => best_self.map_or(-1_i8, |m| m.index as i8),
+                        12 => best_point.map_or(-1_i8, |m| m.index as i8),
+                        13 => best_unit.map_or(-1_i8, |m| m.index as i8),
+                        _ => -1_i8,
+                    }
+                };
+                let rec = CombatLogRecord {
+                    kind: "combat",
+                    tick: world.tick,
+                    front_id,
+                    unit_tag: unit.tag,
+                    unit_kind: unit.kind,
+                    race: ["T", "P", "Z"][race_idx.min(2)],
+                    actor_idx: input.actor_kind_idx,
+                    prev_orders: [
+                        input.prev_orders[0] as u8,
+                        input.prev_orders[1] as u8,
+                        input.prev_orders[2] as u8,
+                    ],
+                    actor_feats: &input.actor_feats,
+                    enemy_idx,
+                    enemy_mask: input.enemy_mask,
+                    enemy_feats: &input.enemy_feats,
+                    enemy_tags,
+                    ally_idx,
+                    ally_mask: input.ally_mask,
+                    ally_feats: &input.ally_feats,
+                    chosen_action: chosen as u8,
+                    action_logits: output.action_logits,
+                    move_pred: output.move_params,
+                    target_slot,
+                    target_unit_tag,
+                    ability_idx,
+                    emitted: maybe_decision.is_some(),
+                    hp: finite_or_zero(unit.health),
+                    shield: finite_or_zero(unit.shield),
+                    energy: finite_or_zero(unit.energy),
+                    cooldown: finite_or_zero(unit.cooldown),
+                    x: finite_or_zero(unit.x),
+                    y: finite_or_zero(unit.y),
+                    nearest_enemy_dist: finite_or_zero(nearest_dist),
+                };
+                self.log_json_line(&rec);
+            }
+
+            if let Some(dec) = maybe_decision {
+                decisions.push(dec);
+            }
         }
 
+        self.flush_logger();
         let cadence = Cadence::for_temperature(self.config.temperature);
         throttle_front_proposals(
             batch_proposals(world, map, decisions),
@@ -2205,12 +2520,13 @@ fn build_features(
 
     // [37..42]: live-only slots (zero-weight in Stage-1 BC, populated live for Stage-2)
     let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
-    let hp_frac = ((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
-    let energy_frac = if unit.energy_max > 0.0 {
-        (unit.energy / unit.energy_max).clamp(0.0, 1.0)
+    let hp_frac = finite_or_zero((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
+    let energy_frac = finite_or_zero(if unit.energy_max > 0.0 {
+        unit.energy / unit.energy_max
     } else {
-        (unit.energy / 200.0).clamp(0.0, 1.0)
-    };
+        unit.energy / 200.0
+    })
+    .clamp(0.0, 1.0);
     let weapon_ready = if unit.cooldown <= 0.5 { 1.0 } else { 0.0 };
     let high_ground_adv = match (
         map.elevation(unit.x, unit.y),
@@ -2255,9 +2571,9 @@ fn build_features(
         let my_reach = effective_reach_from_props(actor_prop, e.kind, ep);
         let foe_reach = effective_reach_from_props(ep, unit.kind, actor_prop);
         let e_max_v = (e.health_max + e.shield_max).max(1.0);
-        let e_hp_frac = ((e.health + e.shield) / e_max_v).clamp(0.0, 1.0);
+        let e_hp_frac = finite_or_zero((e.health + e.shield) / e_max_v).clamp(0.0, 1.0);
         let e_sh_frac = if e.shield_max > 0.0 {
-            (e.shield / e.shield_max).clamp(0.0, 1.0)
+            finite_or_zero(e.shield / e.shield_max).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2310,7 +2626,7 @@ fn build_features(
         let (al, ac) = project_local(xy(a), actor_pos, ux, uy);
         let d = distance_sq(actor_pos, xy(a)).sqrt() as f32;
         let a_max_v = (a.health_max + a.shield_max).max(1.0);
-        let a_hp_frac = ((a.health + a.shield) / a_max_v).clamp(0.0, 1.0);
+        let a_hp_frac = finite_or_zero((a.health + a.shield) / a_max_v).clamp(0.0, 1.0);
         ally_feats[k] = [
             (al / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
             (ac / ENGAGEMENT_RADIUS).clamp(-1.0, 1.0),
@@ -2337,6 +2653,10 @@ fn build_features(
         ally_mask,
         ally_feats,
     }
+}
+
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn ability_is_legal(world: &World, unit: &Unit, meta: &AbilityMeta) -> bool {
@@ -3440,6 +3760,7 @@ mod tests {
             .configure(ProPolicyConfig {
                 policy: CombatPolicy::ProImitation,
                 weights_path: None,
+                log_path: None,
                 temperature: 0.0,
                 seed: 7,
             })
@@ -3452,11 +3773,13 @@ mod tests {
                 .configure(ProPolicyConfig {
                     policy: CombatPolicy::ProImitation,
                     weights_path: Some(fallback_path),
+                    log_path: None,
                     temperature: 0.0,
                     seed: 7,
                 })
                 .expect("load fallback pro_combat_v2 bundle");
         }
+        assert!(state.logger.is_none());
         assert!(state.has_model());
         assert!(state.has_worker_policy());
 
@@ -3633,18 +3956,21 @@ mod tests {
             Target::Point { x: 1.0, y: 5.0 }
         ));
 
-        // 3. Routine cadence cooldown: T=0 uses 12t/8t; T>0 uses 24t/20t (bypassed by idle/low-HP).
+        // 3. Routine cadence cooldown: T=0 uses 16t/14t; T>0 uses 24t/20t (bypassed by idle/low-HP).
         let greedy_cadence = Cadence::for_temperature(0.0);
         let stoch_cadence = Cadence::for_temperature(0.7);
         assert_eq!(greedy_cadence.epoch_loops, 20);
+        assert_eq!(greedy_cadence.same_ability_cooldown, 16);
+        assert_eq!(greedy_cadence.switch_cooldown, 14);
         assert_eq!(greedy_cadence.max_routine_per_front, 2);
         assert_eq!(stoch_cadence.epoch_loops, 32);
         assert_eq!(stoch_cadence.same_ability_cooldown, 24);
         assert_eq!(stoch_cadence.switch_cooldown, 20);
         assert_eq!(stoch_cadence.max_routine_per_front, 1);
 
+        // dt = 14 (240 - 226): allows greedy switch (14 >= 14), blocks greedy same (14 < 16) and stoch switch (14 < 20).
         let track = UnitTrack {
-            last_routine_tick: Some(232),
+            last_routine_tick: Some(226),
             last_routine_ability: Some(ATTACK),
             ..Default::default()
         };
@@ -3815,5 +4141,173 @@ mod tests {
         let e3 = deterministic_sample(&logits, 0.7, 101, 216 / SAMPLE_EPOCH_LOOPS, 999);
         assert_eq!(e1, e2);
         assert_eq!(e2, e3);
+    }
+
+    #[test]
+    fn trajectory_logger_schema_zero_overhead_and_pro_hybrid_tactical_overlays() {
+        let model_path = PathBuf::from(
+            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
+        );
+        if !model_path.is_file() {
+            return;
+        }
+        // 1. Zero-overhead when log_path is None.
+        let mut quiet = ProPolicyState::default();
+        quiet
+            .configure(ProPolicyConfig {
+                policy: CombatPolicy::ProHybrid,
+                weights_path: Some(model_path.clone()),
+                log_path: None,
+                temperature: 0.0,
+                seed: 11,
+            })
+            .expect("configure quiet hybrid");
+        assert!(quiet.logger.is_none());
+
+        // 2. Opt-in JSONL logger writes exact combat + worker schema with live slots populated.
+        let tmp_log = std::env::temp_dir().join(format!(
+            "mothman_pro_traj_test_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_log);
+
+        let mut state = ProPolicyState::default();
+        state
+            .configure(ProPolicyConfig {
+                policy: CombatPolicy::ProHybrid,
+                weights_path: Some(model_path),
+                log_path: Some(tmp_log.clone()),
+                temperature: 0.0,
+                seed: 11,
+            })
+            .expect("configure logged hybrid");
+        assert!(state.logger.is_some());
+
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, range, speed) in &[
+            (74, 3, 6.0, 4.13),  // Stalker
+            (73, 3, 0.1, 3.15),  // Zealot
+            (110, 2, 4.0, 3.15), // Roach
+            (45, 1, 0.1, 3.94),  // SCV
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    movement_speed: speed,
+                    ground_range: range,
+                    air_range: if id == 74 { range } else { 0.0 },
+                    food_required: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        world.upgrades.push(87); // Blink researched
+        // Wounded Stalker (shield=5 <= 15, hp=50 < 80) -> ProHybrid triggers defensive Blink rescue.
+        let mut wounded_stalker = unit(1, 74, 8.0, 8.0);
+        wounded_stalker.health = 50.0;
+        wounded_stalker.health_max = 80.0;
+        wounded_stalker.shield = 5.0;
+        wounded_stalker.shield_max = 80.0;
+        wounded_stalker.ready = Some(vec![3687]);
+        // Healthy Stalker with ready weapon (cd=0.0) in reach of a wounded enemy Roach -> ProHybrid focus-finishes.
+        let mut healthy_stalker = unit(2, 74, 7.5, 9.0);
+        healthy_stalker.health = 80.0;
+        healthy_stalker.health_max = 80.0;
+        healthy_stalker.shield = 80.0;
+        healthy_stalker.shield_max = 80.0;
+        healthy_stalker.cooldown = 0.0;
+        // Threatened SCV for worker logging.
+        let scv = unit(3, 45, 6.0, 8.0);
+        world.allies.insert(1, wounded_stalker);
+        world.allies.insert(2, healthy_stalker);
+        world.allies.insert(3, scv);
+
+        let mut full_roach = unit(101, 110, 12.0, 8.0);
+        full_roach.health = 145.0;
+        full_roach.health_max = 145.0;
+        let mut low_roach = unit(102, 110, 12.0, 9.0);
+        low_roach.health = 30.0; // ~20.7% HP <= 45%
+        low_roach.health_max = 145.0;
+        world.enemies.insert(101, full_roach);
+        world.enemies.insert(102, low_roach);
+
+        state.observe(&world);
+        let frame = FramePerception::new(&world);
+        let proposals = state.plan_front(&frame, &data, &map, &[1, 2], &[], true);
+        // Wounded Stalker (tag 1) must defensively Blink away (3687, Intent::Escape).
+        let blink_prop = proposals
+            .iter()
+            .find(|p| p.tags.contains(&1) && p.order.ability == 3687)
+            .expect("ProHybrid must emit defensive Blink rescue for wounded Stalker");
+        assert_eq!(blink_prop.intent, Intent::Escape);
+        // Healthy Stalker (tag 2) at cd == 0 in reach of low-HP Roach (102) must focus-finish (DirectTarget).
+        let finish_prop = proposals
+            .iter()
+            .find(|p| p.tags.contains(&2) && p.order.ability == ATTACK && p.order.target == 102)
+            .expect("ProHybrid must focus-finish wounded Roach 102 at cd == 0");
+        assert_eq!(finish_prop.intent, Intent::ReadyShot);
+
+        let _ = state.plan_workers(&world, &data, &map, &[]);
+        drop(state);
+
+        let content = std::fs::read_to_string(&tmp_log).expect("read trajectory jsonl");
+        let _ = std::fs::remove_file(&tmp_log);
+        let lines: Vec<serde_json::Value> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+            .collect();
+        assert_eq!(lines.len(), 3); // 2 combat + 1 worker
+
+        let combat_rows: Vec<&serde_json::Value> =
+            lines.iter().filter(|v| v["kind"] == "combat").collect();
+        assert_eq!(combat_rows.len(), 2);
+        for row in &combat_rows {
+            assert_eq!(row["tick"], 240);
+            assert_eq!(row["front_id"], 1);
+            assert_eq!(row["race"], "P");
+            let af = row["actor_feats"].as_array().expect("actor_feats array");
+            assert_eq!(af.len(), ACTOR_FEAT_DIM);
+            assert_eq!(af[37].as_f64().unwrap(), 1.0); // live_known
+            for &idx in &[38, 39, 40] {
+                let v = af[idx].as_f64().unwrap();
+                assert!((0.0..=1.0).contains(&v), "actor_feats[{idx}]={v}");
+            }
+            let hg = af[41].as_f64().unwrap();
+            assert!((-1.0..=1.0).contains(&hg));
+            assert_eq!(row["prev_orders"].as_array().unwrap().len(), 3);
+            assert_eq!(row["enemy_idx"].as_array().unwrap().len(), K_ENEMIES);
+            assert_eq!(row["enemy_mask"].as_array().unwrap().len(), K_ENEMIES);
+            let ef = row["enemy_feats"].as_array().unwrap();
+            assert_eq!(ef.len(), K_ENEMIES);
+            assert_eq!(ef[0].as_array().unwrap()[13].as_f64().unwrap(), 1.0);
+            assert_eq!(row["ally_feats"].as_array().unwrap().len(), K_ALLIES);
+            assert_eq!(row["action_logits"].as_array().unwrap().len(), NUM_ACTIONS);
+            assert_eq!(row["move_pred"].as_array().unwrap().len(), 3);
+            assert!(row["emitted"].as_bool().unwrap());
+            assert!(row["hp"].is_number());
+            assert!(row["shield"].is_number());
+            assert!(row["energy"].is_number());
+            assert!(row["cooldown"].is_number());
+            assert!(row["x"].is_number());
+            assert!(row["y"].is_number());
+            assert!(row["nearest_enemy_dist"].is_number());
+        }
+        assert_eq!(combat_rows[0]["ability_idx"], 13); // Blink index in schema
+        assert_eq!(combat_rows[1]["target_unit_tag"], 102);
+
+        let worker_rows: Vec<&serde_json::Value> =
+            lines.iter().filter(|v| v["kind"] == "worker").collect();
+        assert_eq!(worker_rows.len(), 1);
+        assert_eq!(
+            worker_rows[0]["worker_feats"].as_array().unwrap().len(),
+            WORKER_FEAT_DIM
+        );
     }
 }

@@ -809,6 +809,7 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
     thrash_events: dict[int, int] = {1: 0, 2: 0}
     disengage_ratios: dict[int, list[float]] = {1: [], 2: []}
     past_action: dict[tuple[int, int], tuple[int, str]] = {}
+    past_dir_action: dict[tuple[int, int], tuple[int, str]] = {}
     consecutive_back: dict[tuple[int, int], tuple[int, int]] = {}
 
     def speed_of(tag: int, tick: int) -> float:
@@ -945,11 +946,10 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
                         prev_name = "unknown"
                     else:
                         prev_name = prev
-                    # Thrash detection: rapid reversal between attack/close and back within 16 loops.
-                    if tick - then <= THRASH_WINDOW and (
-                        (prev in ("target", "attack", "close") and label == "back")
-                        or (prev == "back" and label in ("target", "attack", "close"))
-                    ):
+                    # Thrash detection uses uncollapsed directional history so close<->back
+                    # and back->attack/target reversals are detected symmetrically.
+                    dir_then, prev_dir = past_dir_action.get((side, utag), (-1000, "unknown"))
+                    if is_thrash_reversal(prev_dir, label, tick - dir_then):
                         thrash_hit = True
                     # Retreat/disengage onset: >= 2 consecutive back moves within 36 loops.
                     if label == "back":
@@ -984,6 +984,7 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
                         tick,
                         "move" if label in ("close", "back", "side") else label,
                     )
+                    past_dir_action[side, utag] = (tick, label)
                 if per_actor_rows:
                     w = 1.0 / len(per_actor_rows)
                     for r in per_actor_rows:
@@ -1206,6 +1207,7 @@ def _aggregate_side_fidelity(
     total_loops = 0
     abilities = Counter()
     thrash = 0
+    case_thrash_rates: list[float] = []
     disengage: list[float] = []
     apms, opms, cpms, p5s, p60s = [], [], [], [], []
     proxy_reload_n = 0
@@ -1223,6 +1225,7 @@ def _aggregate_side_fidelity(
             total_loops += c["active_loops"]
             abilities.update(c["ability_counts"][s])
             thrash += c["thrash_events"][s]
+            case_thrash_rates.append(100.0 * c["thrash_events"][s] / max(1, c["active_loops"]))
             disengage.extend(c["disengage_ratios"][s])
             apm = c["apm"][s]
             apms.append(apm["replay_apm"])
@@ -1277,6 +1280,9 @@ def _aggregate_side_fidelity(
         "command_thrash": {
             "thrash_events": thrash,
             "thrash_per_100_loops": round(100.0 * thrash / total_loops, 3) if total_loops else None,
+            "median_case_thrash_per_100_loops": (
+                round(median(case_thrash_rates), 3) if case_thrash_rates else None
+            ),
             "thrash_pct_of_orders": round(100.0 * thrash / total_orders, 2) if total_orders else None,
         },
         "retreat_disengage": {
@@ -1426,6 +1432,15 @@ def _aggregate_combat_quality(cases: list[dict]) -> dict:
             label: summarize_group(group) for label, group in sorted(by_roster.items())
         },
     }
+
+
+def is_thrash_reversal(prev_dir: str, label: str, dt: int) -> bool:
+    """Return True when a unit rapidly reverses between forward/attack and back within THRASH_WINDOW."""
+    if dt > THRASH_WINDOW or dt < 0:
+        return False
+    return (prev_dir in ("target", "attack", "close") and label == "back") or (
+        prev_dir == "back" and label in ("target", "attack", "close")
+    )
 
 
 def _audit_leakage(cases: list[dict], splits_path: Path | None, pro_fold: str) -> dict:
