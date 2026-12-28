@@ -41,6 +41,8 @@ from pro_combat_stage2 import (
     Stage2Config,
     build_live_dataset,
     discover_duels,
+    evaluate_spell_preservation,
+    kl_bernoulli_classes,
     kl_categorical,
     live_column_norms,
     load_bundle_into_net,
@@ -927,6 +929,9 @@ class TestProCombatStage2(unittest.TestCase):
             self.assertEqual(ev["live_dataset_summary"]["leakage_audit"]["test_origins_used"], 0)
             self.assertEqual(ev["live_dataset_summary"]["leakage_audit"]["reserved_origins_used"], 0)
             self.assertIn("wounded_retreat_delta", ev["live_sensitivity_probes"])
+            self.assertIn("spell_preservation", ev)
+            self.assertIn("live_cast_active13_ratio", ev["spell_preservation"]["live"])
+            self.assertIn("Stimpack", ev["spell_preservation"]["validation_spells"])
             self.assertEqual(report["model_sha256"], ev["model_sha256"])
 
             # Verify Round-2 warm-start preserves existing live weights while anchoring KL to Stage-1!
@@ -948,6 +953,76 @@ class TestProCombatStage2(unittest.TestCase):
             warm_bundle = load_bundle(warm_dir / "pro_combat_v2.json")
             validate_bundle(warm_bundle)
             self.assertLess(warm_report["golden_parity_max_abs_diff"], 1e-4)
+
+    def test_bernoulli_cast_kl_prevents_live_stim_mode_collapse(self) -> None:
+        # Verify Bernoulli subset KL is strictly >= 0 and exact 0 at equality.
+        lq = torch.tensor([[1.0, 0.2, 0.1, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.2, 0.1]])
+        lp_drop = lq.clone()
+        lp_drop[:, 11] -= 3.0
+        self.assertLess(float(kl_bernoulli_classes(lq, lq, (11, 12, 13)).abs()), 1e-6)
+        self.assertGreater(float(kl_bernoulli_classes(lp_drop, lq, (11, 12, 13))), 0.10)
+
+        # Simulate worst-case live Bio rollouts with ZERO CastSelf labels (pure Attack/Move):
+        # cast_kl_mult=8.0 must preserve live Bio CastSelf rate far better than cast_kl_mult=0.0.
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _make_stage1_bundle(Path(td) / "stage1.json")
+            base_net, _, _ = load_bundle_into_net(bundle, dropout=0.0)
+            # Bias Terran CastSelf up in anchor so anchor has realistic ~15% active CastSelf.
+            with torch.no_grad():
+                base_net.action_heads[0].bias[11] += 1.2
+            anchor = copy.deepcopy(base_net).eval()
+
+            rows = []
+            for i in range(16):
+                r = _combat_row(
+                    tick=240 + 4 * i,
+                    race="T",
+                    unit_kind=48,
+                    hp_frac=0.95,
+                    chosen_action=2,  # 0 CastSelf rows in live rollout!
+                )
+                r["actor_feats"][34] = 1.0  # Stimpack researched
+                rows.append(r)
+
+            batch = {
+                "race_idx": torch.zeros(16, dtype=torch.long),
+                "actor_kind_idx": torch.tensor([r["actor_idx"] for r in rows], dtype=torch.long),
+                "prev_orders": torch.tensor([r["prev_orders"] for r in rows], dtype=torch.long),
+                "actor_feats": torch.tensor([r["actor_feats"] for r in rows], dtype=torch.float32),
+                "enemy_kind_idx": torch.tensor([r["enemy_idx"] for r in rows], dtype=torch.long),
+                "enemy_mask": torch.tensor([r["enemy_mask"] for r in rows], dtype=torch.float32),
+                "enemy_feats": torch.tensor([r["enemy_feats"] for r in rows], dtype=torch.float32),
+                "ally_kind_idx": torch.tensor([r["ally_idx"] for r in rows], dtype=torch.long),
+                "ally_mask": torch.tensor([r["ally_mask"] for r in rows], dtype=torch.float32),
+                "ally_feats": torch.tensor([r["ally_feats"] for r in rows], dtype=torch.float32),
+                "action_label": torch.full((16,), 2, dtype=torch.long),
+                "move_target": torch.tensor([[1.0, 0.0, 1.2]] * 16, dtype=torch.float32),
+                "move_mask": torch.ones(16, dtype=torch.float32),
+                "target_slot": torch.full((16,), -1, dtype=torch.long),
+                "ability_label": torch.full((16,), -1, dtype=torch.long),
+                "awr_weight": torch.full((16,), 2.0, dtype=torch.float32),
+            }
+
+            ratios = {}
+            for cast_mult in (0.0, 8.0):
+                net = copy.deepcopy(base_net)
+                unlock_live_columns(net, init_std=0.01, seed=11)
+                opt = torch.optim.AdamW(net.parameters(), lr=4e-3)
+                cfg = Stage2Config(kl_weight=0.5, cast_kl_mult=cast_mult, dt_kl_mult=1.5)
+                for _ in range(25):
+                    l_awr, kl_l, _ = stage2_live_awr_loss(
+                        net, anchor, batch, torch.arange(16), torch.device("cpu"), cfg
+                    )
+                    opt.zero_grad()
+                    (l_awr + cfg.kl_weight * kl_l).backward()
+                    opt.step()
+                sp_rep = evaluate_spell_preservation(
+                    net, anchor, batch, torch.device("cpu")
+                )["live"]
+                ratios[cast_mult] = sp_rep["live_bio_cast_self_active13_ratio"]
+
+            self.assertGreater(ratios[8.0], ratios[0.0] + 0.15)
+            self.assertGreater(ratios[8.0], 0.55)
 
 
 if __name__ == "__main__":

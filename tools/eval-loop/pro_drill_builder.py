@@ -9,12 +9,14 @@ Base75689 compatibility tags, and multi-map diversity.
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import hashlib
 import importlib.util
 import json
 import math
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -2426,6 +2428,155 @@ def build_pro_authentic_train_suite(
     }
 
 
+def build_legacy_excluded_suite(
+    completed_catalog_path: Path,
+    drill_results_csv_path: Path,
+    splits_path: Path,
+    maps_dir: Path,
+    expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
+    *,
+    single_count: int = 10,
+    multi_per_front: int = 5,
+) -> dict[str, Any]:
+    """Build a deterministic stratified rescue suite of previously-excluded legacy combat drills.
+
+    Preserves exact original scenario definitions from completed-catalog.json (only attaching
+    their original full-live-1421 map/duel_seed and read-only audit metadata), strictly
+    excluding held-out 2026 test origins, reserved origins, Base75689-incompatible drills,
+    and Carrier multi-fronts. Default builds 30 drills: 10 single-front + 20 multi-front
+    (5 each across 2, 3, 4, and 5 fronts).
+    """
+    arena_mod = load_arena_module()
+    splits = json.loads(splits_path.read_text(encoding="utf-8"))
+    reserved = load_reserved_origins(expansion_contacts_path)
+    available_maps = set(discover_maps(maps_dir))
+
+    catalog_doc = json.loads(completed_catalog_path.read_text(encoding="utf-8"))
+    by_id = {str(sc["id"]): sc for sc in catalog_doc.get("scenarios", []) if sc.get("id")}
+
+    single_pool: dict[str, list[tuple[dict[str, Any], dict[str, str]]]] = defaultdict(list)
+    multi_pools: dict[int, dict[str, list[tuple[dict[str, Any], dict[str, str]]]]] = {
+        nf: defaultdict(list) for nf in (2, 3, 4, 5)
+    }
+
+    with drill_results_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if row.get("use") != "excluded":
+                continue
+            sid = str(row.get("drill") or "")
+            raw_sc = by_id.get(sid)
+            if raw_sc is None:
+                continue
+            if raw_sc.get("scoring_mode", "combat") != "combat":
+                continue
+            origins = _collect_scenario_origins([raw_sc])
+            if any(splits.get(o) == "test" or o in reserved for o in origins):
+                continue
+            compat = arena_mod.classify_base75689_compat(raw_sc)
+            if compat["quarantine_pro_imitation"]:
+                continue
+            row_map = str(row.get("map") or raw_sc.get("map") or "")
+            if row_map not in available_maps:
+                continue
+            fights = raw_sc.get("fights") or []
+            if fights and any(
+                u == "carrier"
+                for fl in fights
+                for u, *_ in (fl.get("p1_units", []) + fl.get("p2_units", []))
+            ):
+                continue
+            # Validate original scenario cleanly before accepting into candidate pools.
+            sc = json.loads(json.dumps(raw_sc))
+            sc.pop("fast_core", None)
+            seed_raw = str(row.get("seed") or "").strip()
+            if not sc.get("duel_seed") and seed_raw.isdigit() and 0 < int(seed_raw) < 2**32:
+                sc["duel_seed"] = int(seed_raw)
+            elif not sc.get("duel_seed") and not sc.get("origin_match_id"):
+                sc["duel_seed"] = _seed_for_id(sid)
+            sc["map"] = row_map
+            sc["base75689_compat"] = compat
+            sc["legacy_audit"] = {
+                "source_run": "full-live-1421",
+                "legacy_use": "excluded",
+                "legacy_evidence": str(row.get("evidence") or ""),
+                "legacy_fronts": int(row.get("fronts") or (len(fights) if fights else 1)),
+                "legacy_qualified_fronts": int(row.get("qualified_fronts") or 0),
+                "legacy_our_bot": str(row.get("our_bot") or ""),
+                "legacy_rival": str(row.get("rival") or ""),
+            }
+            with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tf:
+                json.dump({"schema_version": 3, "scenarios": [sc]}, tf)
+                tf.flush()
+                try:
+                    if validate_catalog_file(Path(tf.name)):
+                        continue
+                except (ValueError, KeyError, TypeError):
+                    continue
+
+            mu = f"{sc['our_race'][0]}v{sc['enemy_race'][0]}"
+            nf = len(fights)
+            if nf in multi_pools:
+                multi_pools[nf][mu].append((sc, row))
+            elif nf <= 1:
+                single_pool[mu].append((sc, row))
+
+    def _round_robin_pick(
+        by_mu: dict[str, list[tuple[dict[str, Any], dict[str, str]]]],
+        want: int,
+        mu_offset: int,
+        *,
+        prefer_non_breach: bool = False,
+    ) -> list[dict[str, Any]]:
+        for items in by_mu.values():
+            items.sort(
+                key=lambda item: (
+                    (1 if item[0].get("p2_breach") else 0) if prefer_non_breach else 0,
+                    int(item[1].get("qualified_fronts") or 0),
+                    str(item[0]["id"]),
+                )
+            )
+        rotated = MATCHUPS[mu_offset % len(MATCHUPS) :] + MATCHUPS[: mu_offset % len(MATCHUPS)]
+        cursors: dict[str, int] = {mu: 0 for mu in rotated}
+        chosen: list[dict[str, Any]] = []
+        while len(chosen) < want:
+            progressed = False
+            for mu in rotated:
+                if len(chosen) >= want:
+                    break
+                items = by_mu.get(mu) or []
+                idx = cursors[mu]
+                if idx < len(items):
+                    chosen.append(items[idx][0])
+                    cursors[mu] = idx + 1
+                    progressed = True
+            if not progressed:
+                break
+        return chosen
+
+    selected_single = _round_robin_pick(single_pool, single_count, 0, prefer_non_breach=True)
+    selected_multi: list[dict[str, Any]] = []
+    for offset, nf in enumerate((2, 3, 4, 5)):
+        selected_multi.extend(_round_robin_pick(multi_pools[nf], multi_per_front, offset * 2))
+
+    scenarios = selected_single + selected_multi
+    for sc in scenarios:
+        for sha in _collect_scenario_origins([sc]):
+            if splits.get(sha) == "test":
+                raise ValueError(f"Legacy excluded leakage: {sc['id']} uses test origin {sha}")
+            if sha in reserved:
+                raise ValueError(f"Legacy excluded leakage: {sc['id']} uses reserved origin {sha}")
+
+    return {
+        "schema_version": 3,
+        "suite_name": "legacy-excluded-30",
+        "source_run": "full-live-1421",
+        "single_front_count": len(selected_single),
+        "multi_front_count": len(selected_multi),
+        "multi_by_fronts": dict(Counter(len(s.get("fights") or []) for s in selected_multi)),
+        "scenarios": scenarios,
+    }
+
+
 def validate_catalog_file(catalog_path: Path, arena_script: Path = ARENA_SCRIPT) -> list[str]:
     """Load and validate a generated catalog with sc2-tactics-arena.py."""
     arena_mod = load_arena_module(arena_script)
@@ -2465,12 +2616,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--blind-id-prefix", default="pro-v2-blind", help="Scenario ID prefix for --blind-out (default: pro-v2-blind)")
     parser.add_argument("--blind-suite-name", default="pro-authentic-test-blind", help="Suite name metadata for --blind-out")
     parser.add_argument("--blind-symmetric-target", type=int, default=0, help="Optional target count for strictly P1/P2 race-symmetric blind allocation (0 = 3/matchup)")
+    parser.add_argument("--legacy-excluded-out", type=Path, default=None, help="Optional output JSON path for stratified legacy-excluded-30 rescue benchmark")
+    parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
+    parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
     args = parser.parse_args(argv)
 
-    if args.out_dir is None and args.train_out is None and args.blind_out is None:
-        parser.error("Specify --out-dir, --train-out, and/or --blind-out")
+    if args.out_dir is None and args.train_out is None and args.blind_out is None and args.legacy_excluded_out is None:
+        parser.error("Specify --out-dir, --train-out, --blind-out, and/or --legacy-excluded-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
+    if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
+        parser.error("--legacy-excluded-out requires --completed-catalog and --drill-results-csv")
 
     to_validate: list[tuple[str, Path]] = []
     summary: dict[str, Any] = {}
@@ -2603,6 +2759,30 @@ def main(argv: list[str] | None = None) -> int:
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in blind_standalone["scenarios"])),
             "multifront_count": sum(1 for s in blind_standalone["scenarios"] if s.get("fights")),
             "geometry": suite_gap_summary(blind_standalone["scenarios"]),
+        }
+
+    if args.legacy_excluded_out is not None:
+        args.legacy_excluded_out.parent.mkdir(parents=True, exist_ok=True)
+        legacy_suite = build_legacy_excluded_suite(
+            args.completed_catalog,
+            args.drill_results_csv,
+            args.splits,
+            args.maps_dir,
+            args.expansion_contacts,
+        )
+        args.legacy_excluded_out.write_text(json.dumps(legacy_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("legacy-excluded-30", args.legacy_excluded_out))
+        scens_leg = legacy_suite["scenarios"]
+        summary["legacy_excluded_30"] = {
+            "path": str(args.legacy_excluded_out),
+            "count": len(scens_leg),
+            "single_front_count": legacy_suite["single_front_count"],
+            "multi_front_count": legacy_suite["multi_front_count"],
+            "multi_by_fronts": legacy_suite["multi_by_fronts"],
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in scens_leg)),
+            "by_map": dict(Counter(s["map"] for s in scens_leg)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in scens_leg)),
+            "by_terrain": dict(Counter(s.get("terrain", "open") for s in scens_leg)),
         }
 
     for label, path in to_validate:

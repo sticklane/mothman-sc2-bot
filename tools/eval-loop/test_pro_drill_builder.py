@@ -874,6 +874,61 @@ class TestGeneratedSuitesAndSyntheticBuild(unittest.TestCase):
                     self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
                     self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
 
+        legacy30_p = runtime / "checks/pro-combat-v2.4/drills/legacy-excluded-30.json"
+        if legacy30_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(legacy30_p), [], f"validation failed: {legacy30_p}")
+            leg_doc = json.loads(legacy30_p.read_text(encoding="utf-8"))
+            leg_scens = leg_doc["scenarios"]
+            self.assertEqual(len(leg_scens), 30)
+            self.assertEqual(len({s["id"] for s in leg_scens}), 30)
+            singles = [s for s in leg_scens if len(s.get("fights") or []) <= 1]
+            multis = [s for s in leg_scens if len(s.get("fights") or []) >= 2]
+            self.assertEqual(len(singles), 10)
+            self.assertEqual(len(multis), 20)
+            self.assertEqual(
+                {nf: sum(1 for s in multis if len(s["fights"]) == nf) for nf in (2, 3, 4, 5)},
+                {2: 5, 3: 5, 4: 5, 5: 5},
+            )
+            splits_map = json.loads(splits_p.read_text(encoding="utf-8"))
+            reserved_set = pdb.load_reserved_origins()
+            for sc in leg_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                self.assertEqual(sc.get("scoring_mode", "combat"), "combat")
+                for sha in pdb._collect_scenario_origins([sc]):
+                    self.assertNotEqual(splits_map.get(sha), "test")
+                    self.assertNotIn(sha, reserved_set)
+                for f in sc.get("fights") or []:
+                    self.assertNotIn("carrier", {u for u, *_ in f["p1_units"] + f["p2_units"]})
+
+        blind_v4_p = runtime / "checks/pro-combat-v2.4/drills/pro-authentic-test-blind-v4.json"
+        if blind_v4_p.is_file() and blind_v3_p.is_file() and blind_v2_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(blind_v4_p), [], f"validation failed: {blind_v4_p}")
+            v4_scens = json.loads(blind_v4_p.read_text(encoding="utf-8"))["scenarios"]
+            peeked_v4 = pdb.load_peeked_test_origins(
+                splits_p, pdb.DEFAULT_EXPANSION_CONTACTS, [*exclude_paths, blind_p, blind_v2_p, blind_v3_p]
+            )
+            pdb.assert_blind_test_integrity(v4_scens, splits_p, peeked_v4, dev_origins=dev_origins)
+            v1_o = pdb._collect_scenario_origins(blind["scenarios"])
+            v2_o = pdb._collect_scenario_origins(json.loads(blind_v2_p.read_text(encoding="utf-8"))["scenarios"])
+            v3_o = pdb._collect_scenario_origins(json.loads(blind_v3_p.read_text(encoding="utf-8"))["scenarios"])
+            v4_o = pdb._collect_scenario_origins(v4_scens)
+            self.assertEqual(v4_o & (v1_o | v2_o | v3_o | dev_origins), set())
+            self.assertGreaterEqual(len(v4_scens), 16)
+            self.assertEqual(sorted(s["our_race"] for s in v4_scens), sorted(s["enemy_race"] for s in v4_scens))
+            for sc in v4_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                if sc.get("fights"):
+                    for f in sc["fights"]:
+                        self.assertNotIn("carrier", {u for u, *_ in f["p1_units"] + f["p2_units"]})
+                        gap = pdb.min_frontline_gap(f["p1_units"], f["p2_units"])
+                        self.assertGreaterEqual(gap, 7.0, f"{sc['id']} front gap {gap}")
+                        self.assertLessEqual(gap, 8.5, f"{sc['id']} front gap {gap}")
+                        self.assertTrue(all(row[1] == 1 for row in f["p1_units"] + f["p2_units"]))
+                else:
+                    gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
+                    self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
+                    self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
+
 
 if __name__ == "__main__":
     unittest.main()

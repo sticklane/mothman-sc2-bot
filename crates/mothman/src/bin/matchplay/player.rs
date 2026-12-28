@@ -798,32 +798,37 @@ pub fn play(
             );
         }
         frame.counter_air(&world, &data, stats.lair_order, &structures, &contacts);
+        let active = study_start.is_none_or(|start| world.tick >= start);
         let mut army = mothman::perception::field_army(&world, &data);
-        let (front_clusters, active_front_tags, all_combat_tags) = if pro_policy.policy.is_active()
-        {
-            let combat = mothman::perception::combat_units(&world, &data);
-            let clusters =
-                mothman::defense::pro_policy::active_front_clusters(&world, &data, &combat);
-            let active_tags: std::collections::BTreeSet<u64> = clusters
-                .iter()
-                .flat_map(|c| c.tags.iter().copied())
-                .collect();
-            if !active_tags.is_empty() {
-                let tag_vec: Vec<u64> = active_tags.iter().copied().collect();
-                let casters = mothman::defense::pro_policy::caster_query_tags(&world, &tag_vec);
-                if !casters.is_empty() {
-                    let ready = game.available_abilities(&casters, false)?;
-                    for (tag, ids) in ready {
-                        if let Some(u) = world.allies.get_mut(&tag) {
-                            u.ready = Some(ids);
+        let (mut front_clusters, mut active_front_tags, all_combat_tags) =
+            if active && pro_policy.policy.is_active() {
+                let combat = mothman::perception::combat_units(&world, &data);
+                let clusters = mothman::defense::pro_policy::active_front_clusters_for_policy(
+                    &world,
+                    &data,
+                    &combat,
+                    pro_policy.policy,
+                );
+                let active_tags: std::collections::BTreeSet<u64> = clusters
+                    .iter()
+                    .flat_map(|c| c.tags.iter().copied())
+                    .collect();
+                if !active_tags.is_empty() {
+                    let tag_vec: Vec<u64> = active_tags.iter().copied().collect();
+                    let casters = mothman::defense::pro_policy::caster_query_tags(&world, &tag_vec);
+                    if !casters.is_empty() {
+                        let ready = game.available_abilities(&casters, false)?;
+                        for (tag, ids) in ready {
+                            if let Some(u) = world.allies.get_mut(&tag) {
+                                u.ready = Some(ids);
+                            }
                         }
                     }
                 }
-            }
-            (clusters, active_tags, combat)
-        } else {
-            (Vec::new(), std::collections::BTreeSet::new(), Vec::new())
-        };
+                (clusters, active_tags, combat)
+            } else {
+                (Vec::new(), std::collections::BTreeSet::new(), Vec::new())
+            };
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
@@ -1117,7 +1122,6 @@ pub fn play(
                 lifting = flight.propose(&mut game, &world, before, &data, &mut external)?;
             }
         }
-        let active = study_start.is_none_or(|start| world.tick >= start);
         if active {
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
@@ -1381,16 +1385,48 @@ pub fn play(
             shades.keep_retreats(&mut groups, &mut external);
         }
         release_route_claims(&mut groups, &external, routes.guard_tag());
-        if pro_policy.policy.is_active() {
-            let front_directive = match pro_policy.policy {
-                mothman::defense::pro_policy::CombatPolicy::ProHybrid => Directive::ProHybrid,
-                _ => Directive::ProImitation,
+        if active && pro_policy.policy.is_active() {
+            let is_hybrid =
+                pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProHybrid;
+            let front_directive = if is_hybrid {
+                Directive::ProHybrid
+            } else {
+                Directive::ProImitation
             };
+            // Under ProHybrid, never pull a wall-gap guard or active egress/pad-clear/shade unit
+            // out of its route task into a combat front cluster.
+            if is_hybrid && !front_clusters.is_empty() {
+                let mut protected: std::collections::BTreeSet<u64> =
+                    routes.guard_tag().into_iter().collect();
+                for order in &external {
+                    if matches!(
+                        order.source,
+                        clear_pad::SOURCE
+                            | egress::SOURCE
+                            | operations::routes::WALL_GUARD
+                            | shade::SOURCE
+                    ) {
+                        protected.extend(order.tags.iter().copied());
+                    }
+                }
+                if !protected.is_empty() {
+                    for c in &mut front_clusters {
+                        c.tags.retain(|t| !protected.contains(t));
+                    }
+                    front_clusters.retain(|c| !c.tags.is_empty());
+                    active_front_tags.retain(|t| !protected.contains(t));
+                }
+            }
             // Route idle mobile 0-weapon casters / Banelings outside active fronts toward
-            // their nearest front or visible enemy. Never issue MOVE to immobile/burrowed/sieged units.
+            // their nearest front or visible enemy. Never issue MOVE to immobile/burrowed/sieged
+            // units, and under ProHybrid never send utility detectors/Queens/transports solo across
+            // the map when no active combat front exists.
             let mut owned_tags: std::collections::BTreeSet<u64> = active_front_tags.clone();
             for g in &groups {
                 owned_tags.extend(g.tags.iter().copied());
+            }
+            if let Some(guard) = routes.guard_tag() {
+                owned_tags.insert(guard);
             }
             let stranded: Vec<u64> = all_combat_tags
                 .iter()
@@ -1401,6 +1437,7 @@ pub fn play(
                             u.orders.is_empty()
                                 && !u.lifted()
                                 && !mothman::defense::pro_policy::is_immobile_unit(u, &data)
+                                && (!is_hybrid || !matches!(u.kind, 82 | 126 | 129 | 893))
                         })
                 })
                 .collect();
@@ -1408,16 +1445,20 @@ pub fn play(
                 type GoalBucket = ((f32, f32), Vec<u64>);
                 let mut by_goal: std::collections::BTreeMap<(i32, i32), GoalBucket> =
                     std::collections::BTreeMap::new();
-                let fallback_enemy = world
-                    .enemies
-                    .values()
-                    .filter(|e| {
-                        e.health > 0.0
-                            && !e.hallucination
-                            && mothman::perception::enemy_visible(&world, e)
-                    })
-                    .min_by_key(|e| e.tag)
-                    .map(|e| (e.x, e.y));
+                let fallback_enemy = if is_hybrid {
+                    None
+                } else {
+                    world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            e.health > 0.0
+                                && !e.hallucination
+                                && mothman::perception::enemy_visible(&world, e)
+                        })
+                        .min_by_key(|e| e.tag)
+                        .map(|e| (e.x, e.y))
+                };
                 for tag in stranded {
                     let Some(u) = world.allies.get(&tag) else {
                         continue;

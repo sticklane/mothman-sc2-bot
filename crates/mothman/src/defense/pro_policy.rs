@@ -245,7 +245,21 @@ pub struct FrontCluster {
 /// Any unit seeing a visible enemy within `ENGAGEMENT_RADIUS` (or weapon reach + 4) seeds a front;
 /// allies connected within `ALLY_LINK_RADIUS` join the same local front.
 pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> Vec<FrontCluster> {
-    let mut enemies: Vec<&Unit> = world
+    active_front_clusters_for_policy(world, data, units, CombatPolicy::ProImitation)
+}
+
+/// Policy-aware front clustering. `ProImitation` preserves full drill reactivity on any visible
+/// enemy; `ProHybrid` adds full-game ladder safety guards so lone enemy scout workers, unarmed
+/// or lifted buildings, and lone scouting Overlords/Observers never hijack opening wall guards,
+/// Queens, or base-cleanup waves from `Operations`.
+pub fn active_front_clusters_for_policy(
+    world: &World,
+    data: &UnitData,
+    units: &[u64],
+    policy: CombatPolicy,
+) -> Vec<FrontCluster> {
+    let hybrid_guards = policy == CombatPolicy::ProHybrid;
+    let mut visible_enemies: Vec<&Unit> = world
         .enemies
         .values()
         .filter(|e| {
@@ -257,10 +271,50 @@ pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> V
                 && enemy_visible(world, e)
         })
         .collect();
-    if enemies.is_empty() || units.is_empty() {
+    if visible_enemies.is_empty() || units.is_empty() {
         return Vec::new();
     }
-    enemies.sort_unstable_by_key(|e| e.tag);
+    visible_enemies.sort_unstable_by_key(|e| e.tag);
+
+    let enemies: Vec<&Unit> = if hybrid_guards {
+        let enemy_workers: Vec<&Unit> = visible_enemies
+            .iter()
+            .copied()
+            .filter(|e| worker(e))
+            .collect();
+        visible_enemies
+            .iter()
+            .copied()
+            .filter(|e| {
+                if worker(e) {
+                    // Ignore 1-2 lone scouting workers; trigger on worker rushes or enemy mineral lines (>= 3).
+                    let nearby_workers = enemy_workers
+                        .iter()
+                        .filter(|w| distance_sq(xy(e), xy(w)) <= 144.0)
+                        .count();
+                    nearby_workers >= 3
+                } else {
+                    is_hybrid_combat_seed_enemy(e, data)
+                }
+            })
+            .collect()
+    } else {
+        visible_enemies
+    };
+    if enemies.is_empty() {
+        return Vec::new();
+    }
+
+    let friendly_halls: Vec<Point> = if hybrid_guards {
+        world
+            .allies
+            .values()
+            .filter(|u| town_hall(u, world))
+            .map(xy)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut members: Vec<&Unit> = units
         .iter()
@@ -271,6 +325,7 @@ pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> V
                 && !u.hallucination
                 && !u.lifted()
                 && !world.dead_units.contains(&u.tag)
+                && (!hybrid_guards || !is_queen_busy_with_macro(u))
         })
         .collect();
     members.sort_unstable_by_key(|u| u.tag);
@@ -281,7 +336,26 @@ pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> V
 
     let n = members.len();
     let mut is_seed = vec![false; n];
+    let mut queen_allowed = vec![true; n];
     for (idx, unit) in members.iter().enumerate() {
+        // Under ProHybrid, pure utility detectors/transports (Observer 82, Overseer 129,
+        // Overlord Transport 893) never seed a solo front without armed allies.
+        if hybrid_guards && matches!(unit.kind, 82 | 129 | 893) {
+            continue;
+        }
+        // Under ProHybrid, Queens (126) only join a front when a real combat threat is within
+        // 10t of the Queen or threatening her home base within 14t (never pulled off-creep).
+        if hybrid_guards && unit.kind == 126 {
+            let up = xy(unit);
+            let close_threat = enemies.iter().any(|e| distance_sq(up, xy(e)) <= 100.0);
+            let base_threat = friendly_halls.iter().any(|&hp| {
+                distance_sq(up, hp) <= 196.0
+                    && enemies.iter().any(|e| distance_sq(hp, xy(e)) <= 196.0)
+            });
+            queen_allowed[idx] = close_threat || base_threat;
+            is_seed[idx] = queen_allowed[idx];
+            continue;
+        }
         let weapon_span = data
             .units
             .get(&unit.kind)
@@ -306,7 +380,10 @@ pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> V
             group.push(cur);
             let p = xy(members[cur]);
             for next in 0..n {
-                if !visited[next] && distance_sq(p, xy(members[next])) <= link_r2 {
+                if !visited[next]
+                    && queen_allowed[next]
+                    && distance_sq(p, xy(members[next])) <= link_r2
+                {
                     visited[next] = true;
                     queue.push_back(next);
                 }
@@ -325,6 +402,35 @@ pub fn active_front_clusters(world: &World, data: &UnitData, units: &[u64]) -> V
     }
     clusters.sort_unstable_by_key(|c| c.tags[0]);
     clusters
+}
+
+fn is_unarmed_structure(unit: &Unit, data: &UnitData) -> bool {
+    data.units.get(&unit.kind).is_some_and(|k| {
+        k.structure
+            && k.ground_range <= 0.0
+            && k.air_range <= 0.0
+            && !matches!(unit.kind, 24 | 1910)
+    })
+}
+
+fn is_hybrid_combat_seed_enemy(enemy: &Unit, data: &UnitData) -> bool {
+    // Exclude passive utility/scouts (Changelings 12-17, Observer 82, Creep Tumor 87/137/139,
+    // Egg 103, Overlord 106, Larva 151, Cocoon/utility 892/1911).
+    if matches!(
+        enemy.kind,
+        12 | 13 | 14 | 15 | 16 | 17 | 82 | 87 | 103 | 106 | 137 | 139 | 151 | 892 | 1911
+    ) {
+        return false;
+    }
+    !is_unarmed_structure(enemy, data)
+}
+
+fn is_queen_busy_with_macro(unit: &Unit) -> bool {
+    unit.kind == 126
+        && unit
+            .orders
+            .first()
+            .is_some_and(|o| matches!(o.ability, 169 | 251 | 1733))
 }
 
 /// Active-front unit tags that have combat abilities worth querying via SC2 `available_abilities`.
@@ -1852,6 +1958,9 @@ impl ProPolicyState {
             }
             if local_enemies.is_empty() {
                 continue;
+            }
+            if hybrid && local_enemies.iter().any(|e| !is_unarmed_structure(e, data)) {
+                local_enemies.retain(|e| !is_unarmed_structure(e, data));
             }
             local_enemies.sort_by(|a, b| super::by_distance(xy(unit), a, b));
             let nearest_enemy = local_enemies[0];
@@ -3474,45 +3583,59 @@ fn execute_action(
             if is_immobile_deployed(unit, kind) {
                 return None;
             }
-            // Zero-weapon support/casters (Medivac, Infestor, Viper, WarpPrism, Disruptor)
-            // cannot execute SC2 Attack(point) (returns NotSupported); move toward safe support.
+            // Zero-weapon support/casters (Medivac, Infestor, Viper, WarpPrism, Disruptor, Overseer)
+            // cannot execute SC2 Attack(point) (returns NotSupported); move toward armed allies,
+            // or retreat safely away from enemies (clear of mineral lines) when no armed allies remain.
             if is_zero_weapon_caster(unit, kind) {
                 if routine_cooldown_blocks(world, unit, track, MOVE, distant_route, cadence) {
                     return None;
                 }
-                let support_pt = if !local_allies.is_empty() {
-                    let armed: Vec<&Unit> = local_allies
-                        .iter()
-                        .copied()
-                        .filter(|a| {
-                            data.units
-                                .get(&a.kind)
-                                .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0)
-                        })
-                        .collect();
-                    if !armed.is_empty() {
-                        let inv = 1.0 / (armed.len() as f64);
-                        let (sx, sy) = armed.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), a| {
-                            (ax + f64::from(a.x), ay + f64::from(a.y))
-                        });
-                        (sx * inv, sy * inv)
-                    } else {
-                        (
-                            f64::from(nearest.x) - ux * 6.5,
-                            f64::from(nearest.y) - uy * 6.5,
-                        )
+                let armed: Vec<&Unit> = local_allies
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        !worker(a)
+                            && data.units.get(&a.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            })
+                    })
+                    .collect();
+                let (angle, dist) = if !armed.is_empty() {
+                    let inv = 1.0 / (armed.len() as f64);
+                    let (sx, sy) = armed.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), a| {
+                        (ax + f64::from(a.x), ay + f64::from(a.y))
+                    });
+                    let support_pt = (sx * inv, sy * inv);
+                    let d = distance_sq(start, support_pt).sqrt().min(6.0);
+                    if d < 1.5 {
+                        return None;
                     }
+                    (direction(start, support_pt), d)
                 } else {
-                    (
-                        f64::from(nearest.x) - ux * 6.5,
-                        f64::from(nearest.y) - uy * 6.5,
-                    )
+                    let nd = distance_sq(start, xy(nearest)).sqrt();
+                    if nd >= 10.5 {
+                        return None;
+                    }
+                    let away_enemy = direction(xy(nearest), start);
+                    let chosen_dir = if let Some((hx, hy)) = home_pos {
+                        let hp = (f64::from(hx), f64::from(hy));
+                        let home_dir = direction(start, hp);
+                        let cand = step(start, home_dir, 4.5);
+                        let moves_away_from_enemy =
+                            distance_sq(cand, xy(nearest)) > distance_sq(start, xy(nearest)) + 1.0;
+                        let avoids_miners = !local_allies
+                            .iter()
+                            .any(|a| worker(a) && distance_sq(cand, xy(a)) <= 36.0);
+                        if moves_away_from_enemy && avoids_miners {
+                            home_dir
+                        } else {
+                            away_enemy
+                        }
+                    } else {
+                        away_enemy
+                    };
+                    (chosen_dir, 4.5)
                 };
-                let angle = direction(start, support_pt);
-                let dist = distance_sq(start, support_pt).sqrt().min(6.0);
-                if dist < 1.5 {
-                    return None;
-                }
                 let (x, y) =
                     resolve_move_destination(world, data, map, unit, angle, dist, hazards)?;
                 let target = Target::Point {
@@ -5365,5 +5488,284 @@ mod tests {
             false,
             cadence,
         ));
+    }
+
+    #[test]
+    fn v24_hybrid_front_guards_ignore_lone_scout_unarmed_buildings_and_overlords() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            84,
+            UnitType {
+                race: 3,
+                movement_speed: 3.94,
+                ground_range: 0.1,
+                food_required: 1.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            60,
+            UnitType {
+                race: 3,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            66,
+            UnitType {
+                race: 3,
+                structure: true,
+                ground_range: 7.0,
+                air_range: 7.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            106,
+            UnitType {
+                race: 2,
+                movement_speed: 0.9,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 48, 20.0, 20.0));
+
+        // 1. Lone enemy scout Probe -> ignored by ProHybrid, still seen by ProImitation.
+        world.enemies.insert(100, unit(100, 84, 28.0, 20.0));
+        assert!(
+            active_front_clusters_for_policy(&world, &data, &[1], CombatPolicy::ProHybrid)
+                .is_empty(),
+            "ProHybrid must not hijack opening units on a lone scouting Probe"
+        );
+        assert_eq!(
+            active_front_clusters_for_policy(&world, &data, &[1], CombatPolicy::ProImitation).len(),
+            1
+        );
+
+        // 2. Unarmed enemy Pylon + scouting Overlord -> still ignored by ProHybrid.
+        world.enemies.insert(101, unit(101, 60, 26.0, 20.0));
+        let mut ovie = unit(102, 106, 25.0, 20.0);
+        ovie.flying = true;
+        world.enemies.insert(102, ovie);
+        assert!(
+            active_front_clusters_for_policy(&world, &data, &[1], CombatPolicy::ProHybrid)
+                .is_empty(),
+            "ProHybrid must ignore unarmed buildings and scouting Overlords"
+        );
+
+        // 3. Adding 2 more clustered enemy Probes (total 3 = worker rush / mineral runby) -> triggers!
+        world.enemies.insert(103, unit(103, 84, 29.0, 20.0));
+        world.enemies.insert(104, unit(104, 84, 30.0, 20.0));
+        assert_eq!(
+            active_front_clusters_for_policy(&world, &data, &[1], CombatPolicy::ProHybrid).len(),
+            1,
+            "ProHybrid must engage >= 3 clustered enemy workers (worker rush / runby)"
+        );
+
+        // 4. Armed Photon Cannon triggers ProHybrid even with zero mobile enemy units.
+        world.enemies.clear();
+        world.enemies.insert(105, unit(105, 66, 27.0, 20.0));
+        assert_eq!(
+            active_front_clusters_for_policy(&world, &data, &[1], CombatPolicy::ProHybrid).len(),
+            1,
+            "ProHybrid must engage armed static defense (Photon Cannon)"
+        );
+    }
+
+    #[test]
+    fn v24_hybrid_queen_macro_and_utility_detector_protection() {
+        let mut data = UnitData::default();
+        for &(id, range, speed) in &[
+            (126, 5.0, 1.31), // Queen
+            (110, 4.0, 3.15), // Roach
+            (48, 5.0, 3.15),  // Marine
+            (129, 0.0, 2.62), // Overseer
+            (82, 0.0, 2.63),  // Observer
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    movement_speed: speed,
+                    ground_range: range,
+                    air_range: if id == 126 || id == 48 { range } else { 0.0 },
+                    food_required: 1.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut world = World::default();
+        world.enemies.insert(200, unit(200, 48, 30.0, 20.0));
+
+        // 1. Lone Observer/Overseer never seeds a ProHybrid front without armed allies.
+        world.allies.insert(1, unit(1, 82, 22.0, 20.0));
+        world.allies.insert(2, unit(2, 129, 23.0, 20.0));
+        assert!(
+            active_front_clusters_for_policy(&world, &data, &[1, 2], CombatPolicy::ProHybrid)
+                .is_empty(),
+            "solo detectors must not seed a ProHybrid combat front"
+        );
+
+        // 2. Queen actively injecting (251) is never hijacked even at 6t from an enemy Marine.
+        let mut injecting_queen = unit(3, 126, 24.0, 20.0);
+        injecting_queen.orders.push(Order {
+            ability: 251,
+            target: 99,
+            point: None,
+        });
+        world.allies.insert(3, injecting_queen);
+        assert!(
+            active_front_clusters_for_policy(&world, &data, &[3], CombatPolicy::ProHybrid)
+                .is_empty(),
+            "injecting Queen must not be hijacked by ProHybrid"
+        );
+
+        // 3. Idle Queen 13t away from enemy Marine (outside 10t, no threatened Hatchery) is not
+        //    pulled off-creep even when a Roach 5t away links toward the Marine.
+        world.allies.insert(4, unit(4, 126, 17.0, 20.0)); // 13t from Marine
+        world.allies.insert(5, unit(5, 110, 22.0, 20.0)); // 8t from Marine, 5t from Queen & 1t from Overseer
+        let clusters =
+            active_front_clusters_for_policy(&world, &data, &[2, 4, 5], CombatPolicy::ProHybrid);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(
+            clusters[0].tags,
+            vec![2, 5],
+            "Roach + nearby Overseer join active front, while distant Queen 4 stays on macro duty"
+        );
+
+        // 4. Queen within 10t of a real enemy Marine DOES defend.
+        world.allies.insert(6, unit(6, 126, 22.0, 20.0)); // 8t from Marine
+        let clusters_close =
+            active_front_clusters_for_policy(&world, &data, &[6], CombatPolicy::ProHybrid);
+        assert_eq!(clusters_close.len(), 1);
+        assert_eq!(clusters_close[0].tags, vec![6]);
+    }
+
+    #[test]
+    fn v24_zero_weapon_retreat_when_no_armed_escorts_remain() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            54,
+            UnitType {
+                race: 1,
+                movement_speed: 3.5,
+                ground_range: 0.0,
+                air_range: 0.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                race: 1,
+                movement_speed: 3.94,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                movement_speed: 4.13,
+                ground_range: 6.0,
+                air_range: 6.0,
+                ..Default::default()
+            },
+        );
+
+        let world = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut medivac = unit(1, 54, 8.0, 8.0);
+        medivac.flying = true;
+        // Friendly SCV behind Medivac must NOT count as an armed combat escort.
+        let scv = unit(2, 45, 5.0, 8.0);
+        let stalker = unit(100, 74, 14.0, 8.0); // 6t east of Medivac
+        let dummy_output = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [1.0, 0.0, 1.5],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: [0.0; NUM_ABILITIES],
+        };
+        let cadence = Cadence::for_temperature(0.0);
+
+        let dec = execute_action(
+            &world,
+            &data,
+            &map,
+            &medivac,
+            &data.units[&54],
+            1, // AttackPointNear -> zero-weapon fallback
+            &dummy_output,
+            (1.0, 0.0),
+            &[&stalker],
+            &[&scv],
+            Some((4.0, 8.0)),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            cadence,
+        )
+        .expect("exposed empty Medivac should retreat away from Stalker");
+        assert_eq!(dec.ability, MOVE);
+        match dec.target {
+            Target::Point { x, .. } => {
+                assert!(
+                    x < 7.0,
+                    "empty Medivac must retreat away from Stalker at x=14, got x={x}"
+                );
+            }
+            other => panic!("expected MOVE point, got {other:?}"),
+        }
+
+        // Once already >= 10.5t away from enemies, stop issuing ping-pong moves.
+        let mut safe_medivac = unit(3, 54, 2.0, 8.0);
+        safe_medivac.flying = true;
+        let dec_safe = execute_action(
+            &world,
+            &data,
+            &map,
+            &safe_medivac,
+            &data.units[&54],
+            1,
+            &dummy_output,
+            (1.0, 0.0),
+            &[&stalker],
+            &[&scv],
+            Some((2.0, 8.0)),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            cadence,
+        );
+        assert!(
+            dec_safe.is_none(),
+            "safe empty Medivac >= 10.5t from enemies must park instead of drifting back in"
+        );
     }
 }

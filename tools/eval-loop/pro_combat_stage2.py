@@ -97,6 +97,17 @@ ESCAPE_SELF_ABILITIES = frozenset({3, 7, 10})  # BurrowDown, MedivacBoost, Cloak
 MOBILITY_POINT_ABILITIES = frozenset({13, 14})  # Blink, AdeptShade
 ECON_SCORING_MODES = frozenset({"mineral-defense", "worker-runby"})
 ECON_CATEGORIES = frozenset({"runby-defense", "mineral-defense", "worker-runby"})
+CAST_ACTION_INDICES = (11, 12, 13)
+DIRECT_TARGET_ACTION_IDX = 3
+KEY_TRACKED_SPELLS: tuple[tuple[int, str, int], ...] = (
+    (0, "Stimpack", 11),
+    (13, "Blink", 12),
+    (22, "CorrosiveBile", 12),
+    (17, "PsiStorm", 12),
+    (9, "Snipe", 13),
+    (24, "FungalGrowth", 12),
+    (14, "AdeptShade", 12),
+)
 TAG32_MASK = 0xFFFFFFFF
 
 
@@ -130,6 +141,7 @@ class Stage2Config:
     econ_score_bonus: float = 0.40
     keep_unemitted_awr: bool = False
     apply_emission_ipw: bool = True
+    ipw_max_factor: float = 2.5
     target_noop_weight_share: float = 0.50
 
     # Optimization & regularization
@@ -150,11 +162,15 @@ class Stage2Config:
     kl_live_frac: float = 0.70
     kl_target_weight: float = 0.05
     kl_ability_weight: float = 0.05
+    cast_kl_mult: float = 4.0
+    dt_kl_mult: float = 1.5
     history_drop: float = 0.50
     freeze_unit_emb: bool = True
     recalibrate_val: bool = True
     max_val_jsd: float = 0.005
     max_val_ll_drift_pct: float = 1.5
+    min_live_cast_ratio: float = 0.70
+    min_live_bio_stim_ratio: float = 0.65
     seed: int = 2026
 
 
@@ -1146,7 +1162,7 @@ def build_live_dataset(
             n_all_c = int((act_arr == c).sum())
             n_elig_c = int(((act_arr == c) & elig_mask).sum())
             if n_all_c > 0 and n_elig_c > 0:
-                fac = min(4.0, max(1.0, float(n_all_c) / float(n_elig_c)))
+                fac = min(cfg.ipw_max_factor, max(1.0, float(n_all_c) / float(n_elig_c)))
                 ipw_vec[act_arr == c] = fac
                 ipw_per_action[c] = round(fac, 4)
         raw_w = raw_w * ipw_vec
@@ -1431,6 +1447,59 @@ def kl_categorical(
     return (log_p.exp() * (log_p - log_q)).sum(dim=-1).mean()
 
 
+def kl_bernoulli_classes(
+    logits_p: torch.Tensor,
+    logits_q: torch.Tensor,
+    class_indices: tuple[int, ...],
+    *,
+    active13_only: bool = False,
+) -> torch.Tensor:
+    """Strictly non-negative mass-covering reverse Bernoulli KL on protected action classes.
+
+    For each class c in class_indices, computes E[D_Bern(q_c || p_c)] >= 0, which equals 0
+    iff p_c == q_c and diverges to +inf if p_c -> 0 while q_c > 0, preventing mode collapse
+    of rare tactical spells (Stimpack, Blink, Bile, Storm, Snipe, Fungal, Shade) or DirectTarget.
+    """
+    if not class_indices:
+        return logits_p.new_zeros(())
+    eps = 1e-6
+    if active13_only:
+        p_all = F.softmax(logits_p[:, 1:], dim=-1)
+        q_all = F.softmax(logits_q[:, 1:], dim=-1)
+        idx = [c - 1 for c in class_indices if c >= 1]
+    else:
+        p_all = F.softmax(logits_p, dim=-1)
+        q_all = F.softmax(logits_q, dim=-1)
+        idx = list(class_indices)
+    p = p_all[:, idx].clamp(eps, 1.0 - eps)
+    q = q_all[:, idx].clamp(eps, 1.0 - eps)
+    d_bern = q * (q.log() - p.log()) + (1.0 - q) * ((1.0 - q).log() - (1.0 - p).log())
+    return d_bern.sum(dim=-1).mean()
+
+
+def kl_spell_and_target_guard(
+    logits_p: torch.Tensor,
+    logits_q: torch.Tensor,
+    cfg: Stage2Config,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute mass-covering reverse KL penalties for Cast (11..13) and DirectTarget (3)."""
+    kl_cast = logits_p.new_zeros(())
+    if cfg.cast_kl_mult > 0.0:
+        kl_cast = 0.5 * kl_bernoulli_classes(
+            logits_p, logits_q, CAST_ACTION_INDICES, active13_only=False
+        ) + 0.5 * kl_bernoulli_classes(
+            logits_p, logits_q, CAST_ACTION_INDICES, active13_only=True
+        )
+    kl_dt = logits_p.new_zeros(())
+    if cfg.dt_kl_mult > 0.0:
+        kl_dt = 0.5 * kl_bernoulli_classes(
+            logits_p, logits_q, (DIRECT_TARGET_ACTION_IDX,), active13_only=False
+        ) + 0.5 * kl_bernoulli_classes(
+            logits_p, logits_q, (DIRECT_TARGET_ACTION_IDX,), active13_only=True
+        )
+    return kl_cast, kl_dt
+
+
 def stage2_live_awr_loss(
     net: ProCombatV2Net,
     anchor_net: ProCombatV2Net,
@@ -1511,10 +1580,13 @@ def stage2_live_awr_loss(
         loss_awr = act_logits.new_zeros(())
 
     kl_act = kl_categorical(act_logits, ref_act)
+    kl_cast, kl_dt = kl_spell_and_target_guard(act_logits, ref_act, cfg)
     kl_tgt = kl_categorical(tgt_logits, ref_tgt, mask=em)
     kl_ab = kl_categorical(ab_logits, ref_ab)
     kl_live = (
         kl_act
+        + cfg.cast_kl_mult * kl_cast
+        + cfg.dt_kl_mult * kl_dt
         + cfg.kl_target_weight * kl_tgt
         + cfg.kl_ability_weight * kl_ab
     )
@@ -1526,8 +1598,162 @@ def stage2_live_awr_loss(
         "awr_tgt": float(loss_tgt.detach()),
         "awr_ab": float(loss_ab.detach()),
         "kl_live_act_nats": float(kl_act.detach()),
+        "kl_live_cast_nats": float(kl_cast.detach()),
+        "kl_live_dt_nats": float(kl_dt.detach()),
         "kl_live_total_nats": float(kl_live.detach()),
     }
+
+
+@torch.no_grad()
+def evaluate_spell_preservation(
+    net: ProCombatV2Net,
+    anchor_net: ProCombatV2Net,
+    live_data: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    val_off: dict[str, torch.Tensor] | None = None,
+    val_act_logits: np.ndarray | None = None,
+    anchor_val_act_logits: np.ndarray | None = None,
+    val_cal: dict[str, dict[str, float]] | None = None,
+    anchor_cal: dict[str, dict[str, float]] | None = None,
+    max_live_rows: int = 16384,
+) -> dict[str, Any]:
+    """Measure spell and DirectTarget preservation on live (live_known=1) and offline val."""
+    net.eval()
+    anchor_net.eval()
+    n = min(len(live_data["action_label"]), max_live_rows)
+    live_report: dict[str, Any] = {}
+    if n > 0:
+        sl = slice(0, n)
+        keys = (
+            "race_idx",
+            "actor_kind_idx",
+            "prev_orders",
+            "actor_feats",
+            "enemy_kind_idx",
+            "enemy_mask",
+            "enemy_feats",
+            "ally_kind_idx",
+            "ally_mask",
+            "ally_feats",
+        )
+        batch = [live_data[k][sl].to(device) for k in keys]
+        lp = net(*batch)[0]
+        lq = anchor_net(*batch)[0]
+        p14 = F.softmax(lp, dim=-1)
+        q14 = F.softmax(lq, dim=-1)
+        p13 = F.softmax(lp[:, 1:], dim=-1)
+        q13 = F.softmax(lq[:, 1:], dim=-1)
+
+        p_cast = float(p14[:, 11:14].sum(dim=-1).mean().item())
+        q_cast = float(q14[:, 11:14].sum(dim=-1).mean().item())
+        p13_cast = float(p13[:, 10:13].sum(dim=-1).mean().item())
+        q13_cast = float(q13[:, 10:13].sum(dim=-1).mean().item())
+        p13_dt = float(p13[:, 2].mean().item())
+        q13_dt = float(q13[:, 2].mean().item())
+
+        live_report = {
+            "live_rows_checked": n,
+            "live_cast_prob_anchor": round(q_cast, 5),
+            "live_cast_prob_stage2": round(p_cast, 5),
+            "live_cast_active13_anchor": round(q13_cast, 5),
+            "live_cast_active13_stage2": round(p13_cast, 5),
+            "live_cast_active13_ratio": round(p13_cast / max(q13_cast, 1e-6), 4),
+            "live_direct_target_active13_anchor": round(q13_dt, 5),
+            "live_direct_target_active13_stage2": round(p13_dt, 5),
+            "live_direct_target_active13_ratio": round(p13_dt / max(q13_dt, 1e-6), 4),
+        }
+
+        # Check live Terran Bio with Stimpack researched and healthy HP (>0.5)
+        ak_all = live_data["actor_kind_idx"].numpy()
+        af_all = live_data["actor_feats"].numpy()
+        bio_idx = np.flatnonzero(
+            ((ak_all == unit_idx(48)) | (ak_all == unit_idx(51)))
+            & (af_all[:, 34] > 0.5)
+            & (af_all[:, 38] > 0.5)
+        )[:4096]
+        live_report["live_bio_stim_rows"] = len(bio_idx)
+        if len(bio_idx) > 0:
+            b_t = torch.from_numpy(bio_idx)
+            b_in = [live_data[k][b_t].to(device) for k in keys]
+            bp = net(*b_in)[0]
+            bq = anchor_net(*b_in)[0]
+            bp14 = F.softmax(bp, dim=-1)[:, 11].mean().item()
+            bq14 = F.softmax(bq, dim=-1)[:, 11].mean().item()
+            bp13 = F.softmax(bp[:, 1:], dim=-1)[:, 10].mean().item()
+            bq13 = F.softmax(bq[:, 1:], dim=-1)[:, 10].mean().item()
+            live_report["live_bio_cast_self_prob_anchor"] = round(float(bq14), 5)
+            live_report["live_bio_cast_self_prob_stage2"] = round(float(bp14), 5)
+            live_report["live_bio_cast_self_active13_anchor"] = round(float(bq13), 5)
+            live_report["live_bio_cast_self_active13_stage2"] = round(float(bp13), 5)
+            live_report["live_bio_cast_self_active13_ratio"] = round(
+                float(bp13) / max(float(bq13), 1e-6), 4
+            )
+        else:
+            live_report["live_bio_cast_self_active13_ratio"] = 1.0
+
+    val_spells: dict[str, Any] = {}
+    if (
+        val_off is not None
+        and val_act_logits is not None
+        and anchor_val_act_logits is not None
+        and val_cal is not None
+        and anchor_cal is not None
+    ):
+        race = val_off["race_idx"].numpy()
+        ab_lbl = val_off["ability_label"].numpy()
+        w = val_off["weight"].numpy().astype(np.float64)
+
+        def _cal_probs(raw_logits: np.ndarray, cal: dict[str, dict[str, float]]) -> tuple[np.ndarray, np.ndarray]:
+            adj = raw_logits.copy()
+            for r_i, r_nm in enumerate(RACES):
+                s = race == r_i
+                adj[s, 0] += cal[r_nm]["noop_bias"]
+                cb = float(cal[r_nm].get("cast_bias", 0.0))
+                if cb != 0.0:
+                    adj[s, 11:14] += cb
+                adj[s] /= max(float(cal[r_nm]["temperature"]), 1e-4)
+            probs = torch.from_numpy(adj).softmax(dim=1).numpy()
+            return probs, adj.argmax(axis=1)
+
+        p_s2, pred_s2 = _cal_probs(val_act_logits, val_cal)
+        p_anc, pred_anc = _cal_probs(anchor_val_act_logits, anchor_cal)
+
+        for ab_i, ab_nm, act_c in KEY_TRACKED_SPELLS:
+            st = ab_lbl == ab_i
+            if not st.any():
+                continue
+            ws = w[st]
+            w_sum = max(float(ws.sum()), 1e-9)
+            rec_s2 = float(((pred_s2[st] == act_c) * ws).sum() / w_sum)
+            rec_anc = float(((pred_anc[st] == act_c) * ws).sum() / w_sum)
+            mp_s2 = float((p_s2[st, act_c] * ws).sum() / w_sum)
+            mp_anc = float((p_anc[st, act_c] * ws).sum() / w_sum)
+            val_spells[ab_nm] = {
+                "rows": int(st.sum()),
+                "anchor_recall": round(rec_anc, 4),
+                "stage2_recall": round(rec_s2, 4),
+                "anchor_mean_prob": round(mp_anc, 4),
+                "stage2_mean_prob": round(mp_s2, 4),
+                "prob_ratio": round(mp_s2 / max(mp_anc, 1e-6), 4),
+            }
+
+        w_tot = max(float(w.sum()), 1e-9)
+        for cls_i, cls_nm in (
+            (3, "DirectTarget"),
+            (11, "CastSelf"),
+            (12, "CastPoint"),
+            (13, "CastUnit"),
+        ):
+            mp_s2 = float((p_s2[:, cls_i] * w).sum() / w_tot)
+            mp_anc = float((p_anc[:, cls_i] * w).sum() / w_tot)
+            val_spells[f"class_{cls_nm}"] = {
+                "anchor_pred_rate": round(mp_anc, 5),
+                "stage2_pred_rate": round(mp_s2, 5),
+                "rate_ratio": round(mp_s2 / max(mp_anc, 1e-6), 4),
+            }
+
+    return {"live": live_report, "validation_spells": val_spells}
 
 
 @torch.no_grad()
@@ -2008,7 +2234,9 @@ def load_live_cache(
             n_all_c = int((act_arr == c).sum())
             n_elig_c = int(((act_arr == c) & elig_mask).sum())
             if n_all_c > 0 and n_elig_c > 0:
-                ipw_vec[act_arr == c] = min(4.0, max(1.0, float(n_all_c) / float(n_elig_c)))
+                ipw_vec[act_arr == c] = min(
+                    config.ipw_max_factor, max(1.0, float(n_all_c) / float(n_elig_c))
+                )
         raw_w = raw_w * ipw_vec
     if 0.0 < config.target_noop_weight_share < 1.0:
         noop_m = (act_arr == 0) & elig_mask
@@ -2211,7 +2439,13 @@ def train_stage2(
                     o_act_q = anchor_net(
                         o_race, o_ak, o_prev, o_af, o_ek, o_em, o_ef, o_fk, o_fm, o_ff
                     )[0]
-                kl_off = kl_categorical(o_act_p, o_act_q)
+                kl_off_act = kl_categorical(o_act_p, o_act_q)
+                kl_off_cast, kl_off_dt = kl_spell_and_target_guard(o_act_p, o_act_q, cfg)
+                kl_off = (
+                    kl_off_act
+                    + cfg.cast_kl_mult * kl_off_cast
+                    + cfg.dt_kl_mult * kl_off_dt
+                )
 
                 kl_comb = cfg.kl_live_frac * kl_live + (1.0 - cfg.kl_live_frac) * kl_off
                 loss = loss_awr + cfg.bc_weight * loss_bc + cfg.kl_weight * kl_comb
@@ -2225,27 +2459,47 @@ def train_stage2(
                 acc["awr"] += parts["awr"]
                 acc["bc"] += float(loss_bc.detach())
                 acc["kl_live"] += parts["kl_live_act_nats"]
-                acc["kl_off"] += float(kl_off.detach())
+                acc["kl_cast"] += parts["kl_live_cast_nats"]
+                acc["kl_off"] += float(kl_off_act.detach())
                 steps += 1
 
             sched.step()
 
-            # Evaluate validation drift against Stage-1 anchor every epoch using base_cal
-            # (full per-race recalibration runs once on the selected best checkpoint).
+            # Evaluate validation drift + live spell retention against Stage-1 anchor every epoch.
             v_act, v_mv, v_tgt, v_ab = predict_dataset(net, val_off, device)
             v_eval = evaluate_predictions(val_off, v_act, v_mv, v_tgt, v_ab, base_cal)
             v_ll = float(v_eval["overall_14"]["log_loss"])
             v_jsd = float(v_eval["overall_14"]["jsd_14_bits"])
             ll_drift_pct = 100.0 * (v_ll - base_val_ll) / max(base_val_ll, 1e-6)
-            feasible = (v_jsd <= cfg.max_val_jsd) and (
-                ll_drift_pct <= cfg.max_val_ll_drift_pct
+            ep_spells = evaluate_spell_preservation(
+                net, anchor_net, live_data, device, max_live_rows=8192
+            )["live"]
+            live_cast_ratio = float(ep_spells.get("live_cast_active13_ratio", 1.0))
+            live_bio_stim_ratio = float(
+                ep_spells.get("live_bio_cast_self_active13_ratio", 1.0)
+            )
+            has_bio_stim = int(ep_spells.get("live_bio_stim_rows", 0)) > 0
+            spell_guard_ok = (live_cast_ratio >= cfg.min_live_cast_ratio) and (
+                (not has_bio_stim) or (live_bio_stim_ratio >= cfg.min_live_bio_stim_ratio)
+            )
+            feasible = (
+                (v_jsd <= cfg.max_val_jsd)
+                and (ll_drift_pct <= cfg.max_val_ll_drift_pct)
+                and spell_guard_ok
             )
 
             mean_awr = acc["awr"] / max(1, steps)
             mean_kl_live = acc["kl_live"] / max(1, steps)
             sel_obj = mean_awr + cfg.kl_weight * mean_kl_live
-            viol = max(0.0, v_jsd - cfg.max_val_jsd) * 100.0 + max(
-                0.0, ll_drift_pct - cfg.max_val_ll_drift_pct
+            viol = (
+                max(0.0, v_jsd - cfg.max_val_jsd) * 100.0
+                + max(0.0, ll_drift_pct - cfg.max_val_ll_drift_pct)
+                + max(0.0, cfg.min_live_cast_ratio - live_cast_ratio) * 10.0
+                + (
+                    max(0.0, cfg.min_live_bio_stim_ratio - live_bio_stim_ratio) * 10.0
+                    if has_bio_stim
+                    else 0.0
+                )
             )
             if feasible and sel_obj < best_feasible_obj:
                 best_feasible_obj = sel_obj
@@ -2262,10 +2516,14 @@ def train_stage2(
                 "loss_awr": round(mean_awr, 5),
                 "loss_bc": round(acc["bc"] / max(1, steps), 5),
                 "kl_live_nats": round(mean_kl_live, 5),
+                "kl_cast_nats": round(acc["kl_cast"] / max(1, steps), 5),
                 "kl_off_nats": round(acc["kl_off"] / max(1, steps), 5),
                 "val_ll_14": round(v_ll, 5),
                 "val_ll_drift_pct": round(ll_drift_pct, 3),
                 "val_jsd_14_bits": round(v_jsd, 5),
+                "live_cast_a13_ratio": round(live_cast_ratio, 4),
+                "live_bio_stim_a13_ratio": round(live_bio_stim_ratio, 4),
+                "spell_guard_ok": spell_guard_ok,
                 "val_guard_ok": feasible,
                 "lr": round(sched.get_last_lr()[0], 6),
                 "sec": round(time.monotonic() - ep_t0, 2),
@@ -2275,7 +2533,9 @@ def train_stage2(
                 f"Epoch {epoch:2d}/{cfg.epochs} | awr={rec['loss_awr']:.4f} "
                 f"bc={rec['loss_bc']:.4f} kl_live={rec['kl_live_nats']:.4f} "
                 f"val_ll={rec['val_ll_14']:.5f} ({rec['val_ll_drift_pct']:+.2f}%) "
-                f"val_jsd={rec['val_jsd_14_bits']:.5f} ok={feasible} ({rec['sec']:.1f}s)",
+                f"val_jsd={rec['val_jsd_14_bits']:.5f} "
+                f"cast_r={rec['live_cast_a13_ratio']:.2f} stim_r={rec['live_bio_stim_a13_ratio']:.2f} "
+                f"ok={feasible} ({rec['sec']:.1f}s)",
                 flush=True,
             )
     finally:
@@ -2311,8 +2571,19 @@ def train_stage2(
     final_val_jsd = float(final_val_eval["overall_14"]["jsd_14_bits"])
     final_ll_drift_pct = 100.0 * (final_val_ll - base_val_ll) / max(base_val_ll, 1e-6)
 
-    # Counterfactual live-slot sensitivity probe.
+    # Counterfactual live-slot sensitivity probe + spell preservation audit.
     live_probes = probe_live_sensitivity(net, live_data, device, anchor_net=anchor_net)
+    spell_preservation = evaluate_spell_preservation(
+        net,
+        anchor_net,
+        live_data,
+        device,
+        val_off=val_off,
+        val_act_logits=val_act,
+        anchor_val_act_logits=base_val_act,
+        val_cal=final_cal,
+        anchor_cal=base_cal,
+    )
 
     # Export bundle (live columns preserved!) + live-populated golden vectors.
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2366,6 +2637,7 @@ def train_stage2(
             "max_val_ll_drift_pct_limit": cfg.max_val_ll_drift_pct,
         },
         "live_sensitivity_probes": live_probes,
+        "spell_preservation": spell_preservation,
         "training_curve": history,
         "validation_metrics": final_val_eval,
         "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
@@ -2427,9 +2699,14 @@ def main() -> None:
     parser.add_argument("--awr-max-weight", type=float, default=10.0)
     parser.add_argument("--bc-weight", type=float, default=1.0)
     parser.add_argument("--kl-weight", type=float, default=0.25)
+    parser.add_argument("--cast-kl-mult", type=float, default=4.0)
+    parser.add_argument("--dt-kl-mult", type=float, default=1.5)
+    parser.add_argument("--ipw-max-factor", type=float, default=2.5)
     parser.add_argument("--live-init-std", type=float, default=0.01)
     parser.add_argument("--max-val-jsd", type=float, default=0.005)
     parser.add_argument("--max-val-ll-drift-pct", type=float, default=1.5)
+    parser.add_argument("--min-live-cast-ratio", type=float, default=0.70)
+    parser.add_argument("--min-live-bio-stim-ratio", type=float, default=0.65)
     parser.add_argument("--unfreeze-unit-emb", action="store_true")
     parser.add_argument("--keep-v21-calibration", action="store_true")
     parser.add_argument("--keep-unemitted-awr", action="store_true")
@@ -2448,9 +2725,14 @@ def main() -> None:
         awr_max_weight=args.awr_max_weight,
         bc_weight=args.bc_weight,
         kl_weight=args.kl_weight,
+        cast_kl_mult=args.cast_kl_mult,
+        dt_kl_mult=args.dt_kl_mult,
+        ipw_max_factor=args.ipw_max_factor,
         live_init_std=args.live_init_std,
         max_val_jsd=args.max_val_jsd,
         max_val_ll_drift_pct=args.max_val_ll_drift_pct,
+        min_live_cast_ratio=args.min_live_cast_ratio,
+        min_live_bio_stim_ratio=args.min_live_bio_stim_ratio,
         freeze_unit_emb=not args.unfreeze_unit_emb,
         recalibrate_val=not args.keep_v21_calibration,
         keep_unemitted_awr=args.keep_unemitted_awr,
