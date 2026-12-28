@@ -49,6 +49,18 @@ const STOP_ABILITY: u32 = 4;
 const HOLD_ABILITY: u32 = 18;
 const HOLD_HOLD_ABILITY: u32 = 3793;
 const ADEPT_SHADE_KIND: u32 = 801;
+const BLINK_ABILITY: u32 = 3687;
+const BLINK_COOLDOWN_LOOPS: u32 = 160;
+const BLINK_RESCUE_STRIDE: f64 = 3.5;
+const BLINK_POST_REENGAGE_LOOPS: u32 = 20;
+const STIM_MARAUDER_ABILITY: u32 = 253;
+const STIM_MARINE_ABILITY: u32 = 380;
+const ESCAPE_COOLDOWN_LOOPS: u32 = 12;
+const CAST_COOLDOWN_LOOPS: u32 = 16;
+const WORKER_ORDER_COOLDOWN_LOOPS: u32 = 12;
+const STIM_FRONT_COOLDOWN_LOOPS: u32 = 12;
+const STIM_SQUAD_RADIUS: f64 = 8.0;
+const SIEGED_RETARGET_MAX_COOLDOWN: f32 = 6.0;
 const BATCH_POINT_TOLERANCE: f64 = 6.0;
 const BATCH_UNIT_RADIUS: f64 = 8.0;
 const BATCH_COS_THRESHOLD: f64 = 0.82;
@@ -56,9 +68,11 @@ const DEDUP_POINT_TOLERANCE: f64 = 3.5;
 const DEDUP_COS_THRESHOLD: f64 = 0.85;
 const ROUTINE_SAME_ABILITY_COOLDOWN: u32 = 16;
 const ROUTINE_SWITCH_COOLDOWN: u32 = 14;
+const ROUTINE_PHASE_LOOPS: u32 = 16;
 const SAMPLE_EPOCH_LOOPS: u32 = 20;
 const STOCHASTIC_SAME_ABILITY_COOLDOWN: u32 = 24;
 const STOCHASTIC_SWITCH_COOLDOWN: u32 = 20;
+const STOCHASTIC_ROUTINE_PHASE_LOOPS: u32 = 20;
 const STOCHASTIC_SAMPLE_EPOCH_LOOPS: u32 = 32;
 const DISTANT_ROUTE_RADIUS: f64 = 20.0;
 const MAX_ROUTINE_PROPOSALS_PER_FRONT: usize = 2;
@@ -69,6 +83,7 @@ struct Cadence {
     epoch_loops: u32,
     same_ability_cooldown: u32,
     switch_cooldown: u32,
+    phase_loops: u32,
     max_routine_per_front: usize,
 }
 
@@ -79,6 +94,7 @@ impl Cadence {
                 epoch_loops: STOCHASTIC_SAMPLE_EPOCH_LOOPS,
                 same_ability_cooldown: STOCHASTIC_SAME_ABILITY_COOLDOWN,
                 switch_cooldown: STOCHASTIC_SWITCH_COOLDOWN,
+                phase_loops: STOCHASTIC_ROUTINE_PHASE_LOOPS,
                 max_routine_per_front: STOCHASTIC_MAX_ROUTINE_PROPOSALS_PER_FRONT,
             }
         } else {
@@ -86,6 +102,7 @@ impl Cadence {
                 epoch_loops: SAMPLE_EPOCH_LOOPS,
                 same_ability_cooldown: ROUTINE_SAME_ABILITY_COOLDOWN,
                 switch_cooldown: ROUTINE_SWITCH_COOLDOWN,
+                phase_loops: ROUTINE_PHASE_LOOPS,
                 max_routine_per_front: MAX_ROUTINE_PROPOSALS_PER_FRONT,
             }
         }
@@ -1121,6 +1138,11 @@ struct UnitTrack {
     last_shot_tick: Option<u32>,
     last_routine_tick: Option<u32>,
     last_routine_ability: Option<u32>,
+    last_escape_tick: Option<u32>,
+    last_blink_tick: Option<u32>,
+    last_stim_tick: Option<u32>,
+    last_cast_tick: Option<u32>,
+    last_worker_tick: Option<u32>,
     last_worker_cls: Option<usize>,
     orders: [Option<RecordedOrder>; PREV_HISTORY_LEN],
 }
@@ -1323,10 +1345,21 @@ impl ProPolicyState {
         }
     }
 
-    pub fn accepted(&mut self, tick: u32, ability: u32, target: Target, tags: &[u64]) {
+    pub fn accepted(
+        &mut self,
+        tick: u32,
+        ability: u32,
+        target: Target,
+        intent: Intent,
+        tags: &[u64],
+    ) {
         if !self.is_active() {
             return;
         }
+        let is_blink = matches!(ability, BLINK_ABILITY | 1442 | 3700);
+        let is_stim = matches!(ability, super::stim::ACTIVATE | 253 | 380);
+        let is_spell = is_combat_spell_ability(ability);
+        let worker_cls = classify_accepted_worker_cls(ability, target);
         for &tag in tags {
             let entry = self.tracks.entry(tag).or_default();
             let token = classify_accepted_token(ability, target, entry.prev_pos, entry.last_axis);
@@ -1345,7 +1378,22 @@ impl ProPolicyState {
                     MOVE
                 });
             }
-            entry.last_worker_cls = classify_accepted_worker_cls(ability, target);
+            if intent == Intent::Escape {
+                entry.last_escape_tick = Some(tick);
+            }
+            if is_blink {
+                entry.last_blink_tick = Some(tick);
+            }
+            if is_stim {
+                entry.last_stim_tick = Some(tick);
+            }
+            if is_spell {
+                entry.last_cast_tick = Some(tick);
+            }
+            if worker_cls.is_some() {
+                entry.last_worker_tick = Some(tick);
+            }
+            entry.last_worker_cls = worker_cls;
         }
     }
 
@@ -1501,76 +1549,91 @@ impl ProPolicyState {
                 world.tick / worker_cadence.epoch_loops,
                 w.tag,
             );
+            let worker_cd_blocks = !w.orders.is_empty()
+                && self
+                    .tracks
+                    .get(&w.tag)
+                    .and_then(|t| t.last_worker_tick)
+                    .is_some_and(|lt| world.tick.saturating_sub(lt) < WORKER_ORDER_COOLDOWN_LOOPS);
             let before_len = decisions.len();
-            match cls {
-                0 => {} // ContinueMine
-                1 => {
-                    // MineralWalkEscape
-                    if let Some(patch) =
-                        super::mineral_escape::escape_patch(world, data, w, nearest)
-                    {
-                        decisions.push(UnitDecision {
-                            tag: w.tag,
-                            kind: w.kind,
-                            ability: GATHER_ABILITY,
-                            target: Target::Unit(patch),
-                            intent: Intent::Escape,
-                            move_dir: None,
-                        });
+            if !worker_cd_blocks {
+                match cls {
+                    0 => {} // ContinueMine
+                    1 => {
+                        // MineralWalkEscape
+                        if let Some(patch) =
+                            super::mineral_escape::escape_patch(world, data, w, nearest)
+                            && !w.orders.first().is_some_and(|o| o.target == patch)
+                        {
+                            decisions.push(UnitDecision {
+                                tag: w.tag,
+                                kind: w.kind,
+                                ability: GATHER_ABILITY,
+                                target: Target::Unit(patch),
+                                intent: Intent::Escape,
+                                move_dir: None,
+                            });
+                        }
                     }
-                }
-                2 => {
-                    // PullTarget
-                    if !nearest.flying
-                        && targetable(nearest)
-                        && !already_attacking(world, &[w.tag], nearest.tag)
-                    {
-                        decisions.push(UnitDecision {
-                            tag: w.tag,
-                            kind: w.kind,
-                            ability: ATTACK,
-                            target: Target::Unit(nearest.tag),
-                            intent: Intent::Routine,
-                            move_dir: None,
-                        });
+                    2 => {
+                        // PullTarget
+                        if !nearest.flying
+                            && targetable(nearest)
+                            && !already_attacking(world, &[w.tag], nearest.tag)
+                        {
+                            decisions.push(UnitDecision {
+                                tag: w.tag,
+                                kind: w.kind,
+                                ability: ATTACK,
+                                target: Target::Unit(nearest.tag),
+                                intent: Intent::Routine,
+                                move_dir: None,
+                            });
+                        }
                     }
-                }
-                3 => {
-                    // PullAttackPoint
-                    if !nearest.flying && map.pathable(nearest.x, nearest.y) {
-                        decisions.push(UnitDecision {
-                            tag: w.tag,
-                            kind: w.kind,
-                            ability: ATTACK,
-                            target: Target::Point {
+                    3 => {
+                        // PullAttackPoint
+                        if !nearest.flying && map.pathable(nearest.x, nearest.y) {
+                            let target = Target::Point {
                                 x: nearest.x,
                                 y: nearest.y,
-                            },
-                            intent: Intent::Routine,
-                            move_dir: None,
-                        });
+                            };
+                            if !has_equivalent_active_order(w, ATTACK, target) {
+                                decisions.push(UnitDecision {
+                                    tag: w.tag,
+                                    kind: w.kind,
+                                    ability: ATTACK,
+                                    target,
+                                    intent: Intent::Routine,
+                                    move_dir: None,
+                                });
+                            }
+                        }
                     }
-                }
-                4 => {
-                    // FleeAway
-                    let away = direction(xy(nearest), wp);
-                    if let Some((x, y)) =
-                        resolve_move_destination(world, data, map, w, away, 3.5, hazards)
-                    {
-                        decisions.push(UnitDecision {
-                            tag: w.tag,
-                            kind: w.kind,
-                            ability: MOVE,
-                            target: Target::Point {
+                    4 => {
+                        // FleeAway
+                        let away = direction(xy(nearest), wp);
+                        if let Some((x, y)) =
+                            resolve_move_destination(world, data, map, w, away, 3.5, hazards)
+                        {
+                            let target = Target::Point {
                                 x: x as f32,
                                 y: y as f32,
-                            },
-                            intent: Intent::Escape,
-                            move_dir: Some((away.cos(), away.sin())),
-                        });
+                            };
+                            if !has_equivalent_active_order(w, MOVE, target) {
+                                decisions.push(UnitDecision {
+                                    tag: w.tag,
+                                    kind: w.kind,
+                                    ability: MOVE,
+                                    target,
+                                    intent: Intent::Escape,
+                                    move_dir: Some((away.cos(), away.sin())),
+                                });
+                            }
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
             if self.logger.is_some() {
                 let rec = WorkerLogRecord {
@@ -1660,6 +1723,77 @@ impl ProPolicyState {
         let mut decisions = Vec::new();
         let mut seen = BTreeSet::new();
 
+        // Squad-wide Stim (ProHybrid): when any Bio unit on this front qualifies for Stim,
+        // stim all eligible unbuffed Marines/Marauders within STIM_SQUAD_RADIUS together in
+        // one batched command, gated by a per-front Stim cooldown.
+        if hybrid && world.upgrades.contains(&15) {
+            let front_stim_ready = sorted_tags.iter().all(|t| {
+                self.tracks
+                    .get(t)
+                    .and_then(|tr| tr.last_stim_tick)
+                    .is_none_or(|lt| world.tick.saturating_sub(lt) >= STIM_FRONT_COOLDOWN_LOOPS)
+            });
+            if front_stim_ready {
+                let trigger_positions: Vec<Point> = sorted_tags
+                    .iter()
+                    .filter_map(|t| world.allies.get(t))
+                    .filter(|u| {
+                        u.health > 0.0
+                            && !u.hallucination
+                            && !u.lifted()
+                            && data.units.get(&u.kind).is_some_and(|k| {
+                                super::stim::worthwhile(u, k, &visible_enemies, data)
+                            })
+                            && u.ready
+                                .as_ref()
+                                .is_none_or(|r| r.iter().any(|&id| matches!(id, 3675 | 253 | 380)))
+                    })
+                    .map(xy)
+                    .collect();
+                if !trigger_positions.is_empty() {
+                    let r2 = STIM_SQUAD_RADIUS * STIM_SQUAD_RADIUS;
+                    for &tag in &sorted_tags {
+                        let Some(u) = world.allies.get(&tag) else {
+                            continue;
+                        };
+                        let cost = match u.kind {
+                            48 => 10.0,
+                            51 => 20.0,
+                            _ => continue,
+                        };
+                        if u.health <= cost
+                            || u.health <= u.health_max * 0.5
+                            || u.hallucination
+                            || u.lifted()
+                            || u.buffs.iter().any(|b| matches!(*b, 24 | 27))
+                            || !u
+                                .ready
+                                .as_ref()
+                                .is_none_or(|r| r.iter().any(|&id| matches!(id, 3675 | 253 | 380)))
+                        {
+                            continue;
+                        }
+                        if trigger_positions
+                            .iter()
+                            .any(|&tp| distance_sq(xy(u), tp) <= r2)
+                        {
+                            seen.insert(tag);
+                            // Use unit-specific Stim IDs (380 Marine, 253 Marauder) so SC2
+                            // Base75689 never double-stims mixed Marine+Marauder batches.
+                            decisions.push(UnitDecision {
+                                tag,
+                                kind: u.kind,
+                                ability: specific_stim_ability(u.kind),
+                                target: Target::None,
+                                intent: Intent::Routine,
+                                move_dir: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         for tag in sorted_tags {
             if !seen.insert(tag) {
                 continue;
@@ -1676,6 +1810,18 @@ impl ProPolicyState {
                 || kind.structure
                 || is_morphing(unit)
             {
+                continue;
+            }
+
+            // Preserve in-flight or channeling combat casts (Snipe, EMP, Storm, Bile, etc.)
+            // unless the caster is standing inside an AoE hazard.
+            let in_hazard = !unit.flying && overlapping(unit, hazards);
+            if has_active_cast_order(bundle, unit) && !in_hazard {
+                continue;
+            }
+            // If a ground unit is already walking cleanly out of all AoE hazards, let that
+            // escape complete instead of re-issuing MOVE or cancelling back into the hazard.
+            if in_hazard && already_exiting_hazard(unit, hazards) {
                 continue;
             }
 
@@ -1711,47 +1857,27 @@ impl ProPolicyState {
             let nearest_enemy = local_enemies[0];
             let (ux, uy) = local_frame(xy(unit), xy(nearest_enemy));
 
-            // Hybrid-only safety overlays: (a) imminent Baneling splash defense,
-            // (b) Stimpack when researched & worthwhile in combat,
-            // (c) ready-shot defense against raiders actively threatening nearby miners.
-            if hybrid && !is_zero_weapon_caster(unit, kind) {
-                if !unit.flying
-                    && let Some(bane) = local_enemies.iter().copied().find(|e| {
-                        e.kind == 9
-                            && in_reach(unit, kind, e)
-                            && splash::projected_contact(frame, data, e, kind.ground_range)
-                                .is_some()
-                    })
-                {
-                    if !already_attacking(world, &[tag], bane.tag) {
-                        decisions.push(UnitDecision {
-                            tag,
-                            kind: unit.kind,
-                            ability: ATTACK,
-                            target: Target::Unit(bane.tag),
-                            intent: Intent::ReadyShot,
-                            move_dir: None,
-                        });
-                    }
-                    continue;
-                }
-                if world.upgrades.contains(&15)
-                    && super::stim::worthwhile(unit, kind, &local_enemies, data)
-                    && unit
-                        .ready
-                        .as_ref()
-                        .is_none_or(|r| r.iter().any(|&id| matches!(id, 3675 | 253 | 380)))
-                {
+            // Hybrid-only safety overlay: imminent Baneling splash defense.
+            if hybrid
+                && !is_zero_weapon_caster(unit, kind)
+                && !unit.flying
+                && let Some(bane) = local_enemies.iter().copied().find(|e| {
+                    e.kind == 9
+                        && in_reach(unit, kind, e)
+                        && splash::projected_contact(frame, data, e, kind.ground_range).is_some()
+                })
+            {
+                if !already_attacking(world, &[tag], bane.tag) {
                     decisions.push(UnitDecision {
                         tag,
                         kind: unit.kind,
-                        ability: super::stim::ACTIVATE,
-                        target: Target::None,
-                        intent: Intent::Routine,
+                        ability: ATTACK,
+                        target: Target::Unit(bane.tag),
+                        intent: Intent::ReadyShot,
                         move_dir: None,
                     });
-                    continue;
                 }
+                continue;
             }
 
             // Build local ally list within ENGAGEMENT_RADIUS (excluding self).
@@ -1847,27 +1973,72 @@ impl ProPolicyState {
             let nearest_dist = distance_sq(xy(unit), xy(nearest_enemy)).sqrt() as f32;
             let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
             let hp_frac = ((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
+            let current_target_dead = current_direct_target_dead(world, unit);
 
             // Surgical ProHybrid-only live-state overlays grounded in dev27 forensics:
-            // (1) wounded Stalker defensive Blink rescue,
-            // (2) weapon-ready shot protection (avoid cancelling ready shots with routine Move),
-            // (3) healthy melee commitment (avoid Zealot/Ling sideways dancing),
-            // (4) wounded enemy focus-finish inside weapon reach.
+            // (1) exposed critical Stalker defensive Blink rescue (short 3.5t back-row stride,
+            //     never blinking into friendly miners, 160-loop CD),
+            // (2) home/mineral-line defense commitment + post-Blink re-engagement,
+            // (3) suicide forward-Blink suppression,
+            // (4) weapon-ready shot protection & healthy short-range commitment,
+            // (5) wounded enemy focus-finish inside weapon reach (cadence gated).
             let mut chosen = raw_chosen;
             let mut maybe_decision: Option<UnitDecision> = None;
             let mut hybrid_ability_idx: i8 = -1;
             if hybrid && !immobile {
-                // (1) Wounded Stalker defensive Blink rescue
+                let home_workers_nearby = local_allies
+                    .iter()
+                    .filter(|a| worker(a) && distance_sq(xy(unit), xy(a)) <= 144.0)
+                    .count();
+                let worker_raider = local_enemies.iter().copied().find(|e| {
+                    targetable(e)
+                        && local_allies
+                            .iter()
+                            .any(|a| worker(a) && distance_sq(xy(a), xy(e)) <= 100.0)
+                });
+                let defending_mineral_line = home_workers_nearby >= 3;
+                let defending_workers = defending_mineral_line || worker_raider.is_some();
+
+                // (1) Exposed critical Stalker defensive Blink rescue:
+                // require enemy in reach (<= 6.5t) or AoE hazard, critical HP (<= 0.35) or heavy
+                // active damage (>= 15), do not cancel ready shots unless critical/in-hazard,
+                // never blink into friendly mineral line, and enforce 160-loop per-unit CD.
+                let blink_ready_cd = track
+                    .and_then(|t| t.last_blink_tick)
+                    .is_none_or(|lt| world.tick.saturating_sub(lt) >= BLINK_COOLDOWN_LOOPS);
+                let exposed = in_hazard
+                    || (nearest_dist <= 6.5
+                        && local_enemies.iter().any(|e| {
+                            data.units
+                                .get(&e.kind)
+                                .is_some_and(|ek| !ek.structure && in_reach(e, ek, unit))
+                        }));
+                let recent_dmg = track.map_or(0.0, |t| t.recent_damage);
                 if unit.kind == 74
                     && world.upgrades.contains(&87)
+                    && blink_ready_cd
+                    && exposed
                     && unit.shield <= 15.0
                     && unit.health < unit.health_max
-                    && nearest_dist <= 9.0
-                    && let Some(blink_meta) = best_point.filter(|a| a.base75689_api_id == 3687)
+                    && (recent_dmg >= 15.0 || hp_frac <= 0.35)
+                    && (unit.cooldown > 4.0 || hp_frac <= 0.30 || in_hazard)
+                    && let Some(blink_meta) =
+                        best_point.filter(|a| a.base75689_api_id == BLINK_ABILITY)
                 {
                     let away = direction(xy(nearest_enemy), xy(unit));
-                    if let Some((bx, by)) =
-                        resolve_move_destination(world, data, map, unit, away, 7.0, hazards)
+                    if let Some((bx, by)) = resolve_move_destination(
+                        world,
+                        data,
+                        map,
+                        unit,
+                        away,
+                        BLINK_RESCUE_STRIDE,
+                        hazards,
+                    ) && !point_in_hazards((bx, by), unit.radius, hazards)
+                        && !(defending_mineral_line
+                            && local_allies
+                                .iter()
+                                .any(|a| worker(a) && distance_sq((bx, by), xy(a)) <= 36.0))
                     {
                         chosen = 12;
                         hybrid_ability_idx = blink_meta.index as i8;
@@ -1884,11 +2055,65 @@ impl ProPolicyState {
                         });
                     }
                 }
-                if maybe_decision.is_none() && !zero_weapon && !overlapping(unit, hazards) {
+
+                // (2) Prevent ProHybrid suicide forward Blink into melee or larger enemy armies.
+                if maybe_decision.is_none()
+                    && chosen == 12
+                    && best_point.is_some_and(|a| a.base75689_api_id == BLINK_ABILITY)
+                {
+                    let (wdx, wdy, stride) = decode_move_world(
+                        output.move_params[0],
+                        output.move_params[1],
+                        output.move_params[2],
+                        ux,
+                        uy,
+                    );
+                    let start = xy(unit);
+                    let len = stride.min(8.0);
+                    let angle = wdy.atan2(wdx);
+                    let dest = step(start, angle, len);
+                    let dist_after = distance_sq(dest, xy(nearest_enemy)).sqrt() as f32;
+                    let is_forward = dist_after + 1.0 < nearest_dist;
+                    let lands_near_melee = local_enemies.iter().any(|e| {
+                        distance_sq(dest, xy(e)) <= 25.0
+                            && data.units.get(&e.kind).is_some_and(|ek| {
+                                !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
+                            })
+                    });
+                    let enemy_combat = local_enemies.iter().filter(|e| !worker(e)).count();
+                    let ally_combat = 1 + local_allies.iter().filter(|a| !worker(a)).count();
+                    if is_forward && (lands_near_melee || enemy_combat >= ally_combat) {
+                        chosen = 1;
+                    }
+                }
+
+                if maybe_decision.is_none() && !zero_weapon && !in_hazard {
                     let any_in_reach = local_enemies
                         .iter()
                         .any(|e| targetable(e) && in_reach(unit, kind, e));
-                    // (2) Weapon-ready shot protection: healthy armed unit in reach at cd == 0
+                    let max_reach = kind.ground_range.max(kind.air_range);
+                    let just_blinked = unit.kind == 74
+                        && unit.orders.is_empty()
+                        && track.and_then(|t| t.last_blink_tick).is_some_and(|lt| {
+                            world.tick.saturating_sub(lt) < BLINK_POST_REENGAGE_LOOPS
+                        });
+
+                    // (3a) Post-Blink re-engagement: after blinking to the back row, fire instead
+                    // of running further out of the fight on the next tick.
+                    if just_blinked && matches!(chosen, 5..=8) {
+                        chosen = 1;
+                    }
+                    // (3b) Home/mineral-line defense commitment: do not flee behind your own
+                    // miners while armed and ready to fight.
+                    if defending_workers
+                        && unit.cooldown <= 0.5
+                        && hp_frac >= 0.35
+                        && nearest_dist <= 12.0
+                        && matches!(chosen, 5..=8)
+                    {
+                        chosen = 1;
+                    }
+                    // (4a) Weapon-ready shot protection: healthy armed unit in reach at cd == 0
                     // should take its shot first, then kite during weapon reload.
                     if unit.cooldown <= 0.5
                         && hp_frac >= 0.45
@@ -1897,7 +2122,17 @@ impl ProPolicyState {
                     {
                         chosen = 1;
                     }
-                    // (3) Healthy melee commitment: close & attack rather than dancing sideways/short back.
+                    // (4b) Healthy short-range & melee commitment: close into weapon range rather
+                    // than running out of range at full HP before ever firing.
+                    if unit.cooldown <= 0.5
+                        && hp_frac >= 0.65
+                        && max_reach > 0.0
+                        && max_reach <= 4.5
+                        && nearest_dist <= 10.0
+                        && matches!(chosen, 5..=8)
+                    {
+                        chosen = 1;
+                    }
                     if !unit.flying
                         && kind.ground_range > 0.0
                         && kind.ground_range <= 1.5
@@ -1907,32 +2142,46 @@ impl ProPolicyState {
                     {
                         chosen = 1;
                     }
-                    // (4) Wounded focus-finish: when firing a ready shot with a <=45% HP enemy in reach,
-                    // focus-fire the lowest-HP reachable target instead of spreading damage.
+                    // (5) Wounded focus-finish: when firing a ready shot with a <=60% HP enemy in
+                    // reach (or a raider threatening nearby workers), focus-fire the lowest-HP
+                    // reachable target while respecting routine cadence.
                     if unit.cooldown <= 0.5
                         && matches!(chosen, 1 | 2)
-                        && let Some(wounded) = local_enemies
-                            .iter()
-                            .copied()
-                            .filter(|e| {
-                                targetable(e) && in_reach(unit, kind, e) && {
-                                    let emax = (e.health_max + e.shield_max).max(1.0);
-                                    (e.health + e.shield) / emax <= 0.45
-                                }
-                            })
-                            .min_by(|a, b| {
-                                (a.health + a.shield)
-                                    .total_cmp(&(b.health + b.shield))
-                                    .then(a.tag.cmp(&b.tag))
+                        && let Some(focus_target) = worker_raider
+                            .filter(|e| in_reach(unit, kind, e))
+                            .or_else(|| {
+                                local_enemies
+                                    .iter()
+                                    .copied()
+                                    .filter(|e| {
+                                        targetable(e) && in_reach(unit, kind, e) && {
+                                            let emax = (e.health_max + e.shield_max).max(1.0);
+                                            (e.health + e.shield) / emax <= 0.60
+                                        }
+                                    })
+                                    .min_by(|a, b| {
+                                        (a.health + a.shield)
+                                            .total_cmp(&(b.health + b.shield))
+                                            .then(a.tag.cmp(&b.tag))
+                                    })
                             })
                     {
                         chosen = 3;
-                        if !already_attacking(world, &[tag], wounded.tag) {
+                        if !already_attacking(world, &[tag], focus_target.tag)
+                            && !routine_cooldown_blocks(
+                                world,
+                                unit,
+                                track,
+                                ATTACK,
+                                distant_route || current_target_dead,
+                                cadence,
+                            )
+                        {
                             maybe_decision = Some(UnitDecision {
                                 tag,
                                 kind: unit.kind,
                                 ability: ATTACK,
-                                target: Target::Unit(wounded.tag),
+                                target: Target::Unit(focus_target.tag),
                                 intent: Intent::ReadyShot,
                                 move_dir: None,
                             });
@@ -1960,6 +2209,7 @@ impl ProPolicyState {
                     best_unit,
                     track,
                     distant_route,
+                    current_target_dead,
                     cadence,
                 );
             }
@@ -1967,6 +2217,14 @@ impl ProPolicyState {
                 && hybrid
                 && !zero_weapon
                 && unit.cooldown <= 0.5
+                && !routine_cooldown_blocks(
+                    world,
+                    unit,
+                    track,
+                    ATTACK,
+                    distant_route || current_target_dead,
+                    cadence,
+                )
                 && let Some(raider) = local_enemies.iter().copied().find(|e| {
                     targetable(e)
                         && in_reach(unit, kind, e)
@@ -1985,14 +2243,16 @@ impl ProPolicyState {
                     move_dir: None,
                 });
             } else if maybe_decision.is_none()
-                && !unit.flying
+                && in_hazard
                 && !immobile
-                && overlapping(unit, hazards)
+                && !already_exiting_hazard(unit, hazards)
+                && !escape_cooldown_blocks(world, unit, track)
             {
-                // Emergency AoE-hazard step only when model emitted NoOp / no action while standing in hazard.
-                let away = direction(xy(nearest_enemy), xy(unit));
+                // Emergency AoE-hazard step away from the overlapping hazard center,
+                // gated by per-unit escape cooldown and active-exit check.
+                let (away, step_len) = hazard_escape_vector(unit, nearest_enemy, hazards);
                 if let Some((x, y)) =
-                    resolve_move_destination(world, data, map, unit, away, 2.5, hazards)
+                    resolve_move_destination(world, data, map, unit, away, step_len, hazards)
                 {
                     maybe_decision = Some(UnitDecision {
                         tag,
@@ -2938,6 +3198,141 @@ fn has_equivalent_active_order(unit: &Unit, ability: u32, target: Target) -> boo
     }
 }
 
+fn specific_stim_ability(unit_kind: u32) -> u32 {
+    if unit_kind == 51 {
+        STIM_MARAUDER_ABILITY
+    } else {
+        STIM_MARINE_ABILITY
+    }
+}
+
+fn point_in_hazards(point: Point, unit_radius: f32, hazards: &[Hazard]) -> bool {
+    hazards
+        .iter()
+        .any(|h| distance_sq(point, h.point) < (h.radius + f64::from(unit_radius)).powi(2))
+}
+
+fn already_exiting_hazard(unit: &Unit, hazards: &[Hazard]) -> bool {
+    unit.orders.first().is_some_and(|o| {
+        matches!(o.ability, MOVE | 3794)
+            && o.point.is_some_and(|(px, py)| {
+                !point_in_hazards((f64::from(px), f64::from(py)), unit.radius, hazards)
+            })
+    })
+}
+
+fn hazard_escape_vector(unit: &Unit, nearest_enemy: &Unit, hazards: &[Hazard]) -> (f64, f64) {
+    let pos = xy(unit);
+    hazards
+        .iter()
+        .filter(|h| distance_sq(pos, h.point) < (h.radius + f64::from(unit.radius)).powi(2))
+        .min_by(|a, b| distance_sq(pos, a.point).total_cmp(&distance_sq(pos, b.point)))
+        .map_or_else(
+            || (direction(xy(nearest_enemy), pos), 2.5),
+            |h| {
+                let dir = if distance_sq(pos, h.point) > 1e-4 {
+                    direction(h.point, pos)
+                } else {
+                    direction(xy(nearest_enemy), pos)
+                };
+                let dist = (h.radius + f64::from(unit.radius) + 0.8).clamp(2.0, 3.5);
+                (dir, dist)
+            },
+        )
+}
+
+fn is_combat_spell_ability(ability: u32) -> bool {
+    !matches!(
+        ability,
+        0 | ATTACK
+            | 3674
+            | MOVE
+            | 3794
+            | HOLD_ABILITY
+            | HOLD_HOLD_ABILITY
+            | STOP_ABILITY
+            | GATHER_ABILITY
+            | 1
+            | 17
+            | 295
+            | 298
+            | 386
+            | 1183
+            | 1184
+    )
+}
+
+fn is_targeted_combat_spell(ability: u32) -> bool {
+    matches!(
+        ability,
+        74 | 140
+            | 173
+            | 249
+            | 401
+            | 1036
+            | 1442
+            | 1526
+            | 1628
+            | 1664
+            | 2063
+            | 2067
+            | 2338
+            | 2346
+            | 2350
+            | 2542
+            | 2544
+            | 2558
+            | 2588
+            | 2700
+            | 2714
+            | 3687
+            | 3700
+            | 3747
+            | 3753
+    )
+}
+
+fn has_active_cast_order(bundle: &ProCombatBundle, unit: &Unit) -> bool {
+    unit.orders.first().is_some_and(|o| {
+        is_targeted_combat_spell(o.ability)
+            || bundle
+                .abilities
+                .iter()
+                .any(|a| a.target_kind != "self" && a.base75689_api_id == o.ability)
+    })
+}
+
+fn current_direct_target_dead(world: &World, unit: &Unit) -> bool {
+    unit.orders.first().is_some_and(|o| {
+        matches!(o.ability, ATTACK | 3674)
+            && o.target != 0
+            && world
+                .enemies
+                .get(&o.target)
+                .is_none_or(|e| e.health <= 0.0 || world.dead_units.contains(&o.target))
+    })
+}
+
+fn is_routine_phase_tick(tick: u32, cadence: Cadence) -> bool {
+    let q = cadence.phase_loops.max(4);
+    tick % q < 4
+}
+
+fn escape_cooldown_blocks(world: &World, unit: &Unit, track: Option<&UnitTrack>) -> bool {
+    if unit.orders.is_empty() {
+        return false;
+    }
+    track
+        .and_then(|t| t.last_escape_tick)
+        .is_some_and(|lt| world.tick.saturating_sub(lt) < ESCAPE_COOLDOWN_LOOPS)
+}
+
+fn cast_cooldown_blocks(world: &World, track: Option<&UnitTrack>) -> bool {
+    track
+        .and_then(|t| t.last_cast_tick)
+        .is_some_and(|lt| world.tick.saturating_sub(lt) < CAST_COOLDOWN_LOOPS)
+}
+
 fn routine_cooldown_blocks(
     world: &World,
     unit: &Unit,
@@ -2946,8 +3341,20 @@ fn routine_cooldown_blocks(
     bypass: bool,
     cadence: Cadence,
 ) -> bool {
-    if unit.orders.is_empty() || bypass || !matches!(ability, ATTACK | MOVE) {
+    if bypass || !matches!(ability, ATTACK | MOVE) {
         return false;
+    }
+    if unit.orders.is_empty() {
+        if ability == MOVE
+            && let Some(last_tick) = track.and_then(|t| t.last_routine_tick)
+            && world.tick.saturating_sub(last_tick) < ESCAPE_COOLDOWN_LOOPS
+        {
+            return true;
+        }
+        return false;
+    }
+    if !is_routine_phase_tick(world.tick, cadence) {
+        return true;
     }
     let Some(t) = track else {
         return false;
@@ -3043,6 +3450,7 @@ fn execute_action(
     best_unit: Option<&AbilityMeta>,
     track: Option<&UnitTrack>,
     distant_route: bool,
+    current_target_dead: bool,
     cadence: Cadence,
 ) -> Option<UnitDecision> {
     let start = xy(unit);
@@ -3127,12 +3535,16 @@ fn execute_action(
             if routine_cooldown_blocks(world, unit, track, ATTACK, distant_route, cadence) {
                 return None;
             }
-            let mut tx = start.0 + wdx;
-            let mut ty = start.1 + wdy;
-            if chosen == 1 && stride > 8.0 {
-                tx = f64::from(nearest.x);
-                ty = f64::from(nearest.y);
-            }
+            let along = wdx * ux + wdy * uy;
+            let (mut tx, mut ty) =
+                if chosen == 1 && (stride > 8.0 || along < 0.5 || along < 0.5 * stride) {
+                    (f64::from(nearest.x), f64::from(nearest.y))
+                } else if chosen == 2 && (along < 0.5 || along < 0.5 * stride) {
+                    let adv = stride.clamp(2.0, 12.0);
+                    (start.0 + ux * adv, start.1 + uy * adv)
+                } else {
+                    (start.0 + wdx, start.1 + wdy)
+                };
             let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
             tx = tx.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
             ty = ty.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
@@ -3160,6 +3572,19 @@ fn execute_action(
         // 3: DirectTarget (ranked by target_logits over legal enemies)
         3 => {
             if is_zero_weapon_caster(unit, kind) {
+                return None;
+            }
+            if is_immobile_deployed(unit, kind) && unit.cooldown > SIEGED_RETARGET_MAX_COOLDOWN {
+                return None;
+            }
+            if routine_cooldown_blocks(
+                world,
+                unit,
+                track,
+                ATTACK,
+                distant_route || current_target_dead,
+                cadence,
+            ) {
                 return None;
             }
             let best_in_reach = local_enemies
@@ -3209,14 +3634,12 @@ fn execute_action(
                 return None;
             }
             let is_low_hp_retreat = hp_frac < 0.35 && matches!(chosen, 5 | 6);
-            if routine_cooldown_blocks(
-                world,
-                unit,
-                track,
-                MOVE,
-                is_low_hp_retreat || distant_route,
-                cadence,
-            ) {
+            let blocked = if is_low_hp_retreat {
+                escape_cooldown_blocks(world, unit, track)
+            } else {
+                routine_cooldown_blocks(world, unit, track, MOVE, distant_route, cadence)
+            };
+            if blocked {
                 return None;
             }
             let forward_angle = uy.atan2(ux);
@@ -3273,6 +3696,9 @@ fn execute_action(
         // 9: HoldPosition
         9 => {
             if is_immobile_deployed(unit, kind)
+                || (!unit.orders.is_empty()
+                    && !distant_route
+                    && !is_routine_phase_tick(world.tick, cadence))
                 || unit
                     .orders
                     .first()
@@ -3292,7 +3718,9 @@ fn execute_action(
 
         // 10: Stop
         10 => {
-            if unit.orders.is_empty() {
+            if unit.orders.is_empty()
+                || (!distant_route && !is_routine_phase_tick(world.tick, cadence))
+            {
                 return None;
             }
             Some(UnitDecision {
@@ -3307,11 +3735,19 @@ fn execute_action(
 
         // 11: CastSelf
         11 => {
+            if cast_cooldown_blocks(world, track) {
+                return None;
+            }
             let meta = best_self?;
+            let ability = if meta.base75689_api_id == super::stim::ACTIVATE {
+                specific_stim_ability(unit.kind)
+            } else {
+                meta.base75689_api_id
+            };
             Some(UnitDecision {
                 tag: unit.tag,
                 kind: unit.kind,
-                ability: meta.base75689_api_id,
+                ability,
                 target: Target::None,
                 intent: Intent::Routine,
                 move_dir: None,
@@ -3320,7 +3756,17 @@ fn execute_action(
 
         // 12: CastPoint
         12 => {
+            if cast_cooldown_blocks(world, track) {
+                return None;
+            }
             let meta = best_point?;
+            if meta.base75689_api_id == BLINK_ABILITY
+                && track
+                    .and_then(|t| t.last_blink_tick)
+                    .is_some_and(|lt| world.tick.saturating_sub(lt) < BLINK_COOLDOWN_LOOPS)
+            {
+                return None;
+            }
             let range = f64::from(meta.cast_range.max(4.0));
             let target_pt = if matches!(meta.base75689_api_id, 3687 | 2544) {
                 // Mobility casts (Blink, Adept Shade): use move vector clamped to cast_range.
@@ -3363,6 +3809,9 @@ fn execute_action(
 
         // 13: CastUnit
         13 => {
+            if cast_cooldown_blocks(world, track) {
+                return None;
+            }
             let meta = best_unit?;
             let range = f64::from(meta.cast_range.max(4.0)) + 2.0;
             let r2 = range * range;
@@ -4209,12 +4658,14 @@ mod tests {
             ..World::default()
         };
         world.upgrades.push(87); // Blink researched
-        // Wounded Stalker (shield=5 <= 15, hp=50 < 80) -> ProHybrid triggers defensive Blink rescue.
+        // Wounded Stalker (exposed to Roach at 4t, reloading cd=16.0, shield=5 <= 15, hp=50 < 80,
+        // hp_frac=0.344 <= 0.45) -> ProHybrid triggers short-stride defensive Blink rescue.
         let mut wounded_stalker = unit(1, 74, 8.0, 8.0);
         wounded_stalker.health = 50.0;
         wounded_stalker.health_max = 80.0;
         wounded_stalker.shield = 5.0;
         wounded_stalker.shield_max = 80.0;
+        wounded_stalker.cooldown = 16.0;
         wounded_stalker.ready = Some(vec![3687]);
         // Healthy Stalker with ready weapon (cd=0.0) in reach of a wounded enemy Roach -> ProHybrid focus-finishes.
         let mut healthy_stalker = unit(2, 74, 7.5, 9.0);
@@ -4309,5 +4760,610 @@ mod tests {
             worker_rows[0]["worker_feats"].as_array().unwrap().len(),
             WORKER_FEAT_DIM
         );
+    }
+
+    fn v23_test_model_path() -> Option<PathBuf> {
+        for cand in [
+            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2.2-stage2/models-v2.2/balanced/pro_combat_v2.json",
+            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn v23_pro_hybrid_blink_requires_exposure_active_damage_cooldown_and_short_stride() {
+        let Some(model_path) = v23_test_model_path() else {
+            return;
+        };
+        let mut state = ProPolicyState::default();
+        state
+            .configure(ProPolicyConfig {
+                policy: CombatPolicy::ProHybrid,
+                weights_path: Some(model_path),
+                log_path: None,
+                temperature: 0.0,
+                seed: 1,
+            })
+            .expect("configure hybrid");
+
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                movement_speed: 4.13,
+                ground_range: 6.0,
+                air_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            110,
+            UnitType {
+                race: 2,
+                movement_speed: 3.15,
+                ground_range: 4.0,
+                ..Default::default()
+            },
+        );
+
+        let make_stalker = |tag: u64, x: f32, y: f32, hp: f32, sh: f32, cd: f32| {
+            let mut s = unit(tag, 74, x, y);
+            s.health = hp;
+            s.health_max = 80.0;
+            s.shield = sh;
+            s.shield_max = 80.0;
+            s.cooldown = cd;
+            s.ready = Some(vec![BLINK_ABILITY]);
+            s
+        };
+
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        world.upgrades.push(87);
+        // Enemy Roach (range 4.0, radius 0.4) at (12.0, 8.0).
+        let mut roach = unit(101, 110, 12.0, 8.0);
+        roach.health = 145.0;
+        roach.health_max = 145.0;
+        world.enemies.insert(101, roach);
+
+        // 1: Unexposed scratched Stalker at 8.0t distance (outside Roach 4.8t reach) -> NO Blink.
+        world
+            .allies
+            .insert(1, make_stalker(1, 4.0, 8.0, 40.0, 0.0, 16.0));
+        // 2: Exposed scratched Stalker with hp_frac = 0.444 > 0.35 and recent_damage == 0 -> NO Blink.
+        world
+            .allies
+            .insert(2, make_stalker(2, 8.0, 8.0, 71.0, 0.0, 16.0));
+        // 3: Exposed wounded Stalker (hp_frac = 0.344 > 0.30) with ready weapon cd == 0.0 -> NO Blink.
+        world
+            .allies
+            .insert(3, make_stalker(3, 8.0, 8.5, 50.0, 5.0, 0.0));
+        // 4: Exposed critical Stalker reloading (cd = 16.0, hp_frac = 0.344 <= 0.35) -> BLINK with ~3.5t stride.
+        world
+            .allies
+            .insert(4, make_stalker(4, 8.0, 7.5, 50.0, 5.0, 16.0));
+
+        state.observe(&world);
+        let frame = FramePerception::new(&world);
+        let proposals = state.plan_front(&frame, &data, &map, &[1, 2, 3, 4], &[], true);
+        let blink_tags: Vec<u64> = proposals
+            .iter()
+            .filter(|p| p.order.ability == BLINK_ABILITY)
+            .flat_map(|p| p.tags.iter().copied())
+            .collect();
+        assert_eq!(
+            blink_tags,
+            vec![4],
+            "only exposed reloading critical Stalker 4 should Blink"
+        );
+        let bp = proposals
+            .iter()
+            .find(|p| p.order.ability == BLINK_ABILITY)
+            .unwrap();
+        let (bx, by) = bp.order.point.expect("blink point");
+        let dist = f64::from(bx - 8.0).hypot(f64::from(by - 7.5));
+        assert!(
+            (2.0..=BLINK_RESCUE_STRIDE + 0.25).contains(&dist),
+            "rescue Blink stride should stay short (~3.5t), got {dist:.2}"
+        );
+
+        // When defending friendly miners directly behind the Stalker, do NOT Blink into the mineral line.
+        let mut world_miners = world.clone();
+        world_miners.allies.insert(50, unit(50, 84, 4.5, 7.5));
+        world_miners.allies.insert(51, unit(51, 84, 4.5, 8.5));
+        world_miners.allies.insert(52, unit(52, 84, 4.5, 6.5));
+        let frame_miners = FramePerception::new(&world_miners);
+        let props_miners = state.plan_front(&frame_miners, &data, &map, &[4], &[], true);
+        assert!(
+            props_miners
+                .iter()
+                .all(|p| p.order.ability != BLINK_ABILITY),
+            "ProHybrid must not Blink back into friendly mineral line"
+        );
+
+        // After recording Blink acceptance at tick 240, Stalker 4 is blocked at dt = 100 (< 160).
+        state.accepted(
+            240,
+            BLINK_ABILITY,
+            Target::Point { x: bx, y: by },
+            Intent::Escape,
+            &[4],
+        );
+        world.tick = 340;
+        let frame2 = FramePerception::new(&world);
+        let props2 = state.plan_front(&frame2, &data, &map, &[4], &[], true);
+        assert!(
+            props2.iter().all(|p| p.order.ability != BLINK_ABILITY),
+            "per-unit 160-loop Blink cooldown must block repeat Blink at dt=100"
+        );
+        world.tick = 400;
+        let frame3 = FramePerception::new(&world);
+        let props3 = state.plan_front(&frame3, &data, &map, &[4], &[], true);
+        assert!(
+            props3.iter().any(|p| p.order.ability == BLINK_ABILITY),
+            "Blink should re-enable once dt >= 160"
+        );
+    }
+
+    #[test]
+    fn v23_bypasses_closed_direct_target_sieged_hazard_escape_cast_and_workers() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            32,
+            UnitType {
+                race: 1,
+                movement_speed: 0.0,
+                ground_range: 13.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            50,
+            UnitType {
+                race: 1,
+                movement_speed: 2.81,
+                ground_range: 6.0,
+                air_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            45,
+            UnitType {
+                race: 1,
+                movement_speed: 3.94,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 244, // non-phase tick (244 % 16 == 4)
+            ..World::default()
+        };
+        let enemy = unit(100, 48, 10.0, 8.0);
+        world.enemies.insert(100, enemy.clone());
+
+        let dummy_output = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [-1.0, 0.0, 1.5], // backward vector
+            target_logits: [1.0; K_ENEMIES],
+            ability_logits: [0.0; NUM_ABILITIES],
+        };
+        let cadence = Cadence::for_temperature(0.0);
+
+        // 1. Sieged Tank (32) with high cooldown (> 6.0) is blocked from mid-reload DirectTarget spam.
+        let mut sieged = unit(1, 32, 5.0, 8.0);
+        sieged.cooldown = 35.0;
+        let dec_reload = execute_action(
+            &world,
+            &data,
+            &map,
+            &sieged,
+            &data.units[&32],
+            3,
+            &dummy_output,
+            (1.0, 0.0),
+            &[&enemy],
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            cadence,
+        );
+        assert!(
+            dec_reload.is_none(),
+            "Sieged Tank must not retarget while cd=35 > 6"
+        );
+        sieged.cooldown = 2.0;
+        let dec_ready = execute_action(
+            &world,
+            &data,
+            &map,
+            &sieged,
+            &data.units[&32],
+            3,
+            &dummy_output,
+            (1.0, 0.0),
+            &[&enemy],
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            cadence,
+        );
+        assert!(
+            dec_ready.is_some(),
+            "idle Sieged Tank near ready (cd=2.0) should target"
+        );
+
+        // 2. DirectTarget obeys phase-quantized routine cooldown unless idle or current target died.
+        let mut busy_marine = unit(2, 48, 6.0, 8.0);
+        busy_marine.orders.push(Order {
+            ability: ATTACK,
+            target: 100,
+            point: None,
+        });
+        let recent_track = UnitTrack {
+            last_routine_tick: Some(240),
+            last_routine_ability: Some(ATTACK),
+            last_escape_tick: Some(240),
+            last_cast_tick: Some(240),
+            ..Default::default()
+        };
+        assert!(routine_cooldown_blocks(
+            &world,
+            &busy_marine,
+            Some(&recent_track),
+            ATTACK,
+            false,
+            cadence,
+        ));
+        assert!(!routine_cooldown_blocks(
+            &world,
+            &busy_marine,
+            Some(&recent_track),
+            ATTACK,
+            true, // distant_route or current_target_dead bypasses immediately
+            cadence,
+        ));
+
+        // 3. Low-HP retreat & hazard escape respect 12-loop escape cooldown and already_exiting_hazard.
+        let mut low_marine = unit(3, 48, 6.0, 8.0);
+        low_marine.health = 10.0;
+        low_marine.orders.push(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((2.0, 8.0)),
+        });
+        assert!(escape_cooldown_blocks(
+            &world,
+            &low_marine,
+            Some(&recent_track)
+        ));
+        let hazard = Hazard {
+            point: (6.0, 8.0),
+            radius: 1.5,
+        };
+        assert!(overlapping(&low_marine, std::slice::from_ref(&hazard)));
+        assert!(already_exiting_hazard(
+            &low_marine,
+            std::slice::from_ref(&hazard)
+        ));
+        // A unit with an active MOVE ending INSIDE the hazard is NOT yet exiting.
+        let mut bad_move = unit(4, 48, 6.0, 8.0);
+        bad_move.orders.push(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((6.5, 8.0)),
+        });
+        assert!(!already_exiting_hazard(
+            &bad_move,
+            std::slice::from_ref(&hazard)
+        ));
+
+        // 4. Cast cooldown blocks re-cast for 16 loops, and active cast order is recognized.
+        assert!(cast_cooldown_blocks(&world, Some(&recent_track)));
+        assert!(is_targeted_combat_spell(2714)); // Snipe
+        assert!(is_targeted_combat_spell(1628)); // EMP
+        assert!(is_targeted_combat_spell(1036)); // Psi Storm
+        assert!(!is_combat_spell_ability(386)); // Medivac Heal auto-cast excluded
+
+        // 5. AttackPointNear forward clamp: backward move_params (-1, 0) must clamp forward to enemy.
+        let idle_marine = unit(5, 48, 6.0, 8.0);
+        let atk_near = execute_action(
+            &world,
+            &data,
+            &map,
+            &idle_marine,
+            &data.units[&48],
+            1, // AttackPointNear
+            &dummy_output,
+            (1.0, 0.0),
+            &[&enemy],
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            cadence,
+        )
+        .expect("AttackPointNear emits");
+        match atk_near.target {
+            Target::Point { x, .. } => {
+                assert!(
+                    x >= 9.0,
+                    "AttackPointNear must clamp backward vector forward toward enemy at x=10, got x={x}"
+                );
+            }
+            other => panic!("expected Target::Point, got {other:?}"),
+        }
+
+        // 6. Active cast guard + worker 12-loop cooldown with real bundle if present.
+        if let Some(model_path) = v23_test_model_path() {
+            let mut state = ProPolicyState::default();
+            state
+                .configure(ProPolicyConfig {
+                    policy: CombatPolicy::ProImitation,
+                    weights_path: Some(model_path),
+                    log_path: None,
+                    temperature: 0.0,
+                    seed: 3,
+                })
+                .expect("configure imitation");
+
+            let mut ghost = unit(10, 50, 5.0, 8.0);
+            ghost.orders.push(Order {
+                ability: 2714, // active Snipe channel
+                target: 100,
+                point: None,
+            });
+            world.allies.insert(10, ghost);
+            let frame = FramePerception::new(&world);
+            let ghost_props = state.plan_front(&frame, &data, &map, &[10], &[], false);
+            assert!(
+                ghost_props.is_empty(),
+                "active Snipe order (2714) must not be overwritten by MOVE/re-cast"
+            );
+
+            // Worker cooldown blocks repeat worker orders for 12 loops while busy.
+            let mut scv = unit(20, 45, 7.0, 8.0);
+            scv.orders.push(Order {
+                ability: MOVE,
+                target: 0,
+                point: Some((3.0, 8.0)),
+            });
+            world.allies.insert(20, scv);
+            state.accepted(
+                240,
+                MOVE,
+                Target::Point { x: 3.0, y: 8.0 },
+                Intent::Escape,
+                &[20],
+            );
+            let w_props = state.plan_workers(&world, &data, &map, &[]);
+            assert!(
+                w_props.is_empty(),
+                "worker 12-loop cooldown must block repeat worker order at dt=4"
+            );
+        }
+    }
+
+    #[test]
+    fn v23_squad_wide_stim_batches_bio_and_enforces_front_cooldown() {
+        let Some(model_path) = v23_test_model_path() else {
+            return;
+        };
+        let mut state = ProPolicyState::default();
+        state
+            .configure(ProPolicyConfig {
+                policy: CombatPolicy::ProHybrid,
+                weights_path: Some(model_path),
+                log_path: None,
+                temperature: 0.0,
+                seed: 5,
+            })
+            .expect("configure hybrid");
+
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            51,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        world.upgrades.push(15); // Stimpack researched
+        let mut m1 = unit(1, 48, 8.0, 8.0); // in 5t reach of enemy at (12.0, 8.0) -> trigger!
+        m1.health = 55.0;
+        m1.health_max = 55.0;
+        let mut m2 = unit(2, 48, 5.0, 8.0); // out of enemy reach (7t), within 8t of trigger -> joins!
+        m2.health = 55.0;
+        m2.health_max = 55.0;
+        let mut mar = unit(3, 51, 5.5, 9.0); // within 8t of trigger -> joins!
+        mar.health = 125.0;
+        mar.health_max = 125.0;
+        let mut far = unit(4, 48, 0.5, 0.5); // > 8t from trigger -> excluded!
+        far.health = 55.0;
+        far.health_max = 55.0;
+        world.allies.insert(1, m1);
+        world.allies.insert(2, m2);
+        world.allies.insert(3, mar);
+        world.allies.insert(4, far);
+        world.enemies.insert(100, unit(100, 48, 12.0, 8.0));
+
+        let frame = FramePerception::new(&world);
+        let props = state.plan_front(&frame, &data, &map, &[1, 2, 3, 4], &[], true);
+        // Unit-specific Stim IDs prevent SC2 Base75689 mixed-selection double-Stim (-20/-40 HP).
+        assert!(
+            props
+                .iter()
+                .all(|p| p.order.ability != super::super::stim::ACTIVATE),
+            "never emit generic 3675 Stim on mixed Bio squads"
+        );
+        let marine_stim = props
+            .iter()
+            .find(|p| p.order.ability == STIM_MARINE_ABILITY)
+            .expect("squad-wide Marine Stim (380) should batch nearby Marines");
+        assert_eq!(
+            marine_stim.tags,
+            vec![1, 2],
+            "nearby Marines within 8t of trigger should batch into one 380 Stim; far Marine 4 excluded"
+        );
+        let marauder_stim = props
+            .iter()
+            .find(|p| p.order.ability == STIM_MARAUDER_ABILITY)
+            .expect("squad-wide Marauder Stim (253) should separate Marauders cleanly");
+        assert_eq!(marauder_stim.tags, vec![3]);
+
+        // Recording acceptance enforces 12-loop per-front Stim cooldown.
+        state.accepted(
+            240,
+            STIM_MARINE_ABILITY,
+            Target::None,
+            Intent::Routine,
+            &[1, 2],
+        );
+        state.accepted(
+            240,
+            STIM_MARAUDER_ABILITY,
+            Target::None,
+            Intent::Routine,
+            &[3],
+        );
+        world.tick = 248; // dt = 8 < 12
+        let mut m5 = unit(5, 48, 6.0, 8.0);
+        m5.health = 55.0;
+        m5.health_max = 55.0;
+        world.allies.insert(5, m5);
+        let frame2 = FramePerception::new(&world);
+        let props2 = state.plan_front(&frame2, &data, &map, &[1, 2, 3, 5], &[], true);
+        assert!(
+            props2.iter().all(|p| !matches!(
+                p.order.ability,
+                3675 | STIM_MARINE_ABILITY | STIM_MARAUDER_ABILITY
+            )),
+            "per-front 12-loop Stim cooldown must suppress straggler Stim at dt=8"
+        );
+    }
+
+    #[test]
+    fn v23_front_quantized_phase_locks_squad_eligibility_and_keeps_bypasses() {
+        let cadence = Cadence::for_temperature(0.0);
+        assert!(is_routine_phase_tick(240, cadence));
+        assert!(!is_routine_phase_tick(244, cadence));
+        assert!(!is_routine_phase_tick(248, cadence));
+        assert!(!is_routine_phase_tick(252, cadence));
+        assert!(is_routine_phase_tick(256, cadence));
+
+        let mut busy = unit(1, 74, 5.0, 5.0);
+        busy.orders.push(Order {
+            ability: MOVE,
+            target: 0,
+            point: Some((2.0, 5.0)),
+        });
+        let old_track = UnitTrack {
+            last_routine_tick: Some(200),
+            last_routine_ability: Some(MOVE),
+            ..Default::default()
+        };
+        let off_phase = World {
+            tick: 244,
+            ..World::default()
+        };
+        assert!(
+            routine_cooldown_blocks(&off_phase, &busy, Some(&old_track), ATTACK, false, cadence),
+            "busy unit must wait for shared phase tick even if dt >= 16"
+        );
+        assert!(
+            !routine_cooldown_blocks(&off_phase, &busy, Some(&old_track), ATTACK, true, cadence),
+            "distant_route / target_dead bypasses phase lock immediately"
+        );
+
+        let on_phase = World {
+            tick: 256,
+            ..World::default()
+        };
+        assert!(
+            !routine_cooldown_blocks(&on_phase, &busy, Some(&old_track), ATTACK, false, cadence),
+            "squad becomes eligible together on shared phase tick 256"
+        );
+
+        // Idle unit after a recent short MOVE (< 12 loops) suppresses rapid MOVE spam,
+        // while allowing immediate ATTACK.
+        let idle = unit(2, 74, 5.0, 5.0);
+        let recent_move = UnitTrack {
+            last_routine_tick: Some(240),
+            last_routine_ability: Some(MOVE),
+            ..Default::default()
+        };
+        assert!(routine_cooldown_blocks(
+            &off_phase,
+            &idle,
+            Some(&recent_move),
+            MOVE,
+            false,
+            cadence,
+        ));
+        assert!(!routine_cooldown_blocks(
+            &off_phase,
+            &idle,
+            Some(&recent_move),
+            ATTACK,
+            false,
+            cadence,
+        ));
     }
 }

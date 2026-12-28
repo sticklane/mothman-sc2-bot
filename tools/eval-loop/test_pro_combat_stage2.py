@@ -929,6 +929,26 @@ class TestProCombatStage2(unittest.TestCase):
             self.assertIn("wounded_retreat_delta", ev["live_sensitivity_probes"])
             self.assertEqual(report["model_sha256"], ev["model_sha256"])
 
+            # Verify Round-2 warm-start preserves existing live weights while anchoring KL to Stage-1!
+            warm_dir = tmp / "out_stage2_warm"
+            warm_report = train_stage2(
+                [tmp / "rollouts" / "arm1"],
+                warm_dir,
+                init_weights_path=out_dir / "pro_combat_v2.json",
+                kl_anchor_path=base_model,
+                offline_data_dir=offline_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                config=cfg,
+                device_str="cpu",
+            )
+            self.assertTrue(warm_report["warm_started_live"])
+            self.assertEqual(warm_report["init_weights_sha256"], ev["model_sha256"])
+            self.assertNotEqual(warm_report["kl_anchor_sha256"], ev["model_sha256"])
+            warm_bundle = load_bundle(warm_dir / "pro_combat_v2.json")
+            validate_bundle(warm_bundle)
+            self.assertLess(warm_report["golden_parity_max_abs_diff"], 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

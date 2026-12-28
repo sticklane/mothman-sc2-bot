@@ -579,15 +579,25 @@ def discover_duels(
 ) -> list[dict[str, Any]]:
     """Discover duel directories and enforce strict train-only / non-RESERVED origins."""
     duel_paths: list[tuple[str, Path]] = []
+    root_names = [r.parent.name if _is_duel_dir(r) else r.name for r in rollout_dirs if r.is_dir()]
+    dup_names = {nm for nm in root_names if root_names.count(nm) > 1}
     for root in rollout_dirs:
         if not root.is_dir():
             raise FileNotFoundError(f"Rollout directory not found: {root}")
         if _is_duel_dir(root):
-            duel_paths.append((root.parent.name, root))
+            base_nm = root.parent.name
+            arm_nm = f"{root.parent.parent.name}/{base_nm}" if base_nm in dup_names else base_nm
+            duel_paths.append((arm_nm, root))
         else:
+            base_nm = root.name
+            arm_nm = (
+                f"{root.parent.parent.name}/{base_nm}"
+                if base_nm in dup_names
+                else base_nm
+            )
             children = sorted(p for p in root.iterdir() if p.is_dir() and _is_duel_dir(p))
             for child in children:
-                duel_paths.append((root.name, child))
+                duel_paths.append((arm_nm, child))
 
     if not duel_paths:
         raise ValueError(f"No duel directories discovered in {[str(p) for p in rollout_dirs]}")
@@ -2031,6 +2041,8 @@ def train_stage2(
     out_dir: Path,
     *,
     base_model_path: Path = DEFAULT_BASE_MODEL,
+    init_weights_path: Path | None = None,
+    kl_anchor_path: Path | None = None,
     offline_data_dir: Path = DEFAULT_OFFLINE_DATA,
     splits_path: Path = DEFAULT_SPLITS,
     reserved_path: Path = RESERVED_PATH,
@@ -2038,7 +2050,12 @@ def train_stage2(
     config: Stage2Config | None = None,
     device_str: str = "auto",
 ) -> dict[str, Any]:
-    """Fine-tune pro-combat-v2 on live SC2 rollouts with KL anchor + offline BC."""
+    """Fine-tune pro-combat-v2 on live SC2 rollouts with KL anchor + offline BC.
+
+    Supports multi-round warm-starting via separate `init_weights_path` (e.g. v2.2-balanced,
+    preserving already-learned live weights) and `kl_anchor_path` (always Stage-1 v2.1 so KL
+    and val LL drift never ratchet across rounds).
+    """
     t0 = time.monotonic()
     cfg = config or Stage2Config()
     device = (
@@ -2074,18 +2091,29 @@ def train_stage2(
         set(train_shas), set(val_shas), splits_path, reserved_path
     )
 
-    # 3. Load Stage-1 v2.1 bundle, create frozen anchor, unlock live columns.
-    base_bundle = load_bundle(base_model_path)
-    base_sha256 = _sha256_file(base_model_path)
-    net, worker_net, base_cal = load_bundle_into_net(base_bundle, dropout=cfg.dropout)
-    anchor_net = copy.deepcopy(net).to(device).eval()
+    # 3. Load frozen KL anchor (Stage-1 v2.1) and trainable init weights (v2.1 or warm-start).
+    anchor_path = kl_anchor_path or base_model_path
+    init_path = init_weights_path or base_model_path
+    anchor_bundle = load_bundle(anchor_path)
+    anchor_sha256 = _sha256_file(anchor_path)
+    anchor_net, _, base_cal = load_bundle_into_net(anchor_bundle, dropout=cfg.dropout)
+    anchor_net = anchor_net.to(device).eval()
     for p in anchor_net.parameters():
         p.requires_grad_(False)
 
+    init_bundle = anchor_bundle if init_path == anchor_path else load_bundle(init_path)
+    init_sha256 = anchor_sha256 if init_path == anchor_path else _sha256_file(init_path)
+    net, worker_net, _init_cal = load_bundle_into_net(init_bundle, dropout=cfg.dropout)
     net = net.to(device)
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    init_norms = unlock_live_columns(net, init_std=cfg.live_init_std, seed=cfg.seed)
+
+    pre_norms = live_column_norms(net)
+    warm_started_live = sum(pre_norms.values()) > 1e-8
+    if warm_started_live:
+        init_norms = pre_norms
+    else:
+        init_norms = unlock_live_columns(net, init_std=cfg.live_init_std, seed=cfg.seed)
     if cfg.freeze_unit_emb:
         net.unit_emb.weight.requires_grad_(False)
     hooks = register_live_grad_hooks(net, cfg.live_lr_mult)
@@ -2100,8 +2128,8 @@ def train_stage2(
     base_val_ll = float(base_val_eval["overall_14"]["log_loss"])
     base_val_jsd = float(base_val_eval["overall_14"]["jsd_14_bits"])
     print(
-        f"Stage-1 anchor val: LL={base_val_ll:.5f} JSD={base_val_jsd:.5f} "
-        f"(init live norms={init_norms})",
+        f"KL anchor ({anchor_sha256[:12]}) val: LL={base_val_ll:.5f} JSD={base_val_jsd:.5f} | "
+        f"init ({init_sha256[:12]}, warm_live={warm_started_live}, norms={init_norms})",
         flush=True,
     )
 
@@ -2312,8 +2340,13 @@ def train_stage2(
         "stage": 2,
         "device": str(device),
         "elapsed_sec": round(time.monotonic() - t0, 2),
-        "base_model_path": str(base_model_path),
-        "base_model_sha256": base_sha256,
+        "base_model_path": str(anchor_path),
+        "base_model_sha256": anchor_sha256,
+        "kl_anchor_path": str(anchor_path),
+        "kl_anchor_sha256": anchor_sha256,
+        "init_weights_path": str(init_path),
+        "init_weights_sha256": init_sha256,
+        "warm_started_live": warm_started_live,
         "model_size_bytes": len(model_bytes),
         "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
         "param_count": sum(p.numel() for p in net.parameters()),
@@ -2364,6 +2397,18 @@ def main() -> None:
     )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--base-model", type=Path, default=DEFAULT_BASE_MODEL)
+    parser.add_argument(
+        "--init-weights",
+        type=Path,
+        default=None,
+        help="Optional warm-start model path (defaults to --base-model); preserves existing live weights",
+    )
+    parser.add_argument(
+        "--kl-anchor",
+        type=Path,
+        default=None,
+        help="Optional frozen KL/val-drift anchor model path (defaults to --base-model)",
+    )
     parser.add_argument("--offline-data", type=Path, default=DEFAULT_OFFLINE_DATA)
     parser.add_argument("--splits", type=Path, default=DEFAULT_SPLITS)
     parser.add_argument("--reserved", type=Path, default=RESERVED_PATH)
@@ -2416,6 +2461,8 @@ def main() -> None:
         args.rollout_dirs,
         args.out_dir,
         base_model_path=args.base_model,
+        init_weights_path=args.init_weights,
+        kl_anchor_path=args.kl_anchor,
         offline_data_dir=args.offline_data,
         splits_path=args.splits,
         reserved_path=args.reserved,

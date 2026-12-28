@@ -417,6 +417,7 @@ impl Runtime {
                         primary.tick,
                         primary.ability,
                         primary.target,
+                        intent,
                         &tags,
                     );
                     self.recall.accepted(primary);

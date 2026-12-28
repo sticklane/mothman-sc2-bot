@@ -1894,6 +1894,42 @@ def assert_blind_test_integrity(
                 raise ValueError(f"Blind test dev overlap violation: {sc['id']} origin {sha} also in dev")
 
 
+def compute_symmetric_blind_quotas(
+    game_counts: dict[str, int],
+    target_count: int = 20,
+) -> dict[str, int]:
+    """Allocate strictly P1/P2 race-symmetric per-matchup quotas from game counts alone.
+
+    Uses only integer counts of available clean games (zero fight inspection). Non-mirror
+    pairs (e.g. PvT/TvP) share one underlying replay pool, so each side is capped at
+    N // 2 distinct games and incremented in lockstep so P1 and P2 race counts match.
+    """
+    groups: list[tuple[tuple[str, ...], int]] = [
+        (("PvP",), int(game_counts.get("PvP", 0))),
+        (("TvT",), int(game_counts.get("TvT", 0))),
+        (("ZvZ",), int(game_counts.get("ZvZ", 0))),
+        (("PvT", "TvP"), min(int(game_counts.get("PvT", 0)), int(game_counts.get("TvP", 0))) // 2),
+        (("PvZ", "ZvP"), min(int(game_counts.get("PvZ", 0)), int(game_counts.get("ZvP", 0))) // 2),
+        (("TvZ", "ZvT"), min(int(game_counts.get("TvZ", 0)), int(game_counts.get("ZvT", 0))) // 2),
+    ]
+    quotas: dict[str, int] = {mu: 0 for mu in MATCHUPS}
+    total = 0
+    while total < target_count:
+        progressed = False
+        for members, cap in groups:
+            step = len(members)
+            if total + step > target_count:
+                continue
+            if quotas[members[0]] < cap:
+                for mu in members:
+                    quotas[mu] += 1
+                total += step
+                progressed = True
+        if not progressed:
+            break
+    return quotas
+
+
 def build_pro_authentic_test_blind_suite(
     battles_path: Path,
     replays_dir: Path,
@@ -1904,11 +1940,13 @@ def build_pro_authentic_test_blind_suite(
     dev_origins: set[str] | None = None,
     id_prefix: str = "pro-v2-blind",
     suite_name: str = "pro-authentic-test-blind",
+    symmetric_target: int = 0,
 ) -> dict[str, Any]:
     """Automatically build blind Tier-2 test drills strictly from untouched virgin 2026 test replays.
 
     Uses the identical spatial-contact and geometry logic as pro-authentic-dev without manual
     fight inspection, excluding all reserved and previously peeked/spent test origins.
+    When symmetric_target > 0, allocates strictly P1/P2 race-symmetric quotas from game counts.
     """
     arena_mod = load_arena_module()
     virgin_shas, peeked_shas = load_virgin_test_origins(
@@ -1919,115 +1957,143 @@ def build_pro_authentic_test_blind_suite(
         battles_path, replays_dir, virgin_shas
     )
 
+    if symmetric_target > 0:
+        clean_game_counts = {
+            mu: len({c["sha"] for c in single_by_mu.get(mu, [])})
+            for mu in MATCHUPS
+        }
+        quotas = compute_symmetric_blind_quotas(clean_game_counts, target_count=symmetric_target)
+    else:
+        quotas = {mu: 3 for mu in MATCHUPS}
+
     scenarios: list[dict[str, Any]] = []
     skipped_matchups: list[str] = []
     used_origins: set[str] = set()
     map_cursor = 0
 
     for mu_idx, mu in enumerate(MATCHUPS):
+        quota = quotas.get(mu, 0)
         cands = single_by_mu.get(mu, [])
-        if not cands:
+        if quota <= 0 or not cands:
             skipped_matchups.append(mu)
             continue
 
-        # Slot A: Balanced 1-front concave skirmish from virgin test origin.
-        balanced = [c for c in cands if 0.55 <= c["value_ratio"] <= 1.85 and c["sha"] not in used_origins]
-        if not balanced:
-            balanced = [c for c in cands if c["sha"] not in used_origins]
-        if not balanced:
-            skipped_matchups.append(mu)
-            continue
-        balanced.sort(
-            key=lambda c: (
-                -min(3, len(c["abilities"])),
-                -min(4, len(c["own"]) + len(c["enemy"])),
-                abs(math.log(max(0.1, c["value_ratio"]))),
-                -min(2500.0, c["score_val"]),
-                c["sha"],
-                c["loop"],
+        # Distribute quota evenly across (skirmish, multifront, mineral) slots.
+        n_mineral = quota // 3
+        n_multi = (quota + 1) // 3 if quota >= 2 else 0
+        n_skirmish = quota - n_multi - n_mineral
+        multi_slot = quota > 3
+
+        # Slot A: Balanced 1-front concave skirmishes from distinct virgin test origins.
+        for s_idx in range(n_skirmish):
+            balanced = [c for c in cands if 0.55 <= c["value_ratio"] <= 1.85 and c["sha"] not in used_origins]
+            if not balanced:
+                balanced = [c for c in cands if c["sha"] not in used_origins]
+            if not balanced:
+                break
+            balanced.sort(
+                key=lambda c: (
+                    -min(3, len(c["abilities"])),
+                    -min(4, len(c["own"]) + len(c["enemy"])),
+                    abs(math.log(max(0.1, c["value_ratio"]))),
+                    -min(2500.0, c["score_val"]),
+                    c["sha"],
+                    c["loop"],
+                )
             )
-        )
-        pick_a = balanced[0]
-        used_origins.add(pick_a["sha"])
-        terrain_a = "high-ground-ramp" if mu_idx % 3 == 1 else "open"
-        map_a = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
-        map_cursor += 1
-        sc_a = _make_concave_scenario(pick_a, map_a, arena_mod, terrain=terrain_a, id_prefix=id_prefix)
-        sc_a["virgin_test_verified"] = True
-        scenarios.append(sc_a)
-
-        # Slot B: 2-front concurrent skirmish from a distinct virgin test origin.
-        multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_origins]
-        multi_cands.sort(key=lambda m: (-m["rank"][0], -m["rank"][1], -m["rank"][2], m["sha"]))
-        if multi_cands:
-            pick_b = multi_cands[0]
-            used_origins.add(pick_b["sha"])
-            map_b = choose_local_map(pick_b["map_replay"], available_maps, map_cursor)
+            pick_a = balanced[0]
+            used_origins.add(pick_a["sha"])
+            terrain_a = "high-ground-ramp" if (mu_idx + s_idx) % 3 == 1 else "open"
+            map_a = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
             map_cursor += 1
-            sc_b = _make_multifront_scenario(
-                mu,
-                pick_b["fronts"],
-                pick_b["sha"],
-                pick_b["split"],
-                pick_b["map_replay"],
-                map_b,
+            sc_a = _make_concave_scenario(
+                pick_a,
+                map_a,
                 arena_mod,
+                terrain=terrain_a,
                 id_prefix=id_prefix,
+                slot_tag=f"s{s_idx + 1:02d}" if multi_slot else "",
             )
-            sc_b["virgin_test_verified"] = True
-            scenarios.append(sc_b)
-        else:
-            pair_pool = [
-                c
-                for c in cands
-                if c["sha"] not in used_origins
-                and 0.5 <= c["value_ratio"] <= 2.0
-                and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
-                and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
-            ]
-            pair_pool.sort(key=lambda c: (-c["score_val"], c["sha"]))
-            distinct_shas = []
-            seen_s: set[str] = set()
-            for c in pair_pool:
-                if c["sha"] not in seen_s:
-                    seen_s.add(c["sha"])
-                    distinct_shas.append(c)
-            if len(distinct_shas) >= 2:
-                f1, f2 = distinct_shas[0], distinct_shas[1]
-                used_origins.add(f1["sha"])
-                used_origins.add(f2["sha"])
-                map_b = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+            sc_a["virgin_test_verified"] = True
+            scenarios.append(sc_a)
+
+        # Slot B: 2-front concurrent skirmishes from distinct virgin test origins.
+        for m_idx in range(n_multi):
+            multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_origins]
+            multi_cands.sort(key=lambda m: (-m["rank"][0], -m["rank"][1], -m["rank"][2], m["sha"]))
+            if multi_cands:
+                pick_b = multi_cands[0]
+                used_origins.add(pick_b["sha"])
+                map_b = choose_local_map(pick_b["map_replay"], available_maps, map_cursor)
                 map_cursor += 1
                 sc_b = _make_multifront_scenario(
                     mu,
-                    [f1, f2],
-                    f1["sha"],
-                    f1["split"],
-                    f1["map_replay"],
+                    pick_b["fronts"],
+                    pick_b["sha"],
+                    pick_b["split"],
+                    pick_b["map_replay"],
                     map_b,
                     arena_mod,
                     id_prefix=id_prefix,
+                    slot_tag=f"m{m_idx + 1:02d}" if multi_slot else "",
                 )
                 sc_b["virgin_test_verified"] = True
                 scenarios.append(sc_b)
+            else:
+                pair_pool = [
+                    c
+                    for c in cands
+                    if c["sha"] not in used_origins
+                    and 0.5 <= c["value_ratio"] <= 2.0
+                    and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
+                    and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
+                ]
+                pair_pool.sort(key=lambda c: (-c["score_val"], c["sha"]))
+                distinct_shas = []
+                seen_s: set[str] = set()
+                for c in pair_pool:
+                    if c["sha"] not in seen_s:
+                        seen_s.add(c["sha"])
+                        distinct_shas.append(c)
+                if len(distinct_shas) >= 2:
+                    f1, f2 = distinct_shas[0], distinct_shas[1]
+                    used_origins.add(f1["sha"])
+                    used_origins.add(f2["sha"])
+                    map_b = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                    map_cursor += 1
+                    sc_b = _make_multifront_scenario(
+                        mu,
+                        [f1, f2],
+                        f1["sha"],
+                        f1["split"],
+                        f1["map_replay"],
+                        map_b,
+                        arena_mod,
+                        id_prefix=id_prefix,
+                        slot_tag=f"m{m_idx + 1:02d}" if multi_slot else "",
+                    )
+                    sc_b["virgin_test_verified"] = True
+                    scenarios.append(sc_b)
 
-        # Slot C: Mineral-line defense or worker-runby harass from a distinct virgin origin.
-        want_runby = mu_idx % 3 == 2
-        loc_pref = (
-            ("Enemy expansion", "Enemy main", "Home expansion")
-            if want_runby
-            else ("Home expansion", "Home main", "Enemy expansion")
-        )
-        base_cands = [
-            c
-            for c in cands
-            if c["sha"] not in used_origins
-            and c["loc"] in loc_pref
-            and 0.4 <= c["value_ratio"] <= 2.4
-        ]
-        if not base_cands:
-            base_cands = [c for c in cands if c["sha"] not in used_origins]
-        if base_cands:
+        # Slot C: Mineral-line defense or worker-runby harass from distinct virgin origins.
+        for b_idx in range(n_mineral):
+            want_runby = (mu_idx + b_idx) % 3 == 2
+            loc_pref = (
+                ("Enemy expansion", "Enemy main", "Home expansion")
+                if want_runby
+                else ("Home expansion", "Home main", "Enemy expansion")
+            )
+            base_cands = [
+                c
+                for c in cands
+                if c["sha"] not in used_origins
+                and c["loc"] in loc_pref
+                and 0.4 <= c["value_ratio"] <= 2.4
+            ]
+            if not base_cands:
+                base_cands = [c for c in cands if c["sha"] not in used_origins]
+            if not base_cands:
+                break
             base_cands.sort(
                 key=lambda c: (
                     loc_pref.index(c["loc"]) if c["loc"] in loc_pref else 9,
@@ -2047,6 +2113,7 @@ def build_pro_authentic_test_blind_suite(
                 arena_mod,
                 mode="worker-runby" if want_runby else "mineral-defense",
                 id_prefix=id_prefix,
+                slot_tag=(f"r{b_idx + 1:02d}" if want_runby else f"d{b_idx + 1:02d}") if multi_slot else "",
             )
             sc_c["virgin_test_verified"] = True
             scenarios.append(sc_c)
@@ -2397,6 +2464,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--blind-out", type=Path, default=None, help="Optional standalone output JSON path for a fresh virgin blind 2026 test suite")
     parser.add_argument("--blind-id-prefix", default="pro-v2-blind", help="Scenario ID prefix for --blind-out (default: pro-v2-blind)")
     parser.add_argument("--blind-suite-name", default="pro-authentic-test-blind", help="Suite name metadata for --blind-out")
+    parser.add_argument("--blind-symmetric-target", type=int, default=0, help="Optional target count for strictly P1/P2 race-symmetric blind allocation (0 = 3/matchup)")
     args = parser.parse_args(argv)
 
     if args.out_dir is None and args.train_out is None and args.blind_out is None:
@@ -2514,6 +2582,7 @@ def main(argv: list[str] | None = None) -> int:
             exclude_paths=list(args.exclude_origin_path),
             id_prefix=args.blind_id_prefix,
             suite_name=args.blind_suite_name,
+            symmetric_target=args.blind_symmetric_target,
         )
         args.blind_out.write_text(json.dumps(blind_standalone, indent=2) + "\n", encoding="utf-8")
         to_validate.append((args.blind_suite_name, args.blind_out))

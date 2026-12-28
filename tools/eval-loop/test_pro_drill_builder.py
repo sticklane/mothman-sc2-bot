@@ -598,6 +598,18 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
         sc_mirror = pdb._make_concave_scenario(mirror_contact, "AcropolisAIE.SC2Map", ARENA)
         self.assertLessEqual(len(sc_mirror["p1_units"]) + len(sc_mirror["p2_units"]), 36)
 
+    def test_compute_symmetric_blind_quotas_balances_p1_and_p2_races(self):
+        quotas = pdb.compute_symmetric_blind_quotas(
+            {"PvP": 30, "PvT": 36, "TvP": 36, "TvZ": 3, "ZvT": 3, "PvZ": 1, "ZvP": 1, "TvT": 0, "ZvZ": 0},
+            target_count=20,
+        )
+        self.assertEqual(sum(quotas.values()), 20)
+        self.assertEqual(quotas["PvT"], quotas["TvP"])
+        self.assertEqual(quotas["PvZ"], quotas["ZvP"])
+        self.assertEqual(quotas["TvZ"], quotas["ZvT"])
+        self.assertEqual(quotas["TvZ"], 1)
+        self.assertEqual(quotas["PvZ"], 0)
+
     def test_train_only_integrity_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -803,6 +815,64 @@ class TestGeneratedSuitesAndSyntheticBuild(unittest.TestCase):
                     for row in sc["p1_units"] + sc["p2_units"]:
                         if row[0] not in ("scv", "probe", "drone"):
                             self.assertLess(row[1], 4, f"{sc['id']} stacked combat entry {row}")
+
+        train90_p = runtime / "checks/pro-combat-v2.3/drills/pro-authentic-train-90.json"
+        if train90_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(train90_p), [], f"validation failed: {train90_p}")
+            t90_scens = json.loads(train90_p.read_text(encoding="utf-8"))["scenarios"]
+            pdb.assert_train_only_integrity(t90_scens, splits_p)
+            self.assertEqual(len(t90_scens), 90)
+            self.assertEqual(len({s["id"] for s in t90_scens}), 90)
+            self.assertEqual(
+                {f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in t90_scens},
+                set(pdb.MATCHUPS),
+            )
+            self.assertEqual(pdb._collect_scenario_origins(t90_scens) & dev_origins, set())
+            for sc in t90_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                if sc.get("fights"):
+                    for f in sc["fights"]:
+                        all_names = {u for u, *_ in f["p1_units"] + f["p2_units"]}
+                        self.assertNotIn("carrier", all_names)
+                        gap = pdb.min_frontline_gap(f["p1_units"], f["p2_units"])
+                        self.assertGreaterEqual(gap, 7.0, f"{sc['id']} front gap {gap}")
+                        self.assertLessEqual(gap, 8.5, f"{sc['id']} front gap {gap}")
+                        self.assertTrue(all(row[1] == 1 for row in f["p1_units"] + f["p2_units"]))
+                else:
+                    gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
+                    self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
+                    self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
+
+        blind_v3_p = runtime / "checks/pro-combat-v2.3/drills/pro-authentic-test-blind-v3.json"
+        if blind_v3_p.is_file() and blind_v2_p.is_file():
+            self.assertEqual(pdb.validate_catalog_file(blind_v3_p), [], f"validation failed: {blind_v3_p}")
+            v3_scens = json.loads(blind_v3_p.read_text(encoding="utf-8"))["scenarios"]
+            peeked_v3 = pdb.load_peeked_test_origins(
+                splits_p, pdb.DEFAULT_EXPANSION_CONTACTS, [*exclude_paths, blind_p, blind_v2_p]
+            )
+            pdb.assert_blind_test_integrity(v3_scens, splits_p, peeked_v3, dev_origins=dev_origins)
+            v1_o = pdb._collect_scenario_origins(blind["scenarios"])
+            v2_o = pdb._collect_scenario_origins(json.loads(blind_v2_p.read_text(encoding="utf-8"))["scenarios"])
+            v3_o = pdb._collect_scenario_origins(v3_scens)
+            self.assertEqual(v3_o & (v1_o | v2_o | dev_origins), set())
+            self.assertGreaterEqual(len(v3_scens), 18)
+            p1_races = sorted(s["our_race"] for s in v3_scens)
+            p2_races = sorted(s["enemy_race"] for s in v3_scens)
+            self.assertEqual(p1_races, p2_races, "blind-v3 must be P1/P2 race-symmetric")
+            for sc in v3_scens:
+                self.assertFalse(sc["base75689_compat"]["quarantine_pro_imitation"])
+                if sc.get("fights"):
+                    for f in sc["fights"]:
+                        all_names = {u for u, *_ in f["p1_units"] + f["p2_units"]}
+                        self.assertNotIn("carrier", all_names)
+                        gap = pdb.min_frontline_gap(f["p1_units"], f["p2_units"])
+                        self.assertGreaterEqual(gap, 7.0, f"{sc['id']} front gap {gap}")
+                        self.assertLessEqual(gap, 8.5, f"{sc['id']} front gap {gap}")
+                        self.assertTrue(all(row[1] == 1 for row in f["p1_units"] + f["p2_units"]))
+                else:
+                    gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
+                    self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
+                    self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
 
 
 if __name__ == "__main__":
