@@ -30,7 +30,13 @@ pub const K_ENEMIES: usize = 8;
 pub const K_ALLIES: usize = 8;
 pub const NUM_ACTIONS: usize = 14;
 pub const NUM_ABILITIES: usize = 28;
+pub const MIN_ABILITIES: usize = 28;
+pub const MAX_ABILITIES: usize = 31;
 pub const NUM_WORKER_ACTIONS: usize = 5;
+pub const WORKER_V2_FEAT_DIM: usize = 30;
+pub const NUM_WORKER_V2_ACTIONS: usize = 7;
+pub const WORKER_V2_H1_DIM: usize = 96;
+pub const WORKER_V2_H2_DIM: usize = 64;
 pub const PREV_HISTORY_LEN: usize = 3;
 pub const ACTOR_FEAT_DIM: usize = 42;
 pub const ENEMY_FEAT_DIM: usize = 16;
@@ -45,16 +51,40 @@ pub const HEAD_HIDDEN_DIM: usize = 128;
 pub const WORKER_HIDDEN_DIM: usize = 48;
 pub const LN_EPS: f32 = 1e-5;
 
+pub const QUEEN_INJECT_ABILITY: u32 = 251;
+pub const QUEEN_TUMOR_ABILITY: u32 = 1694;
+pub const SPREAD_TUMOR_ABILITY: u32 = 1733;
+pub const BUILD_CREEP_TUMOR_ABILITY: u32 = 3691;
+
 const STOP_ABILITY: u32 = 4;
 const HOLD_ABILITY: u32 = 18;
 const HOLD_HOLD_ABILITY: u32 = 3793;
 const ADEPT_SHADE_KIND: u32 = 801;
+const SHADE_ABILITY: u32 = 2544;
 const BLINK_ABILITY: u32 = 3687;
 const BLINK_COOLDOWN_LOOPS: u32 = 160;
 const BLINK_RESCUE_STRIDE: f64 = 3.5;
 const BLINK_POST_REENGAGE_LOOPS: u32 = 20;
 const STIM_MARAUDER_ABILITY: u32 = 253;
 const STIM_MARINE_ABILITY: u32 = 380;
+const REPAIR_ABILITY: u32 = 316;
+const REVELATION_ABILITY: u32 = 2146;
+const NEURAL_PARASITE_ABILITY: u32 = 249;
+const TRANSFUSE_ABILITY: u32 = 1664;
+const FUNGAL_ABILITY: u32 = 74;
+const FORCE_FIELD_ABILITY: u32 = 1526;
+const PSI_STORM_ABILITY: u32 = 1036;
+const EMP_ABILITY: u32 = 1628;
+const CORROSIVE_BILE_ABILITY: u32 = 2338;
+const KD8_CHARGE_ABILITY: u32 = 2588;
+const BLINDING_CLOUD_ABILITY: u32 = 2063;
+const GUARDIAN_SHIELD_ABILITY: u32 = 76;
+const GRAVITON_BEAM_ABILITY: u32 = 173;
+const ABDUCT_ABILITY: u32 = 2067;
+const SNIPE_ABILITY: u32 = 2714;
+const ATTR_BIOLOGICAL: i32 = 3;
+const ATTR_MASSIVE: i32 = 7;
+const ATTR_HEROIC: i32 = 10;
 const ESCAPE_COOLDOWN_LOOPS: u32 = 12;
 const CAST_COOLDOWN_LOOPS: u32 = 16;
 const WORKER_ORDER_COOLDOWN_LOOPS: u32 = 12;
@@ -69,6 +99,10 @@ const DEDUP_COS_THRESHOLD: f64 = 0.85;
 const ROUTINE_SAME_ABILITY_COOLDOWN: u32 = 16;
 const ROUTINE_SWITCH_COOLDOWN: u32 = 14;
 const ROUTINE_PHASE_LOOPS: u32 = 16;
+const ROUTINE_ACT_THRESHOLD: f32 = 0.55;
+const ROUTINE_ACTIVE_INTERVAL: u32 = 24;
+const STALE_ORDER_REFRESH_LOOPS: u32 = 48;
+const AOE_DEDUP_MEMORY_LOOPS: u32 = 64;
 const SAMPLE_EPOCH_LOOPS: u32 = 20;
 const STOCHASTIC_SAME_ABILITY_COOLDOWN: u32 = 24;
 const STOCHASTIC_SWITCH_COOLDOWN: u32 = 20;
@@ -284,17 +318,32 @@ pub fn active_front_clusters_for_policy(
             .copied()
             .filter(|e| worker(e))
             .collect();
+        let enemy_halls: Vec<&Unit> = visible_enemies
+            .iter()
+            .copied()
+            .filter(|e| town_hall(e, world) && !e.flying && !e.lifted())
+            .collect();
         visible_enemies
             .iter()
             .copied()
             .filter(|e| {
                 if worker(e) {
-                    // Ignore 1-2 lone scouting workers; trigger on worker rushes or enemy mineral lines (>= 3).
+                    // Ignore 1-2 lone scouting workers far from any enemy TownHall; trigger on
+                    // worker rushes (>= 3 clustered workers) or enemy miners near a TownHall.
                     let nearby_workers = enemy_workers
                         .iter()
                         .filter(|w| distance_sq(xy(e), xy(w)) <= 144.0)
                         .count();
-                    nearby_workers >= 3
+                    let near_enemy_hall = enemy_halls
+                        .iter()
+                        .any(|h| distance_sq(xy(e), xy(h)) <= 144.0);
+                    nearby_workers >= 3 || near_enemy_hall
+                } else if town_hall(e, world) && !e.flying && !e.lifted() {
+                    // Allow a local front to sweep behind a grounded enemy TownHall only while
+                    // its adjacent mineral line is still fogged (uncovering hidden workers);
+                    // once explored with 0 workers left, release cleanly to Operations.
+                    mineral_line_centroid_for_hall(world, e)
+                        .is_some_and(|(mx, my)| world.visibility(mx as f32, my as f32) != Some(2))
                 } else {
                     is_hybrid_combat_seed_enemy(e, data)
                 }
@@ -346,15 +395,31 @@ pub fn active_front_clusters_for_policy(
             continue;
         }
         // Under ProHybrid, Queens (126) only join a front when a real combat threat is within
-        // 10t of the Queen or threatening her home base within 14t (never pulled off-creep).
+        // 12t of the Queen, threatening her home base within 14t, or she has >=50 energy with
+        // an injured high-HP biological ally within 9t while combat enemies are within 16t.
         if hybrid_guards && unit.kind == 126 {
             let up = xy(unit);
-            let close_threat = enemies.iter().any(|e| distance_sq(up, xy(e)) <= 100.0);
+            let close_threat = enemies.iter().any(|e| distance_sq(up, xy(e)) <= 144.0);
             let base_threat = friendly_halls.iter().any(|&hp| {
                 distance_sq(up, hp) <= 196.0
                     && enemies.iter().any(|e| distance_sq(hp, xy(e)) <= 196.0)
             });
-            queen_allowed[idx] = close_threat || base_threat;
+            let transfuse_ally_near = unit.energy >= 50.0
+                && enemies.iter().any(|e| distance_sq(up, xy(e)) <= 256.0)
+                && world.allies.values().any(|a| {
+                    a.tag != unit.tag
+                        && a.health > 0.0
+                        && !a.hallucination
+                        && !world.dead_units.contains(&a.tag)
+                        && distance_sq(up, xy(a)) <= 81.0
+                        && a.health_max >= 100.0
+                        && a.health_max - a.health >= 25.0
+                        && data
+                            .units
+                            .get(&a.kind)
+                            .is_none_or(|k| k.race == 2 || !k.structure)
+                });
+            queen_allowed[idx] = close_threat || base_threat || transfuse_ally_near;
             is_seed[idx] = queen_allowed[idx];
             continue;
         }
@@ -415,13 +480,52 @@ fn is_unarmed_structure(unit: &Unit, data: &UnitData) -> bool {
     })
 }
 
+fn is_passive_non_threat(unit: &Unit) -> bool {
+    // Passive utility/scouts/non-threats: Changelings 12-17, Observer 82, Creep Tumor 87/137/139,
+    // Egg 103, Overlord 106, Overseer 129, Larva 151, Cocoon/utility 892/1911, Overseer Siege 1912.
+    // Overlord Transport (893) is intentionally excluded because it can carry an army drop.
+    matches!(
+        unit.kind,
+        12 | 13
+            | 14
+            | 15
+            | 16
+            | 17
+            | 82
+            | 87
+            | 103
+            | 106
+            | 129
+            | 137
+            | 139
+            | 151
+            | 892
+            | 1911
+            | 1912
+    )
+}
+
+fn mineral_line_centroid_for_hall(world: &World, hall: &Unit) -> Option<Point> {
+    let hp = xy(hall);
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut count = 0usize;
+    for patch in world.neutral.values() {
+        if patch.mineral_contents > 0 && distance_sq(hp, xy(patch)) <= 110.25 {
+            sum_x += f64::from(patch.x);
+            sum_y += f64::from(patch.y);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / (count as f64);
+    Some((sum_x * inv, sum_y * inv))
+}
+
 fn is_hybrid_combat_seed_enemy(enemy: &Unit, data: &UnitData) -> bool {
-    // Exclude passive utility/scouts (Changelings 12-17, Observer 82, Creep Tumor 87/137/139,
-    // Egg 103, Overlord 106, Larva 151, Cocoon/utility 892/1911).
-    if matches!(
-        enemy.kind,
-        12 | 13 | 14 | 15 | 16 | 17 | 82 | 87 | 103 | 106 | 137 | 139 | 151 | 892 | 1911
-    ) {
+    if is_passive_non_threat(enemy) {
         return false;
     }
     !is_unarmed_structure(enemy, data)
@@ -429,10 +533,15 @@ fn is_hybrid_combat_seed_enemy(enemy: &Unit, data: &UnitData) -> bool {
 
 fn is_queen_busy_with_macro(unit: &Unit) -> bool {
     unit.kind == 126
-        && unit
-            .orders
-            .first()
-            .is_some_and(|o| matches!(o.ability, 169 | 251 | 1733))
+        && unit.orders.first().is_some_and(|o| {
+            matches!(
+                o.ability,
+                169 | QUEEN_INJECT_ABILITY
+                    | QUEEN_TUMOR_ABILITY
+                    | SPREAD_TUMOR_ABILITY
+                    | BUILD_CREEP_TUMOR_ABILITY
+            )
+        })
 }
 
 /// Active-front unit tags that have combat abilities worth querying via SC2 `available_abilities`.
@@ -517,12 +626,28 @@ pub(super) fn resolve_move_destination(
         let y = dest.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
         return Some((x, y));
     }
+    let cliff_jumper = matches!(unit.kind, 4 | 49);
+    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
     let offsets = [0, 1, -1, 2, -2, 3, -3];
     for scale in [1.0, 0.6] {
         let len = (stride * scale).max(0.5);
         for offset in offsets {
             let dest = step(start, angle + f64::from(offset) * FRAC_PI_8, len);
-            if map.walkable(start, dest)
+            let in_bounds = dest.0 >= f64::from(lo_x) + 1.0
+                && dest.0 <= f64::from(hi_x) - 1.0
+                && dest.1 >= f64::from(lo_y) + 1.0
+                && dest.1 <= f64::from(hi_y) - 1.0;
+            if !in_bounds {
+                continue;
+            }
+            // Cliff-jumpers (Reaper 49, Colossus 4) can traverse cliff edges onto any
+            // pathable landing tile without requiring straight-line ground walkability.
+            let traversable = if cliff_jumper {
+                map.pathable(dest.0 as f32, dest.1 as f32)
+            } else {
+                map.walkable(start, dest)
+            };
+            if traversable
                 && clear_footprint(world, data, dest)
                 && (hazards.is_empty()
                     || overlapping(unit, hazards)
@@ -555,6 +680,7 @@ pub fn batch_proposals(
 ) -> Vec<super::Proposal> {
     decisions.sort_unstable_by_key(|d| d.tag);
     let mut exact = BTreeMap::<(u8, u32, u64), (Intent, Target, Vec<u64>)>::new();
+    let mut exact_points: Vec<super::Proposal> = Vec::new();
     let mut point_groups: Vec<PointBucket> = Vec::new();
     let unit_radius_sq = BATCH_UNIT_RADIUS * BATCH_UNIT_RADIUS;
     let point_tol_sq = BATCH_POINT_TOLERANCE * BATCH_POINT_TOLERANCE;
@@ -584,14 +710,25 @@ pub fn batch_proposals(
                     .push(d.tag);
             }
             Target::Point { x, y } => {
+                // Centroid-average target points ONLY for ATTACK and MOVE squad orders.
+                // Keep all point-targeted spells (Bile, Storm, Fungal, EMP, KD8, ForceField,
+                // BlindingCloud, Shade, Revelation, Blink) as individual exact-point orders.
+                if !matches!(d.ability, ATTACK | MOVE) {
+                    exact_points.push(super::Proposal {
+                        tags: vec![d.tag],
+                        order: Order {
+                            ability: d.ability,
+                            target: 0,
+                            point: Some((x, y)),
+                        },
+                        intent: d.intent,
+                    });
+                    continue;
+                }
                 let p = (f64::from(x), f64::from(y));
                 let unit_pos = world.allies.get(&d.tag).map_or(p, xy);
-                let mixed_army_ok = matches!(d.ability, ATTACK | MOVE);
                 let compatible = point_groups.iter_mut().find(|bucket| {
                     if bucket.intent_key != intent_key || bucket.ability != d.ability {
-                        return false;
-                    }
-                    if !mixed_army_ok && bucket.kind != d.kind {
                         return false;
                     }
                     let units_near = distance_sq(bucket.unit_anchor, unit_pos) <= unit_radius_sq;
@@ -603,11 +740,7 @@ pub fn batch_proposals(
                         (None, None) => points_near,
                         _ => false,
                     };
-                    if mixed_army_ok {
-                        units_near && dir_aligned
-                    } else {
-                        units_near && points_near && dir_aligned
-                    }
+                    units_near && dir_aligned
                 });
                 if let Some(bucket) = compatible {
                     bucket.tags.push(d.tag);
@@ -618,7 +751,6 @@ pub fn batch_proposals(
                         intent_key,
                         intent: d.intent,
                         ability: d.ability,
-                        kind: d.kind,
                         unit_anchor: unit_pos,
                         anchor: p,
                         sum_x: p.0,
@@ -657,6 +789,7 @@ pub fn batch_proposals(
             intent,
         });
     }
+    proposals.extend(exact_points);
     for mut bucket in point_groups {
         bucket.tags.sort_unstable();
         let count = bucket.tags.len() as f64;
@@ -697,7 +830,6 @@ struct PointBucket {
     intent_key: u8,
     intent: Intent,
     ability: u32,
-    kind: u32,
     unit_anchor: Point,
     anchor: Point,
     sum_x: f64,
@@ -723,10 +855,16 @@ fn throttle_front_proposals(
             routine.push(p);
         }
     }
+    let intent_priority = |intent: Intent| -> u8 {
+        match intent {
+            Intent::ReadyShot => 0,
+            _ => 1,
+        }
+    };
     routine.sort_by(|a, b| {
-        b.tags
-            .len()
-            .cmp(&a.tags.len())
+        intent_priority(a.intent)
+            .cmp(&intent_priority(b.intent))
+            .then_with(|| b.tags.len().cmp(&a.tags.len()))
             .then_with(|| a.tags.first().cmp(&b.tags.first()))
             .then_with(|| a.order.ability.cmp(&b.order.ability))
     });
@@ -930,6 +1068,13 @@ struct WorkerPolicyWeights {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct WorkerPolicyV2Weights {
+    fc1: LinearLayer,
+    fc2: LinearLayer,
+    out: LinearLayer,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProCombatBundle {
     pub schema: u32,
     pub name: String,
@@ -940,13 +1085,54 @@ pub struct ProCombatBundle {
     pub abilities: Vec<AbilityMeta>,
     #[serde(default)]
     pub calibration: BTreeMap<String, RaceCalibration>,
+    #[serde(default)]
+    pub spell_thresholds: BTreeMap<String, f32>,
     weights: ModelWeights,
     #[serde(default)]
     worker_policy: Option<WorkerPolicyWeights>,
+    #[serde(default)]
+    worker_policy_v2: Option<WorkerPolicyV2Weights>,
 }
 
 fn default_ln_eps() -> f32 {
     LN_EPS
+}
+
+fn default_spell_threshold(api_id: u32) -> f32 {
+    match api_id {
+        74 => 0.14,    // FungalGrowth
+        76 => 0.055,   // GuardianShield
+        140 => 0.025,  // Feedback
+        173 => 0.065,  // GravitonBeam
+        249 => 0.10,   // NeuralParasite
+        316 => 0.05,   // Repair
+        388 => 0.28,   // SiegeMode
+        390 => 0.55,   // Unsiege
+        1036 => 0.16,  // PsiStorm
+        1526 => 0.11,  // ForceField
+        1628 => 0.14,  // EMP
+        1664 => 0.01,  // Transfuse
+        2063 => 0.025, // BlindingCloud
+        2067 => 0.12,  // Abduct
+        2116 => 0.10,  // MedivacBoost
+        2146 => 0.04,  // Revelation
+        2338 => 0.18,  // CorrosiveBile
+        2346 => 0.20,  // PurificationNova
+        2350 => 0.022, // LockOn
+        2375 => 0.035, // PulsarBeamOn
+        2542 => 0.12,  // ParasiticBomb
+        2544 => 0.032, // AdeptShade
+        2558 => 0.35,  // LiberatorAG
+        2560 => 0.35,  // LiberatorAA
+        2588 => 0.035, // KD8Charge
+        2714 => 0.12,  // Snipe
+        3661 => 0.08,  // BurrowDown
+        3662 => 0.55,  // BurrowUp
+        3675 => 0.065, // Stimpack
+        3676 => 0.045, // CloakOn
+        3687 => 0.15,  // Blink
+        _ => 0.15,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -968,7 +1154,7 @@ pub struct ForwardOutput {
     pub action_logits: [f32; NUM_ACTIONS],
     pub move_params: [f32; 3],
     pub target_logits: [f32; K_ENEMIES],
-    pub ability_logits: [f32; NUM_ABILITIES],
+    pub ability_logits: Vec<f32>,
 }
 
 impl ProCombatBundle {
@@ -1014,10 +1200,32 @@ impl ProCombatBundle {
                 return Err("move head output dimension mismatch".into());
             }
         }
-        if self.weights.ability_head.w.len() != NUM_ABILITIES {
+        if !(MIN_ABILITIES..=MAX_ABILITIES).contains(&self.abilities.len())
+            || self.weights.ability_head.w.len() != self.abilities.len()
+        {
             return Err("ability head output dimension mismatch".into());
         }
+        if let Some(wp2) = &self.worker_policy_v2
+            && (wp2.fc1.w.len() != WORKER_V2_H1_DIM
+                || wp2.fc2.w.len() != WORKER_V2_H2_DIM
+                || wp2.out.w.len() != NUM_WORKER_V2_ACTIONS
+                || wp2
+                    .fc1
+                    .w
+                    .first()
+                    .is_none_or(|r| r.len() != UNIT_EMB_DIM + WORKER_V2_FEAT_DIM))
+        {
+            return Err("worker_policy_v2 dimension mismatch".into());
+        }
         Ok(())
+    }
+
+    pub fn spell_threshold(&self, api_id: u32) -> f32 {
+        self.spell_thresholds
+            .get(&api_id.to_string())
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| default_spell_threshold(api_id))
     }
 
     pub fn unit_idx(&self, unit_id: u32) -> usize {
@@ -1191,7 +1399,7 @@ impl ProCombatBundle {
             }
         }
 
-        let mut ability_logits = [0.0_f32; NUM_ABILITIES];
+        let mut ability_logits = vec![0.0_f32; self.abilities.len()];
         w.ability_head.apply_into(&h2, &mut ability_logits);
 
         ForwardOutput {
@@ -1226,6 +1434,31 @@ impl ProCombatBundle {
         wp.out.apply_into(&h2, &mut out);
         Some(out)
     }
+
+    pub fn worker_v2_forward(
+        &self,
+        enemy_kind_idx: usize,
+        worker_v2_feats: &[f32; WORKER_V2_FEAT_DIM],
+    ) -> Option<[f32; NUM_WORKER_V2_ACTIONS]> {
+        let wp2 = self.worker_policy_v2.as_ref()?;
+        let idx = enemy_kind_idx.min(self.weights.unit_emb.len() - 1);
+        let mut x = [0.0_f32; UNIT_EMB_DIM + WORKER_V2_FEAT_DIM];
+        x[..UNIT_EMB_DIM].copy_from_slice(&self.weights.unit_emb[idx]);
+        x[UNIT_EMB_DIM..].copy_from_slice(worker_v2_feats);
+        let mut h1 = [0.0_f32; WORKER_V2_H1_DIM];
+        wp2.fc1.apply_into(&x, &mut h1);
+        for v in &mut h1 {
+            *v = v.max(0.0);
+        }
+        let mut h2 = [0.0_f32; WORKER_V2_H2_DIM];
+        wp2.fc2.apply_into(&h1, &mut h2);
+        for v in &mut h2 {
+            *v = v.max(0.0);
+        }
+        let mut out = [0.0_f32; NUM_WORKER_V2_ACTIONS];
+        wp2.out.apply_into(&h2, &mut out);
+        Some(out)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1252,6 +1485,7 @@ struct UnitTrack {
     last_cast_tick: Option<u32>,
     last_worker_tick: Option<u32>,
     last_worker_cls: Option<usize>,
+    last_worker_v2_cls: Option<usize>,
     orders: [Option<RecordedOrder>; PREV_HISTORY_LEN],
 }
 
@@ -1308,12 +1542,33 @@ struct WorkerLogRecord<'a> {
     nearest_enemy_dist: f32,
 }
 
+#[derive(Serialize)]
+struct WorkerV2LogRecord<'a> {
+    kind: &'static str,
+    tick: u32,
+    unit_tag: u64,
+    unit_kind: u32,
+    race: &'static str,
+    enemy_idx: usize,
+    worker_v2_feats: &'a [f32],
+    chosen_action: u8,
+    worker_v2_logits: [f32; NUM_WORKER_V2_ACTIONS],
+    emitted: bool,
+    hp: f32,
+    shield: f32,
+    x: f32,
+    y: f32,
+    nearest_enemy_dist: f32,
+}
+
 #[derive(Default)]
 pub struct ProPolicyState {
     config: ProPolicyConfig,
     model: Option<Arc<ProCombatBundle>>,
+    weights_sha256: Option<String>,
     logger: Option<Mutex<BufWriter<File>>>,
     tracks: HashMap<u64, UnitTrack>,
+    recent_aoe_casts: Vec<(u32, u32, Point)>,
 }
 
 impl ProPolicyState {
@@ -1329,24 +1584,35 @@ impl ProPolicyState {
         self.model.is_some()
     }
 
+    pub fn weights_sha256(&self) -> Option<&str> {
+        self.weights_sha256.as_deref()
+    }
+
     pub fn has_worker_policy(&self) -> bool {
         self.model
             .as_ref()
-            .is_some_and(|m| m.worker_policy.is_some())
+            .is_some_and(|m| m.worker_policy_v2.is_some() || m.worker_policy.is_some())
     }
 
     pub fn configure(&mut self, config: ProPolicyConfig) -> Result<(), String> {
-        let model = if config.policy.is_active() {
+        let (model, weights_sha256) = if config.policy.is_active() {
             if let Some(path) = &config.weights_path {
                 let raw = std::fs::read_to_string(path).map_err(|e| {
                     format!("failed to read pro policy weights {}: {e}", path.display())
                 })?;
-                Some(Arc::new(ProCombatBundle::from_json_str(&raw)?))
+                let sha = sha256_hex(raw.as_bytes());
+                let bundle = Arc::new(ProCombatBundle::from_json_str(&raw)?);
+                (Some(bundle), Some(sha))
+            } else if let Some((bundle, sha)) = load_embedded_bundle()? {
+                (Some(bundle), Some(sha))
             } else {
-                load_embedded_bundle()?
+                return Err(format!(
+                    "{} combat policy requires pro_combat_v2 weights via --pro-weights, MOTHMAN_PRO_WEIGHTS, or embedded MOTHMAN_PRO_EMBED_WEIGHTS",
+                    config.policy.as_str()
+                ));
             }
         } else {
-            None
+            (None, None)
         };
         let logger = if config.policy.is_active()
             && let Some(log_path) = &config.log_path
@@ -1377,7 +1643,9 @@ impl ProPolicyState {
         };
         self.config = config;
         self.model = model;
+        self.weights_sha256 = weights_sha256;
         self.logger = logger;
+        self.recent_aoe_casts.clear();
         Ok(())
     }
 
@@ -1419,6 +1687,8 @@ impl ProPolicyState {
             .collect();
         self.tracks
             .retain(|tag, _| world.allies.contains_key(tag) && !world.dead_units.contains(tag));
+        self.recent_aoe_casts
+            .retain(|&(cast_tick, _, _)| tick.saturating_sub(cast_tick) <= AOE_DEDUP_MEMORY_LOOPS);
         for (&tag, u) in &world.allies {
             if u.health <= 0.0 || u.hallucination {
                 continue;
@@ -1464,10 +1734,26 @@ impl ProPolicyState {
         if !self.is_active() {
             return;
         }
-        let is_blink = matches!(ability, BLINK_ABILITY | 1442 | 3700);
+        let is_blink = matches!(ability, BLINK_ABILITY | 1442);
         let is_stim = matches!(ability, super::stim::ACTIVATE | 253 | 380);
         let is_spell = is_combat_spell_ability(ability);
+        if let Target::Point { x, y } = target
+            && matches!(
+                ability,
+                FUNGAL_ABILITY
+                    | PSI_STORM_ABILITY
+                    | EMP_ABILITY
+                    | CORROSIVE_BILE_ABILITY
+                    | KD8_CHARGE_ABILITY
+                    | BLINDING_CLOUD_ABILITY
+                    | FORCE_FIELD_ABILITY
+            )
+        {
+            self.recent_aoe_casts
+                .push((tick, ability, (f64::from(x), f64::from(y))));
+        }
         let worker_cls = classify_accepted_worker_cls(ability, target);
+        let worker_v2_cls = classify_accepted_worker_v2_cls(ability, target);
         for &tag in tags {
             let entry = self.tracks.entry(tag).or_default();
             let token = classify_accepted_token(ability, target, entry.prev_pos, entry.last_axis);
@@ -1498,14 +1784,20 @@ impl ProPolicyState {
             if is_spell {
                 entry.last_cast_tick = Some(tick);
             }
-            if worker_cls.is_some() {
+            if worker_cls.is_some() || worker_v2_cls.is_some() {
                 entry.last_worker_tick = Some(tick);
             }
-            entry.last_worker_cls = worker_cls;
+            if worker_cls.is_some() {
+                entry.last_worker_cls = worker_cls;
+            }
+            if worker_v2_cls.is_some() {
+                entry.last_worker_v2_cls = worker_v2_cls;
+            }
         }
     }
 
-    /// Execute the companion pro-imitation worker-defense MLP on threatened workers.
+    /// Execute the companion pro-imitation worker policy (`worker_policy_v2` when present,
+    /// falling back cleanly to legacy `worker_policy` + mass worker-rush / SCV repair support).
     pub(super) fn plan_workers(
         &self,
         world: &World,
@@ -1513,10 +1805,35 @@ impl ProPolicyState {
         map: &MapInfo,
         hazards: &[Hazard],
     ) -> Vec<super::Proposal> {
+        self.plan_workers_inner(world, data, map, hazards, false, None)
+    }
+
+    /// Surgical ProHybrid supplement for unclaimed workers: handles SCV structure repair (316)
+    /// and attacking mass worker rushes far from home without overriding MineralSupport.
+    pub(super) fn plan_worker_rush_and_repair(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        hazards: &[Hazard],
+        claimed: &BTreeSet<u64>,
+    ) -> Vec<super::Proposal> {
+        self.plan_workers_inner(world, data, map, hazards, true, Some(claimed))
+    }
+
+    fn plan_workers_inner(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        hazards: &[Hazard],
+        rush_and_repair_only: bool,
+        claimed: Option<&BTreeSet<u64>>,
+    ) -> Vec<super::Proposal> {
         let Some(bundle) = &self.model else {
             return Vec::new();
         };
-        if bundle.worker_policy.is_none() {
+        if bundle.worker_policy_v2.is_none() && bundle.worker_policy.is_none() {
             return Vec::new();
         }
         let mut visible_enemies: Vec<&Unit> = world
@@ -1531,9 +1848,6 @@ impl ProPolicyState {
                     && enemy_visible(world, e)
             })
             .collect();
-        if visible_enemies.is_empty() {
-            return Vec::new();
-        }
         visible_enemies.sort_unstable_by_key(|e| e.tag);
 
         let home_halls: Vec<(f32, f32)> = world
@@ -1542,34 +1856,68 @@ impl ProPolicyState {
             .filter(|u| town_hall(u, world))
             .map(|h| (h.x, h.y))
             .collect();
+        let enemy_halls: Vec<(f32, f32)> = visible_enemies
+            .iter()
+            .copied()
+            .filter(|u| town_hall(u, world))
+            .map(|h| (h.x, h.y))
+            .collect();
+        let fallback_enemy_base = estimate_enemy_base(world, map, home_halls.first().copied());
 
         let mut workers: Vec<&Unit> = world
             .allies
             .values()
-            .filter(|u| worker(u) && !u.lifted() && !world.dead_units.contains(&u.tag))
+            .filter(|u| {
+                worker(u)
+                    && !u.lifted()
+                    && !world.dead_units.contains(&u.tag)
+                    && claimed.is_none_or(|c| !c.contains(&u.tag))
+            })
             .collect();
         workers.sort_unstable_by_key(|w| w.tag);
         if workers.is_empty() {
             return Vec::new();
         }
 
-        let r2 = f64::from(WORKER_THREAT_RADIUS).powi(2);
+        let r10_sq = f64::from(WORKER_THREAT_RADIUS).powi(2);
+        let r14_sq = 196.0_f64;
         let r12_sq = 144.0_f64;
         let mut decisions = Vec::new();
+        let mut repair_assigned: usize = 0;
+
         for w in workers {
             let wp = xy(w);
-            let mut near_e: Vec<&Unit> = visible_enemies
-                .iter()
-                .copied()
-                .filter(|e| distance_sq(wp, xy(e)) <= r2)
-                .collect();
-            if near_e.is_empty() {
+            // Priority SCV defensive structure repair (sc2-ab-t11/t12): evaluate BEFORE the local
+            // 10t enemy radius filter so SCVs standing behind a damaged Bunker/PF/Hall start
+            // repairing immediately even when attacking Ravagers/Roaches/Tanks sit 11-15t out.
+            let repair_target = (w.kind == 45 && world.minerals >= 5)
+                .then(|| find_repair_target(world, data, w))
+                .flatten();
+            if let Some(dmg_struct) = repair_target {
+                let already_repairing = w.orders.first().is_some_and(|o| {
+                    matches!(o.ability, REPAIR_ABILITY | 3685) && o.target == dmg_struct.tag
+                });
+                let w_hp_frac = w.health / w.health_max.max(1.0);
+                if already_repairing {
+                    repair_assigned += 1;
+                    continue;
+                }
+                if w_hp_frac >= 0.35 && repair_assigned < 8 {
+                    repair_assigned += 1;
+                    decisions.push(UnitDecision {
+                        tag: w.tag,
+                        kind: w.kind,
+                        ability: REPAIR_ABILITY,
+                        target: Target::Unit(dmg_struct.tag),
+                        intent: Intent::Routine,
+                        move_dir: None,
+                    });
+                    continue;
+                }
+            }
+            if visible_enemies.is_empty() {
                 continue;
             }
-            near_e.sort_by(|a, b| super::by_distance(wp, a, b));
-            let nearest = near_e[0];
-            let nd = distance_sq(wp, xy(nearest)).sqrt() as f32;
-            let (ux, uy) = local_frame(wp, xy(nearest));
 
             let mut ally_w = 0usize;
             let mut ally_a = 0usize;
@@ -1591,7 +1939,34 @@ impl ProPolicyState {
                 }
             }
 
-            let mut home_dist_norm = 1.0_f32;
+            let is_mass_worker_group = ally_w >= 3 && ally_a == 0;
+            let is_attacking_group = ally_w >= 1 && ally_a == 0;
+            let scan_r2 = if is_attacking_group { r14_sq } else { r10_sq };
+            let mut near_e: Vec<&Unit> = visible_enemies
+                .iter()
+                .copied()
+                .filter(|e| distance_sq(wp, xy(e)) <= scan_r2)
+                .collect();
+            if near_e.is_empty() {
+                continue;
+            }
+            let nearest_enemy_hall = near_e
+                .iter()
+                .copied()
+                .filter(|e| town_hall(e, world))
+                .min_by(|a, b| super::by_distance(wp, a, b));
+            if near_e
+                .iter()
+                .any(|e| !is_unarmed_structure(e, data) && !is_passive_non_threat(e))
+            {
+                near_e.retain(|e| !is_unarmed_structure(e, data) && !is_passive_non_threat(e));
+            }
+            near_e.sort_by(|a, b| super::by_distance(wp, a, b));
+            let nearest = near_e[0];
+            let nd = distance_sq(wp, xy(nearest)).sqrt() as f32;
+            let (ux, uy) = local_frame(wp, xy(nearest));
+
+            let mut home_dist = 24.0_f32;
             let mut home_along = 0.0_f32;
             let mut home_across = 0.0_f32;
             if let Some(&(hx, hy)) = home_halls.iter().min_by(|a, b| {
@@ -1600,7 +1975,7 @@ impl ProPolicyState {
                 da.total_cmp(&db)
             }) {
                 let hd = (f64::from(hx) - wp.0).hypot(f64::from(hy) - wp.1) as f32;
-                home_dist_norm = (hd / 16.0).min(1.0);
+                home_dist = hd;
                 if hd > 1e-5 {
                     let (hl, hc) = project_local((f64::from(hx), f64::from(hy)), wp, ux, uy);
                     home_along = hl / hd;
@@ -1608,11 +1983,202 @@ impl ProPolicyState {
                 }
             }
 
+            let enemy_w_cnt = near_e.iter().filter(|e| worker(e)).count();
+            let attacking_worker_rush = is_attacking_group
+                && home_dist >= 14.0
+                && (enemy_w_cnt >= 1 || nearest_enemy_hall.is_some());
+            let mass_wvw = is_mass_worker_group && enemy_w_cnt >= 3;
+
+            if rush_and_repair_only && repair_target.is_none() && !attacking_worker_rush {
+                continue;
+            }
+
             let race_idx = match w.kind {
                 45 => 0,
                 84 => 1,
                 _ => 2,
             };
+            let enemy_idx = bundle.unit_idx(nearest.kind);
+            let track = self.tracks.get(&w.tag);
+            let worker_cadence = Cadence::for_temperature(self.config.temperature);
+            let worker_cd_blocks = !w.orders.is_empty()
+                && track
+                    .and_then(|t| t.last_worker_tick)
+                    .is_some_and(|lt| world.tick.saturating_sub(lt) < WORKER_ORDER_COOLDOWN_LOOPS);
+
+            // Attacking worker rush arriving on the far side of an enemy TownHall before seeing
+            // defending miners: sweep directly into the Hall's mineral line instead of fleeing.
+            if attacking_worker_rush
+                && enemy_w_cnt == 0
+                && let Some(hall) = nearest_enemy_hall
+            {
+                if !worker_cd_blocks {
+                    let sweep_pt =
+                        mineral_line_centroid_for_hall(world, hall).unwrap_or_else(|| {
+                            let hp = xy(hall);
+                            step(hp, direction(wp, hp), 4.0)
+                        });
+                    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                    let tx = sweep_pt
+                        .0
+                        .clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0)
+                        as f32;
+                    let ty = sweep_pt
+                        .1
+                        .clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0)
+                        as f32;
+                    let target = Target::Point { x: tx, y: ty };
+                    if !has_equivalent_active_order(w, ATTACK, target) {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: ATTACK,
+                            target,
+                            intent: Intent::Routine,
+                            move_dir: unit_direction_vec(wp, (f64::from(tx), f64::from(ty))),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let v2_feats = build_worker_v2_features(
+                bundle,
+                world,
+                data,
+                w,
+                race_idx,
+                nearest,
+                nd,
+                (ux, uy),
+                &near_e,
+                ally_w,
+                ally_a,
+                home_dist,
+                home_along,
+                home_across,
+                &enemy_halls,
+                fallback_enemy_base,
+                track,
+            );
+
+            // Use worker_policy_v2 when loaded; otherwise run mass-WvW tactical brawl fallback
+            // for attacking/defending 4+ worker rushes and legacy worker_policy for normal defense.
+            if let Some(logits_v2) = bundle.worker_v2_forward(enemy_idx, &v2_feats) {
+                let mut decode_logits = logits_v2;
+                let w_hp_frac = (w.health + w.shield) / (w.health_max + w.shield_max).max(1.0);
+                // Healthy workers committed to an attacking worker rush far from home must engage
+                // rather than fleeing out of sight range on contact; wounded workers keep escape.
+                if attacking_worker_rush && enemy_w_cnt >= 1 && w_hp_frac > 0.45 {
+                    decode_logits[0] = -1e9; // ContinueMine
+                    decode_logits[1] = -1e9; // MineralWalkEscape
+                    decode_logits[5] = -1e9; // FleeAway
+                }
+                let cls = deterministic_sample(
+                    &decode_logits,
+                    self.config.temperature,
+                    self.config.seed,
+                    world.tick / worker_cadence.epoch_loops,
+                    w.tag,
+                );
+                let before_len = decisions.len();
+                if !worker_cd_blocks
+                    && let Some(dec) = execute_worker_v2_action(
+                        world,
+                        data,
+                        map,
+                        w,
+                        nearest,
+                        &near_e,
+                        hazards,
+                        cls,
+                        repair_target,
+                    )
+                {
+                    decisions.push(dec);
+                }
+                if self.logger.is_some() {
+                    let rec = WorkerV2LogRecord {
+                        kind: "worker_v2",
+                        tick: world.tick,
+                        unit_tag: w.tag,
+                        unit_kind: w.kind,
+                        race: ["T", "P", "Z"][race_idx.min(2)],
+                        enemy_idx,
+                        worker_v2_feats: &v2_feats,
+                        chosen_action: cls as u8,
+                        worker_v2_logits: logits_v2,
+                        emitted: decisions.len() > before_len,
+                        hp: finite_or_zero(w.health),
+                        shield: finite_or_zero(w.shield),
+                        x: finite_or_zero(w.x),
+                        y: finite_or_zero(w.y),
+                        nearest_enemy_dist: finite_or_zero(nd),
+                    };
+                    self.log_json_line(&rec);
+                }
+                continue;
+            }
+
+            if mass_wvw {
+                let max_v = (w.health_max + w.shield_max).max(1.0);
+                let hp_frac = (w.health + w.shield) / max_v;
+                let cls = if hp_frac <= 0.35 && w.cooldown > 0.5 {
+                    if super::mineral_escape::escape_patch(world, data, w, nearest).is_some() {
+                        1 // MineralWalkEscape
+                    } else {
+                        5 // FleeAway
+                    }
+                } else if nd <= 3.0 {
+                    3 // FocusLowHpWorker
+                } else {
+                    4 // AttackMoveCluster
+                };
+                let before_len = decisions.len();
+                if !worker_cd_blocks
+                    && let Some(dec) = execute_worker_v2_action(
+                        world,
+                        data,
+                        map,
+                        w,
+                        nearest,
+                        &near_e,
+                        hazards,
+                        cls,
+                        repair_target,
+                    )
+                {
+                    decisions.push(dec);
+                }
+                if self.logger.is_some() {
+                    let mut pseudo = [0.0_f32; NUM_WORKER_V2_ACTIONS];
+                    pseudo[cls] = 1.0;
+                    let rec = WorkerV2LogRecord {
+                        kind: "worker_v2",
+                        tick: world.tick,
+                        unit_tag: w.tag,
+                        unit_kind: w.kind,
+                        race: ["T", "P", "Z"][race_idx.min(2)],
+                        enemy_idx,
+                        worker_v2_feats: &v2_feats,
+                        chosen_action: cls as u8,
+                        worker_v2_logits: pseudo,
+                        emitted: decisions.len() > before_len,
+                        hp: finite_or_zero(w.health),
+                        shield: finite_or_zero(w.shield),
+                        x: finite_or_zero(w.x),
+                        y: finite_or_zero(w.y),
+                        nearest_enemy_dist: finite_or_zero(nd),
+                    };
+                    self.log_json_line(&rec);
+                }
+                continue;
+            }
+
+            if rush_and_repair_only {
+                continue;
+            }
+
             let es = bundle.unit_prop(nearest.kind);
             let mut vec = [0.0_f32; WORKER_FEAT_DIM];
             vec[race_idx] = 1.0;
@@ -1632,10 +2198,10 @@ impl ProPolicyState {
             };
             vec[9] = if es[6] > 0.5 { 1.0 } else { 0.0 };
             vec[10] = es[3].min(1.0);
-            vec[11] = home_dist_norm;
+            vec[11] = (home_dist / 16.0).min(1.0);
             vec[12] = home_along;
             vec[13] = home_across;
-            if let Some(prev_cls) = self.tracks.get(&w.tag).and_then(|t| t.last_worker_cls) {
+            if let Some(prev_cls) = track.and_then(|t| t.last_worker_cls) {
                 match prev_cls {
                     0 => vec[14] = 1.0,
                     1 => vec[15] = 1.0,
@@ -1645,11 +2211,9 @@ impl ProPolicyState {
                 }
             }
 
-            let enemy_idx = bundle.unit_idx(nearest.kind);
             let Some(logits) = bundle.worker_forward(enemy_idx, &vec) else {
                 continue;
             };
-            let worker_cadence = Cadence::for_temperature(self.config.temperature);
             let cls = deterministic_sample(
                 &logits,
                 self.config.temperature,
@@ -1657,12 +2221,6 @@ impl ProPolicyState {
                 world.tick / worker_cadence.epoch_loops,
                 w.tag,
             );
-            let worker_cd_blocks = !w.orders.is_empty()
-                && self
-                    .tracks
-                    .get(&w.tag)
-                    .and_then(|t| t.last_worker_tick)
-                    .is_some_and(|lt| world.tick.saturating_sub(lt) < WORKER_ORDER_COOLDOWN_LOOPS);
             let before_len = decisions.len();
             if !worker_cd_blocks {
                 match cls {
@@ -1768,7 +2326,7 @@ impl ProPolicyState {
         batch_proposals(world, map, decisions)
     }
 
-    /// Execute the pro-imitation (or hybrid) policy for one active combat front.
+    /// Execute the unified pro combat execution layer (`ProImitation` == `ProHybrid` combat).
     /// Zero legacy micro gates (`focus()`, `spacing::kite`, `READY_COOLDOWN=5.5`) apply here.
     pub(super) fn plan_front(
         &self,
@@ -1777,7 +2335,7 @@ impl ProPolicyState {
         map: &MapInfo,
         tags: &[u64],
         hazards: &[Hazard],
-        hybrid: bool,
+        _hybrid: bool,
     ) -> Vec<super::Proposal> {
         let world = frame.world;
         if tags.is_empty() {
@@ -1827,14 +2385,23 @@ impl ProPolicyState {
             .or_else(|| map.start_locations.first().copied());
         let enemy_base_pos = estimate_enemy_base(world, map, home_pos);
         let front_id = sorted_tags[0];
+        let mut front_ctx = build_front_context(world, data, &sorted_tags, &visible_enemies);
+        for &(cast_tick, _, pt) in &self.recent_aoe_casts {
+            if world.tick.saturating_sub(cast_tick) <= AOE_DEDUP_MEMORY_LOOPS {
+                front_ctx.reserved_aoe_points.push(pt);
+            }
+        }
+        for h in hazards {
+            front_ctx.reserved_aoe_points.push(h.point);
+        }
 
         let mut decisions = Vec::new();
         let mut seen = BTreeSet::new();
 
-        // Squad-wide Stim (ProHybrid): when any Bio unit on this front qualifies for Stim,
+        // Unified squad-wide Stim: when any Bio unit on this front qualifies for Stim,
         // stim all eligible unbuffed Marines/Marauders within STIM_SQUAD_RADIUS together in
         // one batched command, gated by a per-front Stim cooldown.
-        if hybrid && world.upgrades.contains(&15) {
+        if world.upgrades.contains(&15) {
             let front_stim_ready = sorted_tags.iter().all(|t| {
                 self.tracks
                     .get(t)
@@ -1961,16 +2528,66 @@ impl ProPolicyState {
             if local_enemies.is_empty() {
                 continue;
             }
-            if hybrid && local_enemies.iter().any(|e| !is_unarmed_structure(e, data)) {
-                local_enemies.retain(|e| !is_unarmed_structure(e, data));
+            if local_enemies
+                .iter()
+                .any(|e| !is_unarmed_structure(e, data) && !is_passive_non_threat(e))
+            {
+                local_enemies
+                    .retain(|e| !is_unarmed_structure(e, data) && !is_passive_non_threat(e));
             }
             local_enemies.sort_by(|a, b| super::by_distance(xy(unit), a, b));
             let nearest_enemy = local_enemies[0];
             let (ux, uy) = local_frame(xy(unit), xy(nearest_enemy));
 
-            // Hybrid-only safety overlay: imminent Baneling splash defense.
-            if hybrid
+            // Runby mineral-line sweep: if armed mobile raiders only see a grounded enemy
+            // TownHall whose adjacent mineral line is still fogged, push past the Hall toward
+            // the minerals to uncover hidden workers instead of shooting a 1500-HP Hall.
+            if !is_immobile_deployed(unit, kind)
                 && !is_zero_weapon_caster(unit, kind)
+                && local_enemies.iter().all(|e| is_unarmed_structure(e, data))
+                && let Some(hall) = local_enemies
+                    .iter()
+                    .copied()
+                    .find(|e| town_hall(e, world) && !e.flying && !e.lifted())
+                && let Some((mx, my)) = mineral_line_centroid_for_hall(world, hall)
+                && world.visibility(mx as f32, my as f32) != Some(2)
+            {
+                let sweep_cadence = Cadence::for_temperature(self.config.temperature);
+                let track = self.tracks.get(&tag);
+                let sweep_bypass = unit.orders.is_empty()
+                    || has_distant_route_order(unit, nearest_enemy)
+                    || unit.orders.first().is_some_and(|o| o.target == hall.tag);
+                if !routine_cooldown_blocks(world, unit, track, ATTACK, sweep_bypass, sweep_cadence)
+                {
+                    let dir = direction(xy(unit), (mx, my));
+                    let dest = if unit.flying || map.pathable(mx as f32, my as f32) {
+                        Some((mx, my))
+                    } else {
+                        resolve_move_destination(world, data, map, unit, dir, 4.5, hazards)
+                    };
+                    if let Some((tx, ty)) = dest {
+                        let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                        let target = Target::Point {
+                            x: tx.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0) as f32,
+                            y: ty.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0) as f32,
+                        };
+                        if !has_equivalent_active_order(unit, ATTACK, target) {
+                            decisions.push(UnitDecision {
+                                tag,
+                                kind: unit.kind,
+                                ability: ATTACK,
+                                target,
+                                intent: Intent::Routine,
+                                move_dir: unit_direction_vec(xy(unit), (tx, ty)),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Unified safety overlay: imminent Baneling splash defense.
+            if !is_zero_weapon_caster(unit, kind)
                 && !unit.flying
                 && let Some(bane) = local_enemies.iter().copied().find(|e| {
                     e.kind == 9
@@ -2060,7 +2677,10 @@ impl ProPolicyState {
                 for slot in &mut action_logits[4..=9] {
                     *slot = -1e9; // Move* / HoldPosition (NotSupported on immobile deployed)
                 }
+                // Deployed LiberatorAG (734) auto-fires inside its Defender circle; manual
+                // DirectTarget orders outside the circle fail with SC2 ActionResult=209.
                 let has_target_in_reach = !zero_weapon
+                    && unit.kind != 734
                     && local_enemies
                         .iter()
                         .take(K_ENEMIES)
@@ -2074,19 +2694,113 @@ impl ProPolicyState {
             let cadence = Cadence::for_temperature(self.config.temperature);
             let sample_key = correlated_sample_key(front_id, unit, kind, has_legal_cast);
             let sample_epoch = world.tick / cadence.epoch_loops;
-            let raw_chosen = deterministic_sample(
-                &action_logits,
-                self.config.temperature,
-                self.config.seed,
-                sample_epoch,
-                sample_key,
-            );
             let nearest_dist = distance_sq(xy(unit), xy(nearest_enemy)).sqrt() as f32;
             let max_vitals = (unit.health_max + unit.shield_max).max(1.0);
             let hp_frac = ((unit.health + unit.shield) / max_vitals).clamp(0.0, 1.0);
             let current_target_dead = current_direct_target_dead(world, unit);
+            let recent_dmg = track.map_or(0.0, |t| t.recent_damage);
 
-            // Surgical ProHybrid-only live-state overlays grounded in dev27 forensics:
+            // Decoupled 2-stage decoding:
+            // Stage 1: Trigger legal spells via P(Cast_k | Act-13) >= spell_threshold(api_id)
+            //          so NoOp/Move argmax under T=0.0 never starves Stim/Blink/Shade/KD8/Fungal/Transfuse.
+            // Stage 2: On active decision ticks (idle, distant route, target died, emergency,
+            //          weapon-ready return from Move, or phase tick when model prefers acting
+            //          over NoOp or current order is stale), decode across non-spell actions (1..=10)
+            //          while holding active Attack orders during weapon-ready shot completion.
+            let triggered_spell = try_trigger_calibrated_spell(
+                bundle,
+                world,
+                data,
+                unit,
+                &action_logits,
+                best_self,
+                best_point,
+                best_unit,
+                &local_enemies,
+                &local_allies,
+                track,
+                in_hazard,
+                nearest_dist,
+                hp_frac,
+                recent_dmg,
+                &output,
+                (ux, uy),
+            );
+            let max_reach = kind.ground_range.max(kind.air_range);
+            let ticks_since_routine = track
+                .and_then(|t| t.last_routine_tick)
+                .map_or(u32::MAX, |lt| world.tick.saturating_sub(lt));
+            let currently_attacking = unit
+                .orders
+                .first()
+                .is_some_and(|o| matches!(o.ability, ATTACK | 3674));
+            let currently_moving = unit
+                .orders
+                .first()
+                .is_some_and(|o| matches!(o.ability, MOVE | 3794));
+            let ready_to_shoot_soon =
+                !zero_weapon && unit.cooldown <= 0.5 && nearest_dist <= max_reach + 2.5;
+            let raw_chosen = if let Some(spell_slot) = triggered_spell {
+                spell_slot
+            } else {
+                let is_emergency = in_hazard || (hp_frac <= 0.40 && recent_dmg >= 10.0);
+                let needs_order =
+                    (unit.orders.is_empty() || distant_route || current_target_dead) && !immobile;
+                let phase_refresh = !immobile && is_routine_phase_tick(world.tick, cadence);
+                let immobile_ready = immobile
+                    && !zero_weapon
+                    && unit.cooldown <= SIEGED_RETARGET_MAX_COOLDOWN
+                    && (unit.orders.is_empty() || is_routine_phase_tick(world.tick, cadence));
+                let weapon_ready_return = !immobile
+                    && currently_moving
+                    && ready_to_shoot_soon
+                    && hp_frac >= 0.40
+                    && ticks_since_routine >= 12;
+                let nonspell_probs = softmax_nonspell_11(&action_logits);
+                let p_act = 1.0 - nonspell_probs[0];
+                let routine_should_act = phase_refresh
+                    && ((p_act >= ROUTINE_ACT_THRESHOLD
+                        && ticks_since_routine >= ROUTINE_ACTIVE_INTERVAL)
+                        || ticks_since_routine >= STALE_ORDER_REFRESH_LOOPS);
+                if needs_order
+                    || is_emergency
+                    || weapon_ready_return
+                    || routine_should_act
+                    || immobile_ready
+                {
+                    let mut active_logits = action_logits;
+                    active_logits[0] = -1e9;
+                    for slot in &mut active_logits[11..NUM_ACTIONS] {
+                        *slot = -1e9;
+                    }
+                    if active_logits[1..11].iter().any(|&v| v > -1e8) {
+                        let picked = deterministic_sample(
+                            &active_logits,
+                            self.config.temperature,
+                            self.config.seed,
+                            sample_epoch,
+                            sample_key,
+                        );
+                        if !needs_order
+                            && !is_emergency
+                            && currently_attacking
+                            && ready_to_shoot_soon
+                            && hp_frac >= 0.45
+                            && matches!(picked, 4..=8)
+                        {
+                            0
+                        } else {
+                            picked
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            };
+
+            // Unified live-state tactical execution layer (shared identically by ProImitation & ProHybrid):
             // (1) exposed critical Stalker defensive Blink rescue (short 3.5t back-row stride,
             //     never blinking into friendly miners, 160-loop CD),
             // (2) home/mineral-line defense commitment + post-Blink re-engagement,
@@ -2096,7 +2810,7 @@ impl ProPolicyState {
             let mut chosen = raw_chosen;
             let mut maybe_decision: Option<UnitDecision> = None;
             let mut hybrid_ability_idx: i8 = -1;
-            if hybrid && !immobile {
+            if !immobile {
                 let home_workers_nearby = local_allies
                     .iter()
                     .filter(|a| worker(a) && distance_sq(xy(unit), xy(a)) <= 144.0)
@@ -2249,15 +2963,29 @@ impl ProPolicyState {
                         && kind.ground_range <= 1.5
                         && hp_frac >= 0.50
                         && nearest_dist <= 8.0
-                        && matches!(chosen, 5 | 7 | 8)
+                        && matches!(chosen, 5..=8)
                     {
                         chosen = 1;
                     }
-                    // (5) Wounded focus-finish: when firing a ready shot with a <=60% HP enemy in
+                    // (4c) Prevent endless off-screen flyer retreat/chase stalemates:
+                    // an armed flyer already >= 10.5t from combat re-engages if healthy;
+                    // a flyer with no shootable enemy parks instead of dragging armies off-map.
+                    if unit.flying && matches!(chosen, 5 | 6) && nearest_dist >= 10.5 {
+                        let can_shoot_any = local_enemies
+                            .iter()
+                            .any(|e| targetable(e) && weapon_range(kind, e) > 0.0);
+                        if can_shoot_any && hp_frac >= 0.35 {
+                            chosen = 1;
+                        } else if !can_shoot_any {
+                            chosen = 0;
+                        }
+                    }
+                    // (5) Wounded focus-finish: when firing a ready shot with a <=45% HP enemy in
                     // reach (or a raider threatening nearby workers), focus-fire the lowest-HP
                     // reachable target while respecting routine cadence.
                     if unit.cooldown <= 0.5
                         && matches!(chosen, 1 | 2)
+                        && (worker_raider.is_some() || ticks_since_routine >= 20)
                         && let Some(focus_target) = worker_raider
                             .filter(|e| in_reach(unit, kind, e))
                             .or_else(|| {
@@ -2267,7 +2995,7 @@ impl ProPolicyState {
                                     .filter(|e| {
                                         targetable(e) && in_reach(unit, kind, e) && {
                                             let emax = (e.health_max + e.shield_max).max(1.0);
-                                            (e.health + e.shield) / emax <= 0.60
+                                            (e.health + e.shield) / emax <= 0.45
                                         }
                                     })
                                     .min_by(|a, b| {
@@ -2313,7 +3041,9 @@ impl ProPolicyState {
                     (ux, uy),
                     &local_enemies,
                     &local_allies,
+                    &mut front_ctx,
                     home_pos,
+                    enemy_base_pos,
                     hazards,
                     best_self,
                     best_point,
@@ -2325,7 +3055,6 @@ impl ProPolicyState {
                 );
             }
             if maybe_decision.is_none()
-                && hybrid
                 && !zero_weapon
                 && unit.cooldown <= 0.5
                 && !routine_cooldown_blocks(
@@ -2468,23 +3197,103 @@ impl ProPolicyState {
 }
 
 #[cfg(feature = "pro-sparring")]
-fn load_embedded_bundle() -> Result<Option<Arc<ProCombatBundle>>, String> {
+fn load_embedded_bundle() -> Result<Option<(Arc<ProCombatBundle>, String)>, String> {
     const EMBEDDED_JSON: &str =
         include_str!(concat!(env!("OUT_DIR"), "/embedded_pro_combat_v2.json"));
     if EMBEDDED_JSON.trim().is_empty() {
         return Ok(None);
     }
-    static EMBEDDED: std::sync::OnceLock<Result<Arc<ProCombatBundle>, String>> =
+    static EMBEDDED: std::sync::OnceLock<Result<(Arc<ProCombatBundle>, String), String>> =
         std::sync::OnceLock::new();
-    match EMBEDDED.get_or_init(|| ProCombatBundle::from_json_str(EMBEDDED_JSON).map(Arc::new)) {
-        Ok(bundle) => Ok(Some(Arc::clone(bundle))),
+    match EMBEDDED.get_or_init(|| {
+        let sha = sha256_hex(EMBEDDED_JSON.as_bytes());
+        ProCombatBundle::from_json_str(EMBEDDED_JSON).map(|b| (Arc::new(b), sha))
+    }) {
+        Ok((bundle, sha)) => Ok(Some((Arc::clone(bundle), sha.clone()))),
         Err(err) => Err(err.clone()),
     }
 }
 
 #[cfg(not(feature = "pro-sparring"))]
-fn load_embedded_bundle() -> Result<Option<Arc<ProCombatBundle>>, String> {
+fn load_embedded_bundle() -> Result<Option<(Arc<ProCombatBundle>, String)>, String> {
     Ok(None)
+}
+
+/// Pure-Rust FIPS-180-4 SHA-256 hex digest (zero external crates, `#![forbid(unsafe_code)]`).
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
 }
 
 fn fallback_point_engage(
@@ -2569,6 +3378,344 @@ fn classify_accepted_worker_cls(ability: u32, target: Target) -> Option<usize> {
             Target::None => Some(3),
         },
         MOVE | 3794 => Some(4), // FleeAway
+        _ => None,
+    }
+}
+
+fn classify_accepted_worker_v2_cls(ability: u32, target: Target) -> Option<usize> {
+    match ability {
+        1 | 295 | 298 | 1183 | 3666 => Some(1), // MineralWalkEscape / Gather
+        ATTACK | 3674 => match target {
+            Target::Unit(_) => Some(3),      // FocusLowHpWorker
+            Target::Point { .. } => Some(4), // AttackMoveCluster
+            Target::None => Some(4),
+        },
+        MOVE | 3794 => Some(5),    // FleeAway
+        REPAIR_ABILITY => Some(6), // RepairOrSupport
+        _ => None,
+    }
+}
+
+fn is_repairable_terran_unit(u: &Unit, data: &UnitData) -> bool {
+    if u.health <= 0.0
+        || u.health + 5.0 >= u.health_max
+        || u.progress < 1.0
+        || u.hallucination
+        || u.flying
+    {
+        return false;
+    }
+    matches!(u.kind, 18 | 19 | 21 | 23 | 24 | 47 | 130 | 132)
+        || data
+            .units
+            .get(&u.kind)
+            .is_some_and(|k| k.race == 1 && k.structure)
+}
+
+fn find_repair_target<'a>(world: &'a World, data: &UnitData, scv: &Unit) -> Option<&'a Unit> {
+    let sp = xy(scv);
+    world
+        .allies
+        .values()
+        .filter(|u| {
+            u.tag != scv.tag
+                && !world.dead_units.contains(&u.tag)
+                && is_repairable_terran_unit(u, data)
+                && distance_sq(sp, xy(u)) <= 100.0
+        })
+        .min_by(|a, b| {
+            let a_prio = u8::from(!matches!(a.kind, 130 | 24 | 18 | 132));
+            let b_prio = u8::from(!matches!(b.kind, 130 | 24 | 18 | 132));
+            let a_frac = a.health / a.health_max.max(1.0);
+            let b_frac = b.health / b.health_max.max(1.0);
+            a_prio
+                .cmp(&b_prio)
+                .then_with(|| a_frac.total_cmp(&b_frac))
+                .then(a.tag.cmp(&b.tag))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worker_v2_features(
+    bundle: &ProCombatBundle,
+    world: &World,
+    data: &UnitData,
+    w: &Unit,
+    race_idx: usize,
+    nearest: &Unit,
+    nd: f32,
+    (ux, uy): (f64, f64),
+    near_e: &[&Unit],
+    ally_w: usize,
+    ally_a: usize,
+    home_dist: f32,
+    home_along: f32,
+    home_across: f32,
+    enemy_halls: &[(f32, f32)],
+    fallback_enemy_base: Option<(f32, f32)>,
+    track: Option<&UnitTrack>,
+) -> [f32; WORKER_V2_FEAT_DIM] {
+    let wp = xy(w);
+    let mut enemy_w = 0usize;
+    let mut enemy_a = 0usize;
+    let mut surround_cnt = 0usize;
+    let mut min_reach_hp = 1.0_f32;
+    for e in near_e {
+        let d2 = distance_sq(wp, xy(e));
+        if d2 <= 100.0 {
+            if worker(e) {
+                enemy_w += 1;
+            } else {
+                enemy_a += 1;
+            }
+        }
+        if d2 <= 6.25 {
+            surround_cnt += 1;
+            let emax = (e.health_max + e.shield_max).max(1.0);
+            let efrac = ((e.health + e.shield) / emax).clamp(0.0, 1.0);
+            if efrac < min_reach_hp {
+                min_reach_hp = efrac;
+            }
+        }
+    }
+
+    let mut enemy_hall_dist = 24.0_f32;
+    let mut enemy_hall_along = 0.0_f32;
+    let mut enemy_hall_across = 0.0_f32;
+    let chosen_ehall = enemy_halls
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let da = (f64::from(a.0) - wp.0).powi(2) + (f64::from(a.1) - wp.1).powi(2);
+            let db = (f64::from(b.0) - wp.0).powi(2) + (f64::from(b.1) - wp.1).powi(2);
+            da.total_cmp(&db)
+        })
+        .or(fallback_enemy_base);
+    if let Some((ehx, ehy)) = chosen_ehall {
+        let ed = (f64::from(ehx) - wp.0).hypot(f64::from(ehy) - wp.1) as f32;
+        enemy_hall_dist = ed;
+        if ed > 1e-5 {
+            let (el, ec) = project_local((f64::from(ehx), f64::from(ehy)), wp, ux, uy);
+            enemy_hall_along = el / ed;
+            enemy_hall_across = ec / ed;
+        }
+    }
+
+    let nearest_mineral_dist = world
+        .neutral
+        .values()
+        .filter(|p| p.mineral_contents > 0)
+        .map(|p| distance_sq(wp, xy(p)))
+        .filter(|&d2| d2 <= 256.0)
+        .fold(f64::INFINITY, f64::min);
+    let mineral_dist_norm = if nearest_mineral_dist.is_finite() {
+        (nearest_mineral_dist.sqrt() as f32 / 12.0).min(1.0)
+    } else {
+        1.0
+    };
+
+    let max_dmg_frac = world
+        .allies
+        .values()
+        .filter(|s| {
+            s.tag != w.tag
+                && !world.dead_units.contains(&s.tag)
+                && is_repairable_terran_unit(s, data)
+                && distance_sq(wp, xy(s)) <= 100.0
+        })
+        .map(|s| (1.0 - s.health / s.health_max.max(1.0)).clamp(0.0, 1.0))
+        .fold(0.0_f32, f32::max);
+
+    let es = bundle.unit_prop(nearest.kind);
+    let mut v = [0.0_f32; WORKER_V2_FEAT_DIM];
+    v[race_idx.min(2)] = 1.0;
+    v[3] = (nd / ENGAGEMENT_RADIUS).min(1.0);
+    v[4] = (enemy_w as f32).ln_1p() / 4.0;
+    v[5] = (enemy_a as f32).ln_1p() / 4.0;
+    v[6] = (ally_w as f32).ln_1p() / 4.0;
+    v[7] = (ally_a as f32).ln_1p() / 4.0;
+    v[8] = if es[5] > 0.5 || worker(nearest) {
+        1.0
+    } else {
+        0.0
+    };
+    v[9] = if es[4] > 0.5 || nearest.flying {
+        1.0
+    } else {
+        0.0
+    };
+    v[10] = if es[6] > 0.5 { 1.0 } else { 0.0 };
+    v[11] = es[3].min(1.0);
+    v[12] = (home_dist / 24.0).min(1.0);
+    v[13] = home_along;
+    v[14] = home_across;
+    v[15] = (enemy_hall_dist / 24.0).min(1.0);
+    v[16] = enemy_hall_along;
+    v[17] = enemy_hall_across;
+    v[18] = mineral_dist_norm;
+    let aw = (ally_w + 1) as f32;
+    let ew = enemy_w as f32;
+    v[19] = (aw - ew) / (aw + ew + 1e-5);
+    if let Some(prev) = track.and_then(|t| t.last_worker_v2_cls) {
+        match prev {
+            0 => v[20] = 1.0,
+            1 | 2 => v[21] = 1.0,
+            3 | 4 | 6 => v[22] = 1.0,
+            _ => {}
+        }
+    }
+    // Live-only slots [23..30]
+    v[23] = 1.0;
+    v[24] = (w.health / w.health_max.max(1.0)).clamp(0.0, 1.0);
+    v[25] = if w.shield_max > 0.0 {
+        (w.shield / w.shield_max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    v[26] = if w.cooldown <= 0.5 { 1.0 } else { 0.0 };
+    v[27] = (surround_cnt.min(6) as f32) / 6.0;
+    v[28] = min_reach_hp;
+    v[29] = max_dmg_frac;
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_worker_v2_action(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    w: &Unit,
+    nearest: &Unit,
+    near_e: &[&Unit],
+    hazards: &[Hazard],
+    cls: usize,
+    repair_target: Option<&Unit>,
+) -> Option<UnitDecision> {
+    let wp = xy(w);
+    match cls {
+        0 => None, // ContinueMine
+        1 => {
+            // MineralWalkEscape
+            let patch = super::mineral_escape::escape_patch(world, data, w, nearest)?;
+            if w.orders.first().is_some_and(|o| o.target == patch) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: GATHER_ABILITY,
+                target: Target::Unit(patch),
+                intent: Intent::Escape,
+                move_dir: None,
+            })
+        }
+        2 => {
+            // MineralStackDrill: mineral-walk onto combat-side patch closest to enemy cluster
+            let ep = xy(nearest);
+            let patch = world
+                .neutral
+                .values()
+                .filter(|p| p.mineral_contents > 0 && distance_sq(wp, xy(p)) <= 144.0)
+                .min_by(|a, b| {
+                    distance_sq(ep, xy(a))
+                        .total_cmp(&distance_sq(ep, xy(b)))
+                        .then(a.tag.cmp(&b.tag))
+                })?;
+            if w.orders.first().is_some_and(|o| o.target == patch.tag) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: GATHER_ABILITY,
+                target: Target::Unit(patch.tag),
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
+        3 => {
+            // FocusLowHpWorker: lowest-HP reachable ground enemy within 3.5t (fallback nearest)
+            let tgt = near_e
+                .iter()
+                .copied()
+                .filter(|e| !e.flying && targetable(e) && distance_sq(wp, xy(e)) <= 12.25)
+                .min_by(|a, b| {
+                    (a.health + a.shield)
+                        .total_cmp(&(b.health + b.shield))
+                        .then(a.tag.cmp(&b.tag))
+                })
+                .or_else(|| (!nearest.flying && targetable(nearest)).then_some(nearest))?;
+            if already_attacking(world, &[w.tag], tgt.tag) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: ATTACK,
+                target: Target::Unit(tgt.tag),
+                intent: Intent::ReadyShot,
+                move_dir: None,
+            })
+        }
+        4 => {
+            // AttackMoveCluster
+            if nearest.flying {
+                return None;
+            }
+            let target = Target::Point {
+                x: nearest.x,
+                y: nearest.y,
+            };
+            if has_equivalent_active_order(w, ATTACK, target) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: ATTACK,
+                target,
+                intent: Intent::Routine,
+                move_dir: unit_direction_vec(wp, xy(nearest)),
+            })
+        }
+        5 => {
+            // FleeAway
+            let away = direction(xy(nearest), wp);
+            let (x, y) = resolve_move_destination(world, data, map, w, away, 3.5, hazards)?;
+            let target = Target::Point {
+                x: x as f32,
+                y: y as f32,
+            };
+            if has_equivalent_active_order(w, MOVE, target) {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: MOVE,
+                target,
+                intent: Intent::Escape,
+                move_dir: Some((away.cos(), away.sin())),
+            })
+        }
+        6 => {
+            // RepairOrSupport
+            let tgt = repair_target?;
+            if w.orders
+                .first()
+                .is_some_and(|o| o.ability == REPAIR_ABILITY && o.target == tgt.tag)
+            {
+                return None;
+            }
+            Some(UnitDecision {
+                tag: w.tag,
+                kind: w.kind,
+                ability: REPAIR_ABILITY,
+                target: Target::Unit(tgt.tag),
+                intent: Intent::Routine,
+                move_dir: None,
+            })
+        }
         _ => None,
     }
 }
@@ -3070,8 +4217,9 @@ fn ability_is_legal(world: &World, unit: &Unit, meta: &AbilityMeta) -> bool {
         let api = meta.base75689_api_id;
         let ok = ready.iter().any(|&id| {
             id == api
-                || (api == 3687 && matches!(id, 1442 | 3700))
+                || (api == 3687 && id == 1442)
                 || (api == 3675 && matches!(id, 253 | 380))
+                || (api == TRANSFUSE_ABILITY && id == 288)
                 || (api == 3676 && matches!(id, 382 | 392))
                 || (api == 3661
                     && matches!(
@@ -3092,7 +4240,7 @@ fn select_legal_ability<'a>(
     bundle: &'a ProCombatBundle,
     world: &World,
     unit: &Unit,
-    ability_logits: &[f32; NUM_ABILITIES],
+    ability_logits: &[f32],
     target_kind: &str,
 ) -> Option<&'a AbilityMeta> {
     bundle
@@ -3110,7 +4258,7 @@ fn select_legal_unit_ability<'a>(
     bundle: &'a ProCombatBundle,
     world: &World,
     unit: &Unit,
-    ability_logits: &[f32; NUM_ABILITIES],
+    ability_logits: &[f32],
 ) -> Option<&'a AbilityMeta> {
     bundle
         .abilities
@@ -3387,6 +4535,7 @@ fn is_targeted_combat_spell(ability: u32) -> bool {
             | 1664
             | 2063
             | 2067
+            | 2146
             | 2338
             | 2346
             | 2350
@@ -3397,7 +4546,6 @@ fn is_targeted_combat_spell(ability: u32) -> bool {
             | 2700
             | 2714
             | 3687
-            | 3700
             | 3747
             | 3753
     )
@@ -3542,6 +4690,670 @@ fn steer_adept_shade(
     })
 }
 
+struct FrontContext<'a> {
+    ranged_center: Option<Point>,
+    frontline_center: Option<Point>,
+    front_axis: (f64, f64),
+    enemy_aa_threats: Vec<(&'a Unit, f64)>,
+    reserved_aoe_points: Vec<Point>,
+}
+
+fn build_front_context<'a>(
+    world: &World,
+    data: &UnitData,
+    sorted_tags: &[u64],
+    visible_enemies: &[&'a Unit],
+) -> FrontContext<'a> {
+    let (mut rx, mut ry, mut rn) = (0.0_f64, 0.0_f64, 0usize);
+    let (mut fx, mut fy, mut fn_cnt) = (0.0_f64, 0.0_f64, 0usize);
+    let (mut ax, mut ay, mut an) = (0.0_f64, 0.0_f64, 0usize);
+    for &tag in sorted_tags {
+        let Some(u) = world.allies.get(&tag) else {
+            continue;
+        };
+        if u.health <= 0.0 || u.hallucination || u.lifted() || worker(u) {
+            continue;
+        }
+        ax += f64::from(u.x);
+        ay += f64::from(u.y);
+        an += 1;
+        if let Some(k) = data.units.get(&u.kind) {
+            if k.structure {
+                continue;
+            }
+            let reach = k.ground_range.max(k.air_range);
+            if reach > 4.5 {
+                rx += f64::from(u.x);
+                ry += f64::from(u.y);
+                rn += 1;
+            } else if reach > 0.0 {
+                fx += f64::from(u.x);
+                fy += f64::from(u.y);
+                fn_cnt += 1;
+            }
+        }
+    }
+    let ally_center = if an > 0 {
+        (ax / an as f64, ay / an as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    let ranged_center = (rn > 0).then(|| (rx / rn as f64, ry / rn as f64));
+    let frontline_center = (fn_cnt > 0).then(|| (fx / fn_cnt as f64, fy / fn_cnt as f64));
+
+    let r24_sq = 576.0_f64;
+    let (mut ex, mut ey, mut en) = (0.0_f64, 0.0_f64, 0usize);
+    let mut enemy_aa_threats = Vec::new();
+    for &e in visible_enemies {
+        if an > 0 && distance_sq(ally_center, xy(e)) > r24_sq {
+            continue;
+        }
+        if !is_unarmed_structure(e, data) && !is_passive_non_threat(e) {
+            ex += f64::from(e.x);
+            ey += f64::from(e.y);
+            en += 1;
+        }
+        if let Some(ek) = data.units.get(&e.kind)
+            && ek.air_range > 0.0
+        {
+            enemy_aa_threats.push((e, f64::from(ek.air_range + e.radius)));
+        }
+    }
+    let front_axis = if an > 0 && en > 0 {
+        let ec = (ex / en as f64, ey / en as f64);
+        local_frame(ally_center, ec)
+    } else {
+        (1.0, 0.0)
+    };
+    FrontContext {
+        ranged_center,
+        frontline_center,
+        front_axis,
+        enemy_aa_threats,
+        reserved_aoe_points: Vec::new(),
+    }
+}
+
+fn softmax_nonspell_11(action_logits: &[f32; NUM_ACTIONS]) -> [f32; 11] {
+    let mut probs = [0.0_f32; 11];
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in &action_logits[0..11] {
+        if l.is_finite() && l > -1e8 && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() {
+        return probs;
+    }
+    let mut sum = 0.0_f64;
+    let mut exps = [0.0_f64; 11];
+    for (idx, &l) in action_logits[0..11].iter().enumerate() {
+        if l.is_finite() && l > -1e8 {
+            let e = (f64::from(l) - f64::from(max_l)).exp();
+            exps[idx] = e;
+            sum += e;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for (dst, e) in probs.iter_mut().zip(exps) {
+            *dst = (e * inv) as f32;
+        }
+    }
+    probs
+}
+
+fn softmax_active_13(action_logits: &[f32; NUM_ACTIONS]) -> [f32; NUM_ACTIONS - 1] {
+    let mut probs = [0.0_f32; NUM_ACTIONS - 1];
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in &action_logits[1..NUM_ACTIONS] {
+        if l.is_finite() && l > -1e8 && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() {
+        return probs;
+    }
+    let mut sum = 0.0_f64;
+    let mut exps = [0.0_f64; NUM_ACTIONS - 1];
+    for (idx, &l) in action_logits[1..NUM_ACTIONS].iter().enumerate() {
+        if l.is_finite() && l > -1e8 {
+            let e = (f64::from(l) - f64::from(max_l)).exp();
+            exps[idx] = e;
+            sum += e;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for (dst, e) in probs.iter_mut().zip(exps) {
+            *dst = (e * inv) as f32;
+        }
+    }
+    probs
+}
+
+fn choose_transfuse_patient<'a>(
+    unit: &Unit,
+    data: &UnitData,
+    local_allies: &[&'a Unit],
+    range: f64,
+) -> Option<&'a Unit> {
+    let start = xy(unit);
+    let r2 = range * range;
+    local_allies
+        .iter()
+        .copied()
+        .filter(|a| {
+            if a.health <= 0.0 || distance_sq(start, xy(a)) > r2 {
+                return false;
+            }
+            let is_bio = data
+                .units
+                .get(&a.kind)
+                .is_none_or(|k| k.race == 2 || !k.structure);
+            let missing = a.health_max - a.health;
+            is_bio && (missing >= 40.0 || (a.health_max >= 100.0 && missing >= 25.0))
+        })
+        .max_by(|a, b| {
+            let score = |u: &&Unit| {
+                let missing = (u.health_max - u.health).min(125.0);
+                missing * (1.0 + u.health_max / 175.0)
+            };
+            score(a)
+                .total_cmp(&score(b))
+                .then_with(|| b.tag.cmp(&a.tag))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spell_sanity_guard(
+    world: &World,
+    data: &UnitData,
+    unit: &Unit,
+    meta: &AbilityMeta,
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    track: Option<&UnitTrack>,
+    in_hazard: bool,
+    nearest_dist: f32,
+    hp_frac: f32,
+    recent_dmg: f32,
+    output: &ForwardOutput,
+    (ux, uy): (f64, f64),
+) -> bool {
+    let start = xy(unit);
+    let range = f64::from(meta.cast_range.max(4.0));
+    let api = meta.base75689_api_id;
+    match api {
+        3675 => {
+            // Stimpack: only stim when enemies are in active engagement range (<= 12t)
+            let cost = if unit.kind == 51 { 20.0 } else { 10.0 };
+            unit.health > cost + 5.0
+                && !unit.buffs.iter().any(|b| matches!(*b, 24 | 27))
+                && nearest_dist <= 12.0
+        }
+        BLINK_ABILITY => {
+            let blink_cd_ok = track
+                .and_then(|t| t.last_blink_tick)
+                .is_none_or(|lt| world.tick.saturating_sub(lt) >= BLINK_COOLDOWN_LOOPS);
+            if !blink_cd_ok {
+                return false;
+            }
+            let home_workers_nearby = local_allies
+                .iter()
+                .filter(|a| worker(a) && distance_sq(start, xy(a)) <= 144.0)
+                .count();
+            if home_workers_nearby >= 3 {
+                return false;
+            }
+            let exposed = in_hazard
+                || (nearest_dist <= 6.5
+                    && local_enemies.iter().any(|e| {
+                        data.units
+                            .get(&e.kind)
+                            .is_some_and(|ek| !ek.structure && in_reach(e, ek, unit))
+                    }));
+            let defensive_rescue = exposed
+                && unit.shield <= 15.0
+                && unit.health < unit.health_max
+                && (recent_dmg >= 15.0 || hp_frac <= 0.35)
+                && (unit.cooldown > 4.0 || hp_frac <= 0.30 || in_hazard);
+            if defensive_rescue {
+                return true;
+            }
+            let (wdx, wdy, stride) = decode_move_world(
+                output.move_params[0],
+                output.move_params[1],
+                output.move_params[2],
+                ux,
+                uy,
+            );
+            let dest = step(start, wdy.atan2(wdx), stride.min(8.0));
+            let dist_after = distance_sq(dest, xy(local_enemies[0])).sqrt() as f32;
+            let is_forward = dist_after + 1.0 < nearest_dist;
+            let lands_near_melee = local_enemies.iter().any(|e| {
+                distance_sq(dest, xy(e)) <= 25.0
+                    && data.units.get(&e.kind).is_some_and(|ek| {
+                        !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
+                    })
+            });
+            let enemy_combat = local_enemies.iter().filter(|e| !worker(e)).count();
+            let ally_combat = 1 + local_allies.iter().filter(|a| !worker(a)).count();
+            // Offensive/chase Blink only when clearly advantaged, reloading, and not into melee.
+            is_forward
+                && !lands_near_melee
+                && ally_combat > enemy_combat
+                && unit.cooldown > 4.0
+                && hp_frac >= 0.70
+                && nearest_dist > 6.5
+        }
+        SHADE_ABILITY => {
+            !world.allies.values().any(|u| u.kind == ADEPT_SHADE_KIND) && nearest_dist <= 15.0
+        }
+        KD8_CHARGE_ABILITY => local_enemies
+            .iter()
+            .any(|e| !e.flying && distance_sq(start, xy(e)) <= (range + 1.5).powi(2)),
+        FUNGAL_ABILITY | PSI_STORM_ABILITY | CORROSIVE_BILE_ABILITY | BLINDING_CLOUD_ABILITY => {
+            local_enemies
+                .iter()
+                .any(|e| distance_sq(start, xy(e)) <= (range + 1.5).powi(2))
+        }
+        EMP_ABILITY => local_enemies.iter().any(|e| {
+            (e.shield >= 15.0 || e.energy >= 25.0)
+                && distance_sq(start, xy(e)) <= (range + 1.5).powi(2)
+        }),
+        FORCE_FIELD_ABILITY => local_enemies.iter().any(|e| {
+            !e.flying
+                && distance_sq(start, xy(e)) <= (range + 1.0).powi(2)
+                && data.units.get(&e.kind).is_some_and(|ek| {
+                    !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
+                })
+        }),
+        GUARDIAN_SHIELD_ABILITY => {
+            !unit.buffs.contains(&18)
+                && local_enemies.iter().any(|e| {
+                    distance_sq(start, xy(e)) <= 144.0
+                        && data
+                            .units
+                            .get(&e.kind)
+                            .is_some_and(|ek| ek.ground_range > 2.0 || ek.air_range > 2.0)
+                })
+        }
+        TRANSFUSE_ABILITY => {
+            choose_transfuse_patient(unit, data, local_allies, range + 2.0).is_some()
+        }
+        SNIPE_ABILITY => local_enemies.iter().any(|e| {
+            targetable(e)
+                && distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
+                && data
+                    .units
+                    .get(&e.kind)
+                    .is_some_and(|ek| !ek.structure && ek.attributes.contains(&ATTR_BIOLOGICAL))
+        }),
+        GRAVITON_BEAM_ABILITY => local_enemies.iter().any(|e| {
+            targetable(e)
+                && !e.flying
+                && distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
+                && data.units.get(&e.kind).is_some_and(|ek| {
+                    !ek.structure
+                        && !ek.attributes.contains(&ATTR_MASSIVE)
+                        && !ek.attributes.contains(&ATTR_HEROIC)
+                })
+        }),
+        ABDUCT_ABILITY => local_enemies.iter().any(|e| {
+            targetable(e)
+                && distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
+                && data
+                    .units
+                    .get(&e.kind)
+                    .is_some_and(|ek| !ek.structure && !ek.attributes.contains(&ATTR_HEROIC))
+        }),
+        NEURAL_PARASITE_ABILITY => local_enemies.iter().any(|e| {
+            targetable(e)
+                && (e.health_max + e.shield_max) >= 150.0
+                && distance_sq(start, xy(e)) <= (range + 1.5).powi(2)
+                && data
+                    .units
+                    .get(&e.kind)
+                    .is_some_and(|ek| !ek.structure && !ek.attributes.contains(&ATTR_HEROIC))
+        }),
+        REVELATION_ABILITY => local_enemies.iter().any(|e| {
+            distance_sq(start, xy(e)) <= (range + 2.0).powi(2)
+                && (e.is_burrowed || e.cloak != 0 || local_enemies.len() >= 2)
+        }),
+        2375 => {
+            !beam_active(unit)
+                && local_enemies
+                    .iter()
+                    .any(|e| !e.flying && distance_sq(start, xy(e)) <= 64.0)
+        }
+        388 => {
+            !in_hazard
+                && local_enemies.iter().any(|e| {
+                    !e.flying && !e.lifted() && (6.25..=182.25).contains(&distance_sq(start, xy(e)))
+                })
+        }
+        390 => {
+            in_hazard
+                || !local_enemies
+                    .iter()
+                    .any(|e| !e.flying && !e.lifted() && distance_sq(start, xy(e)) <= 210.25)
+        }
+        3661 => {
+            !unit.is_burrowed
+                && if matches!(unit.kind, 498 | 502) {
+                    nearest_dist <= 10.0
+                } else {
+                    hp_frac <= 0.40
+                }
+        }
+        3662 => {
+            unit.is_burrowed
+                && if matches!(unit.kind, 500 | 503) {
+                    nearest_dist > 12.0
+                } else {
+                    hp_frac >= 0.75
+                }
+        }
+        _ => local_enemies
+            .iter()
+            .any(|e| distance_sq(start, xy(e)) <= (range.max(8.0) + 2.0).powi(2)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_trigger_calibrated_spell(
+    bundle: &ProCombatBundle,
+    world: &World,
+    data: &UnitData,
+    unit: &Unit,
+    action_logits: &[f32; NUM_ACTIONS],
+    best_self: Option<&AbilityMeta>,
+    best_point: Option<&AbilityMeta>,
+    best_unit: Option<&AbilityMeta>,
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    track: Option<&UnitTrack>,
+    in_hazard: bool,
+    nearest_dist: f32,
+    hp_frac: f32,
+    recent_dmg: f32,
+    output: &ForwardOutput,
+    (ux, uy): (f64, f64),
+) -> Option<usize> {
+    if cast_cooldown_blocks(world, track) {
+        return None;
+    }
+    let active_probs = softmax_active_13(action_logits);
+    let mut best_slot: Option<(usize, f32)> = None;
+    for (slot, maybe_meta) in [(11, best_self), (12, best_point), (13, best_unit)] {
+        let Some(meta) = maybe_meta else {
+            continue;
+        };
+        if action_logits[slot] <= -1e8 {
+            continue;
+        }
+        let tau = bundle.spell_threshold(meta.base75689_api_id);
+        let p = active_probs[slot - 1];
+        let critical_transfuse = meta.base75689_api_id == TRANSFUSE_ABILITY
+            && choose_transfuse_patient(
+                unit,
+                data,
+                local_allies,
+                f64::from(meta.cast_range.max(4.0)) + 2.0,
+            )
+            .is_some_and(|a| a.health_max >= 100.0 && a.health_max - a.health >= 50.0);
+        if p < tau && !critical_transfuse {
+            continue;
+        }
+        if !spell_sanity_guard(
+            world,
+            data,
+            unit,
+            meta,
+            local_enemies,
+            local_allies,
+            track,
+            in_hazard,
+            nearest_dist,
+            hp_frac,
+            recent_dmg,
+            output,
+            (ux, uy),
+        ) {
+            continue;
+        }
+        let ratio = p / tau.max(1e-4);
+        if best_slot.is_none_or(|(_, best_r)| ratio > best_r) {
+            best_slot = Some((slot, ratio));
+        }
+    }
+    best_slot.map(|(slot, _)| slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_aoe_target_point(
+    data: &UnitData,
+    unit: &Unit,
+    api: u32,
+    range: f64,
+    local_enemies: &[&Unit],
+    local_allies: &[&Unit],
+    front_ctx: &mut FrontContext<'_>,
+) -> Option<Point> {
+    let start = xy(unit);
+    let (radius, lead, check_ff) = match api {
+        FUNGAL_ABILITY => (2.25_f64, 0.25_f64, false),
+        PSI_STORM_ABILITY => (1.5_f64, 0.20_f64, true),
+        EMP_ABILITY => (1.5_f64, 0.15_f64, true),
+        CORROSIVE_BILE_ABILITY => (0.65_f64, 0.35_f64, true),
+        KD8_CHARGE_ABILITY => (2.0_f64, 0.30_f64, true),
+        BLINDING_CLOUD_ABILITY => (2.0_f64, 0.10_f64, false),
+        REVELATION_ABILITY => (6.0_f64, 0.0_f64, false),
+        _ => return None,
+    };
+
+    let reachable: Vec<&Unit> = local_enemies
+        .iter()
+        .copied()
+        .take(12)
+        .filter(|e| {
+            distance_sq(start, xy(e)) <= (range + 1.5).powi(2)
+                && (api != KD8_CHARGE_ABILITY || !e.flying)
+                && (api != BLINDING_CLOUD_ABILITY || !e.flying)
+        })
+        .collect();
+    if reachable.is_empty() {
+        return None;
+    }
+
+    let clamp_to_range = |pt: Point| -> Point {
+        let d = distance_sq(start, pt).sqrt();
+        if d <= range {
+            pt
+        } else {
+            step(start, direction(start, pt), range)
+        }
+    };
+
+    let lead_pos = |e: &Unit| -> Point {
+        let ep = xy(e);
+        if lead <= 0.0 || e.flying {
+            return ep;
+        }
+        let ek = data.units.get(&e.kind);
+        if ek.is_some_and(|k| !k.structure && k.ground_range > 0.0 && k.ground_range <= 2.0) {
+            // Charging melee units close toward our position: lead slightly toward us.
+            step(ep, direction(ep, start), (lead * 1.5).min(0.8))
+        } else {
+            ep
+        }
+    };
+
+    let mut candidates: Vec<Point> = Vec::with_capacity(reachable.len() * 2);
+    for &e in &reachable {
+        candidates.push(clamp_to_range(lead_pos(e)));
+    }
+    let pair_r2 = (2.0 * radius).powi(2);
+    for i in 0..reachable.len() {
+        let pi = lead_pos(reachable[i]);
+        for &ej in &reachable[(i + 1)..] {
+            let pj = lead_pos(ej);
+            if distance_sq(pi, pj) <= pair_r2 {
+                candidates.push(clamp_to_range(((pi.0 + pj.0) * 0.5, (pi.1 + pj.1) * 0.5)));
+            }
+        }
+    }
+
+    let mut best: Option<(Point, f64)> = None;
+    for pt in candidates {
+        if front_ctx
+            .reserved_aoe_points
+            .iter()
+            .any(|&rp| distance_sq(pt, rp) <= 6.25)
+        {
+            continue;
+        }
+        let mut score = 0.0_f64;
+        let mut enemies_hit = 0usize;
+        for &e in local_enemies.iter().take(16) {
+            let ep = lead_pos(e);
+            if distance_sq(pt, ep) <= (radius + f64::from(e.radius)).powi(2) {
+                enemies_hit += 1;
+                let ek = data.units.get(&e.kind);
+                let w = match api {
+                    REVELATION_ABILITY => {
+                        if e.is_burrowed || e.cloak != 0 {
+                            5.0
+                        } else {
+                            1.0
+                        }
+                    }
+                    EMP_ABILITY => {
+                        if e.energy >= 25.0 {
+                            2.5
+                        } else if e.shield >= 20.0 {
+                            1.5
+                        } else {
+                            0.3
+                        }
+                    }
+                    BLINDING_CLOUD_ABILITY => {
+                        if !e.flying && ek.is_some_and(|k| k.ground_range > 1.5) {
+                            2.0
+                        } else {
+                            0.2
+                        }
+                    }
+                    _ => {
+                        let mut base = 1.0;
+                        if ek.is_some_and(|k| !k.structure) {
+                            base += 0.5;
+                        }
+                        if e.energy > 0.0
+                            || (api == KD8_CHARGE_ABILITY
+                                && ek
+                                    .is_some_and(|k| k.ground_range > 0.0 && k.ground_range <= 2.0))
+                        {
+                            base += 0.5;
+                        }
+                        base
+                    }
+                };
+                score += w;
+            }
+        }
+        if enemies_hit == 0 {
+            continue;
+        }
+        if check_ff {
+            let mut allies_hit = 0usize;
+            for &a in local_allies.iter().chain(std::iter::once(&unit)) {
+                if distance_sq(pt, xy(a)) <= (radius + f64::from(a.radius)).powi(2) {
+                    allies_hit += 1;
+                    score -= 2.5;
+                }
+            }
+            if allies_hit > enemies_hit
+                || (matches!(api, PSI_STORM_ABILITY | EMP_ABILITY)
+                    && allies_hit >= 2
+                    && enemies_hit < allies_hit * 2)
+            {
+                continue;
+            }
+        }
+        if score > 0.0 && best.is_none_or(|(_, bs)| score > bs) {
+            best = Some((pt, score));
+        }
+    }
+    let (pt, _) = best?;
+    front_ctx.reserved_aoe_points.push(pt);
+    Some(pt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_adept_shade_target(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    unit: &Unit,
+    range: f64,
+    (ux, uy): (f64, f64),
+    local_enemies: &[&Unit],
+    enemy_base_pos: Option<(f32, f32)>,
+    hazards: &[Hazard],
+) -> Option<Point> {
+    let start = xy(unit);
+    let r24_sq = 576.0_f64;
+    let workers: Vec<&Unit> = world
+        .enemies
+        .values()
+        .filter(|e| {
+            worker(e)
+                && !e.flying
+                && e.health > 0.0
+                && enemy_visible(world, e)
+                && distance_sq(start, xy(e)) <= r24_sq
+        })
+        .collect();
+    let goal = if !workers.is_empty() {
+        let inv = 1.0 / (workers.len() as f64);
+        let (sx, sy) = workers.iter().fold((0.0, 0.0), |(ax, ay), e| {
+            (ax + f64::from(e.x), ay + f64::from(e.y))
+        });
+        Some((sx * inv, sy * inv))
+    } else if let Some(hall) = world
+        .enemies
+        .values()
+        .filter(|e| town_hall(e, world) && !e.flying && enemy_visible(world, e))
+        .min_by(|a, b| super::by_distance(start, a, b))
+    {
+        mineral_line_centroid_for_hall(world, hall).or_else(|| {
+            let hp = xy(hall);
+            Some(step(hp, direction(start, hp), 3.0))
+        })
+    } else if let Some((bx, by)) = enemy_base_pos
+        && distance_sq(start, (f64::from(bx), f64::from(by))) <= 1225.0
+    {
+        Some((f64::from(bx), f64::from(by)))
+    } else {
+        // Open-field Shade split (film-note11): project past the enemy frontline at a 40-deg flank
+        // so the Shade threatens behind enemy defenders while the Adept body can kite back.
+        let forward = uy.atan2(ux);
+        let flank_sign = if unit.tag.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        let nearest = local_enemies[0];
+        let past_len = (distance_sq(start, xy(nearest)).sqrt() + 5.0).clamp(6.0, range);
+        Some(step(start, forward + flank_sign * 0.7, past_len))
+    }?;
+    let angle = direction(start, goal);
+    let len = distance_sq(start, goal).sqrt().clamp(4.0, range);
+    resolve_move_destination(world, data, map, unit, angle, len, hazards)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_action(
     world: &World,
@@ -3554,7 +5366,9 @@ fn execute_action(
     (ux, uy): (f64, f64),
     local_enemies: &[&Unit],
     local_allies: &[&Unit],
+    front_ctx: &mut FrontContext<'_>,
     home_pos: Option<(f32, f32)>,
+    enemy_base_pos: Option<(f32, f32)>,
     hazards: &[Hazard],
     best_self: Option<&AbilityMeta>,
     best_point: Option<&AbilityMeta>,
@@ -3586,8 +5400,8 @@ fn execute_action(
                 return None;
             }
             // Zero-weapon support/casters (Medivac, Infestor, Viper, WarpPrism, Disruptor, Overseer)
-            // cannot execute SC2 Attack(point) (returns NotSupported); move toward armed allies,
-            // or retreat safely away from enemies (clear of mineral lines) when no armed allies remain.
+            // cannot execute SC2 Attack(point) (returns NotSupported); hold backline standoff behind
+            // ranged allies (keeping air supports clear of enemy AA), or retreat safely when alone.
             if is_zero_weapon_caster(unit, kind) {
                 if routine_cooldown_blocks(world, unit, track, MOVE, distant_route, cadence) {
                     return None;
@@ -3607,12 +5421,35 @@ fn execute_action(
                     let (sx, sy) = armed.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), a| {
                         (ax + f64::from(a.x), ay + f64::from(a.y))
                     });
-                    let support_pt = (sx * inv, sy * inv);
-                    let d = distance_sq(start, support_pt).sqrt().min(6.0);
-                    if d < 1.5 {
+                    let anchor = front_ctx
+                        .ranged_center
+                        .or(front_ctx.frontline_center)
+                        .unwrap_or((sx * inv, sy * inv));
+                    let standoff = if unit.kind == 54 { 2.5 } else { 3.5 };
+                    let (fx, fy) = front_ctx.front_axis;
+                    let mut desired = (anchor.0 - fx * standoff, anchor.1 - fy * standoff);
+                    let mut aa_threatened = false;
+                    if unit.flying
+                        && let Some(&(aa, aa_reach)) = front_ctx
+                            .enemy_aa_threats
+                            .iter()
+                            .filter(|&&(aa, r)| {
+                                distance_sq(desired, xy(aa)) < (r + 1.5).powi(2)
+                                    || distance_sq(start, xy(aa)) < (r + 1.0).powi(2)
+                            })
+                            .min_by(|a, b| {
+                                distance_sq(start, xy(a.0)).total_cmp(&distance_sq(start, xy(b.0)))
+                            })
+                    {
+                        aa_threatened = true;
+                        let away_aa = direction(xy(aa), start);
+                        desired = step(xy(aa), away_aa, aa_reach + 2.5);
+                    }
+                    let d = distance_sq(start, desired).sqrt().min(6.0);
+                    if d < 2.0 && !aa_threatened {
                         return None;
                     }
-                    (direction(start, support_pt), d)
+                    (direction(start, desired), d.max(1.5))
                 } else {
                     let nd = distance_sq(start, xy(nearest)).sqrt();
                     if nd >= 10.5 {
@@ -3792,11 +5629,19 @@ fn execute_action(
             };
             let step_len = match chosen {
                 5 => stride.clamp(1.5, 4.5),
+                6 if unit.flying => stride.clamp(2.0, 4.0),
                 6 => stride.clamp(5.0, 14.0),
                 _ => stride.clamp(1.5, 8.0),
             };
-            let (x, y) =
+            let (mut x, mut y) =
                 resolve_move_destination(world, data, map, unit, angle, step_len, hazards)?;
+            if unit.flying && matches!(chosen, 5 | 6) {
+                let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                if hi_x.saturating_sub(lo_x) >= 20 && hi_y.saturating_sub(lo_y) >= 20 {
+                    x = x.clamp(f64::from(lo_x) + 6.0, f64::from(hi_x) - 6.0);
+                    y = y.clamp(f64::from(lo_y) + 6.0, f64::from(hi_y) - 6.0);
+                }
+            }
             let target = Target::Point {
                 x: x as f32,
                 y: y as f32,
@@ -3893,30 +5738,82 @@ fn execute_action(
                 return None;
             }
             let range = f64::from(meta.cast_range.max(4.0));
-            let target_pt = if matches!(meta.base75689_api_id, 3687 | 2544) {
-                // Mobility casts (Blink, Adept Shade): use move vector clamped to cast_range.
-                let angle = wdy.atan2(wdx);
-                let len = stride.min(range);
-                resolve_move_destination(world, data, map, unit, angle, len, hazards)?
-            } else {
-                // Offensive ground/zone casts: target best enemy within cast_range.
-                let best_enemy = local_enemies
-                    .iter()
-                    .take(K_ENEMIES)
-                    .enumerate()
-                    .filter(|(_, e)| distance_sq(start, xy(e)) <= (range + 2.0).powi(2))
-                    .max_by(|(ia, ea), (ib, eb)| {
-                        output.target_logits[*ia]
-                            .total_cmp(&output.target_logits[*ib])
-                            .then(eb.tag.cmp(&ea.tag))
-                    })
-                    .map(|(_, e)| *e)?;
-                let ep = xy(best_enemy);
-                let d = distance_sq(start, ep).sqrt();
-                if d <= range {
-                    ep
-                } else {
-                    step(start, direction(start, ep), range)
+            let target_pt = match meta.base75689_api_id {
+                BLINK_ABILITY => {
+                    let angle = wdy.atan2(wdx);
+                    let len = stride.min(range);
+                    resolve_move_destination(world, data, map, unit, angle, len, hazards)?
+                }
+                SHADE_ABILITY => choose_adept_shade_target(
+                    world,
+                    data,
+                    map,
+                    unit,
+                    range,
+                    (ux, uy),
+                    local_enemies,
+                    enemy_base_pos,
+                    hazards,
+                )?,
+                FORCE_FIELD_ABILITY => {
+                    let melee = local_enemies
+                        .iter()
+                        .copied()
+                        .filter(|e| {
+                            !e.flying
+                                && distance_sq(start, xy(e)) <= (range + 1.0).powi(2)
+                                && data.units.get(&e.kind).is_some_and(|ek| {
+                                    !ek.structure && ek.ground_range > 0.0 && ek.ground_range <= 2.0
+                                })
+                        })
+                        .min_by(|a, b| super::by_distance(start, a, b))?;
+                    let mp = xy(melee);
+                    let pt = step(mp, direction(mp, start), 1.2);
+                    if front_ctx
+                        .reserved_aoe_points
+                        .iter()
+                        .any(|&rp| distance_sq(pt, rp) <= 4.84)
+                    {
+                        return None;
+                    }
+                    front_ctx.reserved_aoe_points.push(pt);
+                    pt
+                }
+                FUNGAL_ABILITY
+                | PSI_STORM_ABILITY
+                | EMP_ABILITY
+                | CORROSIVE_BILE_ABILITY
+                | KD8_CHARGE_ABILITY
+                | BLINDING_CLOUD_ABILITY
+                | REVELATION_ABILITY => choose_aoe_target_point(
+                    data,
+                    unit,
+                    meta.base75689_api_id,
+                    range,
+                    local_enemies,
+                    local_allies,
+                    front_ctx,
+                )?,
+                _ => {
+                    // Other offensive ground/zone casts: target best enemy within cast_range.
+                    let best_enemy = local_enemies
+                        .iter()
+                        .take(K_ENEMIES)
+                        .enumerate()
+                        .filter(|(_, e)| distance_sq(start, xy(e)) <= (range + 2.0).powi(2))
+                        .max_by(|(ia, ea), (ib, eb)| {
+                            output.target_logits[*ia]
+                                .total_cmp(&output.target_logits[*ib])
+                                .then(eb.tag.cmp(&ea.tag))
+                        })
+                        .map(|(_, e)| *e)?;
+                    let ep = xy(best_enemy);
+                    let d = distance_sq(start, ep).sqrt();
+                    if d <= range {
+                        ep
+                    } else {
+                        step(start, direction(start, ep), range)
+                    }
                 }
             };
             Some(UnitDecision {
@@ -3940,20 +5837,35 @@ fn execute_action(
             let meta = best_unit?;
             let range = f64::from(meta.cast_range.max(4.0)) + 2.0;
             let r2 = range * range;
+            if meta.base75689_api_id == REPAIR_ABILITY {
+                let tgt = find_repair_target(world, data, unit)?;
+                return Some(UnitDecision {
+                    tag: unit.tag,
+                    kind: unit.kind,
+                    ability: REPAIR_ABILITY,
+                    target: Target::Unit(tgt.tag),
+                    intent: Intent::Routine,
+                    move_dir: None,
+                });
+            }
             if meta.target_kind == "unit_ally" {
-                let patient = local_allies
-                    .iter()
-                    .copied()
-                    .filter(|a| {
-                        a.health > 0.0
-                            && a.health + 15.0 < a.health_max
-                            && distance_sq(start, xy(a)) <= r2
-                    })
-                    .min_by(|a, b| {
-                        (a.health / a.health_max.max(1.0))
-                            .total_cmp(&(b.health / b.health_max.max(1.0)))
-                            .then(a.tag.cmp(&b.tag))
-                    })?;
+                let patient = if meta.base75689_api_id == TRANSFUSE_ABILITY {
+                    choose_transfuse_patient(unit, data, local_allies, range)?
+                } else {
+                    local_allies
+                        .iter()
+                        .copied()
+                        .filter(|a| {
+                            a.health > 0.0
+                                && a.health + 15.0 < a.health_max
+                                && distance_sq(start, xy(a)) <= r2
+                        })
+                        .min_by(|a, b| {
+                            (a.health / a.health_max.max(1.0))
+                                .total_cmp(&(b.health / b.health_max.max(1.0)))
+                                .then(a.tag.cmp(&b.tag))
+                        })?
+                };
                 Some(UnitDecision {
                     tag: unit.tag,
                     kind: unit.kind,
@@ -3968,11 +5880,31 @@ fn execute_action(
                     .take(K_ENEMIES)
                     .enumerate()
                     .filter(|(_, e)| {
+                        let ek = data.units.get(&e.kind);
                         targetable(e)
                             && distance_sq(start, xy(e)) <= r2
                             && (meta.base75689_api_id != 140 || e.energy > 0.0)
                             && (meta.base75689_api_id != 2542 || e.flying)
-                            && (meta.base75689_api_id != 173 || !e.flying)
+                            && (meta.base75689_api_id != SNIPE_ABILITY
+                                || ek.is_some_and(|k| {
+                                    !k.structure && k.attributes.contains(&ATTR_BIOLOGICAL)
+                                }))
+                            && (meta.base75689_api_id != GRAVITON_BEAM_ABILITY
+                                || (!e.flying
+                                    && ek.is_some_and(|k| {
+                                        !k.structure
+                                            && !k.attributes.contains(&ATTR_MASSIVE)
+                                            && !k.attributes.contains(&ATTR_HEROIC)
+                                    })))
+                            && (meta.base75689_api_id != ABDUCT_ABILITY
+                                || ek.is_some_and(|k| {
+                                    !k.structure && !k.attributes.contains(&ATTR_HEROIC)
+                                }))
+                            && (meta.base75689_api_id != NEURAL_PARASITE_ABILITY
+                                || ((e.health_max + e.shield_max) >= 150.0
+                                    && ek.is_some_and(|k| {
+                                        !k.structure && !k.attributes.contains(&ATTR_HEROIC)
+                                    })))
                     })
                     .max_by(|(ia, ea), (ib, eb)| {
                         output.target_logits[*ia]
@@ -4140,6 +6072,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOTHMAN_PRO_GOLDEN_DIR pointing to pro_combat_v2.json + golden_vectors.json"]
     fn pro_combat_v2_golden_vectors_match_python_when_exported() {
         #[derive(Deserialize)]
         struct ExpectedForward {
@@ -4172,47 +6105,44 @@ mod tests {
             expected_logits: Vec<f32>,
         }
         #[derive(Deserialize)]
+        struct WorkerV2Case {
+            name: String,
+            enemy_kind_idx: usize,
+            worker_v2_feats: [f32; WORKER_V2_FEAT_DIM],
+            expected_logits: Vec<f32>,
+        }
+        #[derive(Deserialize)]
         struct GoldenFile {
             schema: u32,
             name: String,
             combat_cases: Vec<CombatCase>,
             #[serde(default)]
             worker_cases: Vec<WorkerCase>,
+            #[serde(default)]
+            worker_v2_cases: Vec<WorkerV2Case>,
         }
 
-        let dir = env::var_os("MOTHMAN_PRO_GOLDEN_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let v21 = PathBuf::from(
-                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1",
-                );
-                if v21.join("pro_combat_v2.json").is_file()
-                    && v21.join("golden_vectors.json").is_file()
-                {
-                    v21
-                } else {
-                    PathBuf::from(
-                        "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models",
-                    )
-                }
-            });
+        let dir = PathBuf::from(
+            env::var_os("MOTHMAN_PRO_GOLDEN_DIR")
+                .expect("MOTHMAN_PRO_GOLDEN_DIR must be set when running golden parity test"),
+        );
         let model_path = dir.join("pro_combat_v2.json");
         let golden_path = dir.join("golden_vectors.json");
-        if !model_path.is_file() || !golden_path.is_file() {
-            return;
-        }
+        let worker_v2_golden_path = dir.join("worker_v2_golden_vectors.json");
+        assert!(
+            model_path.is_file(),
+            "missing model file at {}",
+            model_path.display()
+        );
+        assert!(
+            golden_path.is_file() || worker_v2_golden_path.is_file(),
+            "missing golden_vectors.json or worker_v2_golden_vectors.json in {}",
+            dir.display()
+        );
         let bundle = ProCombatBundle::from_json_str(
             &std::fs::read_to_string(&model_path).expect("read pro_combat_v2.json"),
         )
         .expect("parse pro_combat_v2.json");
-        let golden: GoldenFile = serde_json::from_str(
-            &std::fs::read_to_string(&golden_path).expect("read golden_vectors.json"),
-        )
-        .expect("parse golden_vectors.json");
-        assert_eq!(golden.schema, SCHEMA_VERSION);
-        assert_eq!(golden.name, SCHEMA_NAME);
-        assert!(golden.combat_cases.len() >= 10);
-
         let mut global_max_diff = 0.0_f32;
         let mut check_slice = |label: &str, field: &str, actual: &[f32], expected: &[f32]| {
             assert_eq!(actual.len(), expected.len(), "{label}:{field} len mismatch");
@@ -4227,134 +6157,148 @@ mod tests {
                 "{label}:{field} max_diff {max_diff} >= 1e-4 (actual={actual:?}, expected={expected:?})"
             );
         };
-
-        for case in &golden.combat_cases {
-            let actor_feats: [f32; ACTOR_FEAT_DIM] = case
-                .actor_feats
-                .clone()
-                .try_into()
-                .expect("actor_feats len 42");
-            let input = ForwardInput {
-                race_idx: case.race_idx,
-                actor_kind_idx: case.actor_kind_idx,
-                prev_orders: case.prev_orders,
-                actor_feats,
-                enemy_kind_idx: case.enemy_kind_idx,
-                enemy_mask: case.enemy_mask,
-                enemy_feats: case.enemy_feats,
-                ally_kind_idx: case.ally_kind_idx,
-                ally_mask: case.ally_mask,
-                ally_feats: case.ally_feats,
-            };
-            let raw = bundle.forward(&input, false);
-            check_slice(
-                &case.name,
-                "raw.action",
-                &raw.action_logits,
-                &case.expected_raw.action_logits,
-            );
-            check_slice(
-                &case.name,
-                "raw.move",
-                &raw.move_params,
-                &case.expected_raw.move_params,
-            );
-            check_slice(
-                &case.name,
-                "raw.target",
-                &raw.target_logits,
-                &case.expected_raw.target_logits,
-            );
-            check_slice(
-                &case.name,
-                "raw.ability",
-                &raw.ability_logits,
-                &case.expected_raw.ability_logits,
-            );
-
-            let cal = bundle.forward(&input, true);
-            check_slice(
-                &case.name,
-                "cal.action",
-                &cal.action_logits,
-                &case.expected_calibrated.action_logits,
-            );
-            check_slice(
-                &case.name,
-                "cal.move",
-                &cal.move_params,
-                &case.expected_calibrated.move_params,
-            );
-            check_slice(
-                &case.name,
-                "cal.target",
-                &cal.target_logits,
-                &case.expected_calibrated.target_logits,
-            );
-            check_slice(
-                &case.name,
-                "cal.ability",
-                &cal.ability_logits,
-                &case.expected_calibrated.ability_logits,
-            );
+        let mut n_combat = 0usize;
+        let mut n_worker = 0usize;
+        let mut n_worker_v2 = 0usize;
+        if golden_path.is_file() {
+            let golden: GoldenFile = serde_json::from_str(
+                &std::fs::read_to_string(&golden_path).expect("read golden_vectors.json"),
+            )
+            .expect("parse golden_vectors.json");
+            assert_eq!(golden.schema, SCHEMA_VERSION);
+            assert_eq!(golden.name, SCHEMA_NAME);
+            assert!(golden.combat_cases.len() >= 10);
+            n_combat = golden.combat_cases.len();
+            n_worker = golden.worker_cases.len();
+            n_worker_v2 += golden.worker_v2_cases.len();
+            for case in &golden.combat_cases {
+                let actor_feats: [f32; ACTOR_FEAT_DIM] = case
+                    .actor_feats
+                    .clone()
+                    .try_into()
+                    .expect("actor_feats len 42");
+                let input = ForwardInput {
+                    race_idx: case.race_idx,
+                    actor_kind_idx: case.actor_kind_idx,
+                    prev_orders: case.prev_orders,
+                    actor_feats,
+                    enemy_kind_idx: case.enemy_kind_idx,
+                    enemy_mask: case.enemy_mask,
+                    enemy_feats: case.enemy_feats,
+                    ally_kind_idx: case.ally_kind_idx,
+                    ally_mask: case.ally_mask,
+                    ally_feats: case.ally_feats,
+                };
+                let raw = bundle.forward(&input, false);
+                check_slice(
+                    &case.name,
+                    "raw.action",
+                    &raw.action_logits,
+                    &case.expected_raw.action_logits,
+                );
+                check_slice(
+                    &case.name,
+                    "raw.move",
+                    &raw.move_params,
+                    &case.expected_raw.move_params,
+                );
+                check_slice(
+                    &case.name,
+                    "raw.target",
+                    &raw.target_logits,
+                    &case.expected_raw.target_logits,
+                );
+                check_slice(
+                    &case.name,
+                    "raw.ability",
+                    &raw.ability_logits,
+                    &case.expected_raw.ability_logits,
+                );
+                let cal = bundle.forward(&input, true);
+                check_slice(
+                    &case.name,
+                    "cal.action",
+                    &cal.action_logits,
+                    &case.expected_calibrated.action_logits,
+                );
+                check_slice(
+                    &case.name,
+                    "cal.move",
+                    &cal.move_params,
+                    &case.expected_calibrated.move_params,
+                );
+                check_slice(
+                    &case.name,
+                    "cal.target",
+                    &cal.target_logits,
+                    &case.expected_calibrated.target_logits,
+                );
+                check_slice(
+                    &case.name,
+                    "cal.ability",
+                    &cal.ability_logits,
+                    &case.expected_calibrated.ability_logits,
+                );
+            }
+            for wcase in &golden.worker_cases {
+                let actual = bundle
+                    .worker_forward(wcase.enemy_kind_idx, &wcase.worker_feats)
+                    .expect("worker_policy present in bundle");
+                check_slice(&wcase.name, "worker", &actual, &wcase.expected_logits);
+            }
+            for w2case in &golden.worker_v2_cases {
+                let actual = bundle
+                    .worker_v2_forward(w2case.enemy_kind_idx, &w2case.worker_v2_feats)
+                    .expect("worker_policy_v2 present in bundle");
+                check_slice(&w2case.name, "worker_v2", &actual, &w2case.expected_logits);
+            }
         }
-
-        for wcase in &golden.worker_cases {
-            let actual = bundle
-                .worker_forward(wcase.enemy_kind_idx, &wcase.worker_feats)
-                .expect("worker_policy present in bundle");
-            check_slice(&wcase.name, "worker", &actual, &wcase.expected_logits);
+        if worker_v2_golden_path.is_file() {
+            #[derive(Deserialize)]
+            struct WorkerV2OnlyFile {
+                worker_v2_cases: Vec<WorkerV2Case>,
+            }
+            let w2f: WorkerV2OnlyFile = serde_json::from_str(
+                &std::fs::read_to_string(&worker_v2_golden_path)
+                    .expect("read worker_v2_golden_vectors.json"),
+            )
+            .expect("parse worker_v2_golden_vectors.json");
+            assert!(!w2f.worker_v2_cases.is_empty());
+            n_worker_v2 += w2f.worker_v2_cases.len();
+            for w2case in &w2f.worker_v2_cases {
+                let actual = bundle
+                    .worker_v2_forward(w2case.enemy_kind_idx, &w2case.worker_v2_feats)
+                    .expect("worker_policy_v2 present in bundle");
+                check_slice(&w2case.name, "worker_v2", &actual, &w2case.expected_logits);
+            }
         }
         assert!(global_max_diff < 1e-4);
         eprintln!(
-            "pro_combat_v2 golden parity: {} combat cases + {} worker cases, max_abs_diff = {:.3e}",
-            golden.combat_cases.len(),
-            golden.worker_cases.len(),
-            global_max_diff
+            "pro_combat_v2 golden parity: {} combat cases + {} worker cases + {} worker_v2 cases, max_abs_diff = {:.3e}",
+            n_combat, n_worker, n_worker_v2, global_max_diff
         );
     }
 
     #[cfg(feature = "pro-sparring")]
     #[test]
+    #[ignore = "requires embedded weights or MOTHMAN_PRO_WEIGHTS"]
     fn embedded_pro_combat_v2_plans_front_and_workers_across_races() {
         let mut state = ProPolicyState::default();
-        let fallback_path = {
-            let v21 = PathBuf::from(
-                "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
-            );
-            if v21.is_file() {
-                v21
-            } else {
-                PathBuf::from(
-                    "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models/pro_combat_v2.json",
-                )
-            }
-        };
+        let weights_path = env::var_os("MOTHMAN_PRO_WEIGHTS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         state
             .configure(ProPolicyConfig {
                 policy: CombatPolicy::ProImitation,
-                weights_path: None,
+                weights_path,
                 log_path: None,
                 temperature: 0.0,
                 seed: 7,
             })
-            .expect("configure embedded pro_combat_v2 bundle");
-        if !state.has_model() {
-            if !fallback_path.is_file() {
-                return;
-            }
-            state
-                .configure(ProPolicyConfig {
-                    policy: CombatPolicy::ProImitation,
-                    weights_path: Some(fallback_path),
-                    log_path: None,
-                    temperature: 0.0,
-                    seed: 7,
-                })
-                .expect("load fallback pro_combat_v2 bundle");
-        }
+            .expect("configure embedded or MOTHMAN_PRO_WEIGHTS pro_combat_v2 bundle");
         assert!(state.logger.is_none());
         assert!(state.has_model());
+        assert!(state.weights_sha256().is_some_and(|s| s.len() == 64));
         assert!(state.has_worker_policy());
 
         let map = test_map([0xff; 32]);
@@ -4717,25 +6661,196 @@ mod tests {
         assert_eq!(e2, e3);
     }
 
+    fn zero_linear(out_dim: usize, in_dim: usize, bias: Vec<f32>) -> LinearLayer {
+        assert_eq!(bias.len(), out_dim);
+        LinearLayer {
+            w: vec![vec![0.0_f32; in_dim]; out_dim],
+            b: bias,
+        }
+    }
+
+    fn synthetic_test_bundle(
+        action_bias: [f32; NUM_ACTIONS],
+        worker_v2_bias: Option<[f32; NUM_WORKER_V2_ACTIONS]>,
+    ) -> ProCombatBundle {
+        let unit_ids = vec![
+            0, 45, 48, 49, 50, 51, 54, 73, 74, 75, 76, 77, 84, 104, 105, 107, 109, 110, 111, 112,
+            126, 311,
+        ];
+        let unit_props = unit_ids
+            .iter()
+            .map(|&id| match id {
+                45 | 84 | 104 => [0.1, 0.0, 0.5, 0.2, 0.0, 1.0, 0.0, 0.0],
+                112 => [0.0, 6.0, 0.6, 0.5, 1.0, 0.0, 0.0, 0.0],
+                _ => [5.0, 5.0, 0.5, 0.4, 0.0, 0.0, 0.0, 0.0],
+            })
+            .collect::<Vec<_>>();
+        let mut abilities = Vec::with_capacity(NUM_ABILITIES);
+        for idx in 0..NUM_ABILITIES {
+            let (name, target_kind, api, actors, range, energy, upgrade) = match idx {
+                0 => ("Stimpack", "none", 3675, vec![48, 51], 0.0, 0, 15),
+                1 => ("Snipe", "unit_enemy", 2714, vec![50], 10.0, 50, 0),
+                2 => ("PsiStorm", "point", 1036, vec![75], 9.0, 75, 52),
+                3 => ("FungalGrowth", "point", 74, vec![111], 10.0, 75, 0),
+                4 => ("Transfuse", "unit_ally", 1664, vec![126], 7.0, 50, 0),
+                5 => ("KD8Charge", "point", 2588, vec![49], 5.0, 0, 0),
+                6 => ("AdeptShade", "point", 2544, vec![311], 14.0, 0, 0),
+                7 => ("CorrosiveBile", "point", 2338, vec![688], 9.0, 0, 0),
+                13 => ("Blink", "point", 3687, vec![74], 8.0, 0, 87),
+                _ => ("Placeholder", "none", 9000 + idx as u32, vec![], 0.0, 0, 0),
+            };
+            abilities.push(AbilityMeta {
+                index: idx,
+                name: name.to_string(),
+                target_kind: target_kind.to_string(),
+                base75689_api_id: api,
+                actor_unit_ids: actors,
+                cast_range: range,
+                energy_cost: energy,
+                upgrade_id: upgrade,
+            });
+        }
+        let fused_dim = UNIT_EMB_DIM
+            + PREV_HISTORY_LEN * PREV_EMB_DIM
+            + ACTOR_FEAT_DIM
+            + 2 * ENEMY_HIDDEN_DIM
+            + 2 * ALLY_HIDDEN_DIM;
+        let weights = ModelWeights {
+            unit_emb: vec![vec![0.0_f32; UNIT_EMB_DIM]; unit_ids.len()],
+            prev_emb: vec![vec![0.0_f32; PREV_EMB_DIM]; NUM_ACTIONS + 1],
+            enemy_fc1: zero_linear(
+                ENEMY_HIDDEN_DIM,
+                UNIT_EMB_DIM + ENEMY_FEAT_DIM,
+                vec![0.0; ENEMY_HIDDEN_DIM],
+            ),
+            enemy_fc2: zero_linear(
+                ENEMY_HIDDEN_DIM,
+                ENEMY_HIDDEN_DIM,
+                vec![0.0; ENEMY_HIDDEN_DIM],
+            ),
+            ally_fc1: zero_linear(
+                ALLY_HIDDEN_DIM,
+                UNIT_EMB_DIM + ALLY_FEAT_DIM,
+                vec![0.0; ALLY_HIDDEN_DIM],
+            ),
+            fc0: zero_linear(BACKBONE_DIM, fused_dim, vec![0.0; BACKBONE_DIM]),
+            ln0: LayerNormParams {
+                w: vec![1.0; BACKBONE_DIM],
+                b: vec![0.0; BACKBONE_DIM],
+            },
+            fc1: zero_linear(BACKBONE_DIM, BACKBONE_DIM, vec![0.0; BACKBONE_DIM]),
+            ln1: LayerNormParams {
+                w: vec![1.0; BACKBONE_DIM],
+                b: vec![0.0; BACKBONE_DIM],
+            },
+            fc2: zero_linear(HEAD_HIDDEN_DIM, BACKBONE_DIM, vec![0.0; HEAD_HIDDEN_DIM]),
+            action_heads: [
+                zero_linear(NUM_ACTIONS, HEAD_HIDDEN_DIM, action_bias.to_vec()),
+                zero_linear(NUM_ACTIONS, HEAD_HIDDEN_DIM, action_bias.to_vec()),
+                zero_linear(NUM_ACTIONS, HEAD_HIDDEN_DIM, action_bias.to_vec()),
+            ],
+            move_heads: [
+                zero_linear(3, HEAD_HIDDEN_DIM, vec![1.0, 0.0, 1.0]),
+                zero_linear(3, HEAD_HIDDEN_DIM, vec![1.0, 0.0, 1.0]),
+                zero_linear(3, HEAD_HIDDEN_DIM, vec![1.0, 0.0, 1.0]),
+            ],
+            target_q: zero_linear(
+                ENEMY_HIDDEN_DIM,
+                HEAD_HIDDEN_DIM,
+                vec![0.0; ENEMY_HIDDEN_DIM],
+            ),
+            target_k: zero_linear(
+                ENEMY_HIDDEN_DIM,
+                ENEMY_HIDDEN_DIM,
+                vec![0.0; ENEMY_HIDDEN_DIM],
+            ),
+            target_b: zero_linear(1, ENEMY_HIDDEN_DIM, vec![0.0]),
+            ability_head: zero_linear(NUM_ABILITIES, HEAD_HIDDEN_DIM, vec![0.0; NUM_ABILITIES]),
+        };
+        let worker_policy = Some(WorkerPolicyWeights {
+            fc1: zero_linear(
+                WORKER_HIDDEN_DIM,
+                UNIT_EMB_DIM + WORKER_FEAT_DIM,
+                vec![0.0; WORKER_HIDDEN_DIM],
+            ),
+            fc2: zero_linear(
+                WORKER_HIDDEN_DIM,
+                WORKER_HIDDEN_DIM,
+                vec![0.0; WORKER_HIDDEN_DIM],
+            ),
+            out: zero_linear(
+                NUM_WORKER_ACTIONS,
+                WORKER_HIDDEN_DIM,
+                vec![0.0, 0.0, 1.0, 0.0, 0.0],
+            ),
+        });
+        let worker_policy_v2 = worker_v2_bias.map(|bias| WorkerPolicyV2Weights {
+            fc1: zero_linear(
+                WORKER_V2_H1_DIM,
+                UNIT_EMB_DIM + WORKER_V2_FEAT_DIM,
+                vec![0.0; WORKER_V2_H1_DIM],
+            ),
+            fc2: zero_linear(
+                WORKER_V2_H2_DIM,
+                WORKER_V2_H1_DIM,
+                vec![0.0; WORKER_V2_H2_DIM],
+            ),
+            out: zero_linear(NUM_WORKER_V2_ACTIONS, WORKER_V2_H2_DIM, bias.to_vec()),
+        });
+        let bundle = ProCombatBundle {
+            schema: SCHEMA_VERSION,
+            name: SCHEMA_NAME.to_string(),
+            ln_eps: LN_EPS,
+            unit_ids,
+            unit_props,
+            abilities,
+            calibration: BTreeMap::new(),
+            spell_thresholds: BTreeMap::new(),
+            weights,
+            worker_policy,
+            worker_policy_v2,
+        };
+        bundle.validate().expect("synthetic bundle valid");
+        bundle
+    }
+
+    fn state_with_synthetic_bundle(
+        policy: CombatPolicy,
+        seed: u64,
+        log_path: Option<PathBuf>,
+        action_bias: [f32; NUM_ACTIONS],
+        worker_v2_bias: Option<[f32; NUM_WORKER_V2_ACTIONS]>,
+    ) -> ProPolicyState {
+        let logger = log_path.as_ref().map(|p| {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .expect("open test trajectory log");
+            Mutex::new(BufWriter::with_capacity(64 * 1024, file))
+        });
+        ProPolicyState {
+            config: ProPolicyConfig {
+                policy,
+                weights_path: None,
+                log_path,
+                temperature: 0.0,
+                seed,
+            },
+            model: Some(Arc::new(synthetic_test_bundle(action_bias, worker_v2_bias))),
+            weights_sha256: Some(sha256_hex(b"synthetic-test-bundle")),
+            logger,
+            tracks: HashMap::new(),
+            recent_aoe_casts: Vec::new(),
+        }
+    }
+
     #[test]
     fn trajectory_logger_schema_zero_overhead_and_pro_hybrid_tactical_overlays() {
-        let model_path = PathBuf::from(
-            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
-        );
-        if !model_path.is_file() {
-            return;
-        }
+        let mut atk_bias = [0.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 2.0; // AttackPointNear
         // 1. Zero-overhead when log_path is None.
-        let mut quiet = ProPolicyState::default();
-        quiet
-            .configure(ProPolicyConfig {
-                policy: CombatPolicy::ProHybrid,
-                weights_path: Some(model_path.clone()),
-                log_path: None,
-                temperature: 0.0,
-                seed: 11,
-            })
-            .expect("configure quiet hybrid");
+        let quiet = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 11, None, atk_bias, None);
         assert!(quiet.logger.is_none());
 
         // 2. Opt-in JSONL logger writes exact combat + worker schema with live slots populated.
@@ -4745,16 +6860,13 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&tmp_log);
 
-        let mut state = ProPolicyState::default();
-        state
-            .configure(ProPolicyConfig {
-                policy: CombatPolicy::ProHybrid,
-                weights_path: Some(model_path),
-                log_path: Some(tmp_log.clone()),
-                temperature: 0.0,
-                seed: 11,
-            })
-            .expect("configure logged hybrid");
+        let mut state = state_with_synthetic_bundle(
+            CombatPolicy::ProHybrid,
+            11,
+            Some(tmp_log.clone()),
+            atk_bias,
+            None,
+        );
         assert!(state.logger.is_some());
 
         let map = test_map([0xff; 32]);
@@ -4887,34 +6999,12 @@ mod tests {
         );
     }
 
-    fn v23_test_model_path() -> Option<PathBuf> {
-        for cand in [
-            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2.2-stage2/models-v2.2/balanced/pro_combat_v2.json",
-            "/home/sjaconette/sc2-local-arena/eval-loop/runtime/checks/pro-combat-v2-20261227/models-v2.1/pro_combat_v2.json",
-        ] {
-            let p = PathBuf::from(cand);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        None
-    }
-
     #[test]
     fn v23_pro_hybrid_blink_requires_exposure_active_damage_cooldown_and_short_stride() {
-        let Some(model_path) = v23_test_model_path() else {
-            return;
-        };
-        let mut state = ProPolicyState::default();
-        state
-            .configure(ProPolicyConfig {
-                policy: CombatPolicy::ProHybrid,
-                weights_path: Some(model_path),
-                log_path: None,
-                temperature: 0.0,
-                seed: 1,
-            })
-            .expect("configure hybrid");
+        let mut atk_bias = [0.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 2.0;
+        let mut state =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
 
         let map = test_map([0xff; 32]);
         let mut data = UnitData::default();
@@ -5093,9 +7183,16 @@ mod tests {
             action_logits: [0.0; NUM_ACTIONS],
             move_params: [-1.0, 0.0, 1.5], // backward vector
             target_logits: [1.0; K_ENEMIES],
-            ability_logits: [0.0; NUM_ABILITIES],
+            ability_logits: vec![0.0; NUM_ABILITIES],
         };
         let cadence = Cadence::for_temperature(0.0);
+        let mut front_ctx = FrontContext {
+            ranged_center: None,
+            frontline_center: None,
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
 
         // 1. Sieged Tank (32) with high cooldown (> 6.0) is blocked from mid-reload DirectTarget spam.
         let mut sieged = unit(1, 32, 5.0, 8.0);
@@ -5111,6 +7208,8 @@ mod tests {
             (1.0, 0.0),
             &[&enemy],
             &[],
+            &mut front_ctx,
+            None,
             None,
             &[],
             None,
@@ -5137,6 +7236,8 @@ mod tests {
             (1.0, 0.0),
             &[&enemy],
             &[],
+            &mut front_ctx,
+            None,
             None,
             &[],
             None,
@@ -5237,6 +7338,8 @@ mod tests {
             (1.0, 0.0),
             &[&enemy],
             &[],
+            &mut front_ctx,
+            None,
             None,
             &[],
             None,
@@ -5258,18 +7361,12 @@ mod tests {
             other => panic!("expected Target::Point, got {other:?}"),
         }
 
-        // 6. Active cast guard + worker 12-loop cooldown with real bundle if present.
-        if let Some(model_path) = v23_test_model_path() {
-            let mut state = ProPolicyState::default();
-            state
-                .configure(ProPolicyConfig {
-                    policy: CombatPolicy::ProImitation,
-                    weights_path: Some(model_path),
-                    log_path: None,
-                    temperature: 0.0,
-                    seed: 3,
-                })
-                .expect("configure imitation");
+        // 6. Active cast guard + worker 12-loop cooldown (self-contained synthetic bundle).
+        {
+            let mut atk_bias = [0.0_f32; NUM_ACTIONS];
+            atk_bias[1] = 2.0;
+            let mut state =
+                state_with_synthetic_bundle(CombatPolicy::ProImitation, 3, None, atk_bias, None);
 
             let mut ghost = unit(10, 50, 5.0, 8.0);
             ghost.orders.push(Order {
@@ -5310,19 +7407,10 @@ mod tests {
 
     #[test]
     fn v23_squad_wide_stim_batches_bio_and_enforces_front_cooldown() {
-        let Some(model_path) = v23_test_model_path() else {
-            return;
-        };
-        let mut state = ProPolicyState::default();
-        state
-            .configure(ProPolicyConfig {
-                policy: CombatPolicy::ProHybrid,
-                weights_path: Some(model_path),
-                log_path: None,
-                temperature: 0.0,
-                seed: 5,
-            })
-            .expect("configure hybrid");
+        let mut atk_bias = [0.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 2.0;
+        let mut state =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 5, None, atk_bias, None);
 
         let map = test_map([0xff; 32]);
         let mut data = UnitData::default();
@@ -5704,9 +7792,16 @@ mod tests {
             action_logits: [0.0; NUM_ACTIONS],
             move_params: [1.0, 0.0, 1.5],
             target_logits: [0.0; K_ENEMIES],
-            ability_logits: [0.0; NUM_ABILITIES],
+            ability_logits: vec![0.0; NUM_ABILITIES],
         };
         let cadence = Cadence::for_temperature(0.0);
+        let mut front_ctx = FrontContext {
+            ranged_center: None,
+            frontline_center: None,
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
 
         let dec = execute_action(
             &world,
@@ -5719,7 +7814,9 @@ mod tests {
             (1.0, 0.0),
             &[&stalker],
             &[&scv],
+            &mut front_ctx,
             Some((4.0, 8.0)),
+            None,
             &[],
             None,
             None,
@@ -5755,7 +7852,9 @@ mod tests {
             (1.0, 0.0),
             &[&stalker],
             &[&scv],
+            &mut front_ctx,
             Some((2.0, 8.0)),
+            None,
             &[],
             None,
             None,
@@ -5768,6 +7867,1119 @@ mod tests {
         assert!(
             dec_safe.is_none(),
             "safe empty Medivac >= 10.5t from enemies must park instead of drifting back in"
+        );
+    }
+
+    #[test]
+    fn v25_decoupled_spell_trigger_and_active_decoding_break_noop_paralysis() {
+        let mut noop_bias = [-1e9_f32; NUM_ACTIONS];
+        noop_bias[0] = 3.0;
+        noop_bias[1] = 0.5;
+        noop_bias[11] = -1.2;
+        let bundle = synthetic_test_bundle(noop_bias, None);
+        assert!((bundle.spell_threshold(3675) - 0.065).abs() < 1e-5);
+        assert!((bundle.spell_threshold(2544) - 0.032).abs() < 1e-5);
+        assert!((bundle.spell_threshold(74) - 0.14).abs() < 1e-5);
+
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105,
+            UnitType {
+                race: 2,
+                movement_speed: 4.13,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        let mut world = World {
+            tick: 240,
+            ..World::default()
+        };
+        world.upgrades.push(15);
+        let mut marine = unit(1, 48, 8.0, 8.0);
+        marine.health = 55.0;
+        marine.health_max = 55.0;
+        marine.ready = Some(vec![380]);
+        let ling = unit(100, 105, 13.0, 8.0);
+        world.allies.insert(1, marine.clone());
+        world.enemies.insert(100, ling.clone());
+
+        // Even when NoOp (0) dominates raw logits (+3.0 vs CastSelf -1.2 vs AttackNear +0.5),
+        // P(CastSelf | Act-13) = exp(-1.2)/(exp(0.5)+exp(-1.2)) ~ 0.154 >= 0.065 triggers Stimpack!
+        let stim_meta = bundle
+            .abilities
+            .iter()
+            .find(|a| a.base75689_api_id == 3675)
+            .expect("Stimpack meta");
+        let dummy_out = ForwardOutput {
+            action_logits: noop_bias,
+            move_params: [1.0, 0.0, 1.0],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: vec![0.0; bundle.abilities.len()],
+        };
+        let triggered = try_trigger_calibrated_spell(
+            &bundle,
+            &world,
+            &data,
+            &marine,
+            &noop_bias,
+            Some(stim_meta),
+            None,
+            None,
+            &[&ling],
+            &[],
+            None,
+            false,
+            5.0,
+            1.0,
+            0.0,
+            &dummy_out,
+            (1.0, 0.0),
+        );
+        assert_eq!(
+            triggered,
+            Some(11),
+            "decoupled threshold must fire CastSelf (Stim) despite NoOp dominating raw argmax"
+        );
+
+        // Invariant #1: ProImitation and ProHybrid execute identical combat decisions in plan_front.
+        let mut st_imit =
+            state_with_synthetic_bundle(CombatPolicy::ProImitation, 7, None, noop_bias, None);
+        let mut st_hyb =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 7, None, noop_bias, None);
+        let map = test_map([0xff; 32]);
+        st_imit.observe(&world);
+        st_hyb.observe(&world);
+        let frame = FramePerception::new(&world);
+        let p_imit = st_imit.plan_front(&frame, &data, &map, &[1], &[], false);
+        let p_hyb = st_hyb.plan_front(&frame, &data, &map, &[1], &[], true);
+        assert_eq!(p_imit.len(), p_hyb.len());
+        for (a, b) in p_imit.iter().zip(&p_hyb) {
+            assert_eq!(a.tags, b.tags);
+            assert_eq!(a.order.ability, b.order.ability);
+            assert_eq!(a.order.target, b.order.target);
+            assert_eq!(a.order.point, b.order.point);
+        }
+    }
+
+    #[test]
+    fn v25_cliff_jumper_backline_standoff_aoe_dedup_and_transfuse() {
+        // 16x16 map with a vertical unwalkable cliff at x=6 (column 6 = 0, columns 0..6 and 7..16 pathable).
+        let mut pathing = [0xff_u8; 32];
+        for y in 0..16 {
+            let bit_idx = y * 16 + 6;
+            pathing[bit_idx / 8] &= !(1u8 << (7 - (bit_idx % 8)));
+        }
+        let map = test_map(pathing);
+        let mut data = UnitData::default();
+        for &(id, race, spd, gr, ar) in &[
+            (49u32, 1i32, 5.25f32, 5.0f32, 0.0f32),
+            (48, 1, 3.15, 5.0, 5.0),
+            (111, 2, 3.15, 0.0, 0.0),
+            (109, 2, 4.13, 1.0, 0.0),
+            (107, 2, 3.15, 6.0, 6.0),
+            (126, 2, 1.31, 5.0, 7.0),
+            (105, 2, 4.13, 0.1, 0.0),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    movement_speed: spd,
+                    ground_range: gr,
+                    air_range: ar,
+                    ..Default::default()
+                },
+            );
+        }
+        let world = World {
+            tick: 240,
+            ..World::default()
+        };
+
+        // 1. Reaper (49) at x=8 moving west (-1, 0) by 4t crosses the cliff at x=6 -> lands at x=4!
+        let reaper = unit(1, 49, 8.0, 8.0);
+        let marine = unit(2, 48, 8.0, 8.0);
+        let reaper_dest =
+            resolve_move_destination(&world, &data, &map, &reaper, std::f64::consts::PI, 4.0, &[]);
+        let marine_dest =
+            resolve_move_destination(&world, &data, &map, &marine, std::f64::consts::PI, 4.0, &[]);
+        assert!(
+            reaper_dest.is_some_and(|(x, _)| x < 5.5),
+            "Reaper must cliff-jump across x=6, got {reaper_dest:?}"
+        );
+        assert!(
+            marine_dest.is_none_or(|(x, _)| x > 6.0),
+            "ground Marine must not walk through cliff x=6, got {marine_dest:?}"
+        );
+
+        // 2. Zero-weapon Infestor (111) holds backline standoff behind ranged/frontline allies.
+        let infestor = unit(10, 111, 10.5, 8.0);
+        let ultra = unit(11, 109, 11.0, 8.0);
+        let hydra = unit(12, 107, 9.0, 8.0);
+        let mut e1 = unit(100, 48, 14.0, 8.0);
+        let mut e2 = unit(101, 48, 14.2, 8.5);
+        let e3 = unit(102, 48, 14.0, 13.0);
+        e1.health = 55.0;
+        e2.health = 55.0;
+        let mut ctx = FrontContext {
+            ranged_center: Some((9.0, 8.0)),
+            frontline_center: Some((11.0, 8.0)),
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
+        let dummy_out = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [1.0, 0.0, 1.5],
+            target_logits: [0.0; K_ENEMIES],
+            ability_logits: vec![0.0; NUM_ABILITIES],
+        };
+        let dec_standoff = execute_action(
+            &world,
+            &data,
+            &test_map([0xff; 32]),
+            &infestor,
+            &data.units[&111],
+            1,
+            &dummy_out,
+            (1.0, 0.0),
+            &[&e1, &e2, &e3],
+            &[&ultra, &hydra],
+            &mut ctx,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Cadence::for_temperature(0.0),
+        )
+        .expect("Infestor too close to frontline should step back to backline standoff");
+        match dec_standoff.target {
+            Target::Point { x, .. } => assert!(
+                x < infestor.x - 1.0,
+                "Infestor must retreat behind ranged center x=9 (not walk into Bio at x=14), got x={x}"
+            ),
+            other => panic!("expected MOVE point, got {other:?}"),
+        }
+
+        // 3. AOE cluster maximization + tick dedup: 1st Fungal targets the 2-Marine cluster (14, 8.2),
+        //    2nd Fungal on the same tick avoids reserved point and targets the 2nd cluster (14, 13).
+        let pt1 = choose_aoe_target_point(
+            &data,
+            &infestor,
+            FUNGAL_ABILITY,
+            10.0,
+            &[&e1, &e2, &e3],
+            &[&ultra, &hydra],
+            &mut ctx,
+        )
+        .expect("first Fungal picks cluster");
+        assert!(
+            pt1.1 < 9.5,
+            "1st Fungal should target 2-Marine cluster near y=8.25, got {pt1:?}"
+        );
+        let pt2 = choose_aoe_target_point(
+            &data,
+            &infestor,
+            FUNGAL_ABILITY,
+            10.0,
+            &[&e1, &e2, &e3],
+            &[&ultra, &hydra],
+            &mut ctx,
+        )
+        .expect("second Fungal picks unreserved cluster");
+        assert!(
+            pt2.1 > 11.5,
+            "2nd Fungal on same tick must deduplicate onto y=13 cluster, got {pt2:?}"
+        );
+
+        // 4. Transfuse ignores a lightly-wounded 35-HP Zergling and prioritizes a wounded 175-HP Queen.
+        let queen = unit(20, 126, 8.0, 8.0);
+        let mut ling = unit(21, 105, 9.0, 8.0);
+        ling.health = 18.0;
+        ling.health_max = 35.0;
+        let mut hurt_queen = unit(22, 126, 9.5, 8.0);
+        hurt_queen.health = 80.0;
+        hurt_queen.health_max = 175.0;
+        assert!(
+            choose_transfuse_patient(&queen, &data, &[&ling], 9.0).is_none(),
+            "must not waste 50 energy transfusing a 35-HP Zergling missing 17 HP"
+        );
+        let patient = choose_transfuse_patient(&queen, &data, &[&ling, &hurt_queen], 9.0)
+            .expect("must transfuse wounded 175-HP Queen");
+        assert_eq!(patient.tag, 22);
+    }
+
+    #[test]
+    fn v25_passive_deprioritization_mineral_sweep_and_scv_repair() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            45,
+            UnitType {
+                race: 1,
+                movement_speed: 3.94,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            130,
+            UnitType {
+                race: 1,
+                structure: true,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            86,
+            UnitType {
+                race: 2,
+                structure: true,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105,
+            UnitType {
+                race: 2,
+                movement_speed: 4.13,
+                ground_range: 0.1,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            107,
+            UnitType {
+                race: 2,
+                movement_speed: 3.15,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+
+        // 1. Passive Overseer (129) and Larva (151) are recognized as passive non-threats.
+        assert!(is_passive_non_threat(&unit(1, 129, 0.0, 0.0)));
+        assert!(is_passive_non_threat(&unit(2, 151, 0.0, 0.0)));
+        assert!(!is_passive_non_threat(&unit(3, 104, 0.0, 0.0)));
+
+        // 2. Damaged Planetary Fortress (130) pulls SCV to REPAIR (316) instead of fleeing!
+        let mut world = World {
+            tick: 240,
+            minerals: 200,
+            ..World::default()
+        };
+        let mut pf = unit(10, 130, 8.0, 8.0);
+        pf.health = 900.0;
+        pf.health_max = 1500.0;
+        pf.progress = 1.0;
+        let scv = unit(11, 45, 6.5, 8.0);
+        let ling = unit(100, 105, 11.0, 8.0);
+        world.allies.insert(10, pf);
+        world.allies.insert(11, scv);
+        world.enemies.insert(100, ling);
+
+        let repair_tgt = find_repair_target(&world, &data, &world.allies[&11])
+            .expect("damaged PF within 10t must be selected for SCV Repair");
+        assert_eq!(repair_tgt.tag, 10);
+
+        // 3. Enemy Hatchery with fogged mineral patch triggers mineral-line centroid detection.
+        let mut w2 = World {
+            tick: 700,
+            ..World::default()
+        };
+        let mut hatch = unit(200, 86, 10.0, 10.0);
+        hatch.progress = 1.0;
+        let mut patch = unit(300, 146, 14.0, 12.0);
+        patch.mineral_contents = 1500;
+        w2.enemies.insert(200, hatch);
+        w2.neutral.insert(300, patch);
+        w2.allies.insert(1, unit(1, 107, 5.0, 8.0));
+        let centroid = mineral_line_centroid_for_hall(&w2, &w2.enemies[&200])
+            .expect("adjacent mineral patch found");
+        assert!((centroid.0 - 14.0).abs() < 1e-3 && (centroid.1 - 12.0).abs() < 1e-3);
+        // Because world.visibility_map is None (visibility == None != Some(2)), ProHybrid front
+        // triggers to sweep behind the Hatchery toward the mineral line!
+        let clusters = active_front_clusters_for_policy(&w2, &data, &[1], CombatPolicy::ProHybrid);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].tags, vec![1]);
+
+        let _ = map;
+    }
+
+    #[test]
+    fn b1_batch_proposals_preserves_exact_point_spell_coordinates() {
+        let map = test_map([0xff; 32]);
+        let mut world = World::default();
+        world.allies.insert(1, unit(1, 688, 4.0, 7.0));
+        world.allies.insert(2, unit(2, 688, 5.0, 9.0));
+        world.allies.insert(3, unit(3, 75, 4.0, 7.0));
+        world.allies.insert(4, unit(4, 75, 5.0, 9.0));
+
+        let decisions = vec![
+            UnitDecision {
+                tag: 1,
+                kind: 688,
+                ability: CORROSIVE_BILE_ABILITY,
+                target: Target::Point { x: 10.0, y: 6.0 },
+                intent: Intent::Routine,
+                move_dir: None,
+            },
+            UnitDecision {
+                tag: 2,
+                kind: 688,
+                ability: CORROSIVE_BILE_ABILITY,
+                target: Target::Point { x: 10.0, y: 10.0 },
+                intent: Intent::Routine,
+                move_dir: None,
+            },
+            UnitDecision {
+                tag: 3,
+                kind: 75,
+                ability: PSI_STORM_ABILITY,
+                target: Target::Point { x: 11.0, y: 6.5 },
+                intent: Intent::Routine,
+                move_dir: None,
+            },
+            UnitDecision {
+                tag: 4,
+                kind: 75,
+                ability: PSI_STORM_ABILITY,
+                target: Target::Point { x: 11.0, y: 9.5 },
+                intent: Intent::Routine,
+                move_dir: None,
+            },
+        ];
+        let proposals = batch_proposals(&world, &map, decisions);
+        assert_eq!(
+            proposals.len(),
+            4,
+            "point spells must never merge or centroid-average across casters"
+        );
+        let by_tag: BTreeMap<u64, (u32, Option<(f32, f32)>)> = proposals
+            .iter()
+            .map(|p| {
+                assert_eq!(p.tags.len(), 1);
+                (p.tags[0], (p.order.ability, p.order.point))
+            })
+            .collect();
+        assert_eq!(by_tag[&1], (CORROSIVE_BILE_ABILITY, Some((10.0, 6.0))));
+        assert_eq!(by_tag[&2], (CORROSIVE_BILE_ABILITY, Some((10.0, 10.0))));
+        assert_eq!(by_tag[&3], (PSI_STORM_ABILITY, Some((11.0, 6.5))));
+        assert_eq!(by_tag[&4], (PSI_STORM_ABILITY, Some((11.0, 9.5))));
+    }
+
+    #[test]
+    fn b2_friendly_fire_storm_cross_tick_dedup_and_targeted_spell_attributes() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        data.units.insert(
+            75,
+            UnitType {
+                race: 3,
+                movement_speed: 2.82,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            73,
+            UnitType {
+                race: 3,
+                movement_speed: 3.15,
+                ground_range: 0.1,
+                attributes: vec![ATTR_BIOLOGICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            105,
+            UnitType {
+                race: 2,
+                movement_speed: 4.13,
+                ground_range: 0.1,
+                attributes: vec![ATTR_BIOLOGICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            50,
+            UnitType {
+                race: 1,
+                movement_speed: 3.94,
+                ground_range: 6.0,
+                air_range: 6.0,
+                attributes: vec![ATTR_BIOLOGICAL],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            74,
+            UnitType {
+                race: 3,
+                movement_speed: 4.13,
+                ground_range: 6.0,
+                air_range: 6.0,
+                attributes: vec![2, 4], // Armored + Mechanical (NOT Biological)
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            109,
+            UnitType {
+                race: 2,
+                movement_speed: 4.13,
+                ground_range: 1.0,
+                attributes: vec![2, ATTR_BIOLOGICAL, ATTR_MASSIVE],
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            78,
+            UnitType {
+                race: 3,
+                movement_speed: 5.95,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            52,
+            UnitType {
+                race: 1,
+                movement_speed: 2.62,
+                ground_range: 7.0,
+                attributes: vec![2, 4, ATTR_MASSIVE], // Thor (Massive)
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            83,
+            UnitType {
+                race: 3,
+                movement_speed: 3.15,
+                ground_range: 6.0,
+                attributes: vec![2, 4], // Immortal (non-Massive ground)
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            114,
+            UnitType {
+                race: 2,
+                movement_speed: 4.13,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            59,
+            UnitType {
+                race: 3,
+                structure: true,
+                attributes: vec![2, 8], // Structure
+                ..Default::default()
+            },
+        );
+
+        // 1. Exact zz_storm_friendly repro: 1 Ling + 5 friendly Zealots within 0.8t -> NO Storm!
+        let ht = unit(1, 75, 4.0, 8.0);
+        let ling = unit(100, 105, 10.0, 8.0);
+        let z1 = unit(11, 73, 10.4, 8.2);
+        let z2 = unit(12, 73, 9.6, 7.8);
+        let z3 = unit(13, 73, 10.2, 8.5);
+        let z4 = unit(14, 73, 9.8, 8.4);
+        let z5 = unit(15, 73, 10.5, 7.7);
+        let mut ctx = FrontContext {
+            ranged_center: Some((4.0, 8.0)),
+            frontline_center: Some((10.0, 8.0)),
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
+        assert!(
+            choose_aoe_target_point(
+                &data,
+                &ht,
+                PSI_STORM_ABILITY,
+                9.0,
+                &[&ling],
+                &[&z1, &z2, &z3, &z4, &z5],
+                &mut ctx,
+            )
+            .is_none(),
+            "Storm must NOT cast onto 1 Zergling surrounded by 5 friendly Zealots"
+        );
+
+        // Clean enemy cluster -> Storm fires; cross-tick accepted Storm blocks 2nd HT at tick + 8.
+        let ling2 = unit(101, 105, 10.3, 8.2);
+        let pt = choose_aoe_target_point(
+            &data,
+            &ht,
+            PSI_STORM_ABILITY,
+            9.0,
+            &[&ling, &ling2],
+            &[],
+            &mut ctx,
+        )
+        .expect("clean enemy cluster fires Storm");
+        assert!((pt.0 - 10.0).abs() < 1.5);
+        // Cross-tick dedup: once accepted at tick 240, a 2nd Storm at the same spot at tick 248 is blocked.
+        let mut storm_bias = [-1e9_f32; NUM_ACTIONS];
+        storm_bias[12] = 3.0;
+        let mut st =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, storm_bias, None);
+        st.accepted(
+            240,
+            PSI_STORM_ABILITY,
+            Target::Point {
+                x: pt.0 as f32,
+                y: pt.1 as f32,
+            },
+            Intent::Routine,
+            &[1],
+        );
+        let mut w_storm = World {
+            tick: 248,
+            ..World::default()
+        };
+        w_storm.upgrades.push(52);
+        let mut ht2 = unit(2, 75, 4.0, 9.0);
+        ht2.energy = 100.0;
+        ht2.ready = Some(vec![PSI_STORM_ABILITY]);
+        w_storm.allies.insert(2, ht2);
+        w_storm.enemies.insert(100, ling.clone());
+        w_storm.enemies.insert(101, ling2.clone());
+        st.observe(&w_storm);
+        let storm_props = st.plan_front(
+            &FramePerception::new(&w_storm),
+            &data,
+            &map,
+            &[2],
+            &[],
+            true,
+        );
+        assert!(
+            !storm_props
+                .iter()
+                .any(|p| p.order.ability == PSI_STORM_ABILITY),
+            "2nd HT at tick+8 must not stack duplicate Storm onto same spot"
+        );
+
+        // 2. Targeted spell attributes: Snipe (Biological only), GravitonBeam (non-Massive ground), Abduct (non-Structure).
+        let world = World {
+            tick: 240,
+            ..World::default()
+        };
+        let ghost = unit(20, 50, 4.0, 8.0);
+        let stalker = unit(201, 74, 10.0, 8.0);
+        let ultra = unit(202, 109, 10.5, 8.0);
+        let snipe_meta = AbilityMeta {
+            index: 1,
+            name: "Snipe".into(),
+            target_kind: "unit_enemy".into(),
+            base75689_api_id: SNIPE_ABILITY,
+            actor_unit_ids: vec![50],
+            cast_range: 10.0,
+            energy_cost: 50,
+            upgrade_id: 0,
+        };
+        let dummy_out = ForwardOutput {
+            action_logits: [0.0; NUM_ACTIONS],
+            move_params: [1.0, 0.0, 1.0],
+            target_logits: [5.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // prefers slot 0 (Stalker) unless filtered!
+            ability_logits: vec![0.0; NUM_ABILITIES],
+        };
+        let mut ctx2 = FrontContext {
+            ranged_center: None,
+            frontline_center: None,
+            front_axis: (1.0, 0.0),
+            enemy_aa_threats: Vec::new(),
+            reserved_aoe_points: Vec::new(),
+        };
+        let snipe_dec = execute_action(
+            &world,
+            &data,
+            &map,
+            &ghost,
+            &data.units[&50],
+            13,
+            &dummy_out,
+            (1.0, 0.0),
+            &[&stalker, &ultra],
+            &[],
+            &mut ctx2,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            Some(&snipe_meta),
+            None,
+            false,
+            false,
+            Cadence::for_temperature(0.0),
+        )
+        .expect("Snipe must fire on biological Ultralisk");
+        assert_eq!(
+            snipe_dec.target,
+            Target::Unit(202),
+            "Snipe must skip Mechanical Stalker (201) and target Biological Ultralisk (202)"
+        );
+
+        let phoenix = unit(21, 78, 4.0, 8.0);
+        let thor = unit(203, 52, 8.0, 8.0);
+        let immortal = unit(204, 83, 8.5, 8.0);
+        let grav_meta = AbilityMeta {
+            index: 8,
+            name: "GravitonBeam".into(),
+            target_kind: "unit_enemy".into(),
+            base75689_api_id: GRAVITON_BEAM_ABILITY,
+            actor_unit_ids: vec![78],
+            cast_range: 6.0,
+            energy_cost: 50,
+            upgrade_id: 0,
+        };
+        let grav_dec = execute_action(
+            &world,
+            &data,
+            &map,
+            &phoenix,
+            &data.units[&78],
+            13,
+            &dummy_out,
+            (1.0, 0.0),
+            &[&thor, &immortal],
+            &[],
+            &mut ctx2,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            Some(&grav_meta),
+            None,
+            false,
+            false,
+            Cadence::for_temperature(0.0),
+        )
+        .expect("GravitonBeam must lift non-Massive Immortal");
+        assert_eq!(
+            grav_dec.target,
+            Target::Unit(204),
+            "GravitonBeam must skip Massive Thor (203) and lift Immortal (204)"
+        );
+
+        let viper = unit(22, 114, 4.0, 8.0);
+        let nexus = unit(205, 59, 9.0, 8.0);
+        let abduct_meta = AbilityMeta {
+            index: 9,
+            name: "Abduct".into(),
+            target_kind: "unit_enemy".into(),
+            base75689_api_id: ABDUCT_ABILITY,
+            actor_unit_ids: vec![114],
+            cast_range: 9.0,
+            energy_cost: 75,
+            upgrade_id: 0,
+        };
+        let abduct_dec = execute_action(
+            &world,
+            &data,
+            &map,
+            &viper,
+            &data.units[&114],
+            13,
+            &dummy_out,
+            (1.0, 0.0),
+            &[&nexus, &thor],
+            &[],
+            &mut ctx2,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            Some(&abduct_meta),
+            None,
+            false,
+            false,
+            Cadence::for_temperature(0.0),
+        )
+        .expect("Abduct must pull non-Structure Thor");
+        assert_eq!(
+            abduct_dec.target,
+            Target::Unit(203),
+            "Abduct must skip Structure Nexus (205) and target Thor (203)"
+        );
+    }
+
+    #[test]
+    fn b3_queen_macro_orders_stay_out_of_front_selection() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            126,
+            UnitType {
+                race: 2,
+                movement_speed: 1.31,
+                ground_range: 5.0,
+                air_range: 7.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                race: 1,
+                movement_speed: 3.15,
+                ground_range: 5.0,
+                air_range: 5.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        world.enemies.insert(200, unit(200, 48, 12.0, 8.0));
+        for (idx, ab) in [
+            QUEEN_INJECT_ABILITY,
+            QUEEN_TUMOR_ABILITY,
+            BUILD_CREEP_TUMOR_ABILITY,
+            SPREAD_TUMOR_ABILITY,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = 10 + idx as u64;
+            let mut q = unit(tag, 126, 8.0, 8.0);
+            q.orders.push(Order {
+                ability: ab,
+                target: 0,
+                point: Some((9.0, 8.0)),
+            });
+            world.allies.insert(tag, q);
+        }
+        assert!(
+            active_front_clusters_for_policy(
+                &world,
+                &data,
+                &[10, 11, 12, 13],
+                CombatPolicy::ProHybrid,
+            )
+            .is_empty(),
+            "Queens executing 251/1694/3691/1733 must stay out of ProHybrid front selection"
+        );
+    }
+
+    #[test]
+    fn b4_active_policy_without_weights_errors_and_sha256_matches_nist() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // When no weights are embedded (normal debug test), active policy without weights_path must error.
+        if load_embedded_bundle().ok().flatten().is_none() {
+            let mut st = ProPolicyState::default();
+            let err = st
+                .configure(ProPolicyConfig {
+                    policy: CombatPolicy::ProHybrid,
+                    weights_path: None,
+                    log_path: None,
+                    temperature: 0.0,
+                    seed: 0,
+                })
+                .expect_err("ProHybrid without embedded or file weights must fail loudly");
+            assert!(err.contains("requires pro_combat_v2 weights"));
+        }
+    }
+
+    #[test]
+    fn b5_throttle_front_proposals_ranks_ready_shot_above_routine_within_cap() {
+        let proposals = vec![
+            super::super::Proposal {
+                tags: vec![1, 2, 3, 4, 5],
+                order: Order {
+                    ability: MOVE,
+                    target: 0,
+                    point: Some((2.0, 2.0)),
+                },
+                intent: Intent::Routine,
+            },
+            super::super::Proposal {
+                tags: vec![6],
+                order: Order {
+                    ability: ATTACK,
+                    target: 100,
+                    point: None,
+                },
+                intent: Intent::ReadyShot,
+            },
+            super::super::Proposal {
+                tags: vec![7, 8],
+                order: Order {
+                    ability: ATTACK,
+                    target: 0,
+                    point: Some((10.0, 10.0)),
+                },
+                intent: Intent::Routine,
+            },
+        ];
+        let kept = throttle_front_proposals(proposals, 1);
+        assert_eq!(kept.len(), 1, "cap must still be respected");
+        assert_eq!(
+            kept[0].intent,
+            Intent::ReadyShot,
+            "Intent::ReadyShot must rank strictly above larger Intent::Routine inside cap"
+        );
+        assert_eq!(kept[0].tags, vec![6]);
+    }
+
+    #[test]
+    fn b6_overseer_and_siege_overseer_passive_while_overlord_transport_seeds_front() {
+        let mut data = UnitData::default();
+        for id in [129u32, 1912, 893] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race: 2,
+                    movement_speed: 2.62,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!is_hybrid_combat_seed_enemy(&unit(1, 129, 0.0, 0.0), &data));
+        assert!(!is_hybrid_combat_seed_enemy(
+            &unit(2, 1912, 0.0, 0.0),
+            &data
+        ));
+        assert!(is_hybrid_combat_seed_enemy(&unit(3, 893, 0.0, 0.0), &data));
+    }
+
+    #[test]
+    fn v25b_stage2_anti_thrash_attacking_drone_sweep_and_lone_flyer_cap() {
+        let map = test_map([0xff; 32]);
+        let mut data = UnitData::default();
+        for &(id, race, gr, ar, spd, structure) in &[
+            (74u32, 3i32, 6.0f32, 6.0f32, 4.13f32, false),
+            (104, 2, 0.1, 0.0, 3.94, false),
+            (84, 3, 0.1, 0.0, 3.94, false),
+            (59, 3, 0.0, 0.0, 0.0, true),
+            (48, 1, 5.0, 5.0, 3.15, false),
+            (112, 2, 0.0, 6.0, 4.72, false),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    race,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1. Stage-2 anti-thrash: busy attacking unit at dt=16 with high P(NoOp) holds order;
+        //    stale order at dt=48 refreshes cleanly (zero 16-loop thrash, zero 1-click AFK).
+        let mut high_noop_bias = [-10.0_f32; NUM_ACTIONS];
+        high_noop_bias[0] = 2.0; // P(NoOp) ~ 0.88 > 0.45
+        high_noop_bias[5] = 0.0; // MoveBackShort
+        let mut st =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, high_noop_bias, None);
+        let mut world = World {
+            tick: 256,
+            ..World::default()
+        };
+        let mut stalker = unit(1, 74, 5.0, 8.0);
+        stalker.health = 80.0;
+        stalker.health_max = 80.0;
+        stalker.shield = 80.0;
+        stalker.shield_max = 80.0;
+        stalker.cooldown = 12.0;
+        stalker.orders.push(Order {
+            ability: ATTACK,
+            target: 0,
+            point: Some((11.0, 8.0)),
+        });
+        world.allies.insert(1, stalker);
+        world.enemies.insert(100, unit(100, 48, 11.0, 8.0));
+        st.observe(&world);
+        st.accepted(
+            240,
+            ATTACK,
+            Target::Point { x: 11.0, y: 8.0 },
+            Intent::Routine,
+            &[1],
+        );
+        let props_16 = st.plan_front(&FramePerception::new(&world), &data, &map, &[1], &[], true);
+        assert!(
+            props_16.is_empty(),
+            "busy attacking unit at dt=16 with P(NoOp)=0.88 must hold instead of thrashing"
+        );
+        world.tick = 288; // dt = 48 >= STALE_ORDER_REFRESH_LOOPS
+        let props_48 = st.plan_front(&FramePerception::new(&world), &data, &map, &[1], &[], true);
+        assert!(
+            !props_48.is_empty(),
+            "stale order at dt=48 must refresh to prevent 1-click AFK lock-in"
+        );
+
+        // 2. Attacking Zerg Drones far from home never FleeAway even if worker_v2 predicts FleeAway (5),
+        //    and sweep into the mineral line when only the enemy Nexus is locally visible.
+        let mut flee_w2 = [-5.0_f32; NUM_WORKER_V2_ACTIONS];
+        flee_w2[5] = 4.0; // FleeAway
+        flee_w2[3] = 1.0; // FocusLowHpWorker
+        let st_wr = state_with_synthetic_bundle(
+            CombatPolicy::ProHybrid,
+            1,
+            None,
+            high_noop_bias,
+            Some(flee_w2),
+        );
+        let mut w_hall = World {
+            tick: 80,
+            ..World::default()
+        };
+        for i in 0..4u64 {
+            w_hall
+                .allies
+                .insert(10 + i, unit(10 + i, 104, 4.0 + i as f32 * 0.5, 8.0));
+        }
+        let mut nexus = unit(200, 59, 9.0, 8.0);
+        nexus.progress = 1.0;
+        w_hall.enemies.insert(200, nexus);
+        let mut patch = unit(300, 146, 13.0, 8.0);
+        patch.mineral_contents = 1500;
+        w_hall.neutral.insert(300, patch);
+        let hall_props =
+            st_wr.plan_worker_rush_and_repair(&w_hall, &data, &map, &[], &BTreeSet::new());
+        assert!(
+            hall_props.iter().any(|p| p.order.ability == ATTACK),
+            "attacking Drones seeing only enemy Nexus must sweep into mineral line with ATTACK"
+        );
+        // Now enemy Probes are visible too: healthy Drones must attack (cls 3), NOT FleeAway (cls 5)!
+        w_hall.enemies.insert(201, unit(201, 84, 11.0, 8.0));
+        let rush_props =
+            st_wr.plan_worker_rush_and_repair(&w_hall, &data, &map, &[], &BTreeSet::new());
+        assert!(
+            rush_props.iter().all(|p| p.order.ability == ATTACK),
+            "healthy attacking Zerg Drones must engage Probes instead of FleeAway"
+        );
+
+        // 3. Lone Corruptor (no shootable ground target) at >= 10.5t from ground Marines parks instead
+        //    of fleeing off-map forever.
+        let mut retreat_bias = [-10.0_f32; NUM_ACTIONS];
+        retreat_bias[6] = 4.0; // MoveBackRetreat
+        let mut st_fly =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, retreat_bias, None);
+        let mut w_fly = World {
+            tick: 300,
+            ..World::default()
+        };
+        let mut corruptor = unit(50, 112, 2.0, 8.0);
+        corruptor.flying = true;
+        w_fly.allies.insert(50, corruptor);
+        w_fly.enemies.insert(300, unit(300, 48, 13.5, 8.0)); // 11.5t away, ground-only
+        st_fly.observe(&w_fly);
+        let fly_props =
+            st_fly.plan_front(&FramePerception::new(&w_fly), &data, &map, &[50], &[], true);
+        assert!(
+            fly_props.is_empty(),
+            "lone Corruptor >= 10.5t from ground-only Marines must park instead of fleeing off-map"
+        );
+
+        // 4. Deployed LiberatorAG (734) never issues manual ATTACK (23) DirectTarget (avoids SC2 ActionResult=209).
+        data.units.insert(
+            734,
+            UnitType {
+                race: 1,
+                ground_range: 10.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            32,
+            UnitType {
+                race: 1,
+                ground_range: 13.0,
+                ..Default::default()
+            },
+        );
+        let mut direct_bias = [-10.0_f32; NUM_ACTIONS];
+        direct_bias[3] = 5.0; // DirectTarget
+        let mut st_lib =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, direct_bias, None);
+        let mut w_lib = World {
+            tick: 240,
+            ..World::default()
+        };
+        let mut lib = unit(60, 734, 4.0, 8.0);
+        lib.flying = true;
+        w_lib.allies.insert(60, lib);
+        w_lib.enemies.insert(301, unit(301, 32, 12.0, 8.0));
+        st_lib.observe(&w_lib);
+        let lib_props =
+            st_lib.plan_front(&FramePerception::new(&w_lib), &data, &map, &[60], &[], true);
+        assert!(
+            !lib_props.iter().any(|p| p.order.ability == ATTACK),
+            "deployed LiberatorAG (734) must never emit manual ATTACK (23)"
+        );
+
+        // 5. SCV repairs damaged Bunker immediately even when enemies sit >10t away (nc25-01).
+        data.units.insert(
+            45,
+            UnitType {
+                race: 1,
+                ground_range: 0.1,
+                movement_speed: 3.94,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            24,
+            UnitType {
+                race: 1,
+                structure: true,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+        let mut w_rep = World {
+            tick: 560,
+            minerals: 200,
+            ..World::default()
+        };
+        let mut bunker = unit(70, 24, 6.0, 8.0);
+        bunker.health = 260.0;
+        bunker.health_max = 400.0;
+        bunker.progress = 1.0;
+        w_rep.allies.insert(70, bunker);
+        w_rep.allies.insert(71, unit(71, 45, 4.0, 8.0));
+        // Enemy is 13t away (> WORKER_THREAT_RADIUS=10t), yet SCV must repair Bunker immediately!
+        w_rep.enemies.insert(302, unit(302, 48, 17.0, 8.0));
+        let rep_props =
+            st_wr.plan_worker_rush_and_repair(&w_rep, &data, &map, &[], &BTreeSet::new());
+        assert!(
+            rep_props
+                .iter()
+                .any(|p| p.order.ability == REPAIR_ABILITY && p.order.target == 70),
+            "SCV behind damaged Bunker must emit Repair (316) even when enemies sit 13t away"
         );
     }
 }

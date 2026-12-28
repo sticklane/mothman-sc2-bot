@@ -65,7 +65,7 @@ SPATIAL_ACTION_INDICES = frozenset(
     }
 )
 
-# Companion worker-under-threat micro policy classes.
+# Companion worker-under-threat micro policy classes (v1 legacy, kept for compatibility).
 WORKER_ACTIONS = (
     "ContinueMine",
     "MineralWalkEscape",
@@ -76,6 +76,27 @@ WORKER_ACTIONS = (
 WORKER_ACTION_TO_IDX = {name: i for i, name in enumerate(WORKER_ACTIONS)}
 NUM_WORKER_ACTIONS = len(WORKER_ACTIONS)
 WORKER_FEAT_DIM = 18
+
+# Worker-Rush & Mineral-Defense v2 policy classes (7 actions, 30 features incl. 7 live slots).
+WORKER_V2_ACTIONS = (
+    "ContinueMine",
+    "MineralWalkEscape",
+    "MineralStackDrill",
+    "FocusLowHpWorker",
+    "AttackMoveCluster",
+    "FleeAway",
+    "RepairOrSupport",
+)
+WORKER_V2_ACTION_TO_IDX = {name: i for i, name in enumerate(WORKER_V2_ACTIONS)}
+NUM_WORKER_V2_ACTIONS = len(WORKER_V2_ACTIONS)
+WORKER_V2_FEAT_DIM = 30
+# Live-only columns zeroed during Stage-1 offline pretraining, unlocked in Stage-2 live RL:
+# [23]=live_known, [24]=self_hp_frac, [25]=self_shield_frac, [26]=weapon_ready,
+# [27]=enemies_in_melee_norm, [28]=min_reachable_enemy_hp_frac,
+# [29]=damaged_friendly_struct_missing_hp.
+WORKER_V2_LIVE_COLS = (23, 24, 25, 26, 27, 28, 29)
+WORKER_V2_HIDDEN1_DIM = 96
+WORKER_V2_HIDDEN2_DIM = 64
 
 # Feature dimensions (fixed contract with Rust).
 # actor_feats[28] is action-independent same_type_local_count:
@@ -358,11 +379,67 @@ ABILITIES: tuple[AbilitySpec, ...] = (
     AbilitySpec(
         27, "ParasiticBomb", "unit_enemy", 2542, (499,), 8.0, 125, 0, ("Parasitic Bomb",)
     ),
+    # v2.5 extended abilities (indices 28..30; legacy 28-ability bundles remain valid).
+    AbilitySpec(
+        28, "Revelation", "point", 2146, (495,), 9.0, 25, 0, ("Revelation",)
+    ),
+    AbilitySpec(
+        29,
+        "NeuralParasite",
+        "unit_enemy",
+        249,
+        (111, 127),
+        9.0,
+        100,
+        0,
+        ("Neural Parasite",),
+    ),
+    AbilitySpec(
+        30, "Repair", "unit_ally", 316, (45,), 1.0, 0, 0, ("Repair",)
+    ),
 )
+LEGACY_NUM_ABILITIES = 28
 NUM_ABILITIES = len(ABILITIES)
 ABILITY_BY_NAME: dict[str, AbilitySpec] = {a.name: a for a in ABILITIES}
 TIMELINE_TO_ABILITY: dict[str, AbilitySpec] = {
     tname: a for a in ABILITIES for tname in a.timeline_names
+}
+
+# Calibrated P(Cast | Act-13) thresholds keyed by canonical Base75689 API ability ID string.
+# Grounded in validation_combat.npz NoPrevCast quantiles and live .pb frame calibration so
+# decoupled 2-stage decoding fires authentic pro spells without T=0.0 argmax suppression.
+DEFAULT_SPELL_THRESHOLDS: dict[str, float] = {
+    "3675": 0.065,  # Stimpack
+    "388": 0.28,  # SiegeMode
+    "390": 0.55,  # Unsiege (high so active tanks do not unsiege while shelling in reach)
+    "3661": 0.08,  # BurrowDown
+    "3662": 0.55,  # BurrowUp
+    "2558": 0.35,  # LiberatorAG
+    "2560": 0.35,  # LiberatorAA
+    "2116": 0.10,  # MedivacBoost
+    "1628": 0.14,  # EMP
+    "2714": 0.12,  # Snipe
+    "3676": 0.045,  # CloakOn
+    "2588": 0.035,  # KD8Charge
+    "2350": 0.022,  # LockOn
+    "3687": 0.15,  # Blink
+    "2544": 0.032,  # AdeptShade
+    "1526": 0.11,  # ForceField
+    "76": 0.055,  # GuardianShield
+    "1036": 0.16,  # PsiStorm
+    "140": 0.025,  # Feedback
+    "2346": 0.20,  # PurificationNova
+    "173": 0.065,  # GravitonBeam
+    "2375": 0.035,  # PulsarBeamOn
+    "2338": 0.18,  # CorrosiveBile
+    "1664": 0.010,  # Transfuse (guarded live by injured bio ally + energy >= 50)
+    "74": 0.14,  # FungalGrowth
+    "2067": 0.12,  # Abduct
+    "2063": 0.025,  # BlindingCloud
+    "2542": 0.12,  # ParasiticBomb
+    "2146": 0.04,  # Revelation
+    "249": 0.10,  # NeuralParasite
+    "316": 0.05,  # Repair
 }
 
 
@@ -484,6 +561,9 @@ def schema_metadata() -> dict[str, Any]:
         ],
         "worker_actions": list(WORKER_ACTIONS),
         "worker_feat_dim": WORKER_FEAT_DIM,
+        "worker_v2_actions": list(WORKER_V2_ACTIONS),
+        "worker_v2_feat_dim": WORKER_V2_FEAT_DIM,
+        "worker_v2_live_cols": list(WORKER_V2_LIVE_COLS),
         "dims": {
             "unit_emb": UNIT_EMB_DIM,
             "prev_emb": PREV_EMB_DIM,
@@ -493,6 +573,8 @@ def schema_metadata() -> dict[str, Any]:
             "backbone": BACKBONE_DIM,
             "head_hidden": HEAD_HIDDEN_DIM,
             "worker_hidden": WORKER_HIDDEN_DIM,
+            "worker_v2_hidden1": WORKER_V2_HIDDEN1_DIM,
+            "worker_v2_hidden2": WORKER_V2_HIDDEN2_DIM,
         },
     }
 
@@ -628,6 +710,25 @@ def reference_worker_forward(
     return _linear(h2, wmod["out"]).astype(np.float32).tolist()
 
 
+def reference_worker_v2_forward(
+    bundle: dict[str, Any],
+    enemy_kind_idx: int,
+    worker_v2_feats: list[float] | np.ndarray,
+) -> list[float]:
+    """Pure-NumPy forward pass for optional worker_policy_v2 (30d + 16d emb -> 96 -> 64 -> 7)."""
+    wmod = bundle["worker_policy_v2"]
+    unit_emb = np.asarray(bundle["weights"]["unit_emb"], dtype=np.float32)
+    feats = np.asarray(worker_v2_feats, dtype=np.float32)
+    if feats.shape != (WORKER_V2_FEAT_DIM,):
+        raise ValueError(
+            f"worker_v2_feats shape {feats.shape} != ({WORKER_V2_FEAT_DIM},)"
+        )
+    x = np.concatenate([unit_emb[int(enemy_kind_idx)], feats], axis=0)
+    h1 = _relu(_linear(x, wmod["fc1"]))
+    h2 = _relu(_linear(h1, wmod["fc2"]))
+    return _linear(h2, wmod["out"]).astype(np.float32).tolist()
+
+
 def validate_bundle(bundle: dict[str, Any]) -> None:
     """Validate structure and tensor shapes of an exported `pro_combat_v2.json` bundle."""
     if bundle.get("schema") != SCHEMA_VERSION or bundle.get("name") != SCHEMA_NAME:
@@ -647,6 +748,34 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
             raise ValueError(f"{key} shape {arr.shape} != {shape}")
     if len(w["action_heads"]) != 3 or len(w["move_heads"]) != 3:
         raise ValueError("expected 3 race heads")
+    n_ab_meta = len(bundle.get("abilities", ()))
+    n_ab_head = len(w["ability_head"]["b"])
+    if n_ab_meta != n_ab_head or not (LEGACY_NUM_ABILITIES <= n_ab_head <= NUM_ABILITIES):
+        raise ValueError(
+            f"ability_head length {n_ab_head} mismatch with abilities metadata {n_ab_meta}"
+        )
+    if "spell_thresholds" in bundle:
+        st = bundle["spell_thresholds"]
+        if not isinstance(st, dict):
+            raise ValueError("spell_thresholds must be an object")
+        for k, v in st.items():
+            if not isinstance(k, str) or not k.isdigit():
+                raise ValueError(f"invalid spell_thresholds key: {k!r}")
+            fv = float(v)
+            if not (0.0 <= fv <= 1.0):
+                raise ValueError(f"spell_thresholds[{k}] out of [0, 1]: {fv}")
+    if "worker_policy_v2" in bundle:
+        wp2 = bundle["worker_policy_v2"]
+        fc1_w = np.asarray(wp2["fc1"]["w"])
+        fc2_w = np.asarray(wp2["fc2"]["w"])
+        out_w = np.asarray(wp2["out"]["w"])
+        in_dim = UNIT_EMB_DIM + WORKER_V2_FEAT_DIM
+        if fc1_w.shape != (WORKER_V2_HIDDEN1_DIM, in_dim):
+            raise ValueError(f"worker_policy_v2.fc1.w shape {fc1_w.shape}")
+        if fc2_w.shape != (WORKER_V2_HIDDEN2_DIM, WORKER_V2_HIDDEN1_DIM):
+            raise ValueError(f"worker_policy_v2.fc2.w shape {fc2_w.shape}")
+        if out_w.shape != (NUM_WORKER_V2_ACTIONS, WORKER_V2_HIDDEN2_DIM):
+            raise ValueError(f"worker_policy_v2.out.w shape {out_w.shape}")
 
 
 def load_bundle(path: Path) -> dict[str, Any]:

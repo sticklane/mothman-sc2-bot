@@ -88,7 +88,7 @@ impl SiegeMode {
         for tank in tanks {
             let state = self.tanks.entry(tank.tag).or_default();
             let in_range = targets.iter().any(|enemy| can_hit(tank, enemy, range));
-            if in_range {
+            if in_range || (tank.kind == SIEGED_TANK && state.contact.is_none()) {
                 state.contact = Some(world.tick);
             }
 
@@ -546,6 +546,23 @@ mod tests {
     }
 
     #[test]
+    fn newly_observed_sieged_tank_waits_contact_grace_before_unsieging() {
+        let (mut world, data) = fixture();
+        world.allies.get_mut(&1).unwrap().kind = SIEGED_TANK;
+        let mut controller = SiegeMode::default();
+        let mut external = Vec::new();
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert!(external.is_empty());
+        world.tick = CONTACT_GRACE_LOOPS - 4;
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert!(external.is_empty());
+        world.tick = CONTACT_GRACE_LOOPS;
+        assert_eq!(controller.propose(&world, &data, &mut external), [1]);
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].ability, UNSIEGE);
+    }
+
+    #[test]
     fn keeps_one_gun_until_nearby_tanks_finish_packing() {
         let (mut world, data) = fixture();
         for (tag, x) in [(1, 0.), (3, 30.), (4, 2.), (5, 4.)] {
@@ -553,6 +570,12 @@ mod tests {
         }
         let mut controller = SiegeMode::default();
         let mut external = Vec::new();
+        assert_eq!(
+            controller.propose(&world, &data, &mut external),
+            [1, 3, 4, 5]
+        );
+        assert!(external.is_empty());
+        world.tick = CONTACT_GRACE_LOOPS;
         assert_eq!(
             controller.propose(&world, &data, &mut external),
             [1, 3, 4, 5]
@@ -594,8 +617,12 @@ mod tests {
             positions: vec![(1., 0.)],
             ..Default::default()
         });
+        let mut controller = SiegeMode::default();
         let mut external = Vec::new();
-        SiegeMode::default().propose(&world, &data, &mut external);
+        controller.propose(&world, &data, &mut external);
+        assert!(external.is_empty());
+        world.tick = CONTACT_GRACE_LOOPS;
+        controller.propose(&world, &data, &mut external);
         assert_eq!(external[0].ability, UNSIEGE);
         assert_eq!(external[0].tags, [1, 3]);
     }

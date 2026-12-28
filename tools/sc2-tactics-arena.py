@@ -86,6 +86,8 @@ VALID_NON_COMBAT_OBJECTIVES = (
     "deployable-wall-control",
     "worker-only-path",
     "stasis-and-utility",
+    "repair-hold",
+    "building-cleanup",
 )
 VALID_CATEGORIES = (
     "detection-snipe",
@@ -142,14 +144,19 @@ UNIT_IDS: dict[str, int] = {
     "scv": 45,
     "planetary-fortress": 130,
     "orbital-command": 132,
+    "orbital-command-flying": 134,
     "command-center": 18,
+    "command-center-flying": 36,
     "missile-turret": 23,
     "bunker": 24,
     "supply-depot": 19,
     "supply-depot-lowered": 47,
     "barracks": 21,
+    "barracks-flying": 46,
     "factory": 27,
+    "factory-flying": 43,
     "starport": 28,
+    "starport-flying": 44,
     "armory": 29,
     "sensor-tower": 25,
     # Protoss (30)
@@ -269,14 +276,19 @@ UNIT_VALUES: dict[int, float] = {
     45: 50.0,     # scv
     130: 775.0,   # planetary-fortress (550M + 1.5*150G)
     132: 550.0,   # orbital-command
+    134: 550.0,   # orbital-command-flying
     18: 400.0,    # command-center
+    36: 400.0,    # command-center-flying
     23: 100.0,    # missile-turret
     24: 100.0,    # bunker
     19: 100.0,    # supply-depot
     47: 100.0,    # supply-depot-lowered
     21: 150.0,    # barracks
+    46: 150.0,    # barracks-flying
     27: 300.0,    # factory
+    43: 300.0,    # factory-flying
     28: 300.0,    # starport
+    44: 300.0,    # starport-flying
     29: 300.0,    # armory
     25: 275.0,    # sensor-tower
     # Protoss
@@ -1200,6 +1212,58 @@ def shroud_ability(abilities):
     return None
 
 
+# Shared canonical ability-alias table used by both drill builder and spell verification (D4).
+ABILITY_ALIAS_GROUPS: dict[int, tuple[int, ...]] = {
+    1442: (1442, 3687),          # Blink (Stalker / generic)
+    3675: (3675, 380, 253),      # Stimpack (generic / Marine / Marauder)
+    1664: (1664, 288),           # Transfuse (Base75689 / legacy alias)
+    316: (316, 3685),            # Repair (SCV / generic)
+    3666: (3666, 295, 298, 1183),  # Gather / MineralWalk (generic / SCV / Probe / Drone)
+    2544: (2544,),               # Psionic Transfer (Adept Shade)
+    2588: (2588,),               # KD8 Charge (Reaper)
+    74: (74,),                   # Fungal Growth (Infestor)
+    2714: (2714,),               # Steady Targeting / Snipe (Ghost)
+    1628: (1628,),               # EMP Round (Ghost)
+    1036: (1036,),               # Psionic Storm (High Templar)
+    1526: (1526,),               # Force Field (Sentry)
+    76: (76,),                   # Guardian Shield (Sentry)
+    173: (173,),                 # Graviton Beam (Phoenix)
+    2338: (2338,),               # Corrosive Bile (Ravager)
+    2346: (2346,),               # Purification Nova (Disruptor)
+    2146: (2146,),               # Revelation (Oracle)
+    249: (249,),                 # Neural Parasite (Infestor)
+}
+CANONICAL_ABILITY_ID: dict[int, int] = {
+    alias: canon
+    for canon, aliases in ABILITY_ALIAS_GROUPS.items()
+    for alias in aliases
+}
+
+
+def canonical_ability_id(ability_id: int) -> int:
+    """Return the canonical SC2 ability ID for any known alias."""
+    ab = int(ability_id)
+    return CANONICAL_ABILITY_ID.get(ab, ab)
+
+
+def expand_ability_aliases(exp_ab_ids: list[int]) -> list[int]:
+    """Expand expected ability IDs to include all known wire aliases without duplicates."""
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw in exp_ab_ids:
+        ab = int(raw)
+        canon = canonical_ability_id(ab)
+        group = ABILITY_ALIAS_GROUPS.get(canon, (ab,))
+        for aid in group:
+            if aid not in seen:
+                seen.add(aid)
+                out.append(aid)
+        if ab not in seen:
+            seen.add(ab)
+            out.append(ab)
+    return out
+
+
 def wire_abilities(expected, shroud_id):
     """Keep scenario IDs stable, but verify receipts using the game's numbers."""
     return [shroud_id if ab == 4111 else ab for ab in expected if ab != 4111 or shroud_id]
@@ -1223,7 +1287,7 @@ def evaluate_spell_verification(
     unconfirmed: dict[str, int] | None = None,
     matrix: dict[str, Any] | None = None,
 ) -> tuple[bool | None, bool]:
-    """Return `(spell_verified, spell_patch_gated)` cleanly handling 5.0.14-only spells on Base75689."""
+    """Return `(spell_verified, spell_patch_gated)` cleanly handling aliases and 5.0.14-only spells."""
     if not exp_ab_ids:
         return None, False
     if matrix is not None:
@@ -1231,13 +1295,14 @@ def evaluate_spell_verification(
             return None, False
         # A missile or turret cannot verify a disable on a mechanical target.
         exp_ab_ids = [3747]
-    acc_total = sum(int((ability_accepted or {}).get(str(int(ab)), 0)) for ab in exp_ab_ids)
+    matched_ids = expand_ability_aliases([int(ab) for ab in exp_ab_ids])
+    acc_total = sum(int((ability_accepted or {}).get(str(ab), 0)) for ab in matched_ids)
     passed = acc_total >= max(1, int(min_expected_casts or 1))
     if passed:
         return True, False
-    if requires_5014 and not engine_is_5014 and any(int(ab) in PATCH_5014_ONLY_ABILITIES for ab in exp_ab_ids):
+    if requires_5014 and not engine_is_5014 and any(int(ab) in PATCH_5014_ONLY_ABILITIES for ab in matched_ids):
         return None, True
-    possible = sum((unconfirmed or {}).get(str(ab), 0) for ab in exp_ab_ids)
+    possible = sum((unconfirmed or {}).get(str(ab), 0) for ab in matched_ids)
     if acc_total + possible >= max(1, int(min_expected_casts or 1)):
         return None, False
     return False, False
@@ -1340,15 +1405,18 @@ def duel_lobby_names(first, second):
     return first, second
 
 
-def challenger_command(config, directory, proxy, opponent, second=False):
+def challenger_command(config, directory, proxy, opponent, second=False, combat_policy: str = ""):
     import shutil
     name, kind, entry = json.loads(config)
     # Give the ladder package its own disposable writable working directory.
     shutil.copytree("/challenger2" if second else "/challenger", directory, symlinks=True, dirs_exist_ok=True)
     if kind == "cpplinux":
         (directory / entry).chmod(0o755)
-    return [*BOT_LAUNCHERS[kind], "./" + entry, "--GamePort", str(proxy),
-            "--LadderServer", "127.0.0.1", "--StartPort", "8190" if second else "8090", "--OpponentId", opponent]
+    cmd = [*BOT_LAUNCHERS[kind], "./" + entry, "--GamePort", str(proxy),
+           "--LadderServer", "127.0.0.1", "--StartPort", "8190" if second else "8090", "--OpponentId", opponent]
+    if kind == "cpplinux" and combat_policy in PRO_POLICY_CHOICES:
+        cmd.extend(["--combat-policy", combat_policy])
+    return cmd
 
 
 def build_mothman_bot_cmd(
@@ -1417,11 +1485,11 @@ def strip_hidden_enemy_townhall_from_obs(
 def protect_anchor_townhalls(scen: Any) -> bool:
     """Return True when hidden corner anchor TownHalls should stay indestructible.
 
-    Applies strictly to pure open combat drills with no base/economy/breach objective,
-    preventing stray units from ending a fight via SC2 base-race victory/defeat.
+    Applies to open/non-base combat and non-combat drills with no main-base, economy, or
+    breach objective, preventing stray units from ending a fight via SC2 base-race victory/defeat.
     """
     return (
-        getattr(scen, "scoring_mode", "combat") == "combat"
+        getattr(scen, "scoring_mode", "combat") in ("combat", "non-combat")
         and not getattr(scen, "use_main_base", False)
         and not getattr(scen, "use_p2_main_base", False)
         and not getattr(scen, "allow_macro", False)
@@ -1437,13 +1505,18 @@ def anchor_townhall_heal_commands(
     anchor_tag: int | None,
     debug_pb2_mod: Any,
 ) -> list[Any]:
-    """Emit DebugSetUnitValue commands to restore any scratch on a hidden anchor TownHall."""
+    """Emit Debug commands to heal a hidden anchor TownHall and purge stray anchor Larvae."""
     if anchor_tag is None or not protect_anchor_townhalls(scen):
         return []
     cmds: list[Any] = []
     target_tag = int(anchor_tag)
+    larva_tags: list[int] = []
     for u in units:
-        if int(getattr(u, "tag", -1)) != target_tag:
+        utag = int(getattr(u, "tag", -1))
+        if int(getattr(u, "unit_type", 0)) == 151 and int(getattr(u, "alliance", 1)) == 1 and utag > 0:
+            larva_tags.append(utag)
+            continue
+        if utag != target_tag:
             continue
         h_max = float(getattr(u, "health_max", 0.0))
         h_cur = float(getattr(u, "health", h_max))
@@ -1469,7 +1542,12 @@ def anchor_townhall_heal_commands(
                     )
                 )
             )
-        break
+    if larva_tags and hasattr(debug_pb2_mod, "DebugKillUnit"):
+        cmds.append(
+            debug_pb2_mod.DebugCommand(
+                kill_unit=debug_pb2_mod.DebugKillUnit(tag=larva_tags)
+            )
+        )
     return cmds
 
 TOWNHALL_IDS = {18, 59, 86, 100, 101, 130, 132}
@@ -1498,9 +1576,12 @@ WORKER_IDS = {45, 84, 104, 116}
 COMBAT_IDS = set(UNIT_VALUES) - WORKER_IDS
 AIR_UNIT_IDS = {
     54, 35, 55, 56, 689, 734, 57,                  # Terran air
+    36, 43, 44, 46, 134,                           # Terran flying structures
     78, 495, 80, 79, 496, 10, 82, 1911, 81, 136,   # Protoss air
     108, 112, 499, 114, 129, 1912, 106, 893, 693,  # Zerg air (incl. locust-flying)
 }
+FLYING_STRUCTURE_IDS = {36, 43, 44, 46, 134}
+REPAIR_ABILITY_IDS = {316, 3685}
 MINERAL_IDS = {146, 147, 341, 483, 665, 666, 796, 797, 884, 885, 886, 887, 1996, 1997, 1998}
 COLLAPSIBLE_TOWER_IDS = {
     480, 482, 588, 589, 590, 591, 594, 595, 596, 597, 598, 599,
@@ -1558,6 +1639,7 @@ PURE_UNARMED_IDS = {
     60, 1910, 24, 732,                 # pylon, shield-battery, bunker (unless loaded), oracle-stasis-trap
     142, 95, 106, 893, 137,            # nydus-canal, nydus-network, overlord, overlord-transport, creep-tumor-burrowed
     132, 18, 19, 47, 21, 27, 28, 29, 25,   # Terran unarmed structures
+    36, 43, 44, 46, 134,                   # Terran lifted structures
     59, 62, 133, 72, 69, 67, 71,       # Protoss unarmed structures
     86, 100, 101, 92, 90,              # Zerg unarmed structures
 }
@@ -2086,6 +2168,36 @@ def compute_positioning_frame_metrics(p1_units: list[Any], p2_units: list[Any]) 
     }
 
 
+def compute_multifront_positioning_frame_metrics(
+    p1_units: list[Any],
+    p2_units: list[Any],
+    sites: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute positioning metrics per front cluster so multi-front maps never pool corners."""
+    if not sites or len(sites) <= 1:
+        frame = compute_positioning_frame_metrics(p1_units, p2_units)
+        return [frame] if frame.get("valid") else []
+    centers = [(float(s.cx), float(s.cy)) for s in sites]
+    p1_by_site: list[list[Any]] = [[] for _ in centers]
+    p2_by_site: list[list[Any]] = [[] for _ in centers]
+    for u in p1_units:
+        ux, uy = float(u.pos.x), float(u.pos.y)
+        idx = min(range(len(centers)), key=lambda i: math.hypot(ux - centers[i][0], uy - centers[i][1]))
+        p1_by_site[idx].append(u)
+    for u in p2_units:
+        ux, uy = float(u.pos.x), float(u.pos.y)
+        idx = min(range(len(centers)), key=lambda i: math.hypot(ux - centers[i][0], uy - centers[i][1]))
+        p2_by_site[idx].append(u)
+    samples: list[dict[str, Any]] = []
+    for local_p1, local_p2 in zip(p1_by_site, p2_by_site):
+        if not local_p1 or not local_p2:
+            continue
+        frame = compute_positioning_frame_metrics(local_p1, local_p2)
+        if frame.get("valid"):
+            samples.append(frame)
+    return samples
+
+
 def aggregate_positioning_metrics(samples: list[dict[str, Any]]) -> dict[str, float]:
     """Aggregate per-frame positioning samples across a duel into 4 summary telemetry fields."""
     arc_vals = [float(s["concave_arc_width"]) for s in samples if s.get("concave_arc_width") is not None]
@@ -2390,6 +2502,7 @@ class SkirmishSpec:
     p1_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     p2_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     measure_recovery: bool = False
+    post_clear_tail_loops: int = 0       # >0 caps idle post-clear mining tail on mineral-defense drills
     fixed_runby_window: bool = False
     p2_worker_micro: str = "brawl"       # brawl | cooldown-weave-kite
     p1_minerals: int = 0                 # optional target starting mineral bank for P1 (0 = default 50M)
@@ -2403,7 +2516,7 @@ class SkirmishSpec:
     disperse_spawns: bool = False        # expand multi-unit mobile entries into a concave arc instead of single-point stacking
     stalemate_no_damage_loops: int | None = None  # optional override for STALEMATE_NO_DAMAGE_LOOPS (0 disables quiet stop)
     concede_grace_loops: int = 0         # loops off-site before concurrent front concedes (0 = legacy immediate)
-    allow_disengage: bool = False        # disable concurrent position-conceded auto-loss so kiting/retreats play out
+    allow_disengage: bool = False        # allow tactical kiting/retreats; concede after max(2*grace, 336) quiet off-site loops
     requires_5014: bool = False          # True for 5.0.14 abilities/upgrades (InterferenceMatrix, MicrobialShroud, EnergyRecharge, etc.)
     map: str = ""                        # optional per-scenario SC2Map filename override (empty -> CLI --map)
     non_combat_objective: str = ""       # required when scoring_mode == "non-combat"
@@ -3094,53 +3207,91 @@ def parse_fights(sc):
 
 
 def fight_sites(terrain, count, home=None, *, formations=()):
-    """Greedily spread fights across separate walkable areas, away from the starts."""
-    candidates = []
-    # Keep the original clear patch and check additional ground spawn cells.
+    """Greedily spread fights across separate walkable areas, away from starts and mineral lines."""
     offsets = [(dx, dy) for dx in range(-7, 8) for dy in range(-4, 5)]
-    for x in range(20, terrain.w - 19, 4):
-        for y in range(18, terrain.h - 17, 4):
-            if terrain.near_start(x, y, min_dist=26):
-                continue
-            if all(terrain.is_pathable(x + dx, y + dy, margin=10)
-                   for dx, dy in offsets):
-                candidates.append((x, y))
-    selected = [(home.cx, home.cy)] if home else []
-    mid = (terrain.w / 2, terrain.h / 2)
-    for _ in range(count - len(selected)):
-        def clearance(point):
-            if not selected:
-                return -math.dist(point, mid)
-            return min(math.dist(point, other) for other in selected)
-        # Keep the first site independent of any additional fights in the trial.
-        available = candidates
-        if formations:
-            src, own, enemy = formations[len(selected)]
-            if src.get("formation") == "concave":
-                # Check a 1-tile padded ground footprint so edge units at fractional
-                # offsets (e.g. dx=-7.25) never collide with unpathable borders/cliffs.
-                extra = {
-                    (ix, iy)
-                    for name, _, dx, dy in own + enemy
-                    if UNIT_IDS[name] not in AIR_UNIT_IDS
-                    for ix in range(math.floor(dx - 1.0), math.ceil(dx + 1.0) + 1)
-                    for iy in range(math.floor(dy - 1.0), math.ceil(dy + 1.0) + 1)
-                    if abs(ix) > 7 or abs(iy) > 4
-                }
-                available = [(x, y) for x, y in candidates
-                             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
-                                    for dx, dy in extra)]
-            elif src.get("drill_id") or src.get("formation") == "staggered":
-                extra = {(round(dx), round(dy)) for name, _, dx, dy in own + enemy
-                         if UNIT_IDS[name] not in AIR_UNIT_IDS
-                         and (abs(dx) > 7 or abs(dy) > 4)}
-                available = [(x, y) for x, y in candidates
-                             if all(terrain.is_pathable(x + dx, y + dy, margin=10)
-                                    for dx, dy in extra)]
-        best = max(available, key=clearance, default=None)
-        if best is None or (selected and clearance(best) < 36):
-            raise ValueError("map lacks separate walkable sites for all fights")
-        selected.append(best)
+    near_res = getattr(terrain, "near_resource_blocker", None)
+
+    def _build_candidates(center_clear: float, unit_clear: float) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for x in range(20, terrain.w - 19, 4):
+            for y in range(18, terrain.h - 17, 4):
+                if terrain.near_start(x, y, min_dist=26):
+                    continue
+                if near_res is not None and center_clear > 0.0 and near_res(x, y, min_dist=center_clear):
+                    continue
+                if not all(terrain.is_pathable(x + dx, y + dy, margin=10) for dx, dy in offsets):
+                    continue
+                if near_res is not None and unit_clear > 0.0 and any(
+                    near_res(x + dx, y + dy, min_dist=unit_clear)
+                    for dx in (-7, -4, 0, 4, 7)
+                    for dy in (-4, 0, 4)
+                ):
+                    continue
+                out.append((x, y))
+        return out
+
+    def _select_from(candidates: list[tuple[int, int]], unit_clear: float) -> list[tuple[float, float]] | None:
+        selected = [(home.cx, home.cy)] if home else []
+        mid = (terrain.w / 2, terrain.h / 2)
+        for _ in range(count - len(selected)):
+            def clearance(point):
+                if not selected:
+                    return -math.dist(point, mid)
+                return min(math.dist(point, other) for other in selected)
+
+            available = candidates
+            if formations:
+                src, own, enemy = formations[len(selected)]
+                if src.get("formation") == "concave":
+                    extra = {
+                        (ix, iy)
+                        for name, _, dx, dy in own + enemy
+                        if UNIT_IDS[name] not in AIR_UNIT_IDS
+                        for ix in range(math.floor(dx - 1.0), math.ceil(dx + 1.0) + 1)
+                        for iy in range(math.floor(dy - 1.0), math.ceil(dy + 1.0) + 1)
+                        if abs(ix) > 7 or abs(iy) > 4
+                    }
+                    available = [
+                        (x, y)
+                        for x, y in candidates
+                        if all(terrain.is_pathable(x + dx, y + dy, margin=10) for dx, dy in extra)
+                        and (
+                            near_res is None
+                            or unit_clear <= 0.0
+                            or not any(near_res(x + dx, y + dy, min_dist=unit_clear) for dx, dy in extra)
+                        )
+                    ]
+                elif src.get("drill_id") or src.get("formation") == "staggered":
+                    extra = {
+                        (round(dx), round(dy))
+                        for name, _, dx, dy in own + enemy
+                        if UNIT_IDS[name] not in AIR_UNIT_IDS
+                        and (abs(dx) > 7 or abs(dy) > 4)
+                    }
+                    available = [
+                        (x, y)
+                        for x, y in candidates
+                        if all(terrain.is_pathable(x + dx, y + dy, margin=10) for dx, dy in extra)
+                    ]
+            best = max(available, key=clearance, default=None)
+            if best is None or (selected and clearance(best) < 36):
+                return None
+            selected.append(best)
+        return selected
+
+    tiers = (
+        [(10.5, 2.5), (8.0, 2.0), (5.0, 1.5), (0.0, 0.0)]
+        if near_res is not None
+        else [(0.0, 0.0)]
+    )
+    selected = None
+    for c_clr, u_clr in tiers:
+        cands = _build_candidates(c_clr, u_clr)
+        selected = _select_from(cands, u_clr)
+        if selected is not None:
+            break
+    if selected is None:
+        raise ValueError("map lacks separate walkable sites for all fights")
     sites = [ArenaSite("open", *xy) for xy in selected]
     if home:
         sites[0] = home
@@ -3215,6 +3366,7 @@ class ConcurrentFights:
         self.workers = set()
         self.start_loop = None
         self.off_site_since: dict[int, int] = {}
+        self.enemy_off_site_since: dict[int, int] = {}
 
     def production_arrivals(self, elapsed, home, units, site=None):
         """Schedule once at the first step past the deadline. Track actual tags on later steps."""
@@ -3524,16 +3676,39 @@ class ConcurrentFights:
                 row["result"] = "win" if row["ours_alive"] else "loss" if row["enemy_alive"] else "draw"
                 row["reason"] = "elimination"
             elif not row["ours_on_site"] and row["enemy_on_site"]:
+                self.enemy_off_site_since.pop(i, None)
+                grace = int(getattr(self.spec, "concede_grace_loops", 0) or 0)
                 if not getattr(self.spec, "allow_disengage", False):
-                    grace = int(getattr(self.spec, "concede_grace_loops", 0) or 0)
                     if grace <= 0:
                         row.update(end_loop=elapsed, result="loss", reason="position conceded")
                     else:
                         since = self.off_site_since.setdefault(i, elapsed)
                         if elapsed - since >= grace:
                             row.update(end_loop=elapsed, result="loss", reason="position conceded")
+                else:
+                    # D8: allow short tactical kiting/retreats, but concede the front after
+                    # sustained continuous absence off-site with no combat engagement.
+                    disengage_limit = max(2 * grace, 336)
+                    if row.get("last_damage") == elapsed:
+                        self.off_site_since[i] = elapsed
+                    else:
+                        since = self.off_site_since.setdefault(i, elapsed)
+                        if elapsed - since >= disengage_limit:
+                            row.update(end_loop=elapsed, result="loss", reason="position abandoned")
+            elif not row["enemy_on_site"] and row["ours_on_site"]:
+                self.off_site_since.pop(i, None)
+                if getattr(self.spec, "allow_disengage", False):
+                    grace = int(getattr(self.spec, "concede_grace_loops", 0) or 0)
+                    disengage_limit = max(2 * grace, 336)
+                    if row.get("last_damage") == elapsed:
+                        self.enemy_off_site_since[i] = elapsed
+                    else:
+                        since = self.enemy_off_site_since.setdefault(i, elapsed)
+                        if elapsed - since >= disengage_limit:
+                            row.update(end_loop=elapsed, result="win", reason="enemy position abandoned")
             else:
                 self.off_site_since.pop(i, None)
+                self.enemy_off_site_since.pop(i, None)
         self.previous = hp
         self.cooldowns = {t: u.weapon_cooldown for t,u in live.items()}
         # One 22-loop window of observed damage. Spawns alone do not count.
@@ -3564,9 +3739,49 @@ class ConcurrentFights:
             # Preserve distant results even when the home objective fails.
             reason = "town hall destroyed" if self.macro.get("home_destroyed") else end_reason
             rows = [dict(rows[0], result="loss", reason=reason), *rows[1:]]
-        return {"valid": not self.errors, "errors": sorted(self.errors), "fights": rows,
-                "peak_damage_fronts_22_loops": self.peak, "macro": self.macro,
-                "all_won": not self.errors and all(r["result"] == "win" for r in rows)}
+        fronts_won = sum(1 for r in rows if r.get("result") == "win")
+        fronts_lost = sum(1 for r in rows if r.get("result") == "loss")
+        fronts_unresolved = sum(1 for r in rows if r.get("result") == "unresolved")
+        return {
+            "valid": not self.errors,
+            "errors": sorted(self.errors),
+            "fights": rows,
+            "peak_damage_fronts_22_loops": self.peak,
+            "macro": self.macro,
+            "all_won": not self.errors and all(r["result"] == "win" for r in rows),
+            "fronts_won": fronts_won,
+            "fronts_lost": fronts_lost,
+            "fronts_unresolved": fronts_unresolved,
+        }
+
+
+def evaluate_multifront_verdict(
+    report: dict[str, Any],
+    p1_tag: str,
+    p2_tag: str,
+    p1_lost: float,
+    p2_lost: float,
+) -> tuple[str, str]:
+    """Score multi-front duels symmetrically so a single fleeing unit never forces a Draw on a blowout."""
+    if not report.get("valid"):
+        return "Draw", "invalid_setup"
+    rows = report.get("fights") or []
+    if not rows:
+        return "Draw", "invalid_setup"
+    wins = sum(1 for r in rows if r.get("result") == "win")
+    losses = sum(1 for r in rows if r.get("result") == "loss")
+    if report.get("all_won"):
+        return p1_tag, "all_fronts"
+    if losses == len(rows):
+        return p2_tag, "all_fronts"
+    net_trade = float(p2_lost) - float(p1_lost)
+    scale = max(float(p1_lost), float(p2_lost), 1.0)
+    margin = max(100.0, 0.15 * scale)
+    if (p1_lost + p2_lost) > 0.0 and abs(net_trade) >= margin:
+        return (p1_tag if net_trade > 0.0 else p2_tag), "fronts_trade"
+    if wins != losses:
+        return (p1_tag if wins > losses else p2_tag), "fronts_majority"
+    return "Draw", "fronts_draw"
 
 
 class TwoBaseDefense:
@@ -4651,11 +4866,14 @@ def evaluate_combat_verdict(
         if "bc-tactical-jump" in scen.patterns and trade >= 1.0:
             return p1_tag, "points"
 
-    # Positive-trade spellcaster/support survivor (`z14`, `n01`): don't award P2 an artificial KO loss
-    # when P1 already traded ahead (`trade >= 1.05`) and only energy casters / transports survived!
+    # Symmetric unarmed/incapable survivor rule (D5): cancel artificial KO when the
+    # remaining unarmed side already traded ahead by >= 1.05x (symmetric for P1 and P2).
     eff_ko = ko_winner_side
-    if end_reason in ("ko_unarmed_only", "ko_incapable_survivors") and ko_winner_side == 2 and trade >= 1.05:
-        eff_ko = 0
+    if end_reason in ("ko_unarmed_only", "ko_incapable_survivors"):
+        if ko_winner_side == 2 and trade >= 1.05:
+            eff_ko = 0
+        elif ko_winner_side == 1 and trade <= (1.0 / 1.05):
+            eff_ko = 0
 
     if eff_ko == 1:
         return p1_tag, "ko"
@@ -5095,6 +5313,7 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p1_loaded_transports=p1_lt,
             p2_loaded_transports=p2_lt,
             measure_recovery=sc.get("measure_recovery", False),
+            post_clear_tail_loops=max(0, int(sc.get("post_clear_tail_loops", 0) or 0)),
             fixed_runby_window=sc.get("fixed_runby_window", False),
             p2_worker_micro=p2_wm,
             p1_shields=sc.get("p1_shields", {}),
@@ -6077,6 +6296,43 @@ def pro_policy_mounts(args: argparse.Namespace) -> tuple[list[str], dict[str, An
         meta["p1_pro_traj_path"] = str(traj_dir / "p1_pro_traj.jsonl")
         meta["p2_pro_traj_path"] = str(traj_dir / "p2_pro_traj.jsonl")
     return mounts, meta
+
+
+def extract_bot_policy_telemetry(path: Path) -> dict[str, Any]:
+    """Parse resolved_combat_policy and pro_weights_sha256 reported by a bot process log (D7)."""
+    out: dict[str, Any] = {}
+    if not path.is_file():
+        return out
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return out
+    for line in raw_lines:
+        s = line.strip()
+        if not s:
+            continue
+        if "[SCBOT_POLICY]" in s:
+            _, _, s = s.partition("[SCBOT_POLICY]")
+            s = s.strip()
+            lbrace = s.find("{")
+            rbrace = s.rfind("}")
+            if lbrace != -1 and rbrace > lbrace:
+                s = s[lbrace : rbrace + 1]
+        if not s.startswith("{") or not s.endswith("}"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        pol = obj.get("resolved_combat_policy") or obj.get("combat_policy")
+        if isinstance(pol, str) and pol.strip():
+            out["resolved_combat_policy"] = pol.strip()
+        sha = obj.get("pro_weights_sha256")
+        if isinstance(sha, str) and sha.strip():
+            out["pro_weights_sha256"] = sha.strip()
+    return out
 
 
 def apply_pro_policy_env(
@@ -7166,6 +7422,7 @@ class MapTerrainAnalyzer:
         self.th_w = int(self.th.size.x)
         self.th_h = int(self.th.size.y)
         self.start_locs = [(float(p.x), float(p.y)) for p in sr.start_locations]
+        self.resource_blockers: list[tuple[float, float]] = []
         self.sites: dict[str, ArenaSite] = {}
         self.feature_meta: dict[str, dict[str, Any]] = {}
         self.sites["open"] = self._find_open_site(rx=8, ry=5)
@@ -7253,6 +7510,9 @@ class MapTerrainAnalyzer:
 
     def near_start(self, x: float, y: float, min_dist: float = 24.0) -> bool:
         return any(math.hypot(x - sx, y - sy) < min_dist for sx, sy in self.start_locs)
+
+    def near_resource_blocker(self, x: float, y: float, min_dist: float = 8.0) -> bool:
+        return any(math.hypot(x - rx, y - ry) < min_dist for rx, ry in self.resource_blockers)
 
     def snap_buildable_footprint(
         self,
@@ -7644,6 +7904,9 @@ class MapTerrainAnalyzer:
             for u in obs.raw_data.units
             if u.alliance == 3 and int(u.unit_type) in GEYSER_IDS
         ]
+        self.resource_blockers = [
+            (float(u.pos.x), float(u.pos.y)) for u in all_neutral_mins
+        ] + list(all_geysers)
         # Priority A: explicit reduced-mineral walls (`0 < contents <= 250`) or dedicated wall patch types
         # (`1996` MineralField450 on Persephone, `887` BattleStationMineralField750 seams on LeyLines)
         wall_mins = [
@@ -8095,6 +8358,21 @@ def evaluate_non_combat_objective(
     acc = dstate.get("ability_accepted") or {}
     rej = dstate.get("ability_rejected") or {}
     mw_cmds = int(acc.get("3666", 0))
+    accepted_total = sum(int(v) for v in acc.values())
+    rejected_total = sum(int(v) for v in rej.values())
+    reject_rate = round(float(rejected_total) / max(1, accepted_total + rejected_total), 4)
+    has_live_receipts = ("ability_accepted" in dstate and dstate.get("ability_accepted") is not None)
+    default_req_active = obj in (
+        "mining-priority",
+        "probe-harass-disrupt",
+        "worker-only-path",
+        "repair-hold",
+        "building-cleanup",
+    )
+    require_active = bool(params.get("require_active_orders", default_req_active and has_live_receipts))
+    max_reject_rate = float(params.get("max_reject_rate", 0.15))
+    active_ok = (not require_active) or (accepted_total > 0)
+    hygiene_ok = active_ok and (reject_rate <= max_reject_rate)
     metrics: dict[str, Any] = {}
     hard_ok = True
     score = 0.0
@@ -8102,10 +8380,44 @@ def evaluate_non_combat_objective(
     if obj == "support-survival":
         initial = nc.get("support_tags", set())
         alive = len(initial.intersection(nc.get("support_alive", set())))
-        hard_ok = bool(initial and fight_loops >= scen.max_loops and nc.get("support_opponents"))
-        score = 100.0 * alive / max(1, len(initial))
-        metrics = {"initial": len(initial), "survived": alive, "elapsed_loops": fight_loops}
-        ctx = f" | NC[support-survival] {alive}/{len(initial)} after {fight_loops} loops"
+        variant = str(params.get("variant", ""))
+        if variant == "scout-evade" or "support_total_ticks" in nc:
+            tot_t = max(1, int(nc.get("support_total_ticks", 0)))
+            vis_pct = round(100.0 * float(nc.get("support_vision_ticks", 0)) / tot_t, 1)
+            safe_pct = round(100.0 * float(nc.get("support_safe_ticks", 0)) / tot_t, 1)
+            suicide_atk = int(nc.get("support_suicide_attacks", 0))
+            surv_frac = alive / max(1, len(initial))
+            score = (
+                45.0 * surv_frac
+                + 25.0 * min(1.0, vis_pct / float(params.get("target_vision_pct", 50.0)))
+                + 20.0 * min(1.0, safe_pct / 75.0)
+                + (10.0 if (accepted_total > 0 and suicide_atk == 0) else 0.0)
+            )
+            hard_ok = bool(
+                initial
+                and alive > 0
+                and fight_loops >= scen.max_loops
+                and nc.get("support_opponents")
+                and suicide_atk == 0
+                and (not bool(params.get("require_active_orders", True)) or accepted_total > 0)
+            )
+            metrics = {
+                "initial": len(initial),
+                "survived": alive,
+                "elapsed_loops": fight_loops,
+                "vision_uptime_pct": vis_pct,
+                "safe_standoff_pct": safe_pct,
+                "suicide_attacks": suicide_atk,
+            }
+            ctx = (
+                f" | NC[scout-evade] {score:.1f}/100 ({alive}/{len(initial)}, "
+                f"vis={vis_pct:.0f}%, safe={safe_pct:.0f}%, suic={suicide_atk}, acc={accepted_total})"
+            )
+        else:
+            hard_ok = bool(initial and fight_loops >= scen.max_loops and nc.get("support_opponents"))
+            score = 100.0 * alive / max(1, len(initial))
+            metrics = {"initial": len(initial), "survived": alive, "elapsed_loops": fight_loops}
+            ctx = f" | NC[support-survival] {alive}/{len(initial)} after {fight_loops} loops"
     elif obj == "mining-priority":
         mins_g = round(max(0.0, float(nc.get("cur_minerals", 0.0)) - float(nc.get("start_minerals", 0.0))), 1)
         target_m = float(params.get("target_minerals", 500.0))
@@ -8360,9 +8672,75 @@ def evaluate_non_combat_objective(
             }
             ctx = f" | NC[stasis-place] {score:.1f}/100 (wards={wards}, rej={rej_41}, frozen={frozen})"
 
+    elif obj == "repair-hold":
+        s_start = max(1, len(nc.get("repair_struct_tags") or set()))
+        s_alive = int(nc.get("repair_struct_alive", 0))
+        s_hp0 = max(1.0, float(nc.get("repair_struct_start_hp", 1.0)))
+        s_hp1 = max(0.0, float(nc.get("repair_struct_end_hp", 0.0)))
+        scv_start = max(1, int(nc.get("repair_scv_start", 1)))
+        scv_alive = int(nc.get("repair_scv_alive", 0))
+        rep_cmds = int(acc.get("316", 0)) + int(acc.get("3685", 0))
+        rep_ticks = int(nc.get("repair_active_ticks", 0))
+        rep_dmg_ticks = max(1, int(nc.get("repair_damaged_ticks", 0)))
+        rep_uptime = round(float(rep_ticks) / rep_dmg_ticks, 3) if int(nc.get("repair_damaged_ticks", 0)) > 0 else (1.0 if rep_cmds > 0 else 0.0)
+        target_clr = max(1.0, float(params.get("target_clear_val", 500.0)))
+        struct_pts = 40.0 * (0.5 * min(1.0, s_alive / s_start) + 0.5 * min(1.0, s_hp1 / s_hp0))
+        repair_pts = 30.0 * (0.5 * min(1.0, rep_cmds / 2.0) + 0.5 * min(1.0, rep_uptime / 0.35))
+        scv_pts = 20.0 * min(1.0, scv_alive / scv_start)
+        clear_pts = 10.0 * min(1.0, float(p2_lost) / target_clr)
+        score = struct_pts + repair_pts + scv_pts + clear_pts
+        hard_ok = bool(s_alive >= 1 and (rep_cmds >= 1 or rep_ticks >= 4))
+        metrics = {
+            "structures_alive": s_alive,
+            "structures_start": s_start,
+            "structure_hp_frac": round(s_hp1 / s_hp0, 3),
+            "scvs_alive": scv_alive,
+            "scvs_start": scv_start,
+            "repair_cmds": rep_cmds,
+            "repair_active_ticks": rep_ticks,
+            "repair_uptime": rep_uptime,
+            "enemy_killed_val": round(float(p2_lost), 1),
+        }
+        ctx = (
+            f" | NC[repair-hold] {score:.1f}/100 (struct={s_alive}/{s_start} {100.0*s_hp1/s_hp0:.0f}%hp, "
+            f"scv={scv_alive}/{scv_start}, rep_cmd={rep_cmds}, rep_t={rep_ticks}, kill={p2_lost:.0f})"
+        )
+
+    elif obj == "building-cleanup":
+        f_start = max(1, len(nc.get("float_start_tags") or set()))
+        f_dest = int(nc.get("float_destroyed_cnt", 0))
+        clr_loop = nc.get("float_clear_loop")
+        clr_sec = round(float(clr_loop) / 22.4, 1) if clr_loop is not None else round(fight_sec, 1)
+        max_clr_s = float(params.get("max_clear_sec", 35.0))
+        tot_t = max(1, int(nc.get("cleanup_total_ticks", 0)))
+        stall_ratio = round(float(nc.get("ground_stall_ticks", 0)) / tot_t, 3)
+        score = (
+            45.0 * min(1.0, f_dest / f_start)
+            + (30.0 * max(0.0, 1.0 - clr_sec / max(1.0, max_clr_s)) if f_dest >= f_start else 0.0)
+            + 25.0 * max(0.0, 1.0 - stall_ratio)
+        )
+        hard_ok = bool(f_dest >= f_start)
+        metrics = {
+            "floating_destroyed": f_dest,
+            "floating_start": f_start,
+            "clear_time_sec": clr_sec if clr_loop is not None else None,
+            "ground_stall_ratio": stall_ratio,
+        }
+        ctx = f" | NC[building-cleanup] {score:.1f}/100 (cleared={f_dest}/{f_start}, t={clr_sec:.1f}s, stall={stall_ratio:.2f})"
+
+    if require_active or has_live_receipts:
+        hard_ok = bool(hard_ok and hygiene_ok)
     score = round(max(0.0, min(100.0, score)), 1)
     passed = bool(score >= pass_min and hard_ok)
     metrics["pass_score_min"] = pass_min
+    metrics["pro_hygiene"] = {
+        "accepted_orders": accepted_total,
+        "rejected_orders": rejected_total,
+        "reject_rate": reject_rate,
+        "require_active_orders": require_active,
+        "active_ok": active_ok,
+        "hygiene_ok": hygiene_ok,
+    }
     return passed, score, metrics, ctx
 
 
@@ -9853,14 +10231,19 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             up_pct = round(100.0 * float(dstate["econ_worker_mining_ticks"]) / max(1.0, float(dstate["econ_worker_total_ticks"])), 1)
                             w_lost = len(dstate["econ_seen_worker_tags"] - dstate["econ_cur_worker_tags"])
                             en_killed = round(p2_lost, 1)
-                            net_econ = round(mins_gath + en_killed - 50.0 * w_lost, 1)
+                            hall = dstate.get("defended_hall")
+                            hall_status = hall_defense_status(hall, *dstate["last_forces"])
+                            hall_damage_penalty = 0.0
+                            if hall and float(hall.get("initial", 0.0)) > 0.0:
+                                h_init = float(hall["initial"])
+                                h_rem = max(0.0, float(hall.get("remaining", h_init)))
+                                hall_damage_penalty = round(400.0 * max(0.0, min(1.0, (h_init - h_rem) / h_init)), 1)
+                            net_econ = round(mins_gath + en_killed - 50.0 * w_lost - hall_damage_penalty, 1)
                             kite_wipe_ok = True
                             kite_req_kills = 0
                             if scen.p2_worker_micro == "cooldown-weave-kite" and en_w_start > 0:
                                 kite_req_kills = max(1, en_w_start - 3)
                                 kite_wipe_ok = (enemy_workers_killed >= kite_req_kills)
-                            hall = dstate.get("defended_hall")
-                            hall_status = hall_defense_status(hall, *dstate["last_forces"])
                             passed_econ = (
                                 hall_status not in ("destroyed", "undefended_under_fire")
                                 and dual_report.get("two_base_valid", True)
@@ -9879,6 +10262,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                 "idle_mineral_carriers_end": len(dstate["econ_idle_since"]),
                                 "max_idle_cargo_loops": dstate["max_idle_cargo_loops"],
                                 "workers_lost": w_lost,
+                                "hall_damage_penalty": hall_damage_penalty,
                                 "enemy_killed_val": en_killed,
                                 "net_econ_score": net_econ,
                                 "pass_net_econ_min": scen.pass_net_econ_min,
@@ -10029,9 +10413,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             spell_ctx = f" | Spell={'OK' if spell_ver else 'MISS'}({exp_acc_map})"
                         if scen.fights:
                             report = dstate["concurrent"].report(end_reason)
-                            lost = any(row["result"] == "loss" for row in report["fights"])
-                            winner = p1_tag if report["all_won"] else p2_tag if lost and report["valid"] else "Draw"
-                            win_type = "all_fronts" if report["valid"] else "invalid_setup"
+                            winner, win_type = evaluate_multifront_verdict(
+                                report, p1_tag, p2_tag, p1_lost, p2_lost
+                            )
                         if dstate.get("formation_check", {}).get("displaced"):
                             winner, win_type = "Draw", "invalid_setup"
                         macro_metrics = compute_macro_leak_metrics(acc_ab_breakdown)
@@ -11604,6 +11988,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         if scen.fights:
                                             home = dstate["p1_main_mineral_site"] if worker_raid(scen) else None
                                             sites = dstate.get("concurrent_sites") or concurrent_fight_sites(scen, an, home)
+                                            dstate["concurrent_sites"] = sites
                                             dstate["concurrent"] = ConcurrentFights(scen, sites)
                                             for front, (_, own, enemy) in zip(sites, scen.fights):
                                                 _spawn_side_entries(own, 1, front)
@@ -11708,6 +12093,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         dstate["econ_worker_mining_ticks"] = 0
                                         dstate["econ_worker_total_ticks"] = 0
                                         dstate["nc"] = {}
+                                        dstate.pop("raid_clear_loop", None)
+                                        dstate.pop("rush_clear", None)
                                         dstate["pos_samples"] = []
                                         dstate["p1_stasis"] = {}
                                         dstate["p2_stasis"] = {}
@@ -12098,9 +12485,39 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     if int(u.unit_type) in COLLAPSIBLE_DEBRIS_IDS
                                                 }
                                                 traps0 = {int(u.tag) for u in p2u if int(u.unit_type) == 732}
+                                                rep_structs0 = [
+                                                    u for u in p1u
+                                                    if int(u.unit_type) in STRUCTURE_IDS
+                                                ]
+                                                float_structs0 = [
+                                                    u for u in p2u
+                                                    if int(u.unit_type) in FLYING_STRUCTURE_IDS
+                                                    or (int(u.unit_type) in STRUCTURE_IDS and bool(getattr(u, "is_flying", False)))
+                                                ]
+                                                if not float_structs0 and scen.non_combat_objective == "building-cleanup":
+                                                    float_structs0 = [
+                                                        u for u in p2u if int(u.unit_type) in STRUCTURE_IDS
+                                                    ]
                                                 dstate["nc"] = {
                                                     "support_tags": {int(u.tag) for u in p1u} if scen.non_combat_objective == "support-survival" else set(),
                                                     "support_opponents": len(p2u),
+                                                    "support_vision_ticks": 0,
+                                                    "support_safe_ticks": 0,
+                                                    "support_total_ticks": 0,
+                                                    "support_suicide_attacks": 0,
+                                                    "repair_struct_tags": {int(u.tag) for u in rep_structs0},
+                                                    "repair_struct_start_hp": sum(float(u.health) + float(u.shield) for u in rep_structs0),
+                                                    "repair_struct_end_hp": sum(float(u.health) + float(u.shield) for u in rep_structs0),
+                                                    "repair_struct_alive": len(rep_structs0),
+                                                    "repair_scv_start": sum(1 for u in p1u if int(u.unit_type) == 45),
+                                                    "repair_scv_alive": sum(1 for u in p1u if int(u.unit_type) == 45),
+                                                    "repair_active_ticks": 0,
+                                                    "repair_damaged_ticks": 0,
+                                                    "float_start_tags": {int(u.tag) for u in float_structs0},
+                                                    "float_destroyed_cnt": 0,
+                                                    "float_clear_loop": None,
+                                                    "ground_stall_ticks": 0,
+                                                    "cleanup_total_ticks": 0,
                                                     "site": site_nc,
                                                     "goal_pos": (gx_nc, gy_nc),
                                                     "start_minerals": cur_cm_nc,
@@ -12264,8 +12681,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                             track_stasis(dstate["p1_stasis"], p1u)
                                             track_stasis(dstate["p2_stasis"], p2u)
                                             if p1u and p2u:
-                                                pos_f = compute_positioning_frame_metrics(p1u, p2u)
-                                                if pos_f.get("valid"):
+                                                pos_sites = (
+                                                    dstate.get("concurrent_sites")
+                                                    or getattr(dstate.get("concurrent"), "sites", None)
+                                                ) if scen.fights else None
+                                                for pos_f in compute_multifront_positioning_frame_metrics(p1u, p2u, pos_sites):
                                                     dstate["pos_samples"].append(pos_f)
 
                                             if scen.scoring_mode == "mineral-defense":
@@ -12302,6 +12722,65 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 nc["alive_workers"] = len(cur_ws_nc)
                                                 if nc_obj == "support-survival":
                                                     nc["support_alive"] = {int(u.tag) for u in p1u}
+                                                    nc["support_total_ticks"] = int(nc.get("support_total_ticks", 0)) + 1
+                                                    vis_en = [
+                                                        u for u in obs.raw_data.units
+                                                        if u.alliance == 4 and u.display_type == 1 and not u.is_blip
+                                                        and u.tag not in dstate["orig_th_tags"]
+                                                    ]
+                                                    if vis_en:
+                                                        nc["support_vision_ticks"] = int(nc.get("support_vision_ticks", 0)) + 1
+                                                    surv_p1 = [u for u in p1u if int(u.tag) in nc.get("support_tags", set())]
+                                                    if surv_p1 and p2u:
+                                                        min_d = min(
+                                                            math.hypot(float(a.pos.x) - float(e.pos.x), float(a.pos.y) - float(e.pos.y))
+                                                            for a in surv_p1
+                                                            for e in p2u
+                                                        )
+                                                        if min_d >= 2.5:
+                                                            nc["support_safe_ticks"] = int(nc.get("support_safe_ticks", 0)) + 1
+                                                    if len(p2u) >= 3 * max(1, len(surv_p1)):
+                                                        nc["support_suicide_attacks"] = int((dstate.get("ability_accepted") or {}).get("23", 0))
+                                                elif nc_obj == "repair-hold":
+                                                    r_tags = nc.get("repair_struct_tags") or set()
+                                                    live_r = [u for u in p1u if int(u.tag) in r_tags]
+                                                    nc["repair_struct_alive"] = len(live_r)
+                                                    nc["repair_struct_end_hp"] = sum(float(u.health) + float(u.shield) for u in live_r)
+                                                    live_scvs = [u for u in p1u if int(u.unit_type) == 45]
+                                                    nc["repair_scv_alive"] = len(live_scvs)
+                                                    damaged_now = any(
+                                                        (float(u.health) + float(u.shield)) < 0.98 * max(1.0, float(u.health_max) + float(u.shield_max))
+                                                        for u in live_r
+                                                    )
+                                                    if damaged_now:
+                                                        nc["repair_damaged_ticks"] = int(nc.get("repair_damaged_ticks", 0)) + 1
+                                                    if any(
+                                                        any(int(o.ability_id) in REPAIR_ABILITY_IDS for o in u.orders)
+                                                        for u in live_scvs
+                                                    ):
+                                                        nc["repair_active_ticks"] = int(nc.get("repair_active_ticks", 0)) + 1
+                                                elif nc_obj == "building-cleanup":
+                                                    f_tags = nc.get("float_start_tags") or set()
+                                                    live_f = [u for u in p2u if int(u.tag) in f_tags]
+                                                    f_dest = max(0, len(f_tags) - len(live_f))
+                                                    nc["float_destroyed_cnt"] = f_dest
+                                                    if f_tags and f_dest >= len(f_tags) and nc.get("float_clear_loop") is None:
+                                                        nc["float_clear_loop"] = fe_nc
+                                                    nc["cleanup_total_ticks"] = int(nc.get("cleanup_total_ticks", 0)) + 1
+                                                    if live_f and all(
+                                                        int(u.unit_type) in FLYING_STRUCTURE_IDS or bool(getattr(u, "is_flying", False))
+                                                        for u in p2u
+                                                    ):
+                                                        gnd_stuck = [
+                                                            u for u in p1u
+                                                            if not unit_attack_caps(u, live_f)[1]
+                                                            and any(
+                                                                math.hypot(float(u.pos.x) - float(f.pos.x), float(u.pos.y) - float(f.pos.y)) <= 5.0
+                                                                for f in live_f
+                                                            )
+                                                        ]
+                                                        if gnd_stuck and not any(unit_attack_caps(u, live_f)[1] for u in p1u):
+                                                            nc["ground_stall_ticks"] = int(nc.get("ground_stall_ticks", 0)) + 1
                                                 if nc_obj == "mining-priority":
                                                     all_mset = nc.get("all_mineral_tags") or set()
                                                     close_set = nc["close_mineral_tags"]
@@ -12445,10 +12924,26 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 cleared = p2_wr_f and not p2u and dstate["p2_start_cnt"] > 0
                                                 if cleared and scen.measure_recovery:
                                                     dstate.setdefault("rush_clear", (gl, dstate["econ_cur_minerals"]))
+                                                tail_eligible = (
+                                                    scen.post_clear_tail_loops > 0
+                                                    and not scen.measure_recovery
+                                                    and not scen.home_workers
+                                                    and not scen.p1_natural_units
+                                                    and not scen.p2_raid_pairs
+                                                    and not scen.breach_arrivals
+                                                )
+                                                if tail_eligible and not p2u and dstate["p2_start_cnt"] > 0:
+                                                    dstate.setdefault("raid_clear_loop", gl)
                                                 if not p1u or (len(dstate["econ_cur_worker_tags"]) == 0 and dstate["p1_combat_alive_cnt"] == 0):
                                                     end_reason, ko_side = "ko_eliminated", 2
                                                 elif cleared and not scen.measure_recovery:
                                                     end_reason, ko_side = "worker_rush_wiped", 1
+                                                elif (
+                                                    tail_eligible
+                                                    and "raid_clear_loop" in dstate
+                                                    and gl - int(dstate["raid_clear_loop"]) >= int(scen.post_clear_tail_loops)
+                                                ):
+                                                    end_reason, ko_side = "mineral_defense_cleared", 1
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "mineral_defense_complete"
                                             elif scen.scoring_mode == "worker-runby":
@@ -12471,6 +12966,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 elif nc_obj_t == "destructible-rocks" and str(nc_tp.get("variant", "breach")) != "collapsible-seal" and nc_t.get("clear_loop") is not None and len(nc_t.get("allies_crossed_tags") or set()) >= int(nc_tp.get("target_cross", 6)):
                                                     end_reason = "non_combat_objective_complete"
                                                 elif nc_obj_t == "stasis-and-utility" and str(nc_tp.get("variant", "")) == "stasis-defuse" and int(nc_t.get("traps_cleared", 0)) >= max(1, int(nc_t.get("start_p2_traps", 2))) and len(nc_t.get("allies_crossed_tags") or set()) >= int(nc_tp.get("target_goal", 6)):
+                                                    end_reason = "non_combat_objective_complete"
+                                                elif nc_obj_t == "repair-hold" and nc_t.get("repair_struct_tags") and int(nc_t.get("repair_struct_alive", 0)) == 0:
+                                                    end_reason, ko_side = "ko_eliminated", 2
+                                                elif nc_obj_t == "repair-hold" and not p2u and dstate["p2_start_cnt"] > 0 and int(nc_t.get("repair_struct_alive", 0)) > 0:
+                                                    end_reason = "non_combat_objective_complete"
+                                                elif nc_obj_t == "building-cleanup" and nc_t.get("float_clear_loop") is not None:
                                                     end_reason = "non_combat_objective_complete"
                                                 elif fight_elapsed >= scen.max_loops:
                                                     end_reason = "non_combat_complete"
@@ -12626,7 +13127,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         )
                         assert bot_dir2 is not None
                         if rival:
-                            bot_cmd2 = challenger_command(rival, bot_dir2, PROXY_PORT_2, "player-one", second=True)
+                            bot_cmd2 = challenger_command(
+                                rival,
+                                bot_dir2,
+                                PROXY_PORT_2,
+                                "player-one",
+                                second=True,
+                                combat_policy=os.environ.get("DRILL_P2_COMBAT_POLICY", ""),
+                            )
                         bot_log2 = (bot_dir2 / "bot.log").open("wb")
                         bot_proc2 = subprocess.Popen(
                             bot_cmd2, cwd=str(bot_dir2), env=player_env("p2", playable2),
@@ -12636,7 +13144,13 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         p2_task = asyncio.create_task(p2_aggressive_micro_loop())
 
                     if challenger:
-                        bot_cmd1 = challenger_command(challenger, bot_dir1, PROXY_PORT_1, p2_label)
+                        bot_cmd1 = challenger_command(
+                            challenger,
+                            bot_dir1,
+                            PROXY_PORT_1,
+                            p2_label,
+                            combat_policy=os.environ.get("DRILL_P1_COMBAT_POLICY", ""),
+                        )
                     else:
                         bot_cmd1 = build_mothman_bot_cmd(
                             bot_name=bname1,
@@ -12733,8 +13247,23 @@ async def run_in_container(args: argparse.Namespace) -> int:
                     # The compact progress stream precedes log closure. Persist
                     # both sides in the final scenario records before aggregation.
                     attach_squad_events(res, "p1", Path(bot_log1.name))
+                    p1_pol_tel = extract_bot_policy_telemetry(Path(bot_log1.name))
+                    p2_pol_tel: dict[str, Any] = {}
                     if bot_log2 is not None:
                         attach_squad_events(res, "p2", Path(bot_log2.name))
+                        p2_pol_tel = extract_bot_policy_telemetry(Path(bot_log2.name))
+                    bot_policy_meta: dict[str, Any] = {}
+                    if p1_pol_tel.get("resolved_combat_policy"):
+                        bot_policy_meta["p1_resolved_combat_policy"] = p1_pol_tel["resolved_combat_policy"]
+                    if p1_pol_tel.get("pro_weights_sha256"):
+                        bot_policy_meta["p1_reported_pro_weights_sha256"] = p1_pol_tel["pro_weights_sha256"]
+                    if p2_pol_tel.get("resolved_combat_policy"):
+                        bot_policy_meta["p2_resolved_combat_policy"] = p2_pol_tel["resolved_combat_policy"]
+                    if p2_pol_tel.get("pro_weights_sha256"):
+                        bot_policy_meta["p2_reported_pro_weights_sha256"] = p2_pol_tel["pro_weights_sha256"]
+                    if bot_policy_meta:
+                        for row in res:
+                            row.update(bot_policy_meta)
                     win_tag = "Mothman-P1" if opp_mode == "self" else "Mothman"
                     wins = sum(1 for s in res if s["winner"] == win_tag)
                     tot_p1 = sum(s["p1_lost_val"] for s in res)
@@ -12760,6 +13289,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         },
                         "scenarios": res,
                     }
+                    if bot_policy_meta:
+                        report.update(bot_policy_meta)
                     if dstate["errors"] or not res or (challenger and any(r.get("end_reason") == "early_match_end" for r in res)):
                         report["debug_phase"] = dstate["phase"]
                         report["debug_errors"] = dstate["errors"]

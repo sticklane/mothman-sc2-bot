@@ -36,6 +36,7 @@ from pro_combat_schema import (
     ACTOR_LIVE_COLS,
     ALLY_FEAT_DIM,
     ALLY_LIVE_COLS,
+    DEFAULT_SPELL_THRESHOLDS,
     ENEMY_FEAT_DIM,
     ENEMY_LIVE_COLS,
     ENGAGEMENT_RADIUS,
@@ -44,15 +45,20 @@ from pro_combat_schema import (
     NAME_TO_UNIT_ID,
     NUM_ABILITIES,
     NUM_ACTIONS,
+    NUM_WORKER_V2_ACTIONS,
     PREV_EMB_DIM,
     PREV_HISTORY_LEN,
     RACES,
     SPATIAL_ACTION_INDICES,
     UNIT_EMB_DIM,
     WORKER_UNIT_IDS,
+    WORKER_V2_ACTIONS,
+    WORKER_V2_FEAT_DIM,
+    WORKER_V2_LIVE_COLS,
     load_bundle,
     reference_forward,
     reference_worker_forward,
+    reference_worker_v2_forward,
     schema_metadata,
     unit_idx,
     unit_spec,
@@ -65,14 +71,18 @@ from train_pro_combat_v2 import (
     RESERVED_PATH,
     ProCombatV2Net,
     WorkerDefenseNet,
+    WorkerPolicyV2Net,
     _batch_loss,
     _export_layernorm,
     _export_linear,
     _round_list,
+    augment_worker_v2_race_swap,
     calibrate_on_validation,
     evaluate_predictions,
     load_combat_tensors,
     predict_dataset,
+    probe_worker_v2_behaviors,
+    train_worker_policy_v2,
     verify_zero_leakage,
 )
 
@@ -107,7 +117,21 @@ KEY_TRACKED_SPELLS: tuple[tuple[int, str, int], ...] = (
     (9, "Snipe", 13),
     (24, "FungalGrowth", 12),
     (14, "AdeptShade", 12),
+    (11, "KD8Charge", 12),
+    (23, "Transfuse", 13),
 )
+# Per-archetype live P(Cast | Act-13) preservation checks: (name, unit_ids, cast_cls, requires_u0).
+CORE_LIVE_SPELL_ARCHETYPES: tuple[tuple[str, tuple[int, ...], int, bool], ...] = (
+    ("Stimpack", (48, 51), 11, True),
+    ("Blink", (74,), 12, True),
+    ("AdeptShade", (311,), 12, False),
+    ("KD8Charge", (49,), 12, False),
+    ("FungalGrowth", (111,), 12, False),
+    ("Transfuse", (126,), 13, False),
+    ("Snipe", (50,), 13, False),
+    ("CorrosiveBile", (688,), 12, False),
+)
+ENERGY_CASTER_UNIT_IDS = frozenset({50, 75, 77, 111, 126, 495, 499})
 TAG32_MASK = 0xFFFFFFFF
 
 
@@ -136,6 +160,11 @@ class Stage2Config:
     focus_kill_bonus: float = 1.25
     focus_intent_bonus: float = 0.30
     focus_missed_low_hp_penalty: float = 0.65
+    spell_horizon: int = 64
+    spell_impact_bonus: float = 0.65
+    spell_base_cast_bonus: float = 0.25
+    caster_death_horizon: int = 48
+    caster_unused_energy_death_penalty: float = 0.85
     worker_save_bonus: float = 0.50
     worker_loss_unit_penalty: float = 0.30
     econ_score_bonus: float = 0.40
@@ -171,6 +200,8 @@ class Stage2Config:
     max_val_ll_drift_pct: float = 1.5
     min_live_cast_ratio: float = 0.70
     min_live_bio_stim_ratio: float = 0.65
+    min_live_archetype_cast_ratio: float = 0.70
+    expand_abilities: bool = False
     seed: int = 2026
 
 
@@ -885,8 +916,8 @@ def _dense_micro_shaping(
     deaths: dict[int, dict[str, Any]],
     opp_deaths_by_idx: dict[int, list[tuple[int, float, float]]],
     cfg: Stage2Config,
-) -> tuple[float, float, float]:
-    """Compute (wounded_credit, weapon_credit, focus_credit) strictly from live state + deaths."""
+) -> tuple[float, float, float, float]:
+    """Compute (wounded, weapon, focus, spell) micro credits strictly from live state + deaths."""
     af = rec["actor_feats"]
     ef = rec["enemy_feats"]
     e_mask = rec["enemy_mask"]
@@ -992,7 +1023,40 @@ def _dense_micro_shaping(
             if has_low_hp_alt:
                 focus_credit = -cfg.focus_missed_low_hp_penalty
 
-    return wounded_credit, weapon_credit, focus_credit
+    # (d) Spell-impact credit and unused-energy caster death penalty
+    spell_credit = 0.0
+    d_self = deaths.get(tag32)
+    d_self_loop = int(d_self["loop"]) if d_self is not None else None
+    if act in (11, 12, 13) and rec["emitted"]:
+        ux_pos, uy_pos = rec["x"], rec["y"]
+        enemy_killed_soon = False
+        for d_list in opp_deaths_by_idx.values():
+            for d_loop, dx, dy in d_list:
+                if (
+                    tick <= d_loop <= tick + cfg.spell_horizon
+                    and math.hypot(dx - ux_pos, dy - uy_pos) <= 14.0
+                ):
+                    enemy_killed_soon = True
+                    break
+            if enemy_killed_soon:
+                break
+        caster_survived = (
+            d_self_loop is None or d_self_loop > tick + cfg.spell_horizon
+        )
+        if enemy_killed_soon or caster_survived:
+            spell_credit = cfg.spell_impact_bonus
+        else:
+            spell_credit = cfg.spell_base_cast_bonus
+    elif (
+        rec["unit_kind"] in ENERGY_CASTER_UNIT_IDS
+        and float(rec.get("energy", 0.0)) >= 75.0
+        and act in (0, 4, 5, 6, 7, 8)
+        and d_self_loop is not None
+        and tick <= d_self_loop <= tick + cfg.caster_death_horizon
+    ):
+        spell_credit = -cfg.caster_unused_energy_death_penalty
+
+    return wounded_credit, weapon_credit, focus_credit, spell_credit
 
 
 def build_live_dataset(
@@ -1079,6 +1143,7 @@ def build_live_dataset(
     adv_wounded_list: list[float] = []
     adv_weapon_list: list[float] = []
     adv_focus_list: list[float] = []
+    adv_spell_list: list[float] = []
     adv_total_list: list[float] = []
     awr_eligible_list: list[float] = []
     unit_tag_total = 0
@@ -1110,10 +1175,10 @@ def build_live_dataset(
                 f_adv = cfg.front_trade_scale * front_adv_map.get(
                     (d_idx, side, r["front_id"]), 0.0
                 )
-                w_cr, weap_cr, foc_cr = _dense_micro_shaping(
+                w_cr, weap_cr, foc_cr, sp_cr = _dense_micro_shaping(
                     r, deaths, opp_deaths_by_idx, cfg
                 )
-                tot_adv = f_adv + w_cr + weap_cr + foc_cr
+                tot_adv = f_adv + w_cr + weap_cr + foc_cr + sp_cr
                 eligible = (
                     1.0
                     if (cfg.keep_unemitted_awr or r["chosen_action"] == 0 or r["emitted"])
@@ -1124,6 +1189,7 @@ def build_live_dataset(
                 adv_wounded_list.append(w_cr)
                 adv_weapon_list.append(weap_cr)
                 adv_focus_list.append(foc_cr)
+                adv_spell_list.append(sp_cr)
                 adv_total_list.append(tot_adv)
                 awr_eligible_list.append(eligible)
         if replay_units:
@@ -1286,6 +1352,7 @@ def build_live_dataset(
             "wounded_survival": _credit_stats(adv_wounded_list),
             "weapon_ready": _credit_stats(adv_weapon_list),
             "target_focus": _credit_stats(adv_focus_list),
+            "spell_impact": _credit_stats(adv_spell_list),
             "total_advantage": _credit_stats(adv_total_list),
         },
         "awr_weight_stats": {
@@ -1314,11 +1381,14 @@ def load_bundle_into_net(
     bundle: dict[str, Any],
     *,
     dropout: float = 0.05,
+    target_num_abilities: int | None = None,
 ) -> tuple[ProCombatV2Net, WorkerDefenseNet | None, dict[str, dict[str, float]]]:
     """Hydrate a ProCombatV2Net (and optional WorkerDefenseNet) from pro_combat_v2.json."""
     validate_bundle(bundle)
     w = bundle["weights"]
-    net = ProCombatV2Net(dropout=dropout)
+    src_n_ab = len(w["ability_head"]["b"])
+    n_ab = src_n_ab if target_num_abilities is None else max(src_n_ab, int(target_num_abilities))
+    net = ProCombatV2Net(dropout=dropout, num_abilities=n_ab)
     with torch.no_grad():
         net.unit_emb.weight.copy_(torch.tensor(w["unit_emb"], dtype=torch.float32))
         net.prev_emb.weight.copy_(torch.tensor(w["prev_emb"], dtype=torch.float32))
@@ -1337,7 +1407,18 @@ def load_bundle_into_net(
     _load_linear(net.target_q, w["target_q"])
     _load_linear(net.target_k, w["target_k"])
     _load_linear(net.target_b, w["target_b"])
-    _load_linear(net.ability_head, w["ability_head"])
+    if n_ab == src_n_ab:
+        _load_linear(net.ability_head, w["ability_head"])
+    else:
+        with torch.no_grad():
+            net.ability_head.weight.zero_()
+            net.ability_head.bias.zero_()
+            net.ability_head.weight[:src_n_ab].copy_(
+                torch.tensor(w["ability_head"]["w"], dtype=torch.float32)
+            )
+            net.ability_head.bias[:src_n_ab].copy_(
+                torch.tensor(w["ability_head"]["b"], dtype=torch.float32)
+            )
 
     worker_net: WorkerDefenseNet | None = None
     if "worker_policy" in bundle:
@@ -1582,7 +1663,8 @@ def stage2_live_awr_loss(
     kl_act = kl_categorical(act_logits, ref_act)
     kl_cast, kl_dt = kl_spell_and_target_guard(act_logits, ref_act, cfg)
     kl_tgt = kl_categorical(tgt_logits, ref_tgt, mask=em)
-    kl_ab = kl_categorical(ab_logits, ref_ab)
+    n_ref_ab = min(ab_logits.shape[-1], ref_ab.shape[-1])
+    kl_ab = kl_categorical(ab_logits[:, :n_ref_ab], ref_ab[:, :n_ref_ab])
     kl_live = (
         kl_act
         + cfg.cast_kl_mult * kl_cast
@@ -1691,6 +1773,34 @@ def evaluate_spell_preservation(
             )
         else:
             live_report["live_bio_cast_self_active13_ratio"] = 1.0
+
+        # Per-archetype live P(Cast | Act-13) preservation checks across all core spells.
+        live_arch: dict[str, Any] = {}
+        min_arch_ratio = 1.0
+        for arch_name, arch_uids, ccls, req_u0 in CORE_LIVE_SPELL_ARCHETYPES:
+            u_mask = np.zeros(len(ak_all), dtype=np.bool_)
+            for u_id in arch_uids:
+                u_mask |= ak_all == unit_idx(u_id)
+            if req_u0:
+                u_mask &= af_all[:, 34] > 0.5
+            a_idx = np.flatnonzero(u_mask)[:4096]
+            if len(a_idx) == 0:
+                continue
+            a_t = torch.from_numpy(a_idx)
+            a_in = [live_data[k][a_t].to(device) for k in keys]
+            ap = F.softmax(net(*a_in)[0][:, 1:], dim=-1)[:, ccls - 1].mean().item()
+            aq = F.softmax(anchor_net(*a_in)[0][:, 1:], dim=-1)[:, ccls - 1].mean().item()
+            ratio = float(ap) / max(float(aq), 1e-6)
+            live_arch[arch_name] = {
+                "rows": len(a_idx),
+                "anchor_p_cast_a13": round(float(aq), 5),
+                "stage2_p_cast_a13": round(float(ap), 5),
+                "ratio": round(ratio, 4),
+            }
+            if len(a_idx) >= 32 and aq >= 0.005:
+                min_arch_ratio = min(min_arch_ratio, ratio)
+        live_report["live_archetypes"] = live_arch
+        live_report["live_min_archetype_cast_ratio"] = round(min_arch_ratio, 4)
 
     val_spells: dict[str, Any] = {}
     if (
@@ -1892,11 +2002,21 @@ def export_stage2_bundle(
     net: ProCombatV2Net,
     calibration: dict[str, dict[str, float]],
     worker_net: WorkerDefenseNet | None = None,
+    worker_v2_net: WorkerPolicyV2Net | None = None,
+    spell_thresholds: dict[str, float] | None = None,
+    worker_v2_raw: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export schema=2 pro_combat_v2.json PRESERVING unlocked Stage-2 live input weights."""
     net.eval()
     bundle = schema_metadata()
+    n_ab = net.ability_head.out_features
+    bundle["abilities"] = bundle["abilities"][:n_ab]
     bundle["calibration"] = calibration
+    bundle["spell_thresholds"] = (
+        dict(spell_thresholds)
+        if spell_thresholds is not None
+        else dict(DEFAULT_SPELL_THRESHOLDS)
+    )
     bundle["weights"] = {
         "unit_emb": _round_list(net.unit_emb.weight.detach().cpu().numpy()),
         "prev_emb": _round_list(net.prev_emb.weight.detach().cpu().numpy()),
@@ -1922,6 +2042,15 @@ def export_stage2_bundle(
             "fc2": _export_linear(worker_net.fc2),
             "out": _export_linear(worker_net.out),
         }
+    if worker_v2_net is not None:
+        worker_v2_net.eval()
+        bundle["worker_policy_v2"] = {
+            "fc1": _export_linear(worker_v2_net.fc1),
+            "fc2": _export_linear(worker_v2_net.fc2),
+            "out": _export_linear(worker_v2_net.out),
+        }
+    elif worker_v2_raw is not None:
+        bundle["worker_policy_v2"] = copy.deepcopy(worker_v2_raw)
     validate_bundle(bundle)
     return bundle
 
@@ -2172,6 +2301,75 @@ def build_stage2_golden_vectors(
                     }
                 )
 
+    worker_v2_cases: list[dict[str, Any]] = []
+    if "worker_policy_v2" in bundle:
+        wp2 = bundle["worker_policy_v2"]
+        wnet2 = WorkerPolicyV2Net()
+        _load_linear(wnet2.fc1, wp2["fc1"])
+        _load_linear(wnet2.fc2, wp2["fc2"])
+        _load_linear(wnet2.out, wp2["out"])
+        wnet2.eval()
+        emb_cpu = torch.tensor(bundle["weights"]["unit_emb"], dtype=torch.float32)
+        syn_wv2 = [
+            (
+                "worker_v2_offline_defend_12drone",
+                unit_idx(104),
+                [
+                    0.0, 1.0, 0.0, 0.16, 0.64, 0.0, 0.66, 0.0, 1.0, 0.0, 0.0, 0.05,
+                    0.12, -1.0, 0.0, 1.0, 0.0, 0.0, 0.17, 0.07, 0.0, 0.0, 1.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                ],
+            ),
+            (
+                "worker_v2_live_low_hp_escape",
+                unit_idx(104),
+                [
+                    0.0, 1.0, 0.0, 0.12, 0.64, 0.0, 0.66, 0.0, 1.0, 0.0, 0.0, 0.05,
+                    0.12, -1.0, 0.0, 1.0, 0.0, 0.0, 0.17, 0.07, 0.0, 0.0, 1.0,
+                    1.0, 0.25, 0.0, 0.0, 0.67, 0.80, 0.0,
+                ],
+            ),
+            (
+                "worker_v2_live_scv_repair",
+                unit_idx(73),
+                [
+                    1.0, 0.0, 0.0, 0.25, 0.0, 0.40, 0.55, 0.0, 0.0, 0.0, 0.0, 0.10,
+                    0.12, -1.0, 0.0, 1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 1.0,
+                    1.0, 0.90, 0.0, 1.0, 0.17, 0.70, 0.55,
+                ],
+            ),
+            (
+                "worker_v2_live_drone_vs_drone",
+                unit_idx(104),
+                [
+                    0.0, 0.0, 1.0, 0.45, 0.677, 0.0, 0.621, 0.0, 1.0, 0.0, 0.0, 0.05,
+                    1.0, 0.0, 0.0, 0.229, 1.0, 0.0, 0.667, -0.077, 0.0, 0.0, 0.0,
+                    1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                ],
+            ),
+        ]
+        for wname, e_i, wf_list in syn_wv2:
+            ref_w = reference_worker_v2_forward(bundle, e_i, wf_list)
+            with torch.no_grad():
+                pt_w = wnet2(
+                    emb_cpu[e_i : e_i + 1],
+                    torch.tensor([wf_list], dtype=torch.float32),
+                )[0].numpy()
+            w_diff = float(np.max(np.abs(np.asarray(ref_w) - pt_w)))
+            max_diff = max(max_diff, w_diff)
+            worker_v2_cases.append(
+                {
+                    "name": wname,
+                    "enemy_kind_idx": e_i,
+                    "worker_v2_feats": [round(float(v), 6) for v in wf_list],
+                    "expected_logits": ref_w,
+                }
+            )
+        if max_diff > 1e-4:
+            raise RuntimeError(
+                f"worker_policy_v2 PyTorch vs NumPy parity exceeded 1e-4: {max_diff}"
+            )
+
     return {
         "schema": bundle["schema"],
         "name": bundle["name"],
@@ -2181,6 +2379,7 @@ def build_stage2_golden_vectors(
         "live_vs_offline_max_logit_delta": round(live_vs_offline_max_delta, 6),
         "combat_cases": cases,
         "worker_cases": worker_cases,
+        "worker_v2_cases": worker_v2_cases,
     }
 
 
@@ -2275,6 +2474,9 @@ def train_stage2(
     splits_path: Path = DEFAULT_SPLITS,
     reserved_path: Path = RESERVED_PATH,
     live_cache_path: Path | None = None,
+    worker_v2_rollout_dirs: list[Path] | None = None,
+    worker_v2_data_dir: Path | None = None,
+    allow_synthetic_worker_drills: bool = False,
     config: Stage2Config | None = None,
     device_str: str = "auto",
 ) -> dict[str, Any]:
@@ -2331,7 +2533,10 @@ def train_stage2(
 
     init_bundle = anchor_bundle if init_path == anchor_path else load_bundle(init_path)
     init_sha256 = anchor_sha256 if init_path == anchor_path else _sha256_file(init_path)
-    net, worker_net, _init_cal = load_bundle_into_net(init_bundle, dropout=cfg.dropout)
+    target_n_ab = NUM_ABILITIES if cfg.expand_abilities else None
+    net, worker_net, _init_cal = load_bundle_into_net(
+        init_bundle, dropout=cfg.dropout, target_num_abilities=target_n_ab
+    )
     net = net.to(device)
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -2478,9 +2683,17 @@ def train_stage2(
             live_bio_stim_ratio = float(
                 ep_spells.get("live_bio_cast_self_active13_ratio", 1.0)
             )
+            live_min_arch_ratio = float(
+                ep_spells.get("live_min_archetype_cast_ratio", 1.0)
+            )
             has_bio_stim = int(ep_spells.get("live_bio_stim_rows", 0)) > 0
-            spell_guard_ok = (live_cast_ratio >= cfg.min_live_cast_ratio) and (
-                (not has_bio_stim) or (live_bio_stim_ratio >= cfg.min_live_bio_stim_ratio)
+            spell_guard_ok = (
+                (live_cast_ratio >= cfg.min_live_cast_ratio)
+                and (
+                    (not has_bio_stim)
+                    or (live_bio_stim_ratio >= cfg.min_live_bio_stim_ratio)
+                )
+                and (live_min_arch_ratio >= cfg.min_live_archetype_cast_ratio)
             )
             feasible = (
                 (v_jsd <= cfg.max_val_jsd)
@@ -2495,6 +2708,7 @@ def train_stage2(
                 max(0.0, v_jsd - cfg.max_val_jsd) * 100.0
                 + max(0.0, ll_drift_pct - cfg.max_val_ll_drift_pct)
                 + max(0.0, cfg.min_live_cast_ratio - live_cast_ratio) * 10.0
+                + max(0.0, cfg.min_live_archetype_cast_ratio - live_min_arch_ratio) * 10.0
                 + (
                     max(0.0, cfg.min_live_bio_stim_ratio - live_bio_stim_ratio) * 10.0
                     if has_bio_stim
@@ -2585,9 +2799,32 @@ def train_stage2(
         anchor_cal=base_cal,
     )
 
+    # Optional Stage-2 worker_policy_v2 live KL-AWR (if worker_v2 rollouts & data provided).
+    worker_v2_net: WorkerPolicyV2Net | None = None
+    worker_v2_report: dict[str, Any] | None = None
+    worker_v2_raw = init_bundle.get("worker_policy_v2")
+    if worker_v2_rollout_dirs and worker_v2_data_dir is not None and worker_v2_raw is not None:
+        worker_v2_net, worker_v2_report = train_worker_v2_stage2(
+            worker_v2_rollout_dirs,
+            init_bundle,
+            worker_v2_data_dir,
+            device,
+            splits_path=splits_path,
+            reserved_path=reserved_path,
+            allow_synthetic_worker_drills=allow_synthetic_worker_drills,
+            seed=cfg.seed,
+        )
+
     # Export bundle (live columns preserved!) + live-populated golden vectors.
     out_dir.mkdir(parents=True, exist_ok=True)
-    bundle = export_stage2_bundle(net, final_cal, worker_net)
+    bundle = export_stage2_bundle(
+        net,
+        final_cal,
+        worker_net,
+        worker_v2_net=worker_v2_net,
+        spell_thresholds=init_bundle.get("spell_thresholds"),
+        worker_v2_raw=worker_v2_raw,
+    )
     model_path = out_dir / "pro_combat_v2.json"
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
@@ -2638,6 +2875,7 @@ def train_stage2(
         },
         "live_sensitivity_probes": live_probes,
         "spell_preservation": spell_preservation,
+        "worker_v2_stage2": worker_v2_report,
         "training_curve": history,
         "validation_metrics": final_val_eval,
         "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
@@ -2658,13 +2896,653 @@ def train_stage2(
     return report
 
 
+def parse_worker_v2_traj_jsonl(
+    path: Path, side: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse kind=='worker_v2' live trajectory rows emitted by Rust pro_policy.rs."""
+    records: list[dict[str, Any]] = []
+    stats = {
+        "lines_total": 0,
+        "worker_v2_rows": 0,
+        "non_worker_v2_skipped": 0,
+        "malformed_skipped": 0,
+    }
+    if not path.is_file():
+        return records, stats
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stats["lines_total"] += 1
+            s = line.strip()
+            if not s or '"worker_v2"' not in s:
+                stats["non_worker_v2_skipped"] += 1
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                stats["malformed_skipped"] += 1
+                continue
+            if rec.get("kind") != "worker_v2":
+                stats["non_worker_v2_skipped"] += 1
+                continue
+            try:
+                feats = np.asarray(rec["worker_v2_feats"], dtype=np.float32)
+                act = int(rec["chosen_action"])
+                e_idx = int(rec["enemy_idx"])
+                race_i = _parse_race_idx(rec["race"])
+            except (KeyError, TypeError, ValueError):
+                stats["malformed_skipped"] += 1
+                continue
+            if (
+                feats.shape != (WORKER_V2_FEAT_DIM,)
+                or not np.all(np.isfinite(feats))
+                or not (0 <= act < NUM_WORKER_V2_ACTIONS)
+            ):
+                stats["malformed_skipped"] += 1
+                continue
+            emitted_raw = rec.get("emitted")
+            emitted = bool(emitted_raw) if emitted_raw is not None else (act > 0)
+            records.append(
+                {
+                    "side": side,
+                    "tick": int(rec.get("tick", 0)),
+                    "unit_tag": int(rec.get("unit_tag", 0)),
+                    "tag32": int(rec.get("unit_tag", 0)) & TAG32_MASK,
+                    "unit_kind": int(rec.get("unit_kind", 0)),
+                    "race_idx": race_i,
+                    "enemy_idx": e_idx,
+                    "feats": feats,
+                    "chosen_action": act,
+                    "emitted": emitted,
+                    "hp": float(rec.get("hp", 0.0)),
+                    "shield": float(rec.get("shield", 0.0)),
+                    "x": float(rec.get("x", 0.0)),
+                    "y": float(rec.get("y", 0.0)),
+                    "nearest_enemy_dist": float(rec.get("nearest_enemy_dist", 0.0)),
+                }
+            )
+            stats["worker_v2_rows"] += 1
+    return records, stats
+
+
+def discover_worker_v2_duels(
+    rollout_dirs: list[Path],
+    splits: dict[str, str],
+    reserved: set[str],
+    *,
+    allow_synthetic: bool = False,
+) -> list[dict[str, Any]]:
+    """Discover duels containing worker_v2 logs with strict zero-test/val/RESERVED leakage."""
+    duel_dirs: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
+    for root in rollout_dirs:
+        if not root.exists():
+            raise FileNotFoundError(f"worker_v2 rollout dir not found: {root}")
+        candidates = (
+            [root]
+            if (root / "p1_pro_traj.jsonl").is_file() or (root / "p2_pro_traj.jsonl").is_file()
+            else sorted(p for p in root.iterdir() if p.is_dir())
+        )
+        for cand in candidates:
+            if (
+                not (cand / "p1_pro_traj.jsonl").is_file()
+                and not (cand / "p2_pro_traj.jsonl").is_file()
+            ):
+                continue
+            resolved = cand.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            duel_dirs.append((root.name, cand))
+
+    duels: list[dict[str, Any]] = []
+    for arm, ddir in duel_dirs:
+        case_path = ddir / "case.json"
+        if not case_path.is_file():
+            continue
+        case_doc = json.loads(case_path.read_bytes())
+        scenarios = case_doc.get("scenarios") or []
+        if not scenarios:
+            continue
+        sc = scenarios[0]
+        origin = sc.get("origin_match_id")
+        if origin:
+            validate_duel_origin(str(origin), splits, reserved, str(ddir))
+        elif not allow_synthetic:
+            raise ValueError(
+                f"Leakage guard: {ddir} has no origin_match_id (pass --allow-synthetic-worker-drills)"
+            )
+        for sec in sc.get("secondary_origin_match_ids") or []:
+            if sec:
+                validate_duel_origin(str(sec), splits, reserved, f"{ddir} secondary")
+        arena = (
+            json.loads((ddir / "arena.json").read_bytes())
+            if (ddir / "arena.json").is_file()
+            else None
+        )
+        duels.append(
+            {
+                "arm": arm,
+                "dir": ddir,
+                "scenario_id": str(sc.get("id", ddir.name)),
+                "origin_match_id": str(origin or "synthetic-worker-rush"),
+                "arena": arena,
+            }
+        )
+    return duels
+
+
+def build_live_worker_v2_dataset(
+    rollout_dirs: list[Path],
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    *,
+    allow_synthetic: bool = False,
+    awr_beta: float = 1.0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Build Stage-2 live worker_policy_v2 dataset with per-worker survival/focus/repair credits."""
+    splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
+    duels = discover_worker_v2_duels(
+        rollout_dirs, splits, reserved, allow_synthetic=allow_synthetic
+    )
+    all_rows: list[dict[str, Any]] = []
+    adv_list: list[float] = []
+    elig_list: list[float] = []
+
+    for duel in duels:
+        arena = duel["arena"] or {}
+        start_loop = int(arena.get("start_loop") or 0)
+        outcomes = _load_duel_outcomes(duel["dir"], start_loop=start_loop)
+        deaths = outcomes["deaths"]
+        results = arena.get("results") or []
+        winner = str(results[0].get("winner", "")) if results else ""
+        p1_tag = str(results[0].get("p1_tag", "")) if results else ""
+        p2_tag = str(results[0].get("p2_tag", "")) if results else ""
+
+        for side in (1, 2):
+            fp = duel["dir"] / f"p{side}_pro_traj.jsonl"
+            rows, _ = parse_worker_v2_traj_jsonl(fp, side=side)
+            if not rows:
+                continue
+            own_tag = p1_tag if side == 1 else p2_tag
+            opp_tag = p2_tag if side == 1 else p1_tag
+            ep_bonus = (
+                0.60 if (winner and winner == own_tag)
+                else (-0.60 if (winner and winner == opp_tag) else 0.0)
+            )
+            opp_w_deaths = [
+                (int(d["loop"]), float(d["x"]), float(d["y"]))
+                for d in deaths.values()
+                if d["owner"] == (3 - side) and d["unit_id"] in WORKER_UNIT_IDS
+            ]
+            for r in rows:
+                f = r["feats"]
+                act = r["chosen_action"]
+                tick = r["tick"]
+                d_self = deaths.get(r["tag32"])
+                d_loop = int(d_self["loop"]) if d_self is not None else None
+                died_soon = d_loop is not None and tick <= d_loop <= tick + 32
+                survived_soon = d_loop is None or d_loop > tick + 32
+
+                hp_f = float(f[24]) if float(f[23]) > 0.5 else 1.0
+                weap_ready = float(f[26]) >= 0.5 if float(f[23]) > 0.5 else False
+                melee_sur = float(f[27]) if float(f[23]) > 0.5 else 0.0
+                min_e_hp = float(f[28]) if float(f[23]) > 0.5 else 1.0
+                dmg_struct = float(f[29]) if float(f[23]) > 0.5 else 0.0
+
+                cr = ep_bonus
+                # (1) Low-HP escape vs suicidal dive
+                if hp_f <= 0.35:
+                    if act in (1, 5):
+                        cr += 0.85 if survived_soon else -0.20
+                    elif act in (3, 4) and died_soon:
+                        cr -= 0.75
+                # (2) Weapon-ready focus-finish on wounded reachable worker
+                if weap_ready and min_e_hp <= 0.55 and hp_f > 0.30:
+                    if act == 3:
+                        kill_near = any(
+                            tick <= dl <= tick + 24 and math.hypot(dx - r["x"], dy - r["y"]) <= 4.0
+                            for dl, dx, dy in opp_w_deaths
+                        )
+                        cr += 0.95 if kill_near else 0.45
+                    elif act in (0, 5):
+                        cr -= 0.40
+                # (3) Surround stack-drill or mineral-walk escape under >=3 melee threats
+                if melee_sur >= 0.45 and act in (1, 2):
+                    cr += 0.50 if survived_soon else 0.10
+                # (4) Terran SCV repair near damaged friendly structure
+                if r["race_idx"] == 0 and dmg_struct >= 0.15:
+                    if act == 6:
+                        cr += 1.00
+                    elif act in (0, 5):
+                        cr -= 0.45
+                # (5) Healthy workers in mass worker-vs-worker brawls must fight, never flee at full HP
+                if float(f[4]) >= 0.34 and float(f[6]) >= 0.34 and hp_f >= 0.65:
+                    if act == 5:
+                        cr -= 1.25
+                    elif act in (3, 4):
+                        cr += 0.35
+
+                all_rows.append(r)
+                adv_list.append(cr)
+                elig_list.append(1.0 if (act == 0 or r["emitted"]) else 0.0)
+
+    n = len(all_rows)
+    if n == 0:
+        raise ValueError("No kind=='worker_v2' rows found in worker_v2_rollout_dirs")
+    adv_arr = np.asarray(adv_list, dtype=np.float32)
+    elig_arr = np.asarray(elig_list, dtype=np.float32)
+    elig_mask = elig_arr > 0.5
+    if not elig_mask.any():
+        elig_arr[:] = 1.0
+        elig_mask = elig_arr > 0.5
+    mu = float(adv_arr[elig_mask].mean())
+    sd = max(float(adv_arr[elig_mask].std()), 1e-4)
+    adv_std = np.clip((adv_arr - mu) / sd, -4.0, 4.0)
+    raw_w = np.clip(np.exp(adv_std / max(awr_beta, 1e-3)), 0.05, 8.0).astype(np.float32)
+    awr_w = np.where(elig_mask, raw_w / max(float(raw_w[elig_mask].mean()), 1e-6), 0.0).astype(
+        np.float32
+    )
+    tensors = {
+        "race_idx": torch.tensor([r["race_idx"] for r in all_rows], dtype=torch.int64),
+        "enemy_kind_idx": torch.tensor([r["enemy_idx"] for r in all_rows], dtype=torch.int64),
+        "worker_v2_feats": torch.from_numpy(
+            np.stack([r["feats"] for r in all_rows], axis=0).astype(np.float32)
+        ),
+        "worker_v2_label": torch.tensor([r["chosen_action"] for r in all_rows], dtype=torch.int64),
+        "awr_weight": torch.from_numpy(awr_w),
+    }
+    summary = {
+        "leakage_audit": {**split_meta, "duels_loaded": len(duels), "allow_synthetic": allow_synthetic},
+        "rows_total": n,
+        "rows_eligible": int(elig_mask.sum()),
+        "action_counts": {
+            WORKER_V2_ACTIONS[c]: int((tensors["worker_v2_label"] == c).sum().item())
+            for c in range(NUM_WORKER_V2_ACTIONS)
+        },
+    }
+    return tensors, summary
+
+
+def train_worker_v2_stage2(
+    rollout_dirs: list[Path],
+    base_bundle: dict[str, Any],
+    worker_v2_data_dir: Path,
+    device: torch.device,
+    *,
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    allow_synthetic_worker_drills: bool = False,
+    epochs: int = 16,
+    lr: float = 8e-4,
+    bc_weight: float = 1.0,
+    kl_weight: float = 0.25,
+    race_swap_prob: float = 1.0,
+    seed: int = 2026,
+) -> tuple[WorkerPolicyV2Net, dict[str, Any]]:
+    """Unlock live slots [23..29] of worker_policy_v2 via live KL-AWR + Stage-1 BC."""
+    if "worker_policy_v2" not in base_bundle:
+        raise ValueError("base_bundle missing Stage-1 worker_policy_v2 weights")
+    live_data, live_summary = build_live_worker_v2_dataset(
+        rollout_dirs,
+        splits_path=splits_path,
+        reserved_path=reserved_path,
+        allow_synthetic=allow_synthetic_worker_drills,
+    )
+    tr_off = np.load(worker_v2_data_dir / "train_worker_v2.npz", allow_pickle=False)
+    va_off = np.load(worker_v2_data_dir / "validation_worker_v2.npz", allow_pickle=False)
+    emb_table = torch.tensor(base_bundle["weights"]["unit_emb"], dtype=torch.float32, device=device)
+
+    wp2_raw = base_bundle["worker_policy_v2"]
+    anchor = WorkerPolicyV2Net().to(device)
+    _load_linear(anchor.fc1, wp2_raw["fc1"])
+    _load_linear(anchor.fc2, wp2_raw["fc2"])
+    _load_linear(anchor.out, wp2_raw["out"])
+    anchor.eval()
+    for p in anchor.parameters():
+        p.requires_grad_(False)
+
+    net = copy.deepcopy(anchor).to(device)
+    for p in net.parameters():
+        p.requires_grad_(True)
+
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        live_norm = sum(
+            float(net.fc1.weight[:, UNIT_EMB_DIM + col].norm().item())
+            for col in WORKER_V2_LIVE_COLS
+        )
+        if live_norm <= 1e-8:
+            gen = torch.Generator(device=device).manual_seed(seed)
+            for col in WORKER_V2_LIVE_COLS:
+                net.fc1.weight[:, UNIT_EMB_DIM + col].normal_(0.0, 0.01, generator=gen)
+
+    # Boost live-column gradients 4x so [23..29] learn clean HP/cd/surround/repair reflexes.
+    live_mask = torch.ones_like(net.fc1.weight)
+    for col in WORKER_V2_LIVE_COLS:
+        live_mask[:, UNIT_EMB_DIM + col] = 4.0
+    hook = net.fc1.weight.register_hook(lambda g: g * live_mask)
+
+    l_e = live_data["enemy_kind_idx"].to(device)
+    l_x = live_data["worker_v2_feats"].to(device)
+    l_y = live_data["worker_v2_label"].to(device)
+    l_w = live_data["awr_weight"].to(device)
+    l_wvw_t = (l_x[:, 4] >= 0.34) & (l_x[:, 6] >= 0.34)
+
+    o_e = torch.from_numpy(tr_off["enemy_kind_idx"].astype(np.int64)).to(device)
+    o_x = torch.from_numpy(tr_off["worker_v2_feats"].astype(np.float32)).to(device)
+    o_y = torch.from_numpy(tr_off["worker_v2_label"].astype(np.int64)).to(device)
+    o_w_adj = tr_off["weight"].astype(np.float32).copy()
+    o_wvw = tr_off["is_mass_wvw"].astype(np.bool_)
+    o_w_adj[o_wvw] *= 1.5
+    o_w_adj[tr_off["worker_v2_label"] == 2] *= 5.0
+    o_w_adj[tr_off["worker_v2_label"] == 4] *= 1.5
+    o_w_adj[tr_off["worker_v2_label"] == 6] *= 3.0
+    o_w = torch.from_numpy(o_w_adj).to(device)
+    o_wvw_t = torch.from_numpy(o_wvw).to(device)
+
+    v_e = torch.from_numpy(va_off["enemy_kind_idx"].astype(np.int64)).to(device)
+    v_x = torch.from_numpy(va_off["worker_v2_feats"].astype(np.float32)).to(device)
+    v_y = torch.from_numpy(va_off["worker_v2_label"].astype(np.int64)).to(device)
+    v_w = torch.from_numpy(va_off["weight"].astype(np.float32)).to(device)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-2)
+    n_live = len(l_y)
+    n_off = len(o_y)
+    bs = min(512, max(32, n_live))
+    obs = min(1024, max(32, n_off))
+    try:
+        for _ in range(epochs):
+            net.train()
+            l_perm = torch.randperm(n_live, device=device)
+            o_perm = torch.randperm(n_off, device=device)
+            oc = 0
+            for lb in l_perm.split(bs):
+                if oc + obs > n_off:
+                    o_perm = torch.randperm(n_off, device=device)
+                    oc = 0
+                ob = o_perm[oc : oc + obs]
+                oc += obs
+
+                bx_l, be_l = augment_worker_v2_race_swap(
+                    l_x[lb], l_e[lb], l_y[lb], l_wvw_t[lb], prob=race_swap_prob
+                )
+                u_ldrop = torch.rand(len(lb), device=device)
+                bx_l[u_ldrop < 0.50, 20:23] = 0.0
+                lg_l = net(emb_table[be_l], bx_l)
+                with torch.no_grad():
+                    ref_l = anchor(emb_table[be_l], bx_l)
+                lw_s = l_w[lb].sum().clamp_min(1e-6)
+                loss_awr = (
+                    F.cross_entropy(lg_l, l_y[lb], reduction="none") * l_w[lb]
+                ).sum() / lw_s
+                kl_l = kl_categorical(lg_l, ref_l)
+
+                bx_o = o_x[ob].clone()
+                u_drop = torch.rand(len(ob), device=device)
+                bx_o[u_drop < 0.60, 20:23] = 0.0
+                cold_pull = (
+                    (u_drop >= 0.60)
+                    & (u_drop < 0.90)
+                    & o_wvw_t[ob]
+                    & (bx_o[:, 12] < 0.45)
+                    & (o_y[ob] != 0)
+                )
+                if cold_pull.any():
+                    bx_o[cold_pull, 20] = 1.0
+                    bx_o[cold_pull, 21:23] = 0.0
+                bx_o, be_o = augment_worker_v2_race_swap(
+                    bx_o, o_e[ob], o_y[ob], o_wvw_t[ob], prob=race_swap_prob
+                )
+                lg_o = net(emb_table[be_o], bx_o)
+                with torch.no_grad():
+                    ref_o = anchor(emb_table[be_o], bx_o)
+                ow_s = o_w[ob].sum().clamp_min(1e-6)
+                loss_bc = (
+                    F.cross_entropy(lg_o, o_y[ob], reduction="none") * o_w[ob]
+                ).sum() / ow_s
+                kl_o = kl_categorical(lg_o, ref_o)
+
+                loss = loss_awr + bc_weight * loss_bc + kl_weight * (0.7 * kl_l + 0.3 * kl_o)
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+                opt.step()
+    finally:
+        hook.remove()
+
+    net.eval()
+    with torch.no_grad():
+        va_lg = net(emb_table[v_e], v_x)
+        anc_lg = anchor(emb_table[v_e], v_x)
+        vw_s = v_w.sum().clamp_min(1e-6)
+        va_ll = float((F.cross_entropy(va_lg, v_y, reduction="none") * v_w).sum() / vw_s)
+        anc_ll = float((F.cross_entropy(anc_lg, v_y, reduction="none") * v_w).sum() / vw_s)
+        va_acc = float(((va_lg.argmax(dim=1) == v_y).float() * v_w).sum() / vw_s)
+
+        # Counterfactual live-slot probes: low-HP escape delta & low-HP focus delta
+        x_hi = l_x[: min(2048, n_live)].clone()
+        x_lo = x_hi.clone()
+        e_pr = l_e[: min(2048, n_live)]
+        x_hi[:, 23] = 1.0
+        x_lo[:, 23] = 1.0
+        x_hi[:, 24] = 0.95
+        x_lo[:, 24] = 0.20
+        p_hi = net(emb_table[e_pr], x_hi).softmax(dim=-1)
+        p_lo = net(emb_table[e_pr], x_lo).softmax(dim=-1)
+        low_hp_escape_delta = float(
+            ((p_lo[:, 1] + p_lo[:, 5]) - (p_hi[:, 1] + p_hi[:, 5])).mean().item()
+        )
+
+        x_nf = x_hi.clone()
+        x_fo = x_hi.clone()
+        x_nf[:, 26] = 0.0
+        x_nf[:, 28] = 0.95
+        x_fo[:, 26] = 1.0
+        x_fo[:, 28] = 0.25
+        focus_delta = float(
+            (
+                net(emb_table[e_pr], x_fo).softmax(dim=-1)[:, 3]
+                - net(emb_table[e_pr], x_nf).softmax(dim=-1)[:, 3]
+            )
+            .mean()
+            .item()
+        )
+
+    report = {
+        "live_summary": live_summary,
+        "anchor_val_ll": round(anc_ll, 4),
+        "stage2_val_ll": round(va_ll, 4),
+        "val_accuracy": round(va_acc, 4),
+        "low_hp_escape_delta": round(low_hp_escape_delta, 5),
+        "low_hp_focus_delta": round(focus_delta, 5),
+        "behavioral_probes": probe_worker_v2_behaviors(net, emb_table, device),
+    }
+    return net, report
+
+
+def refresh_worker_v2_stage2_bundle(
+    base_model_path: Path,
+    worker_v2_data_dir: Path,
+    worker_v2_rollout_dirs: list[Path],
+    out_dir: Path,
+    *,
+    offline_data_dir: Path = DEFAULT_OFFLINE_DATA,
+    splits_path: Path = DEFAULT_SPLITS,
+    reserved_path: Path = RESERVED_PATH,
+    allow_synthetic_worker_drills: bool = False,
+    stage1_epochs: int = 26,
+    stage2_epochs: int = 16,
+    race_swap_prob: float = 1.0,
+    seed: int = 2026,
+    device_str: str = "auto",
+) -> dict[str, Any]:
+    """Refresh ONLY worker_policy_v2 (Stage-1 race-symmetric anchor -> Stage-2 live KL-AWR).
+
+    Preserves base_model's combat weights, ability head, calibration, spell_thresholds, and
+    legacy worker_policy bit-for-bit while exporting full golden_vectors.json +
+    worker_v2_golden_vectors.json verified to <1e-4 PyTorch==NumPy parity.
+    """
+    t0 = time.monotonic()
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device_str == "auto"
+        else torch.device(device_str)
+    )
+    base_bundle = load_bundle(base_model_path)
+    base_sha256 = _sha256_file(base_model_path)
+    unit_emb = torch.tensor(base_bundle["weights"]["unit_emb"], dtype=torch.float32)
+
+    # 1. Train unbiased race-symmetric Stage-1 worker_policy_v2 anchor on frozen unit_emb.
+    s1_wnet, s1_report = train_worker_policy_v2(
+        worker_v2_data_dir,
+        unit_emb,
+        device,
+        epochs=stage1_epochs,
+        race_swap_prob=race_swap_prob,
+        seed=seed,
+    )
+    if s1_wnet is None:
+        raise RuntimeError(f"Stage-1 worker_policy_v2 training failed: {s1_report}")
+
+    anchor_bundle = copy.deepcopy(base_bundle)
+    anchor_bundle["worker_v2_actions"] = list(WORKER_V2_ACTIONS)
+    anchor_bundle["worker_v2_feat_dim"] = WORKER_V2_FEAT_DIM
+    anchor_bundle["worker_v2_live_cols"] = list(WORKER_V2_LIVE_COLS)
+    anchor_bundle["worker_policy_v2"] = {
+        "fc1": _export_linear(s1_wnet.fc1),
+        "fc2": _export_linear(s1_wnet.fc2),
+        "out": _export_linear(s1_wnet.out),
+    }
+
+    # 2. Unlock live slots [23..29] via Stage-2 live KL-AWR anchored to symmetric Stage-1.
+    s2_wnet, s2_report = train_worker_v2_stage2(
+        worker_v2_rollout_dirs,
+        anchor_bundle,
+        worker_v2_data_dir,
+        device,
+        splits_path=splits_path,
+        reserved_path=reserved_path,
+        allow_synthetic_worker_drills=allow_synthetic_worker_drills,
+        epochs=stage2_epochs,
+        race_swap_prob=race_swap_prob,
+        seed=seed,
+    )
+
+    # 3. Splice refreshed Stage-2 worker_policy_v2 into base_bundle without touching combat weights!
+    out_bundle = copy.deepcopy(base_bundle)
+    out_bundle["worker_v2_actions"] = list(WORKER_V2_ACTIONS)
+    out_bundle["worker_v2_feat_dim"] = WORKER_V2_FEAT_DIM
+    out_bundle["worker_v2_live_cols"] = list(WORKER_V2_LIVE_COLS)
+    out_bundle["worker_policy_v2"] = {
+        "fc1": _export_linear(s2_wnet.fc1),
+        "fc2": _export_linear(s2_wnet.fc2),
+        "out": _export_linear(s2_wnet.out),
+    }
+    validate_bundle(out_bundle)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_path = out_dir / "pro_combat_v2.json"
+    model_bytes = (
+        json.dumps(out_bundle, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8")
+    model_path.write_bytes(model_bytes)
+
+    # 4. Build full golden_vectors.json (combat + worker + worker_v2) + worker_v2_golden_vectors.json.
+    reloaded = load_bundle(model_path)
+    net, _, _ = load_bundle_into_net(reloaded, dropout=0.0)
+    val_off, _ = load_combat_tensors(offline_data_dir / "validation_combat.npz")
+    golden = build_stage2_golden_vectors(
+        reloaded,
+        net,
+        val_off,
+        live_data=None,
+        val_worker=offline_data_dir / "validation_worker.npz",
+    )
+    (out_dir / "golden_vectors.json").write_text(
+        json.dumps(golden, indent=2, allow_nan=False) + "\n"
+    )
+
+    # Also write dedicated worker_v2_golden_vectors.json covering real val + live Drone-vs-Drone.
+    wnet_cpu = WorkerPolicyV2Net()
+    with torch.no_grad():
+        for name, mod in (("fc1", wnet_cpu.fc1), ("fc2", wnet_cpu.fc2), ("out", wnet_cpu.out)):
+            mod.weight.copy_(
+                torch.tensor(reloaded["worker_policy_v2"][name]["w"], dtype=torch.float32)
+            )
+            mod.bias.copy_(
+                torch.tensor(reloaded["worker_policy_v2"][name]["b"], dtype=torch.float32)
+            )
+    wnet_cpu.eval()
+    emb_cpu = torch.tensor(reloaded["weights"]["unit_emb"], dtype=torch.float32)
+    va = np.load(worker_v2_data_dir / "validation_worker_v2.npz", allow_pickle=False)
+    wv2_cases = []
+    wv2_max_diff = 0.0
+    for r_i, r_nm in enumerate(RACES):
+        m = np.flatnonzero(va["race_idx"] == r_i)
+        if len(m) == 0:
+            continue
+        idx = int(m[0])
+        e_i = int(va["enemy_kind_idx"][idx])
+        wf = va["worker_v2_feats"][idx].copy()
+        if r_i == 1:
+            wf[23:30] = [1.0, 0.40, 0.25, 1.0, 0.50, 0.35, 0.0]
+        ref = reference_worker_v2_forward(reloaded, e_i, wf)
+        with torch.no_grad():
+            pt = wnet_cpu(
+                emb_cpu[e_i : e_i + 1], torch.from_numpy(wf).unsqueeze(0)
+            )[0].numpy()
+        wv2_max_diff = max(wv2_max_diff, float(np.max(np.abs(np.asarray(ref) - pt))))
+        wv2_cases.append(
+            {
+                "name": f"worker_v2_{r_nm}",
+                "enemy_kind_idx": e_i,
+                "worker_v2_feats": [round(float(v), 6) for v in wf.tolist()],
+                "expected_logits": ref,
+            }
+        )
+    if wv2_max_diff > 1e-4:
+        raise RuntimeError(f"worker_v2_golden_vectors parity exceeded 1e-4: {wv2_max_diff}")
+    (out_dir / "worker_v2_golden_vectors.json").write_text(
+        json.dumps({"worker_v2_cases": wv2_cases, "max_abs_diff": wv2_max_diff}, indent=2) + "\n"
+    )
+
+    report = {
+        "schema": out_bundle["schema"],
+        "name": out_bundle["name"],
+        "stage": 2,
+        "mode": "worker_v2_only_refresh",
+        "device": str(device),
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+        "base_model_path": str(base_model_path),
+        "base_model_sha256": base_sha256,
+        "combat_weights_preserved": True,
+        "race_swap_prob": race_swap_prob,
+        "model_size_bytes": len(model_bytes),
+        "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "worker_v2_stage1_anchor": s1_report,
+        "worker_v2_stage2": s2_report,
+        "golden_parity_max_abs_diff": max(golden["pytorch_numpy_max_abs_diff"], wv2_max_diff),
+    }
+    (out_dir / "evaluation.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    print(
+        f"Saved worker-v2 refreshed {model_path} ({len(model_bytes) / 1024:.1f} KB, "
+        f"sha={report['model_sha256'][:12]}) in {report['elapsed_sec']:.1f}s | "
+        f"golden_diff={report['golden_parity_max_abs_diff']:.2e}",
+        flush=True,
+    )
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--rollout-dirs",
         type=Path,
         nargs="+",
-        required=True,
+        required=False,
+        default=None,
         help="One or more rollout arm dirs or individual duel dirs containing *_pro_traj.jsonl",
     )
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -2707,6 +3585,18 @@ def main() -> None:
     parser.add_argument("--max-val-ll-drift-pct", type=float, default=1.5)
     parser.add_argument("--min-live-cast-ratio", type=float, default=0.70)
     parser.add_argument("--min-live-bio-stim-ratio", type=float, default=0.65)
+    parser.add_argument("--min-live-archetype-cast-ratio", type=float, default=0.70)
+    parser.add_argument("--expand-abilities", action="store_true")
+    parser.add_argument("--train-worker-v2", action="store_true")
+    parser.add_argument(
+        "--worker-v2-only",
+        action="store_true",
+        help="Refresh ONLY worker_policy_v2 (Stage-1 symmetric anchor -> Stage-2 live KL-AWR), preserving base combat weights",
+    )
+    parser.add_argument("--worker-v2-data", type=Path, default=None)
+    parser.add_argument("--worker-v2-rollout-dirs", type=Path, nargs="*", default=None)
+    parser.add_argument("--allow-synthetic-worker-drills", action="store_true")
+    parser.add_argument("--race-swap-prob", type=float, default=1.0)
     parser.add_argument("--unfreeze-unit-emb", action="store_true")
     parser.add_argument("--keep-v21-calibration", action="store_true")
     parser.add_argument("--keep-unemitted-awr", action="store_true")
@@ -2714,6 +3604,30 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
+
+    if args.worker_v2_only:
+        if args.worker_v2_data is None:
+            raise ValueError("--worker-v2-only requires --worker-v2-data")
+        wv2_dirs = args.worker_v2_rollout_dirs or args.rollout_dirs
+        if not wv2_dirs:
+            raise ValueError("--worker-v2-only requires --worker-v2-rollout-dirs or --rollout-dirs")
+        refresh_worker_v2_stage2_bundle(
+            args.base_model,
+            args.worker_v2_data,
+            wv2_dirs,
+            args.out_dir,
+            offline_data_dir=args.offline_data,
+            splits_path=args.splits,
+            reserved_path=args.reserved,
+            allow_synthetic_worker_drills=args.allow_synthetic_worker_drills,
+            stage2_epochs=args.epochs,
+            race_swap_prob=args.race_swap_prob,
+            seed=args.seed,
+            device_str=args.device,
+        )
+        return
+    if not args.rollout_dirs:
+        raise ValueError("--rollout-dirs is required unless --worker-v2-only is set")
 
     cfg = Stage2Config(
         epochs=args.epochs,
@@ -2733,11 +3647,18 @@ def main() -> None:
         max_val_ll_drift_pct=args.max_val_ll_drift_pct,
         min_live_cast_ratio=args.min_live_cast_ratio,
         min_live_bio_stim_ratio=args.min_live_bio_stim_ratio,
+        min_live_archetype_cast_ratio=args.min_live_archetype_cast_ratio,
+        expand_abilities=args.expand_abilities,
         freeze_unit_emb=not args.unfreeze_unit_emb,
         recalibrate_val=not args.keep_v21_calibration,
         keep_unemitted_awr=args.keep_unemitted_awr,
         target_noop_weight_share=args.noop_weight_share,
         seed=args.seed,
+    )
+    wv2_rollouts = (
+        (args.worker_v2_rollout_dirs or args.rollout_dirs)
+        if args.train_worker_v2
+        else None
     )
     train_stage2(
         args.rollout_dirs,
@@ -2749,6 +3670,9 @@ def main() -> None:
         splits_path=args.splits,
         reserved_path=args.reserved,
         live_cache_path=args.live_cache,
+        worker_v2_rollout_dirs=wv2_rollouts,
+        worker_v2_data_dir=args.worker_v2_data,
+        allow_synthetic_worker_drills=args.allow_synthetic_worker_drills,
         config=cfg,
         device_str=args.device,
     )

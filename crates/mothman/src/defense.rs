@@ -182,9 +182,25 @@ impl Memory {
         self.pro_policy.has_worker_policy()
     }
 
+    pub fn pro_weights_sha256(&self) -> Option<&str> {
+        self.pro_policy.weights_sha256()
+    }
+
     pub fn plan_pro_workers(&self, world: &World, data: &UnitData, map: &MapInfo) -> Vec<Proposal> {
         let hazards = hazards(world);
         self.pro_policy.plan_workers(world, data, map, &hazards)
+    }
+
+    pub fn plan_pro_worker_rush_and_repair(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        claimed: &std::collections::BTreeSet<u64>,
+    ) -> Vec<Proposal> {
+        let hazards = hazards(world);
+        self.pro_policy
+            .plan_worker_rush_and_repair(world, data, map, &hazards, claimed)
     }
 
     pub fn observe(&mut self, world: &World, track_contacts: bool) {

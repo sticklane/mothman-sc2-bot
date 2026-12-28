@@ -437,6 +437,119 @@ class ProCombatV2Tests(unittest.TestCase):
         self.assertTrue(all(r[10] == 0 for r in at_144))
         self.assertGreater(stats.get("deduped_spam", 0.0), 0.0)
 
+    def test_v25_spell_thresholds_extended_abilities_and_worker_v2_contract(self) -> None:
+        # 1. Verify extended 31 abilities & calibrated spell thresholds
+        self.assertEqual(schema.LEGACY_NUM_ABILITIES, 28)
+        self.assertEqual(schema.NUM_ABILITIES, 31)
+        self.assertEqual(schema.ABILITIES[28].base75689_api_id, 2146)
+        self.assertEqual(schema.ABILITIES[29].base75689_api_id, 249)
+        self.assertEqual(schema.ABILITIES[30].base75689_api_id, 316)
+        for ab in schema.ABILITIES:
+            self.assertIn(str(ab.base75689_api_id), schema.DEFAULT_SPELL_THRESHOLDS)
+
+        # 2. Verify legacy 28-ability AND 31-ability bundles both validate cleanly,
+        # and worker_policy_v2 Stage-1 live slots [23..29] have exact zero drift + <1e-5 parity.
+        torch.manual_seed(29)
+        net28 = trainer.ProCombatV2Net(dropout=0.0, num_abilities=28).eval()
+        net31 = trainer.ProCombatV2Net(dropout=0.0, num_abilities=31).eval()
+        w2net = trainer.WorkerPolicyV2Net().eval()
+        w2net.zero_stage1_live_columns()
+        cal = {r: {"temperature": 1.0, "noop_bias": 0.0, "cast_bias": 0.0} for r in schema.RACES}
+        b28 = trainer.export_bundle(net28, cal, worker_v2_net=w2net)
+        b28["spell_thresholds"] = dict(schema.DEFAULT_SPELL_THRESHOLDS)
+        b31 = trainer.export_bundle(net31, cal, worker_v2_net=w2net)
+        b31["spell_thresholds"] = dict(schema.DEFAULT_SPELL_THRESHOLDS)
+        schema.validate_bundle(b28)
+        schema.validate_bundle(b31)
+        self.assertEqual(len(b28["abilities"]), 28)
+        self.assertEqual(len(b31["abilities"]), 31)
+
+        wf_off = np.random.default_rng(11).normal(0, 0.4, schema.WORKER_V2_FEAT_DIM).astype(np.float32)
+        wf_off[list(schema.WORKER_V2_LIVE_COLS)] = 0.0
+        wf_live = wf_off.copy()
+        wf_live[list(schema.WORKER_V2_LIVE_COLS)] = [1.0, 0.25, 0.5, 1.0, 0.67, 0.30, 0.40]
+        ref_off = schema.reference_worker_v2_forward(b31, 12, wf_off)
+        ref_live = schema.reference_worker_v2_forward(b31, 12, wf_live)
+        np.testing.assert_allclose(ref_off, ref_live, atol=1e-6)
+        with torch.no_grad():
+            pt_out = w2net(
+                net31.unit_emb.weight[12:13], torch.from_numpy(wf_off).unsqueeze(0)
+            )[0].numpy()
+        self.assertLess(float(np.max(np.abs(np.asarray(ref_off) - pt_out))), 1e-5)
+
+        # 3. Verify single-scout-in-enemy-mineral-line filter rejects lone scout far from home,
+        # while accepting mass worker-rush defender/attacker rows.
+        scout = ex.UnitState(1, 1, 84, 120.0, 120.0, 100, 100, None, False)
+        enemy_line = [
+            ex.UnitState(10 + i, 2, 104, 121.0 + 0.5 * i, 120.0, 100, 100, None, False)
+            for i in range(6)
+        ]
+        # Lone scout far from home (home at 20,20 -> dist ~141t >= 16t, ally_w=0 <= 1, enemy_w=6 >= 4)
+        self.assertIsNone(
+            ex.build_worker_v2_features(
+                scout, 1, [scout], enemy_line, [(20.0, 20.0)], [(122.0, 120.0)], None, [(124.0, 120.0)], 0
+            )
+        )
+        # Mass worker rush attacker (ally_w=5 >= 3, enemy_w=6 >= 3) MUST be accepted & flagged is_mass_wvw=True!
+        rush_allies = [scout] + [
+            ex.UnitState(2 + i, 1, 84, 119.0, 119.0 + 0.5 * i, 100, 100, None, False)
+            for i in range(5)
+        ]
+        res = ex.build_worker_v2_features(
+            scout, 1, rush_allies, enemy_line, [(20.0, 20.0)], [(122.0, 120.0)], None, [(124.0, 120.0)], 4
+        )
+        self.assertIsNotNone(res)
+        ne_idx, vec30, is_wvw, _ = res
+        self.assertEqual(ne_idx, schema.unit_idx(104))
+        self.assertEqual(vec30.shape, (schema.WORKER_V2_FEAT_DIM,))
+        self.assertTrue(is_wvw)
+        self.assertTrue(np.all(vec30[list(schema.WORKER_V2_LIVE_COLS)] == 0.0))
+
+    def test_worker_v2_race_swap_augmentation_symmetry_and_repair_guard(self) -> None:
+        torch.manual_seed(123)
+        n = 600
+        bx = torch.zeros((n, schema.WORKER_V2_FEAT_DIM), dtype=torch.float32)
+        bx[:, 1] = 1.0  # all start as Protoss Probe
+        bx[:, 8] = 1.0  # nearest enemy is a worker
+        bx[:, 23] = 1.0  # live_known
+        bx[:, 24] = 0.80  # self_hp_frac
+        bx[:, 25] = 0.60  # Probe shield_frac
+        be = torch.full((n,), schema.unit_idx(84), dtype=torch.int64)
+        by = torch.full((n,), schema.WORKER_V2_ACTION_TO_IDX["FocusLowHpWorker"], dtype=torch.int64)
+        is_wvw = torch.ones(n, dtype=torch.bool)
+
+        # Row 0: SCV RepairOrSupport -> must NEVER be swapped
+        bx[0, 0:3] = torch.tensor([1.0, 0.0, 0.0])
+        bx[0, 25] = 0.0
+        by[0] = schema.WORKER_V2_ACTION_TO_IDX["RepairOrSupport"]
+        # Row 1: SCV near damaged structure (slot 29 >= 0.05) -> must NEVER be swapped
+        bx[1, 0:3] = torch.tensor([1.0, 0.0, 0.0])
+        bx[1, 25] = 0.0
+        bx[1, 29] = 0.35
+        # Row 2: non-wvw home mineral row -> must NEVER be swapped
+        is_wvw[2] = False
+
+        ax, ae = trainer.augment_worker_v2_race_swap(bx, be, by, is_wvw, prob=1.0)
+        # Protected rows remain untouched
+        self.assertEqual(int(ax[0, 0:3].argmax().item()), 0)
+        self.assertEqual(int(ax[1, 0:3].argmax().item()), 0)
+        self.assertEqual(int(ax[2, 0:3].argmax().item()), 1)
+        self.assertEqual(int(ae[0].item()), schema.unit_idx(84))
+        # Eligible rows span all 3 actor races and all 3 enemy worker kinds roughly uniformly
+        elig_races = ax[3:, 0:3].argmax(dim=1)
+        for r_i in (0, 1, 2):
+            cnt = int((elig_races == r_i).sum().item())
+            self.assertGreater(cnt, 140)
+            self.assertLess(cnt, 260)
+        for uid in (45, 84, 104):
+            cnt = int((ae[3:] == schema.unit_idx(uid)).sum().item())
+            self.assertGreater(cnt, 140)
+            self.assertLess(cnt, 260)
+        # Non-Probe swapped live rows must have shield_frac [25] == 0.0; Probes keep > 0
+        non_probe = elig_races != 1
+        self.assertTrue(bool((ax[3:][non_probe, 25] == 0.0).all().item()))
+        self.assertTrue(bool((ax[3:][~non_probe, 25] > 0.0).all().item()))
+
 
 if __name__ == "__main__":
     unittest.main()

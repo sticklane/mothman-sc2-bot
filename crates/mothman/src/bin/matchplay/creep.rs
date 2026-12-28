@@ -2,6 +2,7 @@
 use mothman::{
     actions::Target,
     arbitration::Intent,
+    defense::pro_policy::{QUEEN_TUMOR_ABILITY, SPREAD_TUMOR_ABILITY},
     local::{building, income::BASE_RESOURCE_RADIUS},
     scheduler::Candidate,
     transport::game::LocalGame,
@@ -14,8 +15,8 @@ type Tile = (i32, i32);
 
 const QUEEN: u32 = 126;
 const MATURE_TUMOR: u32 = 137;
-const QUEEN_TUMOR: u32 = 1694;
-const SPREAD_TUMOR: u32 = 1733;
+const QUEEN_TUMOR: u32 = QUEEN_TUMOR_ABILITY;
+const SPREAD_TUMOR: u32 = SPREAD_TUMOR_ABILITY;
 const TUMOR_ENERGY: f32 = 25.;
 const INJECT_RESERVE: f32 = 25.;
 // Limit the walk to an opportunistic Queen cast.

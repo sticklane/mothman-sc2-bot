@@ -2,6 +2,7 @@
 use mothman::{
     actions::Target,
     arbitration::Intent,
+    defense::pro_policy::QUEEN_INJECT_ABILITY,
     local::income::BASE_RESOURCE_RADIUS,
     scheduler::Candidate,
     world::{Unit, World},
@@ -9,7 +10,7 @@ use mothman::{
 use std::{collections::BTreeSet, num::NonZeroU32};
 
 const QUEEN: u32 = 126;
-const INJECT: u32 = 251; // SC2 Effect Inject Larva, lib/sc2-game-constants.rkt.
+const INJECT: u32 = QUEEN_INJECT_ABILITY; // SC2 Effect Inject Larva, lib/sc2-game-constants.rkt.
 const TIMER: u32 = 11; // Queen Spawn Larva Timer, lib/sc2-protobuf-ws.rkt.
 const ENERGY: f32 = 25.0;
 const LOCAL_RADIUS: f32 = 4.0;

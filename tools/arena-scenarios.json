@@ -3260,6 +3260,7 @@
       "origin_match_id": "prod-5138248",
       "terrain": "mineral-line-harass",
       "use_main_base": true,
+      "disperse_spawns": true,
       "patterns": [
         "worker-rush-defense",
         "drone-mineral-stack",
@@ -3278,7 +3279,7 @@
         [
           "probe",
           15,
-          6.2,
+          4.0,
           0.0
         ]
       ],
@@ -3345,6 +3346,7 @@
       "origin_match_id": "prod-5140013",
       "terrain": "mineral-line-harass",
       "use_main_base": true,
+      "disperse_spawns": true,
       "patterns": [
         "worker-rush-defense",
         "scv-no-repair-vs-worker-rush",
@@ -3363,7 +3365,7 @@
         [
           "probe",
           15,
-          6.2,
+          4.0,
           0.0
         ]
       ],
@@ -3380,6 +3382,7 @@
       "origin_match_id": "prod-5140055",
       "terrain": "mineral-line-harass",
       "use_main_base": true,
+      "disperse_spawns": true,
       "patterns": [
         "worker-rush-defense",
         "probe-shield-micro",
@@ -3398,7 +3401,7 @@
         [
           "probe",
           15,
-          6.2,
+          4.0,
           0.0
         ]
       ],
@@ -14025,51 +14028,70 @@
       "tier": "canonical",
       "category": "ability-mastery",
       "fast_core": false,
+      "scoring_mode": "non-combat",
+      "non_combat_objective": "repair-hold",
+      "non_combat_params": {
+        "target_clear_val": 600.0,
+        "pass_score_min": 65.0,
+        "require_active_orders": true
+      },
       "source": "pattern-coverage",
       "terrain": "open",
       "patterns": [
         "bunker-load",
-        "scv-repair"
+        "scv-repair",
+        "repair-hold"
       ],
       "expected_abilities": [
-        407,
         316,
         3685
       ],
       "p1_hp_pct": {
-        "bunker": 0.65
+        "bunker": 0.9
       },
-      "description": "Ability-Mastery TvZ (Bunker Load + SCV Repair): 2 Bunkers (65% HP) + 8 Marines + 6 SCVs loading & repairing vs 8 Roaches + 2 Ravagers",
+      "description": "Ability-Mastery TvZ (Bunker + SCV Repair): 2 pre-loaded Bunkers (4 Marines each, 90% HP) + 6 SCVs repairing vs 6 Roaches + 1 Ravager",
+      "p1_loaded_transports": [
+        {
+          "transport": "bunker",
+          "dx": -4.5,
+          "dy": -2.0,
+          "cargo": [
+            [
+              "marine",
+              4
+            ]
+          ]
+        },
+        {
+          "transport": "bunker",
+          "dx": -4.5,
+          "dy": 2.0,
+          "cargo": [
+            [
+              "marine",
+              4
+            ]
+          ]
+        }
+      ],
       "p1_units": [
-        [
-          "bunker",
-          2,
-          -4.5,
-          0.0
-        ],
-        [
-          "marine",
-          8,
-          -5.8,
-          0.0
-        ],
         [
           "scv",
           6,
           -6.8,
-          -1.5
+          0.0
         ]
       ],
       "p2_units": [
         [
           "roach",
-          8,
+          6,
           5.5,
           0.0
         ],
         [
           "ravager",
-          2,
+          1,
           6.8,
           0.0
         ]
@@ -14087,11 +14109,22 @@
       "tier": "canonical",
       "category": "ability-mastery",
       "fast_core": false,
+      "scoring_mode": "non-combat",
+      "non_combat_objective": "repair-hold",
+      "non_combat_params": {
+        "target_clear_val": 900.0,
+        "pass_score_min": 65.0,
+        "require_active_orders": true
+      },
+      "p1_hp_pct": {
+        "planetary-fortress": 0.8
+      },
       "source": "pattern-coverage",
       "terrain": "open",
       "patterns": [
         "planetary-fortress-repair",
-        "scv-repair"
+        "scv-repair",
+        "repair-hold"
       ],
       "p2_upgrades": [
         "MetabolicBoost",
@@ -14811,7 +14844,8 @@
       "non_combat_objective": "mining-priority",
       "non_combat_params": {
         "target_minerals": 520.0,
-        "pass_score_min": 75.0
+        "pass_score_min": 75.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat P (Mining Priority): Main Nexus + 12 Probes prioritizing close mineral patches (2-per-patch, low idle/bounces, >= 520M in 60s)",
       "p1_units": [
@@ -14845,7 +14879,8 @@
       "non_combat_objective": "mining-priority",
       "non_combat_params": {
         "target_minerals": 500.0,
-        "pass_score_min": 75.0
+        "pass_score_min": 75.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat T (SCV Mineral Split): Main Command Center + 12 SCVs optimizing close-patch pairing & uninterrupted mining (>= 500M in 60s)",
       "p1_units": [
@@ -14881,7 +14916,8 @@
         "variant": "mineral-harass",
         "target_denied": 100.0,
         "target_pulled_sec": 20.0,
-        "pass_score_min": 65.0
+        "pass_score_min": 65.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat PvT (Probe Mineral Harass): 1 Scout Probe disrupting 12 mining enemy SCVs, pulling chasers, denying minerals & escaping via mineral-walk",
       "p1_units": [
@@ -14923,7 +14959,8 @@
         "variant": "expand-block",
         "p2_natural": true,
         "target_delay_sec": 25.0,
-        "pass_score_min": 65.0
+        "pass_score_min": 65.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat PvT (Natural Expand Block): 1 Scout Probe hovering over enemy natural center to block SCV Command Center placement & chip the SCV",
       "p1_units": [
@@ -14993,24 +15030,23 @@
       "our_race": "Zerg",
       "enemy_race": "Protoss",
       "map": "PersephoneAIE_v4.SC2Map",
-      "tier": "non-combat",
-      "category": "non-combat",
+      "tier": "econ-harass",
+      "category": "runby-defense",
       "fast_core": false,
-      "scoring_mode": "non-combat",
+      "scoring_mode": "mineral-defense",
       "source": "pattern-coverage",
       "terrain": "mineral-line-harass",
       "use_main_base": true,
+      "disperse_spawns": true,
+      "pass_net_econ_min": 250.0,
+      "post_clear_tail_loops": 135,
       "patterns": [
+        "worker-rush-combat",
         "worker-stack-drill",
         "drone-drill",
         "mineral-walk"
       ],
-      "non_combat_objective": "worker-stack-drill",
-      "non_combat_params": {
-        "target_kill_val": 350.0,
-        "pass_score_min": 70.0
-      },
-      "description": "Non-Combat ZvP (Drone Drill Stack): 12 Drones mineral-walk stacking (`3666`) on a mineral patch then burst-attacking to crush 10 rushing Probes",
+      "description": "Worker-Rush Combat ZvP (Drone Drill Stack): 12 Drones mineral-walk stacking (3666) and fighting to crush 10 rushing Probes",
       "p1_units": [
         [
           "drone",
@@ -15023,7 +15059,7 @@
         [
           "probe",
           10,
-          6.0,
+          4.0,
           0.0
         ]
       ],
@@ -15404,7 +15440,8 @@
         "goal_dx": 6.0,
         "shortcut_max_sec": 12.0,
         "p2_passive": true,
-        "pass_score_min": 75.0
+        "pass_score_min": 75.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat P (LeyLines Worker-Only Seam): 1 Probe mineral-walking (`3666`) through a persistent `BattleStationMineralField750` (150M) worker-only shortcut",
       "p1_units": [
@@ -15452,7 +15489,8 @@
         "variant": "stasis-place",
         "patrol_delay_loops": 224,
         "target_frozen": 4,
-        "pass_score_min": 70.0
+        "pass_score_min": 70.0,
+        "require_active_orders": true
       },
       "description": "Non-Combat PvT (Oracle Stasis Choke Trap): 1 Oracle (100e) planting a valid Stasis Ward (`2505`, 0 placement rejects) on the ramp before 8 Marines patrol through",
       "p1_units": [

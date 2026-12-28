@@ -416,6 +416,13 @@ pub fn play(
     if pro_policy.policy.is_active() {
         runtime.configure_pro_policy(pro_policy.clone())?;
     }
+    eprintln!(
+        "[SCBOT_POLICY] {}",
+        json!({
+            "resolved_combat_policy": pro_policy.policy.as_str(),
+            "pro_weights_sha256": runtime.pro_weights_sha256(),
+        })
+    );
     let mut game = mode.connect(port, requested)?;
     if maxout && matches!(mode, launch::Mode::Join { .. }) {
         // The two clients share one isolated container. A last lockstep advance
@@ -473,6 +480,7 @@ pub fn play(
     let mut flight = flight::Rescue::default();
     let mut expansion = mothman::local::building::FirstBuilding::default();
     let mut creep = creep::Creep::default();
+    let mut last_active_front_tick: Option<u32> = None;
     let mut starting_base = None;
     let mut expansion_base = None;
     let mut camera = CameraTour::default();
@@ -1125,7 +1133,7 @@ pub fn play(
         if active {
             let mut guards = army.clone();
             guards.extend_from_slice(queens);
-            let defense = if pro_policy.policy
+            let mut defense = if pro_policy.policy
                 == mothman::defense::pro_policy::CombatPolicy::ProImitation
                 && runtime.has_pro_worker_policy()
             {
@@ -1133,6 +1141,16 @@ pub fn play(
             } else {
                 support.plan_with_exit(&world, &data, &guards, &pressure, Some(&map), lifting)
             };
+            if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProHybrid
+                && runtime.has_pro_worker_policy()
+            {
+                let claimed: std::collections::BTreeSet<u64> = defense
+                    .iter()
+                    .flat_map(|p| p.tags.iter().copied())
+                    .collect();
+                defense
+                    .extend(runtime.plan_pro_worker_rush_and_repair(&world, &data, &map, &claimed));
+            }
             let recall = (race == WorkerRace::Protoss && runtime.recall_ready(world.tick))
                 .then(|| recall_miners(&world, &data, || mining.vacancies(&world, race)))
                 .flatten();
@@ -1208,11 +1226,9 @@ pub fn play(
             }
             let start_ext = external.len();
             let excluded = siege.propose(&world, &data, &mut external);
-            if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProImitation
-                && !active_front_tags.is_empty()
-            {
+            if pro_policy.policy.is_active() && !active_front_tags.is_empty() {
                 for order in &mut external[start_ext..] {
-                    if matches!(order.source, siege_mode::SOURCE | siege_mode::FIRE) {
+                    if order.source == siege_mode::SOURCE && order.ability == 390 {
                         order.tags.retain(|t| !active_front_tags.contains(t));
                     }
                 }
@@ -1256,6 +1272,11 @@ pub fn play(
                 &mut external,
             )
         };
+        if pro_policy.policy.is_active() && !active_front_tags.is_empty() {
+            last_active_front_tick = Some(world.tick);
+        }
+        let recent_pro_combat = pro_policy.policy.is_active()
+            && last_active_front_tick.is_some_and(|t| world.tick.saturating_sub(t) < 224);
         let free_queens: Vec<u64> = if active_front_tags.is_empty() {
             queens.to_vec()
         } else {
@@ -1274,7 +1295,18 @@ pub fn play(
                 &free_queens,
                 &mut external,
             );
-            inject::propose(&world, &free_queens, &mut external);
+            let inject_queens: Vec<u64> = if recent_pro_combat {
+                free_queens
+                    .iter()
+                    .copied()
+                    .filter(|t| world.allies.get(t).is_some_and(|q| q.energy >= 75.0))
+                    .collect()
+            } else {
+                free_queens.clone()
+            };
+            if !inject_queens.is_empty() {
+                inject::propose(&world, &inject_queens, &mut external);
+            }
             groups.push(mothman::runtime::Group {
                 id: operations::QUEENS,
                 value: 1,
@@ -1282,8 +1314,11 @@ pub fn play(
             });
         }
         if race == WorkerRace::Zerg {
-            let threatened =
-                danger.workers || danger.cannons || danger.rush || danger.unsafe_natural;
+            let threatened = danger.workers
+                || danger.cannons
+                || danger.rush
+                || danger.unsafe_natural
+                || recent_pro_combat;
             creep.propose(&mut game, &world, &data, &map, threatened, &mut external)?;
         }
         let mut directives = Vec::new();
@@ -1371,7 +1406,7 @@ pub fn play(
                 |tags| game.available_abilities(tags, false),
                 &mut external,
             )?;
-            if pro_policy.policy == mothman::defense::pro_policy::CombatPolicy::ProImitation {
+            if pro_policy.policy.is_active() {
                 for order in &mut external[start_shades..] {
                     if order.source == shade::SOURCE {
                         order.tags.retain(|t| {
@@ -1798,6 +1833,8 @@ pub fn play(
         "expand":expand,"expansion_base":expansion_base,"neural":neural,"cohesion":cohesion,
         "gas":use_gas,"counterattack":directive==Some(Directive::Assault),"detachment":directive==Some(Directive::Detachment),
         "caps":[caps.apm,caps.epm,caps.burst_apm],
+        "resolved_combat_policy": pro_policy.policy.as_str(),
+        "pro_weights_sha256": runtime.pro_weights_sha256(),
         "loop_limit":limit,"end_tick":end_tick,"result":result,
         "player_id":player_id,"player_results":results,"stats":stats,
         "checkpoints":checkpoints,"score":final_score,

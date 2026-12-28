@@ -1,17 +1,17 @@
 """Extract attributable ability commands and tracker confirmations from SC2 replays."""
 
-from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
-from dataclasses import dataclass
-from functools import cache
 import gzip
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 
 from clips import ReplayCueError, _streams, hallucinated
 from pair_events import COMMAND, expand_commands, record_player, tag
@@ -229,8 +229,47 @@ class Ability:
     targets: frozenset
 
 
+WORKER_GATHER_LINKS_75689 = {
+    (119, 0): Ability("MineralWalk/Gather", frozenset({"SCV", "MULE"}), frozenset({"unit"})),
+    (120, 0): Ability("MineralWalk/Gather", frozenset({"Probe"}), frozenset({"unit"})),
+    (184, 0): Ability("MineralWalk/Gather", frozenset({"Drone"}), frozenset({"unit"})),
+}
+
+# SC2 API wire ability IDs (used in proxy sent.json / p2_sent.json on Base75689).
+WIRE_ABILITY_NAMES = {
+    74: "Fungal Growth",
+    76: "Guardian Shield",
+    140: "Feedback",
+    249: "Neural Parasite",
+    253: "Stimpack",
+    295: "MineralWalk/Gather",
+    298: "MineralWalk/Gather",
+    316: "Repair",
+    380: "Stimpack",
+    388: "Siege Mode",
+    390: "Unsiege",
+    1036: "Psionic Storm",
+    1183: "MineralWalk/Gather",
+    1442: "Blink",
+    1526: "Force Field",
+    1628: "EMP Round",
+    1664: "Transfuse",
+    2146: "Revelation",
+    2338: "Corrosive Bile",
+    2375: "Pulsar Beam On",
+    2376: "Pulsar Beam Off",
+    2544: "Psionic Transfer",
+    2588: "KD8 Charge",
+    2714: "Steady Targeting",
+    3666: "MineralWalk/Gather",
+    3675: "Stimpack",
+    3685: "Repair",
+    3687: "Blink",
+}
+
+
 @cache
-def ability_catalog(build):
+def ability_catalog(build, include_worker_gather=False):
     profiles = [i for i, version in enumerate(PROFILES) if version <= build]
     if not profiles:
         return {}
@@ -252,10 +291,14 @@ def ability_catalog(build):
                 raise ValueError(f"Duplicate replay ability {build} {code} {name}")
             catalog[code] = Ability(name, frozenset(casters.split()), frozenset(targets.split()))
     if build == 75689:
-        # The current arena data patch runs on an older wire build.
+        # The current arena data patch runs on an older wire build (+5 shift on 703+ links).
         # These links are also recorded by the arena's macro-command analysis.
+        catalog[708, 0] = catalog[703, 0]
+        catalog[713, 0] = Ability("Observer Mode", frozenset({"ObserverSiegeMode"}), frozenset({"self"}))
         catalog[721, 0] = catalog[716, 0]
         catalog[730, 0] = Ability("Energy Recharge", frozenset({"Nexus"}), frozenset({"unit"}))
+        if include_worker_gather:
+            catalog.update(WORKER_GATHER_LINKS_75689)
     return catalog
 
 
@@ -379,11 +422,14 @@ def tracker_facts(events):
                     (tick, side, "Stasis Ward", None, "Oracle", "tracker ward birth",
                      [event["m_x"], event["m_y"]])
                 )
-        elif kind == "SUnitTypeChangeEvent" and side in (1, 2):
-            if ability := MODES.get((previous_name, name)):
-                facts.confirmations.append(
-                    (tick, side, ability, unit, previous_name, "tracker mode", None)
-                )
+        elif (
+            kind == "SUnitTypeChangeEvent"
+            and side in (1, 2)
+            and (ability := MODES.get((previous_name, name)))
+        ):
+            facts.confirmations.append(
+                (tick, side, ability, unit, previous_name, "tracker mode", None)
+            )
     return facts
 
 

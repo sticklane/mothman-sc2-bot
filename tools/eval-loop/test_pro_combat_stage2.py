@@ -21,24 +21,30 @@ from pro_combat_schema import (
     ACTOR_LIVE_COLS,
     ALLY_FEAT_DIM,
     ALLY_LIVE_COLS,
+    DEFAULT_SPELL_THRESHOLDS,
     ENEMY_FEAT_DIM,
     ENEMY_LIVE_COLS,
     K_ALLIES,
     K_ENEMIES,
+    NUM_ABILITIES,
     NUM_ACTIONS,
     PREV_EMB_DIM,
     PREV_HISTORY_LEN,
     RACES,
     UNIT_EMB_DIM,
     WORKER_FEAT_DIM,
+    WORKER_V2_FEAT_DIM,
+    WORKER_V2_LIVE_COLS,
     load_bundle,
     reference_forward,
     reference_worker_forward,
+    reference_worker_v2_forward,
     unit_idx,
     validate_bundle,
 )
 from pro_combat_stage2 import (
     Stage2Config,
+    _dense_micro_shaping,
     build_live_dataset,
     discover_duels,
     evaluate_spell_preservation,
@@ -50,6 +56,7 @@ from pro_combat_stage2 import (
     register_live_grad_hooks,
     stage2_live_awr_loss,
     train_stage2,
+    train_worker_v2_stage2,
     unlock_live_columns,
     validate_duel_origin,
 )
@@ -1023,6 +1030,182 @@ class TestProCombatStage2(unittest.TestCase):
 
             self.assertGreater(ratios[8.0], ratios[0.0] + 0.15)
             self.assertGreater(ratios[8.0], 0.55)
+
+    def test_v25_spell_credit_unused_energy_penalty_and_worker_v2_stage2(self) -> None:
+        cfg = Stage2Config()
+        # 1. Emitted Fungal cast with enemy death nearby -> positive spell_credit
+        rec_cast = {
+            "actor_feats": np.zeros(ACTOR_FEAT_DIM, dtype=np.float32),
+            "enemy_feats": np.zeros((K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32),
+            "enemy_mask": [1.0] + [0.0] * (K_ENEMIES - 1),
+            "enemy_idx": [unit_idx(48)] + [0] * (K_ENEMIES - 1),
+            "chosen_action": 12,
+            "ability_idx": 24,
+            "emitted": True,
+            "tick": 240,
+            "tag32": 9001,
+            "unit_kind": 111,
+            "energy": 100.0,
+            "x": 50.0,
+            "y": 50.0,
+            "nearest_enemy_dist": 6.0,
+            "prev_orders": [0, 0, 0],
+            "target_slot": -1,
+            "target_tag": None,
+            "enemy_tags": None,
+        }
+        rec_cast["actor_feats"][37] = 1.0
+        rec_cast["actor_feats"][38] = 0.90
+        opp_deaths = {unit_idx(48): [(260, 54.0, 50.0)]}
+        _, _, _, sp_cast = _dense_micro_shaping(rec_cast, {}, opp_deaths, cfg)
+        self.assertAlmostEqual(sp_cast, cfg.spell_impact_bonus, places=5)
+
+        # 2. 100-energy Infestor moving and dying within 48 loops without casting -> negative penalty
+        rec_die = copy.deepcopy(rec_cast)
+        rec_die["chosen_action"] = 4
+        rec_die["ability_idx"] = -1
+        deaths = {9001: {"loop": 268, "owner": 2, "unit_id": 111, "x": 50.0, "y": 50.0, "value": 250.0}}
+        _, _, _, sp_die = _dense_micro_shaping(rec_die, deaths, {}, cfg)
+        self.assertAlmostEqual(sp_die, -cfg.caster_unused_energy_death_penalty, places=5)
+
+        # 3. End-to-end Stage-2 worker_policy_v2 unlock + live parity + --expand-abilities
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sp, rp, shas = _make_splits_and_reserved(tmp)
+            base_model = tmp / "stage1.json"
+            bundle = _make_stage1_bundle(base_model)
+            # Attach Stage-1 zeroed-live worker_policy_v2
+            from train_pro_combat_v2 import WorkerPolicyV2Net, _export_linear
+
+            torch.manual_seed(7)
+            w2 = WorkerPolicyV2Net().eval()
+            w2.zero_stage1_live_columns()
+            bundle["worker_policy_v2"] = {
+                "fc1": _export_linear(w2.fc1),
+                "fc2": _export_linear(w2.fc2),
+                "out": _export_linear(w2.out),
+            }
+            bundle["spell_thresholds"] = dict(DEFAULT_SPELL_THRESHOLDS)
+            base_model.write_text(json.dumps(bundle, separators=(",", ":")))
+
+            # Write synthetic train/val worker_v2 offline npz
+            w2_dir = tmp / "w2_data"
+            w2_dir.mkdir()
+            for fname, n_r in (("train_worker_v2.npz", 40), ("validation_worker_v2.npz", 16)):
+                wf = np.zeros((n_r, WORKER_V2_FEAT_DIM), dtype=np.float32)
+                wf[:, 1] = 1.0
+                wf[:, 3] = 0.2
+                np.savez_compressed(
+                    w2_dir / fname,
+                    race_idx=np.ones(n_r, dtype=np.uint8),
+                    enemy_kind_idx=np.full(n_r, unit_idx(104), dtype=np.uint8),
+                    worker_v2_feats=wf,
+                    worker_v2_label=np.array([i % 7 for i in range(n_r)], dtype=np.uint8),
+                    weight=np.ones(n_r, dtype=np.float32),
+                    is_mass_wvw=np.ones(n_r, dtype=np.uint8),
+                    game_idx=np.zeros(n_r, dtype=np.int32),
+                    tick=np.arange(n_r, dtype=np.int32) * 4,
+                    game_shas=np.asarray([shas["train_a"]]),
+                )
+
+            # Write synthetic duel with kind == "worker_v2" rows
+            duel_dir = tmp / "w2_rollouts" / "wr_scen"
+            duel_dir.mkdir(parents=True)
+            (duel_dir / "case.json").write_text(
+                json.dumps({"scenarios": [{"id": "wr_scen", "origin_match_id": shas["train_a"]}]})
+            )
+            (duel_dir / "arena.json").write_text(
+                json.dumps({"start_loop": 200, "results": [{"winner": "P1", "p1_tag": "P1", "p2_tag": "P2"}]})
+            )
+            w_lines = []
+            for i in range(20):
+                fv = [0.0] * WORKER_V2_FEAT_DIM
+                fv[1] = 1.0
+                fv[3] = 0.15
+                fv[23] = 1.0
+                fv[24] = 0.25 if i % 2 == 0 else 0.90
+                fv[26] = 1.0
+                fv[28] = 0.30
+                w_lines.append(
+                    json.dumps(
+                        {
+                            "kind": "worker_v2",
+                            "tick": 210 + 4 * i,
+                            "unit_tag": (1 << 32) | (7000 + i),
+                            "unit_kind": 84,
+                            "race": "P",
+                            "enemy_idx": unit_idx(104),
+                            "worker_v2_feats": fv,
+                            "chosen_action": 1 if i % 2 == 0 else 3,
+                            "worker_v2_logits": [0.0] * 7,
+                            "emitted": True,
+                            "hp": 10.0 if i % 2 == 0 else 40.0,
+                            "shield": 0.0,
+                            "x": 30.0,
+                            "y": 30.0,
+                            "nearest_enemy_dist": 1.5,
+                        }
+                    )
+                )
+            (duel_dir / "p1_pro_traj.jsonl").write_text("\n".join(w_lines) + "\n")
+
+            w2_net, w2_rep = train_worker_v2_stage2(
+                [tmp / "w2_rollouts"],
+                bundle,
+                w2_dir,
+                torch.device("cpu"),
+                splits_path=sp,
+                reserved_path=rp,
+                epochs=4,
+            )
+            live_norm = sum(
+                float(w2_net.fc1.weight[:, UNIT_EMB_DIM + col].norm().item())
+                for col in WORKER_V2_LIVE_COLS
+            )
+            self.assertGreater(live_norm, 0.0)
+            self.assertEqual(w2_rep["live_summary"]["rows_total"], 20)
+
+            # Verify --expand-abilities upgrades 28-ability bundle -> 31 abilities cleanly
+            net31, _, _ = load_bundle_into_net(bundle, dropout=0.0, target_num_abilities=NUM_ABILITIES)
+            self.assertEqual(net31.ability_head.out_features, 31)
+            # Check reference_worker_v2_forward parity on Stage-2 unlocked weights
+            bundle["worker_policy_v2"] = {
+                "fc1": _export_linear(w2_net.fc1),
+                "fc2": _export_linear(w2_net.fc2),
+                "out": _export_linear(w2_net.out),
+            }
+            validate_bundle(bundle)
+            sample_f = [0.0] * WORKER_V2_FEAT_DIM
+            sample_f[1] = 1.0
+            sample_f[23] = 1.0
+            sample_f[24] = 0.25
+            ref_lg = reference_worker_v2_forward(bundle, unit_idx(104), sample_f)
+            self.assertEqual(len(ref_lg), 7)
+
+            # Verify refresh_worker_v2_stage2_bundle preserves combat weights bit-for-bit
+            # while upgrading worker_policy_v2 and exporting <1e-4 golden vectors.
+            from pro_combat_stage2 import refresh_worker_v2_stage2_bundle
+
+            off_dir = tmp / "off_data"
+            _write_synthetic_offline_npz(off_dir, shas)
+            out_ref = tmp / "refreshed"
+            ref_rep = refresh_worker_v2_stage2_bundle(
+                base_model,
+                w2_dir,
+                [tmp / "w2_rollouts"],
+                out_ref,
+                offline_data_dir=off_dir,
+                splits_path=sp,
+                reserved_path=rp,
+                stage1_epochs=3,
+                stage2_epochs=3,
+                device_str="cpu",
+            )
+            self.assertLess(ref_rep["golden_parity_max_abs_diff"], 1e-4)
+            reloaded_ref = json.loads((out_ref / "pro_combat_v2.json").read_text())
+            self.assertEqual(reloaded_ref["weights"], bundle["weights"])
+            self.assertTrue((out_ref / "golden_vectors.json").is_file())
+            self.assertTrue((out_ref / "worker_v2_golden_vectors.json").is_file())
 
 
 if __name__ == "__main__":

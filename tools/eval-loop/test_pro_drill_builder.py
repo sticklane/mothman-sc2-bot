@@ -181,10 +181,11 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
         }
         open_scen = NS(**base_kwargs)
         self.assertTrue(ARENA.protect_anchor_townhalls(open_scen))
+        nc_open_kw = dict(base_kwargs, scoring_mode="non-combat")
+        self.assertTrue(ARENA.protect_anchor_townhalls(NS(**nc_open_kw)))
         for field, bad_val in (
             ("scoring_mode", "mineral-defense"),
             ("scoring_mode", "worker-runby"),
-            ("scoring_mode", "non-combat"),
             ("use_main_base", True),
             ("use_p2_main_base", True),
             ("allow_macro", True),
@@ -195,6 +196,8 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
             kw = dict(base_kwargs)
             kw[field] = bad_val
             self.assertFalse(ARENA.protect_anchor_townhalls(NS(**kw)), f"failed for {field}={bad_val}")
+        self.assertFalse(ARENA.protect_anchor_townhalls(NS(**dict(nc_open_kw, use_main_base=True))))
+        self.assertFalse(ARENA.protect_anchor_townhalls(NS(**dict(nc_open_kw, use_p2_main_base=True))))
 
         class _FakeSetUnitValue:
             Life = 1
@@ -290,7 +293,7 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
         )
         self.assertFalse(ARENA.quiet_stalemate(disabled, 900, 900, False))
 
-        def _run_offsite_steps(allow_disengage: bool, grace: int):
+        def _make_cf(allow_disengage: bool, grace: int):
             spec = NS(
                 fights=[({}, [("marine", 1, -7, 0)], [("marine", 1, 7, 0)])],
                 home_workers=False,
@@ -306,23 +309,74 @@ class TestDispersedGeometryAndArenaFixes(unittest.TestCase):
             u1 = NS(tag=1, unit_type=48, alliance=1, pos=NS(x=43.0, y=50.0), health=45.0, shield=0.0, weapon_cooldown=0.0)
             u2 = NS(tag=2, unit_type=48, alliance=4, pos=NS(x=57.0, y=50.0), health=45.0, shield=0.0, weapon_cooldown=0.0)
             cf.start([u1], [u2], 100)
-            # Move P1 unit 15 tiles away (kiting/disengaging), keep P2 at center.
-            u1_far = NS(tag=1, unit_type=48, alliance=1, pos=NS(x=34.0, y=50.0), health=45.0, shield=0.0, weapon_cooldown=0.0)
-            u2_mid = NS(tag=2, unit_type=48, alliance=4, pos=NS(x=50.0, y=50.0), health=45.0, shield=0.0, weapon_cooldown=0.0)
-            obs1 = NS(game_loop=140, raw_data=NS(units=[u1_far, u2_mid], event=NS(dead_units=[])))
-            cf.observe([u1_far], [u2_mid], obs1)
-            res_early = cf.rows[0]["result"]
-            obs2 = NS(game_loop=320, raw_data=NS(units=[u1_far, u2_mid], event=NS(dead_units=[])))
-            cf.observe([u1_far], [u2_mid], obs2)
-            res_late = cf.rows[0]["result"]
-            return res_early, res_late
+            return cf
+
+        def _obs_step(cf, game_loop: int, p1_x: float, p2_x: float, p1_hp: float = 45.0, p2_hp: float = 45.0):
+            u1 = NS(tag=1, unit_type=48, alliance=1, pos=NS(x=p1_x, y=50.0), health=p1_hp, shield=0.0, weapon_cooldown=0.0)
+            u2 = NS(tag=2, unit_type=48, alliance=4, pos=NS(x=p2_x, y=50.0), health=p2_hp, shield=0.0, weapon_cooldown=0.0)
+            obs = NS(game_loop=game_loop, raw_data=NS(units=[u1, u2], event=NS(dead_units=[])))
+            cf.observe([u1], [u2], obs)
+            return cf.rows[0]["result"], cf.rows[0].get("reason")
+
+        def _run_offsite_steps(allow_disengage: bool, grace: int):
+            cf = _make_cf(allow_disengage, grace)
+            # Move P1 unit 16 tiles away (kiting/disengaging), keep P2 at center.
+            res_early, _ = _obs_step(cf, 140, 34.0, 50.0)
+            res_mid, _ = _obs_step(cf, 308, 34.0, 50.0)
+            res_late, reason_late = _obs_step(cf, 480, 34.0, 50.0)
+            return res_early, res_mid, res_late, reason_late
 
         # Legacy immediate concession:
-        self.assertEqual(_run_offsite_steps(False, 0), ("loss", "loss"))
-        # Grace window 168 loops: survives at +40, concedes at +220 (180 >= 168 off-site):
-        self.assertEqual(_run_offsite_steps(False, 168), ("unresolved", "loss"))
-        # Disengage allowed: stays unresolved for kiting/re-engagement:
-        self.assertEqual(_run_offsite_steps(True, 0), ("unresolved", "unresolved"))
+        self.assertEqual(_run_offsite_steps(False, 0)[:3], ("loss", "loss", "loss"))
+        # Grace window 168 loops: survives at +40, concedes at +208 (168 >= 168 off-site):
+        self.assertEqual(_run_offsite_steps(False, 168), ("unresolved", "loss", "loss", "position conceded"))
+        # D8 allow_disengage=True (grace=168 -> limit=max(2*168, 336)=336):
+        # short 168-loop kiting survives, while 340 >= 336 continuous quiet off-site concedes cleanly:
+        self.assertEqual(_run_offsite_steps(True, 168), ("unresolved", "unresolved", "loss", "position abandoned"))
+        # D8 allow_disengage=True with grace=0 still enforces the 336-loop floor:
+        self.assertEqual(_run_offsite_steps(True, 0), ("unresolved", "unresolved", "loss", "position abandoned"))
+
+        # D8 grace scaling: grace=200 -> disengage_concede_loops = max(400, 336) = 400:
+        cf_scaled = _make_cf(True, 200)
+        self.assertEqual(_obs_step(cf_scaled, 140, 34.0, 50.0)[0], "unresolved")
+        self.assertEqual(_obs_step(cf_scaled, 500, 34.0, 50.0)[0], "unresolved")  # 360 < 400
+        self.assertEqual(_obs_step(cf_scaled, 540, 34.0, 50.0), ("loss", "position abandoned"))  # 400 >= 400
+
+        # D8 active off-site kiting duel (trading damage while off-site) never trips abandonment,
+        # and concedes only after 336 continuous quiet loops following the last hit:
+        cf_kite = _make_cf(True, 168)
+        self.assertEqual(_obs_step(cf_kite, 140, 34.0, 50.0, 45.0, 45.0)[0], "unresolved")
+        self.assertEqual(_obs_step(cf_kite, 340, 34.0, 50.0, 45.0, 39.0)[0], "unresolved")  # hit resets timer to 240
+        self.assertEqual(_obs_step(cf_kite, 540, 34.0, 50.0, 45.0, 39.0)[0], "unresolved")  # 200 < 336 since last hit
+        self.assertEqual(_obs_step(cf_kite, 680, 34.0, 50.0, 45.0, 39.0), ("loss", "position abandoned"))  # 340 >= 336
+
+        # D8 symmetric P2 permanent abandonment under allow_disengage=True awards win:
+        cf_p2 = _make_cf(True, 168)
+        self.assertEqual(_obs_step(cf_p2, 140, 50.0, 66.0)[0], "unresolved")
+        self.assertEqual(_obs_step(cf_p2, 308, 50.0, 66.0)[0], "unresolved")  # 168 < 336
+        self.assertEqual(_obs_step(cf_p2, 480, 50.0, 66.0), ("win", "enemy position abandoned"))  # 340 >= 336
+
+    def test_extract_bot_policy_telemetry_startup_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "bot.log"
+            log.write_text(
+                "booting matchplay\n"
+                '2026-12-28 INFO [SCBOT_POLICY] {"resolved_combat_policy": "pro-hybrid", "pro_weights_sha256": "0312d380abcdef"} trailing\n'
+                "normal tick\n",
+                encoding="utf-8",
+            )
+            tel = ARENA.extract_bot_policy_telemetry(log)
+            self.assertEqual(tel.get("resolved_combat_policy"), "pro-hybrid")
+            self.assertEqual(tel.get("pro_weights_sha256"), "0312d380abcdef")
+
+            log_default = Path(tmp) / "bot_def.log"
+            log_default.write_text(
+                '[SCBOT_POLICY] {"resolved_combat_policy": "default", "pro_weights_sha256": null}\n',
+                encoding="utf-8",
+            )
+            tel_def = ARENA.extract_bot_policy_telemetry(log_default)
+            self.assertEqual(tel_def.get("resolved_combat_policy"), "default")
+            self.assertNotIn("pro_weights_sha256", tel_def)
 
     def test_dual_side_pro_policy_mounts_env_and_p2_sent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -928,6 +982,430 @@ class TestGeneratedSuitesAndSyntheticBuild(unittest.TestCase):
                     gap = pdb.min_frontline_gap(sc["p1_units"], sc["p2_units"])
                     self.assertGreaterEqual(gap, 7.0, f"{sc['id']} gap {gap}")
                     self.assertLessEqual(gap, 8.5, f"{sc['id']} gap {gap}")
+
+        r5_suites = runtime / "checks/pro-combat-v2.5/suites"
+        for sname in ("film-repro-v2.5.json", "dev27-v2.5.json", "worker-rush-v2.5.json", "noncombat-v2.5.json"):
+            sp = r5_suites / sname
+            if sp.is_file():
+                self.assertEqual(pdb.validate_catalog_file(sp), [], f"validation failed: {sp}")
+                sdoc = json.loads(sp.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    pdb.lint_suite_construct_validity(sdoc["scenarios"]),
+                    [],
+                    f"construct lint failed: {sp}",
+                )
+                if sname == "dev27-v2.5.json":
+                    pdb.assert_no_leakage(sdoc["scenarios"], splits_p)
+                    self.assertEqual(len(sdoc["scenarios"]), 27)
+
+
+class TestV25ConstructLinterAndHarnessFixes(unittest.TestCase):
+    def test_preflight_construct_validity_linter_catches_all_defects(self):
+        # 1. Zero detection vs burrowed Lurkers
+        no_det = {
+            "id": "bad-no-det",
+            "scoring_mode": "combat",
+            "p1_units": [["zealot", 8, -4.0, 0.0]],
+            "p2_units": [["lurker-mp-burrowed", 2, 4.0, 0.0]],
+        }
+        self.assertTrue(any("0 P1 detection" in e for e in pdb.lint_scenario_construct_validity(no_det)))
+
+        # 2. >30% AA-only dead weight vs 0 air
+        aa_dead = {
+            "id": "bad-aa",
+            "scoring_mode": "combat",
+            "p1_units": [["corruptor", 9, -4.0, 0.0], ["roach", 4, -5.0, 0.0]],
+            "p2_units": [["archon", 5, 4.0, 0.0], ["zealot", 4, 5.0, 0.0]],
+        }
+        self.assertTrue(any("AA-only" in e for e in pdb.lint_scenario_construct_validity(aa_dead)))
+
+        # 3. >35% unarmed utility value
+        unarmed = {
+            "id": "bad-unarmed",
+            "scoring_mode": "mineral-defense",
+            "p1_units": [["drone", 14, -3.2, 0.0], ["zergling", 4, 4.0, 0.0], ["overseer", 2, 3.0, 0.0]],
+            "p2_units": [["marine", 6, 10.0, 0.0]],
+        }
+        self.assertTrue(any("unarmed" in e for e in pdb.lint_scenario_construct_validity(unarmed)))
+
+        # 4. Per-front imbalance outside [0.75, 1.35]
+        rigged_mf = {
+            "id": "bad-mf",
+            "scoring_mode": "combat",
+            "fights": [
+                {"p1_units": [["zealot", 4, -4.0, 0.0]], "p2_units": [["zealot", 8, 4.0, 0.0]]},
+                {"p1_units": [["stalker", 4, -4.0, 0.0]], "p2_units": [["stalker", 4, 4.0, 0.0]]},
+            ],
+        }
+        self.assertTrue(any("outside [0.75, 1.35]" in e for e in pdb.lint_scenario_construct_validity(rigged_mf)))
+
+        # 5. Late-game >2500 army mislabeled worker-runby
+        big_runby = {
+            "id": "bad-runby",
+            "scoring_mode": "worker-runby",
+            "p1_units": [["tempest", 6, 10.0, 0.0]],
+            "p2_units": [["drone", 14, -3.2, 0.0], ["corruptor", 6, 4.0, 0.0]],
+        }
+        self.assertTrue(any("> 2500" in e for e in pdb.lint_scenario_construct_validity(big_runby)))
+
+        # 6. Pure worker rush outside 7.8t sight
+        far_wr = {
+            "id": "bad-wr-gap",
+            "scoring_mode": "mineral-defense",
+            "p1_units": [["probe", 16, -3.2, 0.0]],
+            "p2_units": [["probe", 15, 6.2, 0.0]],
+            "patterns": ["worker-rush-combat"],
+        }
+        self.assertTrue(any("> 7.8t sight" in e for e in pdb.lint_scenario_construct_validity(far_wr)))
+
+        # 7. Non-combat missing require_active_orders
+        nc_no_act = {
+            "id": "bad-nc",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "repair-hold",
+            "non_combat_params": {"pass_score_min": 65.0},
+            "p1_units": [["planetary-fortress", 1, -4.5, 0.0], ["scv", 12, -7.2, 0.0]],
+            "p2_units": [["zergling", 28, 5.5, 0.0]],
+        }
+        self.assertTrue(any("require_active_orders" in e for e in pdb.lint_scenario_construct_validity(nc_no_act)))
+
+    def test_symmetric_multifront_verdict_and_larva_purge(self):
+        # 4:1 blowout with 1 unresolved front must award P1 Win (fronts_trade), not Draw.
+        rep_blowout = {
+            "valid": True,
+            "all_won": False,
+            "fights": [
+                {"result": "win"},
+                {"result": "win"},
+                {"result": "unresolved"},
+            ],
+        }
+        self.assertEqual(
+            ARENA.evaluate_multifront_verdict(rep_blowout, "P1", "P2", p1_lost=500.0, p2_lost=2100.0),
+            ("P1", "fronts_trade"),
+        )
+        # Rigged-front P1 positive net trade (+1050) despite 1 win / 1 loss -> P1 Win (fronts_trade).
+        rep_split = {
+            "valid": True,
+            "all_won": False,
+            "fights": [{"result": "win"}, {"result": "loss"}],
+        }
+        self.assertEqual(
+            ARENA.evaluate_multifront_verdict(rep_split, "P1", "P2", p1_lost=1700.0, p2_lost=2750.0),
+            ("P1", "fronts_trade"),
+        )
+        # Invalid setup always Draw.
+        self.assertEqual(
+            ARENA.evaluate_multifront_verdict({"valid": False, "fights": [{"result": "win"}]}, "P1", "P2", 0.0, 900.0),
+            ("Draw", "invalid_setup"),
+        )
+
+        # Anchor Hatchery Larva purge fires only on pure open combat drills.
+        class _FakeKillUnit:
+            def __init__(self, tag):
+                self.tag = list(tag)
+
+        class _FakeDebugCmd:
+            def __init__(self, unit_value=None, kill_unit=None):
+                self.unit_value = unit_value
+                self.kill_unit = kill_unit
+
+        fake_pb2 = NS(DebugCommand=_FakeDebugCmd, DebugKillUnit=_FakeKillUnit)
+        open_sc = NS(
+            scoring_mode="combat",
+            use_main_base=False,
+            use_p2_main_base=False,
+            allow_macro=False,
+            home_workers=False,
+            p1_starter_buildings=False,
+            breach_anchor=False,
+        )
+        larva = NS(tag=555, unit_type=151, alliance=1, health=25.0, health_max=25.0, shield=0.0, shield_max=0.0)
+        hatch = NS(tag=9001, unit_type=86, alliance=1, health=1500.0, health_max=1500.0, shield=0.0, shield_max=0.0)
+        cmds = ARENA.anchor_townhall_heal_commands(open_sc, [hatch, larva], 9001, fake_pb2)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0].kill_unit.tag, [555])
+
+    def test_fight_sites_avoids_mineral_resource_blockers_and_per_front_positioning(self):
+        class _MineralTerrain:
+            w, h = 160, 160
+            resource_blockers = ((80.0, 80.0),)
+
+            def near_start(self, x, y, min_dist=26):
+                return False
+
+            def is_pathable(self, x, y, margin=10):
+                return margin <= x < self.w - margin and margin <= y < self.h - margin
+
+            def near_resource_blocker(self, x, y, min_dist=8.0):
+                return any(math.hypot(x - rx, y - ry) < min_dist for rx, ry in self.resource_blockers)
+
+        sites = ARENA.fight_sites(_MineralTerrain(), 2)
+        for s in sites:
+            self.assertGreaterEqual(math.hypot(s.cx - 80.0, s.cy - 80.0), 10.5)
+
+        # Multi-front positioning splits fronts instead of pooling corners into an 84t concave.
+        s1 = ARENA.ArenaSite("open", 30.0, 30.0)
+        s2 = ARENA.ArenaSite("open", 120.0, 120.0)
+        p1u = [
+            NS(unit_type=48, pos=NS(x=26.0, y=28.0), weapon_cooldown=0.0, orders=[]),
+            NS(unit_type=48, pos=NS(x=26.0, y=32.0), weapon_cooldown=0.0, orders=[]),
+            NS(unit_type=48, pos=NS(x=116.0, y=118.0), weapon_cooldown=0.0, orders=[]),
+            NS(unit_type=48, pos=NS(x=116.0, y=122.0), weapon_cooldown=0.0, orders=[]),
+        ]
+        p2u = [
+            NS(unit_type=48, pos=NS(x=34.0, y=30.0), weapon_cooldown=0.0, orders=[]),
+            NS(unit_type=48, pos=NS(x=124.0, y=120.0), weapon_cooldown=0.0, orders=[]),
+        ]
+        samples = ARENA.compute_multifront_positioning_frame_metrics(p1u, p2u, [s1, s2])
+        self.assertEqual(len(samples), 2)
+        agg = ARENA.aggregate_positioning_metrics(samples)
+        self.assertAlmostEqual(agg["concave_arc_width"], 4.0, places=1)
+
+    def test_v25_noncombat_rubrics_repair_scout_cleanup_and_hygiene_gate(self):
+        # 1. repair-hold MUST FAIL if SCVs flee with 0 repair orders even when PF wins KO!
+        sc_rep = NS(
+            non_combat_objective="repair-hold",
+            non_combat_params={"target_clear_val": 900.0, "pass_score_min": 65.0, "require_active_orders": True},
+            max_loops=960,
+        )
+        nc_flee = {
+            "repair_struct_tags": {1},
+            "repair_struct_start_hp": 1500.0,
+            "repair_struct_end_hp": 1400.0,
+            "repair_struct_alive": 1,
+            "repair_scv_start": 12,
+            "repair_scv_alive": 12,
+            "repair_active_ticks": 0,
+            "repair_damaged_ticks": 20,
+        }
+        passed_flee, _, m_flee, _ = ARENA.evaluate_non_combat_objective(
+            sc_rep, {"nc": nc_flee, "ability_accepted": {"16": 29}, "ability_rejected": {}}, 320, 0.0, 1225.0
+        )
+        self.assertFalse(passed_flee)
+        self.assertEqual(m_flee["repair_cmds"], 0)
+
+        # repair-hold PASSES with active SCV repair commands + uptime.
+        nc_rep_ok = dict(nc_flee, repair_active_ticks=15)
+        passed_ok, score_ok, m_ok, _ = ARENA.evaluate_non_combat_objective(
+            sc_rep, {"nc": nc_rep_ok, "ability_accepted": {"316": 6}, "ability_rejected": {}}, 320, 0.0, 1225.0
+        )
+        self.assertTrue(passed_ok)
+        self.assertGreaterEqual(score_ok, 90.0)
+        self.assertTrue(m_ok["pro_hygiene"]["hygiene_ok"])
+
+        # 2. support-survival scout-evade (Note #8): fails on suicide attack, passes on safe vision evasion.
+        sc_scout = NS(
+            non_combat_objective="support-survival",
+            non_combat_params={"variant": "scout-evade", "pass_score_min": 70.0, "require_active_orders": True},
+            max_loops=560,
+        )
+        nc_scout = {
+            "support_tags": {10},
+            "support_alive": {10},
+            "support_opponents": 4,
+            "support_vision_ticks": 40,
+            "support_safe_ticks": 50,
+            "support_total_ticks": 60,
+            "support_suicide_attacks": 0,
+        }
+        p_ok, s_ok, _, _ = ARENA.evaluate_non_combat_objective(
+            sc_scout, {"nc": nc_scout, "ability_accepted": {"16": 12}, "ability_rejected": {}}, 560, 0.0, 0.0
+        )
+        self.assertTrue(p_ok)
+        self.assertGreaterEqual(s_ok, 90.0)
+        p_suic, _, _, _ = ARENA.evaluate_non_combat_objective(
+            sc_scout,
+            {"nc": dict(nc_scout, support_suicide_attacks=2), "ability_accepted": {"16": 12, "23": 2}, "ability_rejected": {}},
+            560,
+            0.0,
+            0.0,
+        )
+        self.assertFalse(p_suic)
+
+        # 3. building-cleanup passes when all floating structures destroyed cleanly.
+        sc_clean = NS(
+            non_combat_objective="building-cleanup",
+            non_combat_params={"max_clear_sec": 35.0, "pass_score_min": 70.0, "require_active_orders": True},
+            max_loops=960,
+        )
+        nc_clean = {
+            "float_start_tags": {20, 21},
+            "float_destroyed_cnt": 2,
+            "float_clear_loop": 224,
+            "ground_stall_ticks": 0,
+            "cleanup_total_ticks": 56,
+        }
+        p_cl, s_cl, _, _ = ARENA.evaluate_non_combat_objective(
+            sc_clean, {"nc": nc_clean, "ability_accepted": {"23": 8}, "ability_rejected": {}}, 224, 0.0, 450.0
+        )
+        self.assertTrue(p_cl)
+        self.assertGreaterEqual(s_cl, 90.0)
+
+        # 4. Universal active-orders gate blocks 0-cmd free passes on mining-priority.
+        sc_mine = NS(
+            non_combat_objective="mining-priority",
+            non_combat_params={"target_minerals": 500.0, "pass_score_min": 75.0, "require_active_orders": True},
+            max_loops=960,
+        )
+        nc_mine = {"start_minerals": 0.0, "cur_minerals": 600.0, "total_patch_ticks": 100, "close_patch_ticks": 70, "idle_worker_loops": 0, "worker_bounces": 0}
+        p_zero, _, m_zero, _ = ARENA.evaluate_non_combat_objective(
+            sc_mine, {"nc": nc_mine, "ability_accepted": {}, "ability_rejected": {}}, 960, 0.0, 0.0
+        )
+        self.assertFalse(p_zero)
+        self.assertFalse(m_zero["pro_hygiene"]["active_ok"])
+
+    def test_d1_field_deaths_use_last_recent_sample_not_birth_position(self):
+        # D1 repro: 4 Stalkers born at (20,20) vs 4 Roaches born at (180,180) fighting and dying at (100,100).
+        units = {
+            "1": [1, 1000, "Nexus", 20.0, 20.0, None, []],
+            "2": [2, 1000, "Hatchery", 180.0, 180.0, None, []],
+        }
+        positions = []
+        for i in range(4):
+            units[str(100 + i)] = [1, 1500, "Stalker", 20.0, 20.0, 4080 if i < 2 else None, []]
+            positions.append([4000, 100 + i, 98.0 + i * 0.5, 100.0])
+        for i in range(4):
+            units[str(200 + i)] = [2, 1500, "Roach", 180.0, 180.0, 4090 if i < 2 else None, []]
+            positions.append([4000, 200 + i, 102.0 + i * 0.5, 100.0])
+
+        single: dict[str, list] = {"PvZ": [], "ZvP": []}
+        multi: dict[str, list] = {"PvZ": [], "ZvP": []}
+        pdb._extract_contacts_from_game(
+            "a" * 64, "validation", {1: "PvZ", 2: "ZvP"}, "TestMap", "5.0",
+            units, positions, [], {}, single, multi,
+        )
+        self.assertEqual(len(single["PvZ"]), 1)
+        c = single["PvZ"][0]
+        self.assertEqual(c["loc"], "Field")
+        self.assertAlmostEqual(c["xy"][0], 100.8, delta=3.0)
+        self.assertAlmostEqual(c["xy"][1], 100.0, delta=3.0)
+        self.assertEqual(c["own"], {"stalker": 4})
+        self.assertEqual(c["enemy"], {"roach": 4})
+
+        # A death with NO sample within 224 loops must NOT fall back to birth position.
+        stale_positions = [
+            [3500, 100, 98.0, 100.0],
+            [3500, 101, 98.5, 100.0],
+            [3500, 200, 102.0, 100.0],
+            [3500, 201, 102.5, 100.0],
+            [4000, 102, 99.0, 100.0],
+            [4000, 103, 99.5, 100.0],
+            [4000, 202, 103.0, 100.0],
+            [4000, 203, 103.5, 100.0],
+        ]
+        single_stale: dict[str, list] = {"PvZ": [], "ZvP": []}
+        multi_stale: dict[str, list] = {"PvZ": [], "ZvP": []}
+        pdb._extract_contacts_from_game(
+            "b" * 64, "validation", {1: "PvZ", 2: "ZvP"}, "TestMap", "5.0",
+            units, stale_positions, [], {}, single_stale, multi_stale,
+        )
+        self.assertEqual(single_stale["PvZ"], [])
+
+    def test_d2_unsampled_units_excluded_and_high_missing_rate_rejected(self):
+        # D2 repro: 8 unsampled Zealots born near Nexus (30,30) must NOT pollute a fight near (30,30).
+        units = {"1": [1, 1000, "Nexus", 30.0, 30.0, None, []]}
+        positions = []
+        # 4 sampled Stalkers vs 4 sampled Roaches fighting near (35,30)
+        for i in range(4):
+            units[str(100 + i)] = [1, 1200, "Stalker", 30.0, 30.0, 4080 if i < 2 else None, []]
+            positions.append([4000, 100 + i, 33.0 + i * 0.5, 30.0])
+        for i in range(4):
+            units[str(200 + i)] = [2, 1200, "Roach", 170.0, 170.0, 4090 if i < 2 else None, []]
+            positions.append([4000, 200 + i, 37.0 + i * 0.5, 30.0])
+        # 8 unsampled Zealots born at Nexus (30,30) with ZERO position samples!
+        for i in range(8):
+            units[str(300 + i)] = [1, 1200, "Zealot", 30.0, 30.0, None, []]
+
+        # With default max_missing_pos_frac=0.35 (8/16 = 50% missing), contact is rejected cleanly.
+        single_strict: dict[str, list] = {"PvZ": [], "ZvP": []}
+        multi_strict: dict[str, list] = {"PvZ": [], "ZvP": []}
+        pdb._extract_contacts_from_game(
+            "c" * 64, "validation", {1: "PvZ", 2: "ZvP"}, "TestMap", "5.0",
+            units, positions, [], {}, single_strict, multi_strict,
+        )
+        self.assertEqual(single_strict["PvZ"], [])
+
+        # Even when allowing missing units through, unsampled Zealots MUST NOT appear in roster & count is recorded.
+        single_lenient: dict[str, list] = {"PvZ": [], "ZvP": []}
+        multi_lenient: dict[str, list] = {"PvZ": [], "ZvP": []}
+        pdb._extract_contacts_from_game(
+            "c" * 64, "validation", {1: "PvZ", 2: "ZvP"}, "TestMap", "5.0",
+            units, positions, [], {}, single_lenient, multi_lenient,
+            max_missing_pos_frac=0.60,
+        )
+        self.assertEqual(len(single_lenient["PvZ"]), 1)
+        c = single_lenient["PvZ"][0]
+        self.assertNotIn("zealot", c["own"])
+        self.assertEqual(c["own"], {"stalker": 4})
+        self.assertEqual(c["missing_position_count"], 8)
+
+    def test_d4_shared_ability_aliases_and_missing_actor_guards(self):
+        # Missing roster checks: Phoenix for Graviton Beam, Sentry for Guardian Shield, Reaper for KD8 Charge.
+        self.assertEqual(
+            pdb._expected_abilities_from_names(
+                ["Graviton Beam", "Guardian Shield", "KD8 Charge"],
+                {"stalker": 6, "marine": 4},
+                arena_mod=ARENA,
+            ),
+            [],
+        )
+        self.assertEqual(
+            pdb._expected_abilities_from_names(
+                ["Graviton Beam", "Guardian Shield"],
+                {"phoenix": 2, "sentry": 1},
+                arena_mod=ARENA,
+            ),
+            [173, 76],
+        )
+        self.assertEqual(
+            pdb._expected_abilities_from_names(
+                ["KD8 Charge"],
+                {"reaper": 3},
+                arena_mod=ARENA,
+            ),
+            [2588],
+        )
+        # Canonical alias matching in evaluate_spell_verification: Blink 1442<->3687, Stim 3675<->380/253, Transfuse 1664<->288.
+        self.assertEqual(ARENA.evaluate_spell_verification([1442], 1, {"3687": 2}), (True, False))
+        self.assertEqual(ARENA.evaluate_spell_verification([3687], 1, {"1442": 1}), (True, False))
+        self.assertEqual(ARENA.evaluate_spell_verification([3675], 1, {"380": 1}), (True, False))
+        self.assertEqual(ARENA.evaluate_spell_verification([3675], 1, {"253": 1}), (True, False))
+        self.assertEqual(ARENA.evaluate_spell_verification([1664], 1, {"288": 1}), (True, False))
+
+    def test_d5_symmetric_ko_unarmed_only_verdict(self):
+        sc = NS(patterns=[])
+        # P1 left unarmed while ahead 1.20x -> cancels P2's KO -> Draw (points threshold is 1.25x).
+        self.assertEqual(
+            ARENA.evaluate_combat_verdict(sc, "P1", "P2", trade=1.20, p1_lost=1000.0, p2_lost=1200.0, end_reason="ko_unarmed_only", ko_winner_side=2),
+            ("Draw", "draw"),
+        )
+        # Swapped sides: P2 left unarmed while ahead by same margin (trade=1/1.20=0.833 <= 1/1.05) -> cancels P1's KO -> Draw.
+        self.assertEqual(
+            ARENA.evaluate_combat_verdict(sc, "P1", "P2", trade=1000.0 / 1200.0, p1_lost=1200.0, p2_lost=1000.0, end_reason="ko_unarmed_only", ko_winner_side=1),
+            ("Draw", "draw"),
+        )
+        # Swapped sides at >= 1.25x margin: symmetric points win!
+        self.assertEqual(
+            ARENA.evaluate_combat_verdict(sc, "P1", "P2", trade=1.30, p1_lost=1000.0, p2_lost=1300.0, end_reason="ko_unarmed_only", ko_winner_side=2),
+            ("P1", "points"),
+        )
+        self.assertEqual(
+            ARENA.evaluate_combat_verdict(sc, "P1", "P2", trade=1000.0 / 1300.0, p1_lost=1300.0, p2_lost=1000.0, end_reason="ko_unarmed_only", ko_winner_side=1),
+            ("P2", "points"),
+        )
+
+    def test_d7_bot_policy_telemetry_extraction_and_cli_policy_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "bot.log"
+            log.write_text(
+                'startup ok\n'
+                '{"resolved_combat_policy":"pro-hybrid","pro_weights_sha256":"abcd1234"}\n',
+                encoding="utf-8",
+            )
+            tel = ARENA.extract_bot_policy_telemetry(log)
+            self.assertEqual(tel["resolved_combat_policy"], "pro-hybrid")
+            self.assertEqual(tel["pro_weights_sha256"], "abcd1234")
 
 
 if __name__ == "__main__":

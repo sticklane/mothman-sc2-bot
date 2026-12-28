@@ -48,6 +48,9 @@ from pro_combat_schema import (
     WORKER_ACTIONS,
     WORKER_FEAT_DIM,
     WORKER_UNIT_IDS,
+    WORKER_V2_ACTION_TO_IDX,
+    WORKER_V2_ACTIONS,
+    WORKER_V2_FEAT_DIM,
     classify_move_action,
     effective_reach,
     local_frame,
@@ -478,6 +481,130 @@ def build_worker_features(
     elif prev_worker_cls == 4:
         vec[17] = 1.0
     return unit_idx(ne.unit_id), vec
+
+
+def build_worker_v2_features(
+    worker: UnitState,
+    race_idx: int,
+    allies: list[UnitState],
+    enemies: list[UnitState],
+    home_halls: list[tuple[float, float]],
+    enemy_halls: list[tuple[float, float]],
+    enemy_start: tuple[float, float] | None,
+    mineral_positions: list[tuple[float, float]],
+    prev_v2_cls: int,
+) -> tuple[int, np.ndarray, bool, int] | None:
+    """Build exact 30d worker_policy_v2 features (slots 23..29 zeroed in Stage-1).
+
+    Filters out single-scout-in-enemy-mineral-line contamination
+    (ally_w <= 1 and enemy_w >= 4 and home_dist >= 16.0).
+    Returns (enemy_kind_idx, vec30, is_mass_wvw, close_threats_4t) or None.
+    """
+    wx, wy = worker.x, worker.y
+    r2 = WORKER_THREAT_RADIUS * WORKER_THREAT_RADIUS
+    near_e: list[tuple[float, int, UnitState]] = []
+    enemy_w = 0
+    enemy_a = 0
+    close_threats_4t = 0
+    for e in enemies:
+        d2 = (e.x - wx) ** 2 + (e.y - wy) ** 2
+        if d2 <= r2:
+            near_e.append((d2, e.tag, e))
+            if unit_spec(e.unit_id).is_worker:
+                enemy_w += 1
+            else:
+                enemy_a += 1
+            if d2 <= 16.0:
+                close_threats_4t += 1
+    if not near_e:
+        return None
+    near_e.sort(key=lambda item: (item[0], item[1]))
+    d2, _, ne = near_e[0]
+    nd = math.sqrt(d2)
+    ux, uy = local_frame(wx, wy, ne.x, ne.y)
+
+    ally_w = 0
+    ally_a = 0
+    r12 = 144.0
+    for f in allies:
+        if f.tag == worker.tag:
+            continue
+        if (f.x - wx) ** 2 + (f.y - wy) ** 2 <= r12:
+            fs = unit_spec(f.unit_id)
+            if fs.is_worker:
+                ally_w += 1
+            elif not fs.is_structure:
+                ally_a += 1
+
+    home_dist = 40.0
+    home_dist_norm = 1.0
+    home_along = 0.0
+    home_across = 0.0
+    if home_halls:
+        hx, hy = min(home_halls, key=lambda p: (p[0] - wx) ** 2 + (p[1] - wy) ** 2)
+        home_dist = math.hypot(hx - wx, hy - wy)
+        home_dist_norm = min(home_dist / 24.0, 1.0)
+        if home_dist > 1e-5:
+            hl, hc = project_local(hx, hy, wx, wy, ux, uy)
+            home_along = hl / home_dist
+            home_across = hc / home_dist
+
+    # Reject single-scout-in-enemy-mineral-line contamination (29,011 bad rows in v2.1).
+    if ally_w <= 1 and enemy_w >= 4 and home_dist >= 16.0:
+        return None
+
+    ehall_dist_norm = 1.0
+    ehall_along = 0.0
+    ehall_across = 0.0
+    ehall_candidates = list(enemy_halls)
+    if not ehall_candidates and enemy_start is not None:
+        ehall_candidates.append(enemy_start)
+    if ehall_candidates:
+        ex, ey = min(
+            ehall_candidates, key=lambda p: (p[0] - wx) ** 2 + (p[1] - wy) ** 2
+        )
+        ed = math.hypot(ex - wx, ey - wy)
+        ehall_dist_norm = min(ed / 24.0, 1.0)
+        if ed > 1e-5:
+            el, ec = project_local(ex, ey, wx, wy, ux, uy)
+            ehall_along = el / ed
+            ehall_across = ec / ed
+
+    min_dist_norm = 1.0
+    if mineral_positions:
+        best_md2 = min((mx - wx) ** 2 + (my - wy) ** 2 for mx, my in mineral_positions)
+        if best_md2 <= 256.0:
+            min_dist_norm = min(math.sqrt(best_md2) / 12.0, 1.0)
+
+    es = unit_spec(ne.unit_id)
+    vec = np.zeros(WORKER_V2_FEAT_DIM, dtype=np.float32)
+    vec[race_idx] = 1.0
+    vec[3] = min(nd / ENGAGEMENT_RADIUS, 1.0)
+    vec[4] = math.log1p(enemy_w) / 4.0
+    vec[5] = math.log1p(enemy_a) / 4.0
+    vec[6] = math.log1p(ally_w) / 4.0
+    vec[7] = math.log1p(ally_a) / 4.0
+    vec[8] = 1.0 if es.is_worker else 0.0
+    vec[9] = 1.0 if es.is_air else 0.0
+    vec[10] = 1.0 if es.is_caster_or_splash else 0.0
+    vec[11] = min(es.value_k, 1.0)
+    vec[12] = home_dist_norm
+    vec[13] = home_along
+    vec[14] = home_across
+    vec[15] = ehall_dist_norm
+    vec[16] = ehall_along
+    vec[17] = ehall_across
+    vec[18] = min_dist_norm
+    vec[19] = ((ally_w + 1) - enemy_w) / ((ally_w + 1) + enemy_w + 1e-5)
+    if prev_v2_cls == 0:
+        vec[20] = 1.0
+    elif prev_v2_cls in (1, 2):
+        vec[21] = 1.0
+    elif prev_v2_cls in (3, 4, 6):
+        vec[22] = 1.0
+    # Slots [23..30] stay 0.0 in Stage-1 offline extraction.
+    is_mass_wvw = enemy_w >= 3 and ally_w >= 3
+    return unit_idx(ne.unit_id), vec, is_mass_wvw, close_threats_4t
 
 
 def extract_game_events(
@@ -1532,6 +1659,570 @@ def extract_dataset(
     return manifest
 
 
+def extract_worker_v2_game_events(
+    tracker: list[dict[str, Any]],
+    game_events: list[dict[str, Any]],
+    build: int,
+    game_idx: int,
+    *,
+    winner_only_side: int | None = None,
+    mass_wvw_only: bool = False,
+) -> tuple[list[tuple[Any, ...]], dict[str, Any]]:
+    """Fast strictly causal extractor for clean 30d / 7-class worker_policy_v2 rows."""
+    if build not in {75689, *LINKS}:
+        return [], {"error": f"unsupported_build_{build}"}
+    attack_link = 45 if build == 75689 else LINKS[build]
+    move_link = 42 if build == 75689 else 43
+    abil_cat = ability_catalog(build)
+
+    users: dict[int, int] = {}
+    side_race: dict[int, str] = {}
+    minerals: dict[int, tuple[float, float]] = {}
+    for e in tracker:
+        ek = e["_event"].rsplit(".", 1)[-1]
+        if ek == "SPlayerSetupEvent":
+            record_player(users, e)
+        elif ek == "SUnitBornEvent":
+            nm = _clean_name(e.get("m_unitTypeName"))
+            if "MineralField" in nm:
+                tg = _unit_tag(e)
+                if tg is not None:
+                    minerals[tg] = (float(e["m_x"]), float(e["m_y"]))
+            pid = e.get("m_controlPlayerId")
+            if pid in (1, 2) and pid not in side_race:
+                if nm == "CommandCenter":
+                    side_race[pid] = "T"
+                elif nm == "Nexus":
+                    side_race[pid] = "P"
+                elif nm == "Hatchery":
+                    side_race[pid] = "Z"
+
+    if set(users.values()) != {1, 2} or set(side_race.keys()) != {1, 2}:
+        return [], {"error": "invalid_players_or_races"}
+    mineral_positions = list(minerals.values())
+
+    groups = {uid: [set() for _ in range(11)] for uid in users}
+    cmd_flags: dict[int, int] = {}
+    decoded_cmds: list[tuple[Any, ...]] = []
+    for e in expand_commands(game_events):
+        uid = (e.get("_userid") or {}).get("m_userId")
+        if uid not in users:
+            continue
+        ev_name = e["_event"]
+        if ev_name.endswith(".SCommandManagerResetEvent"):
+            cmd_flags.pop(uid, None)
+            continue
+        if ev_name.endswith((".SSelectionDeltaEvent", ".SControlGroupUpdateEvent")):
+            change(groups[uid], e, explicit_steals=True)
+            continue
+        if ev_name != COMMAND:
+            continue
+        if "_target_update" not in e:
+            cmd_flags[uid] = e.get("m_cmdFlags", 0)
+        queued = bool(cmd_flags.get(uid, 0) & 2)
+        side = users[uid]
+        sel = tuple(sorted(groups[uid][10] or ()))
+        if not sel:
+            continue
+        data = e.get("m_data") or {}
+        t_unit = data.get("TargetUnit") or {}
+        t_pt = data.get("TargetPoint")
+        victim = t_unit.get("m_tag")
+        snap_raw = t_unit.get("m_snapshotPoint")
+        snap_xy = (
+            (snap_raw["x"] / 4096.0, snap_raw["y"] / 4096.0) if snap_raw else None
+        )
+        pt_xy = (t_pt["x"] / 4096.0, t_pt["y"] / 4096.0) if t_pt else None
+        abil = e.get("m_abil") or {}
+        code = (abil.get("m_abilLink"), abil.get("m_abilCmdIndex"))
+        enemy_target = t_unit.get("m_snapshotControlPlayerId") == 3 - side
+        ally_target = t_unit.get("m_snapshotControlPlayerId") == side
+
+        kind = "other"
+        if code in abil_cat and abil_cat[code].name == "Repair" and ally_target:
+            kind = "repair"
+        elif enemy_target and (not abil or code == (attack_link, 0)):
+            kind = "target"
+        elif pt_xy is not None and code == (attack_link, 0):
+            kind = "attack"
+        elif pt_xy is not None and (
+            not abil or code in ((move_link, 0), (move_link, 3))
+        ):
+            kind = "move"
+        elif victim in minerals and (not abil or code in MINERAL_LINKS):
+            kind = "mineral"
+        if kind != "other":
+            decoded_cmds.append(
+                (e["_gameloop"], side, sel, kind, victim, pt_xy, snap_xy, queued)
+            )
+
+    timeline: list[tuple[int, int, int, Any]] = []
+    seq = 0
+    for e in tracker:
+        ek = e["_event"].rsplit(".", 1)[-1]
+        if ek in (
+            "SUnitBornEvent",
+            "SUnitInitEvent",
+            "SUnitDiedEvent",
+            "SUnitOwnerChangeEvent",
+            "SUnitTypeChangeEvent",
+            "SUnitPositionsEvent",
+            "SUpgradeEvent",
+        ):
+            timeline.append((e["_gameloop"], 0, seq, (ek, e)))
+            seq += 1
+    for cmd in decoded_cmds:
+        timeline.append((cmd[0], 1, seq, cmd))
+        seq += 1
+    timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    live: dict[int, UnitState] = {}
+    active_by_index: dict[int, int] = {}
+    side_units: dict[int, set[int]] = {1: set(), 2: set()}
+    halls: dict[int, dict[int, tuple[float, float]]] = {1: {}, 2: {}}
+    start_hall: dict[int, tuple[float, float]] = {}
+    upgrades: dict[int, set[int]] = {1: set(), 2: set()}
+    last_v2_cls: dict[tuple[int, int], int] = {}
+    worker_idle_tick: dict[int, int] = {1: -1, 2: -1}
+    worker_bucket_tags: dict[tuple[int, int], set[int]] = {}
+    for when, side, sel, kind, _, _, _, queued in decoded_cmds:
+        if not queued:
+            wb = (when // 16) * 16
+            worker_bucket_tags.setdefault((side, wb), set()).update(sel)
+
+    rows: list[tuple[Any, ...]] = []
+    stats = Counter()
+
+    for ev_tick, priority, _, payload in timeline:
+        if priority == 0:
+            ek, e = payload
+            if ek == "SUpgradeEvent":
+                pid = e.get("m_playerId")
+                uid = UPGRADE_NAME_TO_ID.get(_clean_name(e.get("m_upgradeTypeName")))
+                if pid in (1, 2) and uid is not None:
+                    upgrades[pid].add(uid)
+            elif ek == "SUnitPositionsEvent":
+                idx = e["m_firstUnitIndex"]
+                items = e["m_items"]
+                for step, x, y in zip(items[::3], items[1::3], items[2::3]):
+                    idx += step
+                    tg = active_by_index.get(idx)
+                    if tg is not None and tg in live:
+                        u = live[tg]
+                        u.x, u.y, u.t_upd, u.t_grid = float(x), float(y), ev_tick, ev_tick
+            elif ek in ("SUnitBornEvent", "SUnitInitEvent"):
+                tg = _unit_tag(e)
+                if tg is None:
+                    continue
+                active_by_index.pop(e["m_unitTagIndex"], None)
+                pid = e.get("m_controlPlayerId")
+                if pid not in (1, 2) or (ek == "SUnitBornEvent" and hallucinated(e)):
+                    continue
+                nm = _clean_name(e.get("m_unitTypeName"))
+                is_hall = nm in HALL_NAMES
+                if is_hall:
+                    pos = (float(e["m_x"]), float(e["m_y"]))
+                    halls[pid][tg] = pos
+                    if ev_tick == 0 and pid not in start_hall:
+                        start_hall[pid] = pos
+                uid = NAME_TO_UNIT_ID.get(nm.lower())
+                if uid is None:
+                    continue
+                active_by_index[e["m_unitTagIndex"]] = tg
+                live[tg] = UnitState(
+                    tag=tg,
+                    owner=pid,
+                    unit_id=uid,
+                    x=float(e["m_x"]),
+                    y=float(e["m_y"]),
+                    t_upd=ev_tick,
+                    t_grid=ev_tick,
+                    goal=None,
+                    is_hall=is_hall,
+                )
+                side_units[pid].add(tg)
+            elif ek == "SUnitTypeChangeEvent":
+                tg = _unit_tag(e)
+                if tg is not None and tg in live:
+                    uid = NAME_TO_UNIT_ID.get(_clean_name(e.get("m_unitTypeName")).lower())
+                    if uid is not None:
+                        live[tg].unit_id = uid
+            elif ek in ("SUnitDiedEvent", "SUnitOwnerChangeEvent"):
+                tg = _unit_tag(e)
+                if tg is None:
+                    continue
+                for s in (1, 2):
+                    halls[s].pop(tg, None)
+                if tg in live:
+                    u = live.pop(tg)
+                    side_units[u.owner].discard(tg)
+                    if active_by_index.get(e["m_unitTagIndex"]) == tg:
+                        del active_by_index[e["m_unitTagIndex"]]
+            continue
+
+        when, side, sel, kind, victim, pt_xy, snap_xy, queued = payload
+        if (winner_only_side is None or side == winner_only_side) and not queued:
+            sel_workers = [
+                live[t]
+                for t in sel
+                if t in live
+                and live[t].owner == side
+                and live[t].unit_id in WORKER_UNIT_IDS
+            ]
+            if sel_workers:
+                allies_list = [live[t] for t in side_units[side] if t in live]
+                enemies_list = [live[t] for t in side_units[3 - side] if t in live]
+                if enemies_list:
+                    for u in allies_list:
+                        _advance_unit(u, when, upgrades[side])
+                    for u in enemies_list:
+                        _advance_unit(u, when, upgrades[3 - side])
+
+                    # Emit causal ContinueMine on 16-loop cadence (only in full pro mode).
+                    wb = (when // 16) * 16
+                    if not mass_wvw_only and wb > worker_idle_tick[side]:
+                        worker_idle_tick[side] = wb
+                        w_ord = worker_bucket_tags.get((side, wb), set())
+                        idle_w = [
+                            u
+                            for u in allies_list
+                            if u.unit_id in WORKER_UNIT_IDS and u.tag not in w_ord
+                        ]
+                        if idle_w:
+                            idle_w.sort(key=lambda u: u.tag)
+                            wpick = idle_w[(wb // 16) % len(idle_w)]
+                            wf = build_worker_v2_features(
+                                wpick,
+                                RACES.index(side_race[side]),
+                                allies_list,
+                                enemies_list,
+                                list(halls[side].values()),
+                                list(halls[3 - side].values()),
+                                start_hall.get(3 - side),
+                                mineral_positions,
+                                last_v2_cls.get((side, wpick.tag), 0),
+                            )
+                            if wf is not None:
+                                ne_idx, wvec, is_wvw, _ = wf
+                                rows.append(
+                                    (
+                                        RACES.index(side_race[side]),
+                                        ne_idx,
+                                        wvec,
+                                        WORKER_V2_ACTION_TO_IDX["ContinueMine"],
+                                        1.0,
+                                        int(is_wvw),
+                                        game_idx,
+                                        wb,
+                                    )
+                                )
+                                stats["v2:ContinueMine"] += 1.0
+
+                    r2 = WORKER_THREAT_RADIUS * WORKER_THREAT_RADIUS
+                    ranked_w = []
+                    for w in sel_workers:
+                        bd2 = min(
+                            (e.x - w.x) ** 2 + (e.y - w.y) ** 2 for e in enemies_list
+                        )
+                        if bd2 <= r2:
+                            ranked_w.append((bd2, w.tag, w))
+                    if ranked_w:
+                        ranked_w.sort(key=lambda item: (item[0], item[1]))
+                        max_w = 4 if mass_wvw_only else MAX_WORKERS_PER_ORDER
+                        sampled_w = _select_diverse_actors(ranked_w, max_w)
+                        ww = 1.0 / len(sampled_w)
+                        r_idx = RACES.index(side_race[side])
+                        for w in sampled_w:
+                            prev_c = last_v2_cls.get((side, w.tag), -1)
+                            wf = build_worker_v2_features(
+                                w,
+                                r_idx,
+                                allies_list,
+                                enemies_list,
+                                list(halls[side].values()),
+                                list(halls[3 - side].values()),
+                                start_hall.get(3 - side),
+                                mineral_positions,
+                                prev_c,
+                            )
+                            if wf is None:
+                                continue
+                            ne_idx, wvec, is_wvw, close4 = wf
+                            if mass_wvw_only and not is_wvw and kind != "repair":
+                                continue
+                            if kind == "repair":
+                                w_cls = WORKER_V2_ACTION_TO_IDX["RepairOrSupport"]
+                            elif kind == "mineral":
+                                m_xy = minerals.get(victim) or snap_xy
+                                d_min = (
+                                    math.hypot(m_xy[0] - w.x, m_xy[1] - w.y)
+                                    if m_xy
+                                    else 0.0
+                                )
+                                if d_min >= 5.0:
+                                    w_cls = WORKER_V2_ACTION_TO_IDX["MineralWalkEscape"]
+                                elif (is_wvw or close4 >= 2) and (
+                                    prev_c in (2, 3, 4) or close4 >= 3
+                                ):
+                                    w_cls = WORKER_V2_ACTION_TO_IDX["MineralStackDrill"]
+                                else:
+                                    w_cls = WORKER_V2_ACTION_TO_IDX["ContinueMine"]
+                            elif kind == "target":
+                                w_cls = WORKER_V2_ACTION_TO_IDX["FocusLowHpWorker"]
+                            elif kind == "attack":
+                                w_cls = WORKER_V2_ACTION_TO_IDX["AttackMoveCluster"]
+                            else:
+                                w_cls = WORKER_V2_ACTION_TO_IDX["FleeAway"]
+                            rows.append(
+                                (r_idx, ne_idx, wvec, w_cls, ww, int(is_wvw), game_idx, when)
+                            )
+                            last_v2_cls[(side, w.tag)] = w_cls
+                            stats[f"v2:{WORKER_V2_ACTIONS[w_cls]}"] += ww
+                            if is_wvw:
+                                stats["v2:mass_wvw_rows"] += 1
+
+        if victim in live and snap_xy is not None:
+            v_u = live[victim]
+            v_u.x, v_u.y, v_u.t_upd = snap_xy[0], snap_xy[1], when
+        if not queued:
+            goal = pt_xy if pt_xy is not None else snap_xy
+            for t in sel:
+                u = live.get(t)
+                if u is None or u.owner != side:
+                    continue
+                _advance_unit(u, when, upgrades[side])
+                if kind in ("move", "attack", "target", "mineral", "repair"):
+                    u.goal = goal
+
+    return rows, dict(stats)
+
+
+def _worker_v2_task(
+    task: tuple[str, str, int, bool, bool],
+) -> tuple[str, list[tuple[Any, ...]], dict[str, Any]]:
+    sha, path_str, game_idx, winner_only, mass_wvw_only = task
+    path = Path(path_str)
+    try:
+        with _streams(path) as (archive, header, protocol):
+            build = header["m_version"]["m_baseBuild"]
+            winner_side: int | None = None
+            if winner_only:
+                details = protocol.decode_replay_details(
+                    archive.read_file("replay.details")
+                )
+                plist = details.get("m_playerList") or []
+                for idx_p, p in enumerate(plist, 1):
+                    if p.get("m_result") == 1:
+                        winner_side = idx_p
+                        break
+                if winner_side not in (1, 2):
+                    return sha, [], {"skipped": "no_winner"}
+            tracker = list(
+                protocol.decode_replay_tracker_events(
+                    archive.read_file("replay.tracker.events")
+                )
+            )
+            game_events = list(
+                protocol.decode_replay_game_events(
+                    archive.read_file("replay.game.events")
+                )
+            )
+        rows, stats = extract_worker_v2_game_events(
+            tracker,
+            game_events,
+            build,
+            game_idx,
+            winner_only_side=winner_side,
+            mass_wvw_only=mass_wvw_only,
+        )
+        return sha, rows, stats
+    except (OSError, ValueError, KeyError, IndexError, EOFError, ReplayCueError) as exc:
+        return sha, [], {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def save_worker_v2_npz(
+    out_path: Path, rows: list[tuple[Any, ...]], game_shas: list[str]
+) -> dict[str, Any]:
+    n = len(rows)
+    race_idx = np.empty(n, dtype=np.uint8)
+    enemy_kind_idx = np.empty(n, dtype=np.uint8)
+    worker_v2_feats = np.empty((n, WORKER_V2_FEAT_DIM), dtype=np.float32)
+    worker_v2_label = np.empty(n, dtype=np.uint8)
+    weight = np.empty(n, dtype=np.float32)
+    is_mass_wvw = np.empty(n, dtype=np.uint8)
+    game_idx = np.empty(n, dtype=np.int32)
+    tick = np.empty(n, dtype=np.int32)
+
+    for i, r in enumerate(rows):
+        race_idx[i] = r[0]
+        enemy_kind_idx[i] = r[1]
+        worker_v2_feats[i] = r[2]
+        worker_v2_label[i] = r[3]
+        weight[i] = r[4]
+        is_mass_wvw[i] = r[5]
+        game_idx[i] = r[6]
+        tick[i] = r[7]
+
+    np.savez_compressed(
+        out_path,
+        race_idx=race_idx,
+        enemy_kind_idx=enemy_kind_idx,
+        worker_v2_feats=worker_v2_feats,
+        worker_v2_label=worker_v2_label,
+        weight=weight,
+        is_mass_wvw=is_mass_wvw,
+        game_idx=game_idx,
+        tick=tick,
+        game_shas=np.asarray(game_shas),
+    )
+    wvw_mask = is_mass_wvw > 0
+    return {
+        "rows": n,
+        "games": len(np.unique(game_idx)) if n else 0,
+        "mass_wvw_rows": int(wvw_mask.sum()),
+        "mass_wvw_games": len(np.unique(game_idx[wvw_mask])) if wvw_mask.any() else 0,
+        "total_weight": float(weight.sum()),
+        "action_weights": {
+            WORKER_V2_ACTIONS[a]: float(weight[worker_v2_label == a].sum())
+            for a in range(len(WORKER_V2_ACTIONS))
+        },
+        "mass_wvw_action_weights": {
+            WORKER_V2_ACTIONS[a]: float(weight[wvw_mask & (worker_v2_label == a)].sum())
+            for a in range(len(WORKER_V2_ACTIONS))
+        },
+    }
+
+
+def extract_worker_v2_dataset(
+    out_dir: Path,
+    *,
+    splits_path: Path = DEFAULT_SPLITS,
+    packs_dir: Path = DEFAULT_PACKS,
+    manifest_path: Path = DEFAULT_MANIFEST,
+    reserved_path: Path = RESERVED_PATH,
+    extra_wvw_dirs: list[Path] | None = None,
+    workers: int = 12,
+    max_games_per_fold: int | None = None,
+) -> dict[str, Any]:
+    """Extract clean 30d/7-class worker_policy_v2 train/validation datasets (zero test leakage)."""
+    splits = json.loads(splits_path.read_bytes())
+    reserved = load_reserved_origins(reserved_path)
+    test_or_val_shas = {s for s, sp in splits.items() if sp in ("validation", "test")}
+    paths = resolve_replay_paths(splits, packs_dir, manifest_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    summary: dict[str, Any] = {
+        "splits_sha256": hashlib.sha256(splits_path.read_bytes()).hexdigest(),
+        "reserved_origins_count": len(reserved),
+        "folds": {},
+    }
+
+    for fold in ("train", "validation"):
+        t0 = time.monotonic()
+        fold_shas = sorted(sha for sha, sp in splits.items() if sp == fold)
+        if fold == "train":
+            fold_shas = [sha for sha in fold_shas if sha not in reserved]
+        eligible = [sha for sha in fold_shas if sha in paths]
+        if max_games_per_fold is not None:
+            eligible = eligible[:max_games_per_fold]
+
+        tasks = [(sha, str(paths[sha]), idx, False, False) for idx, sha in enumerate(eligible)]
+        rows_all: list[tuple[Any, ...]] = []
+        errors: dict[str, str] = {}
+        ok_games = 0
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for done, (sha, rows, st) in enumerate(
+                pool.map(_worker_v2_task, tasks, chunksize=8), 1
+            ):
+                if "error" in st:
+                    errors[sha] = st["error"]
+                else:
+                    ok_games += 1
+                    rows_all.extend(rows)
+                if done % 200 == 0 or done == len(tasks):
+                    print(
+                        f"[worker-v2 {fold}] {done}/{len(tasks)} rows={len(rows_all)} "
+                        f"elapsed={time.monotonic() - t0:.1f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        extra_shas: list[str] = []
+        extra_wvw_val_rows: list[tuple[Any, ...]] = []
+        extra_wvw_val_shas: list[str] = []
+        if fold == "train" and extra_wvw_dirs:
+            seen_extra: dict[str, Path] = {}
+            for edir in extra_wvw_dirs:
+                if not edir.is_dir():
+                    continue
+                for rp in sorted(edir.rglob("*.SC2Replay")):
+                    if rp.stat().st_size < 1024:
+                        continue
+                    rsha = hashlib.sha256(rp.read_bytes()).hexdigest()
+                    if rsha in test_or_val_shas or rsha in reserved or rsha in seen_extra:
+                        continue
+                    seen_extra[rsha] = rp
+            extra_list = sorted(seen_extra.items())
+            base_idx = len(eligible)
+            etasks = [
+                (rsha, str(rp), base_idx + i, True, True)
+                for i, (rsha, rp) in enumerate(extra_list)
+            ]
+            t1 = time.monotonic()
+            extra_rows_train = 0
+            extra_games_hit = 0
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for rsha, erows, st in pool.map(_worker_v2_task, etasks, chunksize=8):
+                    if "error" in st or "skipped" in st or not erows:
+                        continue
+                    extra_games_hit += 1
+                    # Deterministic 85/15 SHA split: 85% train, 15% held-out WvW validation.
+                    if int(rsha[:4], 16) % 20 < 3:
+                        v_idx = len(extra_wvw_val_shas)
+                        extra_wvw_val_shas.append(rsha)
+                        extra_wvw_val_rows.extend(
+                            (r[0], r[1], r[2], r[3], r[4], r[5], v_idx, r[7])
+                            for r in erows
+                        )
+                    else:
+                        t_idx = len(eligible) + len(extra_shas)
+                        extra_shas.append(rsha)
+                        rows_all.extend(
+                            (r[0], r[1], r[2], r[3], r[4], r[5], t_idx, r[7])
+                            for r in erows
+                        )
+                        extra_rows_train += len(erows)
+            summary["extra_aiarena_wvw"] = {
+                "scanned_replays": len(extra_list),
+                "wvw_or_repair_games": extra_games_hit,
+                "train_games": len(extra_shas),
+                "train_rows": extra_rows_train,
+                "val_games": len(extra_wvw_val_shas),
+                "val_rows": len(extra_wvw_val_rows),
+                "elapsed_sec": round(time.monotonic() - t1, 2),
+            }
+            if extra_wvw_val_rows:
+                summary["extra_wvw_val"] = save_worker_v2_npz(
+                    out_dir / "validation_worker_v2_wvw.npz",
+                    extra_wvw_val_rows,
+                    extra_wvw_val_shas,
+                )
+
+        w_summary = save_worker_v2_npz(
+            out_dir / f"{fold}_worker_v2.npz", rows_all, eligible + extra_shas
+        )
+        summary["folds"][fold] = {
+            "pro_games": ok_games,
+            "extra_games": len(extra_shas),
+            "errors": len(errors),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "worker_v2": w_summary,
+        }
+
+    (out_dir / "worker_v2_manifest.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out_dir", type=Path)
@@ -1543,22 +2234,36 @@ def main() -> None:
         "--folds", nargs="+", default=["train", "validation"], choices=["train", "validation", "test"]
     )
     parser.add_argument("--allow-test", action="store_true")
+    parser.add_argument("--worker-v2-only", action="store_true")
+    parser.add_argument("--extra-wvw-dirs", nargs="*", type=Path, default=[])
     parser.add_argument(
         "--workers", type=int, default=min(16, max(1, (os.cpu_count() or 4) // 2))
     )
     parser.add_argument("--max-games", type=int, default=None)
     args = parser.parse_args()
-    result = extract_dataset(
-        args.out_dir,
-        splits_path=args.splits,
-        packs_dir=args.packs,
-        manifest_path=args.manifest,
-        reserved_path=args.reserved,
-        folds=tuple(args.folds),
-        allow_test=args.allow_test,
-        workers=args.workers,
-        max_games_per_fold=args.max_games,
-    )
+    if args.worker_v2_only:
+        result = extract_worker_v2_dataset(
+            args.out_dir,
+            splits_path=args.splits,
+            packs_dir=args.packs,
+            manifest_path=args.manifest,
+            reserved_path=args.reserved,
+            extra_wvw_dirs=args.extra_wvw_dirs,
+            workers=args.workers,
+            max_games_per_fold=args.max_games,
+        )
+    else:
+        result = extract_dataset(
+            args.out_dir,
+            splits_path=args.splits,
+            packs_dir=args.packs,
+            manifest_path=args.manifest,
+            reserved_path=args.reserved,
+            folds=tuple(args.folds),
+            allow_test=args.allow_test,
+            workers=args.workers,
+            max_games_per_fold=args.max_games,
+        )
     print(json.dumps(result, indent=2))
 
 

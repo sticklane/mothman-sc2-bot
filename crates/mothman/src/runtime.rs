@@ -156,6 +156,10 @@ impl Runtime {
         self.tactical.has_pro_worker_policy()
     }
 
+    pub fn pro_weights_sha256(&self) -> Option<&str> {
+        self.tactical.pro_weights_sha256()
+    }
+
     pub fn plan_pro_workers(
         &self,
         world: &World,
@@ -163,6 +167,17 @@ impl Runtime {
         map: &MapInfo,
     ) -> Vec<defense::Proposal> {
         self.tactical.plan_pro_workers(world, data, map)
+    }
+
+    pub fn plan_pro_worker_rush_and_repair(
+        &self,
+        world: &World,
+        data: &UnitData,
+        map: &MapInfo,
+        claimed: &std::collections::BTreeSet<u64>,
+    ) -> Vec<defense::Proposal> {
+        self.tactical
+            .plan_pro_worker_rush_and_repair(world, data, map, claimed)
     }
 
     pub fn recall_ready(&self, tick: u32) -> bool {

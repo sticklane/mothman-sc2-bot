@@ -38,6 +38,7 @@ from pro_combat_schema import (
     NUM_ABILITIES,
     NUM_ACTIONS,
     NUM_WORKER_ACTIONS,
+    NUM_WORKER_V2_ACTIONS,
     PREV_EMB_DIM,
     PREV_HISTORY_LEN,
     PREV_VOCAB_SIZE,
@@ -47,9 +48,18 @@ from pro_combat_schema import (
     WORKER_ACTIONS,
     WORKER_FEAT_DIM,
     WORKER_HIDDEN_DIM,
+    WORKER_V2_ACTION_TO_IDX,
+    WORKER_V2_ACTIONS,
+    WORKER_V2_FEAT_DIM,
+    WORKER_V2_HIDDEN1_DIM,
+    WORKER_V2_HIDDEN2_DIM,
+    WORKER_V2_LIVE_COLS,
+    load_bundle,
     reference_forward,
     reference_worker_forward,
+    reference_worker_v2_forward,
     schema_metadata,
+    unit_idx,
     validate_bundle,
 )
 from torch import nn
@@ -67,9 +77,10 @@ V1_VAL_POOLED_LL = 1.38722
 class ProCombatV2Net(nn.Module):
     """Exact PyTorch implementation matching pro_combat_schema.reference_forward."""
 
-    def __init__(self, dropout: float = 0.10) -> None:
+    def __init__(self, dropout: float = 0.10, num_abilities: int = NUM_ABILITIES) -> None:
         super().__init__()
         self.dropout = dropout
+        self.num_abilities = int(num_abilities)
         self.unit_emb = nn.Embedding(UNIT_VOCAB_SIZE, UNIT_EMB_DIM)
         self.prev_emb = nn.Embedding(PREV_VOCAB_SIZE, PREV_EMB_DIM)
 
@@ -92,7 +103,7 @@ class ProCombatV2Net(nn.Module):
         self.target_q = nn.Linear(HEAD_HIDDEN_DIM, ENEMY_HIDDEN_DIM)
         self.target_k = nn.Linear(ENEMY_HIDDEN_DIM, ENEMY_HIDDEN_DIM)
         self.target_b = nn.Linear(ENEMY_HIDDEN_DIM, 1)
-        self.ability_head = nn.Linear(HEAD_HIDDEN_DIM, NUM_ABILITIES)
+        self.ability_head = nn.Linear(HEAD_HIDDEN_DIM, self.num_abilities)
 
     def zero_stage1_live_columns(self) -> None:
         """Zero input weights on live-only feature slots so Stage-1 has zero OOD shift."""
@@ -176,6 +187,28 @@ class WorkerDefenseNet(nn.Module):
         self.fc1 = nn.Linear(UNIT_EMB_DIM + WORKER_FEAT_DIM, WORKER_HIDDEN_DIM)
         self.fc2 = nn.Linear(WORKER_HIDDEN_DIM, WORKER_HIDDEN_DIM)
         self.out = nn.Linear(WORKER_HIDDEN_DIM, NUM_WORKER_ACTIONS)
+
+    def forward(self, enemy_emb: torch.Tensor, feats: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([enemy_emb, feats], dim=-1)
+        h1 = F.relu(self.fc1(x))
+        h2 = F.relu(self.fc2(h1))
+        return self.out(h2)
+
+
+class WorkerPolicyV2Net(nn.Module):
+    """Worker-Rush & Mineral-Defense v2 MLP (46d -> 96 -> 64 -> 7) with 7 live slots."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(UNIT_EMB_DIM + WORKER_V2_FEAT_DIM, WORKER_V2_HIDDEN1_DIM)
+        self.fc2 = nn.Linear(WORKER_V2_HIDDEN1_DIM, WORKER_V2_HIDDEN2_DIM)
+        self.out = nn.Linear(WORKER_V2_HIDDEN2_DIM, NUM_WORKER_V2_ACTIONS)
+
+    def zero_stage1_live_columns(self) -> None:
+        """Zero input weights on live-only slots [23..29] so Stage-1 has zero live OOD drift."""
+        with torch.no_grad():
+            for col in WORKER_V2_LIVE_COLS:
+                self.fc1.weight[:, UNIT_EMB_DIM + col].zero_()
 
     def forward(self, enemy_emb: torch.Tensor, feats: torch.Tensor) -> torch.Tensor:
         x = torch.cat([enemy_emb, feats], dim=-1)
@@ -411,7 +444,7 @@ def predict_dataset(
     act_all = np.empty((n, NUM_ACTIONS), dtype=np.float32)
     mv_all = np.empty((n, 3), dtype=np.float32)
     tgt_all = np.empty((n, K_ENEMIES), dtype=np.float32)
-    ab_all = np.empty((n, NUM_ABILITIES), dtype=np.float32)
+    ab_all = np.empty((n, net.ability_head.out_features), dtype=np.float32)
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
         sl = slice(start, end)
@@ -714,8 +747,9 @@ def evaluate_predictions(
         a_kinds = ak[ab_sel]
         unmasked_acc = float(((al.argmax(axis=1) == ay) * aw).sum() / aw.sum())
         # Build actor_kind_idx -> valid ability mask
-        legal_mask = np.full((UNIT_VOCAB_SIZE, NUM_ABILITIES), -1e9, dtype=np.float32)
-        for ab in ABILITIES:
+        n_ab_cols = al.shape[1]
+        legal_mask = np.full((UNIT_VOCAB_SIZE, n_ab_cols), -1e9, dtype=np.float32)
+        for ab in ABILITIES[:n_ab_cols]:
             for uid in ab.actor_unit_ids:
                 u_i = UNIT_IDS.index(uid)
                 legal_mask[u_i, ab.index] = 0.0
@@ -812,10 +846,13 @@ def export_bundle(
     net: ProCombatV2Net,
     calibration: dict[str, dict[str, float]],
     worker_net: WorkerDefenseNet | None = None,
+    worker_v2_net: WorkerPolicyV2Net | None = None,
 ) -> dict[str, Any]:
     net.eval()
     net.zero_stage1_live_columns()
     bundle = schema_metadata()
+    n_ab = net.ability_head.out_features
+    bundle["abilities"] = bundle["abilities"][:n_ab]
     bundle["calibration"] = calibration
     bundle["weights"] = {
         "unit_emb": _round_list(net.unit_emb.weight.detach().cpu().numpy()),
@@ -841,6 +878,13 @@ def export_bundle(
             "fc1": _export_linear(worker_net.fc1),
             "fc2": _export_linear(worker_net.fc2),
             "out": _export_linear(worker_net.out),
+        }
+    if worker_v2_net is not None:
+        worker_v2_net.eval()
+        bundle["worker_policy_v2"] = {
+            "fc1": _export_linear(worker_v2_net.fc1),
+            "fc2": _export_linear(worker_v2_net.fc2),
+            "out": _export_linear(worker_v2_net.out),
         }
     validate_bundle(bundle)
     return bundle
@@ -922,6 +966,415 @@ def train_worker_policy(
         "val_log_loss": round(best_loss, 4),
         "per_class": per_cls,
     }
+
+
+def probe_worker_v2_behaviors(
+    wnet: WorkerPolicyV2Net,
+    unit_emb_weight: torch.Tensor,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Behavioral sanity probes on canonical worker-rush and repair scenarios."""
+    wnet.eval()
+    emb_table = unit_emb_weight.detach().to(device)
+    probes: dict[str, tuple[int, np.ndarray]] = {}
+
+    def _mk(
+        race_i: int,
+        e_uid: int,
+        nd: float,
+        ew: int,
+        ea: int,
+        aw: int,
+        aa: int,
+        hd: float,
+        ehd: float,
+        md: float,
+        prev_c: int,
+        live_vals: tuple[float, ...] | None = None,
+    ) -> tuple[int, np.ndarray]:
+        v = np.zeros(WORKER_V2_FEAT_DIM, dtype=np.float32)
+        v[race_i] = 1.0
+        v[3] = min(nd / 16.0, 1.0)
+        v[4] = math.log1p(ew) / 4.0
+        v[5] = math.log1p(ea) / 4.0
+        v[6] = math.log1p(aw) / 4.0
+        v[7] = math.log1p(aa) / 4.0
+        v[8] = 1.0 if e_uid in (45, 84, 104) else 0.0
+        v[11] = 0.05 if e_uid in (45, 84, 104) else 0.10
+        v[12] = min(hd / 24.0, 1.0)
+        v[13] = -1.0 if hd < 8.0 else 0.0
+        v[15] = min(ehd / 24.0, 1.0)
+        v[16] = 1.0 if ehd < 8.0 else 0.0
+        v[18] = min(md / 12.0, 1.0)
+        v[19] = ((aw + 1) - ew) / ((aw + 1) + ew + 1e-5)
+        if prev_c == 0:
+            v[20] = 1.0
+        elif prev_c in (1, 2):
+            v[21] = 1.0
+        elif prev_c in (3, 4, 6):
+            v[22] = 1.0
+        if live_vals is not None:
+            v[23:30] = np.asarray(live_vals, dtype=np.float32)
+        return unit_idx(e_uid), v
+
+    # 1. Defending 12-Drone rush at home (14 Probes vs 12 Drones)
+    probes["defend_12drone_home"] = _mk(1, 104, 2.5, 12, 0, 13, 0, 3.0, 24.0, 2.0, -1)
+    # 2. Attacking 12-Drone rush at enemy mineral line (12 Drones vs 14 Probes)
+    probes["attack_12drone_enemy_base"] = _mk(2, 84, 2.5, 14, 0, 11, 0, 24.0, 3.0, 2.5, 4)
+    # 2b. Cold-arrival cross-race worker rushes at direct-sight distance (d=7.2, prev=-1)
+    probes["attack_drone_vs_drone"] = _mk(
+        2, 104, 7.2, 14, 0, 11, 0, 24.0, 5.5, 8.0, -1, (1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+    )
+    probes["attack_drone_vs_probe"] = _mk(
+        2, 84, 7.2, 14, 0, 11, 0, 24.0, 5.5, 8.0, -1, (1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+    )
+    probes["attack_drone_vs_scv"] = _mk(
+        2, 45, 7.2, 14, 0, 11, 0, 24.0, 5.5, 8.0, -1, (1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+    )
+    probes["attack_probe_vs_drone"] = _mk(
+        1, 104, 7.2, 14, 0, 14, 0, 24.0, 5.5, 8.0, -1, (1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0)
+    )
+    # 3. Single Reaper harass at home mineral line (14 Probes vs 1 Reaper)
+    probes["defend_1reaper_harass"] = _mk(1, 49, 4.5, 0, 1, 13, 0, 3.0, 24.0, 1.5, 0)
+    # 4. Terran SCV near damaged structure under enemy attack
+    probes["scv_repair_under_fire"] = _mk(
+        0, 73, 4.0, 0, 4, 8, 0, 3.0, 24.0, 3.0, 6, (1.0, 0.9, 0.0, 1.0, 0.17, 0.8, 0.5)
+    )
+
+    out_report: dict[str, Any] = {}
+    with torch.no_grad():
+        for name, (e_idx, vec) in probes.items():
+            e_t = torch.tensor([e_idx], dtype=torch.long, device=device)
+            x_t = torch.from_numpy(vec).unsqueeze(0).to(device)
+            probs = wnet(emb_table[e_t], x_t).softmax(dim=-1)[0].cpu().numpy()
+            top = int(np.argmax(probs))
+            out_report[name] = {
+                "top_action": WORKER_V2_ACTIONS[top],
+                "probs": {
+                    WORKER_V2_ACTIONS[i]: round(float(probs[i]), 4)
+                    for i in range(NUM_WORKER_V2_ACTIONS)
+                },
+            }
+    return out_report
+
+
+_WORKER_KIND_INDICES = (unit_idx(45), unit_idx(84), unit_idx(104))
+
+
+def augment_worker_v2_race_swap(
+    bx: torch.Tensor,
+    be: torch.Tensor,
+    by: torch.Tensor,
+    is_mass_wvw: torch.Tensor,
+    *,
+    prob: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetrize (actor_race, enemy_worker_kind) across {SCV, Probe, Drone} on non-Repair mass-WvW rows.
+
+    Prevents spurious race shortcuts when one race dominates worker-rush corpora (e.g. Protoss
+    15-Probe rushes vs scarce Zerg 12-Drone rushes) while keeping Terran SCV Repair intact.
+    """
+    if prob <= 0.0 or len(by) == 0:
+        return bx, be
+    device = bx.device
+    # Include both flagged mass-WvW (ew>=3 & aw>=3) and away multi-worker rushes (aw>=3, ew>=1, hd>=15.6).
+    away_rush = (bx[:, 6] >= 0.34) & (bx[:, 4] >= 0.17) & (bx[:, 12] >= 0.65)
+    repair_cls = WORKER_V2_ACTION_TO_IDX["RepairOrSupport"]
+    eligible = (is_mass_wvw | away_rush) & (by != repair_cls) & (bx[:, 29] < 0.05)
+    if prob < 1.0:
+        eligible = eligible & (torch.rand(len(by), device=device) < prob)
+    if not eligible.any():
+        return bx, be
+    bx = bx.clone()
+    be = be.clone()
+    idx = torch.nonzero(eligible, as_tuple=False).squeeze(-1)
+    n_elig = int(idx.numel())
+    new_race = torch.randint(0, 3, (n_elig,), device=device)
+    bx[idx, 0:3] = 0.0
+    bx[idx, new_race] = 1.0
+    # Keep live shield slot [25] physically consistent when swapping between Probe and SCV/Drone.
+    live_m = bx[idx, 23] > 0.5
+    if live_m.any():
+        live_idx = idx[live_m]
+        live_race = new_race[live_m]
+        non_probe = live_race != 1
+        if non_probe.any():
+            bx[live_idx[non_probe], 25] = 0.0
+        to_probe = (live_race == 1) & (bx[live_idx, 25] <= 1e-4)
+        if to_probe.any():
+            bx[live_idx[to_probe], 25] = bx[live_idx[to_probe], 24]
+    # Symmetrize enemy_kind_idx across {SCV, Probe, Drone} whenever nearest enemy is a worker (slot 8).
+    e_worker = bx[idx, 8] > 0.5
+    if e_worker.any():
+        wk_table = torch.tensor(_WORKER_KIND_INDICES, dtype=torch.int64, device=device)
+        e_idx = idx[e_worker]
+        be[e_idx] = wk_table[torch.randint(0, 3, (int(e_idx.numel()),), device=device)]
+    return bx, be
+
+
+def train_worker_policy_v2(
+    data_dir: Path,
+    unit_emb_weight: torch.Tensor,
+    device: torch.device,
+    *,
+    epochs: int = 26,
+    wvw_boost: float = 1.5,
+    repair_boost: float = 3.0,
+    stack_boost: float = 5.0,
+    focus_boost: float = 1.0,
+    attack_boost: float = 1.5,
+    race_swap_prob: float = 1.0,
+    seed: int = 2026,
+) -> tuple[WorkerPolicyV2Net | None, dict[str, Any]]:
+    """Train clean Stage-1 30d/7-class worker_policy_v2 with zeroed live columns [23..29]."""
+    tr_path = data_dir / "train_worker_v2.npz"
+    va_path = data_dir / "validation_worker_v2.npz"
+    if not tr_path.is_file() or not va_path.is_file():
+        return None, {"status": "missing"}
+    tr = np.load(tr_path, allow_pickle=False)
+    va = np.load(va_path, allow_pickle=False)
+    if len(tr["worker_v2_label"]) == 0 or len(va["worker_v2_label"]) == 0:
+        return None, {"status": "empty"}
+
+    emb_table = unit_emb_weight.detach().to(device)
+    tr_e = torch.from_numpy(tr["enemy_kind_idx"].astype(np.int64)).to(device)
+    tr_x = torch.from_numpy(tr["worker_v2_feats"].astype(np.float32)).to(device)
+    tr_y = torch.from_numpy(tr["worker_v2_label"].astype(np.int64)).to(device)
+    tr_w_raw = tr["weight"].astype(np.float32).copy()
+    tr_wvw = tr["is_mass_wvw"].astype(np.bool_)
+
+    # Mildly balance rare micro classes (MineralStackDrill, RepairOrSupport, AttackMoveCluster)
+    # while keeping pro mineral-line defense and mass worker-rush well calibrated.
+    tr_w_adj = tr_w_raw.copy()
+    tr_w_adj[tr_wvw] *= float(wvw_boost)
+    tr_w_adj[tr["worker_v2_label"] == 2] *= float(stack_boost)
+    tr_w_adj[tr["worker_v2_label"] == 3] *= float(focus_boost)
+    tr_w_adj[tr["worker_v2_label"] == 4] *= float(attack_boost)
+    tr_w_adj[tr["worker_v2_label"] == 6] *= float(repair_boost)
+    tr_w = torch.from_numpy(tr_w_adj).to(device)
+    tr_wvw_t = torch.from_numpy(tr_wvw).to(device)
+
+    va_e = torch.from_numpy(va["enemy_kind_idx"].astype(np.int64)).to(device)
+    va_x = torch.from_numpy(va["worker_v2_feats"].astype(np.float32)).to(device)
+    va_y = torch.from_numpy(va["worker_v2_label"].astype(np.int64)).to(device)
+    va_w = torch.from_numpy(va["weight"].astype(np.float32)).to(device)
+    va_wvw = torch.from_numpy(va["is_mass_wvw"].astype(np.bool_)).to(device)
+
+    # Optional held-out AI Arena WvW validation slice
+    va_extra_path = data_dir / "validation_worker_v2_wvw.npz"
+    va_ex = (
+        np.load(va_extra_path, allow_pickle=False)
+        if va_extra_path.is_file()
+        else None
+    )
+
+    torch.manual_seed(seed)
+    wnet = WorkerPolicyV2Net().to(device)
+    wnet.zero_stage1_live_columns()
+    opt = torch.optim.AdamW(wnet.parameters(), lr=2.5e-3, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
+    best_score = float("inf")
+    best_state = copy.deepcopy(wnet.state_dict())
+    n_tr = len(tr_y)
+
+    for _ in range(epochs):
+        wnet.train()
+        perm = torch.randperm(n_tr, device=device)
+        for batch in perm.split(1024):
+            bx = tr_x[batch].clone()
+            # Drop prev_v2_cls flags [20..23] on 60% of rows so the policy learns
+            # spatial threat response instead of autoregressive ContinueMine/Flee lock-in.
+            u_drop = torch.rand(len(batch), device=device)
+            bx[u_drop < 0.60, 20:23] = 0.0
+            # On 30% of defending mass-WvW active rows (near home hall), simulate cold
+            # arrival from ContinueMine (slot 20 = 1) so miners pull immediately on rush!
+            cold_pull = (
+                (u_drop >= 0.60)
+                & (u_drop < 0.90)
+                & tr_wvw_t[batch]
+                & (bx[:, 12] < 0.45)
+                & (tr_y[batch] != 0)
+            )
+            if cold_pull.any():
+                bx[cold_pull, 20] = 1.0
+                bx[cold_pull, 21:23] = 0.0
+            bx, be_b = augment_worker_v2_race_swap(
+                bx, tr_e[batch], tr_y[batch], tr_wvw_t[batch], prob=race_swap_prob
+            )
+            logits = wnet(emb_table[be_b], bx)
+            loss = (
+                F.cross_entropy(logits, tr_y[batch], reduction="none") * tr_w[batch]
+            ).sum() / tr_w[batch].sum().clamp_min(1e-6)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            wnet.zero_stage1_live_columns()
+        sched.step()
+        wnet.eval()
+        with torch.no_grad():
+            v_logits = wnet(emb_table[va_e], va_x)
+            v_loss = float(
+                (F.cross_entropy(v_logits, va_y, reduction="none") * va_w).sum()
+                / va_w.sum().clamp_min(1e-6)
+            )
+            va_x_noh = va_x.clone()
+            va_x_noh[:, 20:23] = 0.0
+            v_noh_loss = float(
+                (
+                    F.cross_entropy(wnet(emb_table[va_e], va_x_noh), va_y, reduction="none")
+                    * va_w
+                ).sum()
+                / va_w.sum().clamp_min(1e-6)
+            )
+            wvw_loss = v_loss
+            if va_wvw.any():
+                wvw_loss = float(
+                    (
+                        F.cross_entropy(v_logits[va_wvw], va_y[va_wvw], reduction="none")
+                        * va_w[va_wvw]
+                    ).sum()
+                    / va_w[va_wvw].sum().clamp_min(1e-6)
+                )
+            comb = 0.45 * v_loss + 0.30 * v_noh_loss + 0.25 * wvw_loss
+            if comb < best_score:
+                best_score = comb
+                best_state = copy.deepcopy(wnet.state_dict())
+
+    wnet.load_state_dict(best_state)
+    wnet.zero_stage1_live_columns()
+    wnet.eval()
+
+    def _eval_slice(
+        e_t: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, w_t: torch.Tensor
+    ) -> dict[str, Any]:
+        if len(y_t) == 0:
+            return {"rows": 0}
+        with torch.no_grad():
+            lg = wnet(emb_table[e_t], x_t)
+            pred = lg.argmax(dim=1)
+            ll = float(
+                (F.cross_entropy(lg, y_t, reduction="none") * w_t).sum()
+                / w_t.sum().clamp_min(1e-6)
+            )
+            acc = float(((pred == y_t).float() * w_t).sum() / w_t.sum().clamp_min(1e-6))
+            per_cls = {}
+            for c, name in enumerate(WORKER_V2_ACTIONS):
+                tw = float(w_t[y_t == c].sum())
+                tp = float(w_t[(y_t == c) & (pred == c)].sum())
+                per_cls[name] = {
+                    "weight": round(tw, 1),
+                    "recall": round(tp / tw, 4) if tw > 0 else 0.0,
+                }
+        return {
+            "rows": len(y_t),
+            "accuracy": round(acc, 4),
+            "log_loss": round(ll, 4),
+            "per_class": per_cls,
+        }
+
+    report: dict[str, Any] = {
+        "train_rows": n_tr,
+        "train_mass_wvw_rows": int(tr_wvw.sum()),
+        "pro_val": _eval_slice(va_e, va_x, va_y, va_w),
+        "pro_val_mass_wvw": _eval_slice(
+            va_e[va_wvw], va_x[va_wvw], va_y[va_wvw], va_w[va_wvw]
+        ),
+        "behavioral_probes": probe_worker_v2_behaviors(wnet, emb_table, device),
+    }
+    if va_ex is not None and len(va_ex["worker_v2_label"]) > 0:
+        report["extra_wvw_val"] = _eval_slice(
+            torch.from_numpy(va_ex["enemy_kind_idx"].astype(np.int64)).to(device),
+            torch.from_numpy(va_ex["worker_v2_feats"].astype(np.float32)).to(device),
+            torch.from_numpy(va_ex["worker_v2_label"].astype(np.int64)).to(device),
+            torch.from_numpy(va_ex["weight"].astype(np.float32)).to(device),
+        )
+    return wnet, report
+
+
+def attach_worker_v2_to_bundle(
+    base_model_path: Path,
+    worker_v2_data_dir: Path,
+    out_dir: Path,
+    *,
+    epochs: int = 26,
+    device_str: str = "auto",
+) -> dict[str, Any]:
+    """Train clean Stage-1 worker_policy_v2 using frozen unit_emb from base_model and export."""
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device_str == "auto"
+        else torch.device(device_str)
+    )
+    bundle = load_bundle(base_model_path)
+    unit_emb = torch.tensor(bundle["weights"]["unit_emb"], dtype=torch.float32)
+    wnet, report = train_worker_policy_v2(
+        worker_v2_data_dir, unit_emb, device, epochs=epochs
+    )
+    if wnet is None:
+        raise RuntimeError(f"worker_policy_v2 training failed: {report}")
+    bundle["worker_v2_actions"] = list(WORKER_V2_ACTIONS)
+    bundle["worker_v2_feat_dim"] = WORKER_V2_FEAT_DIM
+    bundle["worker_v2_live_cols"] = list(WORKER_V2_LIVE_COLS)
+    bundle["worker_policy_v2"] = {
+        "fc1": _export_linear(wnet.fc1),
+        "fc2": _export_linear(wnet.fc2),
+        "out": _export_linear(wnet.out),
+    }
+    validate_bundle(bundle)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "pro_combat_v2.json"
+    raw = (json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    out_path.write_bytes(raw)
+
+    # Verify PyTorch(reloaded) vs NumPy reference_worker_v2_forward parity (< 1e-4)
+    reloaded = load_bundle(out_path)
+    wnet_cpu = WorkerPolicyV2Net()
+    with torch.no_grad():
+        for name, mod in (("fc1", wnet_cpu.fc1), ("fc2", wnet_cpu.fc2), ("out", wnet_cpu.out)):
+            mod.weight.copy_(torch.tensor(reloaded["worker_policy_v2"][name]["w"], dtype=torch.float32))
+            mod.bias.copy_(torch.tensor(reloaded["worker_policy_v2"][name]["b"], dtype=torch.float32))
+    wnet_cpu.eval()
+    va = np.load(worker_v2_data_dir / "validation_worker_v2.npz", allow_pickle=False)
+    wv2_cases = []
+    max_diff = 0.0
+    emb_cpu = torch.tensor(reloaded["weights"]["unit_emb"], dtype=torch.float32)
+    for r_i, r_nm in enumerate(RACES):
+        m = np.flatnonzero(va["race_idx"] == r_i)
+        if len(m) == 0:
+            continue
+        idx = int(m[0])
+        e_i = int(va["enemy_kind_idx"][idx])
+        wf = va["worker_v2_feats"][idx].copy()
+        if r_i == 1:
+            wf[23:30] = [1.0, 0.40, 0.25, 1.0, 0.50, 0.35, 0.0]
+        ref = reference_worker_v2_forward(reloaded, e_i, wf)
+        with torch.no_grad():
+            pt = wnet_cpu(
+                emb_cpu[e_i : e_i + 1], torch.from_numpy(wf).unsqueeze(0)
+            )[0].numpy()
+        max_diff = max(max_diff, float(np.max(np.abs(np.asarray(ref) - pt))))
+        wv2_cases.append(
+            {
+                "name": f"worker_v2_{r_nm}",
+                "enemy_kind_idx": e_i,
+                "worker_v2_feats": [round(float(v), 6) for v in wf.tolist()],
+                "expected_logits": ref,
+            }
+        )
+    if max_diff > 1e-4:
+        raise RuntimeError(f"worker_policy_v2 parity exceeded 1e-4: {max_diff}")
+
+    report["model_path"] = str(out_path)
+    report["model_size_bytes"] = len(raw)
+    report["model_sha256"] = hashlib.sha256(raw).hexdigest()
+    report["worker_v2_parity_max_abs_diff"] = max_diff
+    (out_dir / "worker_v2_evaluation.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
+    )
+    (out_dir / "worker_v2_golden_vectors.json").write_text(
+        json.dumps({"worker_v2_cases": wv2_cases, "max_abs_diff": max_diff}, indent=2) + "\n"
+    )
+    return report
 
 
 def build_golden_vectors(
@@ -1306,7 +1759,21 @@ def main() -> None:
     parser.add_argument("--history-drop", type=float, default=0.50)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--worker-v2-only", action="store_true")
+    parser.add_argument("--base-model", type=Path, default=None)
     args = parser.parse_args()
+    if args.worker_v2_only:
+        if args.base_model is None:
+            raise SystemExit("--base-model is required with --worker-v2-only")
+        res = attach_worker_v2_to_bundle(
+            args.base_model,
+            args.data_dir,
+            args.out_dir,
+            epochs=args.epochs,
+            device_str=args.device,
+        )
+        print(json.dumps(res, indent=2))
+        return
     train(
         args.data_dir,
         args.out_dir,

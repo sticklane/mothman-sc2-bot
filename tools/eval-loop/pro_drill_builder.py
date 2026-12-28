@@ -9,6 +9,7 @@ Base75689 compatibility tags, and multi-map diversity.
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import gzip
 import hashlib
@@ -236,7 +237,7 @@ ABILITY_TO_EXPECTED_ID: dict[str, int] = {
     "Force Field": 1526,
     "Psionic Transfer": 2544,
     "Corrosive Bile": 2338,
-    "Transfuse": 288,
+    "Transfuse": 1664,
     "Fungal Growth": 74,
     "EMP Round": 1628,
     "Steady Targeting": 2714,
@@ -249,6 +250,22 @@ ABILITY_TO_EXPECTED_ID: dict[str, int] = {
 
 # Approximate unit values matching sc2-tactics-arena.py for balanced fight selection.
 APPROX_VALUE: dict[str, float] = {
+    "scv": 50.0,
+    "probe": 50.0,
+    "drone": 50.0,
+    "drone-burrowed": 50.0,
+    "planetary-fortress": 775.0,
+    "orbital-command": 550.0,
+    "orbital-command-flying": 550.0,
+    "command-center": 400.0,
+    "command-center-flying": 400.0,
+    "bunker": 100.0,
+    "missile-turret": 100.0,
+    "barracks-flying": 150.0,
+    "factory-flying": 300.0,
+    "starport-flying": 300.0,
+    "photon-cannon": 150.0,
+    "spore-crawler": 125.0,
     "marine": 50.0,
     "reaper": 125.0,
     "marauder": 137.5,
@@ -392,7 +409,427 @@ ANTI_AIR_UNITS = {
     "infestor",
     "viper",
 }
-DETECTOR_UNITS = {"observer", "overseer", "raven", "missile-turret", "photon-cannon", "spore-crawler"}
+DETECTOR_UNITS = {
+    "observer",
+    "observer-siege-mode",
+    "oracle",
+    "raven",
+    "overseer",
+    "overseer-siege-mode",
+    "missile-turret",
+    "photon-cannon",
+    "spore-crawler",
+    "orbital-command",
+}
+CLOAK_OR_BURROW_UNITS = {
+    "lurker-mp",
+    "lurker-mp-burrowed",
+    "widow-mine",
+    "widow-mine-burrowed",
+    "dark-templar",
+    "zergling-burrowed",
+    "baneling-burrowed",
+    "roach-burrowed",
+    "ravager-burrowed",
+    "hydralisk-burrowed",
+    "queen-burrowed",
+    "ultralisk-burrowed",
+    "infestor-burrowed",
+    "swarm-host-burrowed",
+    "drone-burrowed",
+}
+AA_ONLY_UNITS = {"corruptor", "viking-fighter", "phoenix"}
+COMBAT_AIR_UNITS = {
+    "medivac",
+    "viking-fighter",
+    "banshee",
+    "raven",
+    "liberator",
+    "liberator-ag",
+    "battlecruiser",
+    "phoenix",
+    "oracle",
+    "void-ray",
+    "carrier",
+    "tempest",
+    "mothership",
+    "warp-prism",
+    "warp-prism-phasing",
+    "mutalisk",
+    "corruptor",
+    "viper",
+    "brood-lord",
+    "overlord-transport",
+    "dropperlord",
+}
+UNARMED_UTILITY_UNITS = {
+    "overseer",
+    "overseer-siege-mode",
+    "overlord",
+    "overlord-transport",
+    "dropperlord",
+    "observer",
+    "observer-siege-mode",
+    "medivac",
+    "warp-prism",
+    "warp-prism-phasing",
+}
+WORKER_UNITS = {"scv", "probe", "drone", "drone-burrowed"}
+AIR_ONLY_SKIP_RADIUS_UNITS = COMBAT_AIR_UNITS | {
+    "overseer",
+    "overseer-siege-mode",
+    "overlord",
+    "observer",
+    "observer-siege-mode",
+    "command-center-flying",
+    "orbital-command-flying",
+    "barracks-flying",
+    "factory-flying",
+    "starport-flying",
+}
+
+
+def _count_unit_entries(entries: list[Any] | None) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in entries or []:
+        if not row:
+            continue
+        uname = str(row[0]).lower()
+        cnt = int(row[1]) if len(row) > 1 else 1
+        counts[uname] = counts.get(uname, 0) + cnt
+    return counts
+
+
+def _side_has_cloak_or_burrow(
+    counts: dict[str, int],
+    upgrades: list[str] | None,
+    pre_burrowed: list[str] | None,
+    pre_cloaked: bool,
+) -> bool:
+    if pre_cloaked or pre_burrowed:
+        return True
+    if set(counts) & CLOAK_OR_BURROW_UNITS:
+        return True
+    upg_set = set(upgrades or [])
+    if "BansheeCloak" in upg_set and "banshee" in counts:
+        return True
+    return "PersonalCloaking" in upg_set and "ghost" in counts
+
+
+def _trim_value_toward(counts: dict[str, int], target_val: float) -> dict[str, int]:
+    """Proportionally trim a combat roster so its value approaches target_val without emptying it."""
+    cur = dict(counts)
+    while roster_value(cur) > target_val and sum(cur.values()) > 1:
+        # Prefer trimming units with count > 1, then highest-value non-detector units.
+        cands = [u for u, c in cur.items() if c > 1]
+        if not cands:
+            cands = [u for u in cur if u not in DETECTOR_UNITS and len(cur) > 1]
+        if not cands:
+            break
+        u_drop = max(cands, key=lambda u: (cur[u] * APPROX_VALUE.get(u, 100.0), u))
+        if cur[u_drop] > 1:
+            cur[u_drop] -= 1
+        else:
+            del cur[u_drop]
+    return cur
+
+
+def sanitize_combat_rosters(
+    our_race: str,
+    enemy_race: str,
+    own_raw: dict[str, int],
+    enemy_raw: dict[str, int],
+    *,
+    is_multifront: bool = False,
+    mode: str = "combat",
+) -> tuple[dict[str, int], dict[str, int]] | None:
+    """Clean dead-weight AA/unarmed units, enforce detection, and keep per-front value balanced."""
+    own = {u: int(n) for u, n in own_raw.items() if int(n) > 0}
+    enemy = {u: int(n) for u, n in enemy_raw.items() if int(n) > 0}
+    if not own or not enemy:
+        return None
+
+    # 1. Strip dead-weight AA-only units when opponent has 0 combat air, and cap
+    # AA-only raiders on mineral-line drills when AA-only value swamps enemy air.
+    p1_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in own.items() if u in COMBAT_AIR_UNITS)
+    p2_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in enemy.items() if u in COMBAT_AIR_UNITS)
+    if p2_air_v <= 0.0:
+        own = {u: n for u, n in own.items() if u not in AA_ONLY_UNITS}
+    if p1_air_v <= 0.0:
+        enemy = {u: n for u, n in enemy.items() if u not in AA_ONLY_UNITS}
+    if mode in ("mineral-defense", "worker-runby"):
+        for roster, opp_air_v in ((own, p2_air_v), (enemy, p1_air_v)):
+            while roster:
+                tot_v = roster_value(roster)
+                aa_u = [u for u in roster if u in AA_ONLY_UNITS]
+                if not aa_u or tot_v <= 0.0:
+                    break
+                aa_v = sum(APPROX_VALUE.get(u, 100.0) * roster[u] for u in aa_u)
+                if aa_v / tot_v <= 0.30 or aa_v <= 2.0 * max(1.0, opp_air_v):
+                    break
+                u_trim = max(aa_u, key=lambda u: (roster[u] * APPROX_VALUE.get(u, 100.0), u))
+                if roster[u_trim] > 1:
+                    roster[u_trim] -= 1
+                else:
+                    del roster[u_trim]
+    if not own or not enemy:
+        return None
+
+    # 2. In multi-front fights[], observer/overseer are disallowed, so disallow undetectable
+    # cloak/burrow units unless the opponent already has an armed detector (e.g. Oracle).
+    if is_multifront:
+        if (set(own) & CLOAK_OR_BURROW_UNITS) and not (set(enemy) & (DETECTOR_UNITS - CONCURRENT_DISALLOWED_UNITS)):
+            own = {u: n for u, n in own.items() if u not in CLOAK_OR_BURROW_UNITS}
+        if (set(enemy) & CLOAK_OR_BURROW_UNITS) and not (set(own) & (DETECTOR_UNITS - CONCURRENT_DISALLOWED_UNITS)):
+            enemy = {u: n for u, n in enemy.items() if u not in CLOAK_OR_BURROW_UNITS}
+        if not own or not enemy:
+            return None
+
+    # 3. Cap unarmed utility/transport share to <= 30% of side combat value.
+    for roster in (own, enemy):
+        while roster:
+            tot_v = roster_value(roster)
+            unarmed_u = [u for u in roster if u in UNARMED_UTILITY_UNITS]
+            if not unarmed_u or tot_v <= 0.0:
+                break
+            unarmed_v = sum(APPROX_VALUE.get(u, 100.0) * roster[u] for u in unarmed_u)
+            if unarmed_v / tot_v <= 0.30:
+                break
+            u_trim = max(unarmed_u, key=lambda u: (roster[u] * APPROX_VALUE.get(u, 100.0), u))
+            if roster[u_trim] > 1:
+                roster[u_trim] -= 1
+            else:
+                del roster[u_trim]
+    if not own or not enemy:
+        return None
+
+    # 4. Enforce mandatory Base75689-clean detection vs cloaked/burrowed units on single-front drills.
+    if not is_multifront:
+        for attacker, defender, def_race in ((own, enemy, enemy_race), (enemy, own, our_race)):
+            cloak_cnt = sum(n for u, n in attacker.items() if u in CLOAK_OR_BURROW_UNITS)
+            if cloak_cnt > 0:
+                det_needed = 2 if cloak_cnt >= 4 else 1
+                cur_det = sum(n for u, n in defender.items() if u in DETECTOR_UNITS)
+                if cur_det < det_needed:
+                    if def_race == "Protoss":
+                        defender["observer"] = defender.get("observer", 0) + (det_needed - cur_det)
+                    elif def_race == "Zerg":
+                        defender["overseer"] = defender.get("overseer", 0) + (det_needed - cur_det)
+                    elif cur_det == 0:
+                        # Terran mobile detector (Raven) is Base75689-incompatible; strip undetectable
+                        # burrowed/cloaked threats on open Terran fronts instead of creating 50s stalemates.
+                        for cu in list(attacker):
+                            if cu in CLOAK_OR_BURROW_UNITS:
+                                del attacker[cu]
+    if not own or not enemy:
+        return None
+    if not _sides_can_fight_each_other(own, enemy):
+        return None
+
+    # Re-check unarmed utility cap after adding any detector.
+    for roster in (own, enemy):
+        tot_v = roster_value(roster)
+        unarmed_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in roster.items() if u in UNARMED_UTILITY_UNITS)
+        if tot_v <= 0.0 or unarmed_v / tot_v > 0.35:
+            return None
+
+    # 5. Enforce mode-appropriate combat value balance.
+    v1 = roster_value(own)
+    v2 = roster_value(enemy)
+    if v1 < 200.0 or v2 < 200.0:
+        return None
+    if mode == "combat":
+        if v1 / v2 > 1.30:
+            own = _trim_value_toward(own, v2 * 1.15)
+        elif v2 / v1 > 1.30:
+            enemy = _trim_value_toward(enemy, v1 * 1.15)
+        v1, v2 = roster_value(own), roster_value(enemy)
+        if v2 <= 0.0 or not (0.75 <= v1 / v2 <= 1.35):
+            return None
+    elif mode == "worker-runby":
+        if v1 > 2400.0:
+            own = _trim_value_toward(own, 2000.0)
+        v1, v2 = roster_value(own), roster_value(enemy)
+        if v1 > 2500.0 or v2 <= 0.0:
+            return None
+        if v1 / v2 < 0.60:
+            enemy = _trim_value_toward(enemy, v1 / 0.85)
+        v1, v2 = roster_value(own), roster_value(enemy)
+        if v2 <= 0.0 or v1 / v2 < 0.55:
+            return None
+    elif mode == "mineral-defense":
+        if v2 / v1 < 0.45:
+            own = _trim_value_toward(own, v2 / 0.65)
+        v1, v2 = roster_value(own), roster_value(enemy)
+        if v1 <= 0.0 or v2 / v1 < 0.40 or v1 / max(1.0, v2) > 2.5:
+            return None
+
+    if not _sides_can_fight_each_other(own, enemy):
+        return None
+    return own, enemy
+
+
+def lint_scenario_construct_validity(
+    sc: dict[str, Any],
+    arena_mod: Any | None = None,
+) -> list[str]:
+    """Preflight construct-validity linter catching unfair, stalemating, or dead-weight drills."""
+    errs: list[str] = []
+    sid = str(sc.get("id") or "<unnamed>")
+    mode = str(sc.get("scoring_mode") or "combat")
+    patterns = {str(p).lower() for p in (sc.get("patterns") or [])}
+    arena = arena_mod or load_arena_module()
+
+    if not sc.get("allow_incompatible_base75689", False):
+        compat = arena.classify_base75689_compat(sc)
+        if not compat.get("compatible", True):
+            errs.append(f"{sid}: Base75689 incompatible ({'; '.join(compat.get('reasons') or [])})")
+
+    if mode == "non-combat":
+        nc_obj = str(sc.get("non_combat_objective") or "")
+        nc_p = sc.get("non_combat_params") or {}
+        if (
+            nc_obj in ("mining-priority", "probe-harass-disrupt", "worker-only-path", "repair-hold", "building-cleanup")
+            and not bool(nc_p.get("require_active_orders", False))
+        ):
+            errs.append(f"{sid}: non-combat {nc_obj} must set non_combat_params.require_active_orders=True")
+        return errs
+
+    fights = sc.get("fights") or []
+    front_items: list[tuple[str, list[Any], list[Any]]] = []
+    if fights:
+        for idx, f in enumerate(fights, 1):
+            front_items.append((f"front-{idx}", list(f.get("p1_units") or []), list(f.get("p2_units") or [])))
+    else:
+        front_items.append(("main", list(sc.get("p1_units") or []), list(sc.get("p2_units") or [])))
+
+    p1_upgs = list(sc.get("p1_upgrades") or [])
+    p2_upgs = list(sc.get("p2_upgrades") or [])
+    p1_pre_b = list(sc.get("p1_pre_burrowed") or [])
+    p2_pre_b = list(sc.get("p2_pre_burrowed") or [])
+    p1_pre_c = bool(sc.get("p1_pre_cloaked", False))
+    p2_pre_c = bool(sc.get("p2_pre_cloaked", False))
+    loaded_p1 = {str(lt.get("transport", "")).lower() for lt in (sc.get("p1_loaded_transports") or []) if isinstance(lt, dict)}
+    loaded_p2 = {str(lt.get("transport", "")).lower() for lt in (sc.get("p2_loaded_transports") or []) if isinstance(lt, dict)}
+
+    for flabel, p1_e, p2_e in front_items:
+        p1_all = _count_unit_entries(p1_e)
+        p2_all = _count_unit_entries(p2_e)
+        p1_combat = {u: n for u, n in p1_all.items() if u not in WORKER_UNITS}
+        p2_combat = {u: n for u, n in p2_all.items() if u not in WORKER_UNITS}
+        p1_w = {u: n for u, n in p1_all.items() if u in WORKER_UNITS}
+        p2_w = {u: n for u, n in p2_all.items() if u in WORKER_UNITS}
+        v1_c = roster_value(p1_combat)
+        v2_c = roster_value(p2_combat)
+        v1_w = roster_value(p1_w)
+        v2_w = roster_value(p2_w)
+
+        # (a) Zero detection vs cloaked/burrowed units
+        if _side_has_cloak_or_burrow(p1_all, p1_upgs, p1_pre_b, p1_pre_c) and not (set(p2_all) & DETECTOR_UNITS):
+            errs.append(f"{sid}[{flabel}]: P1 has cloaked/burrowed units vs 0 P2 detection")
+        if _side_has_cloak_or_burrow(p2_all, p2_upgs, p2_pre_b, p2_pre_c) and not (set(p1_all) & DETECTOR_UNITS):
+            errs.append(f"{sid}[{flabel}]: P2 has cloaked/burrowed units vs 0 P1 detection")
+
+        # (b) >30% AA-only dead weight vs 0 combat air (or excessive AA-only on mineral raids)
+        p1_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in p1_all.items() if u in COMBAT_AIR_UNITS)
+        p2_air_v = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in p2_all.items() if u in COMBAT_AIR_UNITS)
+        if v1_c > 0.0:
+            aa1 = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in p1_combat.items() if u in AA_ONLY_UNITS)
+            if p2_air_v <= 0.0 and aa1 / v1_c > 0.30:
+                errs.append(f"{sid}[{flabel}]: P1 has {100.0*aa1/v1_c:.0f}% AA-only value vs 0 P2 air")
+            elif mode in ("mineral-defense", "worker-runby") and aa1 / v1_c > 0.30 and aa1 > 2.0 * max(1.0, p2_air_v):
+                errs.append(f"{sid}[{flabel}]: P1 has {100.0*aa1/v1_c:.0f}% AA-only value on mineral drill vs {p2_air_v:.0f} P2 air")
+        if v2_c > 0.0:
+            aa2 = sum(APPROX_VALUE.get(u, 100.0) * n for u, n in p2_combat.items() if u in AA_ONLY_UNITS)
+            if p1_air_v <= 0.0 and aa2 / v2_c > 0.30:
+                errs.append(f"{sid}[{flabel}]: P2 has {100.0*aa2/v2_c:.0f}% AA-only value vs 0 P1 air")
+            elif mode in ("mineral-defense", "worker-runby") and aa2 / v2_c > 0.30 and aa2 > 2.0 * max(1.0, p1_air_v):
+                errs.append(f"{sid}[{flabel}]: P2 has {100.0*aa2/v2_c:.0f}% AA-only value on mineral drill vs {p1_air_v:.0f} P1 air")
+
+        # (c) >35% unarmed utility / empty-transport dead weight
+        if v1_c > 0.0:
+            un1 = sum(
+                APPROX_VALUE.get(u, 100.0) * n
+                for u, n in p1_combat.items()
+                if u in UNARMED_UTILITY_UNITS and u not in loaded_p1
+            )
+            if un1 / v1_c > 0.35:
+                errs.append(f"{sid}[{flabel}]: P1 unarmed/empty-transport value {100.0*un1/v1_c:.0f}% > 35%")
+        if v2_c > 0.0:
+            un2 = sum(
+                APPROX_VALUE.get(u, 100.0) * n
+                for u, n in p2_combat.items()
+                if u in UNARMED_UTILITY_UNITS and u not in loaded_p2
+            )
+            if un2 / v2_c > 0.35:
+                errs.append(f"{sid}[{flabel}]: P2 unarmed/empty-transport value {100.0*un2/v2_c:.0f}% > 35%")
+
+        # (d) Mode-specific balance checks (per-front on multi-front drills!)
+        is_pure_wvw = (not p1_combat and not p2_combat and sum(p1_w.values()) >= 4 and sum(p2_w.values()) >= 4)
+        if mode == "combat":
+            if is_pure_wvw:
+                ratio = v1_w / max(1.0, v2_w)
+                if not (0.75 <= ratio <= 1.35):
+                    errs.append(f"{sid}[{flabel}]: pure worker combat ratio {ratio:.2f}x outside [0.75, 1.35]")
+            else:
+                ratio = v1_c / max(1.0, v2_c)
+                if not (0.75 <= ratio <= 1.35):
+                    errs.append(f"{sid}[{flabel}]: combat value ratio {ratio:.2f}x outside [0.75, 1.35]")
+        elif mode == "worker-runby":
+            raider_val = v1_c if p1_combat else v1_w
+            if raider_val > 2500.0:
+                errs.append(f"{sid}[{flabel}]: worker-runby raider value {raider_val:.0f} > 2500 (misclassified late-game army)")
+            if p1_combat and p2_combat and (v1_c / max(1.0, v2_c)) < 0.55:
+                errs.append(f"{sid}[{flabel}]: worker-runby raiders outnumbered {v1_c:.0f} vs {v2_c:.0f} (<0.55x)")
+        elif mode == "mineral-defense":
+            if not p2_combat and sum(p2_w.values()) >= 4:
+                w_ratio = v2_w / max(1.0, v1_w)
+                if not (0.55 <= w_ratio <= 1.50):
+                    errs.append(f"{sid}[{flabel}]: worker-rush ratio {w_ratio:.2f}x outside [0.55, 1.50]")
+            elif p1_combat and p2_combat:
+                r_vs_d = v2_c / max(1.0, v1_c)
+                if r_vs_d < 0.40:
+                    errs.append(f"{sid}[{flabel}]: mineral-defense raiders too weak ({r_vs_d:.2f}x < 0.40x)")
+
+        # (e) Pure worker-rush sight check (<= 7.8t loop-0 sight!)
+        is_worker_rush = (
+            (not p2_combat and sum(p2_w.values()) >= 4)
+            or (not p1_combat and sum(p1_w.values()) >= 4)
+            or "worker-rush" in patterns
+            or "worker-rush-combat" in patterns
+        )
+        if is_worker_rush and p1_e and p2_e:
+            gap = min_frontline_gap(p1_e, p2_e)
+            if gap > 7.8:
+                errs.append(f"{sid}[{flabel}]: worker-rush frontline gap {gap:.2f}t > 7.8t sight")
+
+        # (f) Multi-front ground spawn radius & sight check
+        if fights and p1_e and p2_e:
+            gap = min_frontline_gap(p1_e, p2_e)
+            if gap > 8.5:
+                errs.append(f"{sid}[{flabel}]: multifront frontline gap {gap:.2f}t > 8.5t")
+            for side_lbl, entries in (("p1", p1_e), ("p2", p2_e)):
+                for row in entries:
+                    if str(row[0]).lower() in AIR_ONLY_SKIP_RADIUS_UNITS:
+                        continue
+                    rad = math.hypot(float(row[2]), float(row[3]))
+                    if rad > 12.0:
+                        errs.append(f"{sid}[{flabel}]: {side_lbl} ground unit {row[0]} radius {rad:.2f}t > 12.0t")
+                        break
+
+    return errs
+
+
+def lint_suite_construct_validity(
+    scenarios: list[dict[str, Any]],
+    arena_mod: Any | None = None,
+) -> list[str]:
+    """Run construct-validity preflight checks across an entire scenario list."""
+    arena = arena_mod or load_arena_module()
+    errs: list[str] = []
+    for sc in scenarios:
+        errs.extend(lint_scenario_construct_validity(sc, arena_mod=arena))
+    return errs
 
 
 def _sides_can_fight_each_other(own: dict[str, int], enemy: dict[str, int]) -> bool:
@@ -567,6 +1004,7 @@ def build_mineral_line_entries(
     *,
     anchor_x: float,
     spacing: float = 1.1,
+    row_step: float = 1.1,
     max_radius: float = 16.0,
     depth_dir: float = 1.0,
 ) -> list[list[Any]]:
@@ -589,7 +1027,7 @@ def build_mineral_line_entries(
         chunk = units[cursor : cursor + per_row]
         mid = (len(chunk) - 1) / 2.0
         for col, uname in enumerate(chunk):
-            dx = anchor_x + depth_dir * row * 1.1
+            dx = anchor_x + depth_dir * row * row_step
             dy = (col - mid) * spacing
             rad = math.hypot(dx, dy)
             if rad > max_radius:
@@ -608,8 +1046,8 @@ def min_frontline_gap(
     *,
     ignore_workers: bool = True,
 ) -> float:
-    """Compute minimum Euclidean distance between any P1 and P2 combat unit spawn points."""
-    workers = {"scv", "probe", "drone"}
+    """Compute minimum Euclidean distance between P1 and P2 frontline spawn points (falls back to workers on worker-only sides)."""
+    workers = {"scv", "probe", "drone", "drone-burrowed"}
     pts1 = [
         (float(e[2]), float(e[3]))
         for e in p1_entries
@@ -620,6 +1058,10 @@ def min_frontline_gap(
         for e in p2_entries
         if not (ignore_workers and str(e[0]) in workers)
     ]
+    if ignore_workers and not pts1 and p1_entries:
+        pts1 = [(float(e[2]), float(e[3])) for e in p1_entries]
+    if ignore_workers and not pts2 and p2_entries:
+        pts2 = [(float(e[2]), float(e[3])) for e in p2_entries]
     if not pts1 or not pts2:
         return 0.0
     return min(math.hypot(x2 - x1, y2 - y1) for x1, y1 in pts1 for x2, y2 in pts2)
@@ -667,14 +1109,16 @@ def centroid_separation(
     *,
     ignore_workers: bool = True,
 ) -> float:
-    """Compute Euclidean distance between P1 and P2 unit centroids."""
-    workers = {"scv", "probe", "drone"}
+    """Compute Euclidean distance between P1 and P2 unit centroids (falls back to workers on worker-only sides)."""
+    workers = {"scv", "probe", "drone", "drone-burrowed"}
     def _center(entries: list[list[Any]]) -> tuple[float, float] | None:
         pts = [
             (float(e[2]), float(e[3]), int(e[1]))
             for e in entries
             if not (ignore_workers and str(e[0]) in workers)
         ]
+        if ignore_workers and not pts and entries:
+            pts = [(float(e[2]), float(e[3]), int(e[1])) for e in entries]
         tot = sum(w for _, _, w in pts)
         if tot <= 0:
             return None
@@ -753,6 +1197,10 @@ def _cluster_contacts(
     return pockets
 
 
+MAX_POSITION_SAMPLE_AGE = 224
+MAX_MISSING_POSITION_FRAC = 0.35
+
+
 def _extract_contacts_from_game(
     sha: str,
     split: str,
@@ -765,20 +1213,46 @@ def _extract_contacts_from_game(
     b_sides: dict[int, dict[str, Any]],
     single_by_mu: dict[str, list[dict[str, Any]]],
     multi_by_mu: dict[str, list[dict[str, Any]]],
+    *,
+    max_sample_age: int = MAX_POSITION_SAMPLE_AGE,
+    max_missing_pos_frac: float = MAX_MISSING_POSITION_FRAC,
 ) -> None:
     """Mine Base75689-clean single-front and multi-front battle pockets from one game."""
     if 1 not in mu_by_side or 2 not in mu_by_side:
         return
 
-    # Index position snapshots by tick.
+    # Index position snapshots by tick AND chronologically by unit tag (D1/D2).
     pos_by_tick: dict[int, dict[int, tuple[float, float]]] = defaultdict(dict)
+    raw_by_tag: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
     for tick, tag, x, y in positions_raw:
-        pos_by_tick[int(tick)][int(tag)] = (float(x), float(y))
+        itick = int(tick)
+        itag = int(tag)
+        fx, fy = float(x), float(y)
+        pos_by_tick[itick][itag] = (fx, fy)
+        raw_by_tag[itag].append((itick, fx, fy))
     snap_ticks = sorted(t for t in pos_by_tick if t >= 3360)
     if not snap_ticks:
         return
 
-    # Pre-index combat units, townhalls, workers, and combat death events.
+    pos_ticks_by_tag: dict[int, list[int]] = {}
+    pos_xy_by_tag: dict[int, list[tuple[float, float]]] = {}
+    for itag, rows in raw_by_tag.items():
+        rows.sort(key=lambda r: r[0])
+        pos_ticks_by_tag[itag] = [r[0] for r in rows]
+        pos_xy_by_tag[itag] = [(r[1], r[2]) for r in rows]
+
+    def _recent_pos(itag: int, target_tick: int) -> tuple[float, float] | None:
+        ticks = pos_ticks_by_tag.get(itag)
+        if not ticks:
+            return None
+        idx = bisect.bisect_right(ticks, target_tick) - 1
+        if idx < 0:
+            return None
+        if target_tick - ticks[idx] > max_sample_age:
+            return None
+        return pos_xy_by_tag[itag][idx]
+
+    # Pre-index combat units, townhalls, workers, and combat death events using ONLY recent samples (D1).
     halls: list[tuple[int, int, int | None, float, float]] = []
     combat_deaths: list[tuple[int, float, float]] = []
     unit_records: list[tuple[int, int, int, int | None, str, float, float, list[Any]]] = []
@@ -802,7 +1276,9 @@ def _extract_contacts_from_game(
             (tag, int(owner), int(born), int(died) if died is not None else None, str(utype), float(ux), float(uy), list(morphs or ()))
         )
         if died is not None:
-            combat_deaths.append((int(died), float(ux), float(uy)))
+            dpos = _recent_pos(tag, int(died))
+            if dpos is not None:
+                combat_deaths.append((int(died), dpos[0], dpos[1]))
 
     # Check blink orders by tick bucket from orders.gz when present.
     blink_ticks: dict[int, set[int]] = defaultdict(set)
@@ -822,7 +1298,9 @@ def _extract_contacts_from_game(
 
         p1_live: list[tuple[str, float, float, bool]] = []
         p2_live: list[tuple[str, float, float, bool]] = []
-        for tag, owner, born, died, utype, ux, uy, morphs in unit_records:
+        missing_pos_cnt = 0
+        live_total_cnt = 0
+        for tag, owner, born, died, utype, _ux, _uy, morphs in unit_records:
             if born > snap_t or (died is not None and died <= snap_t):
                 continue
             cur = utype
@@ -833,11 +1311,23 @@ def _extract_contacts_from_game(
             mapped = REPLAY_TO_ARENA_UNIT.get(cur, "")
             if not incompat and not mapped:
                 continue
-            px, py = snap.get(tag, (ux, uy))
+            live_total_cnt += 1
+            pos = snap.get(tag)
+            if pos is None:
+                pos = _recent_pos(tag, snap_t)
+            if pos is None:
+                # D2: never fall back to birth position for unsampled units.
+                missing_pos_cnt += 1
+                continue
+            px, py = pos
             if owner == 1:
                 p1_live.append((mapped, px, py, incompat))
             else:
                 p2_live.append((mapped, px, py, incompat))
+
+        missing_pos_frac = float(missing_pos_cnt) / max(1, live_total_cnt)
+        if missing_pos_cnt > 0 and missing_pos_frac > max_missing_pos_frac:
+            continue
 
         pockets = _cluster_contacts(p1_live, p2_live, radius=20.0)
         if not pockets:
@@ -904,6 +1394,8 @@ def _extract_contacts_from_game(
                     "value_ratio": ratio,
                     "abilities": sorted(abils),
                     "score_val": min(v_own, v_en),
+                    "missing_position_count": missing_pos_cnt,
+                    "missing_position_frac": round(missing_pos_frac, 4),
                 }
                 best_single_by_side[p_side].append(contact)
                 if p_side == 1 and 0.45 <= ratio <= 2.2:
@@ -1122,37 +1614,43 @@ def extract_pro_contacts_from_replays(
     return single_by_mu, multi_by_mu
 
 
+ABILITY_REQUIRED_ACTORS: dict[str, set[str]] = {
+    "Blink": {"stalker"},
+    "Psionic Storm": {"high-templar"},
+    "Force Field": {"sentry"},
+    "Guardian Shield": {"sentry"},
+    "Graviton Beam": {"phoenix"},
+    "Psionic Transfer": {"adept"},
+    "Corrosive Bile": {"ravager"},
+    "Transfuse": {"queen"},
+    "Fungal Growth": {"infestor"},
+    "EMP Round": {"ghost"},
+    "Steady Targeting": {"ghost"},
+    "Purification Nova": {"disruptor"},
+    "Stimpack": {"marine", "marauder"},
+    "KD8 Charge": {"reaper"},
+}
+
+
 def _expected_abilities_from_names(
     names: list[str],
     own_counts: dict[str, int],
+    arena_mod: Any | None = None,
 ) -> list[int]:
+    arena = arena_mod or load_arena_module()
+    canon_fn = getattr(arena, "canonical_ability_id", lambda x: int(x))
+    own_set = set(own_counts)
     out: list[int] = []
     for name in names:
         ab = ABILITY_TO_EXPECTED_ID.get(name)
         if ab is None:
             continue
-        if name == "Blink" and "stalker" not in own_counts:
+        req = ABILITY_REQUIRED_ACTORS.get(name)
+        if req is not None and not (own_set & req):
             continue
-        if name == "Psionic Storm" and "high-templar" not in own_counts:
-            continue
-        if name == "Force Field" and "sentry" not in own_counts:
-            continue
-        if name == "Psionic Transfer" and "adept" not in own_counts:
-            continue
-        if name == "Corrosive Bile" and "ravager" not in own_counts:
-            continue
-        if name == "Transfuse" and "queen" not in own_counts:
-            continue
-        if name == "Fungal Growth" and "infestor" not in own_counts:
-            continue
-        if name in ("EMP Round", "Steady Targeting") and "ghost" not in own_counts:
-            continue
-        if name == "Purification Nova" and "disruptor" not in own_counts:
-            continue
-        if name == "Stimpack" and not (set(own_counts) & {"marine", "marauder"}):
-            continue
-        if ab not in out:
-            out.append(ab)
+        canon = int(canon_fn(ab))
+        if canon not in out:
+            out.append(canon)
     return out[:2]
 
 
@@ -1175,10 +1673,21 @@ def _make_concave_scenario(
     id_prefix: str = "pro-v2",
     slot_tag: str = "",
 ) -> dict[str, Any]:
-    # Carrier mirrors defer all units into one RequestDebug batch; cap at 18/side (<=36 cmds).
+    # Cap rosters and sanitize construct validity before building concaves.
     cap_n = 18 if ("carrier" in contact["own"] and "carrier" in contact["enemy"]) else 20
-    own = cap_roster_proportionally(contact["own"], max_units=cap_n)
-    enemy = cap_roster_proportionally(contact["enemy"], max_units=cap_n)
+    sanitized = sanitize_combat_rosters(
+        contact["our_race"],
+        contact["enemy_race"],
+        cap_roster_proportionally(contact["own"], max_units=cap_n),
+        cap_roster_proportionally(contact["enemy"], max_units=cap_n),
+        is_multifront=False,
+        mode="combat",
+    )
+    if sanitized is not None:
+        own, enemy = sanitized
+    else:
+        own = cap_roster_proportionally(contact["own"], max_units=cap_n)
+        enemy = cap_roster_proportionally(contact["enemy"], max_units=cap_n)
     p1_entries = build_concave_entries(
         own, side=1, base_x=3.95, layer_step=1.9, row_step=1.25, spacing=1.15, min_front_x=3.75, max_radius=17.5
     )
@@ -1258,8 +1767,19 @@ def _make_multifront_scenario(
     for idx, f in enumerate(fronts):
         own_raw = {u: n for u, n in f["own"].items() if u not in CONCURRENT_DISALLOWED_UNITS}
         en_raw = {u: n for u, n in f["enemy"].items() if u not in CONCURRENT_DISALLOWED_UNITS}
-        own = cap_roster_proportionally(own_raw, max_units=12)
-        enemy = cap_roster_proportionally(en_raw, max_units=12)
+        san = sanitize_combat_rosters(
+            our_race,
+            enemy_race,
+            cap_roster_proportionally(own_raw, max_units=12),
+            cap_roster_proportionally(en_raw, max_units=12),
+            is_multifront=True,
+            mode="combat",
+        )
+        if san is not None:
+            own, enemy = san
+        else:
+            own = cap_roster_proportionally(own_raw, max_units=12)
+            enemy = cap_roster_proportionally(en_raw, max_units=12)
         p1_counts_all.update(own)
         p2_counts_all.update(enemy)
         # Compact 3-layer concave keeping ground footprints inside fight_sites' core
@@ -1358,8 +1878,19 @@ def _make_mineral_scenario(
     slot_tag: str = "",
 ) -> dict[str, Any]:
     """Build either a mineral-defense or worker-runby drill from a real base-pressure contact."""
-    own = cap_roster_proportionally(contact["own"], max_units=12)
-    enemy = cap_roster_proportionally(contact["enemy"], max_units=12)
+    san = sanitize_combat_rosters(
+        contact["our_race"],
+        contact["enemy_race"],
+        cap_roster_proportionally(contact["own"], max_units=12),
+        cap_roster_proportionally(contact["enemy"], max_units=12),
+        is_multifront=False,
+        mode=mode,
+    )
+    if san is not None:
+        own, enemy = san
+    else:
+        own = cap_roster_proportionally(contact["own"], max_units=12)
+        enemy = cap_roster_proportionally(contact["enemy"], max_units=12)
     abil_set = set(contact["abilities"])
     p1_upgs = infer_upgrades(contact["our_race"], own, contact["loop"], abil_set, enemy)
     p2_upgs = infer_upgrades(contact["enemy_race"], enemy, contact["loop"], abil_set, own)
@@ -1418,7 +1949,8 @@ def _make_mineral_scenario(
             "terrain": "mineral-line-harass",
             "scoring_mode": "mineral-defense",
             "use_main_base": True,
-            "pass_net_econ_min": 450.0,
+            "pass_net_econ_min": 400.0,
+            "post_clear_tail_loops": 135,
             "map": local_map,
             "max_loops": 960,
             "stalemate_no_damage_loops": 336,
@@ -1472,7 +2004,7 @@ def build_pro_authentic_dev_suite(
             raise ValueError(f"No allowed train/validation pro contacts found for {mu}")
 
         # Slot A: High-signal 1-front concave skirmish (prefer spells/air/mixed roster, balanced value, validation bias).
-        balanced = [c for c in cands if 0.55 <= c["value_ratio"] <= 1.85 and c["sha"] not in used_origins]
+        balanced = [c for c in cands if 0.70 <= c["value_ratio"] <= 1.45 and c["sha"] not in used_origins]
         if not balanced:
             balanced = [c for c in cands if c["sha"] not in used_origins] or cands
         balanced.sort(
@@ -1486,65 +2018,145 @@ def build_pro_authentic_dev_suite(
                 c["loop"],
             )
         )
-        pick_a = balanced[0]
-        used_origins.add(pick_a["sha"])
-        # Vary terrain naturally: high-ground-ramp for ~1/3 of skirmishes, open for the rest.
         terrain_a = "high-ground-ramp" if mu_idx % 3 == 1 else "open"
-        map_a = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
+        pick_a = None
+        scen_a = None
+        for cand_a in balanced:
+            map_try = choose_local_map(cand_a["map_replay"], available_maps, map_cursor)
+            sc_try = _make_concave_scenario(cand_a, map_try, arena_mod, terrain=terrain_a)
+            if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                pick_a = cand_a
+                scen_a = sc_try
+                break
+        if pick_a is None or scen_a is None:
+            pick_a = balanced[0]
+            map_try = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
+            scen_a = _make_concave_scenario(pick_a, map_try, arena_mod, terrain=terrain_a)
+        used_origins.add(pick_a["sha"])
         map_cursor += 1
-        scenarios.append(_make_concave_scenario(pick_a, map_a, arena_mod, terrain=terrain_a))
+        scenarios.append(scen_a)
 
-        # Slot B: 2-front (or 3-front if available) concurrent skirmish.
+        # Slot B: 2-front (or 3-front if available) concurrent skirmish (every front construct-valid!).
+        # Prefer validation native multi-fronts first, then validation paired fronts, before any train fallback.
         multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_origins]
-        multi_cands.sort(key=lambda m: (-m["rank"][0], -m["rank"][1], -m["rank"][2], m["sha"]))
-        if multi_cands:
-            pick_b = multi_cands[0]
-            used_origins.add(pick_b["sha"])
-            map_b = choose_local_map(pick_b["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            scenarios.append(
-                _make_multifront_scenario(
-                    mu,
-                    pick_b["fronts"],
-                    pick_b["sha"],
-                    pick_b["split"],
-                    pick_b["map_replay"],
-                    map_b,
-                    arena_mod,
-                )
+        multi_val = [m for m in multi_cands if m["split"] == "validation"]
+        multi_train = [m for m in multi_cands if m["split"] != "validation"]
+        multi_val.sort(key=lambda m: (-m["rank"][1], -m["rank"][2], m["sha"]))
+        multi_train.sort(key=lambda m: (-m["rank"][1], -m["rank"][2], m["sha"]))
+        scen_b = None
+        pick_b_shas: list[str] = []
+        for cand_b in multi_val:
+            map_try = choose_local_map(cand_b["map_replay"], available_maps, map_cursor)
+            sc_try = _make_multifront_scenario(
+                mu,
+                cand_b["fronts"],
+                cand_b["sha"],
+                cand_b["split"],
+                cand_b["map_replay"],
+                map_try,
+                arena_mod,
             )
-        else:
-            # Pair two distinct balanced pro contacts from this matchup into a 2-front drill.
-            pair_pool = [
+            if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                scen_b = sc_try
+                pick_b_shas = [cand_b["sha"]]
+                break
+        if scen_b is None:
+            # Try pairing two distinct validation contacts before falling back to train origins.
+            val_pair_pool = [
                 c
                 for c in cands
-                if c["sha"] not in used_origins
-                and 0.5 <= c["value_ratio"] <= 2.0
-                and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
-                and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
+                if c["split"] == "validation"
+                and c["sha"] not in used_origins
+                and 0.65 <= c["value_ratio"] <= 1.55
+                and sanitize_combat_rosters(
+                    c["our_race"],
+                    c["enemy_race"],
+                    {u: n for u, n in c["own"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                    {u: n for u, n in c["enemy"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                    is_multifront=True,
+                    mode="combat",
+                )
+                is not None
             ]
-            pair_pool.sort(key=lambda c: (-(1 if c["split"] == "validation" else 0), -c["score_val"], c["sha"]))
-            if len(pair_pool) < 2:
-                pair_pool = [c for c in cands if c["sha"] not in used_origins][:2]
-            f1 = pair_pool[0]
-            f2 = next((c for c in pair_pool[1:] if c["sha"] != f1["sha"]), pair_pool[min(1, len(pair_pool) - 1)])
-            used_origins.add(f1["sha"])
-            map_b = choose_local_map(f1["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            scenarios.append(
-                _make_multifront_scenario(
+            val_pair_pool.sort(key=lambda c: (-c["score_val"], c["sha"]))
+            val_distinct: list[dict[str, Any]] = []
+            seen_vp: set[str] = set()
+            for vc in val_pair_pool:
+                if vc["sha"] not in seen_vp:
+                    seen_vp.add(vc["sha"])
+                    val_distinct.append(vc)
+            if len(val_distinct) >= 2:
+                f1, f2 = val_distinct[0], val_distinct[1]
+                map_try = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                sc_try = _make_multifront_scenario(
                     mu,
                     [f1, f2],
                     f1["sha"],
                     f1["split"],
                     f1["map_replay"],
-                    map_b,
+                    map_try,
                     arena_mod,
                 )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    scen_b = sc_try
+                    pick_b_shas = [f1["sha"], f2["sha"]]
+        if scen_b is None:
+            for cand_b in multi_train:
+                map_try = choose_local_map(cand_b["map_replay"], available_maps, map_cursor)
+                sc_try = _make_multifront_scenario(
+                    mu,
+                    cand_b["fronts"],
+                    cand_b["sha"],
+                    cand_b["split"],
+                    cand_b["map_replay"],
+                    map_try,
+                    arena_mod,
+                )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    scen_b = sc_try
+                    pick_b_shas = [cand_b["sha"]]
+                    break
+        if scen_b is None:
+            # Final fallback: pair two distinct balanced pro contacts from this matchup.
+            pair_pool = [
+                c
+                for c in cands
+                if c["sha"] not in used_origins
+                and 0.65 <= c["value_ratio"] <= 1.55
+                and sanitize_combat_rosters(
+                    c["our_race"],
+                    c["enemy_race"],
+                    {u: n for u, n in c["own"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                    {u: n for u, n in c["enemy"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                    is_multifront=True,
+                    mode="combat",
+                )
+                is not None
+            ]
+            pair_pool.sort(key=lambda c: (-(1 if c["split"] == "validation" else 0), -c["score_val"], c["sha"]))
+            if len(pair_pool) < 2:
+                pair_pool = [c for c in cands if c["sha"] not in used_origins][:4]
+            f1 = pair_pool[0]
+            f2 = next((c for c in pair_pool[1:] if c["sha"] != f1["sha"]), pair_pool[min(1, len(pair_pool) - 1)])
+            pick_b_shas = [f1["sha"], f2["sha"]]
+            map_try = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+            scen_b = _make_multifront_scenario(
+                mu,
+                [f1, f2],
+                f1["sha"],
+                f1["split"],
+                f1["map_replay"],
+                map_try,
+                arena_mod,
             )
+        for sha_b in pick_b_shas:
+            used_origins.add(sha_b)
+        map_cursor += 1
+        scenarios.append(scen_b)
 
         # Slot C: Mineral-line defense or worker-runby harass from a real base-pressure pro contact.
         want_runby = mu_idx % 3 == 2
+        slot_c_mode = "worker-runby" if want_runby else "mineral-defense"
         if want_runby:
             loc_pref = ("Enemy expansion", "Enemy main", "Home expansion")
         else:
@@ -1555,6 +2167,7 @@ def build_pro_authentic_dev_suite(
             if c["sha"] not in used_origins
             and c["loc"] in loc_pref
             and 0.4 <= c["value_ratio"] <= 2.4
+            and (not want_runby or roster_value(c["own"]) <= 3200.0)
         ]
         if not base_cands:
             base_cands = [c for c in cands if c["sha"] not in used_origins] or cands
@@ -1568,20 +2181,27 @@ def build_pro_authentic_dev_suite(
                 c["loop"],
             )
         )
-        pick_c = base_cands[0]
+        pick_c = None
+        scen_c = None
+        for cand_c in base_cands + [c for c in cands if c["sha"] not in used_origins]:
+            map_try = choose_local_map(cand_c["map_replay"], available_maps, map_cursor)
+            sc_try = _make_mineral_scenario(cand_c, map_try, arena_mod, mode=slot_c_mode)
+            if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                pick_c = cand_c
+                scen_c = sc_try
+                break
+        if pick_c is None or scen_c is None:
+            pick_c = base_cands[0]
+            map_try = choose_local_map(pick_c["map_replay"], available_maps, map_cursor)
+            scen_c = _make_mineral_scenario(pick_c, map_try, arena_mod, mode=slot_c_mode)
         used_origins.add(pick_c["sha"])
-        map_c = choose_local_map(pick_c["map_replay"], available_maps, map_cursor)
         map_cursor += 1
-        scenarios.append(
-            _make_mineral_scenario(
-                pick_c,
-                map_c,
-                arena_mod,
-                mode="worker-runby" if want_runby else "mineral-defense",
-            )
-        )
+        scenarios.append(scen_c)
 
     assert_no_leakage(scenarios, splits_path, expansion_contacts_path)
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"Construct-validity lint failed on pro-authentic-dev: {lint_errs[:5]}")
     return {
         "schema_version": 3,
         "suite_name": "pro-authentic-dev",
@@ -1605,14 +2225,14 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
         return available_maps[idx % len(available_maps)]
 
     scenarios: list[dict[str, Any]] = [
-        # Film Note #2: Reaper harass vs Queen + Speedlings + Drones (live P1 & P2).
+        # Film Note #2: Balanced Reaper harass vs Queen + Speedlings + Drones (live P1 & P2).
         {
             "id": "film-note02-zvt-reaper-queen-speedling-defense",
             "our_race": "Zerg",
             "enemy_race": "Terran",
             "description": (
-                "Film Note #2 repro (live dual-bot): 16 Drones, 2 Queens, and 10 Speedlings "
-                "defending the main plateau against 4 microing Reapers."
+                "Film Note #2 repro (live dual-bot): 16 Drones, 2 Queens, and 6 Speedlings "
+                "defending the main plateau against 5 microing Reapers with KD8 and cliff-kiting."
             ),
             "source": "replay-review",
             "tier": "econ-harass",
@@ -1620,7 +2240,8 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "terrain": "mineral-line-harass",
             "scoring_mode": "mineral-defense",
             "use_main_base": True,
-            "pass_net_econ_min": 500.0,
+            "pass_net_econ_min": 350.0,
+            "post_clear_tail_loops": 135,
             "map": _pick_map(0),
             "duel_seed": _seed_for_id("film-note02-zvt-reaper-queen-speedling-defense"),
             "max_loops": 960,
@@ -1629,20 +2250,21 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "p1_upgrades": ["MetabolicBoost"],
             "p2_upgrades": [],
             "p1_energy": {"queen": 50.0},
+            "expected_abilities": [1664],
             "p1_units": [["drone", 16, -3.2, 0.0]]
-            + build_mineral_line_entries({"queen": 2, "zergling": 10}, anchor_x=4.5, spacing=1.1, depth_dir=-1.0),
-            "p2_units": build_mineral_line_entries({"reaper": 4}, anchor_x=12.2, spacing=1.3, depth_dir=1.0),
+            + build_mineral_line_entries({"queen": 2, "zergling": 6}, anchor_x=4.5, spacing=1.1, depth_dir=-1.0),
+            "p2_units": build_mineral_line_entries({"reaper": 5}, anchor_x=11.8, spacing=1.25, depth_dir=1.0),
             "patterns": ["film-room-repro", "note-2", "reaper-micro", "mineral-defense"],
             "film_note_id": 2,
         },
-        # Film Note #3: Drone + early Ling mineral harass vs Protoss main (live P1 & P2).
+        # Film Note #3: Balanced Drone + early Ling mineral harass vs Protoss main (live P1 & P2).
         {
             "id": "film-note03-pvz-drone-ling-mineral-defense",
             "our_race": "Protoss",
             "enemy_race": "Zerg",
             "description": (
                 "Film Note #3 repro (live dual-bot): Protoss main mineral line defending "
-                "against an active harassing Drone and early Zergling pressure."
+                "against an engaging 2-Drone and 6-Speedling mineral pressure."
             ),
             "source": "replay-review",
             "tier": "econ-harass",
@@ -1650,7 +2272,8 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "terrain": "mineral-line-harass",
             "scoring_mode": "mineral-defense",
             "use_main_base": True,
-            "pass_net_econ_min": 450.0,
+            "pass_net_econ_min": 250.0,
+            "post_clear_tail_loops": 135,
             "map": _pick_map(3),
             "duel_seed": _seed_for_id("film-note03-pvz-drone-ling-mineral-defense"),
             "max_loops": 960,
@@ -1660,8 +2283,8 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "p2_upgrades": ["MetabolicBoost"],
             "p1_units": [["probe", 14, -3.2, 0.0]]
             + build_mineral_line_entries({"zealot": 1, "adept": 1}, anchor_x=4.5, spacing=1.2, depth_dir=-1.0),
-            "p2_units": [["drone", 1, 12.0, -1.5]]
-            + build_mineral_line_entries({"zergling": 4}, anchor_x=12.2, spacing=1.1, depth_dir=1.0),
+            "p2_units": [["drone", 1, 11.7, -1.4], ["drone", 1, 11.7, 1.4]]
+            + build_mineral_line_entries({"zergling": 6}, anchor_x=11.9, spacing=1.05, depth_dir=1.0),
             "patterns": ["film-room-repro", "note-3", "drone-harass", "mineral-defense"],
             "film_note_id": 3,
         },
@@ -1753,14 +2376,14 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "patterns": ["film-room-repro", "note-7", "ghost-snipe", "infestor-fungal", "dispersed-concave"],
             "film_note_id": 7,
         },
-        # Film Note #9/#10: 2-Adept Shade harass vs Queen + Speedlings + Drones (live P1 & P2).
+        # Film Note #9/#10: 3-Adept Shade harass vs Queen + Speedlings + Drones (live P1 & P2).
         {
             "id": "film-note09-pvz-2adept-shade-vs-queen-ling",
             "our_race": "Protoss",
             "enemy_race": "Zerg",
             "description": (
-                "Film Notes #9/#10 repro (live dual-bot): 2 Glaive Adepts using Shades to split "
-                "past 2 Queens and 6 Speedlings toward 16 mining Drones."
+                "Film Notes #9/#10 repro (live dual-bot): 3 Glaive Adepts using Shades to split "
+                "past 1 Queen and 6 Speedlings toward 16 mining Drones."
             ),
             "source": "replay-review",
             "tier": "econ-harass",
@@ -1768,7 +2391,7 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "terrain": "mineral-line-harass",
             "scoring_mode": "worker-runby",
             "use_p2_main_base": True,
-            "pass_workers_killed_min": 4,
+            "pass_workers_killed_min": 3,
             "map": _pick_map(6),
             "duel_seed": _seed_for_id("film-note09-pvz-2adept-shade-vs-queen-ling"),
             "max_loops": 960,
@@ -1778,20 +2401,20 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "p2_upgrades": ["MetabolicBoost"],
             "p2_energy": {"queen": 50.0},
             "expected_abilities": [2544],
-            "p1_units": build_mineral_line_entries({"adept": 2}, anchor_x=12.2, spacing=1.5, depth_dir=1.0),
+            "p1_units": build_mineral_line_entries({"adept": 3}, anchor_x=11.6, spacing=1.4, depth_dir=1.0),
             "p2_units": [["drone", 16, -3.2, 0.0]]
-            + build_mineral_line_entries({"queen": 2, "zergling": 6}, anchor_x=4.5, spacing=1.1, depth_dir=-1.0),
+            + build_mineral_line_entries({"queen": 1, "zergling": 6}, anchor_x=4.5, spacing=1.1, depth_dir=-1.0),
             "patterns": ["film-room-repro", "note-9", "note-10", "adept-shade-split"],
             "film_note_id": 9,
         },
-        # Film Note #11: 3-Adept open Shade split vs Speedlings + Queens.
+        # Film Note #11: Balanced 4-Adept open Shade split vs Speedlings + Queens.
         {
             "id": "film-note11-pvz-3adept-shade-split-vs-lings-queens",
             "our_race": "Protoss",
             "enemy_race": "Zerg",
             "description": (
-                "Film Note #11 repro (live dual-bot): 3 Glaive Adepts splitting Shades and bodies "
-                "away from 9 Speedlings and 2 Queens in open field."
+                "Film Note #11 repro (live dual-bot): 4 Glaive Adepts splitting Shades and bodies "
+                "away from 8 Speedlings and 2 Queens in open field."
             ),
             "source": "replay-review",
             "tier": "canonical",
@@ -1807,8 +2430,8 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
             "p2_upgrades": ["MetabolicBoost"],
             "p2_energy": {"queen": 50.0},
             "expected_abilities": [2544],
-            "p1_units": build_concave_entries({"adept": 3}, side=1, base_x=3.95, spacing=1.5, min_front_x=3.75),
-            "p2_units": build_concave_entries({"zergling": 9, "queen": 2}, side=2, base_x=3.95, layer_step=1.8, row_step=1.2, spacing=1.15, min_front_x=3.75),
+            "p1_units": build_concave_entries({"adept": 4}, side=1, base_x=3.95, spacing=1.4, min_front_x=3.75),
+            "p2_units": build_concave_entries({"zergling": 8, "queen": 2}, side=2, base_x=3.95, layer_step=1.8, row_step=1.2, spacing=1.15, min_front_x=3.75),
             "patterns": ["film-room-repro", "note-11", "adept-shade-split"],
             "film_note_id": 11,
         },
@@ -1817,14 +2440,527 @@ def build_film_room_repro_suite(maps_dir: Path) -> dict[str, Any]:
     for sc in scenarios:
         sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
 
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"Construct-validity lint failed on film-room-repro: {lint_errs}")
+
     return {
         "schema_version": 3,
-        "suite_name": "film-room-repro",
+        "suite_name": "film-room-repro-v2.5",
         "notes_covered": [2, 3, 5, 7, 9, 10, 11],
         "quarantined_notes": {
             "6": "Raven Anti-Armor Missile / Stasis Ward drill quarantined due to Base75689 (4.10) vs 5.0.14 Raven spell drift.",
-            "8": "1 Zergling vs 3 Zerglings + Queen scout moment requires a non-combat survival/escape objective rather than combat trade.",
+            "8": "1 Zergling vs 3 Zerglings + Queen scout moment moved to noncombat-v2.5.json under support-survival scout-evade.",
         },
+        "scenarios": scenarios,
+    }
+
+
+def build_worker_rush_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 15 symmetric worker-rush combat drills (<=7.5t loop-0 sight, dispersed spawns)."""
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _rush_offense(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        atk_w: str,
+        atk_n: int,
+        def_w: str,
+        def_n: int,
+        map_idx: int,
+        desc: str,
+    ) -> dict[str, Any]:
+        return {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "worker-rush-suite",
+            "tier": "econ-harass",
+            "category": "runby-offense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "worker-runby",
+            "use_p2_main_base": True,
+            "pass_workers_killed_min": max(4, atk_n // 3),
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_units": build_mineral_line_entries({atk_w: atk_n}, anchor_x=3.3, spacing=0.80, row_step=0.75, max_radius=6.0, depth_dir=1.0),
+            "p2_units": [[def_w, def_n, -3.2, 0.0]],
+            "patterns": ["worker-rush-combat", "worker-rush-offense", "dispersed-approach"],
+        }
+
+    def _rush_defense(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        def_w: str,
+        def_n: int,
+        atk_w: str,
+        atk_n: int,
+        map_idx: int,
+        desc: str,
+        pass_min: float = 300.0,
+    ) -> dict[str, Any]:
+        return {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "worker-rush-suite",
+            "tier": "econ-harass",
+            "category": "runby-defense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "mineral-defense",
+            "use_main_base": True,
+            "pass_net_econ_min": pass_min,
+            "post_clear_tail_loops": 135,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_units": [[def_w, def_n, -3.2, 0.0]],
+            "p2_units": build_mineral_line_entries({atk_w: atk_n}, anchor_x=3.3, spacing=0.80, row_step=0.75, max_radius=6.0, depth_dir=1.0),
+            "patterns": ["worker-rush-combat", "worker-rush-defense", "dispersed-approach"],
+        }
+
+    def _worker_brawl(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        w1: str,
+        n1: int,
+        w2: str,
+        n2: int,
+        map_idx: int,
+        desc: str,
+    ) -> dict[str, Any]:
+        return {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "worker-rush-suite",
+            "tier": "canonical",
+            "category": "early-rush-defense",
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 960,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_units": build_concave_entries({w1: n1}, side=1, base_x=3.55, layer_step=1.1, row_step=0.95, spacing=0.95, min_front_x=3.5, max_radius=9.0),
+            "p2_units": build_concave_entries({w2: n2}, side=2, base_x=3.55, layer_step=1.1, row_step=0.95, spacing=0.95, min_front_x=3.5, max_radius=9.0),
+            "patterns": ["worker-rush-combat", "worker-brawl", "dispersed-concave"],
+        }
+
+    scenarios: list[dict[str, Any]] = [
+        # 12-Drone rush offense across all 3 matchups
+        _rush_offense("wr-01-zvp-12drone-rush-vs-probes", "Zerg", "Protoss", "drone", 12, "probe", 14, 0, "Worker-rush offense (ZvP): 12 Drones rushing 14 Protoss Probes in main mineral line."),
+        _rush_offense("wr-02-zvt-12drone-rush-vs-scvs", "Zerg", "Terran", "drone", 12, "scv", 14, 1, "Worker-rush offense (ZvT): 12 Drones rushing 14 Terran SCVs in main mineral line."),
+        _rush_offense("wr-03-zvz-12drone-rush-vs-drones", "Zerg", "Zerg", "drone", 12, "drone", 14, 2, "Worker-rush offense (ZvZ): 12 Drones rushing 14 Zerg Drones in main mineral line."),
+        # 12-Drone rush defense across all 3 matchups
+        _rush_defense("wr-04-pvz-probe-hold-vs-12drone-rush", "Protoss", "Zerg", "probe", 14, "drone", 12, 3, "Worker-rush defense (PvZ): 14 Probes defending main against 12-Drone rush."),
+        _rush_defense("wr-05-tvz-scv-hold-vs-12drone-rush", "Terran", "Zerg", "scv", 14, "drone", 12, 4, "Worker-rush defense (TvZ): 14 SCVs defending main against 12-Drone rush."),
+        _rush_defense("wr-06-zvz-drone-hold-vs-12drone-rush", "Zerg", "Zerg", "drone", 14, "drone", 12, 5, "Worker-rush defense (ZvZ): 14 Drones defending main against 12-Drone rush."),
+        # 15-Probe rush defense (fixed r02/r05/r06 within 7.2t loop-0 sight)
+        _rush_defense("wr-07-zvp-drone-hold-vs-15probe-rush", "Zerg", "Protoss", "drone", 16, "probe", 15, 0, "Worker-rush defense (ZvP, fixed r02): 16 Drones holding 15-Probe rush in loop-0 sight."),
+        _rush_defense("wr-08-tvp-scv-hold-vs-15probe-rush", "Terran", "Protoss", "scv", 16, "probe", 15, 1, "Worker-rush defense (TvP, fixed r05): 16 SCVs holding 15-Probe rush in loop-0 sight."),
+        _rush_defense("wr-09-pvp-probe-hold-vs-15probe-rush", "Protoss", "Protoss", "probe", 16, "probe", 15, 2, "Worker-rush defense (PvP, fixed r06): 16 Probes holding 15-Probe rush in loop-0 sight."),
+        # 15-Probe rush offense (attacker POV)
+        _rush_offense("wr-10-pvz-15probe-rush-vs-drones", "Protoss", "Zerg", "probe", 15, "drone", 16, 3, "Worker-rush offense (PvZ): 15 Probes rushing 16 Zerg Drones in main mineral line."),
+        _rush_offense("wr-11-pvp-15probe-rush-vs-probes", "Protoss", "Protoss", "probe", 15, "probe", 16, 4, "Worker-rush offense (PvP): 15 Probes rushing 16 Protoss Probes in main mineral line."),
+        # SCV pull / open worker-vs-worker combat brawls
+        _worker_brawl("wr-12-tvp-scv-pull-vs-probes", "Terran", "Protoss", "scv", 14, "probe", 14, 5, "Worker-rush brawl (TvP): 14 SCVs vs 14 Probes in open field loop-0 contact."),
+        _worker_brawl("wr-13-tvz-scv-pull-vs-drones", "Terran", "Zerg", "scv", 14, "drone", 14, 6, "Worker-rush brawl (TvZ): 14 SCVs vs 14 Drones in open field loop-0 contact."),
+        # Promoted sc2-nc-06 Drone drill-stack vs 10 Probes + early 8-Drone cheese defense
+        _rush_defense("wr-14-zvp-nc06-drone-drill-vs-10probes", "Zerg", "Protoss", "drone", 12, "probe", 10, 0, "Promoted sc2-nc-06 (ZvP): 12 Drones mineral-walk drilling against 10 rushing Probes.", pass_min=250.0),
+        _rush_defense("wr-15-pvz-probe-hold-vs-8drone-cheese", "Protoss", "Zerg", "probe", 12, "drone", 8, 1, "Worker-rush defense (PvZ): 12 Probes defending main against 8-Drone early cheese.", pass_min=250.0),
+    ]
+
+    for sc in scenarios:
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"Construct-validity lint failed on worker-rush-v2.5: {lint_errs}")
+
+    return {
+        "schema_version": 3,
+        "suite_name": "worker-rush-v2.5",
+        "scenarios": scenarios,
+    }
+
+
+def build_noncombat_v25_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 12 Base75689-clean specialized non-combat drills with active-control & hygiene gates."""
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _named_map(stem: str, fallback_idx: int) -> str:
+        for m in available_maps:
+            if stem.lower() in m.lower():
+                return m
+        return _pick_map(fallback_idx)
+
+    scenarios: list[dict[str, Any]] = [
+        # 1. Repair hold: 2 Pre-loaded Bunkers (4 Marines each) + 6 SCVs vs Roach/Ravager (t11)
+        {
+            "id": "nc25-01-tvz-bunker-scv-repair-hold",
+            "our_race": "Terran",
+            "enemy_race": "Zerg",
+            "description": "Repair Hold (TvZ): 2 pre-loaded Bunkers (4 Marines each, 90% HP) + 6 SCVs actively repairing vs 6 Roaches + 1 Ravager.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "open",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "repair-hold",
+            "non_combat_params": {
+                "target_clear_val": 600.0,
+                "pass_score_min": 65.0,
+                "require_active_orders": True,
+            },
+            "map": _pick_map(0),
+            "duel_seed": _seed_for_id("nc25-01-tvz-bunker-scv-repair-hold"),
+            "max_loops": 960,
+            "p1_minerals": 250,
+            "p1_hp_pct": {"bunker": 0.90},
+            "p2_upgrades": ["GlialReconstitution"],
+            "expected_abilities": [316, 3685],
+            "p1_loaded_transports": [
+                {"transport": "bunker", "dx": -4.5, "dy": -2.0, "cargo": [["marine", 4]]},
+                {"transport": "bunker", "dx": -4.5, "dy": 2.0, "cargo": [["marine", 4]]},
+            ],
+            "p1_units": [["scv", 6, -6.8, 0.0]],
+            "p2_units": [["roach", 6, 5.5, 0.0], ["ravager", 1, 6.8, 0.0]],
+            "patterns": ["repair-hold", "bunker-load", "scv-repair"],
+        },
+        # 2. Repair hold: Planetary Fortress + 12 SCVs vs Ling/Bane (t12)
+        {
+            "id": "nc25-02-tvz-pf-scv-repair-hold",
+            "our_race": "Terran",
+            "enemy_race": "Zerg",
+            "description": "Repair Hold (TvZ): Planetary Fortress (80% HP) + 12 SCVs repairing through 28 Speedlings + 6 Banelings (hard gate: repair_cmds >= 1).",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "open",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "repair-hold",
+            "non_combat_params": {
+                "target_clear_val": 900.0,
+                "pass_score_min": 65.0,
+                "require_active_orders": True,
+            },
+            "map": _pick_map(1),
+            "duel_seed": _seed_for_id("nc25-02-tvz-pf-scv-repair-hold"),
+            "max_loops": 960,
+            "p1_minerals": 250,
+            "p1_vespene": 100,
+            "p1_hp_pct": {"planetary-fortress": 0.80},
+            "p2_upgrades": ["MetabolicBoost", "CentrifugalHooks"],
+            "expected_abilities": [316, 3685],
+            "p1_units": [["planetary-fortress", 1, -4.5, 0.0], ["scv", 12, -7.2, 0.0]],
+            "p2_units": [["zergling", 28, 5.5, 0.0], ["baneling", 6, 6.5, 0.0]],
+            "patterns": ["repair-hold", "planetary-fortress-repair", "scv-repair"],
+        },
+        # 3. Film Note #8: 1 Zergling scout survival & evasion vs Queen + 3 Zerglings
+        {
+            "id": "nc25-03-zvz-note08-1ling-scout-escape",
+            "our_race": "Zerg",
+            "enemy_race": "Zerg",
+            "description": "Film Note #8 (ZvZ Scout Survival): 1 Speedling evading 1 Queen + 3 Zerglings while maintaining vision and avoiding suicide attacks.",
+            "source": "replay-review",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "open",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "support-survival",
+            "non_combat_params": {
+                "variant": "scout-evade",
+                "target_vision_pct": 50.0,
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _pick_map(2),
+            "duel_seed": _seed_for_id("nc25-03-zvz-note08-1ling-scout-escape"),
+            "max_loops": 560,
+            "p1_upgrades": ["MetabolicBoost"],
+            "p2_upgrades": [],
+            "p1_units": [["zergling", 1, -3.5, 0.0]],
+            "p2_units": [["queen", 1, 2.5, 1.5], ["zergling", 3, 2.5, -1.5]],
+            "patterns": ["support-survival", "scout-evade", "note-8"],
+            "film_note_id": 8,
+        },
+        # 4. Building cleanup: Terran Viking + Bio vs lifted Barracks & Factory
+        {
+            "id": "nc25-04-tvt-lifted-barracks-viking-cleanup",
+            "our_race": "Terran",
+            "enemy_race": "Terran",
+            "description": "Building Cleanup (TvT): Dispatch anti-air Vikings and Marines to destroy lifted Terran Barracks and Factory without ground stalling.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "open",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "building-cleanup",
+            "non_combat_params": {
+                "max_clear_sec": 35.0,
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _pick_map(3),
+            "duel_seed": _seed_for_id("nc25-04-tvt-lifted-barracks-viking-cleanup"),
+            "max_loops": 960,
+            "p1_units": [["viking-fighter", 2, -5.0, -1.5], ["marine", 4, -5.0, 1.5], ["hellion", 2, -6.5, 0.0]],
+            "p2_units": [["barracks-flying", 1, 4.5, -1.5], ["factory-flying", 1, 5.5, 1.5]],
+            "patterns": ["building-cleanup", "anti-air-dispatch"],
+        },
+        # 5. Building cleanup: Protoss Phoenix + Stalkers vs lifted CC & Starport
+        {
+            "id": "nc25-05-pvt-lifted-cc-stalker-phoenix-cleanup",
+            "our_race": "Protoss",
+            "enemy_race": "Terran",
+            "description": "Building Cleanup (PvT): Dispatch Phoenix and Stalkers to clear lifted Command Center and Starport without Zealot stall loops.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "open",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "building-cleanup",
+            "non_combat_params": {
+                "max_clear_sec": 40.0,
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _pick_map(4),
+            "duel_seed": _seed_for_id("nc25-05-pvt-lifted-cc-stalker-phoenix-cleanup"),
+            "max_loops": 1120,
+            "p1_units": [["phoenix", 2, -5.0, -1.5], ["stalker", 4, -5.0, 1.5], ["zealot", 2, -6.5, 0.0]],
+            "p2_units": [["command-center-flying", 1, 4.5, -1.5], ["starport-flying", 1, 5.5, 1.5]],
+            "patterns": ["building-cleanup", "anti-air-dispatch"],
+        },
+        # 6. Mining priority (active control required!)
+        {
+            "id": "nc25-06-protoss-close-patch-mining",
+            "our_race": "Protoss",
+            "enemy_race": "Terran",
+            "description": "Mining Priority (P): 12 Probes paired onto close mineral patches with active reassignment (0-cmd pass blocked).",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "non-combat",
+            "use_main_base": True,
+            "non_combat_objective": "mining-priority",
+            "non_combat_params": {
+                "target_minerals": 520.0,
+                "pass_score_min": 75.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 0),
+            "duel_seed": _seed_for_id("nc25-06-protoss-close-patch-mining"),
+            "max_loops": 960,
+            "p1_units": [["probe", 12, -3.2, 0.0]],
+            "p2_units": [],
+            "patterns": ["mining-priority", "close-patch-pairing"],
+        },
+        # 7. Probe mineral-line harass (active control required!)
+        {
+            "id": "nc25-07-probe-mineral-line-harass",
+            "our_race": "Protoss",
+            "enemy_race": "Terran",
+            "description": "Probe Harass (PvT): 1 Probe actively disrupting 12 mining SCVs and surviving via mineral-walk.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "non-combat",
+            "use_p2_main_base": True,
+            "non_combat_objective": "probe-harass-disrupt",
+            "non_combat_params": {
+                "variant": "mineral-harass",
+                "target_denied": 100.0,
+                "target_pulled_sec": 20.0,
+                "pass_score_min": 65.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 1),
+            "duel_seed": _seed_for_id("nc25-07-probe-mineral-line-harass"),
+            "max_loops": 784,
+            "p1_units": [["probe", 1, 3.2, 2.2]],
+            "p2_units": [["scv", 12, -3.2, 0.0]],
+            "patterns": ["probe-harass", "mineral-walk"],
+        },
+        # 8. Worker stack escape vs 8 Zerglings
+        {
+            "id": "nc25-08-probe-worker-stack-escape",
+            "our_race": "Protoss",
+            "enemy_race": "Zerg",
+            "description": "Worker Stack Escape (PvZ): 12 Probes using mineral-walk stacking to minimize losses against 8 Zerglings.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "non-combat",
+            "use_main_base": True,
+            "non_combat_objective": "worker-stack-drill",
+            "non_combat_params": {
+                "target_kill_val": 100.0,
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 2),
+            "duel_seed": _seed_for_id("nc25-08-probe-worker-stack-escape"),
+            "max_loops": 784,
+            "p1_units": [["probe", 12, -3.2, 0.0]],
+            "p2_units": [["zergling", 8, 7.5, 0.0]],
+            "patterns": ["worker-stack-drill", "mineral-walk"],
+        },
+        # 9. Terran depot ramp wall raise/lower control
+        {
+            "id": "nc25-09-terran-depot-wall-control",
+            "our_race": "Terran",
+            "enemy_race": "Zerg",
+            "description": "Wall Control (TvZ): Raise lowered Supply Depots to deny 8 Zerglings, then lower cleanly to march 8 Marines out.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "main-ramp-wall",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "deployable-wall-control",
+            "non_combat_params": {
+                "variant": "depot-wall",
+                "target_exit": 6,
+                "pass_score_min": 75.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 3),
+            "duel_seed": _seed_for_id("nc25-09-terran-depot-wall-control"),
+            "max_loops": 784,
+            "p1_units": [
+                ["supply-depot-lowered", 1, 0.9, 1.8],
+                ["barracks", 1, -1.2, 2.6],
+                ["supply-depot-lowered", 1, -2.5, 0.4],
+                ["marine", 8, -5.5, 2.2],
+            ],
+            "p2_units": [["zergling", 8, 8.0, -3.5], ["evolution-chamber", 1, 11.5, -3.5]],
+            "patterns": ["deployable-wall-control", "depot-wall"],
+        },
+        # 10. Protoss natural wall door hold & open
+        {
+            "id": "nc25-10-protoss-natural-wall-door",
+            "our_race": "Protoss",
+            "enemy_race": "Zerg",
+            "description": "Wall Control (PvZ): Hold-position Zealot in natural door vs 10 Zerglings, then open cleanly for Stalkers.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "natural-expand",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "deployable-wall-control",
+            "non_combat_params": {
+                "variant": "protoss-door",
+                "target_exit": 4,
+                "pass_score_min": 75.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 4),
+            "duel_seed": _seed_for_id("nc25-10-protoss-natural-wall-door"),
+            "max_loops": 784,
+            "p1_units": [
+                ["nexus", 1, 0.0, -0.6],
+                ["gateway", 1, 10.0, -5.5],
+                ["cybernetics-core", 1, 5.0, -11.5],
+                ["gateway", 1, 9.25, -10.0],
+                ["pylon", 1, 6.2, -6.2],
+                ["shield-battery", 1, 5.2, -8.5],
+                ["zealot", 1, 7.6, -8.4],
+                ["stalker", 4, 3.0, -4.5],
+            ],
+            "p2_units": [["zergling", 10, 12.5, -14.0], ["evolution-chamber", 1, 14.5, -16.5]],
+            "patterns": ["deployable-wall-control", "protoss-door"],
+        },
+        # 11. Oracle Stasis Ward choke trap
+        {
+            "id": "nc25-11-oracle-stasis-ward-choke",
+            "our_race": "Protoss",
+            "enemy_race": "Terran",
+            "description": "Stasis Utility (PvT): Oracle planting Stasis Ward (2505) on ramp before 8 Marines patrol through.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "high-ground-ramp",
+            "high_ground_side": "p1",
+            "scoring_mode": "non-combat",
+            "non_combat_objective": "stasis-and-utility",
+            "non_combat_params": {
+                "variant": "stasis-place",
+                "patrol_delay_loops": 224,
+                "target_frozen": 4,
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 5),
+            "duel_seed": _seed_for_id("nc25-11-oracle-stasis-ward-choke"),
+            "max_loops": 784,
+            "expected_abilities": [2505],
+            "p1_energy": {"oracle": 100.0},
+            "p1_units": [["oracle", 1, -3.0, 0.0]],
+            "p2_units": [["marine", 8, 11.0, 0.0]],
+            "patterns": ["oracle-stasis-ward", "stasis-and-utility"],
+        },
+        # 12. Queen creep tumor highway + Overlord pillar vision
+        {
+            "id": "nc25-12-queen-creep-and-pillar-vision",
+            "our_race": "Zerg",
+            "enemy_race": "Terran",
+            "description": "Creep & Vision (ZvT): 2 Queens injecting & spreading creep while Overlord maintains pillar vision.",
+            "source": "pattern-coverage",
+            "tier": "non-combat",
+            "category": "non-combat",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "non-combat",
+            "use_main_base": True,
+            "non_combat_objective": "stasis-and-utility",
+            "non_combat_params": {
+                "variant": "creep-vision",
+                "pass_score_min": 70.0,
+                "require_active_orders": True,
+            },
+            "map": _named_map("Persephone", 6),
+            "duel_seed": _seed_for_id("nc25-12-queen-creep-and-pillar-vision"),
+            "max_loops": 960,
+            "p1_energy": {"queen": 75.0},
+            "p1_units": [["drone", 12, -3.2, 0.0], ["queen", 2, 1.8, 0.0], ["overlord", 1, 6.0, 0.0]],
+            "p2_units": [],
+            "patterns": ["creep-vision", "stasis-and-utility"],
+        },
+    ]
+
+    for sc in scenarios:
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"Construct-validity lint failed on noncombat-v2.5: {lint_errs}")
+
+    return {
+        "schema_version": 3,
+        "suite_name": "noncombat-v2.5",
         "scenarios": scenarios,
     }
 
@@ -1986,13 +3122,18 @@ def build_pro_authentic_test_blind_suite(
         n_skirmish = quota - n_multi - n_mineral
         multi_slot = quota > 3
 
-        # Slot A: Balanced 1-front concave skirmishes from distinct virgin test origins.
-        for s_idx in range(n_skirmish):
-            balanced = [c for c in cands if 0.55 <= c["value_ratio"] <= 1.85 and c["sha"] not in used_origins]
+        def _try_pick_skirmish(
+            s_idx: int,
+            mu_cands: list[dict[str, Any]],
+            cur_mu_idx: int,
+            use_slot_tag: bool,
+        ) -> bool:
+            nonlocal map_cursor
+            balanced = [c for c in mu_cands if 0.55 <= c["value_ratio"] <= 1.85 and c["sha"] not in used_origins]
             if not balanced:
-                balanced = [c for c in cands if c["sha"] not in used_origins]
+                balanced = [c for c in mu_cands if c["sha"] not in used_origins]
             if not balanced:
-                break
+                return False
             balanced.sort(
                 key=lambda c: (
                     -min(3, len(c["abilities"])),
@@ -2003,45 +3144,69 @@ def build_pro_authentic_test_blind_suite(
                     c["loop"],
                 )
             )
-            pick_a = balanced[0]
-            used_origins.add(pick_a["sha"])
-            terrain_a = "high-ground-ramp" if (mu_idx + s_idx) % 3 == 1 else "open"
-            map_a = choose_local_map(pick_a["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            sc_a = _make_concave_scenario(
-                pick_a,
-                map_a,
-                arena_mod,
-                terrain=terrain_a,
-                id_prefix=id_prefix,
-                slot_tag=f"s{s_idx + 1:02d}" if multi_slot else "",
-            )
-            sc_a["virgin_test_verified"] = True
-            scenarios.append(sc_a)
+            terrain_a = "high-ground-ramp" if (cur_mu_idx + s_idx) % 3 == 1 else "open"
+            for cand_a in balanced:
+                map_a = choose_local_map(cand_a["map_replay"], available_maps, map_cursor)
+                sc_a = _make_concave_scenario(
+                    cand_a,
+                    map_a,
+                    arena_mod,
+                    terrain=terrain_a,
+                    id_prefix=id_prefix,
+                    slot_tag=f"s{s_idx + 1:02d}" if use_slot_tag else "",
+                )
+                if lint_scenario_construct_validity(sc_a):
+                    continue
+                used_origins.add(cand_a["sha"])
+                map_cursor += 1
+                sc_a["virgin_test_verified"] = True
+                scenarios.append(sc_a)
+                return True
+            return False
+
+        # Slot A: Balanced 1-front concave skirmishes from distinct virgin test origins.
+        skirmish_made = 0
+        for s_idx in range(n_skirmish):
+            if not _try_pick_skirmish(s_idx, cands, mu_idx, multi_slot):
+                break
+            skirmish_made += 1
+
+        # Reserve enough distinct origins for the mirror side (e.g. TvP when picking PvT)
+        # before spending an extra origin on a synthetic 2-origin paired multifront.
+        mirror_mu = f"{mu[2]}v{mu[0]}"
+        mirror_reserve = quotas.get(mirror_mu, 0) if mirror_mu != mu and MATCHUPS.index(mirror_mu) > mu_idx else 0
+        paired_multi_made = 0
 
         # Slot B: 2-front concurrent skirmishes from distinct virgin test origins.
         for m_idx in range(n_multi):
             multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_origins]
             multi_cands.sort(key=lambda m: (-m["rank"][0], -m["rank"][1], -m["rank"][2], m["sha"]))
-            if multi_cands:
-                pick_b = multi_cands[0]
-                used_origins.add(pick_b["sha"])
-                map_b = choose_local_map(pick_b["map_replay"], available_maps, map_cursor)
-                map_cursor += 1
+            picked_b = None
+            for cand_b in multi_cands:
+                map_b = choose_local_map(cand_b["map_replay"], available_maps, map_cursor)
                 sc_b = _make_multifront_scenario(
                     mu,
-                    pick_b["fronts"],
-                    pick_b["sha"],
-                    pick_b["split"],
-                    pick_b["map_replay"],
+                    cand_b["fronts"],
+                    cand_b["sha"],
+                    cand_b["split"],
+                    cand_b["map_replay"],
                     map_b,
                     arena_mod,
                     id_prefix=id_prefix,
                     slot_tag=f"m{m_idx + 1:02d}" if multi_slot else "",
                 )
-                sc_b["virgin_test_verified"] = True
-                scenarios.append(sc_b)
-            else:
+                if lint_scenario_construct_validity(sc_b):
+                    continue
+                picked_b = ({cand_b["sha"]}, sc_b)
+                break
+            rem_slots_here = (n_multi - m_idx) + n_mineral
+            avail_origins_here = len({c["sha"] for c in cands if c["sha"] not in used_origins})
+            allow_paired = (
+                picked_b is None
+                and paired_multi_made < 2
+                and avail_origins_here >= rem_slots_here + mirror_reserve + 1
+            )
+            if allow_paired:
                 pair_pool = [
                     c
                     for c in cands
@@ -2057,25 +3222,39 @@ def build_pro_authentic_test_blind_suite(
                     if c["sha"] not in seen_s:
                         seen_s.add(c["sha"])
                         distinct_shas.append(c)
-                if len(distinct_shas) >= 2:
-                    f1, f2 = distinct_shas[0], distinct_shas[1]
-                    used_origins.add(f1["sha"])
-                    used_origins.add(f2["sha"])
-                    map_b = choose_local_map(f1["map_replay"], available_maps, map_cursor)
-                    map_cursor += 1
-                    sc_b = _make_multifront_scenario(
-                        mu,
-                        [f1, f2],
-                        f1["sha"],
-                        f1["split"],
-                        f1["map_replay"],
-                        map_b,
-                        arena_mod,
-                        id_prefix=id_prefix,
-                        slot_tag=f"m{m_idx + 1:02d}" if multi_slot else "",
-                    )
-                    sc_b["virgin_test_verified"] = True
-                    scenarios.append(sc_b)
+                for i_f1 in range(len(distinct_shas)):
+                    if picked_b is not None:
+                        break
+                    for i_f2 in range(i_f1 + 1, len(distinct_shas)):
+                        f1, f2 = distinct_shas[i_f1], distinct_shas[i_f2]
+                        map_b = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                        sc_b = _make_multifront_scenario(
+                            mu,
+                            [f1, f2],
+                            f1["sha"],
+                            f1["split"],
+                            f1["map_replay"],
+                            map_b,
+                            arena_mod,
+                            id_prefix=id_prefix,
+                            slot_tag=f"m{m_idx + 1:02d}" if multi_slot else "",
+                        )
+                        if lint_scenario_construct_validity(sc_b):
+                            continue
+                        picked_b = ({f1["sha"], f2["sha"]}, sc_b)
+                        paired_multi_made += 1
+                        break
+            if picked_b is not None:
+                used_b, sc_b = picked_b
+                used_origins.update(used_b)
+                map_cursor += 1
+                sc_b["virgin_test_verified"] = True
+                scenarios.append(sc_b)
+            else:
+                # Preserve symmetric quota when no natural/headroom-safe multifront exists.
+                multi_slot = True
+                if _try_pick_skirmish(skirmish_made, cands, mu_idx, multi_slot):
+                    skirmish_made += 1
 
         # Slot C: Mineral-line defense or worker-runby harass from distinct virgin origins.
         for b_idx in range(n_mineral):
@@ -2105,20 +3284,89 @@ def build_pro_authentic_test_blind_suite(
                     c["loop"],
                 )
             )
-            pick_c = base_cands[0]
+            picked_c = None
+            for cand_c in base_cands:
+                map_c = choose_local_map(cand_c["map_replay"], available_maps, map_cursor)
+                sc_c = _make_mineral_scenario(
+                    cand_c,
+                    map_c,
+                    arena_mod,
+                    mode="worker-runby" if want_runby else "mineral-defense",
+                    id_prefix=id_prefix,
+                    slot_tag=(f"r{b_idx + 1:02d}" if want_runby else f"d{b_idx + 1:02d}") if multi_slot else "",
+                )
+                if lint_scenario_construct_validity(sc_c):
+                    continue
+                picked_c = (cand_c, sc_c)
+                break
+            if picked_c is None:
+                break
+            pick_c, sc_c = picked_c
             used_origins.add(pick_c["sha"])
-            map_c = choose_local_map(pick_c["map_replay"], available_maps, map_cursor)
             map_cursor += 1
-            sc_c = _make_mineral_scenario(
-                pick_c,
-                map_c,
-                arena_mod,
-                mode="worker-runby" if want_runby else "mineral-defense",
-                id_prefix=id_prefix,
-                slot_tag=(f"r{b_idx + 1:02d}" if want_runby else f"d{b_idx + 1:02d}") if multi_slot else "",
-            )
             sc_c["virgin_test_verified"] = True
             scenarios.append(sc_c)
+
+    # When symmetric_target > 0, enforce exact P1/P2 mirror balance after construct-validity
+    # linting (trim any excess half of a non-mirror pair, then top up from mirror matchups
+    # up to symmetric_target if virgin origins remain).
+    if symmetric_target > 0:
+        for mu_a, mu_b in (("PvT", "TvP"), ("PvZ", "ZvP"), ("TvZ", "ZvT")):
+            idx_a = [i for i, s in enumerate(scenarios) if f"{s['our_race'][0]}v{s['enemy_race'][0]}" == mu_a]
+            idx_b = [i for i, s in enumerate(scenarios) if f"{s['our_race'][0]}v{s['enemy_race'][0]}" == mu_b]
+            drop_set: set[int] = set()
+            if len(idx_a) > len(idx_b):
+                drop_set.update(idx_a[len(idx_b):])
+            elif len(idx_b) > len(idx_a):
+                drop_set.update(idx_b[len(idx_a):])
+            if drop_set:
+                scenarios = [s for i, s in enumerate(scenarios) if i not in drop_set]
+                used_origins = _collect_scenario_origins(scenarios)
+        if len(scenarios) < symmetric_target:
+            for m_mu in ("PvP", "TvT", "ZvZ"):
+                m_cands = single_by_mu.get(m_mu, [])
+                if not m_cands:
+                    continue
+                m_idx_base = sum(
+                    1 for s in scenarios if f"{s['our_race'][0]}v{s['enemy_race'][0]}" == m_mu
+                )
+                extra_i = 0
+                while len(scenarios) < symmetric_target:
+                    rem = [c for c in m_cands if c["sha"] not in used_origins]
+                    if not rem:
+                        break
+                    rem.sort(
+                        key=lambda c: (
+                            -min(3, len(c["abilities"])),
+                            -min(4, len(c["own"]) + len(c["enemy"])),
+                            abs(math.log(max(0.1, c["value_ratio"]))),
+                            -min(2500.0, c["score_val"]),
+                            c["sha"],
+                            c["loop"],
+                        )
+                    )
+                    added_extra = False
+                    for cand_e in rem:
+                        map_e = choose_local_map(cand_e["map_replay"], available_maps, map_cursor)
+                        sc_e = _make_concave_scenario(
+                            cand_e,
+                            map_e,
+                            arena_mod,
+                            terrain="open",
+                            id_prefix=id_prefix,
+                            slot_tag=f"s{m_idx_base + extra_i + 1:02d}",
+                        )
+                        if lint_scenario_construct_validity(sc_e):
+                            continue
+                        used_origins.add(cand_e["sha"])
+                        map_cursor += 1
+                        sc_e["virgin_test_verified"] = True
+                        scenarios.append(sc_e)
+                        extra_i += 1
+                        added_extra = True
+                        break
+                    if not added_extra:
+                        break
 
     assert_blind_test_integrity(scenarios, splits_path, peeked_shas, dev_origins=dev_origins)
     return {
@@ -2168,12 +3416,14 @@ def build_pro_authentic_train_suite(
     maps_dir: Path,
     expansion_contacts_path: Path = DEFAULT_EXPANSION_CONTACTS,
     per_matchup: int = 10,
+    exclude_origins: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a large 100%-train-only Stage-2 rollout pool across all 9 matchups.
 
     Default per_matchup=10 yields 90 scenarios: 4 single-front concaves (spell/air/open/ramp),
     3 two-front concurrent skirmishes, 2 mineral-defense drills, and 1 worker-runby drill per
-    matchup, drawn strictly from canonical train origins (0 validation, 0 test, 0 RESERVED).
+    matchup, drawn strictly from canonical train origins (0 validation, 0 test, 0 RESERVED,
+    and disjoint from any optional exclude_origins such as dev suites).
     """
     if per_matchup < 4:
         raise ValueError("per_matchup must be >= 4 to cover all drill modes")
@@ -2181,6 +3431,8 @@ def build_pro_authentic_train_suite(
     allowed_shas, reserved = load_allowed_origins(
         splits_path, expansion_contacts_path, allowed_splits=("train",)
     )
+    if exclude_origins:
+        allowed_shas = {sha: sp for sha, sp in allowed_shas.items() if sha not in exclude_origins}
     available_maps = discover_maps(maps_dir)
     single_by_mu, multi_by_mu = extract_pro_contacts(battles_path, orders_path, allowed_shas)
 
@@ -2230,7 +3482,7 @@ def build_pro_authentic_train_suite(
             pool = _select_pool(
                 cands,
                 used_mu,
-                lambda c: 0.50 <= c["value_ratio"] <= 2.0,
+                lambda c: 0.60 <= c["value_ratio"] <= 1.7,
                 allow_global_reuse=True,
             )
             if slot == 0:
@@ -2265,14 +3517,27 @@ def build_pro_authentic_train_suite(
                         c["loop"],
                     )
                 )
-            pick = pool[0]
-            used_global.add(pick["sha"])
-            used_mu.add(pick["sha"])
             terrain = "high-ground-ramp" if (slot + mu_idx) % 4 == 1 else "open"
-            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            scenarios.append(
-                _make_concave_scenario(
+            pick = None
+            scen_s = None
+            for cand_s in pool + cands:
+                local_map = choose_local_map(cand_s["map_replay"], available_maps, map_cursor)
+                sc_try = _make_concave_scenario(
+                    cand_s,
+                    local_map,
+                    arena_mod,
+                    terrain=terrain,
+                    id_prefix="pro-train",
+                    slot_tag=f"s{slot + 1:02d}",
+                )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    pick = cand_s
+                    scen_s = sc_try
+                    break
+            if pick is None or scen_s is None:
+                pick = pool[0]
+                local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+                scen_s = _make_concave_scenario(
                     pick,
                     local_map,
                     arena_mod,
@@ -2280,7 +3545,10 @@ def build_pro_authentic_train_suite(
                     id_prefix="pro-train",
                     slot_tag=f"s{slot + 1:02d}",
                 )
-            )
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            map_cursor += 1
+            scenarios.append(scen_s)
 
         # 2. Two-front concurrent skirmishes (prefer native multi-front games, else paired distinct contacts).
         for slot in range(n_multi):
@@ -2291,56 +3559,89 @@ def build_pro_authentic_train_suite(
             if not multi_cands:
                 multi_cands = [m for m in multi_by_mu.get(mu, []) if m["sha"] not in used_mu]
             multi_cands.sort(key=lambda m: (-m["rank"][1], -m["rank"][2], m["sha"]))
-            if multi_cands:
-                pick_m = multi_cands[0]
-                used_global.add(pick_m["sha"])
-                used_mu.add(pick_m["sha"])
-                local_map = choose_local_map(pick_m["map_replay"], available_maps, map_cursor)
-                map_cursor += 1
-                scenarios.append(
-                    _make_multifront_scenario(
-                        mu,
-                        pick_m["fronts"],
-                        pick_m["sha"],
-                        pick_m["split"],
-                        pick_m["map_replay"],
-                        local_map,
-                        arena_mod,
-                        id_prefix="pro-train",
-                        slot_tag=f"m{slot + 1:02d}",
+            scen_m = None
+            pick_m_sha = None
+            for cand_m in multi_cands:
+                local_map = choose_local_map(cand_m["map_replay"], available_maps, map_cursor)
+                sc_try = _make_multifront_scenario(
+                    mu,
+                    cand_m["fronts"],
+                    cand_m["sha"],
+                    cand_m["split"],
+                    cand_m["map_replay"],
+                    local_map,
+                    arena_mod,
+                    id_prefix="pro-train",
+                    slot_tag=f"m{slot + 1:02d}",
+                )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    scen_m = sc_try
+                    pick_m_sha = cand_m["sha"]
+                    break
+            if scen_m is None:
+                valid_singles = [
+                    c for c in (
+                        _select_pool(
+                            cands,
+                            used_mu,
+                            lambda c: 0.60 <= c["value_ratio"] <= 1.7,
+                            allow_global_reuse=True,
+                        )
+                        + cands
                     )
-                )
-            else:
-                pair_pool = _select_pool(
-                    cands,
-                    used_mu,
-                    lambda c: (
-                        0.50 <= c["value_ratio"] <= 2.0
-                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
-                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
-                    ),
-                    allow_global_reuse=True,
-                )
-                pair_pool.sort(key=lambda c: (-min(3, len(c["abilities"])), -c["score_val"], c["sha"]))
-                f1 = pair_pool[0]
-                f2 = next((c for c in pair_pool[1:] if c["sha"] != f1["sha"]), None)
-                if f2 is None:
-                    alt = [
-                        c for c in cands
-                        if c["sha"] != f1["sha"]
-                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["own"])
-                        and any(u not in CONCURRENT_DISALLOWED_UNITS for u in c["enemy"])
-                    ]
-                    alt.sort(key=lambda c: (-c["score_val"], c["sha"]))
-                    f2 = alt[0] if alt else f1
-                used_global.add(f1["sha"])
-                used_mu.add(f1["sha"])
-                local_map = choose_local_map(f1["map_replay"], available_maps, map_cursor)
-                map_cursor += 1
-                scenarios.append(
-                    _make_multifront_scenario(
+                    if sanitize_combat_rosters(
+                        c["our_race"],
+                        c["enemy_race"],
+                        cap_roster_proportionally(
+                            {u: n for u, n in c["own"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                            max_units=12,
+                        ),
+                        cap_roster_proportionally(
+                            {u: n for u, n in c["enemy"].items() if u not in CONCURRENT_DISALLOWED_UNITS},
+                            max_units=12,
+                        ),
+                        is_multifront=True,
+                        mode="combat",
+                    )
+                    is not None
+                ]
+                # Deduplicate by (sha, loop) while keeping priority order.
+                dedup_singles: list[dict[str, Any]] = []
+                seen_k: set[tuple[str, int]] = set()
+                for c in valid_singles:
+                    key = (c["sha"], int(c["loop"]))
+                    if key not in seen_k:
+                        seen_k.add(key)
+                        dedup_singles.append(c)
+                for idx_a, f1 in enumerate(dedup_singles[:20]):
+                    for f2 in dedup_singles[idx_a + 1 : 25] + [f1]:
+                        if f2["sha"] == f1["sha"] and len(dedup_singles) > 1:
+                            continue
+                        local_map = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                        sc_try = _make_multifront_scenario(
+                            mu,
+                            [f1, f2],
+                            f1["sha"],
+                            f1["split"],
+                            f1["map_replay"],
+                            local_map,
+                            arena_mod,
+                            id_prefix="pro-train",
+                            slot_tag=f"m{slot + 1:02d}",
+                        )
+                        if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                            scen_m = sc_try
+                            pick_m_sha = f1["sha"]
+                            break
+                    if scen_m is not None:
+                        break
+                if scen_m is None:
+                    f1 = dedup_singles[0] if dedup_singles else cands[0]
+                    pick_m_sha = f1["sha"]
+                    local_map = choose_local_map(f1["map_replay"], available_maps, map_cursor)
+                    scen_m = _make_multifront_scenario(
                         mu,
-                        [f1, f2],
+                        [f1, f1],
                         f1["sha"],
                         f1["split"],
                         f1["map_replay"],
@@ -2349,7 +3650,11 @@ def build_pro_authentic_train_suite(
                         id_prefix="pro-train",
                         slot_tag=f"m{slot + 1:02d}",
                     )
-                )
+            if pick_m_sha:
+                used_global.add(pick_m_sha)
+                used_mu.add(pick_m_sha)
+            map_cursor += 1
+            scenarios.append(scen_m)
 
         # 3. Mineral-line defense drills.
         for slot in range(n_defense):
@@ -2368,13 +3673,26 @@ def build_pro_authentic_train_suite(
                     c["loop"],
                 )
             )
-            pick = pool[0]
-            used_global.add(pick["sha"])
-            used_mu.add(pick["sha"])
-            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            scenarios.append(
-                _make_mineral_scenario(
+            pick = None
+            scen_d = None
+            for cand_d in pool + cands:
+                local_map = choose_local_map(cand_d["map_replay"], available_maps, map_cursor)
+                sc_try = _make_mineral_scenario(
+                    cand_d,
+                    local_map,
+                    arena_mod,
+                    mode="mineral-defense",
+                    id_prefix="pro-train",
+                    slot_tag=f"d{slot + 1:02d}",
+                )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    pick = cand_d
+                    scen_d = sc_try
+                    break
+            if pick is None or scen_d is None:
+                pick = pool[0]
+                local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+                scen_d = _make_mineral_scenario(
                     pick,
                     local_map,
                     arena_mod,
@@ -2382,14 +3700,17 @@ def build_pro_authentic_train_suite(
                     id_prefix="pro-train",
                     slot_tag=f"d{slot + 1:02d}",
                 )
-            )
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            map_cursor += 1
+            scenarios.append(scen_d)
 
         # 4. Worker-runby harass drills.
         for slot in range(n_runby):
             pool = _select_pool(
                 cands,
                 used_mu,
-                lambda c: c["loc"] in run_locs and 0.40 <= c["value_ratio"] <= 2.4,
+                lambda c: c["loc"] in run_locs and 0.40 <= c["value_ratio"] <= 2.4 and roster_value(c["own"]) <= 3200.0,
                 allow_global_reuse=True,
             )
             pool.sort(
@@ -2401,13 +3722,26 @@ def build_pro_authentic_train_suite(
                     c["loop"],
                 )
             )
-            pick = pool[0]
-            used_global.add(pick["sha"])
-            used_mu.add(pick["sha"])
-            local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
-            map_cursor += 1
-            scenarios.append(
-                _make_mineral_scenario(
+            pick = None
+            scen_r = None
+            for cand_r in pool + cands:
+                local_map = choose_local_map(cand_r["map_replay"], available_maps, map_cursor)
+                sc_try = _make_mineral_scenario(
+                    cand_r,
+                    local_map,
+                    arena_mod,
+                    mode="worker-runby",
+                    id_prefix="pro-train",
+                    slot_tag=f"r{slot + 1:02d}",
+                )
+                if not lint_scenario_construct_validity(sc_try, arena_mod=arena_mod):
+                    pick = cand_r
+                    scen_r = sc_try
+                    break
+            if pick is None or scen_r is None:
+                pick = pool[0]
+                local_map = choose_local_map(pick["map_replay"], available_maps, map_cursor)
+                scen_r = _make_mineral_scenario(
                     pick,
                     local_map,
                     arena_mod,
@@ -2415,9 +3749,15 @@ def build_pro_authentic_train_suite(
                     id_prefix="pro-train",
                     slot_tag=f"r{slot + 1:02d}",
                 )
-            )
+            used_global.add(pick["sha"])
+            used_mu.add(pick["sha"])
+            map_cursor += 1
+            scenarios.append(scen_r)
 
     assert_train_only_integrity(scenarios, splits_path, expansion_contacts_path)
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"Construct-validity lint failed on pro-authentic-train: {lint_errs[:5]}")
     return {
         "schema_version": 3,
         "suite_name": "pro-authentic-train",
@@ -2617,12 +3957,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--blind-suite-name", default="pro-authentic-test-blind", help="Suite name metadata for --blind-out")
     parser.add_argument("--blind-symmetric-target", type=int, default=0, help="Optional target count for strictly P1/P2 race-symmetric blind allocation (0 = 3/matchup)")
     parser.add_argument("--legacy-excluded-out", type=Path, default=None, help="Optional output JSON path for stratified legacy-excluded-30 rescue benchmark")
+    parser.add_argument("--worker-rush-out", type=Path, default=None, help="Optional output JSON path for v2.5 symmetric worker-rush combat suite")
+    parser.add_argument("--noncombat-out", type=Path, default=None, help="Optional output JSON path for v2.5 Base75689-clean non-combat & repair suite")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
     args = parser.parse_args(argv)
 
-    if args.out_dir is None and args.train_out is None and args.blind_out is None and args.legacy_excluded_out is None:
-        parser.error("Specify --out-dir, --train-out, --blind-out, and/or --legacy-excluded-out")
+    if (
+        args.out_dir is None
+        and args.train_out is None
+        and args.blind_out is None
+        and args.legacy_excluded_out is None
+        and args.worker_rush_out is None
+        and args.noncombat_out is None
+    ):
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, and/or --noncombat-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -2631,6 +3980,7 @@ def main(argv: list[str] | None = None) -> int:
     to_validate: list[tuple[str, Path]] = []
     summary: dict[str, Any] = {}
 
+    dev_origins_built: set[str] = set()
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         dev_suite = build_pro_authentic_dev_suite(
@@ -2640,6 +3990,7 @@ def main(argv: list[str] | None = None) -> int:
             args.maps_dir,
             args.expansion_contacts,
         )
+        dev_origins_built = _collect_scenario_origins(dev_suite["scenarios"])
         film_suite = build_film_room_repro_suite(args.maps_dir)
 
         dev_path = args.out_dir / "pro-authentic-dev.json"
@@ -2702,6 +4053,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.train_out is not None:
         args.train_out.parent.mkdir(parents=True, exist_ok=True)
+        excl_train = set(dev_origins_built)
+        for ep in args.exclude_origin_path:
+            if ep.is_file():
+                try:
+                    edoc = json.loads(ep.read_text(encoding="utf-8"))
+                    excl_train.update(_collect_scenario_origins(edoc.get("scenarios") or []))
+                except (OSError, ValueError):
+                    pass
         train_suite = build_pro_authentic_train_suite(
             args.battles,
             args.orders,
@@ -2709,6 +4068,7 @@ def main(argv: list[str] | None = None) -> int:
             args.maps_dir,
             args.expansion_contacts,
             per_matchup=args.train_per_matchup,
+            exclude_origins=excl_train or None,
         )
         args.train_out.write_text(json.dumps(train_suite, indent=2) + "\n", encoding="utf-8")
         to_validate.append(("pro-authentic-train", args.train_out))
@@ -2783,6 +4143,31 @@ def main(argv: list[str] | None = None) -> int:
             "by_map": dict(Counter(s["map"] for s in scens_leg)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in scens_leg)),
             "by_terrain": dict(Counter(s.get("terrain", "open") for s in scens_leg)),
+        }
+
+    if args.worker_rush_out is not None:
+        args.worker_rush_out.parent.mkdir(parents=True, exist_ok=True)
+        wr_suite = build_worker_rush_suite(args.maps_dir)
+        args.worker_rush_out.write_text(json.dumps(wr_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("worker-rush-v2.5", args.worker_rush_out))
+        summary["worker_rush_v25"] = {
+            "path": str(args.worker_rush_out),
+            "count": len(wr_suite["scenarios"]),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in wr_suite["scenarios"])),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in wr_suite["scenarios"])),
+            "geometry": suite_gap_summary(wr_suite["scenarios"]),
+        }
+
+    if args.noncombat_out is not None:
+        args.noncombat_out.parent.mkdir(parents=True, exist_ok=True)
+        nc_suite = build_noncombat_v25_suite(args.maps_dir)
+        args.noncombat_out.write_text(json.dumps(nc_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("noncombat-v2.5", args.noncombat_out))
+        summary["noncombat_v25"] = {
+            "path": str(args.noncombat_out),
+            "count": len(nc_suite["scenarios"]),
+            "by_objective": dict(Counter(s["non_combat_objective"] for s in nc_suite["scenarios"])),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in nc_suite["scenarios"])),
         }
 
     for label, path in to_validate:

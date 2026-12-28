@@ -12,9 +12,12 @@ from pro_realism_scorecard import (
     MAX_DRIFT_TILES,
     _aggregate_combat_quality,
     _aggregate_engagement,
+    _aggregate_noncombat_objectives,
     _aggregate_side_fidelity,
     _audit_leakage,
+    _collect_anomalies,
     _extrapolate_pos,
+    classify_drill,
     collect_cells,
     compare_against_pro,
     compare_reports,
@@ -25,8 +28,10 @@ from pro_realism_scorecard import (
     main,
     render_compare_markdown,
     render_single_markdown,
+    required_fronts,
     total_variation,
 )
+from spell_timeline import WIRE_ABILITY_NAMES, ability_catalog
 
 
 def make_contact_row(
@@ -434,6 +439,324 @@ class TestLeakageAndSymmetricScorecard(unittest.TestCase):
         fid = _aggregate_side_fidelity(cases, (1,), pro_cells, pro_shas)
         self.assertAlmostEqual(fid["command_thrash"]["thrash_per_100_loops"], 1.2, places=3)
         self.assertAlmostEqual(fid["command_thrash"]["median_case_thrash_per_100_loops"], 0.0, places=3)
+
+
+class TestIteration5UnhackableScorecard(unittest.TestCase):
+    def test_spell_timeline_base75689_snipe_and_worker_gather(self):
+        cat_default = ability_catalog(75689)
+        self.assertEqual(cat_default[708, 0].name, "Steady Targeting")
+        self.assertEqual(cat_default[703, 0].name, "Steady Targeting")
+        self.assertEqual(cat_default[713, 0].name, "Observer Mode")
+        self.assertEqual(cat_default[128, 0].name, "Repair")
+        self.assertEqual(cat_default[419, 0].name, "Revelation")
+        self.assertEqual(cat_default[110, 0].name, "Neural Parasite")
+        # Default catalog does not pollute full-game spell timelines with worker gather clicks.
+        self.assertNotIn((119, 0), cat_default)
+        self.assertNotIn((120, 0), cat_default)
+        self.assertNotIn((184, 0), cat_default)
+
+        cat_worker = ability_catalog(75689, include_worker_gather=True)
+        self.assertEqual(cat_worker[119, 0].name, "MineralWalk/Gather")
+        self.assertEqual(cat_worker[120, 0].name, "MineralWalk/Gather")
+        self.assertEqual(cat_worker[184, 0].name, "MineralWalk/Gather")
+
+        self.assertEqual(WIRE_ABILITY_NAMES[2714], "Steady Targeting")
+        self.assertEqual(WIRE_ABILITY_NAMES[316], "Repair")
+        self.assertEqual(WIRE_ABILITY_NAMES[3666], "MineralWalk/Gather")
+        self.assertEqual(WIRE_ABILITY_NAMES[2146], "Revelation")
+        self.assertEqual(WIRE_ABILITY_NAMES[249], "Neural Parasite")
+
+    def test_required_fronts_excludes_beacons_and_uses_balanced_midpoint(self):
+        # Pure worker-rush drill with 15 map Beacons at (87.5, 85.5) + Probes at (146.1, 30) & (138, 37.6).
+        row_r06 = {
+            "id": "sc2-reg-r06-pvp-probe-hold-vs-15probe-rush",
+            "scoring_mode": "combat",
+            "fight_snapshots": {
+                "start": {
+                    "p1": [{"type": "Probe", "x": 146.1, "y": 30.0, "tag": 100 + i} for i in range(16)],
+                    "p2": [{"type": "Probe", "x": 138.0, "y": 37.6, "tag": 200 + i} for i in range(15)],
+                }
+            },
+        }
+        units = {
+            500 + i: [1, 0, "BeaconArmy", 87.5, 85.5, None, []] for i in range(15)
+        }
+        units[600] = [1, 0, "Nexus", 150.0, 26.0, None, []]
+        fronts = required_fronts(row_r06, units, start_loop=100)
+        self.assertEqual(len(fronts), 1)
+        self.assertTrue(fronts[0]["worker_front"])
+        self.assertAlmostEqual(fronts[0]["center"][0], 142.05, places=2)
+        self.assertAlmostEqual(fronts[0]["center"][1], 33.80, places=2)
+        self.assertEqual(len(fronts[0]["p1_tags"]), 16)
+        self.assertEqual(len(fronts[0]["p2_tags"]), 15)
+
+        # Repair-hold drill: 1 PF + 12 SCVs at (72.2, 87.8) vs 34 Lings at (86.0, 88.0).
+        row_t12 = {
+            "id": "sc2-ab-t12-pf-scv-repair-hold-vs-ling-bane",
+            "scoring_mode": "repair-hold",
+            "fight_snapshots": {
+                "start": {
+                    "p1": [{"type": "PlanetaryFortress", "x": 72.2, "y": 87.8, "tag": 1}]
+                    + [{"type": "SCV", "x": 72.2, "y": 87.8, "tag": 10 + i} for i in range(12)],
+                    "p2": [{"type": "Zergling", "x": 86.0, "y": 88.0, "tag": 100 + i} for i in range(34)],
+                }
+            },
+        }
+        fronts_t12 = required_fronts(row_t12, {}, start_loop=100)
+        self.assertAlmostEqual(fronts_t12[0]["center"][0], 79.1, places=2)
+        self.assertAlmostEqual(fronts_t12[0]["center"][1], 87.9, places=2)
+        self.assertTrue(classify_drill(row_t12)["is_repair_hold"])
+        self.assertTrue(classify_drill(row_t12)["is_noncombat"])
+        self.assertFalse(classify_drill({"id": "sc2-nc-06-drone-drill", "category": "noncombat"})["is_noncombat"])
+        self.assertTrue(classify_drill({"id": "sc2-nc-01-mining", "scoring_mode": "non-combat"})["is_noncombat"])
+
+    def test_macro_jsd_and_caster_red_gate(self):
+        pro_rows = [
+            make_contact_row("p1", "validation", "TvZ", 1, 1, 48, 105, 5 / 12, "attack"),
+            make_contact_row("p1", "validation", "TvZ", 1, 2, 48, 105, 5 / 12, "attack"),
+            make_contact_row("p2", "validation", "TvZ", 1, 3, 48, 105, 5 / 12, "attack"),
+            make_contact_row("p2", "validation", "TvZ", 1, 4, 48, 105, 5 / 12, "attack"),
+        ]
+        pro_cells, pro_shas = collect_cells(pro_rows)
+        big_good = make_synthetic_case(
+            "big-bio",
+            "s-big",
+            p1_rows=[make_contact_row("s-big", "drill", "TvZ", 1, i, 48, 105, 5 / 12, "attack") for i in range(50)],
+            p2_rows=[],
+        )
+        big_good["expected_casters"] = {
+            1: [{"key": "terran_bio_stim", "label": "Marine/Marauder (Stimpack)", "unit_count": 10, "casts": 0}],
+            2: [],
+        }
+        tiny_bad = make_synthetic_case(
+            "tiny-afk",
+            "s-tiny",
+            p1_rows=[make_contact_row("s-tiny", "drill", "TvZ", 1, 1, 48, 105, 5 / 12, "target")],
+            p2_rows=[],
+        )
+        tiny_bad["expected_casters"] = {
+            1: [{"key": "ghost_snipe_emp", "label": "Ghost (Snipe / EMP)", "unit_count": 3, "casts": 6}],
+            2: [],
+        }
+        fid = _aggregate_side_fidelity([big_good, tiny_bad], (1,), pro_cells, pro_shas)
+        # Pooled JSD is heavily diluted by the 50-order drill (< 0.05), while Macro JSD exposes 0.5000!
+        self.assertLess(fid["overall"]["js_divergence_bits"], 0.05)
+        self.assertAlmostEqual(fid["macro_fidelity"]["macro_js_divergence_bits"], 0.5, places=4)
+        self.assertEqual(
+            fid["caster_spell_activation"]["red_gate_failures"],
+            ["Marine/Marauder (Stimpack)"],
+        )
+        self.assertFalse(fid["caster_spell_activation"]["all_expected_casters_active"])
+
+    def test_pillar_d_noncombat_hygiene_and_anomaly_detectors(self):
+        # 1. Fake repair-hold win with 0 Repair cmds.
+        repair_fake = make_synthetic_case("sc2-ab-t12", "s-t12", p1_rows=[], p2_rows=[])
+        repair_fake["noncombat"] = True
+        repair_fake["is_repair_hold"] = True
+        repair_fake["scoring_mode"] = "repair-hold"
+        repair_fake["repair_orders"] = {1: 0, 2: 0}
+        repair_fake["proxy_p1"] = {"p1_receipts": {"accepted": 20, "rejected": 0}}
+        repair_fake["expected_casters"] = {
+            1: [{"key": "scv_repair", "label": "SCV (Repair on repair-hold)", "unit_count": 12, "casts": 0}],
+            2: [],
+        }
+
+        # 2. Zero-order AFK non-combat objective pass.
+        nc_zero = make_synthetic_case("sc2-nc-03", "s-nc03", p1_rows=[], p2_rows=[])
+        nc_zero["noncombat"] = True
+        nc_zero["scoring_mode"] = "non-combat"
+        nc_zero["combat_orders"] = {1: 0, 2: 0}
+        nc_zero["proxy_p1"] = {"p1_receipts": {"accepted": 0, "rejected": 0}}
+        nc_zero["non_combat_objective"] = {"objective_type": "probe-harass-disrupt", "score": 85.0, "passed": True}
+
+        # 3. Active healthy repair-hold pass (also tests raw string non_combat_objective handling).
+        repair_ok = make_synthetic_case("sc2-ab-t11", "s-t11", p1_rows=[], p2_rows=[])
+        repair_ok["noncombat"] = True
+        repair_ok["is_repair_hold"] = True
+        repair_ok["scoring_mode"] = "repair-hold"
+        repair_ok["non_combat_objective"] = "repair-hold"
+        repair_ok["combat_orders"] = {1: 20, 2: 10}
+        repair_ok["thrash_events"] = {1: 1, 2: 0}
+        repair_ok["repair_orders"] = {1: 6, 2: 0}
+        repair_ok["proxy_p1"] = {"p1_receipts": {"accepted": 20, "rejected": 0}}
+        self.assertTrue(classify_drill({"id": "nc25-01", "scoring_mode": "non-combat", "non_combat_objective": "repair-hold"})["is_repair_hold"])
+
+        pillar_d = _aggregate_noncombat_objectives([repair_fake, nc_zero, repair_ok])
+        self.assertEqual(pillar_d["cases_total"], 3)
+        self.assertEqual(pillar_d["verified_passes"], 1)
+        self.assertEqual(pillar_d["zero_order_failures"], 1)
+        self.assertEqual(pillar_d["repair_zero_failures"], 1)
+
+        # 4. Combat clip with AFK P1, pure-flee P2, low active fight %, zero-damage stalemate, lopsided Draw.
+        bad_combat = make_synthetic_case("bad-film", "s-bad", p1_rows=[], p2_rows=[], p1_lost=0.0, p2_lost=0.0)
+        bad_combat["combat_orders"] = {1: 1, 2: 36}
+        bad_combat["active_fight_pct"] = 0.15
+        bad_combat["fronts"][0].update({"p1_afk": True, "p2_flee_only": True, "p1_alive_loops": 300, "p2_alive_loops": 300})
+        bad_combat["combat_outcome"].update({"winner": "Draw", "end_reason": "timeout", "arena_net_trade": 1200.0})
+        bad_combat["expected_casters"] = {
+            1: [{"key": "adept_shade", "label": "Adept (Psionic Transfer)", "unit_count": 2, "casts": 0}],
+            2: [],
+        }
+
+        anom = _collect_anomalies([repair_fake, nc_zero, repair_ok, bad_combat])
+        codes = anom["counts_by_code"]
+        for expected_code in (
+            "low_command_afk",
+            "zero_offensive_flee",
+            "expected_caster_zero_casts",
+            "low_active_fight_pct",
+            "zero_damage_stalemate",
+            "lopsided_timeout_draw",
+            "repair_hold_zero_repair",
+            "noncombat_zero_orders",
+        ):
+            self.assertGreaterEqual(codes.get(expected_code, 0), 1, f"Missing anomaly code {expected_code}")
+        self.assertIn("bad-film", anom["visual_signoff_required"])
+        self.assertIn("sc2-ab-t12", anom["visual_signoff_required"])
+        self.assertIn("sc2-nc-03", anom["visual_signoff_required"])
+        self.assertNotIn("sc2-ab-t11", anom["visual_signoff_required"])
+
+    def test_d3_per_context_divergence_catches_simpsons_paradox(self):
+        # Appendix A D3 repro: Pro does 100% back at close range (band 0) and 100% attack at far range (band 2).
+        pro_rows = [
+            make_contact_row("p1", "validation", "TvZ", 1, 1, 48, 105, 2 / 12, "back"),
+            make_contact_row("p1", "validation", "TvZ", 1, 2, 48, 105, 2 / 12, "back"),
+            make_contact_row("p2", "validation", "TvZ", 1, 3, 48, 105, 2 / 12, "back"),
+            make_contact_row("p2", "validation", "TvZ", 1, 4, 48, 105, 2 / 12, "back"),
+            make_contact_row("p1", "validation", "TvZ", 1, 5, 48, 105, 10 / 12, "attack"),
+            make_contact_row("p1", "validation", "TvZ", 1, 6, 48, 105, 10 / 12, "attack"),
+            make_contact_row("p2", "validation", "TvZ", 1, 7, 48, 105, 10 / 12, "attack"),
+            make_contact_row("p2", "validation", "TvZ", 1, 8, 48, 105, 10 / 12, "attack"),
+        ]
+        # Opposite bot: 100% attack at close range, 100% back at far range (equal votes).
+        opp_rows = [
+            make_contact_row("b1", "drill", "TvZ", 1, 1, 48, 105, 2 / 12, "attack"),
+            make_contact_row("b1", "drill", "TvZ", 1, 2, 48, 105, 2 / 12, "attack"),
+            make_contact_row("b1", "drill", "TvZ", 1, 3, 48, 105, 10 / 12, "back"),
+            make_contact_row("b1", "drill", "TvZ", 1, 4, 48, 105, 10 / 12, "back"),
+        ]
+        # Identical bot: 100% back at close range, 100% attack at far range.
+        same_rows = [
+            make_contact_row("b2", "drill", "TvZ", 1, 1, 48, 105, 2 / 12, "back"),
+            make_contact_row("b2", "drill", "TvZ", 1, 2, 48, 105, 2 / 12, "back"),
+            make_contact_row("b2", "drill", "TvZ", 1, 3, 48, 105, 10 / 12, "attack"),
+            make_contact_row("b2", "drill", "TvZ", 1, 4, 48, 105, 10 / 12, "attack"),
+        ]
+        pro_cells, _ = collect_cells(pro_rows)
+        opp_cells, _ = collect_cells(opp_rows)
+        same_cells, _ = collect_cells(same_rows)
+
+        opp_res = compare_against_pro(sorted(opp_cells.keys()), pro_cells, opp_cells)
+        same_res = compare_against_pro(sorted(same_cells.keys()), pro_cells, same_cells)
+
+        # Merged action_mix_jsd collapses to 0.0 under Simpson's paradox, while per-context JSD = 1.0 bit!
+        self.assertAlmostEqual(opp_res["action_mix_jsd"], 0.0, places=4)
+        self.assertAlmostEqual(opp_res["per_context_js_divergence_bits"], 1.0, places=4)
+        self.assertAlmostEqual(opp_res["js_divergence_bits"], 1.0, places=4)
+        self.assertAlmostEqual(opp_res["per_context_tv"], 1.0, places=4)
+        self.assertAlmostEqual(opp_res["context_coverage"], 1.0, places=4)
+        self.assertEqual(opp_res["small_sample_contexts"], 2)  # 2 votes < MIN_VOTES=3
+
+        # Identical bot achieves 0.0 on BOTH per-context and action-mix JSD.
+        self.assertAlmostEqual(same_res["per_context_js_divergence_bits"], 0.0, places=4)
+        self.assertAlmostEqual(same_res["js_divergence_bits"], 0.0, places=4)
+        self.assertAlmostEqual(same_res["action_mix_jsd"], 0.0, places=4)
+        self.assertAlmostEqual(same_res["per_context_tv"], 0.0, places=4)
+
+    def test_d6_compare_reports_recomputes_strictly_over_paired_clean_cases(self):
+        pro_rows = [
+            make_contact_row("pr1", "validation", "TvZ", 1, 1, 48, 105, 5 / 12, "attack"),
+            make_contact_row("pr1", "validation", "TvZ", 1, 2, 48, 105, 5 / 12, "back"),
+            make_contact_row("pr2", "validation", "TvZ", 1, 3, 48, 105, 5 / 12, "attack"),
+            make_contact_row("pr2", "validation", "TvZ", 1, 4, 48, 105, 5 / 12, "back"),
+        ]
+        pro_cells, pro_shas = collect_cells(pro_rows)
+
+        c_base_ok = make_synthetic_case(
+            "shared-ok",
+            "sb1",
+            p1_rows=[make_contact_row("sb1", "drill", "TvZ", 1, 1, 48, 105, 5 / 12, "target")],
+            p2_rows=[],
+            p1_lost=200.0,
+            p2_lost=300.0,
+        )
+        c_cand_ok = make_synthetic_case(
+            "shared-ok",
+            "sc1",
+            p1_rows=[make_contact_row("sc1", "drill", "TvZ", 1, 1, 48, 105, 5 / 12, "attack")],
+            p2_rows=[],
+            p1_lost=100.0,
+            p2_lost=400.0,
+        )
+        extra_base = make_synthetic_case(
+            "extra-base-only",
+            "sb2",
+            p1_rows=[make_contact_row("sb2", "drill", "TvZ", 1, 1, 48, 105, 5 / 12, "attack")],
+            p2_rows=[],
+            p1_engaged=False,
+            p2_engaged=False,
+            p1_lost=0.0,
+            p2_lost=5000.0,
+        )
+        dirty_base = make_synthetic_case(
+            "dirty-shared",
+            "sb3",
+            p1_rows=[],
+            p2_rows=[],
+            p1_lost=3000.0,
+            p2_lost=0.0,
+        )
+        dirty_base["clean_setup"] = False
+        dirty_cand = make_synthetic_case(
+            "dirty-shared",
+            "sc3",
+            p1_rows=[],
+            p2_rows=[],
+            p1_lost=0.0,
+            p2_lost=4000.0,
+        )
+        dirty_cand["clean_setup"] = True
+
+        def wrap(label: str, cases: list[dict]) -> dict:
+            return {
+                "label": label,
+                "run_dirs": [f"/tmp/{label}"],
+                "leakage_audit": {"pro_fold": "validation", "unique_drill_origins": 1, "drill_origin_folds": {}, "reserved_catalog_origin_hits": [], "test_fold_warning": None},
+                "pillar_a_engagement": _aggregate_engagement(cases),
+                "pillar_b_pro_fidelity": {
+                    "p1": _aggregate_side_fidelity(cases, (1,), pro_cells, pro_shas),
+                    "p2": _aggregate_side_fidelity(cases, (2,), pro_cells, pro_shas),
+                    "combined": _aggregate_side_fidelity(cases, (1, 2), pro_cells, pro_shas),
+                },
+                "pillar_c_combat_quality": _aggregate_combat_quality(cases) | {"determinism": None},
+                "pillar_d_noncombat_objectives": _aggregate_noncombat_objectives(cases),
+                "anomaly_report": _collect_anomalies(cases),
+                "cases": cases,
+            }
+
+        comp_clean = compare_reports(
+            wrap("base", [c_base_ok]),
+            wrap("cand", [c_cand_ok]),
+            pro_cells=pro_cells,
+            pro_shas=pro_shas,
+        )
+        comp_noisy = compare_reports(
+            wrap("base", [c_base_ok, extra_base, dirty_base]),
+            wrap("cand", [c_cand_ok, dirty_cand]),
+            pro_cells=pro_cells,
+            pro_shas=pro_shas,
+        )
+
+        # Adding an extra baseline-only case and an unclean shared case leaves ALL paired deltas identical!
+        self.assertEqual(comp_noisy["paired_clean_cases"], 1)
+        self.assertEqual(comp_noisy["combat_quality"]["arena_net_trade_total"], comp_clean["combat_quality"]["arena_net_trade_total"])
+        self.assertEqual(comp_noisy["engagement"]["both_sides_engaged_rate"], comp_clean["engagement"]["both_sides_engaged_rate"])
+        self.assertEqual(comp_noisy["pro_fidelity"]["p1"]["per_context_js_divergence_bits"], comp_clean["pro_fidelity"]["p1"]["per_context_js_divergence_bits"])
+        reasons = {e["case"]: e["reason"] for e in comp_noisy["excluded_cases"]}
+        self.assertEqual(reasons, {"extra-base-only": "baseline_only", "dirty-shared": "baseline_unclean_setup"})
+        md = render_compare_markdown(comp_noisy)
+        self.assertIn("Excluded from paired deltas", md)
+        self.assertTrue(all(ord(ch) < 128 for ch in md))
 
 
 if __name__ == "__main__":

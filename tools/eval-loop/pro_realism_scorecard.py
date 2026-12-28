@@ -1,9 +1,13 @@
-"""Symmetric Pro-Realism Scorecard for evaluating BOTH P1 and P2 in SC2 tactics drills.
+"""Symmetric 4-Pillar Pro-Realism Scorecard for evaluating BOTH P1 and P2 in SC2 drills.
 
-Computes three evaluation pillars directly from saved SC2 drill directories:
-  - Pillar A: Engagement validity (both sides issuing local combat orders on every front)
-  - Pillar B: Pro behavioral fidelity vs held-out pro replays (default: validation fold)
+Computes four unhackable evaluation pillars plus an automated per-clip anomaly report:
+  - Pillar A: Active engagement validity (balanced front centering, worker-rush support,
+    rejecting pure-flee Move-only and 1-click AFK clips, plus active-fight-time fraction)
+  - Pillar B: Pro behavioral fidelity vs held-out pro replays (pooled + macro per-scenario
+    JSD + Per-Caster Spell Activation Table for BOTH P1 & P2 with RED gate on 0% casters)
   - Pillar C: Combat quality, worker survival, and optional deterministic replay checks
+  - Pillar D: Non-combat & specialized objectives (repair-hold, support-survival,
+    building-cleanup, sc2-nc-*) with active-control and pro-hygiene gates
 """
 
 from __future__ import annotations
@@ -55,7 +59,7 @@ from pair_events import extract as tracker_rows
 from replay_apm import EVENTS as APM_EVENTS
 from replay_apm import peak as peak_window
 from replay_commands import COMMAND, expand_commands, record_player
-from spell_timeline import ability_catalog
+from spell_timeline import WIRE_ABILITY_NAMES, ability_catalog
 
 SITE_RADIUS = 12.0
 KL_EPS = 1e-4
@@ -63,8 +67,100 @@ THRASH_WINDOW = 16
 RETREAT_WINDOW = 36
 MAX_DRIFT_TILES = 8.0
 DEFAULT_SPEED_PER_16 = 2.8125
+AFK_MIN_ACTIVE_LOOPS = 112
+AFK_MAX_ORDERS = 2
+LOW_ACTIVE_FIGHT_THRESHOLD = 0.25
+LOPSIDED_DRAW_TRADE_MIN = 500.0
 WORKERS_NORM = {"scv", "probe", "drone", "droneburrowed", "mule"}
 BROODLING_NAMES = {"broodling"}
+TOWNHALLS_NORM = {
+    "commandcenter",
+    "orbitalcommand",
+    "planetaryfortress",
+    "commandcenterflying",
+    "orbitalcommandflying",
+    "nexus",
+    "hatchery",
+    "lair",
+    "hive",
+}
+NON_FRONT_UTILITY = {
+    "mineralfield",
+    "mineralfield750",
+    "richmineralfield",
+    "richmineralfield750",
+    "mineralcrystal",
+    "vespenegeyser",
+    "spaceplatformgeyser",
+    "protossvespenegeyser",
+    "purifiervespenegeyser",
+    "shakurasvespenegeyser",
+    "richvespenegeyser",
+    "destructiblerock",
+    "larva",
+    "egg",
+    "broodling",
+    "kd8charge",
+    "forcefield",
+    "adeptphaseshift",
+    "ravagercorrosivebile",
+}
+UNARMED_SUPPORT_NORM = {
+    "overlord",
+    "overlordtransport",
+    "overseer",
+    "overseersiegemode",
+    "observer",
+    "observersiegemode",
+    "medivac",
+    "warpprism",
+    "warpprismphasing",
+    "changeling",
+    "changelingzealot",
+    "changelingmarine",
+    "changelingmarineshield",
+    "changelingzergling",
+    "changelingzerglingwings",
+    "larva",
+    "egg",
+    "mule",
+}
+NONCOMBAT_MODES = {
+    "survival",
+    "support-survival",
+    "non-combat",
+    "noncombat",
+    "repair-hold",
+    "building-cleanup",
+}
+NONCOMBAT_CATEGORIES = {
+    "support-survival",
+    "noncombat",
+    "non-combat",
+    "repair-hold",
+    "building-cleanup",
+}
+SCORECARD_COMBAT_ABILITIES = CONTACT_ABILITIES | {
+    "Repair",
+    "Revelation",
+    "Neural Parasite",
+    "Steady Targeting",
+}
+# (archetype_key, display_label, unit_types_norm, expected_abilities, req_upgrade_lower, req_mode)
+EXPECTED_CASTER_ARCHETYPES = (
+    ("terran_bio_stim", "Marine/Marauder (Stimpack)", frozenset({"marine", "marauder"}), frozenset({"Stimpack"}), "stimpack", None),
+    ("stalker_blink", "Stalker (Blink)", frozenset({"stalker"}), frozenset({"Blink"}), "blinktech", None),
+    ("adept_shade", "Adept (Psionic Transfer)", frozenset({"adept"}), frozenset({"Psionic Transfer"}), None, None),
+    ("reaper_kd8", "Reaper (KD8 Charge)", frozenset({"reaper"}), frozenset({"KD8 Charge"}), None, None),
+    ("ghost_snipe_emp", "Ghost (Snipe / EMP)", frozenset({"ghost"}), frozenset({"Steady Targeting", "EMP Round"}), None, None),
+    ("infestor_fungal", "Infestor (Fungal / Neural)", frozenset({"infestor", "infestorburrowed"}), frozenset({"Fungal Growth", "Neural Parasite"}), None, None),
+    ("queen_transfuse", "Queen (Transfuse)", frozenset({"queen"}), frozenset({"Transfuse"}), None, None),
+    ("ht_storm_fb", "HighTemplar (Storm / Feedback)", frozenset({"hightemplar"}), frozenset({"Psionic Storm", "Feedback"}), None, None),
+    ("ravager_bile", "Ravager (Corrosive Bile)", frozenset({"ravager"}), frozenset({"Corrosive Bile"}), None, None),
+    ("sentry_spells", "Sentry (ForceField / GShield)", frozenset({"sentry"}), frozenset({"Force Field", "Guardian Shield"}), None, None),
+    ("oracle_spells", "Oracle (Pulsar / Rev / Ward)", frozenset({"oracle"}), frozenset({"Pulsar Beam On", "Revelation", "Stasis Ward"}), None, None),
+    ("scv_repair", "SCV (Repair on repair-hold)", frozenset({"scv"}), frozenset({"Repair"}), None, "repair-hold"),
+)
 DEFAULT_ARENA_ROOT = Path("/home/sjaconette/sc2-local-arena")
 DEFAULT_PRO_FILES = (
     DEFAULT_ARENA_ROOT / "eval-loop/runtime/checks/unlock-1514/micro/clean-old.gz",
@@ -289,25 +385,41 @@ def compare_against_pro(
     pro_cells: dict[tuple, CellSupport],
     bot_cells: dict[tuple, CellSupport],
 ) -> dict:
-    """Compute matched-context divergence metrics (JSD, TV, KL, kiting, direct ratio)."""
+    """Compute per-context divergence (D3) plus marginal action-mix JSD, kiting, and direct ratio."""
     raw_bot = CellSupport()
     for k in keys:
         if k in bot_cells:
             raw_bot.merge(bot_cells[k])
+    total_bot_contexts = sum(1 for k in keys if k in bot_cells)
     paired = [k for k in keys if k in bot_cells and k in pro_cells and pro_cells[k].enough_pro()]
     matched_bot = CellSupport()
     matched_pro = CellSupport()
     pro_reweighted: Counter = Counter()
     close_mid_bot: Counter = Counter()
     close_mid_pro: Counter = Counter()
+    per_ctx_jsd_num = 0.0
+    per_ctx_tv_num = 0.0
+    per_ctx_kl_num = 0.0
+    per_ctx_weight = 0.0
+    small_sample_contexts = 0
+    small_sample_votes = 0.0
 
     for k in paired:
         b_cell = bot_cells[k]
         p_cell = pro_cells[k]
         matched_bot.merge(b_cell)
         matched_pro.merge(p_cell)
+        b_shares_k = b_cell.shares()
         p_shares = p_cell.shares()
         b_weight = b_cell.weight
+        if b_shares_k and p_shares and b_weight > 0.0:
+            per_ctx_jsd_num += b_weight * js_divergence_bits(b_shares_k, p_shares)
+            per_ctx_tv_num += b_weight * total_variation(b_shares_k, p_shares)
+            per_ctx_kl_num += b_weight * kl_divergence(b_shares_k, p_shares)
+            per_ctx_weight += b_weight
+            if b_weight < MIN_VOTES - 1e-9:
+                small_sample_contexts += 1
+                small_sample_votes += b_weight
         for action, share in p_shares.items():
             pro_reweighted[action] += share * b_weight
         band = k[3]
@@ -317,10 +429,30 @@ def compare_against_pro(
                 close_mid_pro[action] += share * b_weight
 
     coverage = (matched_bot.weight / raw_bot.weight) if raw_bot.weight > 0.0 else None
+    context_coverage = (len(paired) / total_bot_contexts) if total_bot_contexts > 0 else None
     bot_shares = matched_bot.shares()
     pro_shares = (
         {a: pro_reweighted[a] / matched_bot.weight for a in ACTIONS}
         if matched_bot.weight > 0.0
+        else None
+    )
+
+    per_ctx_jsd = round(per_ctx_jsd_num / per_ctx_weight, 4) if per_ctx_weight > 0.0 else None
+    per_ctx_tv = round(per_ctx_tv_num / per_ctx_weight, 4) if per_ctx_weight > 0.0 else None
+    per_ctx_kl = round(per_ctx_kl_num / per_ctx_weight, 4) if per_ctx_weight > 0.0 else None
+    mix_jsd = (
+        round(js_divergence_bits(bot_shares, pro_shares), 4)
+        if bot_shares and pro_shares
+        else None
+    )
+    mix_tv = (
+        round(total_variation(bot_shares, pro_shares), 4)
+        if bot_shares and pro_shares
+        else None
+    )
+    mix_kl = (
+        round(kl_divergence(bot_shares, pro_shares), 4)
+        if bot_shares and pro_shares
         else None
     )
 
@@ -343,29 +475,28 @@ def compare_against_pro(
         "matched_bot": matched_bot.record(),
         "matched_pro_support": matched_pro.record(),
         "vote_coverage": round(coverage, 4) if coverage is not None else None,
+        "context_coverage": round(context_coverage, 4) if context_coverage is not None else None,
         "matched_contexts": len(paired),
-        "total_bot_contexts": sum(1 for k in keys if k in bot_cells),
+        "total_bot_contexts": total_bot_contexts,
+        "small_sample_contexts": small_sample_contexts,
+        "small_sample_vote_share": (
+            round(small_sample_votes / per_ctx_weight, 4) if per_ctx_weight > 0.0 else None
+        ),
         "bot_shares_matched": (
             {a: round(v, 6) for a, v in bot_shares.items()} if bot_shares else None
         ),
         "pro_shares_reweighted": (
             {a: round(v, 6) for a, v in pro_shares.items()} if pro_shares else None
         ),
-        "js_divergence_bits": (
-            round(js_divergence_bits(bot_shares, pro_shares), 4)
-            if bot_shares and pro_shares
-            else None
-        ),
-        "total_variation": (
-            round(total_variation(bot_shares, pro_shares), 4)
-            if bot_shares and pro_shares
-            else None
-        ),
-        "kl_bot_to_pro_nats": (
-            round(kl_divergence(bot_shares, pro_shares), 4)
-            if bot_shares and pro_shares
-            else None
-        ),
+        "per_context_js_divergence_bits": per_ctx_jsd,
+        "per_context_tv": per_ctx_tv,
+        "per_context_kl": per_ctx_kl,
+        "action_mix_jsd": mix_jsd,
+        "action_mix_tv": mix_tv,
+        "action_mix_kl": mix_kl,
+        "js_divergence_bits": per_ctx_jsd,
+        "total_variation": per_ctx_tv,
+        "kl_bot_to_pro_nats": per_ctx_kl,
         "direct_to_attack_ratio": {
             "bot_matched": (
                 round(direct_to_attack_ratio(bot_shares), 4)
@@ -482,8 +613,72 @@ def case_origins(folder: Path, row: dict) -> list[str]:
     return sorted(set(origins))
 
 
+def _is_beacon_or_neutral(norm: str) -> bool:
+    return norm.startswith("beacon") or norm in NON_FRONT_UTILITY
+
+
+def classify_drill(row: dict) -> dict:
+    """Classify drill scoring mode, combat family, worker tactics, and non-combat status."""
+    cid = str(row.get("id") or "").lower()
+    scoring_mode = str(row.get("scoring_mode") or "combat").lower()
+    category = str(row.get("category") or "").lower()
+    raw_nc_obj = row.get("non_combat_objective")
+    nc_obj_name = (
+        str(raw_nc_obj.get("objective_type") or raw_nc_obj.get("type") or "").lower()
+        if isinstance(raw_nc_obj, dict)
+        else str(raw_nc_obj or "").lower()
+    )
+    is_repair_hold = bool(
+        scoring_mode == "repair-hold"
+        or nc_obj_name == "repair-hold"
+        or "repair-hold" in cid
+        or "repair-hold" in category
+        or ("repair" in cid and "scv" in cid)
+    )
+    is_worker_rush = bool(
+        scoring_mode in ("worker-rush", "worker-rush-offense", "worker-rush-defense")
+        or "worker-rush" in category
+        or "worker-rush" in cid
+        or "probe-hold" in cid
+        or "drone-drill" in cid
+        or "scv-hold" in cid
+        or "drone-hold" in cid
+        or cid.startswith("sc2-nc-06")
+    )
+    is_mineral_defense = scoring_mode == "mineral-defense"
+    is_worker_runby = scoring_mode == "worker-runby"
+    is_noncombat = bool(
+        (scoring_mode in NONCOMBAT_MODES or category in NONCOMBAT_CATEGORIES or is_repair_hold)
+        and not is_worker_rush
+    )
+    return {
+        "scoring_mode": "repair-hold" if is_repair_hold else scoring_mode,
+        "category": category,
+        "is_repair_hold": is_repair_hold,
+        "is_worker_rush": is_worker_rush,
+        "is_mineral_defense": is_mineral_defense,
+        "is_worker_runby": is_worker_runby,
+        "is_noncombat": is_noncombat,
+        "include_worker_tactics": bool(is_worker_rush or is_repair_hold or is_mineral_defense),
+    }
+
+
+def _balanced_center(p1_pts: list[tuple[float, float]], p2_pts: list[tuple[float, float]]) -> tuple[float, float]:
+    """Compute equal-weighted midpoint between P1 and P2 centroids when both exist."""
+    c1 = (sum(p[0] for p in p1_pts) / len(p1_pts), sum(p[1] for p in p1_pts) / len(p1_pts)) if p1_pts else None
+    c2 = (sum(p[0] for p in p2_pts) / len(p2_pts), sum(p[1] for p in p2_pts) / len(p2_pts)) if p2_pts else None
+    if c1 is not None and c2 is not None:
+        return (0.5 * (c1[0] + c2[0]), 0.5 * (c1[1] + c2[1]))
+    if c1 is not None:
+        return c1
+    if c2 is not None:
+        return c2
+    return (0.0, 0.0)
+
+
 def required_fronts(row: dict, units: dict[int, list], start_loop: int) -> list[dict]:
-    """Identify required tactical fronts and their centers + starting tags."""
+    """Identify required tactical fronts and their balanced centers + starting tags."""
+    drill_info = classify_drill(row)
     concurrent = (row.get("concurrent") or {}).get("fights") or []
     if concurrent:
         fronts = []
@@ -500,6 +695,7 @@ def required_fronts(row: dict, units: dict[int, list], start_loop: int) -> list[
                     "p2_tags": p2_tags,
                     "ours_first_reset": fight.get("ours_first_reset"),
                     "distant_attack_moves": fight.get("distant_attack_moves"),
+                    "worker_front": False,
                 }
             )
         return fronts
@@ -519,7 +715,8 @@ def required_fronts(row: dict, units: dict[int, list], start_loop: int) -> list[
             for tag, rec in units.items():
                 if not alive(rec, start_loop):
                     continue
-                if normalize_unit(unit_form(rec, start_loop)) in WORKERS_NORM:
+                norm = normalize_unit(unit_form(rec, start_loop))
+                if _is_beacon_or_neutral(norm) or norm in WORKERS_NORM or norm in TOWNHALLS_NORM:
                     continue
                 closest = min(centers, key=lambda s: math.dist(centers[s], (rec[3], rec[4])))
                 if closest == site:
@@ -537,38 +734,79 @@ def required_fronts(row: dict, units: dict[int, list], start_loop: int) -> list[
                         "first_guard_reset_loop"
                     ),
                     "distant_attack_moves": None,
+                    "worker_front": False,
                 }
             )
         return fronts
 
-    # Single-front scenario: center on starting combat units.
-    pts = []
-    p1_tags = set()
-    p2_tags = set()
+    # Single-front scenario: center symmetrically on starting combat units, with clean
+    # worker fallback (excluding invisible Beacon* units and anchor TownHalls).
+    p1_pts: list[tuple[float, float]] = []
+    p2_pts: list[tuple[float, float]] = []
+    p1_tags: set[int] = set()
+    p2_tags: set[int] = set()
+    used_workers = False
     snap = (row.get("fight_snapshots") or {}).get("start") or {}
-    for side_key, target_set in (("p1", p1_tags), ("p2", p2_tags)):
-        for u in snap.get(side_key) or []:
-            if normalize_unit(u.get("type", "")) in WORKERS_NORM:
+
+    def _collect_from_snap(include_workers: bool, include_halls: bool) -> None:
+        for side_key, pts_out, tags_out in (("p1", p1_pts, p1_tags), ("p2", p2_pts, p2_tags)):
+            if pts_out:
                 continue
-            pts.append((float(u["x"]), float(u["y"])))
-            if "tag" in u:
-                target_set.add(int(u["tag"]) & 0xFFFFFFFF)
-    if not pts:
-        for tag, rec in units.items():
-            if not alive(rec, start_loop):
+            for u in snap.get(side_key) or []:
+                norm = normalize_unit(u.get("type", ""))
+                if _is_beacon_or_neutral(norm):
+                    continue
+                if not include_workers and norm in WORKERS_NORM:
+                    continue
+                if not include_halls and norm in TOWNHALLS_NORM:
+                    continue
+                pts_out.append((float(u["x"]), float(u["y"])))
+                if "tag" in u:
+                    tags_out.add(int(u["tag"]) & 0xFFFFFFFF)
+
+    def _collect_from_units(include_workers: bool, include_halls: bool) -> None:
+        for side_id, pts_out, tags_out in ((1, p1_pts, p1_tags), (2, p2_pts, p2_tags)):
+            if pts_out:
                 continue
-            if normalize_unit(unit_form(rec, start_loop)) in WORKERS_NORM:
-                continue
-            pts.append((float(rec[3]), float(rec[4])))
-            if rec[0] == 1:
-                p1_tags.add(tag)
-            elif rec[0] == 2:
-                p2_tags.add(tag)
-    center = (
-        (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
-        if pts
-        else (0.0, 0.0)
-    )
+            for tag, rec in units.items():
+                if rec[0] != side_id or not alive(rec, start_loop):
+                    continue
+                norm = normalize_unit(unit_form(rec, start_loop))
+                if _is_beacon_or_neutral(norm):
+                    continue
+                if not include_workers and norm in WORKERS_NORM:
+                    continue
+                if not include_halls and norm in TOWNHALLS_NORM:
+                    continue
+                pts_out.append((float(rec[3]), float(rec[4])))
+                tags_out.add(tag)
+
+    if drill_info["is_repair_hold"]:
+        _collect_from_snap(include_workers=True, include_halls=True)
+        _collect_from_units(include_workers=True, include_halls=True)
+        used_workers = True
+    elif drill_info["is_worker_rush"]:
+        _collect_from_snap(include_workers=True, include_halls=False)
+        _collect_from_units(include_workers=True, include_halls=False)
+        used_workers = True
+    else:
+        _collect_from_snap(include_workers=False, include_halls=False)
+        if not p1_pts or not p2_pts:
+            before = (bool(p1_pts), bool(p2_pts))
+            _collect_from_snap(include_workers=True, include_halls=False)
+            if (bool(p1_pts), bool(p2_pts)) != before:
+                used_workers = True
+        if not p1_pts or not p2_pts:
+            _collect_from_units(include_workers=False, include_halls=False)
+        if not p1_pts or not p2_pts:
+            before = (bool(p1_pts), bool(p2_pts))
+            _collect_from_units(include_workers=True, include_halls=False)
+            if (bool(p1_pts), bool(p2_pts)) != before:
+                used_workers = True
+        if not p1_pts or not p2_pts:
+            _collect_from_units(include_workers=True, include_halls=True)
+
+    center = _balanced_center(p1_pts, p2_pts)
     return [
         {
             "name": "front-1",
@@ -577,6 +815,7 @@ def required_fronts(row: dict, units: dict[int, list], start_loop: int) -> list[
             "p2_tags": p2_tags,
             "ours_first_reset": None,
             "distant_attack_moves": None,
+            "worker_front": used_workers,
         }
     ]
 
@@ -597,12 +836,13 @@ def _extract_proxy_telemetry(folder: Path, row: dict) -> dict | None:
     start = int(row["start_loop"])
     end = int(row["end_loop"])
 
-    def _count_receipts(path: Path) -> dict | None:
+    def _count_receipts(path: Path) -> tuple[dict | None, dict[str, int]]:
         if not path.is_file():
-            return None
+            return None, {}
         payload = json.loads(path.read_bytes())
         accepted = 0
         rejected = 0
+        wire_abils: Counter = Counter()
         for tick_str, cmds in payload.items():
             t = int(tick_str)
             if not (start <= t <= end):
@@ -611,12 +851,15 @@ def _extract_proxy_telemetry(folder: Path, row: dict) -> dict | None:
                 res = cmd.get("result")
                 if res == 1:
                     accepted += 1
+                    ab_id = cmd.get("ability")
+                    if ab_id in WIRE_ABILITY_NAMES:
+                        wire_abils[WIRE_ABILITY_NAMES[ab_id]] += 1
                 elif res is not None:
                     rejected += 1
-        return {"accepted": accepted, "rejected": rejected}
+        return {"accepted": accepted, "rejected": rejected}, dict(wire_abils)
 
-    p1_counts = _count_receipts(sent_path)
-    p2_counts = _count_receipts(p2_sent_path)
+    p1_counts, p1_wire_abils = _count_receipts(sent_path)
+    p2_counts, p2_wire_abils = _count_receipts(p2_sent_path)
 
     reload_intervals = 0
     kited_intervals = 0
@@ -671,6 +914,8 @@ def _extract_proxy_telemetry(folder: Path, row: dict) -> dict | None:
     return {
         "p1_receipts": p1_counts,
         "p2_receipts": p2_counts,
+        "p1_wire_abilities": p1_wire_abils,
+        "p2_wire_abilities": p2_wire_abils,
         "first_weapon_reset_loop": first_reset,
         "reload_intervals": reload_intervals,
         "kited_intervals": kited_intervals,
@@ -728,12 +973,20 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             protocol.decode_replay_game_events(archive.read_file("replay.game.events"))
         )
         users: dict[int, int] = {}
+        upgrades_by_side: dict[int, set[str]] = {1: set(), 2: set()}
         for ev in tracker:
-            if ev["_event"].endswith("SPlayerSetupEvent"):
+            ev_kind = ev["_event"]
+            if ev_kind.endswith("SPlayerSetupEvent"):
                 record_player(users, ev)
+            elif ev_kind.endswith("SUpgradeEvent"):
+                pid = ev.get("m_playerId")
+                raw_up = ev.get("m_upgradeTypeName")
+                if pid in (1, 2) and raw_up:
+                    up_name = raw_up.decode(errors="replace") if isinstance(raw_up, bytes) else str(raw_up)
+                    upgrades_by_side[pid].add(up_name.lower())
         orders = command_rows(tracker, events, build)
         data = tracker_rows(tracker, (), scenario=True)
-        abilities = ability_catalog(build)
+        abilities = ability_catalog(build, include_worker_gather=True)
 
         # Align expanded raw command events with decoded orders to identify all combat spells.
         raw_cmds = [
@@ -797,8 +1050,10 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
     pos_ticks = sorted(pos_by_tick)
     pos_cursor = 0
 
+    drill_info = classify_drill(row)
     fronts = required_fronts(row, units, start_loop)
     front_local_orders: dict[tuple[str, int], int] = Counter()
+    front_offensive_orders: dict[tuple[str, int], int] = Counter()
     front_first_order: dict[tuple[str, int], int] = {}
     front_leaked_units: dict[tuple[str, int], set[int]] = defaultdict(set)
 
@@ -806,6 +1061,9 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
     contact_rows: dict[int, list] = {1: [], 2: []}
     ability_counts: dict[int, Counter] = {1: Counter(), 2: Counter()}
     combat_order_counts: dict[int, int] = {1: 0, 2: 0}
+    offensive_order_counts: dict[int, int] = {1: 0, 2: 0}
+    repair_order_counts: dict[int, int] = {1: 0, 2: 0}
+    mineral_walk_order_counts: dict[int, int] = {1: 0, 2: 0}
     thrash_events: dict[int, int] = {1: 0, 2: 0}
     disengage_ratios: dict[int, list[float]] = {1: [], 2: []}
     past_action: dict[tuple[int, int], tuple[int, str]] = {}
@@ -854,10 +1112,21 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             pos_state[target][1] = float(snap_pt[0])
             pos_state[target][2] = float(snap_pt[1])
 
-        is_combat_ability = abil_name in CONTACT_ABILITIES or action == "blink"
-        is_combat_action = action in ("target", "attack", "move", "hold", "blink") or is_combat_ability
+        is_combat_ability = abil_name in SCORECARD_COMBAT_ABILITIES or action == "blink"
+        is_worker_gather = abil_name == "MineralWalk/Gather"
+        is_worker_tactical = is_worker_gather and drill_info["include_worker_tactics"]
+        is_combat_action = (
+            action in ("target", "attack", "move", "hold", "blink")
+            or is_combat_ability
+            or is_worker_tactical
+        )
         if not is_combat_action:
             continue
+        is_offensive_action = (
+            action in ("target", "attack", "blink")
+            or is_combat_ability
+            or is_worker_tactical
+        )
 
         # Causally snapshot all living units at tick.
         cur_pos: dict[int, tuple[float, float]] = {}
@@ -880,6 +1149,12 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             dest_pt = cur_pos[target]
 
         combat_order_counts[side] += 1
+        if is_offensive_action:
+            offensive_order_counts[side] += 1
+        if abil_name == "Repair":
+            repair_order_counts[side] += 1
+        if is_worker_gather:
+            mineral_walk_order_counts[side] += 1
         if is_combat_ability:
             ability_counts[side][abil_name or "Blink"] += 1
 
@@ -897,9 +1172,20 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             # with actor or destination within SITE_RADIUS, OR targets a living enemy on that front.
             target_on_front = action == "target" and target in foe_tags
             if (actor_near or dest_near or target_on_front) and (
-                dest_near or target_on_front or (actor_near and (action in ("hold", "blink") or is_combat_ability))
+                dest_near
+                or target_on_front
+                or (
+                    actor_near
+                    and (
+                        action in ("hold", "blink")
+                        or is_combat_ability
+                        or is_worker_tactical
+                    )
+                )
             ):
                 front_local_orders[fname, side] += 1
+                if is_offensive_action:
+                    front_offensive_orders[fname, side] += 1
                 front_first_order.setdefault((fname, side), tick - start_loop)
             elif (
                 member_selected
@@ -1037,14 +1323,77 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
                 p2_tracker_lost += val
 
     proxy_p1 = _extract_proxy_telemetry(folder, row)
+    wire_abils = {
+        1: (proxy_p1 or {}).get("p1_wire_abilities") or {},
+        2: (proxy_p1 or {}).get("p2_wire_abilities") or {},
+    }
+    for s in (1, 2):
+        # Wire fallback when SC2 API emitted accepted Repair/Snipe/etc. not captured in replay links.
+        for ab_name, cnt in wire_abils[s].items():
+            if ab_name == "Repair":
+                repair_order_counts[s] = max(repair_order_counts[s], cnt)
+            elif ab_name == "MineralWalk/Gather":
+                mineral_walk_order_counts[s] = max(mineral_walk_order_counts[s], cnt)
+            if ab_name in SCORECARD_COMBAT_ABILITIES and ability_counts[s][ab_name] == 0 and cnt > 0:
+                ability_counts[s][ab_name] = cnt
+
+    # Starting unit types per side (excluding invisible Beacons and neutral resources).
+    starting_unit_types: dict[int, Counter] = {1: Counter(), 2: Counter()}
+    for side_id, side_key in ((1, "p1"), (2, "p2")):
+        for u in snap_start.get(side_key) or []:
+            norm = normalize_unit(u.get("type", ""))
+            if norm and not _is_beacon_or_neutral(norm):
+                starting_unit_types[side_id][norm] += 1
+        if not starting_unit_types[side_id]:
+            for rec in units.values():
+                if rec[0] != side_id or not alive(rec, start_loop):
+                    continue
+                norm = normalize_unit(unit_form(rec, start_loop))
+                if norm and not _is_beacon_or_neutral(norm):
+                    starting_unit_types[side_id][norm] += 1
+
+    # Merge any explicit scenario metadata upgrades with replay SUpgradeEvent truth.
+    for side_id, up_key in ((1, "p1_upgrades"), (2, "p2_upgrades")):
+        for raw_up in row.get(up_key) or []:
+            upgrades_by_side[side_id].add(str(raw_up).lower())
+
+    # Expected caster archetype activation per side.
+    expected_casters: dict[int, list[dict]] = {1: [], 2: []}
+    for side_id in (1, 2):
+        present_types = starting_unit_types[side_id]
+        for key, label, unit_set, abil_set, req_upgrade, req_mode in EXPECTED_CASTER_ARCHETYPES:
+            if req_mode is not None:
+                if req_mode == "repair-hold" and not drill_info["is_repair_hold"]:
+                    continue
+                if req_mode != "repair-hold" and drill_info["scoring_mode"] != req_mode:
+                    continue
+            matched_units = sum(present_types[u] for u in unit_set if u in present_types)
+            if matched_units <= 0:
+                continue
+            if req_upgrade is not None and req_upgrade not in upgrades_by_side[side_id]:
+                continue
+            casts = sum(ability_counts[side_id].get(ab, 0) for ab in abil_set)
+            expected_casters[side_id].append(
+                {
+                    "key": key,
+                    "label": label,
+                    "unit_count": matched_units,
+                    "casts": casts,
+                }
+            )
+
     compat = row.get("base75689_compat") or {}
     policy_meta = {
         k: row.get(k, report.get(k))
         for k in (
             "p1_combat_policy",
             "p2_combat_policy",
+            "p1_resolved_combat_policy",
+            "p2_resolved_combat_policy",
             "p1_pro_weights_sha256",
             "p2_pro_weights_sha256",
+            "p1_reported_pro_weights_sha256",
+            "p2_reported_pro_weights_sha256",
             "p1_temperature",
             "p2_temperature",
         )
@@ -1053,19 +1402,102 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
     active_loops = max(1, end_loop - start_loop)
     active_minutes = active_loops / 1344.0
 
-    # Assemble per-front engagement summary.
+    # Active fight time fraction (excludes dead post-wipe mining/idle tail).
+    side_last_combat = {}
+    last_worker_death = start_loop
+    for side_id in (1, 2):
+        c_tags = []
+        w_tags = []
+        for utag, rec in units.items():
+            if rec[0] != side_id or not alive(rec, start_loop):
+                continue
+            norm = normalize_unit(unit_form(rec, start_loop))
+            if _is_beacon_or_neutral(norm) or norm in TOWNHALLS_NORM:
+                continue
+            if norm in WORKERS_NORM:
+                w_tags.append(utag)
+                if rec[5] is not None and start_loop < rec[5] <= end_loop:
+                    last_worker_death = max(last_worker_death, int(rec[5]))
+            else:
+                c_tags.append(utag)
+        track_tags = w_tags if (drill_info["is_worker_rush"] or not c_tags) else c_tags
+        if not track_tags or any(units[t][5] is None or units[t][5] > end_loop for t in track_tags):
+            side_last_combat[side_id] = end_loop
+        else:
+            side_last_combat[side_id] = max(
+                int(units[t][5]) for t in track_tags if units[t][5] is not None
+            )
+    fight_end_loop = max(
+        min(side_last_combat[1], side_last_combat[2]),
+        last_worker_death,
+    )
+    active_fight_loops = max(1, min(end_loop, fight_end_loop) - start_loop)
+    active_fight_pct = round(min(1.0, active_fight_loops / active_loops), 4)
+
+    # Assemble per-front engagement summary (strict active engagement + legacy raw).
     front_summaries = []
     for fr in fronts:
         fname = fr["name"]
         p1_start_n = len(fr["p1_tags"])
         p2_start_n = len(fr["p2_tags"])
+
+        def _front_side_eval(side_id: int, tags_set: set[int], front_name: str = fname) -> dict:
+            local_n = front_local_orders[front_name, side_id]
+            off_n = front_offensive_orders[front_name, side_id]
+            raw_eng = local_n > 0
+            if tags_set:
+                last_alive = max(
+                    (
+                        end_loop
+                        if (t not in units or units[t][5] is None or units[t][5] > end_loop)
+                        else int(units[t][5])
+                    )
+                    for t in tags_set
+                )
+                alive_l = max(0, min(end_loop, last_alive) - start_loop)
+                has_armed = any(
+                    normalize_unit(unit_form(units[t], start_loop)) not in UNARMED_SUPPORT_NORM
+                    for t in tags_set
+                    if t in units
+                )
+            else:
+                alive_l = active_loops
+                has_armed = True
+            flee_only = raw_eng and has_armed and off_n == 0
+            afk_flag = (alive_l > AFK_MIN_ACTIVE_LOOPS) and (local_n <= AFK_MAX_ORDERS)
+            active_eng = raw_eng and (not flee_only) and (not afk_flag)
+            return {
+                "local": local_n,
+                "offensive": off_n,
+                "raw_engaged": raw_eng,
+                "active_engaged": active_eng,
+                "flee_only": flee_only,
+                "afk": afk_flag,
+                "alive_loops": alive_l,
+                "has_armed": has_armed,
+            }
+
+        ev1 = _front_side_eval(1, fr["p1_tags"])
+        ev2 = _front_side_eval(2, fr["p2_tags"])
         front_summaries.append(
             {
                 "front": fname,
-                "p1_local_orders": front_local_orders[fname, 1],
-                "p2_local_orders": front_local_orders[fname, 2],
-                "p1_engaged": front_local_orders[fname, 1] > 0,
-                "p2_engaged": front_local_orders[fname, 2] > 0,
+                "center": [round(fr["center"][0], 2), round(fr["center"][1], 2)],
+                "worker_front": bool(fr.get("worker_front", False)),
+                "p1_local_orders": ev1["local"],
+                "p2_local_orders": ev2["local"],
+                "p1_offensive_orders": ev1["offensive"],
+                "p2_offensive_orders": ev2["offensive"],
+                "p1_raw_engaged": ev1["raw_engaged"],
+                "p2_raw_engaged": ev2["raw_engaged"],
+                "p1_engaged": ev1["active_engaged"],
+                "p2_engaged": ev2["active_engaged"],
+                "p1_flee_only": ev1["flee_only"],
+                "p2_flee_only": ev2["flee_only"],
+                "p1_afk": ev1["afk"],
+                "p2_afk": ev2["afk"],
+                "p1_alive_loops": ev1["alive_loops"],
+                "p2_alive_loops": ev2["alive_loops"],
                 "p1_first_local_order_loop": front_first_order.get((fname, 1)),
                 "p2_first_local_order_loop": front_first_order.get((fname, 2)),
                 "p1_first_weapon_reset_loop": fr["ours_first_reset"],
@@ -1076,10 +1508,7 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             }
         )
 
-    is_noncombat = bool(
-        row.get("scoring_mode") in ("survival", "support-survival")
-        or row.get("category") in ("support-survival", "noncombat")
-    )
+    is_noncombat = drill_info["is_noncombat"]
     interrupted = (
         row.get("end_reason") in INTERRUPTED_ENDS
         or row.get("win_type") in ("error", "invalid_setup")
@@ -1088,6 +1517,8 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
     clean_setup = (not interrupted) and (broodlings_at_release == 0) and bool(two_base_ok)
     p1_all_fronts = bool(front_summaries) and all(f["p1_engaged"] for f in front_summaries)
     p2_all_fronts = bool(front_summaries) and all(f["p2_engaged"] for f in front_summaries)
+    p1_raw_all_fronts = bool(front_summaries) and all(f["p1_raw_engaged"] for f in front_summaries)
+    p2_raw_all_fronts = bool(front_summaries) and all(f["p2_raw_engaged"] for f in front_summaries)
 
     # Defender roster label (for stratified Pillar C reporting).
     roster_counts = row.get("p1_start_types")
@@ -1147,6 +1578,19 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
             "hall_outcomes": dict(halls),
         }
 
+    raw_nc = row.get("non_combat_objective") or row.get("objective_eval")
+    if isinstance(raw_nc, dict):
+        nc_objective_payload = raw_nc
+    elif raw_nc is not None or row.get("non_combat_score") is not None or row.get("non_combat_metrics") is not None:
+        nc_objective_payload = {
+            "objective_type": str(raw_nc or drill_info["scoring_mode"]),
+            "score": row.get("non_combat_score"),
+            "passed": row.get("win_type") == "non_combat_pass",
+            "metrics": row.get("non_combat_metrics") or {},
+        }
+    else:
+        nc_objective_payload = None
+
     return {
         "case": row["id"],
         "folder": str(folder),
@@ -1160,18 +1604,32 @@ def analyze_case(task: tuple[Path, dict, dict, Path, dict[str, float]]) -> dict:
         "start_loop": start_loop,
         "end_loop": end_loop,
         "active_loops": active_loops,
+        "active_fight_loops": active_fight_loops,
+        "active_fight_pct": active_fight_pct,
+        "scoring_mode": drill_info["scoring_mode"],
+        "category": drill_info["category"],
+        "is_worker_rush": drill_info["is_worker_rush"],
+        "is_repair_hold": drill_info["is_repair_hold"],
         "noncombat": is_noncombat,
+        "non_combat_objective": nc_objective_payload,
         "clean_setup": clean_setup,
         "interrupted": interrupted,
         "broodlings_at_release": broodlings_at_release,
         "p1_all_fronts_engaged": p1_all_fronts,
         "p2_all_fronts_engaged": p2_all_fronts,
         "both_sides_engaged": clean_setup and p1_all_fronts and p2_all_fronts,
+        "p1_raw_all_fronts_engaged": p1_raw_all_fronts,
+        "p2_raw_all_fronts_engaged": p2_raw_all_fronts,
+        "raw_both_sides_engaged": clean_setup and p1_raw_all_fronts and p2_raw_all_fronts,
         "fronts": front_summaries,
         "strict_contact_counts": {"p1": strict_counts[1], "p2": strict_counts[2]},
         "contact_rows": {1: contact_rows[1], 2: contact_rows[2]},
         "combat_orders": {1: combat_order_counts[1], 2: combat_order_counts[2]},
+        "offensive_orders": {1: offensive_order_counts[1], 2: offensive_order_counts[2]},
+        "repair_orders": {1: repair_order_counts[1], 2: repair_order_counts[2]},
+        "mineral_walk_orders": {1: mineral_walk_order_counts[1], 2: mineral_walk_order_counts[2]},
         "ability_counts": {1: dict(ability_counts[1]), 2: dict(ability_counts[2])},
+        "expected_casters": expected_casters,
         "thrash_events": {1: thrash_events[1], 2: thrash_events[2]},
         "disengage_ratios": {1: disengage_ratios[1], 2: disengage_ratios[2]},
         "apm": apm_by_side,
@@ -1266,9 +1724,87 @@ def _aggregate_side_fidelity(
         for mu, keys in sorted(by_matchup.items())
     }
 
+    # Macro-averaged per-scenario JSD (equal weight per drill so 1-cmd AFK clips cannot hide).
+    per_case_jsds: list[float] = []
+    unmatched_combat = 0
+    caster_agg: dict[str, dict] = {}
+    for c in cases:
+        if (c.get("base75689_compat") or {}).get("quarantine_pro_imitation"):
+            continue
+        c_rows = [r for s in side_ids for r in c["contact_rows"][s]]
+        if c_rows:
+            c_cells, _ = collect_cells(c_rows)
+            c_cmp = compare_against_pro(sorted(c_cells.keys()), pro_cells, c_cells)
+            if c_cmp["js_divergence_bits"] is not None:
+                per_case_jsds.append(float(c_cmp["js_divergence_bits"]))
+            elif not c.get("noncombat"):
+                unmatched_combat += 1
+        elif not c.get("noncombat"):
+            unmatched_combat += 1
+
+        exp_map = c.get("expected_casters") or {}
+        for s in side_ids:
+            for entry in exp_map.get(s) or ():
+                key = entry["key"]
+                slot = caster_agg.setdefault(
+                    key,
+                    {
+                        "key": key,
+                        "label": entry["label"],
+                        "drills_present": 0,
+                        "drills_cast": 0,
+                        "total_casts": 0,
+                    },
+                )
+                slot["drills_present"] += 1
+                casts = int(entry.get("casts") or 0)
+                slot["total_casts"] += casts
+                if casts > 0:
+                    slot["drills_cast"] += 1
+
+    caster_rows = []
+    red_gate_failures = []
+    for key, slot in sorted(caster_agg.items()):
+        dp = slot["drills_present"]
+        dc = slot["drills_cast"]
+        tc = slot["total_casts"]
+        red = dp > 0 and tc == 0
+        if red:
+            red_gate_failures.append(slot["label"])
+        caster_rows.append(
+            {
+                "key": key,
+                "label": slot["label"],
+                "drills_present": dp,
+                "drills_cast": dc,
+                "activation_rate": round(dc / dp, 4) if dp else None,
+                "total_casts": tc,
+                "casts_per_drill": round(tc / dp, 2) if dp else None,
+                "red_gate": red,
+            }
+        )
+
     abil_total = sum(abilities.values())
     return {
         "overall": overall,
+        "macro_fidelity": {
+            "scored_cases": len(per_case_jsds),
+            "unmatched_combat_cases": unmatched_combat,
+            "macro_js_divergence_bits": (
+                round(mean(per_case_jsds), 4) if per_case_jsds else None
+            ),
+            "median_case_js_divergence_bits": (
+                round(median(per_case_jsds), 4) if per_case_jsds else None
+            ),
+            "max_case_js_divergence_bits": (
+                round(max(per_case_jsds), 4) if per_case_jsds else None
+            ),
+        },
+        "caster_spell_activation": {
+            "archetypes": caster_rows,
+            "red_gate_failures": red_gate_failures,
+            "all_expected_casters_active": len(red_gate_failures) == 0,
+        },
         "by_race": races,
         "by_matchup": matchups,
         "ability_casting": {
@@ -1342,6 +1878,20 @@ def _aggregate_engagement(cases: list[dict]) -> dict:
     p2_start_units = sum(f["p2_starting_units"] for f in all_fronts)
     p1_leaked = sum(f["p1_leaked_units"] for f in all_fronts)
     p2_leaked = sum(f["p2_leaked_units"] for f in all_fronts)
+    raw_both = sum(c.get("raw_both_sides_engaged", c["both_sides_engaged"]) for c in combat)
+    p1_raw_fronts = sum(f.get("p1_raw_engaged", f["p1_engaged"]) for f in all_fronts)
+    p2_raw_fronts = sum(f.get("p2_raw_engaged", f["p2_engaged"]) for f in all_fronts)
+    afk_sides = sum(
+        int(bool(f.get("p1_afk"))) + int(bool(f.get("p2_afk"))) for f in all_fronts
+    )
+    flee_only_sides = sum(
+        int(bool(f.get("p1_flee_only"))) + int(bool(f.get("p2_flee_only"))) for f in all_fronts
+    )
+    fight_pcts = [
+        float(c["active_fight_pct"])
+        for c in combat
+        if c.get("active_fight_pct") is not None
+    ]
 
     return {
         "cases_total": len(cases),
@@ -1354,6 +1904,8 @@ def _aggregate_engagement(cases: list[dict]) -> dict:
         "both_sides_engaged_rate": (
             round(sum(c["both_sides_engaged"] for c in combat) / n, 4) if n else None
         ),
+        "cases_raw_both_sides_engaged": raw_both,
+        "raw_both_sides_engaged_rate": round(raw_both / n, 4) if n else None,
         "p1_all_fronts_engaged_rate": (
             round(sum(c["p1_all_fronts_engaged"] for c in combat) / n, 4) if n else None
         ),
@@ -1367,6 +1919,12 @@ def _aggregate_engagement(cases: list[dict]) -> dict:
         "p2_front_engagement_rate": (
             round(sum(f["p2_engaged"] for f in all_fronts) / nf, 4) if nf else None
         ),
+        "p1_raw_front_engagement_rate": round(p1_raw_fronts / nf, 4) if nf else None,
+        "p2_raw_front_engagement_rate": round(p2_raw_fronts / nf, 4) if nf else None,
+        "afk_front_sides": afk_sides,
+        "flee_only_front_sides": flee_only_sides,
+        "median_active_fight_pct": round(median(fight_pcts), 4) if fight_pcts else None,
+        "low_active_fight_cases": sum(p < LOW_ACTIVE_FIGHT_THRESHOLD for p in fight_pcts),
         "p1_median_first_local_order_loop": round(median(p1_first), 1) if p1_first else None,
         "p2_median_first_local_order_loop": round(median(p2_first), 1) if p2_first else None,
         "p1_median_first_weapon_reset_loop": round(median(p1_resets), 1) if p1_resets else None,
@@ -1381,9 +1939,15 @@ def _aggregate_engagement(cases: list[dict]) -> dict:
     }
 
 
-def _aggregate_combat_quality(cases: list[dict]) -> dict:
+def _aggregate_combat_quality(cases: list[dict], *, clean_only: bool = False) -> dict:
     """Aggregate Pillar C army trades, worker survival, and roster breakdown."""
-    combat = [c for c in cases if not c["noncombat"]]
+    combat_all = [c for c in cases if not c.get("noncombat")]
+    if clean_only:
+        combat = [c for c in combat_all if c.get("clean_setup", True)]
+        unclean_excluded = len(combat_all) - len(combat)
+    else:
+        combat = combat_all
+        unclean_excluded = sum(1 for c in combat_all if not c.get("clean_setup", True))
     winners = Counter(c["combat_outcome"]["winner"] or "unknown" for c in combat)
     by_race: dict[str, list[dict]] = defaultdict(list)
     by_roster: dict[str, list[dict]] = defaultdict(list)
@@ -1427,10 +1991,267 @@ def _aggregate_combat_quality(cases: list[dict]) -> dict:
     return {
         "overall": summarize_group(combat),
         "winners": dict(winners),
+        "unclean_excluded": unclean_excluded if clean_only else 0,
         "by_race": {r: summarize_group(by_race[r]) for r in ("T", "P", "Z") if by_race[r]},
         "by_defender_roster": {
             label: summarize_group(group) for label, group in sorted(by_roster.items())
         },
+    }
+
+
+def _aggregate_noncombat_objectives(cases: list[dict]) -> dict:
+    """Aggregate Pillar D non-combat & specialized objectives with active-control and hygiene gates."""
+    selected = [
+        c
+        for c in cases
+        if c.get("noncombat")
+        or c.get("is_repair_hold")
+        or c.get("non_combat_objective") is not None
+    ]
+    rows = []
+    for c in selected:
+        raw_obj = c.get("non_combat_objective")
+        obj = (
+            raw_obj
+            if isinstance(raw_obj, dict)
+            else ({"objective_type": str(raw_obj)} if raw_obj is not None else {})
+        )
+        metrics = obj.get("metrics") if isinstance(obj.get("metrics"), dict) else {}
+        pro_hyg = metrics.get("pro_hygiene") if isinstance(metrics.get("pro_hygiene"), dict) else {}
+        mode = c.get("scoring_mode") or "non-combat"
+        obj_type = str(obj.get("objective_type") or obj.get("type") or mode)
+        is_repair = bool(c.get("is_repair_hold") or mode == "repair-hold" or obj_type.lower() == "repair-hold")
+        prox = c.get("proxy_p1") or {}
+        p1_rc = prox.get("p1_receipts")
+        if p1_rc is not None:
+            p1_accepted = int(p1_rc["accepted"])
+            p1_rejected = int(p1_rc["rejected"])
+        elif "accepted_orders" in pro_hyg:
+            p1_accepted = int(pro_hyg.get("accepted_orders") or 0)
+            p1_rejected = int(pro_hyg.get("rejected_orders") or 0)
+        else:
+            p1_accepted = int(c["combat_orders"][1]) + int((c.get("mineral_walk_orders") or {}).get(1, 0))
+            p1_rejected = 0
+        total_rc = p1_accepted + p1_rejected
+        reject_rate = (p1_rejected / total_rc) if total_rc > 0 else 0.0
+        peak_apm = float(c["apm"][1]["peak_orders_60s"])
+        p1_orders = max(1, int(c["combat_orders"][1]))
+        thrash_rate = float(c["thrash_events"][1]) / p1_orders
+        repair_p1 = max(
+            int((c.get("repair_orders") or {}).get(1, 0)),
+            int(metrics.get("repair_cmds") or 0),
+        )
+        active_control_ok = p1_accepted > 0
+        repair_gate_ok = (repair_p1 >= 1) if is_repair else True
+        hygiene_pass = (
+            active_control_ok
+            and repair_gate_ok
+            and reject_rate <= 0.10
+            and peak_apm <= 600.0
+            and thrash_rate <= 0.15
+        )
+        raw_score = obj.get("score")
+        winner = str((c.get("combat_outcome") or {}).get("winner") or "").lower()
+        win_type = str((c.get("combat_outcome") or {}).get("win_type") or "").lower()
+        raw_pass = (
+            bool(obj["passed"])
+            if "passed" in obj
+            else (
+                raw_score >= 60.0
+                if raw_score is not None
+                else ("p1" in winner or "mothman" in winner or "pass" in win_type)
+            )
+        )
+        score = float(raw_score) if raw_score is not None else (100.0 if raw_pass else 0.0)
+        rows.append(
+            {
+                "case": c["case"],
+                "scoring_mode": mode,
+                "objective_type": obj_type,
+                "objective_score": round(score, 1),
+                "raw_objective_pass": raw_pass,
+                "verified_pass": raw_pass and hygiene_pass,
+                "p1_accepted_orders": p1_accepted,
+                "active_control_ok": active_control_ok,
+                "repair_orders_p1": repair_p1,
+                "repair_gate_ok": repair_gate_ok,
+                "reject_rate": round(reject_rate, 4),
+                "peak_apm_60s": round(peak_apm, 1),
+                "thrash_rate": round(thrash_rate, 4),
+                "hygiene_pass": hygiene_pass,
+            }
+        )
+    scores = [r["objective_score"] for r in rows]
+    return {
+        "cases_total": len(rows),
+        "raw_objective_passes": sum(r["raw_objective_pass"] for r in rows),
+        "verified_passes": sum(r["verified_pass"] for r in rows),
+        "hygiene_passes": sum(r["hygiene_pass"] for r in rows),
+        "zero_order_failures": sum(not r["active_control_ok"] for r in rows),
+        "repair_zero_failures": sum(not r["repair_gate_ok"] for r in rows),
+        "mean_objective_score": round(mean(scores), 1) if scores else None,
+        "rows": rows,
+    }
+
+
+def _collect_anomalies(cases: list[dict]) -> dict:
+    """Emit automated per-clip anomaly flags covering AFK, fleeing, 0-spell casters, and draw bugs."""
+    flagged_cases = []
+    counts_by_code: Counter = Counter()
+    visual_signoff: list[str] = []
+
+    for c in cases:
+        items: list[dict] = []
+        is_nc = bool(c.get("noncombat"))
+        is_repair = bool(c.get("is_repair_hold") or c.get("scoring_mode") == "repair-hold")
+        active_loops = int(c.get("active_loops") or 0)
+        combat_orders = c.get("combat_orders") or {1: 0, 2: 0}
+        fronts = c.get("fronts") or []
+
+        if not is_nc:
+            # 1. Low-command AFK on fights > 5s (where units survived past 5s).
+            for s, slabel in ((1, "P1"), (2, "P2")):
+                afk_front = any(f.get(f"p{s}_afk") for f in fronts)
+                alive_long = any(
+                    (f.get(f"p{s}_alive_loops") or active_loops) > AFK_MIN_ACTIVE_LOOPS
+                    for f in fronts
+                )
+                if afk_front or (
+                    active_loops > AFK_MIN_ACTIVE_LOOPS
+                    and alive_long
+                    and int(combat_orders.get(s, 0)) <= AFK_MAX_ORDERS
+                ):
+                    items.append(
+                        {
+                            "code": "low_command_afk",
+                            "severity": "RED",
+                            "side": slabel,
+                            "detail": f"{slabel} issued only {combat_orders.get(s, 0)} combat orders across {active_loops} loops",
+                        }
+                    )
+
+            # 2. Pure-flee Move-only with 0 offensive/tactical orders.
+            for s, slabel in ((1, "P1"), (2, "P2")):
+                if any(f.get(f"p{s}_flee_only") for f in fronts):
+                    items.append(
+                        {
+                            "code": "zero_offensive_flee",
+                            "severity": "RED",
+                            "side": slabel,
+                            "detail": f"{slabel} issued local Move orders with 0 attacks/spells/tactical actions",
+                        }
+                    )
+
+            # 4. Short fight followed by long empty tail (<25% active fight time).
+            afp = c.get("active_fight_pct")
+            if afp is not None and float(afp) < LOW_ACTIVE_FIGHT_THRESHOLD:
+                items.append(
+                    {
+                        "code": "low_active_fight_pct",
+                        "severity": "WARN",
+                        "side": "Both",
+                        "detail": f"active_fight_pct={100.0 * float(afp):.1f}% (<25%)",
+                    }
+                )
+
+            # 5. Zero-damage stalemate.
+            out = c.get("combat_outcome") or {}
+            tot_loss = (
+                float(out.get("arena_p1_lost") or 0.0)
+                + float(out.get("arena_p2_lost") or 0.0)
+                + float(out.get("tracker_p1_lost") or 0.0)
+                + float(out.get("tracker_p2_lost") or 0.0)
+            )
+            if tot_loss <= 0.0 or str(out.get("end_reason") or "").lower() == "no_damage_stalemate":
+                items.append(
+                    {
+                        "code": "zero_damage_stalemate",
+                        "severity": "RED",
+                        "side": "Both",
+                        "detail": f"0 combat losses / {out.get('end_reason')}",
+                    }
+                )
+
+            # 6. Lopsided timeout/Draw with |net_trade| >= 500 (only when winner is unresolved/Draw).
+            winner = str(out.get("winner") or "").lower()
+            net_tr = float(out.get("arena_net_trade") or 0.0)
+            if winner in ("draw", "tie", "none", "") and abs(net_tr) >= LOPSIDED_DRAW_TRADE_MIN:
+                items.append(
+                    {
+                        "code": "lopsided_timeout_draw",
+                        "severity": "WARN",
+                        "side": "Both",
+                        "detail": f"winner={out.get('winner')} end={out.get('end_reason')} net_trade={net_tr:+.0f}",
+                    }
+                )
+
+        # 3. Expected caster present with 0 spell casts (checked on BOTH combat and repair drills).
+        exp_map = c.get("expected_casters") or {}
+        for s, slabel in ((1, "P1"), (2, "P2")):
+            for entry in exp_map.get(s) or ():
+                if int(entry.get("casts") or 0) == 0:
+                    items.append(
+                        {
+                            "code": "expected_caster_zero_casts",
+                            "severity": "RED",
+                            "side": slabel,
+                            "detail": f"{slabel} {entry['label']} ({entry.get('unit_count', 1)} units) cast 0 spells",
+                        }
+                    )
+
+        # 7. Repair-hold drill with 0 SCV Repair commands.
+        if is_repair and int((c.get("repair_orders") or {}).get(1, 0)) == 0:
+            items.append(
+                {
+                    "code": "repair_hold_zero_repair",
+                    "severity": "RED",
+                    "side": "P1",
+                    "detail": "repair-hold drill issued 0 SCV Repair (316) commands",
+                }
+            )
+
+        # 8. Non-combat / specialized objective with 0 accepted P1 orders.
+        if is_nc:
+            prox = c.get("proxy_p1") or {}
+            p1_rc = prox.get("p1_receipts")
+            p1_acc = (
+                int(p1_rc["accepted"])
+                if p1_rc is not None
+                else int(combat_orders.get(1, 0)) + int((c.get("mineral_walk_orders") or {}).get(1, 0))
+            )
+            if p1_acc == 0:
+                items.append(
+                    {
+                        "code": "noncombat_zero_orders",
+                        "severity": "RED",
+                        "side": "P1",
+                        "detail": "non-combat objective issued 0 accepted P1 orders",
+                    }
+                )
+
+        if items:
+            has_red = any(it["severity"] == "RED" for it in items)
+            if has_red:
+                visual_signoff.append(c["case"])
+            for it in items:
+                counts_by_code[it["code"]] += 1
+            flagged_cases.append(
+                {
+                    "case": c["case"],
+                    "severity": "RED" if has_red else "WARN",
+                    "anomalies": items,
+                }
+            )
+
+    flagged_cases.sort(key=lambda x: (0 if x["severity"] == "RED" else 1, x["case"]))
+    return {
+        "total_cases": len(cases),
+        "flagged_cases_count": len(flagged_cases),
+        "red_cases_count": len(visual_signoff),
+        "total_anomalies": sum(counts_by_code.values()),
+        "counts_by_code": dict(sorted(counts_by_code.items())),
+        "visual_signoff_required": sorted(visual_signoff),
+        "flagged_cases": flagged_cases,
     }
 
 
@@ -1544,8 +2365,9 @@ def evaluate_run(
     control_arena: Path | None = None,
     alternate_arena: Path | None = None,
     label: str | None = None,
-) -> dict:
-    """Score one run (or list of run directories) across Pillars A, B, and C."""
+    return_raw_cases: bool = False,
+) -> dict | tuple[dict, list[dict]]:
+    """Score one run (or list of run directories) across all 4 pillars and anomalies."""
     discovered = discover_cases(run_dirs)
     if not discovered:
         raise ValueError(f"No drill cases with replays found under {run_dirs}")
@@ -1580,7 +2402,7 @@ def evaluate_run(
         for c in cases
     ]
 
-    return {
+    report = {
         "label": label or "+".join(p.name for p in run_dirs),
         "run_dirs": [str(p.resolve()) for p in run_dirs],
         "leakage_audit": _audit_leakage(cases, splits_path, pro_fold),
@@ -1592,8 +2414,13 @@ def evaluate_run(
         },
         "pillar_c_combat_quality": _aggregate_combat_quality(cases)
         | {"determinism": determinism},
+        "pillar_d_noncombat_objectives": _aggregate_noncombat_objectives(cases),
+        "anomaly_report": _collect_anomalies(cases),
         "cases": case_summaries,
     }
+    if return_raw_cases:
+        return report, cases
+    return report
 
 
 def _delta(after: float | None, before: float | None, digits: int = 4) -> float | None:
@@ -1602,23 +2429,111 @@ def _delta(after: float | None, before: float | None, digits: int = 4) -> float 
     return round(after - before, digits)
 
 
-def compare_reports(base: dict, cand: dict) -> dict:
-    """Build side-by-side Before vs After comparison for BOTH P1 and P2."""
+def compare_reports(
+    base: dict,
+    cand: dict,
+    *,
+    pro_cells: dict[tuple, CellSupport] | None = None,
+    pro_shas: set[str] | None = None,
+    base_raw_cases: list[dict] | None = None,
+    cand_raw_cases: list[dict] | None = None,
+) -> dict:
+    """Build side-by-side Before vs After comparison strictly over common, clean_setup cases (D6)."""
     base_cases = {c["case"]: c for c in base["cases"]}
     cand_cases = {c["case"]: c for c in cand["cases"]}
     common = sorted(base_cases.keys() & cand_cases.keys())
+    all_ids = sorted(base_cases.keys() | cand_cases.keys())
+
+    paired_clean_ids: list[str] = []
+    excluded_cases: list[dict] = []
+    for cid in all_ids:
+        in_b = cid in base_cases
+        in_c = cid in cand_cases
+        if not in_c:
+            excluded_cases.append({"case": cid, "reason": "baseline_only"})
+            continue
+        if not in_b:
+            excluded_cases.append({"case": cid, "reason": "candidate_only"})
+            continue
+        b_ok = bool(base_cases[cid].get("clean_setup", True))
+        c_ok = bool(cand_cases[cid].get("clean_setup", True))
+        if not b_ok and not c_ok:
+            excluded_cases.append({"case": cid, "reason": "both_unclean_setup"})
+        elif not b_ok:
+            excluded_cases.append({"case": cid, "reason": "baseline_unclean_setup"})
+        elif not c_ok:
+            excluded_cases.append({"case": cid, "reason": "candidate_unclean_setup"})
+        else:
+            paired_clean_ids.append(cid)
+
+    b_paired = [base_cases[cid] for cid in paired_clean_ids]
+    c_paired = [cand_cases[cid] for cid in paired_clean_ids]
+
+    # Recompute Pillar B strictly over paired_clean_ids whenever raw contact rows + pro cells exist.
+    b_fid_map = base["pillar_b_pro_fidelity"]
+    c_fid_map = cand["pillar_b_pro_fidelity"]
+    fidelity_paired_recomputed = len(excluded_cases) == 0
+    if pro_cells is not None and pro_shas is not None and excluded_cases:
+        b_raw_by_id = {c["case"]: c for c in (base_raw_cases or base["cases"])}
+        c_raw_by_id = {c["case"]: c for c in (cand_raw_cases or cand["cases"])}
+        if all("contact_rows" in b_raw_by_id.get(cid, {}) for cid in paired_clean_ids) and all(
+            "contact_rows" in c_raw_by_id.get(cid, {}) for cid in paired_clean_ids
+        ):
+            b_raw_paired = [b_raw_by_id[cid] for cid in paired_clean_ids]
+            c_raw_paired = [c_raw_by_id[cid] for cid in paired_clean_ids]
+            b_fid_map = {
+                "p1": _aggregate_side_fidelity(b_raw_paired, (1,), pro_cells, pro_shas),
+                "p2": _aggregate_side_fidelity(b_raw_paired, (2,), pro_cells, pro_shas),
+                "combined": _aggregate_side_fidelity(b_raw_paired, (1, 2), pro_cells, pro_shas),
+            }
+            c_fid_map = {
+                "p1": _aggregate_side_fidelity(c_raw_paired, (1,), pro_cells, pro_shas),
+                "p2": _aggregate_side_fidelity(c_raw_paired, (2,), pro_cells, pro_shas),
+                "combined": _aggregate_side_fidelity(c_raw_paired, (1, 2), pro_cells, pro_shas),
+            }
+            fidelity_paired_recomputed = True
 
     sides = {}
     for side in ("p1", "p2", "combined"):
-        b_s = base["pillar_b_pro_fidelity"][side]
-        c_s = cand["pillar_b_pro_fidelity"][side]
+        b_s = b_fid_map[side]
+        c_s = c_fid_map[side]
         b_ov = b_s["overall"]
         c_ov = c_s["overall"]
+        b_mac = b_s.get("macro_fidelity") or {}
+        c_mac = c_s.get("macro_fidelity") or {}
+        b_cas = b_s.get("caster_spell_activation") or {}
+        c_cas = c_s.get("caster_spell_activation") or {}
+        b_pjs = b_ov.get("per_context_js_divergence_bits", b_ov["js_divergence_bits"])
+        c_pjs = c_ov.get("per_context_js_divergence_bits", c_ov["js_divergence_bits"])
+        b_mjs = b_ov.get("action_mix_jsd")
+        c_mjs = c_ov.get("action_mix_jsd")
         sides[side] = {
             "js_divergence_bits": {
-                "baseline": b_ov["js_divergence_bits"],
-                "candidate": c_ov["js_divergence_bits"],
-                "delta": _delta(c_ov["js_divergence_bits"], b_ov["js_divergence_bits"]),
+                "baseline": b_pjs,
+                "candidate": c_pjs,
+                "delta": _delta(c_pjs, b_pjs),
+            },
+            "per_context_js_divergence_bits": {
+                "baseline": b_pjs,
+                "candidate": c_pjs,
+                "delta": _delta(c_pjs, b_pjs),
+            },
+            "action_mix_jsd": {
+                "baseline": b_mjs,
+                "candidate": c_mjs,
+                "delta": _delta(c_mjs, b_mjs),
+            },
+            "macro_js_divergence_bits": {
+                "baseline": b_mac.get("macro_js_divergence_bits"),
+                "candidate": c_mac.get("macro_js_divergence_bits"),
+                "delta": _delta(
+                    c_mac.get("macro_js_divergence_bits"),
+                    b_mac.get("macro_js_divergence_bits"),
+                ),
+            },
+            "caster_red_gate_failures": {
+                "baseline": b_cas.get("red_gate_failures") or [],
+                "candidate": c_cas.get("red_gate_failures") or [],
             },
             "total_variation": {
                 "baseline": b_ov["total_variation"],
@@ -1687,15 +2602,24 @@ def compare_reports(base: dict, cand: dict) -> dict:
             },
         }
 
-    b_eng = base["pillar_a_engagement"]
-    c_eng = cand["pillar_a_engagement"]
-    b_cbt = base["pillar_c_combat_quality"]["overall"]
-    c_cbt = cand["pillar_c_combat_quality"]["overall"]
+    # Strictly recompute Pillar A, C, D, and anomalies from paired_clean_ids ONLY (D6).
+    b_eng = _aggregate_engagement(b_paired)
+    c_eng = _aggregate_engagement(c_paired)
+    b_cbt = _aggregate_combat_quality(b_paired, clean_only=True)["overall"]
+    c_cbt = _aggregate_combat_quality(c_paired, clean_only=True)["overall"]
+    b_nc = _aggregate_noncombat_objectives(b_paired)
+    c_nc = _aggregate_noncombat_objectives(c_paired)
+    b_anom = _collect_anomalies(b_paired)
+    c_anom = _collect_anomalies(c_paired)
+
     return {
         "baseline_label": base["label"],
         "candidate_label": cand["label"],
         "pro_fold": cand["leakage_audit"]["pro_fold"],
         "common_cases": len(common),
+        "paired_clean_cases": len(paired_clean_ids),
+        "excluded_cases": excluded_cases,
+        "fidelity_paired_recomputed": fidelity_paired_recomputed,
         "baseline_only_cases": sorted(base_cases.keys() - cand_cases.keys()),
         "candidate_only_cases": sorted(cand_cases.keys() - base_cases.keys()),
         "engagement": {
@@ -1704,6 +2628,14 @@ def compare_reports(base: dict, cand: dict) -> dict:
                 "candidate": c_eng["both_sides_engaged_rate"],
                 "delta": _delta(
                     c_eng["both_sides_engaged_rate"], b_eng["both_sides_engaged_rate"]
+                ),
+            },
+            "raw_both_sides_engaged_rate": {
+                "baseline": b_eng.get("raw_both_sides_engaged_rate"),
+                "candidate": c_eng.get("raw_both_sides_engaged_rate"),
+                "delta": _delta(
+                    c_eng.get("raw_both_sides_engaged_rate"),
+                    b_eng.get("raw_both_sides_engaged_rate"),
                 ),
             },
             "p1_front_engagement_rate": {
@@ -1718,6 +2650,14 @@ def compare_reports(base: dict, cand: dict) -> dict:
                 "candidate": c_eng["p2_front_engagement_rate"],
                 "delta": _delta(
                     c_eng["p2_front_engagement_rate"], b_eng["p2_front_engagement_rate"]
+                ),
+            },
+            "median_active_fight_pct": {
+                "baseline": b_eng.get("median_active_fight_pct"),
+                "candidate": c_eng.get("median_active_fight_pct"),
+                "delta": _delta(
+                    c_eng.get("median_active_fight_pct"),
+                    b_eng.get("median_active_fight_pct"),
                 ),
             },
         },
@@ -1741,6 +2681,18 @@ def compare_reports(base: dict, cand: dict) -> dict:
             },
             "baseline_winners": b_cbt["winners"],
             "candidate_winners": c_cbt["winners"],
+        },
+        "noncombat_objectives": {
+            "baseline": b_nc,
+            "candidate": c_nc,
+        },
+        "anomalies": {
+            "baseline_flagged": b_anom.get("flagged_cases_count", 0),
+            "candidate_flagged": c_anom.get("flagged_cases_count", 0),
+            "baseline_red": b_anom.get("red_cases_count", 0),
+            "candidate_red": c_anom.get("red_cases_count", 0),
+            "baseline_counts": b_anom.get("counts_by_code") or {},
+            "candidate_counts": c_anom.get("counts_by_code") or {},
         },
         "baseline": base,
         "candidate": cand,
@@ -1786,32 +2738,75 @@ def render_single_markdown(report: dict) -> str:
         "| --- | ---: |",
         f"| Combat drills (noncombat) | {eng['cases_combat']} ({eng['cases_noncombat']}) |",
         f"| Clean setups (Broodling violations) | {eng['cases_clean_setup']} ({eng['broodling_violations']}) |",
-        f"| Both sides engaged on every front | {eng['cases_both_sides_engaged']}/{eng['cases_combat']} ({_fmt_pct(eng['both_sides_engaged_rate'])}) |",
-        f"| P1 front engagement rate | {_fmt_pct(eng['p1_front_engagement_rate'])} ({eng['fronts_total']} fronts) |",
-        f"| P2 front engagement rate | {_fmt_pct(eng['p2_front_engagement_rate'])} ({eng['fronts_total']} fronts) |",
+        f"| Both sides actively engaged (all fronts) | {eng['cases_both_sides_engaged']}/{eng['cases_combat']} ({_fmt_pct(eng['both_sides_engaged_rate'])}) |",
+        f"| Both sides raw local-order engaged (legacy) | {eng.get('cases_raw_both_sides_engaged', eng['cases_both_sides_engaged'])}/{eng['cases_combat']} ({_fmt_pct(eng.get('raw_both_sides_engaged_rate', eng['both_sides_engaged_rate']))}) |",
+        f"| P1 front active engagement (raw) | {_fmt_pct(eng['p1_front_engagement_rate'])} ({_fmt_pct(eng.get('p1_raw_front_engagement_rate', eng['p1_front_engagement_rate']))}; {eng['fronts_total']} fronts) |",
+        f"| P2 front active engagement (raw) | {_fmt_pct(eng['p2_front_engagement_rate'])} ({_fmt_pct(eng.get('p2_raw_front_engagement_rate', eng['p2_front_engagement_rate']))}; {eng['fronts_total']} fronts) |",
+        f"| AFK / pure-flee front-sides flagged | {eng.get('afk_front_sides', 0)} AFK / {eng.get('flee_only_front_sides', 0)} flee-only |",
+        f"| Median active fight time fraction (<25% clips) | {_fmt_pct(eng.get('median_active_fight_pct'))} ({eng.get('low_active_fight_cases', 0)}) |",
         f"| Median first local order loop (P1 / P2) | {eng['p1_median_first_local_order_loop']} / {eng['p2_median_first_local_order_loop']} |",
         f"| P1 median first weapon reset loop | {eng['p1_median_first_weapon_reset_loop']} |",
         f"| Distant route leakage rate (P1 / P2) | {_fmt_pct(eng['p1_distant_route_leakage_rate'])} / {_fmt_pct(eng['p2_distant_route_leakage_rate'])} |",
         "",
         "## Pillar B: Pro Behavioral Fidelity (P1 & P2 vs Held-Out Pros)",
         "",
-        "Lower JSD (bits), TV, and KL(bot||pro) mean play closer to held-out pros.",
+        "Primary JSD/TV/KL are vote-weighted per-context averages (D3); ActionMix JSD is the merged marginal mix. Lower is closer to pros.",
         "",
-        "| Side | Matched votes (cov) | JSD (bits) | TV | KL(bot||pro) | Direct/Atk (bot / pro) | Kite 0-8t (bot / pro) | Ability % | Thrash/100L | Med APM |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Side | Matched votes (cov) | Ctx Cov (small) | Per-Ctx JSD | ActionMix JSD | Macro JSD | Per-Ctx TV | Per-Ctx KL | Direct/Atk (bot / pro) | Kite 0-8t (bot / pro) | Ability % | Thrash/100L | Med APM |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for side_key, label in (("p1", "P1"), ("p2", "P2"), ("combined", "Both")):
         s = report["pillar_b_pro_fidelity"][side_key]
         ov = s["overall"]
+        mac = s.get("macro_fidelity") or {}
+        ctx_cov_str = f"{_fmt_pct(ov.get('context_coverage'))} ({ov.get('small_sample_contexts', 0)})"
         lines.append(
             f"| {label} | {ov['matched_bot']['votes']:.1f} ({_fmt_pct(ov['vote_coverage'])}) | "
-            f"{_fmt_num(ov['js_divergence_bits'], 4)} | {_fmt_num(ov['total_variation'], 4)} | "
-            f"{_fmt_num(ov['kl_bot_to_pro_nats'], 3)} | "
+            f"{ctx_cov_str} | "
+            f"{_fmt_num(ov.get('per_context_js_divergence_bits', ov['js_divergence_bits']), 4)} | "
+            f"{_fmt_num(ov.get('action_mix_jsd'), 4)} | "
+            f"{_fmt_num(mac.get('macro_js_divergence_bits'), 4)} | "
+            f"{_fmt_num(ov.get('per_context_tv', ov['total_variation']), 4)} | "
+            f"{_fmt_num(ov.get('per_context_kl', ov['kl_bot_to_pro_nats']), 3)} | "
             f"{_fmt_pct(ov['direct_to_attack_ratio']['bot_matched'])} / {_fmt_pct(ov['direct_to_attack_ratio']['pro_reweighted'])} | "
             f"{_fmt_pct(ov['kiting_share_0_to_8']['bot_matched'])} / {_fmt_pct(ov['kiting_share_0_to_8']['pro_reweighted'])} | "
             f"{_fmt_pct(s['ability_casting']['ability_cast_rate'])} | "
             f"{_fmt_num(s['command_thrash']['thrash_per_100_loops'], 2)} | "
             f"{_fmt_num(s['apm_realism']['median_replay_apm'], 1)} |"
+        )
+
+    # Per-Caster Spell Activation Table (P1 & P2) with RED gate on 0% expected casters.
+    p1_cas = (report["pillar_b_pro_fidelity"]["p1"].get("caster_spell_activation") or {})
+    p2_cas = (report["pillar_b_pro_fidelity"]["p2"].get("caster_spell_activation") or {})
+    p1_by_key = {a["key"]: a for a in p1_cas.get("archetypes") or ()}
+    p2_by_key = {a["key"]: a for a in p2_cas.get("archetypes") or ()}
+    all_caster_keys = sorted(p1_by_key.keys() | p2_by_key.keys())
+    if all_caster_keys:
+        lines.extend(
+            [
+                "",
+                "### Per-Caster Spell Activation Gate (P1 & P2)",
+                "",
+                "| Caster Archetype | P1 Drills Cast | P1 Casts | P1 Gate | P2 Drills Cast | P2 Casts | P2 Gate |",
+                "| --- | ---: | ---: | :---: | ---: | ---: | :---: |",
+            ]
+        )
+        for ck in all_caster_keys:
+            a1 = p1_by_key.get(ck)
+            a2 = p2_by_key.get(ck)
+            lbl = (a1 or a2)["label"]
+            p1_dc = f"{a1['drills_cast']}/{a1['drills_present']} ({_fmt_pct(a1['activation_rate'])})" if a1 else "-"
+            p1_tc = str(a1["total_casts"]) if a1 else "-"
+            p1_gt = "RED" if (a1 and a1["red_gate"]) else ("OK" if a1 else "-")
+            p2_dc = f"{a2['drills_cast']}/{a2['drills_present']} ({_fmt_pct(a2['activation_rate'])})" if a2 else "-"
+            p2_tc = str(a2["total_casts"]) if a2 else "-"
+            p2_gt = "RED" if (a2 and a2["red_gate"]) else ("OK" if a2 else "-")
+            lines.append(f"| {lbl} | {p1_dc} | {p1_tc} | {p1_gt} | {p2_dc} | {p2_tc} | {p2_gt} |")
+        red_all = [f"P1:{x}" for x in p1_cas.get("red_gate_failures") or ()] + [
+            f"P2:{x}" for x in p2_cas.get("red_gate_failures") or ()
+        ]
+        lines.append(
+            f"- Caster spell gate: **{'PASS (0 collapsed archetypes)' if not red_all else 'RED (' + ', '.join(red_all) + ')'}**"
         )
 
     lines.extend(
@@ -1862,16 +2857,73 @@ def render_single_markdown(report: dict) -> str:
                 else ""
             )
         )
+
+    nc = report.get("pillar_d_noncombat_objectives") or {}
+    if nc.get("cases_total", 0) > 0:
+        lines.extend(
+            [
+                "",
+                "## Pillar D: Non-Combat & Specialized Objectives",
+                "",
+                f"- Verified pass (objective + pro-hygiene): **{nc['verified_passes']}/{nc['cases_total']}** (raw objective pass: {nc['raw_objective_passes']}/{nc['cases_total']}, hygiene pass: {nc['hygiene_passes']}/{nc['cases_total']}, mean score: {_fmt_num(nc['mean_objective_score'], 1)})",
+                f"- Gate failures: zero-order={nc['zero_order_failures']}, repair-zero={nc['repair_zero_failures']}",
+                "",
+                "| Case | Mode | Score | P1 Orders | Repair | Reject % | Peak APM | Thrash % | Hygiene | Verified |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
+            ]
+        )
+        for nr in nc.get("rows") or ():
+            lines.append(
+                f"| {nr['case']} | {nr['scoring_mode']} | {nr['objective_score']:.1f} | "
+                f"{nr['p1_accepted_orders']} | {nr['repair_orders_p1']} | "
+                f"{_fmt_pct(nr['reject_rate'])} | {nr['peak_apm_60s']:.0f} | "
+                f"{_fmt_pct(nr['thrash_rate'])} | {'PASS' if nr['hygiene_pass'] else 'FAIL'} | "
+                f"{'PASS' if nr['verified_pass'] else 'FAIL'} |"
+            )
+
+    anom = report.get("anomaly_report") or {}
+    if anom:
+        lines.extend(
+            [
+                "",
+                "## Automated Per-Clip Anomaly Report",
+                "",
+                f"- Flagged clips: **{anom.get('flagged_cases_count', 0)}/{anom.get('total_cases', 0)}** (RED visual sign-off required: **{anom.get('red_cases_count', 0)}**, total anomalies: {anom.get('total_anomalies', 0)})",
+                f"- Counts by code: `{anom.get('counts_by_code', {})}`",
+            ]
+        )
+        if anom.get("flagged_cases"):
+            lines.extend(
+                [
+                    "",
+                    "| Clip | Severity | Flags |",
+                    "| --- | :---: | --- |",
+                ]
+            )
+            for fc in anom["flagged_cases"]:
+                desc = "; ".join(f"[{a['code']}] {a['detail']}" for a in fc["anomalies"])
+                lines.append(f"| {fc['case']} | {fc['severity']} | {desc} |")
+
     lines.append("")
     return "\n".join(lines)
 
 
 def render_compare_markdown(comp: dict) -> str:
     """Format a Before vs After side-by-side comparison table for BOTH P1 and P2."""
+    excl = comp.get("excluded_cases") or []
     lines = [
         f"# Pro-Realism Comparison: {comp['baseline_label']} vs {comp['candidate_label']}",
         "",
-        f"- Pro reference fold: **{comp['pro_fold']}** | Common scenarios: **{comp['common_cases']}**",
+        f"- Pro reference fold: **{comp['pro_fold']}** | Paired clean scenarios: **{comp.get('paired_clean_cases', comp['common_cases'])}** (common: {comp['common_cases']}, excluded: {len(excl)})",
+        *(
+            [
+                "- Excluded from paired deltas: "
+                + ", ".join(f"`{e['case']}` ({e['reason']})" for e in excl[:10])
+                + (" ..." if len(excl) > 10 else "")
+            ]
+            if excl
+            else []
+        ),
         "",
         "## Engagement Validity (Before vs After)",
         "",
@@ -1879,11 +2931,15 @@ def render_compare_markdown(comp: dict) -> str:
         "| --- | ---: | ---: | ---: |",
     ]
     for key, label in (
-        ("both_sides_engaged_rate", "Both sides engaged (all fronts)"),
-        ("p1_front_engagement_rate", "P1 front engagement rate"),
-        ("p2_front_engagement_rate", "P2 front engagement rate"),
+        ("both_sides_engaged_rate", "Both sides actively engaged (all fronts)"),
+        ("raw_both_sides_engaged_rate", "Both sides raw local-order engaged (legacy)"),
+        ("p1_front_engagement_rate", "P1 front active engagement rate"),
+        ("p2_front_engagement_rate", "P2 front active engagement rate"),
+        ("median_active_fight_pct", "Median active fight time fraction"),
     ):
-        row = comp["engagement"][key]
+        row = comp["engagement"].get(key)
+        if not row:
+            continue
         lines.append(
             f"| {label} | {_fmt_pct(row['baseline'])} | {_fmt_pct(row['candidate'])} | "
             f"{_fmt_delta(row['delta'], pct=True)} |"
@@ -1905,9 +2961,19 @@ def render_compare_markdown(comp: dict) -> str:
         lines.extend(
             [
                 (
-                    f"| {slabel} | JSD (bits) | {_fmt_num(s['js_divergence_bits']['baseline'], 4)} | "
+                    f"| {slabel} | Per-Ctx JSD (bits) | {_fmt_num(s['js_divergence_bits']['baseline'], 4)} | "
                     f"{_fmt_num(s['js_divergence_bits']['candidate'], 4)} | "
                     f"{_fmt_delta(s['js_divergence_bits']['delta'], 4)} | 0.0000 |"
+                ),
+                (
+                    f"| {slabel} | ActionMix JSD (bits) | {_fmt_num((s.get('action_mix_jsd') or {}).get('baseline'), 4)} | "
+                    f"{_fmt_num((s.get('action_mix_jsd') or {}).get('candidate'), 4)} | "
+                    f"{_fmt_delta((s.get('action_mix_jsd') or {}).get('delta'), 4)} | 0.0000 |"
+                ),
+                (
+                    f"| {slabel} | Macro JSD (bits) | {_fmt_num((s.get('macro_js_divergence_bits') or {}).get('baseline'), 4)} | "
+                    f"{_fmt_num((s.get('macro_js_divergence_bits') or {}).get('candidate'), 4)} | "
+                    f"{_fmt_delta((s.get('macro_js_divergence_bits') or {}).get('delta'), 4)} | 0.0000 |"
                 ),
                 (
                     f"| {slabel} | Total Variation | {_fmt_num(s['total_variation']['baseline'], 4)} | "
@@ -1969,6 +3035,18 @@ def render_compare_markdown(comp: dict) -> str:
             "",
         ]
     )
+    an = comp.get("anomalies") or {}
+    if an:
+        lines.extend(
+            [
+                "## Automated Anomalies & Caster Spell Gate (Before vs After)",
+                "",
+                f"- Flagged clips: baseline **{an.get('baseline_flagged', 0)}** (RED: {an.get('baseline_red', 0)}) -> candidate **{an.get('candidate_flagged', 0)}** (RED: {an.get('candidate_red', 0)})",
+                f"- P1 caster RED failures: baseline `{comp['pro_fidelity']['p1'].get('caster_red_gate_failures', {}).get('baseline', [])}` -> candidate `{comp['pro_fidelity']['p1'].get('caster_red_gate_failures', {}).get('candidate', [])}`",
+                f"- P2 caster RED failures: baseline `{comp['pro_fidelity']['p2'].get('caster_red_gate_failures', {}).get('baseline', [])}` -> candidate `{comp['pro_fidelity']['p2'].get('caster_red_gate_failures', {}).get('candidate', [])}`",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -2025,7 +3103,7 @@ def main(argv: list[str] | None = None) -> int:
     pro_cells, pro_shas = load_pro_cells(args.pro, args.pro_fold)
     if args.compare:
         base_dir, cand_dir = args.compare
-        base_rep = evaluate_run(
+        base_rep, base_raw = evaluate_run(
             [base_dir],
             pro_cells,
             pro_shas,
@@ -2034,8 +3112,9 @@ def main(argv: list[str] | None = None) -> int:
             workers=args.workers,
             control_arena=args.check_determinism,
             label=args.baseline_label or base_dir.name,
+            return_raw_cases=True,
         )
-        cand_rep = evaluate_run(
+        cand_rep, cand_raw = evaluate_run(
             [cand_dir],
             pro_cells,
             pro_shas,
@@ -2044,8 +3123,16 @@ def main(argv: list[str] | None = None) -> int:
             workers=args.workers,
             control_arena=args.alternate_arena or args.check_determinism,
             label=args.candidate_label or cand_dir.name,
+            return_raw_cases=True,
         )
-        payload = compare_reports(base_rep, cand_rep)
+        payload = compare_reports(
+            base_rep,
+            cand_rep,
+            pro_cells=pro_cells,
+            pro_shas=pro_shas,
+            base_raw_cases=base_raw,
+            cand_raw_cases=cand_raw,
+        )
         md_text = render_compare_markdown(payload)
     else:
         payload = evaluate_run(
