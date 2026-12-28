@@ -177,6 +177,37 @@
              'shield 100.0 'max-shield 100.0 'passengers '(5 6 7 8)))
 (define battery (append line (for/list ([i (in-range 4)]) (unit (+ 80 i) 'stalker (+ 64.5 i) 46.0))))
 
+(test-case "Recheck an unload flight until touchdown and preserve a draining channel"
+  (define (drop u ability)
+    (hash-set* u 'order-ability-id ability 'order-target-y 51.0 'order-target-id 0
+               'orders (list (hasheq 'ability-id ability))))
+  (define flying (drop (hash-set* prism 'shield 22.0 'hp 73.0) 913))
+  (for ([u (list flying (drop incoming 396) (drop incoming 3669)
+                 (drop (hash-set* incoming 'type 'overlord-transport 'unit-type 'overlord-transport) 1408))])
+    (define tr (make-transport-tracker))
+    (sync-transport-tracker! tr (list u) 196)
+    (transport-tracker-record-unload! tr 1 196)
+    (define (plan ship foes f)
+      (plan-transport-fleet-micro (list ship) foes #:tracker tr #:current-frame f))
+    (check-equal? (plan u '() 200) '())
+    (check-equal? (map transport-directive-action (plan u battery 204)) '(hold-and-reposition))
+    (check-equal? (plan u '() 208) '())
+    (check-equal? (plan (hash-set u 'order-target-id 1) battery 212) '())
+    (check-equal? (plan (hash-set u 'y 51.0) battery 216) '())
+    (define partial (hash-set* u 'cargo-space-taken 2 'passengers '(6)))
+    (check-equal? (plan partial battery 220) '()))
+  (for ([visible? '(#t #f)])
+    (define cmds
+      (filter (lambda (c) (member 1 (fairplay-unit-cmd-unit-tags c)))
+              (wire flying visible? battery)))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(16))
+    (check-true (> (fairplay-unit-cmd-target-y (first cmds)) 57.0))
+    (for ([safe (list (hash-remove flying 'order-target-id)
+                      (hash-set flying 'order-target-y 62.0)
+                      (hash-set flying 'y 51.0)
+                      (hash-set flying 'order-target-id 1))])
+      (check-equal? (ship-orders (flight safe #:visible? visible? #:enemies battery)) '()))))
+
 (define cyclone (unit 91 'cyclone 66.0 46.0))
 (define empty-prism
   (hash-set* prism 'order-ability-id 0 'cargo-space-taken 0 'passengers '()))

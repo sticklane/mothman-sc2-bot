@@ -869,7 +869,11 @@
                'enemy-units (cons (roach 300 47.0)
                                   (if reinforced?
                                       (cons (hash 'id 304 'type 'zergling 'x 47.0 'y 40.5 'hp 35)
-                                            (list (roach 301 54.0) (roach 302 55.0) (roach 303 56.5)))
+                                            (list (roach 301 54.0) (roach 302 55.0) (roach 303 56.5)
+                                                  ;; A support unit without a ground weapon used to
+                                                  ;; let the whole group renew its attack leases.
+                                                  (hash 'id 305 'type 'infestor 'x 53.0 'y 40.0
+                                                        'hp 90 'energy 0.0)))
                                       '()))))
        (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
        (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
@@ -969,6 +973,14 @@
      (check-false (skip? (cons lead (wave 'roach 2 55.0))))
      (check-false (skip? (wave 'marine 2 40.0)))
      (check-false (skip? (append (wave 'marine 2 40.0) (wave 'marine 8 52.0))))
+     (define caster (hash-set* marine 'type 'disruptor 'x 49.0))
+     (define front (hash-set* marine 'type 'zealot 'id 302))
+     (define mixed (list* caster front (wave 'stalker 6 41.0)))
+     (check-true (skip? mixed))
+     (check-true (skip? (reverse mixed)))
+     (check-false (skip? (cons (hash-set* front 'x 35.9 'id 303) mixed)))
+     (check-false (skip? (list caster front)))
+     (check-false (skip? mixed '(main) #t))
      (define contact (hash-set* (car workers) 'id 101 'x 39.0))
      (define adjacent (hash-set* (car workers) 'id 102 'x 37.8))
      (define group (list contact adjacent (car workers)))

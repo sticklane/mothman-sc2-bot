@@ -710,6 +710,11 @@
                    [else 0]))
                (not (not (memv oab '(395 396 397 913 914 915 1408 1409 1410 3669 3670)))))))))
 
+(: cargo-draining? (-> (Option transport-tracker) Integer Integer Boolean))
+(define (cargo-draining? tr tag frame)
+  (define progress (and tr (hash-ref (transport-tracker-transport-cargo-progress tr) tag (lambda () #f))))
+  (and progress (<= 0 (- frame (cdr progress))) (< (- frame (cdr progress)) 24))) ; physics: 1.07s between passenger exits
+
 ;; Loop 89: Active SC2 unload-channel lock preventing 4f-12f re-issue spam on `396`/`913`/`1408`.
 ;; Stays locked while: (a) SC2 order is actively unloading, (b) cargo was observed decreasing within
 ;; the last 24f (~1.07s between passenger pops), OR (c) we issued unload within the last 44f (~2.0s)
@@ -720,16 +725,11 @@
       (and tr
            (let* ([last-u (hash-ref (transport-tracker-transport-last-unload tr) tr-tag (lambda () -10000))]
                   [last-l (hash-ref (transport-tracker-transport-last-load tr) tr-tag (lambda () -10000))]
-                  [cprog  (hash-ref (transport-tracker-transport-cargo-progress tr) tr-tag (lambda () #f))]
-                  [actively-draining?
-                   (and cprog
-                        (>= current-frame (cdr cprog))
-                        (< (- current-frame (cdr cprog)) 24))] ; physics: 1.07s between consecutive passenger pops
                   [in-unload-lock?
                    (and (>= current-frame last-u)
                         (>= last-u last-l)
                         (< (- current-frame last-u) TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES))])
-             (or actively-draining? in-unload-lock?)))))
+             (or (cargo-draining? tr tr-tag current-frame) in-unload-lock?)))))
 
 (: exact-unit-type (-> Any Symbol))
 (define (exact-unit-type u)
@@ -1497,7 +1497,7 @@
   (and (> (dist-2d (u-x u) (u-y u) tx ty) (transport-pickup-range (exact-unit-type u)))
        (transport-unsafe-route? u enemies tx ty)))
 
-(struct flight-escape ([destination : point2d] [under-fire? : Boolean]))
+(struct flight-escape ([destination : point2d] [under-fire? : Boolean] [abort-approach? : Boolean]))
 (: transport-breakaway (-> Any FlightContacts (Option flight-escape)))
 (define (transport-breakaway u enemies)
   (define sym (exact-unit-type u))
@@ -1509,8 +1509,19 @@
               ;; The buff identifies the victim. Only extend the reach
               ;; of a visible Cyclone that could be sustaining this lock.
               [locked? (fp-cyclone-lock-active? u)]
+              [ability (dyn-hash-ref u 'order-ability-id 0)]
               [tx (dyn-hash-ref u 'order-target-x #f)]
               [ty (dyn-hash-ref u 'order-target-y #f)])
+         ;; SC2 reports UnloadAllAt during flight too. A point beyond the
+         ;; hull still requires travel. A self drop has no such approach.
+         (define abort-approach? : Boolean
+           (and (memv ability '(396 913 1408 3669))
+                ;; The wire gives a point order an explicit zero target tag.
+                ;; Keep the lock when the target type is unknown.
+                (equal? (dyn-hash-ref u 'order-target-id #f) 0)
+                (real? tx) (real? ty)
+                (> (dist-2d x y (->float tx) (->float ty)) (unit-collision-radius sym))
+                (approaching-fire? u danger here (->float tx) (->float ty))))
          (define (tether? [e : tr-enemy-rec]) : Boolean
            (and locked? (tr-enemy-rec-cyclone? e)
                 (> (tr-enemy-rec-landing-aa-range e) 0.0)
@@ -1518,7 +1529,8 @@
                     FP-CYCLONE-TETHER-BREAK-RANGE)))
          (and (or (> here 0.0)
                   (and locked? (ormap tether? threats))
-                  (and (memv (dyn-hash-ref u 'order-ability-id 0) '(16 19 23 3674 3794))
+                  abort-approach?
+                  (and (memv ability '(16 19 23 3674 3794))
                        (real? tx) (real? ty)
                        (approaching-fire? u danger here (->float tx) (->float ty))))
               (let ()
@@ -1541,7 +1553,7 @@
                   (define py (point2d-y pt))
                   (define s (+ (clearance (+ x (/ (- px x) 3.0)) (+ y (/ (- py y) 3.0)))
                                (clearance px py))) ; geometry: first cell and final cell
-                  (if (> s score) (values (flight-escape pt drop?) s) (values best score))))))))
+                  (if (> s score) (values (flight-escape pt drop? abort-approach?) s) (values best score))))))))
 
 ;; Resolve this before raid, ferry or rescue planners can reserve a passenger.
 ;; The fallback coordinates also let an offscreen ship escape until the
@@ -1558,6 +1570,9 @@
               [loaded? (or (pair? cargo) (> (u-cargo-space-taken u) 0))]
               [pt (flight-escape-destination escape)] [x (point2d-x pt)] [y (point2d-y pt)])
          (cond
+           [(and (flight-escape-abort-approach? escape) (not (cargo-draining? tr tag frame)))
+            (transport-directive tag sym 'hold-and-reposition 'move 16
+                                 tag cargo x y 'escape-anti-air)]
            [(and loaded? (transport-unload-channel-locked? u tr tag frame)) #f]
            [(and loaded? (flight-escape-under-fire? escape) (u-ground-safe? u)
                  (not (point-in-danger-zones? (u-x u) (u-y u) zones 0.35)) ; physics: normal drop margin
@@ -4814,14 +4829,17 @@
           (parameterize ([current-fleet-enemy-recs e-recs]
                          [current-fleet-front-xy shared-front]
                          [current-fleet-safe-drop shared-safe])
+            (define emergencies
+              (for/list : (Listof (Option transport-directive)) ([a (in-list transports)])
+                (transport-emergency-order a enemy-units tr current-frame zones)))
             (for/fold ([acc : (Listof transport-directive) '()]
                        [available : (Listof Any) ally-units]
                        [saves : (Listof tr-save-cand) s-cands]
                        [tr-idx : Integer 0]
                        #:result (reverse acc))
                       ([a (in-list transports)]
-                       #:unless (and (or (> (u-cargo-space-taken a) 0)
-                                         (pair? (extract-passenger-tags a)))
+                       [emergency (in-list emergencies)]
+                       #:unless (and (not emergency) (transport-loaded? a)
                                      (transport-unload-channel-locked? a tr (u-tag a) current-frame)))
               (define ax (u-x a))
               (define ay (u-y a))
@@ -4832,7 +4850,7 @@
               ;; `3.0..10.5t` horizontal to undefended/spotter-revealed upper cliff lip or uphill enemy cluster
               ;; where ground pathing detour is blocked or `>= 1.75x` Euclidean distance), plus mid-ferry latch!
               (define priority-dir : (Option transport-directive)
-                (or (transport-emergency-order a enemy-units tr current-frame zones)
+                (or emergency
                     (let* ([unclaimed-pool
                             (for/list : (Listof Any)
                                       ([u (in-list available)]

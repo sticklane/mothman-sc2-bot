@@ -659,7 +659,13 @@
          (positive? (hash-ref stats 'ground-dps))
          (or last-base? (> (hash-ref stats 'ground-range) 1.0)))) ; physics: ranged fire
   (cond
-    [(or worker-emergency? (null? bases) (null? enemies) (not (andmap mobile-attacker? enemies)))
+    ;; A caster mixed into a wave does not remove its covering fire.
+    ;; At the last base, test the approach whenever a mobile attacker
+    ;; is present. Elsewhere this check only limits ranged pursuit.
+    [(or worker-emergency? (null? bases) (null? enemies)
+         (not (if last-base?
+                  (ormap mobile-attacker? enemies)
+                  (andmap mobile-attacker? enemies))))
      (lambda (_w) #f)]
     [else
      (define faster? (if (or last-base? (pair? (cdr enemies)))

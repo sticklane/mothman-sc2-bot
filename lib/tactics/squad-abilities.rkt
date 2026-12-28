@@ -845,8 +845,6 @@
                         (pair? (hash-ref u 'passengers '()))))
     (cond
       [(or (not sid) (hash-ref acted tag #f)) (void)]
-      [(and loaded? (transport-unload-channel-locked? u tr tag f))
-       (hash-set! acted tag #t)]
       [else
        (define foes
          (if (fp-enemy-aa-within? fp x y 24.0) ; physics: Tempest reach, both radii and two seconds of Prism travel
@@ -869,8 +867,12 @@
        (define dir (and threats
                         (transport-emergency-order ship threats tr f
                                                    (collect-active-danger-zones foes effects f))))
-       (when (and threats (not dir))
-         (hash-set! routes tag (cons ship threats)))
+       ;; An observed point unload can still be flying to its destination.
+       ;; Preserve its channel unless flight safety requires a turn.
+       (cond
+         [(and loaded? (transport-unload-channel-locked? u tr tag f))
+          (hash-set! acted tag #t)]
+         [(and threats (not dir)) (hash-set! routes tag (cons ship threats))])
        (when dir
          (hash-set! acted tag #t)
          (define visible? (and (> on 0) (fairplay-tactical-budget-camera-fixated? budget)
