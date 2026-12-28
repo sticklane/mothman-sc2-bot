@@ -801,7 +801,7 @@ pub fn play(
         let active = study_start.is_none_or(|start| world.tick >= start);
         let mut army = mothman::perception::field_army(&world, &data);
         let (mut front_clusters, mut active_front_tags, all_combat_tags) =
-            if active && pro_policy.policy.is_active() {
+            if active && world.tick < limit && pro_policy.policy.is_active() {
                 let combat = mothman::perception::combat_units(&world, &data);
                 let clusters = mothman::defense::pro_policy::active_front_clusters_for_policy(
                     &world,
