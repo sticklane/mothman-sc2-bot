@@ -106,13 +106,51 @@ def layer(layer):
     }
 
 
-def train(rows, out):
+def coverage_weights(rows, weights, power):
+    """Reduce dominance by common matchup/actor pairs. Cap the boost for rare groups."""
+    if not 0 <= power <= 1:
+        raise ValueError("balance must be between zero and one")
+    if not power:
+        return weights
+    counts = Counter()
+    for row in rows:
+        if row[1] == "train":
+            counts[row[2], row[6]] += row[11]
+    # Apply the same floor as the minimum actor support used at inference.
+    factors = [
+        max(10, counts[row[2], row[6]]) ** -power if row[1] == "train" else 1
+        for row in rows
+    ]
+    return weights * weights.new_tensor(factors)
+
+
+def actor_scores(rows, scores, y, w):
+    """Keep game support and unit-level loss visible behind pooled metrics."""
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        groups[row[6]].append(i)
+    loss = nn.functional.cross_entropy(scores, y, reduction="none")
+    hits = scores.argmax(1) == y
+    result = {}
+    for actor, group in sorted(groups.items()):
+        weight = w[group]
+        result[actor] = {
+            "games": len({rows[i][0] for i in group}),
+            "weight": float(weight.sum()),
+            "accuracy": float((hits[group] * weight).sum() / weight.sum()),
+            "log_loss": float((loss[group] * weight).sum() / weight.sum()),
+        }
+    return result
+
+
+def train(rows, out, *, balance=0.0):
     torch.set_num_threads(3)
     torch.manual_seed(1700)
     types = sorted(set(vocabulary().values()))
     x = encode(rows, types)
     y = torch.tensor([r[10] for r in rows])
     w = torch.tensor([r[11] for r in rows], dtype=torch.float32)
+    training_weights = coverage_weights(rows, w, balance)
     races = np.array([r[2][0] for r in rows])
     folds = np.array([r[1] for r in rows])
 
@@ -125,9 +163,10 @@ def train(rows, out):
     t, v = subset("train"), subset("validation")
     base = model(x.shape[1])
     summary = {
+        "balance": balance,
         "actions": ACTIONS,
         "folds": {},
-        "fits": {"pooled": fit(base, x, y, w, t, v, 45)},
+        "fits": {"pooled": fit(base, x, y, training_weights, t, v, 45)},
     }
     out.mkdir(exist_ok=False, parents=True)
     stats = defaultdict(Counter)
@@ -159,7 +198,7 @@ def train(rows, out):
             specialized,
             x,
             y,
-            w,
+            training_weights,
             subset("train", race),
             subset("validation", race),
             22,
@@ -212,6 +251,12 @@ def train(rows, out):
                     record["matchups"][mu] = {
                         "samples": int(idx.sum()),
                         "policy": summarize(scores[idx], actual[idx], weights[idx]),
+                        "actors": actor_scores(
+                            [rows[i] for i in example_list if rows[i][2] == mu],
+                            scores[idx],
+                            actual[idx],
+                            weights[idx],
+                        ),
                     }
                 print(
                     fold,
@@ -234,5 +279,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path)
     p.add_argument("samples", type=Path, nargs="+")
+    p.add_argument(
+        "--balance",
+        type=float,
+        default=0.0,
+        help="inverse frequency exponent for training matchup and actor weights (0 to 1)",
+    )
     a = p.parse_args()
-    train(read(a.samples), a.out)
+    train(read(a.samples), a.out, balance=a.balance)

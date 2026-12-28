@@ -1,24 +1,45 @@
-# Mothman SC2 Bot & S2Protocol Sidecar (`#lang sc-bot`)
+# Mothman StarCraft II bots
 
-**Mothman SC2 Bot** (`sticklane/mothman-sc2-bot`) is a pure-Racket StarCraft II ladder bot suite built on `#lang sc-bot`, paired with a high-performance Rust **`s2protocol-sidecar`** (`crates/s2protocol-sidecar/`) for live `.SC2Replay` telemetry, minimap playback, and AI Arena diagnostics.
+The active bots use [Rust](crates/mothman/README.md). There are standard
+and rush profiles for Terran, Protoss, Zerg and Random. Random uses the
+controller for the race it rolls. The live controller, experimental combat
+policies and historical controls are separate builds.
 
----
+## Start here
 
-## Architecture Overview
+* [Rust runtime and controllers](crates/mothman/README.md) covers observation,
+  decisions, command scheduling and local builds.
+* [Combat findings and decisions](tools/eval-loop/COMBAT-RESULTS.md) covers
+  all nine matchups, unit coverage and what the last training changes did.
+* [Pro imitation and drill feedback](tools/eval-loop/PRO-MICRO.md) explains how
+  to train and test the three race models on separate replays.
+* [Local evaluation](tools/eval-loop/README.md), [entry drills](tools/eval-loop/RUST-ENTRY.md)
+  and [open investigations](tools/eval-loop/INVESTIGATIONS.md) describe
+  the running workflow and the evidence required for a release.
+
+Run the Rust tests from the repository root.
+
+```bash
+cargo +nightly-2026-08-15 test --locked --manifest-path crates/mothman/Cargo.toml
+```
+
+## Historical Racket suite and replay sidecar
+
+The sections below describe the earlier Racket bots and their tooling.
+The [Rust replay sidecar](crates/s2protocol-sidecar/) supports telemetry,
+minimap playback and AI Arena diagnostics.
 
 ### 1. `#lang sc-bot` Compiler & Race Bots
 - **Language & Syntax (`info.rkt`, `main.rkt`, `compiler/syntax.rkt`)**: Coeffect/capability-graded DSL compiling bot definitions, build orders, and capability checks in pure Racket.
 - **Ladder Entrypoints (`bots/`, `ladder/`)** (see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full 5-layer DAG):
-  - Active ladder variants built by [`ladder/build-aiarena-zip.rkt`](ladder/build-aiarena-zip.rkt): **`Mothman-X`** (Random, [`bots/Mothman-R.rkt`](bots/Mothman-R.rkt)), **`Mothman-Z`** (Zerg, [`bots/Mothman-Z.rkt`](bots/Mothman-Z.rkt)), **`Mothman-T`** (Terran, [`bots/Mothman-T.rkt`](bots/Mothman-T.rkt)), and **`Mothman-P`** (Protoss, [`bots/Mothman-P.rkt`](bots/Mothman-P.rkt)), plus [`bots/Mothman.rkt`](bots/Mothman.rkt) re-exporting `Mothman-R.rkt`.
+  - Racket ladder variants built by [`ladder/build-aiarena-zip.rkt`](ladder/build-aiarena-zip.rkt): **`Mothman-X`** (Random, [`bots/Mothman-R.rkt`](bots/Mothman-R.rkt)), **`Mothman-Z`** (Zerg, [`bots/Mothman-Z.rkt`](bots/Mothman-Z.rkt)), **`Mothman-T`** (Terran, [`bots/Mothman-T.rkt`](bots/Mothman-T.rkt)), and **`Mothman-P`** (Protoss, [`bots/Mothman-P.rkt`](bots/Mothman-P.rkt)), plus [`bots/Mothman.rkt`](bots/Mothman.rkt) re-exporting `Mothman-R.rkt`.
 
 ### 2. Core Racket Engine (`lib/`)
 - **Typed Domain Foundations, Bayesian Inference & Build Orders (Layers 0–1)**:
   - [`lib/sc2-types.rkt`](lib/sc2-types.rkt), [`lib/sc2-common.rkt`](lib/sc2-common.rkt), [`lib/sc2-game-constants.rkt`](lib/sc2-game-constants.rkt), [`lib/sc2-typed-commands.rkt`](lib/sc2-typed-commands.rkt) — `#lang typed/racket/base` canonical race/matchup/geometry structs, safe coercions, LotV constants, attribute bitmasks & exact weapon/spell/armor/buff damage math (`unit-attribute-mask`, `compute-exact-hit-damage-vs-target`, `spell-valid-for-target-attrs?`), and typed wire witnesses.
   - [`lib/sc2-bayesian.rkt`](lib/sc2-bayesian.rkt) — Typed likelihood-ratio updating, categorical normalization, Hellinger divergence, and FoW diffusion.
-  - [`lib/build-orders.rkt`](lib/build-orders.rkt) & `lib/build-orders/*.rkt` — Typed matchup build-order specs (`9` matchups) with replay-mined step `target-sec`, `pro-unit-timing`, and `pro-upgrade-timing` clock targets alongside supply curves and race tech-progression DAGs (`Zerg`, `Terran`, `Protoss`).
   - [`lib/sc2-logging.rkt`](lib/sc2-logging.rkt) — Typed structured `[SCBOT_STATE]` mind/goal/tactics step snapshots (`should-emit-step-log?`, `format-bot-step-log-line`).
 - **Macro, Economy & Combat Evaluation**:
-  - [`lib/priority-macro-brain.rkt`](lib/priority-macro-brain.rkt) — Priority/Braun-heap scheduler with facility-slot escrow, saving-for locks, 8-stream resource bank allocation, crisis upgrade/tech deferral (`crisis-defense-tech-defer-active?`), anti-capital-air `Thor` / `terran-ship-weapons-1` (`air fleet >= 4`) scaling, and `creep-self-sustaining?` `'spawn-creep-tumor` scheduling.
   - [`lib/econ-ledger.rkt`](lib/econ-ledger.rkt) — Symbiotic resource reservation, preemption ledger, crisis defender boosting (`CRISIS-DEFENDER-SYMS`), Zerg Queen inject+creep targets (`desired-zerg-queen-count`, `zerg-queen-target`), build-order tactical timing phase plans (`PRO-BO-TACTICAL-PHASE-PLANS`, `evaluate-build-order-tactical-plan`), opponent opportunity-cost counter overrides & non-counter suppression (`evaluate-opponent-opportunity-cost-commitment`), loss-recovery macro modes (`evaluate-loss-recovery-macro-mode`), worker saturation, and late-game supply management.
   - [`lib/sc2-combat-eval.rkt`](lib/sc2-combat-eval.rkt) & [`lib/mirror-mind-predictor.rkt`](lib/mirror-mind-predictor.rkt) — `#lang typed/racket/base` Lanchester snowball evaluation (`1.7` exponent), personality doctrines, counter trees, double-reaction mastermind loop, FAP combat simulation, attribute/buff engagement predictor (`predict-engagement-outcome`), and $k$-level opponent modeling.
 - **Spatial Stack, Tactical Submodules & Door Management (Layers 1–4)**:
@@ -28,11 +49,10 @@
   - [`lib/tactics-sim.rkt`](lib/tactics-sim.rkt) & `lib/tactics/*.rkt` — Real-time combat & micro facade unifying geometry, pathing, placement, combat evaluation, `plan-sim.rkt`, and 8 real-time micro submodules: [`lib/tactics/order-ledger.rkt`](lib/tactics/order-ledger.rkt), [`lib/tactics/arena-minimax.rkt`](lib/tactics/arena-minimax.rkt) (wiring splash disposition, Lanchester ratio, and observed enemy upgrades), [`lib/tactics/zerg-burrow-micro.rkt`](lib/tactics/zerg-burrow-micro.rkt) (`[TR]`, burrow micro + `disruptor-nova-catchable-range`, `should-commit-through-splash?`, and pro-replay `plan-avoid-siege-tank-and-lurker-splash-zones`), [`lib/tactics/stealth-shimmer-response.rkt`](lib/tactics/stealth-shimmer-response.rkt) (`[TR]`), [`lib/tactics/disruptor-micro.rkt`](lib/tactics/disruptor-micro.rkt) (`[TR]`, re-exported speed catchable range + `cooldown-dive-ok?`), [`lib/tactics/pro-spellcaster-micro.rkt`](lib/tactics/pro-spellcaster-micro.rkt) (`[TR]`, `#115` pro-corpus spellcaster & `Δf = 0` claim micro), [`lib/tactics/unit-mode-micro.rkt`](lib/tactics/unit-mode-micro.rkt) (`[TR]`, Thor/Hellbat/Viking mode hysteresis, Cyclone tether, Marauder Concussive spread), and [`lib/tactics/transport-drop-micro.rkt`](lib/tactics/transport-drop-micro.rkt) (`[TR]`, Medivac/WarpPrism/Dropperlord save-pickup, moving self-drop & phasing).
   - [`lib/bot-runtime.rkt`](lib/bot-runtime.rkt) — 5-layer live step loop (`step-live-bot-runtime!`), cached engagement-outcome attack gating (`l34-eval-combat-prediction!` suppressing open-field attacks/`bo-rally-override?` into `'kite` while permitting `<= 14.0`-tile TownHall home defense), crisis defense tech deferral (`crisis-tech-upgrade-deferral?`), live AI Arena guards (`[REG-1]` 16-Hatch & proxy-natural protection, `[BUG-2]` active morph protection & siege-counter cap, `[BUG-3]` TownHall worker-rush defense, `[BUG-4]` Protoss `Tempest`/`VoidRay` & Terran multi-`Starport`/`Viking`/`Thor` capital-air response, `[BUG-5]` Terran breakout CCs + `GhostAcademy` vs Queen/Infestor & interior Protoss Pylon placement), `VikingFighter` anti-Stalker tether, far-mineral-patch non-carrying scout worker selection (`select-far-mineral-patch-non-carrying-worker`), dedicated creeping Queens + creep spread, Wave 3 stateful trackers (`rt-disruptor-tracker`, `rt-spell-claims`, `rt-unit-mode-tracker`, `rt-transport-tracker`, `rt-splash-state` with frame-rewind `reset-wave3-tactical-state!`), `[SCBOT_STATE]` structured telemetry emission, Protoss `HoldPosition` wall door-guard state machine (`open`/`closed` transit & trapped-unit unstick), and Terran Supply Depot front-door state tracking & unstick pathing.
 - **Human-Cortex Camera Framing & APM Discipline**:
-  - [`lib/human-cortex.rkt`](lib/human-cortex.rkt) — Fitts' law saccades, viewport gating (`action-requires-camera-focus`), control-group recall safety, and selection compiler (`compile-optimal-unit-selection!`).
 - **Pure-Racket SC2 Protobuf WebSocket Wire Layer**:
   - [`lib/sc2-protobuf-ws.rkt`](lib/sc2-protobuf-ws.rkt), [`lib/sc2-typed-commands.rkt`](lib/sc2-typed-commands.rkt), [`lib/sc2-proto-wire-verifier.rkt`](lib/sc2-proto-wire-verifier.rkt), [`lib/sc2-common.rkt`](lib/sc2-common.rkt), [`lib/sc2-game-constants.rkt`](lib/sc2-game-constants.rkt) — Direct s2clientprotocol Protobuf/RFC 6455 WebSocket actuator (including `RequestDebug` builders `encode-request-debug` / `encode-debug-create-unit` / `encode-debug-kill-unit` / `encode-debug-test-process`, `[BUG-2]` `morph`/`used-producer-tags` exclusion, and `[NOTE-R4-C]` TownHall stack `ATTACK 23` guard), initial `4x2+4x1` worker split (`compute-initial-worker-split-commands`), offline TownHall detector (`townhall-offline?`), far-patch non-carrying wire builder/scout pickers (`worker-carrying-cargo?`, `pick-worker-near`, `pick-far-patch-scout-worker`), Terran depot `556`/`558` P0 raise/lower hysteresis with footprint/transit guards, moving self-drop unloads (`396`/`913`/`1408` targeting own `UnitTag`), `archon` (`1766`) & `overlord-transport` (`2708`) morphs, un-control-grouped camera framing (`Tier 1`, `6`-loop large-jump cooldown), and rolling-window APM wire governor (`govern-sc2-wire-actions!`).
 - **Replay Forensics & Verification**:
-  - [`lib/sc2-mpq-replay-parser.rkt`](lib/sc2-mpq-replay-parser.rkt), [`lib/state-machine-verifier.rkt`](lib/state-machine-verifier.rkt), [`lib/bot-crash-fuzzer.rkt`](lib/bot-crash-fuzzer.rkt), [`lib/pro-replay-starvation-audit.rkt`](lib/pro-replay-starvation-audit.rkt), [`lib/sc2-unit-tester-lotv.rkt`](lib/sc2-unit-tester-lotv.rkt) (`22.4` Hz offline LotV unit tester verifying `19/19` asymmetric micro scenarios against naive `'default-ai`).
+  - [`lib/sc2-mpq-replay-parser.rkt`](lib/sc2-mpq-replay-parser.rkt), [`lib/bot-crash-fuzzer.rkt`](lib/bot-crash-fuzzer.rkt), [`lib/sc2-unit-tester-lotv.rkt`](lib/sc2-unit-tester-lotv.rkt) (`22.4` Hz offline LotV unit tester verifying `19/19` asymmetric micro scenarios against naive `'default-ai`).
 
 ### 3. Rust `s2protocol-sidecar` (`crates/s2protocol-sidecar/`)
 Live HTTP/SSE server (`http://127.0.0.1:4322/`) and CLI analyzer powered by `s2protocol = "5.1.0"`:
@@ -51,7 +71,7 @@ Live HTTP/SSE server (`http://127.0.0.1:4322/`) and CLI analyzer powered by `s2p
 
 ---
 
-## How the Bot Works: 5-Layer Per-Step Runtime Pipeline
+## Historical Racket runtime pipeline
 
 On every StarCraft II game step (driven natively by [`sim/racket-sc2-ladder-main.rkt`](sim/racket-sc2-ladder-main.rkt)), observations flow from Blizzard's Protobuf WebSocket API through the 5-layer Racket cognitive pipeline (`step-live-bot-runtime!`) and back out through the priority-tiered wire governor:
 
@@ -82,21 +102,20 @@ flowchart LR
 
 ---
 
-## Pure-Racket Tooling Policy (`AGENTS.md`)
+## Racket tools
 
-All bot logic, MPQ/`.SC2Replay` analysis, AI Arena API tools, and test scripts in this repository follow a **strict 100% Pure-Racket policy** (no `python3` or new `*.py` scripts for analysis or tooling). Canonical CLI tools live in [`tools/`](tools/):
 - [`tools/aiarena-api-client.rkt`](tools/aiarena-api-client.rkt) — AI Arena BotZip sync, match requests, and status polling
 - [`tools/analyze-aiarena-replays.rkt`](tools/analyze-aiarena-replays.rkt) — AI Arena replay & match telemetry forensics (canonical 9-matchup `ZvZ`–`PvP` & rolled-race summaries, `--matchup`, `--by-build-order`, `--by-opponent-strategy`)
 - [`tools/run-lotv-unit-tester.rkt`](tools/run-lotv-unit-tester.rkt) — Offline SC2 LotV Unit Tester CLI (`--all`, `--scenario <id>`, `--json`, `--verify`, `--list`)
 - [`tools/run-real-sc2-bot-match.rkt`](tools/run-real-sc2-bot-match.rkt) — Headless `SC2_x64` match harness
-- [`tools/audit-pro-replay-starvation.rkt`](tools/audit-pro-replay-starvation.rkt) & [`tools/racket-multi-match-validator.rkt`](tools/racket-multi-match-validator.rkt) — Starvation & multi-match validation
+- [Multi-match validation](tools/racket-multi-match-validator.rkt)
 - [`tools/fuzz-sc2-protobuf-output.rkt`](tools/fuzz-sc2-protobuf-output.rkt) — Protobuf differential schema fuzzer
 
-Default test execution in [`tests/run-all-tests.rkt`](tests/run-all-tests.rkt) (Suites `1.1–49`, `2,210` assertions; alongside `331` checks in [`tests/sc2-protobuf-ws-test.rkt`](tests/sc2-protobuf-ws-test.rkt) and `273` assertions in [`tests/typed-commands-test.rkt`](tests/typed-commands-test.rkt)) is kept strictly under `< 5,000 ms` (`FAST-<5s` mode; compile first with `raco make -j 4`).
+See the [Racket test runner](tests/run-all-tests.rkt) for the suites included in that workflow.
 
 ---
 
-## Build & Test Commands
+## Racket and sidecar tests
 
 ```bash
 # 1. Compile and run the full #lang sc-bot verification suite (< 5s fast mode)

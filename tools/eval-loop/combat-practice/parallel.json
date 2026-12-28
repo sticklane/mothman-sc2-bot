@@ -1,0 +1,1143 @@
+{
+  "schema_version": 3,
+  "scenarios": [
+    {
+      "id": "coverage-parallel-pvp-71762d5bba",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Separate pro-derived practice fights on the same clock.",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_upgrades": [],
+      "fights": [
+        {
+          "source": {
+            "drill_id": "coverage-pvp-71762d5bba",
+            "side": 1,
+            "loop": 19216,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "Mothership",
+              "Phoenix"
+            ],
+            "nearby_commands": [],
+            "origin_match_id": "71762d5bbaf034a36499afc8d0882467f024dde752396b22a4f09b3e01ea2ea7"
+          },
+          "p1_units": [
+            [
+              "mothership",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "phoenix",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "sentry",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "mothership",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "phoenix",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "sentry",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-pvp-6c31178547",
+            "side": 1,
+            "loop": 10534,
+            "patch": "5.0.14",
+            "region": "Enemy expansion",
+            "new_roster_coverage": [
+              "ObserverSiegeMode",
+              "WarpPrismPhasing"
+            ],
+            "nearby_commands": [
+              "Unload"
+            ],
+            "origin_match_id": "6c31178547f4b2346f5b2de9036b1db6396586564ab92c3257d5bb620aa14b7a"
+          },
+          "p1_units": [
+            [
+              "adept",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "observer-siege-mode",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "stalker",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "warp-prism-phasing",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "adept",
+              1,
+              3.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              4.0,
+              -1.35
+            ],
+            [
+              "stalker",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "void-ray",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "zealot",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-pvp-18c4f47f11",
+            "side": 1,
+            "loop": 19175,
+            "patch": "5.0.14",
+            "region": "Enemy expansion",
+            "new_roster_coverage": [
+              "DarkTemplar"
+            ],
+            "nearby_commands": [
+              "Force Field"
+            ],
+            "origin_match_id": "18c4f47f11ee8e5174132421a5620bc06d987528e82eb01d2fb759452696404c"
+          },
+          "p1_units": [
+            [
+              "archon",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "sentry",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "stalker",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "zealot",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "adept",
+              1,
+              3.0,
+              -1.35
+            ],
+            [
+              "dark-templar",
+              1,
+              4.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "observer",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "sentry",
+              1,
+              3.0,
+              1.35
+            ],
+            [
+              "stalker",
+              1,
+              4.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-pvp-d162be3ee2",
+            "side": 1,
+            "loop": 9865,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "ObserverSiegeMode"
+            ],
+            "nearby_commands": [
+              "Graviton Beam",
+              "Load",
+              "Psionic Transfer",
+              "Unload"
+            ],
+            "origin_match_id": "d162be3ee27d07a4d6b17357d3f0736b37fa9c33d2a067a1acf85d314d04b6e4"
+          },
+          "p1_units": [
+            [
+              "adept",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "phoenix",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "stalker",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "warp-prism",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "adept",
+              1,
+              3.0,
+              -1.35
+            ],
+            [
+              "immortal",
+              1,
+              4.0,
+              -1.35
+            ],
+            [
+              "observer-siege-mode",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "stalker",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "warp-prism",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "coverage-parallel-tvt-49401b9544",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Separate pro-derived practice fights on the same clock.",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_upgrades": [],
+      "fights": [
+        {
+          "source": {
+            "drill_id": "coverage-tvt-49401b9544",
+            "side": 2,
+            "loop": 22310,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "Liberator",
+              "Thor"
+            ],
+            "nearby_commands": [
+              "Auto-Turret",
+              "Interference Matrix",
+              "Scanner Sweep"
+            ],
+            "origin_match_id": "49401b9544e4f35abd402250a623676cf459f39a1558e33fd78d49586766b5dd"
+          },
+          "p1_units": [
+            [
+              "raven",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "siege-tank",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "thor",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "liberator",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "marauder",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "marine",
+              2,
+              3.0,
+              1.35
+            ],
+            [
+              "siege-tank",
+              1,
+              4.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-tvt-f944382281",
+            "side": 2,
+            "loop": 9079,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "Liberator"
+            ],
+            "nearby_commands": [
+              "KD8 Charge"
+            ],
+            "origin_match_id": "f9443822817e77e42bc0849c46fe28e9b4c45a1265baed3b7227bf2415d9504a"
+          },
+          "p1_units": [
+            [
+              "hellion",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "liberator",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "marine",
+              2,
+              -3.0,
+              0.0
+            ],
+            [
+              "reaper",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "siege-tank",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "marine",
+              3,
+              3.0,
+              0.0
+            ],
+            [
+              "raven",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "siege-tank",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-tvt-7229037acd",
+            "side": 2,
+            "loop": 6074,
+            "patch": "5.0.14",
+            "region": "Enemy main",
+            "new_roster_coverage": [
+              "WidowMine"
+            ],
+            "nearby_commands": [
+              "KD8 Charge",
+              "Unload"
+            ],
+            "origin_match_id": "7229037acd3afb167d3da9aa820ecb3860ac22c60e76f9ad252f0653fca5d38a"
+          },
+          "p1_units": [
+            [
+              "hellion",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "medivac",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "reaper",
+              1,
+              -3.0,
+              1.35
+            ],
+            [
+              "widow-mine",
+              1,
+              -4.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "cyclone",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "hellion",
+              2,
+              4.0,
+              0.0
+            ],
+            [
+              "reaper",
+              2,
+              3.0,
+              1.35
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "coverage-parallel-tvz-c064d1de5a",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Separate pro-derived practice fights on the same clock.",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_upgrades": [],
+      "fights": [
+        {
+          "source": {
+            "drill_id": "coverage-tvz-c064d1de5a",
+            "side": 2,
+            "loop": 17584,
+            "patch": "5.0.14",
+            "region": "Home main",
+            "new_roster_coverage": [
+              "OverseerSiegeMode"
+            ],
+            "nearby_commands": [
+              "Defender Mode",
+              "Scanner Sweep"
+            ],
+            "origin_match_id": "c064d1de5a9f0c2cd482366e86c7f730a968bdd569006fa7546f6237eb09fa16"
+          },
+          "p1_units": [
+            [
+              "liberator",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "marauder",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "marine",
+              2,
+              -3.0,
+              1.35
+            ],
+            [
+              "widow-mine",
+              1,
+              -4.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "lurker-mp",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "overseer-siege-mode",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "ravager",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-tvz-673af1f2ee",
+            "side": 1,
+            "loop": 7761,
+            "patch": "5.0.14",
+            "region": "Home main",
+            "new_roster_coverage": [
+              "OverlordTransport"
+            ],
+            "nearby_commands": [
+              "Extra Supplies",
+              "Lock On"
+            ],
+            "origin_match_id": "673af1f2eec16982de1188011442b20677b05b1f127e778c8a2ccc6b2ecb35b6"
+          },
+          "p1_units": [
+            [
+              "cyclone",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "hellion",
+              2,
+              -4.0,
+              0.0
+            ],
+            [
+              "marine",
+              3,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "overlord-transport",
+              2,
+              3.0,
+              0.0
+            ],
+            [
+              "queen",
+              2,
+              4.0,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "coverage-parallel-zvp-4b39ef65d3",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Separate pro-derived practice fights on the same clock.",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_upgrades": [],
+      "fights": [
+        {
+          "source": {
+            "drill_id": "coverage-zvp-4b39ef65d3",
+            "side": 2,
+            "loop": 12807,
+            "patch": "5.0.14",
+            "region": "Home expansion",
+            "new_roster_coverage": [
+              "Overlord",
+              "SwarmHostMP"
+            ],
+            "nearby_commands": [
+              "Inject Larva",
+              "Spawn Locusts",
+              "Transfuse"
+            ],
+            "origin_match_id": "4b39ef65d3e9b674624adfc192ca4e9610a083288a85d2f9a0a87dbe32e4fdc6"
+          },
+          "p1_units": [
+            [
+              "overlord",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "queen",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "swarm-host",
+              1,
+              -3.0,
+              1.35
+            ],
+            [
+              "zergling",
+              4,
+              -4.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "stalker",
+              3,
+              3.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-zvp-940f009c1b",
+            "side": 2,
+            "loop": 35361,
+            "patch": "5.0.14",
+            "region": "Home expansion",
+            "new_roster_coverage": [
+              "ObserverSiegeMode"
+            ],
+            "nearby_commands": [
+              "Fungal Growth",
+              "Neural Parasite",
+              "Parasitic Bomb"
+            ],
+            "origin_match_id": "940f009c1bd2c1592b7698b11907a6e9b316c0d4dae3b4310e2f291d7a05469a"
+          },
+          "p1_units": [
+            [
+              "brood-lord",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "corruptor",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "hydralisk",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "overseer",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "viper",
+              1,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "archon",
+              1,
+              3.0,
+              -1.35
+            ],
+            [
+              "carrier",
+              1,
+              4.0,
+              -1.35
+            ],
+            [
+              "high-templar",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "observer",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "observer-siege-mode",
+              1,
+              3.0,
+              1.35
+            ],
+            [
+              "oracle",
+              1,
+              4.0,
+              1.35
+            ],
+            [
+              "tempest",
+              1,
+              3.0,
+              2.7
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-zvp-451913080f",
+            "side": 2,
+            "loop": 21962,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "OverseerSiegeMode"
+            ],
+            "nearby_commands": [
+              "Transfuse"
+            ],
+            "origin_match_id": "451913080f4bf7e11ac77e28ce0ae3fc47444d249fa772ea694c6870407fe816"
+          },
+          "p1_units": [
+            [
+              "hydralisk",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "lurker-mp",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "overseer",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "overseer-siege-mode",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "queen",
+              1,
+              -3.0,
+              1.35
+            ],
+            [
+              "zergling",
+              3,
+              -4.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "archon",
+              1,
+              3.0,
+              -1.35
+            ],
+            [
+              "high-templar",
+              1,
+              4.0,
+              -1.35
+            ],
+            [
+              "mothership",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "stalker",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "zealot",
+              1,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-zvp-076eb90ecc",
+            "side": 2,
+            "loop": 17034,
+            "patch": "5.0.14",
+            "region": "Home main",
+            "new_roster_coverage": [
+              "WarpPrismPhasing"
+            ],
+            "nearby_commands": [
+              "Inject Larva"
+            ],
+            "origin_match_id": "076eb90ecc6d6ab093f73338dc1bfb544922a85168d0579f9fd0862b71370363"
+          },
+          "p1_units": [
+            [
+              "queen",
+              2,
+              -3.0,
+              0.0
+            ],
+            [
+              "zergling",
+              9,
+              -4.0,
+              0.0
+            ]
+          ],
+          "p2_units": [
+            [
+              "warp-prism-phasing",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "zealot",
+              2,
+              4.0,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "coverage-parallel-zvz-5ddf0776ee",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Separate pro-derived practice fights on the same clock.",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_upgrades": [],
+      "fights": [
+        {
+          "source": {
+            "drill_id": "coverage-zvz-5ddf0776ee",
+            "side": 1,
+            "loop": 14741,
+            "patch": "5.0.14",
+            "region": "Field",
+            "new_roster_coverage": [
+              "OverseerSiegeMode"
+            ],
+            "nearby_commands": [
+              "Corrosive Bile"
+            ],
+            "origin_match_id": "5ddf0776ee1954cd594d653cf2a0fee1b1feca95b8b3754fe4d23dbe762d8708"
+          },
+          "p1_units": [
+            [
+              "overlord",
+              1,
+              -3.0,
+              -1.35
+            ],
+            [
+              "overseer",
+              1,
+              -4.0,
+              -1.35
+            ],
+            [
+              "overseer-siege-mode",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "ravager",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "roach",
+              1,
+              -3.0,
+              1.35
+            ],
+            [
+              "zergling",
+              3,
+              -4.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "hydralisk",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "lurker-mp",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "roach",
+              2,
+              3.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-zvz-87f496b37d",
+            "side": 2,
+            "loop": 16456,
+            "patch": "5.0.14",
+            "region": "Home expansion",
+            "new_roster_coverage": [
+              "OverseerSiegeMode"
+            ],
+            "nearby_commands": [
+              "Corrosive Bile",
+              "Transfuse"
+            ],
+            "origin_match_id": "87f496b37d2bed83a508ca8cb9a9230a22272b98c254c8f8eaf050653d567933"
+          },
+          "p1_units": [
+            [
+              "queen",
+              1,
+              -3.0,
+              0.0
+            ],
+            [
+              "ravager",
+              1,
+              -4.0,
+              0.0
+            ],
+            [
+              "roach",
+              2,
+              -3.0,
+              1.35
+            ]
+          ],
+          "p2_units": [
+            [
+              "hydralisk",
+              1,
+              3.0,
+              0.0
+            ],
+            [
+              "overseer-siege-mode",
+              1,
+              4.0,
+              0.0
+            ],
+            [
+              "ravager",
+              1,
+              3.0,
+              1.35
+            ],
+            [
+              "roach",
+              1,
+              4.0,
+              1.35
+            ]
+          ]
+        },
+        {
+          "source": {
+            "drill_id": "coverage-zvz-810b09bc9f",
+            "side": 1,
+            "loop": 14655,
+            "patch": "5.0.14",
+            "region": "Enemy main",
+            "new_roster_coverage": [
+              "OverlordTransport"
+            ],
+            "nearby_commands": [
+              "Unload"
+            ],
+            "origin_match_id": "810b09bc9f7215cea456885a28cb5edbacff8f989bc60d017523107265d47b30"
+          },
+          "p1_units": [
+            [
+              "overlord-transport",
+              2,
+              -3.0,
+              0.0
+            ],
+            [
+              "roach",
+              2,
+              -4.0,
+              0.0
+            ]
+          ],
+          "p2_units": [
+            [
+              "queen",
+              2,
+              3.0,
+              0.0
+            ],
+            [
+              "roach",
+              2,
+              4.0,
+              0.0
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

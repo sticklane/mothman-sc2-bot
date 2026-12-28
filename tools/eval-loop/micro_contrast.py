@@ -7,6 +7,7 @@ from duel_replay import replay
 from micro_duels import entrypoint, load_roster
 from micro_imitation import ACTIONS
 from micro_receipts import ATTACK, MOVE
+from micro_transfer import army_exchange
 
 
 def families(request):
@@ -90,16 +91,42 @@ def contrast(dirs, arenas, scenarios, rows, note):
     return reciprocal(paired_reports(dirs, arenas, scenarios, note), rows, note)
 
 
-def line_preferences(rows, outcomes, note):
+def line_preferences(rows, outcomes, note, *, combat=False):
     """Keep the two battles separate even when the paired games tie overall."""
     rewards = [o["line_rewards"] for o in outcomes]
-    note["line_rewards"] = rewards
+    note["line_rewards"] = rewards if not combat else [{}, {}]
     note["credited_fronts"] = []
     for site in ("main", "natural"):
         x, y = ([row for row in group if row[12] == site] for group in rows)
-        a, b = (r[site]["score"] for r in rewards)
-        if x and y and a != b:
+        if not x or not y:
+            continue
+        if combat:
+            (tick,) = {row[3] for row in x + y}
+            scores = [
+                army_exchange(r[site]["army_deaths"], tick, o["end_loop"])
+                for r, o in zip(rewards, outcomes, strict=True)
+            ]
+            if None in scores:
+                note.setdefault("excluded_fronts", {})[site] = "short_window"
+                continue
+            for arm, result, reward in zip(
+                note["line_rewards"], scores, rewards, strict=True
+            ):
+                result["local_score"] = reward[site]["score"]
+                arm[site] = result
+            left, right = scores
+            delta = right["score"] - left["score"]
+            # Later army losses and local economic damage can veto an early
+            # advantage. Income and kills on another front never supply a vote.
+            if any(
+                delta * (right[k] - left[k]) < 0
+                for k in ("at_10s", "at_end", "local_score")
+            ):
+                note.setdefault("excluded_fronts", {})[site] = "reversal"
+                continue
+        a, b = (r[site]["score"] for r in note["line_rewards"])
+        if a != b:
             note["credited_fronts"].append(site)
             yield x, y, b - a
     if not note["credited_fronts"]:
-        note["skip"] = "line_tie"
+        note["skip"] = "no_combat_preference" if combat else "line_tie"

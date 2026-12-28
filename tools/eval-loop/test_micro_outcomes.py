@@ -103,6 +103,37 @@ class OutcomesTest(TestCase):
             },
         )
 
+    def test_reversed_starts_and_different_opponents_are_not_comparable(self):
+        arms = {arm: {("a", 1): run(arm), ("b", 2): run(arm)} for arm in ARMS}
+        empty = {arm: {} for arm in ARMS}
+        for arm in ARMS:
+            for row in arms[arm].values():
+                row["row"].update(p1_start_xy=[4, 8], rival_sha256="same")
+        arms["updated"]["a", 1]["row"]["p1_start_xy"] = [8, 4]
+        arms["baseline"]["b", 2]["row"]["rival_sha256"] = "other"
+        result = summarize(arms, empty, empty)
+        self.assertEqual(result["inconsistent_fixtures"], ["a@1", "b@2"])
+        self.assertEqual(result["overall"]["common_valid_scenarios"], [])
+
+    def test_army_exchange_requires_complete_windows_for_all_arms(self):
+        arms = {arm: {("a", 1): run(arm), ("b", 2): run(arm)} for arm in ARMS}
+        empty = {arm: {} for arm in ARMS}
+        for arm in ARMS:
+            for row in arms[arm].values():
+                row["outcome"]["army_exchange"] = {
+                    "score": 5,
+                    "at_5s": 50,
+                    "at_10s": 0,
+                    "at_end": -50,
+                }
+        arms["updated"]["b", 2]["outcome"]["army_exchange"] = None
+        result = summarize(arms, empty, empty)
+        self.assertEqual(result["overall"]["common_combat_scenarios"], ["a@1"])
+        self.assertEqual(
+            result["overall"]["army_exchange_totals"]["baseline"]["score"], 5
+        )
+        self.assertIsNone(result["by_race"]["Zerg"]["army_exchange_totals"])
+
     def test_trade_does_not_charge_credited_worker_losses_twice(self):
         arms = {name: {("PvT", 1): run(name)} for name in ARMS}
         baseline = summarize(arms, {name: {} for name in ARMS}, {})["overall"][

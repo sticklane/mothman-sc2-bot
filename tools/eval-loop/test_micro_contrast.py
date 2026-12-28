@@ -122,6 +122,51 @@ class LocalRewardTests(unittest.TestCase):
         )
         self.assertEqual(note["skip"], "line_tie")
 
+    def combat(self, left, right, end=1340):
+        note = {}
+        outcomes = [{"line_rewards": arm, "end_loop": end} for arm in (left, right)]
+        return list(line_preferences(self.rows, outcomes, note, combat=True)), note
+
+    def test_combat_credits_earlier_kill_on_the_affected_front(self):
+        remote = [381, 2, "Roach", 31, 9, "Marine", False]
+        late = [492, 2, "Marine", 6, 3, "Zealot", False]
+        early = [436, *late[1:]]
+        a = line_rewards(self.run, [late, remote])
+        b = line_rewards(self.run, [early])
+        votes, note = self.combat(a, b)
+        self.assertEqual(note["credited_fronts"], ["main"])
+        self.assertEqual(votes[0][2], 12.5)
+        self.assertEqual(note["line_rewards"][1]["main"]["at_10s"], 50)
+        self.assertEqual(
+            self.combat(a, b, end=603)[1]["excluded_fronts"]["main"], "short_window"
+        )
+
+    def test_combat_does_not_reward_mining_workers_buildings_or_prior_kills(self):
+        clean = line_rewards(self.run, [])
+        for row in (
+            [380, 2, "Marine", 6, 3, "Zealot", False],
+            [480, 2, "SCV", 6, 3, "Zealot", False],
+            [480, 2, "Pylon", 6, 3, "Zealot", True],
+            [605, 2, "Marine", 6, 3, "Zealot", False],
+        ):
+            better = line_rewards(self.run, [row])
+            better["main"]["score"] += 100
+            self.assertFalse(self.combat(clean, better)[0])
+
+    def test_combat_vetoes_a_reversal_or_local_economic_collapse(self):
+        clean = line_rewards(self.run, [])
+        first = [420, 2, "Marine", 6, 3, "Zealot", False]
+        for loop in (600, 900):
+            swing = [loop, 1, "Zealot", 6, 3, "Marine", False]
+            better = line_rewards(self.run, [first, swing])
+            better["main"]["score"] += 100
+            self.assertEqual(
+                self.combat(clean, better)[1]["excluded_fronts"]["main"], "reversal"
+            )
+        better = line_rewards(self.run, [first])
+        better["main"]["score"] -= 100
+        self.assertFalse(self.combat(clean, better)[0])
+
     def test_opposite_front_rewards_survive_a_global_tie(self):
         for group in self.rows:
             group.append(group[0][:-1] + ["natural"])

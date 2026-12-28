@@ -156,7 +156,9 @@ def verified_pairs(pairs, splits, reserved, audit, used):
             yield dirs, arenas, (a, b), outcomes, note
 
 
-def examples(pairs, model, splits, reserved, audit):
+def examples(pairs, model, splits, reserved, audit, *, combat=False):
+    if combat and any(len(pair) != 4 for pair in pairs):
+        raise ValueError("combat feedback requires --contrast for every pair")
     used = set()
     for dirs, arenas, (a, b), outcomes, note in verified_pairs(
         pairs, splits, reserved, audit, used
@@ -173,7 +175,7 @@ def examples(pairs, model, splits, reserved, audit):
             if not x or not y:
                 note["skip"] = "no_reciprocal_switch"
                 continue
-            preferences = list(line_preferences((x, y), outcomes, note))
+            preferences = list(line_preferences((x, y), outcomes, note, combat=combat))
             if not preferences:
                 continue
         else:
@@ -276,6 +278,18 @@ def adapt(model, race, examples, pro):
                 best = copy.deepcopy(new)
     # Diagnostics only. Keep the test set out of the optimizer and step selection.
     with torch.no_grad():
+        # The second group of each pair is preferred. Equal weight per preference
+        # avoids counting a command to ten units as ten decisions.
+        preferred = (
+            torch.arange(len(widths)).repeat_interleave(torch.tensor(widths)) % 2 == 1
+        )
+        before = old(data[0]).argmax(1)
+        after = best(data[0]).argmax(1)
+        record["practice_scores"] = {
+            "preferred_top1_before": float(mean(before == data[1], norm * preferred)),
+            "preferred_top1_after": float(mean(after == data[1], norm * preferred)),
+            "top1_changed_both_arms": float(mean(before != after, norm)),
+        }
         for split in ("validation", "test"):
             rows = [r for r in pro if r[1] == split]
             if rows:
@@ -290,7 +304,7 @@ def adapt(model, race, examples, pro):
     return layer(best), record
 
 
-def train(source, out, samples, pairs, reserve):
+def train(source, out, samples, pairs, reserve, *, combat=False):
     torch.set_num_threads(3)
     torch.manual_seed(1700)
     model = load(source / "policy.json")
@@ -302,11 +316,14 @@ def train(source, out, samples, pairs, reserve):
     if {r[0]: r[1] for r in rows} != splits:
         raise ValueError("pro data does not match the source split manifest")
     report = {
+        "reward": "army_value_10s" if combat else "economy_and_trade",
         "reference": hashlib.sha256((source / "policy.json").read_bytes()).hexdigest(),
         "pairs": [],
         "races": {},
     }
-    learning = list(examples(pairs, model, splits, reserved, report["pairs"]))
+    learning = list(
+        examples(pairs, model, splits, reserved, report["pairs"], combat=combat)
+    )
     print(
         "usable",
         len(learning),
@@ -355,7 +372,14 @@ if __name__ == "__main__":
         help="run trusted native packages in both directions and train on verified switches",
     )
     p.add_argument("--reserve", type=Path, default=RESERVED)
+    p.add_argument(
+        "--combat",
+        action="store_true",
+        help="learn from army exchanges on the affected front in the next ten seconds",
+    )
     a = p.parse_args()
     if not a.pair and not a.contrast:
         p.error("provide --pair or --contrast")
-    train(a.source, a.out, a.contacts, a.pair + a.contrast, a.reserve)
+    if a.combat and a.pair:
+        p.error("--combat requires --contrast instead of --pair")
+    train(a.source, a.out, a.contacts, a.pair + a.contrast, a.reserve, combat=a.combat)

@@ -177,6 +177,37 @@ class SplitAndEncoding(unittest.TestCase):
                 extract([new], target)
 
     @unittest.skipUnless(find_spec("torch"), "training requires PyTorch")
+    def test_coverage_weights_and_actor_metrics_respect_splits_and_orders(self):
+        import torch
+        from train_micro import actor_scores, coverage_weights
+
+        first = next(contacts(replay(), KINDS))
+        first[6], first[10], first[11] = MARINE, 0, 0.5
+        rare = first.copy()
+        rare[6] = STALKER
+        test = first.copy()
+        test[1] = "test"
+        rows = [first] * 40 + [rare, test]
+        w = torch.tensor([r[11] for r in rows])
+        self.assertIs(coverage_weights(rows, w, 0), w)
+        balanced = coverage_weights(rows, w, 1)
+        self.assertAlmostEqual(float(balanced[0]), 0.5 / 20)
+        self.assertAlmostEqual(float(balanced[-2]), 0.5 / 10)
+        self.assertEqual(float(balanced[-1]), 0.5)
+        with self.assertRaises(ValueError):
+            coverage_weights(rows, w, -1)
+        scores = actor_scores(
+            [first, first, rare],
+            torch.zeros((3, len(ACTIONS))),
+            torch.tensor([0, 1, 0]),
+            w[:3],
+        )
+        self.assertEqual(scores[MARINE]["games"], 1)
+        self.assertEqual(scores[MARINE]["weight"], 1)
+        self.assertEqual(scores[MARINE]["accuracy"], 0.5)
+        self.assertEqual(scores[STALKER]["accuracy"], 1)
+
+    @unittest.skipUnless(find_spec("torch"), "training requires PyTorch")
     def test_train_reader_detects_crossed_split_and_repeated_game_across_files(self):
         from train_micro import read
 

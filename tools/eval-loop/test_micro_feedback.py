@@ -213,6 +213,8 @@ class FeedbackTests(unittest.TestCase):
         original = copy.deepcopy(model)
         change, record = adapt(model, "T", [("T", x, y, 100)], pro + [row("test", 0)])
         self.assertGreater(change["b"][1], change["b"][0])
+        self.assertEqual(record["practice_scores"]["preferred_top1_before"], 0)
+        self.assertEqual(record["practice_scores"]["preferred_top1_after"], 1)
         self.assertLessEqual(record["kl"], 0.005)
         self.assertEqual(model, original)
         self.assertEqual(

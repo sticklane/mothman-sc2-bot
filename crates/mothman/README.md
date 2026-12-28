@@ -1,8 +1,14 @@
-# Mothman Rust migration
+# Mothman Rust bots
 
-This crate runs offline comparisons, paired SC2 defense drills, native
-openings with up to five simultaneous fights and complete local games. The v2 and Version C controls run Racket. Keep the Racket code, its test fixtures and
-the Lean models as independent references while migrating each controller.
+This crate runs the standard and rush profiles for all three races and
+Random. It also runs offline comparisons, paired SC2 defense drills,
+native openings with up to five simultaneous fights and full games.
+Racket v2 and Version C are historical controls.
+
+Start with the [current combat results](../../tools/eval-loop/COMBAT-RESULTS.md)
+and [pro training instructions](../../tools/eval-loop/PRO-MICRO.md).
+The default build uses the deterministic controller. Local model features
+use the same command scheduler and APM limits.
 
 ## What runs where
 

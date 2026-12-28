@@ -595,7 +595,6 @@ pub(crate) fn plan_orders(
             && !siege
             && !contact_threat(world, enemy)
             && !enemy.flying
-            && hazards.is_empty()
             && !shared_blasts.contains(&enemy.tag)
             && data.units.get(&enemy.kind).is_some_and(|k| !k.structure)
             && map.pathable(enemy.x.floor(), enemy.y.floor())
@@ -616,6 +615,7 @@ pub(crate) fn plan_orders(
                         other.tag != enemy.tag && targetable(other)
                             && in_reach(actor, &data.units[&actor.kind], other)
                     })
+                    || !pro_micro::point_attack_clear(actor, xy(enemy), &hazards)
                     || !history.micro.attack_move(frame, actor)
                 {
                     return true;

@@ -247,6 +247,32 @@ impl History {
     }
 }
 
+/// Check the straight path to the point used by the automatic order. Preserve
+/// the regular shot when a hazard can reach either end of the local contact
+/// or overlaps the shooter's footprint along the path.
+pub(super) fn point_attack_clear(actor: &Unit, target: Point, hazards: &[Hazard]) -> bool {
+    if hazards.is_empty() {
+        return true;
+    }
+    let point = match actor.orders.first() {
+        Some(order) => {
+            let Some((x, y)) = order.point else {
+                return false;
+            };
+            (f64::from(x), f64::from(y))
+        }
+        None => target,
+    };
+    let start = xy(actor);
+    // Allow room for one local combat step at either end, even when the
+    // currently sampled center is outside the hazard.
+    let local_clear = hazards.iter().all(|hazard| {
+        let reach = (hazard.radius + f64::from(actor.radius) + STRIDE).powi(2);
+        distance_sq(start, hazard.point) > reach && distance_sq(point, hazard.point) > reach
+    });
+    local_clear && (start == point || opens_hazards(start, point, actor, hazards))
+}
+
 fn geometry<'a>(
     p: Point,
     nearest: &Unit,
@@ -281,6 +307,88 @@ fn geometry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hazard_blocks_only_the_nearby_shooter() {
+        let hazard = Hazard {
+            point: (30., 10.),
+            radius: 1.5,
+        };
+        let near = Unit {
+            x: 26.,
+            y: 10.,
+            radius: 0.5,
+            ..Default::default()
+        };
+        let far = Unit {
+            x: 10.,
+            ..near.clone()
+        };
+        assert!(point_attack_clear(
+            &far,
+            (15., 10.),
+            std::slice::from_ref(&hazard)
+        ));
+        assert!(!point_attack_clear(&near, (21., 10.), &[hazard]));
+    }
+
+    #[test]
+    fn point_attack_preserves_margin_around_the_destination() {
+        let actor = Unit {
+            radius: 0.5,
+            ..Default::default()
+        };
+        let hazard = Hazard {
+            point: (9., 3.),
+            radius: 1.0,
+        };
+        assert!(!point_attack_clear(&actor, (9., 0.), &[hazard]));
+    }
+
+    #[test]
+    fn point_attack_checks_the_whole_route_and_the_shooter_footprint() {
+        let small = Unit {
+            radius: 0.25,
+            ..Default::default()
+        };
+        let large = Unit {
+            radius: 0.75,
+            ..small.clone()
+        };
+        let storm = Hazard {
+            point: (5., 0.),
+            radius: 1.0,
+        };
+        assert!(!point_attack_clear(&small, (10., 0.), &[storm]));
+        let beside_route = Hazard {
+            point: (5., 1.5),
+            radius: 1.0,
+        };
+        assert!(point_attack_clear(
+            &small,
+            (10., 0.),
+            std::slice::from_ref(&beside_route)
+        ));
+        assert!(!point_attack_clear(&large, (10., 0.), &[beside_route]));
+    }
+
+    #[test]
+    fn keeping_an_existing_point_attack_checks_its_own_path() {
+        let actor = Unit {
+            radius: 0.5,
+            orders: vec![Order {
+                ability: ATTACK,
+                point: Some((10., 0.)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let hazard = Hazard {
+            point: (5., 0.),
+            radius: 1.0,
+        };
+        assert!(!point_attack_clear(&actor, (0., 10.), &[hazard]));
+    }
 
     #[cfg(feature = "drill-choices")]
     #[test]

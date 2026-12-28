@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from assault_study import score
-from loss_sources import BUILDINGS
+from loss_sources import BUILDINGS, UNITS
 from native_match_review import RACES
 from native_opening import sha256
 from play_review import parse
@@ -25,6 +25,7 @@ ABILITY = {
     for ability in ids
 }
 WORKERS = {"probe", "scv", "drone", "drone-burrowed", "mule"}
+ARMY_EXCLUSIONS = {name.replace("-", "") for name in WORKERS}
 STRUCTURES = {name.lower() for name in BUILDINGS}
 SETUP_FIELDS = (
     "xy",
@@ -266,6 +267,33 @@ def front(scenario, point):
     )
 
 
+def army_deaths(kills):
+    return [
+        [row[0], row[1], row[2]]
+        for row in kills
+        if row[1] in (1, 2) and not row[6] and slug(row[2]) not in ARMY_EXCLUSIONS
+    ]
+
+
+def army_exchange(deaths, tick, end):
+    """Average army value advantage from kills during the next ten game seconds."""
+    horizon = 224  # 22.4 loops per game second at Faster.
+    if end - tick < horizon:
+        return None
+    events = [
+        (loop - tick, UNITS[kind] * (1 if owner == 2 else -1))
+        for loop, owner, kind in deaths
+        if tick < loop <= end
+    ]
+    # A kill at +20 removes firepower for longer than the same kill at +200.
+    return {
+        "score": sum(max(0, horizon - dt) * value for dt, value in events) / horizon,
+        "at_5s": sum(v for dt, v in events if dt <= horizon // 2),
+        "at_10s": sum(v for dt, v in events if dt <= horizon),
+        "at_end": sum(v for _, v in events),
+    }
+
+
 def line_rewards(run, kills):
     """Estimate per-base trades only for two distinct, reconciled mining lines."""
     sites = ("main", "natural")
@@ -298,7 +326,13 @@ def line_rewards(run, kills):
         ):
             return None
         trade = foe["known_value"] - own["known_value"]
-        results[site] = {"mined": count * 5, "trade": trade, "score": count * 5 + trade}
+        results[site] = {
+            "mined": count * 5,
+            "trade": trade,
+            "score": count * 5 + trade,
+            # Keep the replay clock so a later switch cannot inherit earlier kills.
+            "army_deaths": army_deaths(local),
+        }
     return results
 
 
@@ -380,6 +414,9 @@ def read_run(path):
         "net_econ_score": run.get("net_econ_score"),
         "remaining_foes": run.get("p2_combat_alive_cnt"),
         "credited_losses": losses,
+        "army_exchange": None
+        if any(s["unpriced"] for s in losses.values())
+        else army_exchange(army_deaths(kills), run["start_loop"], run["end_loop"]),
         "line_rewards": line_rewards(run, kills),
         "replacement_cost_advantage": losses["foe"]["known_value"]
         - losses["friendly"]["known_value"],

@@ -1,5 +1,9 @@
 # Local evaluation scheduler
 
+For combat, start with [results across the roster](COMBAT-RESULTS.md),
+[model training and drill feedback](PRO-MICRO.md) and the
+[investigation queue](INVESTIGATIONS.md).
+
 The service runs [paired Rust tests](SITUATION-TRAINING.md#compare-rust-releases)
 across the eight profiles. Create `runtime/rust-practice.json` under the
 installed scheduler with a `project` entry pointing to the absolute path

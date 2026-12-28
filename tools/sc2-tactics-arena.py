@@ -77,6 +77,7 @@ VALID_TERRAINS = (
 VALID_TIERS = ("canonical", "regression", "econ-harass", "non-combat")
 VALID_SCORING_MODES = ("combat", "mineral-defense", "worker-runby", "non-combat")
 VALID_NON_COMBAT_OBJECTIVES = (
+    "support-survival",
     "mining-priority",
     "probe-harass-disrupt",
     "worker-stack-drill",
@@ -7718,7 +7719,14 @@ def evaluate_non_combat_objective(
     hard_ok = True
     score = 0.0
 
-    if obj == "mining-priority":
+    if obj == "support-survival":
+        initial = nc.get("support_tags", set())
+        alive = len(initial.intersection(nc.get("support_alive", set())))
+        hard_ok = bool(initial and fight_loops >= scen.max_loops and nc.get("support_opponents"))
+        score = 100.0 * alive / max(1, len(initial))
+        metrics = {"initial": len(initial), "survived": alive, "elapsed_loops": fight_loops}
+        ctx = f" | NC[support-survival] {alive}/{len(initial)} after {fight_loops} loops"
+    elif obj == "mining-priority":
         mins_g = round(max(0.0, float(nc.get("cur_minerals", 0.0)) - float(nc.get("start_minerals", 0.0))), 1)
         target_m = float(params.get("target_minerals", 500.0))
         tot_pt = max(1, int(nc.get("total_patch_ticks", 0)))
@@ -11682,6 +11690,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 }
                                                 traps0 = {int(u.tag) for u in p2u if int(u.unit_type) == 732}
                                                 dstate["nc"] = {
+                                                    "support_tags": {int(u.tag) for u in p1u} if scen.non_combat_objective == "support-survival" else set(),
+                                                    "support_opponents": len(p2u),
                                                     "site": site_nc,
                                                     "goal_pos": (gx_nc, gy_nc),
                                                     "start_minerals": cur_cm_nc,
@@ -11874,6 +11884,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     nc["cur_minerals"] = float(getattr(obs.score.score_details, "collected_minerals", nc["cur_minerals"]))
                                                 cur_ws_nc = [u for u in p1u if u.unit_type in WORKER_IDS]
                                                 nc["alive_workers"] = len(cur_ws_nc)
+                                                if nc_obj == "support-survival":
+                                                    nc["support_alive"] = {int(u.tag) for u in p1u}
                                                 if nc_obj == "mining-priority":
                                                     all_mset = nc.get("all_mineral_tags") or set()
                                                     close_set = nc["close_mineral_tags"]

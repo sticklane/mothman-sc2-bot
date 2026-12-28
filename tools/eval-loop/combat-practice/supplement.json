@@ -1,0 +1,2012 @@
+{
+  "schema_version": 3,
+  "scenarios": [
+    {
+      "id": "coverage-pvp-71762d5bba",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 19216.",
+      "origin_match_id": "71762d5bbaf034a36499afc8d0882467f024dde752396b22a4f09b3e01ea2ea7",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "mothership",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "phoenix",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "mothership",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "phoenix",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 19216,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "Mothership",
+          "Phoenix"
+        ],
+        "nearby_commands": []
+      }
+    },
+    {
+      "id": "coverage-pvp-bac2818bdb",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Ley Lines at loop 12559.",
+      "origin_match_id": "bac2818bdb1b4bb03cae43f15db11fcfc4c7a0edcd21ea579356c26c00adebfd",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "archon",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zealot",
+          1,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "adept",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "sentry",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "warp-prism-phasing",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 12559,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "HighTemplar",
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Blink",
+          "Energy Recharge",
+          "Force Field"
+        ]
+      },
+      "p1_upgrades": [
+        "Blink"
+      ]
+    },
+    {
+      "id": "coverage-pvp-6c31178547",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Persephone LE at loop 10534.",
+      "origin_match_id": "6c31178547f4b2346f5b2de9036b1db6396586564ab92c3257d5bb620aa14b7a",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "adept",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "observer-siege-mode",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "warp-prism-phasing",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "adept",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "stalker",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "void-ray",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "zealot",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 10534,
+        "patch": "5.0.14",
+        "region": "Enemy expansion",
+        "new_roster_coverage": [
+          "ObserverSiegeMode",
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Unload"
+        ]
+      }
+    },
+    {
+      "id": "coverage-pvp-18c4f47f11",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Ley Lines at loop 19175.",
+      "origin_match_id": "18c4f47f11ee8e5174132421a5620bc06d987528e82eb01d2fb759452696404c",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "archon",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "sentry",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "zealot",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "adept",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "dark-templar",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "observer",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          3.0,
+          1.35
+        ],
+        [
+          "stalker",
+          1,
+          4.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 19175,
+        "patch": "5.0.14",
+        "region": "Enemy expansion",
+        "new_roster_coverage": [
+          "DarkTemplar"
+        ],
+        "nearby_commands": [
+          "Force Field"
+        ]
+      }
+    },
+    {
+      "id": "coverage-pvp-d162be3ee2",
+      "our_race": "Protoss",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 9865.",
+      "origin_match_id": "d162be3ee27d07a4d6b17357d3f0736b37fa9c33d2a067a1acf85d314d04b6e4",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "adept",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "phoenix",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "warp-prism",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "adept",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "observer-siege-mode",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "warp-prism",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 9865,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "ObserverSiegeMode"
+        ],
+        "nearby_commands": [
+          "Graviton Beam",
+          "Load",
+          "Psionic Transfer",
+          "Unload"
+        ]
+      }
+    },
+    {
+      "id": "coverage-pvt-7bcc219701",
+      "our_race": "Protoss",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Ultralove at loop 14537.",
+      "origin_match_id": "7bcc219701312c9dc8c41752c1bb55a37fd8a1d5fbbb2079bab3ad9377b045bf",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "archon",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "warp-prism-phasing",
+          1,
+          -4.0,
+          1.35
+        ],
+        [
+          "zealot",
+          1,
+          -3.0,
+          2.7
+        ]
+      ],
+      "p2_units": [
+        [
+          "ghost",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "marauder",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "marine",
+          2,
+          3.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "siege-tank",
+          1,
+          3.0,
+          1.35
+        ],
+        [
+          "widow-mine",
+          1,
+          4.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 14537,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Blink",
+          "Psionic Storm",
+          "Unload"
+        ]
+      },
+      "p1_upgrades": [
+        "Blink",
+        "PsiStorm"
+      ]
+    },
+    {
+      "id": "coverage-pvt-1a83ef6c28",
+      "our_race": "Protoss",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Magannatha LE at loop 15496.",
+      "origin_match_id": "1a83ef6c286666e38ec124b4b16b50531e3c7ea7d1e711e8fde48c283a2987fb",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "high-templar",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "stalker",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "void-ray",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "zealot",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "banshee",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "cyclone",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "hellion",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "marine",
+          2,
+          4.0,
+          0.0
+        ],
+        [
+          "siege-tank",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 15496,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "VoidRay"
+        ],
+        "nearby_commands": [
+          "Psionic Storm"
+        ]
+      },
+      "p1_upgrades": [
+        "PsiStorm"
+      ]
+    },
+    {
+      "id": "coverage-pvt-1205b0f302",
+      "our_race": "Protoss",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Ultralove at loop 27631.",
+      "origin_match_id": "1205b0f30219ba616f4747dd011809c1808f56f3394b9b4e8119506f97bd8d06",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "mothership",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "zealot",
+          2,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "marauder",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "marine",
+          3,
+          4.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 27631,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "Mothership"
+        ],
+        "nearby_commands": [
+          "Blink",
+          "Time Warp"
+        ]
+      },
+      "p1_upgrades": [
+        "Blink"
+      ]
+    },
+    {
+      "id": "coverage-pvt-3b63621c1c",
+      "our_race": "Protoss",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 6792.",
+      "origin_match_id": "3b63621c1c8537cfd27d36e7f468015f1575dd4f8b01edea18a36feef656aee1",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "stalker",
+          3,
+          -3.0,
+          0.0
+        ]
+      ],
+      "p2_units": [
+        [
+          "marine",
+          3,
+          3.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "thor",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 6792,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "Thor"
+        ],
+        "nearby_commands": []
+      }
+    },
+    {
+      "id": "coverage-pvz-964b0f6dab",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Incorporeal LE at loop 17359.",
+      "origin_match_id": "964b0f6dab57651af98b933f56f427293dd16ac44d71fd9975b75560ee919ab7",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "adept",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "archon",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "mothership",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "observer-siege-mode",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "oracle",
+          1,
+          -4.0,
+          1.35
+        ],
+        [
+          "tempest",
+          1,
+          -3.0,
+          2.7
+        ]
+      ],
+      "p2_units": [
+        [
+          "hydralisk",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "lurker-mp",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "overseer-siege-mode",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "ravager",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "zergling",
+          4,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 17359,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "Mothership",
+          "ObserverSiegeMode",
+          "OverseerSiegeMode"
+        ],
+        "nearby_commands": [
+          "Revelation"
+        ]
+      }
+    },
+    {
+      "id": "coverage-pvz-889963641f",
+      "our_race": "Protoss",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 15637.",
+      "origin_match_id": "889963641f54aad6cacdd7cb5478729f8b8352aba8abae1004727d1193fb1fad",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "archon",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "warp-prism-phasing",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zealot",
+          1,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "hydralisk",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "roach",
+          2,
+          4.0,
+          0.0
+        ],
+        [
+          "zergling",
+          6,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 15637,
+        "patch": "5.0.14",
+        "region": "Enemy expansion",
+        "new_roster_coverage": [
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Psionic Storm"
+        ]
+      },
+      "p1_upgrades": [
+        "PsiStorm"
+      ]
+    },
+    {
+      "id": "coverage-tvp-e19a951e96",
+      "our_race": "Terran",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Persephone LE at loop 15118.",
+      "origin_match_id": "e19a951e967968d676f9e43937bf1e832c32ebd30993110169016782584f8d7e",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "marauder",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "marine",
+          2,
+          -4.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "siege-tank",
+          1,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "adept",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "archon",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "immortal",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "observer-siege-mode",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "sentry",
+          1,
+          3.0,
+          1.35
+        ],
+        [
+          "stalker",
+          1,
+          4.0,
+          1.35
+        ],
+        [
+          "warp-prism-phasing",
+          1,
+          3.0,
+          2.7
+        ],
+        [
+          "zealot",
+          1,
+          4.0,
+          2.7
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 15118,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "ObserverSiegeMode",
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Scanner Sweep",
+          "Unload"
+        ]
+      }
+    },
+    {
+      "id": "coverage-tvt-49401b9544",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 22310.",
+      "origin_match_id": "49401b9544e4f35abd402250a623676cf459f39a1558e33fd78d49586766b5dd",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "raven",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "siege-tank",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "thor",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "liberator",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "marauder",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "marine",
+          2,
+          3.0,
+          1.35
+        ],
+        [
+          "siege-tank",
+          1,
+          4.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 22310,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "Liberator",
+          "Thor"
+        ],
+        "nearby_commands": [
+          "Auto-Turret",
+          "Interference Matrix",
+          "Scanner Sweep"
+        ]
+      }
+    },
+    {
+      "id": "coverage-tvt-f944382281",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Ley Lines at loop 9079.",
+      "origin_match_id": "f9443822817e77e42bc0849c46fe28e9b4c45a1265baed3b7227bf2415d9504a",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "hellion",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "liberator",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "marine",
+          2,
+          -3.0,
+          0.0
+        ],
+        [
+          "reaper",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "siege-tank",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "marine",
+          3,
+          3.0,
+          0.0
+        ],
+        [
+          "raven",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "siege-tank",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 9079,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "Liberator"
+        ],
+        "nearby_commands": [
+          "KD8 Charge"
+        ]
+      }
+    },
+    {
+      "id": "coverage-tvt-7229037acd",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Pylon LE at loop 6074.",
+      "origin_match_id": "7229037acd3afb167d3da9aa820ecb3860ac22c60e76f9ad252f0653fca5d38a",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "hellion",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "reaper",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "widow-mine",
+          1,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "cyclone",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "hellion",
+          2,
+          4.0,
+          0.0
+        ],
+        [
+          "reaper",
+          2,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 6074,
+        "patch": "5.0.14",
+        "region": "Enemy main",
+        "new_roster_coverage": [
+          "WidowMine"
+        ],
+        "nearby_commands": [
+          "KD8 Charge",
+          "Unload"
+        ]
+      }
+    },
+    {
+      "id": "coverage-tvz-c064d1de5a",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Persephone LE at loop 17584.",
+      "origin_match_id": "c064d1de5a9f0c2cd482366e86c7f730a968bdd569006fa7546f6237eb09fa16",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "liberator",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "marauder",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "marine",
+          2,
+          -3.0,
+          1.35
+        ],
+        [
+          "widow-mine",
+          1,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "lurker-mp",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "overseer-siege-mode",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "ravager",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 17584,
+        "patch": "5.0.14",
+        "region": "Home main",
+        "new_roster_coverage": [
+          "OverseerSiegeMode"
+        ],
+        "nearby_commands": [
+          "Defender Mode",
+          "Scanner Sweep"
+        ]
+      }
+    },
+    {
+      "id": "coverage-tvz-673af1f2ee",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Magannatha LE at loop 7761.",
+      "origin_match_id": "673af1f2eec16982de1188011442b20677b05b1f127e778c8a2ccc6b2ecb35b6",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "cyclone",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "hellion",
+          2,
+          -4.0,
+          0.0
+        ],
+        [
+          "marine",
+          3,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "overlord-transport",
+          2,
+          3.0,
+          0.0
+        ],
+        [
+          "queen",
+          2,
+          4.0,
+          0.0
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 7761,
+        "patch": "5.0.14",
+        "region": "Home main",
+        "new_roster_coverage": [
+          "OverlordTransport"
+        ],
+        "nearby_commands": [
+          "Extra Supplies",
+          "Lock On"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvp-4b39ef65d3",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Torches LE at loop 12807.",
+      "origin_match_id": "4b39ef65d3e9b674624adfc192ca4e9610a083288a85d2f9a0a87dbe32e4fdc6",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "overlord",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "queen",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "swarm-host",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zergling",
+          4,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "stalker",
+          3,
+          3.0,
+          0.0
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 12807,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "Overlord",
+          "SwarmHostMP"
+        ],
+        "nearby_commands": [
+          "Inject Larva",
+          "Spawn Locusts",
+          "Transfuse"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvp-940f009c1b",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Persephone LE at loop 35361.",
+      "origin_match_id": "940f009c1bd2c1592b7698b11907a6e9b316c0d4dae3b4310e2f291d7a05469a",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "brood-lord",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "corruptor",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "hydralisk",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "overseer",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "viper",
+          1,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "archon",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "carrier",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "observer",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "observer-siege-mode",
+          1,
+          3.0,
+          1.35
+        ],
+        [
+          "oracle",
+          1,
+          4.0,
+          1.35
+        ],
+        [
+          "tempest",
+          1,
+          3.0,
+          2.7
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 35361,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "ObserverSiegeMode"
+        ],
+        "nearby_commands": [
+          "Fungal Growth",
+          "Neural Parasite",
+          "Parasitic Bomb"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvp-451913080f",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 21962.",
+      "origin_match_id": "451913080f4bf7e11ac77e28ce0ae3fc47444d249fa772ea694c6870407fe816",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "hydralisk",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "lurker-mp",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "overseer",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "overseer-siege-mode",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "queen",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zergling",
+          3,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "archon",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "high-templar",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "mothership",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "stalker",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "zealot",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 21962,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "OverseerSiegeMode"
+        ],
+        "nearby_commands": [
+          "Transfuse"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvp-076eb90ecc",
+      "our_race": "Zerg",
+      "enemy_race": "Protoss",
+      "description": "Scaled roster from a pro contact on Tokamak LE at loop 17034.",
+      "origin_match_id": "076eb90ecc6d6ab093f73338dc1bfb544922a85168d0579f9fd0862b71370363",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "queen",
+          2,
+          -3.0,
+          0.0
+        ],
+        [
+          "zergling",
+          9,
+          -4.0,
+          0.0
+        ]
+      ],
+      "p2_units": [
+        [
+          "warp-prism-phasing",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "zealot",
+          2,
+          4.0,
+          0.0
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 17034,
+        "patch": "5.0.14",
+        "region": "Home main",
+        "new_roster_coverage": [
+          "WarpPrismPhasing"
+        ],
+        "nearby_commands": [
+          "Inject Larva"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvt-171ecd51db",
+      "our_race": "Zerg",
+      "enemy_race": "Terran",
+      "description": "Scaled roster from a pro contact on Incorporeal LE at loop 21532.",
+      "origin_match_id": "171ecd51dbd23f3039aa786f22ac427574e47f6016e838dd25edb6c71d9e2b07",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "hydralisk",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "infestor",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "lurker-mp",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "queen",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "viper",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zergling",
+          3,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "liberator",
+          1,
+          3.0,
+          -1.35
+        ],
+        [
+          "marauder",
+          1,
+          4.0,
+          -1.35
+        ],
+        [
+          "marine",
+          2,
+          3.0,
+          0.0
+        ],
+        [
+          "medivac",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "widow-mine",
+          1,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 21532,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "Liberator"
+        ],
+        "nearby_commands": [
+          "Fungal Growth",
+          "Parasitic Bomb",
+          "Transfuse"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvz-5ddf0776ee",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Ley Lines at loop 14741.",
+      "origin_match_id": "5ddf0776ee1954cd594d653cf2a0fee1b1feca95b8b3754fe4d23dbe762d8708",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "overlord",
+          1,
+          -3.0,
+          -1.35
+        ],
+        [
+          "overseer",
+          1,
+          -4.0,
+          -1.35
+        ],
+        [
+          "overseer-siege-mode",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "ravager",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "roach",
+          1,
+          -3.0,
+          1.35
+        ],
+        [
+          "zergling",
+          3,
+          -4.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "hydralisk",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "lurker-mp",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "roach",
+          2,
+          3.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 14741,
+        "patch": "5.0.14",
+        "region": "Field",
+        "new_roster_coverage": [
+          "OverseerSiegeMode"
+        ],
+        "nearby_commands": [
+          "Corrosive Bile"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvz-87f496b37d",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Persephone LE at loop 16456.",
+      "origin_match_id": "87f496b37d2bed83a508ca8cb9a9230a22272b98c254c8f8eaf050653d567933",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "queen",
+          1,
+          -3.0,
+          0.0
+        ],
+        [
+          "ravager",
+          1,
+          -4.0,
+          0.0
+        ],
+        [
+          "roach",
+          2,
+          -3.0,
+          1.35
+        ]
+      ],
+      "p2_units": [
+        [
+          "hydralisk",
+          1,
+          3.0,
+          0.0
+        ],
+        [
+          "overseer-siege-mode",
+          1,
+          4.0,
+          0.0
+        ],
+        [
+          "ravager",
+          1,
+          3.0,
+          1.35
+        ],
+        [
+          "roach",
+          1,
+          4.0,
+          1.35
+        ]
+      ],
+      "evidence": {
+        "side": 2,
+        "loop": 16456,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "OverseerSiegeMode"
+        ],
+        "nearby_commands": [
+          "Corrosive Bile",
+          "Transfuse"
+        ]
+      }
+    },
+    {
+      "id": "coverage-zvz-810b09bc9f",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Last Fantasy LE at loop 14655.",
+      "origin_match_id": "810b09bc9f7215cea456885a28cb5edbacff8f989bc60d017523107265d47b30",
+      "source": "replay-review",
+      "tier": "regression",
+      "category": "kiting-concave",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "overlord-transport",
+          2,
+          -3.0,
+          0.0
+        ],
+        [
+          "roach",
+          2,
+          -4.0,
+          0.0
+        ]
+      ],
+      "p2_units": [
+        [
+          "queen",
+          2,
+          3.0,
+          0.0
+        ],
+        [
+          "roach",
+          2,
+          4.0,
+          0.0
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 14655,
+        "patch": "5.0.14",
+        "region": "Enemy main",
+        "new_roster_coverage": [
+          "OverlordTransport"
+        ],
+        "nearby_commands": [
+          "Unload"
+        ]
+      }
+    }
+  ]
+}

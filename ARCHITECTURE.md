@@ -1,4 +1,9 @@
-# Mothman SC2 Bot — Module Architecture
+# Mothman architecture
+
+For current bots, start with the [Rust architecture](crates/mothman/README.md)
+and the [combat training pipeline](tools/eval-loop/PRO-MICRO.md).
+
+## Historical Racket architecture
 
 This document describes the pure-Racket 5-layer module architecture, Typed Racket boundaries, build-order specifications, spatial/perception/placement stack, tactical micro engines, and structured `[SCBOT_STATE]` telemetry logging for Mothman.
 

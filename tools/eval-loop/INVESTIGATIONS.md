@@ -20,15 +20,26 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Can a threatened builder survive without losing the expansion?**
-Use the Torches [contact drills](RUST-ENTRY.md#did-the-intruder-actually-hit-a-worker-and-move-away)
-with standard goals. An SCV and a Probe each took damage after the
-foundation appeared. The route check ends at that point. Confirm
-outward clearance, construction progress and completion, including
-Terran reassignment. Keep the passing scout and working main as controls.
-See `slide-1734/pro/late.md`.
+**Dec 27. Why do solo wins disappear in simultaneous combat?**
+Across all nine matchups, track eligible actions, first accepted commands,
+actual firing, movement and early trades. Compare the
+[16 sites with their solo counterparts](combat-practice/fronts.csv).
+Separate a different site outcome rule from delayed or interrupted orders.
+Use the [whole roster](combat-practice/roster.md) to check shared effects
+before introducing unit-specific behavior. The new pro head changed no
+requests against the prior head on identical held-out inputs.
 
 ## Earlier decisions
+
+**Dec 27. Keep trained combat changes local.** The [combat report](COMBAT-RESULTS.md)
+covers the full comparison, control variants, training and test splits.
+Only the opt-in controller uses the new local hazard check.
+
+**Dec 27. Preserve threatened builders on started expansions.**
+[The contact drills](RUST-ENTRY.md#did-the-intruder-actually-hit-a-worker-and-move-away)
+confirmed four builders saved and both Terran resumptions. Passing scouts
+produced no command differences. See `foundation-1801/review/done.md`.
+
 
 **Dec 27. Keep the current line defense.** Scoring the worker's stop
 position at the edge of a patch changed seven of 23 fresh pairs on at

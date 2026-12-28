@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "scenarios": [
+    {
+      "id": "coverage-zvz-4b18e7f9b2-support",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Scaled roster from a pro contact on Ley Lines at loop 24711. Inspect support survival separately from army trades.",
+      "origin_match_id": "4b18e7f9b2ca015d88bd910c057e93576aed3bf05782ce85e7c0b1c1d40b7b59",
+      "source": "replay-review",
+      "tier": "non-combat",
+      "category": "non-combat",
+      "terrain": "open",
+      "max_loops": 480,
+      "p1_units": [
+        [
+          "viper",
+          2,
+          -3.0,
+          0.0
+        ]
+      ],
+      "p2_units": [
+        [
+          "hydralisk",
+          3,
+          3.0,
+          0.0
+        ]
+      ],
+      "evidence": {
+        "side": 1,
+        "loop": 24711,
+        "patch": "5.0.14",
+        "region": "Home expansion",
+        "new_roster_coverage": [
+          "Viper"
+        ],
+        "nearby_commands": [],
+        "objective": "support_survival"
+      },
+      "scoring_mode": "non-combat",
+      "non_combat_objective": "support-survival"
+    }
+  ]
+}

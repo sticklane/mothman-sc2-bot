@@ -1,5 +1,7 @@
 # Learn local combat decisions from pro replays and SC2 practice
 
+[Current results](COMBAT-RESULTS.md) · [Full roster](combat-practice/roster.md) · [Run the combat sets](combat-practice/README.md)
+
 The default Rust bots keep their current combat policy. The Cargo feature
 `pro-micro` runs a frozen imitation policy. The feature `drill-feedback`
 uses the same encoder and the three heads fitted to drill outcomes. Both
@@ -29,6 +31,11 @@ existing controller. Only two decisions can change in this experiment.
   queues and active direct attacks.
 * Allow a short step back or sideways during a reload if the normal planner
   has no step, both weapons reach, the path is clear and the actor stays in range.
+
+The automatic attack check considers nearby hazards at the shooter and
+destination and along the movement path. When retaining an existing
+point order, use its actual destination. A hazard across the map should
+leave this choice alone.
 
 The action-family model does not select a particular target, trigger Blink or direct a
 retreat. The replay tracker has sparse global positions and incomplete health,
@@ -69,6 +76,33 @@ Inspect the split counts, validation loss, confusion matrices and pooled
 baseline in `evaluation.json`. A shorter `--max-lag` in the extractor tests
 sensitivity to the age of the observation. Use the training and validation
 sets for changes. Reserve test replays for reporting.
+
+### Check representation across the roster
+
+Set `rust_contacts` to the compressed historical Rust actor rows with
+the `ladder` split, in the same format as the pro contact rows.
+Use the training split to identify opportunities. Keep the test audit
+for reporting. The Markdown shows how often each order family occurs.
+The JSON retains the nearest enemy and distance bands behind the averages.
+
+```bash
+for split in train validation test; do
+  python3 -B "$scripts/micro_roster.py" "$work/roster-$split" \
+    --pro "$work/older.gz" "$work/recent.gz" --rust "$rust_contacts" --pro-split "$split"
+done
+for power in 0 0.25 0.5 1; do
+  python3 -B "$scripts/train_micro.py" "$work/roster-model-$power" \
+    "$work/older.gz" "$work/recent.gz" --balance "$power"
+done
+```
+
+The optional balance exponent divides training weights by the number of
+order votes in the matchup and actor group raised to that power. Counts
+have a floor of ten. Zero reproduces the default. Validation, test and
+runtime eligibility keep their original weights. Inspect each matchup's
+`actors` entries for game counts, order weights, top action accuracy and
+log loss. A form can appear as context without enough training data to
+control it.
 
 ## Run practice and learn from the results
 
@@ -219,6 +253,52 @@ halls separately. Match the exact opening with `micro_transfer.py` where
 possible. Same seed and spawn can still produce different facing and release
 timing. Repeat unstable outcomes and audit the receipt before attributing a
 gain. Only training cases can select new practice or update weights.
+
+### Train on combat at the affected base
+
+Use `--combat` with `--contrast` for new combat fits. Supply one or more
+sets of runs and their original packages. Keep the pro encoder fixed and
+fit the three race heads. Historical `--pair` recordings lack the two-way
+command check and cannot enter this fit.
+
+```bash
+python3 -B "$scripts/micro_feedback.py" "$work/pro" "$work/combat" \
+  --contacts "$work/older.gz" "$work/recent.gz" --combat \
+  --contrast "$work/live-base" "$work/live-imitation" "$baseline" "$work/frozen"
+```
+
+At the first verified switch, start a ten-second clock on that front.
+Count enemy-credited deaths of nonworker units by location, excluding
+buildings. Subtract friendly losses from enemy losses at estimated
+replacement cost. Average that running advantage over 224 loops. For
+example, killing a Marine halfway through the window adds 25. Killing
+it one quarter of the way through adds 37.5. Earlier kills matter even
+if the final counts match. Shots, damage to survivors and spell effects
+without kills need separate inspection.
+
+Read `line_rewards` in `feedback.json` with its top-level `reward` field.
+For `army_value_10s`, `score` is that average. The report also records
+the trade at five seconds, ten seconds and the end, plus the final local
+score including mining. Exclude incomplete windows, ties and advantages
+that reverse at ten seconds, at the end or in the final local score.
+Income can veto a bad outcome. It cannot create a combat preference.
+The second base never supplies the first base's reward.
+
+Check `practice_scores` per race before launching another replay batch.
+The preferred action scores compare the model's first choice with the
+better arm. The change fraction covers both arms. Each preference
+contributes equal weight. A better probability can leave every first
+choice unchanged. Verify the actual Rust request with `duel_replay.py`.
+An output directory contains experimental weights. Building the Cargo
+feature alone uses the checked-in snapshot. To exercise a new fit, stage
+its `heads.json` with the matching source encoder in an isolated copy
+before building.
+
+For evaluation, `micro_outcomes.py` reports the same army metrics from
+release across all fronts on a shared set of priced, complete windows.
+Check the starting side, opponent build and exact setup counts. Compare
+both controllers on identical transcripts before attributing any change
+in trades to the model. Reruns can vary even with identical policies.
 
 ### Learn from the fight where an order changed
 

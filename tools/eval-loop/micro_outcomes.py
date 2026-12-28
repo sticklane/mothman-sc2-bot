@@ -182,6 +182,10 @@ def summarize(arms, invalid, receipt_errors):
                     for field in (
                         "enemy_race",
                         "opponent_mode",
+                        "p1_start_xy",
+                        "start_loop",
+                        "p2_bot",
+                        "rival_sha256",
                         "origin_match_id",
                         "p1_spec",
                         "p2_spec",
@@ -198,6 +202,14 @@ def summarize(arms, invalid, receipt_errors):
         groups[next(iter(races))].append(key)
 
     def group(keys):
+        combat = [
+            key
+            for key in keys
+            if all(
+                arms[name][key]["outcome"].get("army_exchange") is not None
+                for name in ARMS
+            )
+        ]
         accepted = [
             key
             for key in keys
@@ -211,6 +223,19 @@ def summarize(arms, invalid, receipt_errors):
         }
         return {
             "common_valid_scenarios": [key_text(key) for key in keys],
+            "common_combat_scenarios": [key_text(key) for key in combat],
+            "army_exchange_totals": {
+                name: {
+                    metric: sum(
+                        arms[name][key]["outcome"]["army_exchange"][metric]
+                        for key in combat
+                    )
+                    for metric in ("score", "at_5s", "at_10s", "at_end")
+                }
+                for name in ARMS
+            }
+            if combat
+            else None,
             "common_receipt_scenarios": [key_text(key) for key in accepted],
             "matched_recorded_setups": {
                 **pairs,
@@ -239,6 +264,7 @@ def summarize(arms, invalid, receipt_errors):
         "inconsistent_races": conflicts,
         "inconsistent_fixtures": fixture_conflicts,
         "notes": [
+            "Army exchange counts enemy-credited nonworker unit losses at estimated replacement cost. Positive favors the defender. Score averages the running advantage over ten seconds from release. Snapshots are cumulative.",
             "Outcomes use the same valid scenario and seed in all three arms. Exact recorded setup matches are counted separately.",
             "Receipt distributions use only scenarios with a verified capture in every arm. Each command with eligible recipients contributes total weight one.",
             "Direct unit targets, point attacks and directional moves use the eligibility rules in micro_receipts. The distribution excludes orders outside those rules.",
