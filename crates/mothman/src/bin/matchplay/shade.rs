@@ -220,17 +220,22 @@ impl Shades {
                     .as_ref()
                     .is_some_and(|active| active.parents.contains(tag))
         });
-        let parents = world
+        let mut parents: Vec<_> = world
             .allies
             .values()
-            .filter(|u| u.kind == ADEPT && u.health > 0. && !u.hallucination);
+            .filter(|u| u.kind == ADEPT && u.health > 0. && !u.hallucination)
+            .collect();
         let Some(kind) = data.units.get(&ADEPT) else {
             return Ok(());
         };
-        if !world.allies.values().any(|unit| unit.kind == ADEPT) {
+        if parents.is_empty() {
             self.active = None;
             return Ok(());
         }
+        // Independent retreats compete for the same action budget. Keep their
+        // order stable across observations with different hash table layouts.
+        parents.sort_unstable_by_key(|unit| unit.tag);
+        let parents = parents.into_iter();
         let screen = Screen::new(world, data);
         if self.active.as_ref().is_some_and(|active| {
             world.tick.saturating_sub(active.loop_issued) >= SHADE_LIFETIME
@@ -346,14 +351,13 @@ impl Shades {
             .map_or(0., |shade| shade.movement_speed)
             * SHADE_LIFETIME as f32
             / LOOPS_PER_SECOND;
-        let mut eligible: Vec<_> = parents
+        let eligible: Vec<_> = parents
             .filter(|parent| {
                 world.tick >= self.next_query.get(&parent.tag).copied().unwrap_or(0)
                     && !has_hazard(world, parent)
                     && !screen.targets_in_range(point(parent), kind.ground_range + parent.radius)
             })
             .collect();
-        eligible.sort_unstable_by_key(|unit| unit.tag);
         let mut best: Option<(Vec<u64>, Point, f32)> = None;
         for enemy in &screen.targets {
             for site in around(point(enemy), kind.ground_range * 0.75) {
@@ -582,6 +586,37 @@ mod tests {
             panic!("{retreat:?}");
         };
         assert!(x < world.allies[&1].x);
+    }
+
+    #[test]
+    fn simultaneous_retreats_follow_stable_actor_order() {
+        let (map, data, mut world) = battle();
+        let mut state = Shades::default();
+        for tag in [9, 7, 8] {
+            let mut other = world.allies[&1].clone();
+            other.tag = tag;
+            world.allies.insert(tag, other);
+        }
+        let cast = propose(&mut state, &world, &data, &map, &[SHIFT]).remove(0);
+        assert_eq!(cast.tags, [1, 7, 8, 9]);
+        state.record(
+            world.tick,
+            &Action::UnitCommand {
+                ability: cast.ability,
+                tags: cast.tags,
+                target: cast.target,
+                queue: false,
+            },
+        );
+        world.tick += 12;
+        world.allies.insert(4, unit(4, SHADE, 12., 4.));
+        let moves = propose(&mut state, &world, &data, &map, &[SHIFT]);
+        let tags: Vec<_> = moves
+            .iter()
+            .filter(|order| order.ability == MOVE)
+            .flat_map(|order| order.tags.iter().copied())
+            .collect();
+        assert_eq!(tags, [1, 7, 8, 9]);
     }
 
     #[test]

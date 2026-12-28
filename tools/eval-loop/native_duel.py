@@ -62,6 +62,7 @@ case "$host_option" in
     --pylon-only) host_option=--guard-expansion; host_extra=--pylon-only ;;
     --twelve-pool-batch-waves) host_option=--twelve-pool; host_extra=--batch-waves ;;
     --support-tech) host_extra=--wait-for-support ;;
+    --research-stim) host_option=--support-tech; host_extra=--wait-for-support; host_modifier=--research-stim ;;
     ""|--cohesion|--twelve-pool|--rush-goal|--guard-expansion|--wait-for-support) ;;
     *) exit 2 ;;
 esac
@@ -741,6 +742,7 @@ def run_duel(
     shadow=None,
     host_rush_goal=False,
     host_support=False,
+    host_research_stim=False,
     host_wait_for_support=False,
     guest_standard_opening=False,
 ):
@@ -966,9 +968,18 @@ def run_duel(
     )
     if type(host_support) is not bool or (
         host_support
-        and (raid is None or host_race != "Terran" or guard_expansion or host_rush_goal)
+        and (
+            host_race != "Terran"
+            or guard_expansion
+            or host_rush_goal
+            or (raid is None and (not guest_standard_opening or host_cohesion))
+        )
     ):
-        raise ValueError("support production requires a Terran host drill")
+        raise ValueError("support production requires a Terran host drill or standard guest")
+    if type(host_research_stim) is not bool or (
+        host_research_stim and (not host_support or raid is not None)
+    ):
+        raise ValueError("Stim requires a standard Terran duel with host support")
     if raid is not None:
         raid = Path(raid).resolve()
         if (
@@ -1084,7 +1095,9 @@ def run_duel(
         guest_mount.extend(["-v", f"{raid}:/raid.json:ro"])
     name = f"mothman-duel-{uuid.uuid4().hex}"
     host_option = ""
-    if zone_drill or host_support:
+    if host_research_stim:
+        host_option = "--research-stim"
+    elif zone_drill or host_support:
         host_option = "--support-tech"
     elif host_wait_for_support:
         host_option = "--wait-for-support"
@@ -1243,6 +1256,16 @@ def run_duel(
         )
         if host_wait_for_support and report["host"].get("wait_for_support") is not True:
             raise ValueError("missing host wait for support policy")
+        if host_support and (
+            not isinstance(report["host"].get("support_tech"), dict)
+            or report["host"].get("wait_for_support") is not True
+        ):
+            raise ValueError("missing host support policy")
+        if (
+            report["host"].get("research_stim", False) is not host_research_stim
+            or report["guest"].get("research_stim", False) is not False
+        ):
+            raise ValueError("unexpected Stim research policy")
         if (
             sha256(guest) != guest_digest
             or sha256(binary) != binary_digest
@@ -1281,11 +1304,6 @@ def run_duel(
                 )
             else:
                 validate_raid_evidence(evidence, spec, report["host"])
-            if host_support and (
-                not isinstance(report["host"].get("support_tech"), dict)
-                or report["host"].get("wait_for_support") is not True
-            ):
-                raise ValueError("missing host support policy")
             for side in ("host", "guest"):
                 report[side]["raid_sha256"] = raid_digest
         if report["host"].get("seed") != seed:
@@ -1331,6 +1349,8 @@ def main():
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--study-from", type=int)
     parser.add_argument("--host-cohesion", action="store_true")
+    parser.add_argument("--host-support", action="store_true")
+    parser.add_argument("--host-research-stim", action="store_true")
     parser.add_argument(
         "--host-twelve-pool",
         action="store_true",

@@ -27,6 +27,40 @@ changing the release condition. Keep the Zerg mirror as a control.
 
 ## Earlier decisions
 
+**Dec 27. Release the raid and escort changes.** All eight Rust profiles
+now use source `b541a5443783`. [Deployment](https://github.com/sticklane/mothman-sc2-bot/actions/runs/52205261990)
+and [readback](https://github.com/sticklane/mothman-sc2-bot/actions/runs/52205408371)
+verified the eight new uploads and eight unchanged Racket controls.
+All 24 opening pairs kept the same orders. Wins in ten entry pairs
+went from four to six, but the two builds issued identical requests
+when replayed on all 20 captures. The evidence for promotion comes from
+the separate raid and escort comparisons below. In packaged match 003
+the last completed Depot died between a Barracks order and construction.
+SC2 reported a delayed prerequisite error. Check
+`escort-verification-1946/gate` and `cap/smoke/runs/verified`.
+
+**Dec 27. Make Adept retreat order repeatable.** Several parents can
+move on the same loop. Sort by actor tag before allocating actions.
+Two runs of the follow-up binary matched byte for byte across 9,936
+requests on 24 recordings. Against the original recordings, 26
+requests reordered independent Move commands for distinct units.
+The commands and destinations were otherwise identical. See
+`integration-1934/gate/ordered-check.json`.
+
+**Dec 27. Keep defensive Blink available during assault practice.**
+The assault option used to suppress rescue even when no dive was
+possible. On the two deep-screen recordings the fix matched all 885
+requests from standard defense. The live repeat recovered nine defensive
+casts but still lost every Stalker. Keep offensive Blink opt-in. A
+defensive Blink cannot grant preference for Siege Tanks. See
+`port-economy-1931/blink-v3/trial.json` and `blink-fallback-run`.
+
+**Dec 27. Reject the apparent Hydralisk targeting gain.** Both policies
+issued identical requests on the original two recordings and four
+fresh games. In the two Immortal leads the orders changed but the
+first firing cues came later. No new targeting override. See
+`hydra-1942-CvMZNc`.
+
 **Dec 27. Keep idle escorts near an ally fighting a different target.**
 An idle unit on a distant route can cover an ally that is fighting a
 target the escort cannot hit. The escort needs a nearby enemy it can
@@ -154,6 +188,18 @@ Terran could finish Stim in five of six private gas-reservation trials
 while keeping early Tank production. The explicit Stim path now protects
 gas for the next Tank. A free Factory or an unknown release time reserves
 the full gas cost. A busy Factory credits mining until the first release.
+In three spawn-matched pairs against active opponents, the sole Factory
+was training a Tank when Stim research started. Stim completed against
+all three races. Accepted casts through each shared cutoff numbered
+11 against Protoss, 19 against Terran and seven against Zerg. Each
+trial already led in material before the first cast. Keep research
+opt-in for [local duels](SITUATION-TRAINING.md#does-an-upgrade-pay-for-the-production-it-delays).
+See `stim-live-1946/host-parser/matched-summary.jsonl`.
+Separate checks of the integrated duel launcher enabled the option
+only on the host. Research finished at loop 13,536 in the Terran
+mirror. The Protoss and Zerg checks ended without a purchase. The
+option makes research eligible when funds and defenses allow it.
+See `integration-1934/gate/cli-*.json`.
 Use `upgrade_practice.py` to separate spending, completion and use.
 See [battle comparisons](BATTLE-HISTOGRAMS.md) and `unlock-1514/compare/bridge.json`.
 

@@ -943,6 +943,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         || opts.host.is_some()
         || !opts.gas
         || opts.support_tech
+        || opts.research_stim
         || opts.wait_for_support
         || !opts.expand
         || opts.cohesion

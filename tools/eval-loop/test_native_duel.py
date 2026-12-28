@@ -231,6 +231,48 @@ class NativeDuelTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validate_front_evidence(evidence, front, **(settings | invalid))
 
+    def test_stim_changes_only_the_standard_terran_host(self):
+        with TemporaryDirectory() as root:
+            binary, map_path = self.files(root)
+            host, guest = reports()
+            for side in (host, guest):
+                side.update(
+                    expand=True, cohesion=False, support_tech={}, wait_for_support=True
+                )
+            opts = {
+                "gas": True,
+                "expand": True,
+                "guest_standard_opening": True,
+                "host_support": True,
+            }
+            with patch("native_duel.subprocess.run") as execute:
+                for bad in (
+                    {"host_support": False},
+                    {"guest_standard_opening": False},
+                    {"host_race": "Protoss"},
+                    {"host_cohesion": True},
+                ):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        run_duel(
+                            binary, map_path, host_research_stim=True, **(opts | bad)
+                        )
+                execute.assert_not_called()
+                execute.return_value.stdout = lines(host, guest)
+                run_duel(binary, map_path, **opts)
+                self.assertIn("--support-tech", execute.call_args.args[0])
+                self.assertNotIn("--research-stim", execute.call_args.args[0])
+                with self.assertRaisesRegex(ValueError, "Stim"):
+                    run_duel(binary, map_path, host_research_stim=True, **opts)
+                host["research_stim"] = True
+                execute.return_value.stdout = lines(host, guest)
+                run_duel(binary, map_path, host_research_stim=True, **opts)
+                self.assertIn("--research-stim", execute.call_args.args[0])
+                execute.return_value.stdout = lines(
+                    host, guest | {"research_stim": True}
+                )
+                with self.assertRaisesRegex(ValueError, "Stim"):
+                    run_duel(binary, map_path, host_research_stim=True, **opts)
+
     def test_standard_zerg_host_can_opt_in_to_waiting_for_support(self):
         with TemporaryDirectory() as directory:
             binary, map_path = self.files(directory)
@@ -621,6 +663,17 @@ class NativeDuelTest(unittest.TestCase):
             self.assertEqual(guest[-2:], ["--gas", "--expand"])
             self.assertNotIn("--twelve-pool", guest)
             self.assertNotIn("--batch-waves", guest)
+            (Path(root) / "joined").unlink()
+            trial = command.copy()
+            trial[7] = "Terran"
+            trial[10] = "--research-stim"
+            result = subprocess.run(trial, check=True, **run_options)
+            host, guest = (line.split() for line in result.stdout.splitlines())
+            self.assertEqual(
+                host[-5:],
+                ["--support-tech", "--wait-for-support", "--research-stim", "--gas", "--expand"],
+            )
+            self.assertNotIn("--research-stim", guest)
             (Path(root) / "joined").unlink()
             command[-4] = "--rush-goal"
             result = subprocess.run(command, check=True, **run_options)

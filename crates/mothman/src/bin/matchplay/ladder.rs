@@ -15,6 +15,7 @@ pub struct Options {
     pub host: Option<(String, u32)>,
     pub gas: bool,
     pub support_tech: bool,
+    pub research_stim: bool,
     pub wait_for_support: bool,
     pub expand: bool,
     pub cohesion: bool,
@@ -89,6 +90,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--gas"
             | "--wait-for-support"
             | "--support-tech"
+            | "--research-stim"
             | "--expand"
             | "--cohesion"
             | "--twelve-pool"
@@ -156,6 +158,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let support_tech = seen.contains("--support-tech");
     if support_tech && !seen.contains("--gas") {
         return Err("support tech requires gas".into());
+    }
+    let research_stim = seen.contains("--research-stim");
+    if research_stim
+        && (host.is_none()
+            || !support_tech
+            || !matches!(race.as_deref(), Some("Terran" | "Random")))
+    {
+        return Err("Stim requires a Terran or Random host with --support-tech".into());
     }
     let guard_expansion = seen.contains("--guard-expansion");
     let early_pair = seen.contains("--early-pair");
@@ -263,6 +273,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         host,
         gas: seen.contains("--gas"),
         support_tech,
+        research_stim,
         wait_for_support,
         expand: seen.contains("--expand"),
         cohesion: seen.contains("--cohesion"),

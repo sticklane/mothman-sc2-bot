@@ -13,18 +13,28 @@ const RANGE: f32 = 8.;
 const RESERVE: u32 = 160;
 
 #[derive(Default)]
-pub(crate) struct Casts(HashMap<u64, u32>);
+pub(crate) struct Casts(HashMap<u64, Cast>);
+
+#[derive(Clone, Copy)]
+struct Cast {
+    tick: u32,
+    offensive: bool,
+}
 
 impl Casts {
-    pub(crate) fn accepted(&mut self, ability: u32, tick: u32, tags: &[u64]) {
+    pub(crate) fn accepted(&mut self, ability: u32, tick: u32, intent: Intent, tags: &[u64]) {
         if matches!(ability, BLINK | 1442) {
-            self.0.extend(tags.iter().map(|&tag| (tag, tick)));
+            let cast = Cast {
+                tick,
+                offensive: intent == Intent::Routine,
+            };
+            self.0.extend(tags.iter().map(|&tag| (tag, cast)));
         }
     }
 
     pub(crate) fn expire(&mut self, tick: u32) {
         self.0
-            .retain(|_, last| tick.saturating_sub(*last) <= RESERVE);
+            .retain(|_, cast| tick.saturating_sub(cast.tick) <= RESERVE);
     }
 
     // Only the committed Stalkers prefer guns. Unreachable guns must
@@ -36,7 +46,7 @@ impl Casts {
     ) -> bonus_fire::Assignments {
         let mut result = bonus_fire::Assignments::new();
         for &(actor, kind) in shooters {
-            if actor.kind != STALKER || !self.0.contains_key(&actor.tag) {
+            if actor.kind != STALKER || !self.0.get(&actor.tag).is_some_and(|cast| cast.offensive) {
                 continue;
             }
             for &gun in enemies {
@@ -401,6 +411,18 @@ mod tests {
         let proposal = run(&world, &memory, &open, &empty, &[1, 2], Directive::Hold).unwrap();
         assert_eq!(proposal.intent, Intent::Escape);
         assert_eq!(proposal.tags, [1]);
+        let fallback = run(
+            &world,
+            &memory,
+            &open,
+            &empty,
+            &[1, 2],
+            Directive::BlinkAssault,
+        )
+        .expect("offensive mode must still rescue when it has no viable dive");
+        assert_eq!(fallback.intent, proposal.intent);
+        assert_eq!(fallback.tags, proposal.tags);
+        assert_eq!(fallback.order, proposal.order);
         let (x, y) = proposal.order.point.unwrap();
         let landing = Unit {
             x,
@@ -425,7 +447,9 @@ mod tests {
         unit.health = unit.health_max;
         unit.shield = unit.shield_max;
         assert!(run(&changed, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
-        memory.blink.accepted(BLINK, world.tick, &[1]);
+        memory
+            .blink
+            .accepted(BLINK, world.tick, Intent::Escape, &[1]);
         assert!(run(&world, &memory, &open, &empty, &[1, 2], Directive::Hold).is_none());
     }
 
@@ -458,8 +482,9 @@ mod tests {
         };
         let shooters = [(&actor, &kind), (&other, &kind)];
         let mut casts = Casts::default();
-        casts.accepted(BLINK, 12, &[7]);
-        casts.accepted(ATTACK, 16, &[7, 8]);
+        casts.accepted(BLINK, 12, Intent::Routine, &[7]);
+        casts.accepted(BLINK, 12, Intent::Escape, &[8]);
+        casts.accepted(ATTACK, 16, Intent::ReadyShot, &[7, 8]);
         casts.expire(12 + RESERVE);
         assert!(casts.targets(&shooters, &[&distant]).is_empty());
         let selected = casts.targets(&shooters, &[&gun, &distant]);

@@ -1648,6 +1648,25 @@ The local Glial experiment buys a Lair when the surviving Roaches cover the comb
 
 Compare the same local Rust binary with and without Stim research. Point `binary` at a built matchplay executable and `out` at a fresh check directory under the arena. The ladder does not opt into this research experiment.
 
+For a live opponent, set `rival` to a frozen Rust matchplay executable.
+Both arms use the same Terran opening. Only the host can enable research.
+Check both replay spawns before scoring the pair. Keep mismatches separate.
+
+```bash
+for arm in control stim; do
+  extra=()
+  if [ "$arm" = stim ]; then extra+=(--host-research-stim); fi
+  python3 -B tools/eval-loop/native_duel.py "$binary" \
+    --guest-binary "$rival" --host-race Terran --guest-race Zerg \
+    --map AcropolisAIE.SC2Map --seed 536111 --gas --expand \
+    --guest-standard-opening --host-support "${extra[@]}" \
+    --loop-limit 16128 --timeout 330 --replay "$out/duel-$arm.SC2Replay" \
+    > "$out/duel-$arm.json"
+done
+```
+
+For the built-in Protoss opponent, use the single-player runner.
+
 ```bash
 for arm in control research; do
   extra=()

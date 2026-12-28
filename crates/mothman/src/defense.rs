@@ -208,8 +208,9 @@ pub(crate) fn plan_orders(
     // target and spacing decisions must remain authoritative.
     #[cfg(feature = "pro-micro")]
     let routine = memory.filter(|_| matches!(directive, Directive::Hold | Directive::Assault));
+    // A failed search for an offensive volley still leaves defensive Blink.
     let rescue = memory
-        .filter(|_| directive == Directive::Hold)
+        .filter(|_| matches!(directive, Directive::Hold | Directive::BlinkAssault))
         .map(|m| &m.blink);
     let dive = memory
         .filter(|_| directive == Directive::BlinkAssault)
@@ -276,8 +277,7 @@ pub(crate) fn plan_orders(
             remaining.remove(tag);
         }
         proposals.push(cast);
-    }
-    if let Some(blink) = rescue
+    } else if let Some(blink) = rescue
         && world.upgrades.contains(&blink::BLINK_TECH)
     {
         let available: Vec<_> = tags

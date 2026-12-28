@@ -223,7 +223,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Launch, Box<dyn Error>> {
             shadow_book: None,
             mineral_support: false,
             support_tech: opts.support_tech,
-            research_stim: false,
+            research_stim: opts.research_stim,
             research_glial: false,
             wait_for_support: opts.wait_for_support,
             route_recovery: false,
@@ -595,6 +595,30 @@ mod tests {
             "--GamePort 5002 --StartPort 5100 --race Random --caps 540 260 900 --gas --research-glial".to_string(),
         ] {
             assert!(parse(args.split_whitespace().map(str::to_string).collect()).is_err());
+        }
+    }
+
+    #[test]
+    fn stim_is_an_opt_in_local_duel_host_option() {
+        let base = "--GamePort 5001 --StartPort 5100 --race Terran --caps 540 260 900";
+        let host = format!("{base} --host Map.SC2Map --seed 789 --gas --support-tech");
+        let control = options(&host);
+        let trial = options(&format!("{host} --research-stim"));
+        assert!(!control.research_stim);
+        assert!(trial.research_stim);
+
+        let mut report = json!({});
+        control.annotate(&mut report);
+        assert!(report.get("research_stim").is_none());
+        trial.annotate(&mut report);
+        assert_eq!(report["research_stim"], true);
+
+        for invalid in [
+            format!("{base} --gas --support-tech --research-stim"),
+            format!("{} --research-stim", host.replace(" --support-tech", "")),
+            format!("{} --research-stim", host.replace("Terran", "Protoss")),
+        ] {
+            assert!(parse(invalid.split_whitespace().map(String::from).collect()).is_err());
         }
     }
 

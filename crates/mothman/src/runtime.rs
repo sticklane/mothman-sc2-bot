@@ -114,7 +114,14 @@ struct Attempts {
 
 struct Pending {
     id: u32,
-    commands: Vec<Option<(Vec<u64>, Primary, Decision)>>,
+    commands: Vec<Option<PendingCommand>>,
+}
+
+struct PendingCommand {
+    tags: Vec<u64>,
+    primary: Primary,
+    decision: Decision,
+    intent: Intent,
 }
 
 impl Runtime {
@@ -327,20 +334,21 @@ impl Runtime {
                             queue,
                         },
                         Some(origin),
-                    ) => Some((
-                        tags.clone(),
-                        Primary {
+                    ) => Some(PendingCommand {
+                        tags: tags.clone(),
+                        primary: Primary {
                             tick: world.tick,
                             source: origin.source,
                             ability: *ability,
                             target: *target,
                         },
-                        if *queue {
+                        decision: if *queue {
                             Decision::Append
                         } else {
                             Decision::Issue
                         },
-                    )),
+                        intent: candidates[origin.candidate].intent,
+                    }),
                     _ => None,
                 })
                 .collect();
@@ -364,14 +372,20 @@ impl Runtime {
             .map_err(RuntimeError::Acknowledgement)?;
         if let Some(pending) = self.pending.take() {
             for (command, result) in pending.commands.into_iter().zip(&ack.results) {
-                let Some((tags, primary, decision)) = command else {
+                let Some(PendingCommand {
+                    tags,
+                    primary,
+                    decision,
+                    intent,
+                }) = command
+                else {
                     continue;
                 };
                 self.targeting.record(primary, *result);
                 if decision.replaces(result.accepted()) {
                     self.tactical
                         .blink
-                        .accepted(primary.ability, primary.tick, &tags);
+                        .accepted(primary.ability, primary.tick, intent, &tags);
                     #[cfg(feature = "pro-micro")]
                     self.tactical.micro.accepted(
                         primary.tick,
