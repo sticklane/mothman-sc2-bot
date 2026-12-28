@@ -36,6 +36,7 @@ mod research;
 mod rush;
 #[path = "scanner.rs"]
 mod scanner;
+mod shade;
 #[path = "siege_mode.rs"]
 mod siege_mode;
 #[path = "site_trace.rs"]
@@ -89,7 +90,7 @@ fn release_route_claims(
     for order in external {
         if matches!(
             order.source,
-            clear_pad::SOURCE | egress::SOURCE | operations::routes::WALL_GUARD
+            clear_pad::SOURCE | egress::SOURCE | operations::routes::WALL_GUARD | shade::SOURCE
         ) {
             for &tag in &order.tags {
                 release(tag);
@@ -415,6 +416,7 @@ pub fn play(
     let mut books = shadow_book.map(book_trace::Trace::new);
     let mut script = macro_plan::book_order::Opening::new(shadow_book);
     let mut egress = egress::Egress::default();
+    let mut shades = shade::Shades::default();
     let mut routes = operations::routes::Routes::new(route_recovery);
     let mut operations = operations::Operations::with_cohesion(cohesion);
     operations.batch_waves(batch_waves);
@@ -1247,6 +1249,16 @@ pub fn play(
                 &mut external,
             );
         }
+        if active && race == WorkerRace::Protoss {
+            shades.propose(
+                &world,
+                &data,
+                &map,
+                |tags| game.available_abilities(tags, false),
+                &mut external,
+            )?;
+            shades.keep_retreats(&mut groups, &mut external);
+        }
         release_route_claims(&mut groups, &external, routes.guard_tag());
         let input = FrameInput {
             world: &world,
@@ -1372,6 +1384,9 @@ pub fn play(
                         && let Some(site) = &frame.natural
                     {
                         expansion.record_expansion_route(&world, &data, site, action);
+                    }
+                    if origin.is_some_and(|o| o.source == shade::SOURCE) {
+                        shades.record(world.tick, action);
                     }
                     egress.accepted(&world, action);
                     rallies.record(action);

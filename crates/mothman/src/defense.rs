@@ -1417,7 +1417,9 @@ pub fn in_reach(unit: &Unit, kind: &UnitType, enemy: &Unit) -> bool {
     weapon > 0.0 && distance <= reach * reach && distance >= minimum * minimum
 }
 
-fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
+/// Nominal reach for this target's air or ground domain. Use `in_reach`
+/// for the current unit's actual firing envelope.
+pub fn weapon_range(kind: &UnitType, enemy: &Unit) -> f32 {
     if enemy.flying {
         kind.air_range
     } else if enemy.kind == 4 {

@@ -348,6 +348,21 @@ fn ready_next(world: &World, data: &UnitData, tag: ProducerTag, kind: u32, horiz
     release_in(world, data, tag, kind).is_some_and(|wait| wait <= horizon)
 }
 
+// Leave the next Tank affordable. Credit mining only while every observed
+// occupied producer has a known wait and no producer can train immediately.
+fn tank_gas_reserve(world: &World, data: &UnitData, line: &CombatProduction) -> u32 {
+    if line.open_slots().next().is_some() {
+        return line.price().gas;
+    }
+    let wait = line
+        .occupied_producers()
+        .map(|tag| release_in(world, data, tag, line.kind()).unwrap_or(0.))
+        .reduce(f32::min)
+        .unwrap_or(0.);
+    let earned = income::observe(world, WorkerRace::Terran).gas * f64::from(wait) / 22.4;
+    line.price().gas.saturating_sub(earned as u32)
+}
+
 // See tools/verification/Supply.lean. Replacing a basic purchase uses
 // its slot and charges only the difference in supply, in half units.
 fn shared_demand(slots: u32, basic: u32, advanced: u32, gas: u32, cost: u32) -> u32 {
@@ -2007,7 +2022,15 @@ impl Frame {
                 && !counter_air
                 && plan.committed()
                 && let Some(step) = &self.mobility
-                && step.funded(bank)
+                && {
+                    let mut research_bank = bank;
+                    if self.race == WorkerRace::Terran {
+                        research_bank.gas = research_bank
+                            .gas
+                            .saturating_sub(tank_gas_reserve(world, data, &plan.unit));
+                    }
+                    step.funded(research_bank)
+                }
             {
                 match step {
                     Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
@@ -2308,6 +2331,114 @@ impl Frame {
 mod tests {
     use super::*;
     use mothman::world::Unit;
+
+    #[test]
+    fn stim_reserves_tank_gas_until_the_earliest_known_release() {
+        use mothman::world::{Order, UnitType, Upgrade};
+
+        let unit = |tag, kind, x| Unit {
+            tag,
+            kind,
+            x,
+            health: 100.,
+            progress: 1.,
+            ..Default::default()
+        };
+        let tank_order = Order {
+            ability: 591,
+            ..Default::default()
+        };
+        let factory = Unit {
+            add_on_tag: 2,
+            ..unit(1, 27, 0.)
+        };
+        let gas = Unit {
+            vespene_contents: 1000,
+            assigned_harvesters: 3,
+            ..unit(4, 20, 5.)
+        };
+        let mut world = World {
+            allies: [
+                (1, factory),
+                (2, unit(2, 39, 0.)),
+                (3, unit(3, 18, 0.)),
+                (4, gas),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let data = UnitData {
+            units: [
+                (
+                    27,
+                    UnitType {
+                        structure: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    33,
+                    UnitType {
+                        ability: tank_order.ability,
+                        mineral_cost: 150,
+                        vespene_cost: 125,
+                        food_required: 3.,
+                        build_loops: 720.,
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let reserve = |world: &World| {
+            let line = CombatProduction::observe_support(world, &data, WorkerRace::Terran).unwrap();
+            tank_gas_reserve(world, &data, &line)
+        };
+        let stim = Step::Study(
+            super::super::research::Goal {
+                facility: super::super::research::Site::BarracksLab,
+                upgrade: Upgrade {
+                    id: Upgrade::STIM,
+                    ability: 730,
+                    minerals: 100,
+                    gas: 100,
+                },
+            },
+            ProductionSlot {
+                producer: ProducerTag(5),
+                index: 0,
+            },
+        );
+        let funds_stim = |world: &World, gas: u32| {
+            stim.funded(Resources {
+                minerals: 100,
+                gas: gas.saturating_sub(reserve(world)),
+                ..Resources::default()
+            })
+        };
+        assert_eq!(reserve(&world), 125);
+        assert!(!funds_stim(&world, 224));
+        assert!(funds_stim(&world, 225));
+
+        let busy = world.allies.get_mut(&1).unwrap();
+        busy.orders = vec![tank_order.clone()];
+        busy.order_progress = 0.5;
+        assert_eq!(reserve(&world), 82);
+        assert!(!funds_stim(&world, 181));
+        assert!(funds_stim(&world, 182));
+        world.allies.get_mut(&4).unwrap().assigned_harvesters = 0;
+        assert_eq!(reserve(&world), 125);
+
+        world.allies.get_mut(&4).unwrap().assigned_harvesters = 3;
+        world.allies.insert(
+            6,
+            Unit {
+                orders: vec![tank_order.clone(), tank_order],
+                ..unit(6, 27, 0.)
+            },
+        );
+        assert_eq!(reserve(&world), 125);
+    }
 
     #[test]
     fn worker_orders_avoid_a_lost_line_without_consuming_other_production() {

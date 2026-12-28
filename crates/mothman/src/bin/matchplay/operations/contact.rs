@@ -1,6 +1,99 @@
 //! Admit nearby reinforcements at a defended approach.
 use super::*;
-use mothman::{engagement::estimate, perception::worker};
+use mothman::{
+    defense::{in_reach, weapon_range},
+    engagement::estimate,
+    perception::worker,
+};
+
+/// An ally can be fighting something this unit cannot hit. Keep nearby
+/// escorts on the local threat they can engage, even across control groups.
+/// Only idle members of the proposed strategic route may receive an order.
+pub(super) fn support(
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    visible: &[&Unit],
+    goal: Point,
+    tags: &mut Vec<u64>,
+    external: &mut Vec<Candidate>,
+) {
+    let mut fights = BTreeMap::<u64, Vec<u64>>::new();
+    tags.retain(|tag| {
+        let unit = &world.allies[tag];
+        if !unit.orders.is_empty() || distance(xy(unit), goal) <= 2. * ASSEMBLY_RADIUS {
+            return true;
+        }
+        if let Some(enemy) = nearby_threat(unit, world, data, map, visible) {
+            fights.entry(enemy.tag).or_default().push(*tag);
+            return false;
+        }
+        true
+    });
+    for (target, members) in fights {
+        attack_route(external, xy(&world.enemies[&target]), members);
+    }
+}
+
+fn nearby_threat<'a>(
+    unit: &Unit,
+    world: &World,
+    data: &UnitData,
+    map: &MapInfo,
+    visible: &[&'a Unit],
+) -> Option<&'a Unit> {
+    let here = xy(unit);
+    let ours = &data.units[&unit.kind];
+    let compatible = |enemy: &Unit| weapon_range(ours, enemy) > 0.;
+    // Avoid scanning allies in transit or in ordinary same-domain combat.
+    if !visible
+        .iter()
+        .any(|e| !compatible(e) && distance(here, xy(e)) <= ARRIVAL_RADIUS + ASSEMBLY_RADIUS)
+    {
+        return None;
+    }
+    let nearest = |from: Point, a: &Unit, b: &Unit| {
+        distance(from, xy(a))
+            .total_cmp(&distance(from, xy(b)))
+            .then_with(|| a.tag.cmp(&b.tag))
+    };
+    let ally = world
+        .allies
+        .values()
+        .filter(|ally| {
+            ally.tag != unit.tag
+                && ally.health > 0.
+                && ally.progress >= 1.
+                && !ally.hallucination
+                && !ally.lifted()
+                && !worker(ally)
+                && distance(here, xy(ally)) <= ARRIVAL_RADIUS
+                && !world.dead_units.contains(&ally.tag)
+                && data.units.get(&ally.kind).is_some_and(|kind| {
+                    !kind.structure
+                        && visible
+                            .iter()
+                            .any(|e| !compatible(e) && e.cloak != 1 && in_reach(ally, kind, e))
+                })
+        })
+        .min_by(|a, b| nearest(here, a, b))?;
+    visible
+        .iter()
+        .copied()
+        .filter(|e| {
+            compatible(e)
+                && e.cloak != 1
+                && !worker(e)
+                && data
+                    .units
+                    .get(&e.kind)
+                    .is_some_and(|k| !k.structure && weapon_range(k, ally) > 0.)
+                && distance(xy(ally), xy(e)) <= ASSEMBLY_RADIUS + e.radius + ally.radius
+                && (unit.flying
+                    || map.walkable((unit.x.into(), unit.y.into()), (e.x.into(), e.y.into())))
+        })
+        .min_by(|a, b| nearest(xy(ally), a, b))
+}
 
 // Reserving an idle unit only withholds a new route. Contact or the
 // estimated arrival deadline releases it without an extra command.
@@ -513,6 +606,124 @@ mod tests {
                 units: [(48, kind)].into(),
             },
         )
+    }
+
+    #[test]
+    fn idle_escorts_cover_the_other_domain_without_taking_over_the_ally() {
+        let (map, mut data) = setup();
+        let mut world = World::default();
+        let mut ally = fighter(1, 6.);
+        ally.kind = 126;
+        data.units.insert(
+            ally.kind,
+            UnitType {
+                air_range: 6.,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(1, ally);
+        for tag in 2..=4 {
+            world.allies.insert(tag, fighter(tag, 4.));
+        }
+        world.allies.get_mut(&4).unwrap().orders.push(Order {
+            ability: 16,
+            target: 0,
+            point: Some(HOME),
+        });
+        let mut air = fighter(5, 12.);
+        air.flying = true;
+        world.enemies.insert(5, air);
+        world.enemies.insert(6, fighter(6, 13.));
+        let route = |w: &World, goal| {
+            let mut tags = vec![2, 3, 4];
+            let mut out = Vec::new();
+            let visible: Vec<_> = w.enemies.values().collect();
+            support(w, &data, &map, &visible, goal, &mut tags, &mut out);
+            (tags, out)
+        };
+        let (tags, orders) = route(&world, GOAL);
+        assert_eq!(tags, [4]);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].tags, [2, 3]);
+        assert_eq!(orders[0].source, ARMY);
+        assert_eq!(orders[0].intent, Intent::Routine);
+        assert_eq!(orders[0].target, Target::Point { x: 13., y: 4. });
+        assert!(route(&world, (11., 4.)).1.is_empty());
+        world.enemies.get_mut(&6).unwrap().x = 30.;
+        assert!(route(&world, GOAL).1.is_empty());
+        world.enemies.get_mut(&6).unwrap().x = 13.;
+        world.enemies.get_mut(&5).unwrap().x = 30.;
+        assert!(route(&world, GOAL).1.is_empty());
+        world.enemies.get_mut(&5).unwrap().x = 12.;
+        world.allies.get_mut(&1).unwrap().hallucination = true;
+        assert!(route(&world, GOAL).1.is_empty());
+    }
+
+    #[test]
+    fn local_support_cannot_release_a_wave_or_count_as_a_recallable_route() {
+        let (map, mut data) = setup();
+        data.units.get_mut(&48).unwrap().food_required = 1.;
+        data.units.insert(
+            126,
+            UnitType {
+                air_range: 6.,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                kind: 126,
+                ..fighter(1, 54.)
+            },
+        );
+        world.allies.insert(2, fighter(2, 52.));
+        world.allies.insert(3, fighter(3, 42.));
+        world.enemies.insert(
+            5,
+            Unit {
+                flying: true,
+                ..fighter(5, 60.)
+            },
+        );
+        world.enemies.insert(6, fighter(6, 61.));
+        world.enemies.insert(7, fighter(7, 27.));
+        let mut ops = Operations {
+            home: Some(HOME),
+            ..Default::default()
+        };
+        ops.set_wave(Some((48, 2, 0)));
+        let mut proposals = Vec::new();
+        ops.plan(&world, &data, &map, &[2, 3], &mut proposals);
+        let issued = |tag| {
+            let order = proposals.iter().find(|c| c.tags.contains(&tag)).unwrap();
+            Action::UnitCommand {
+                ability: order.ability,
+                target: order.target,
+                tags: vec![tag],
+                queue: false,
+            }
+        };
+        assert!(!ops.is_wave_launch(&issued(2)));
+        ops.record(&issued(2), true);
+        assert!(!ops.outbound.contains_key(&2));
+        assert!(ops.is_wave_launch(&issued(3)));
+        for batch in [false, true] {
+            ops.batch_waves(batch);
+            ops.set_wave(Some((48, 4, 0)));
+            let mut waiting = Vec::new();
+            ops.plan(&world, &data, &map, &[2, 3], &mut waiting);
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].tags, [2]);
+            assert!(ops.assembled.is_empty());
+            assert!(!ops.is_wave_launch(&issued(3)));
+        }
+        ops.set_wave(Some((48, 2, 0)));
+        ops.plan(&world, &data, &map, &[2, 3], &mut Vec::new());
+        ops.record(&issued(3), true);
+        assert!(ops.wave_members.contains(&3));
+        assert!(!ops.wave_members.contains(&2));
     }
 
     #[test]

@@ -715,6 +715,7 @@ impl Operations {
             }
         }
         let prior_candidates = external.len();
+        let mut local = Vec::new();
         if let Some(cohesion) = &mut self.cohesion {
             cohesion.plan(&force, data, map, &visible, goal, external);
         } else {
@@ -753,6 +754,32 @@ impl Operations {
                 })
                 .map(|unit| unit.tag)
                 .collect();
+            if !self.stage_only && post.is_none() {
+                contact::support(world, data, map, &visible, goal, &mut tags, &mut local);
+            }
+            if !local.is_empty()
+                && let Some((kind, minimum, earliest)) = self.wave
+            {
+                // A local escort cannot count toward the outbound minimum or
+                // inherit wave membership from a receipt for its peers.
+                self.assembled.retain(|tag| tags.contains(tag));
+                let fresh = if self.batch_waves {
+                    self.assembled.len()
+                } else {
+                    tags.len()
+                };
+                let halves = (2. * data.units[&kind].food_required * fresh as f32).round() as u32;
+                if !continue_wave(
+                    !self.batch_waves && self.departed,
+                    halves,
+                    minimum,
+                    world.tick,
+                    earliest,
+                ) {
+                    tags.retain(|tag| self.wave_members.contains(tag));
+                    self.assembled.clear();
+                }
+            }
             if let Some(post) = post {
                 self.escort_column(world, data, post, goal, &mut tags);
             }
@@ -763,6 +790,8 @@ impl Operations {
             self.wave_routes
                 .extend_from_slice(&external[prior_candidates..]);
         }
+        // Covering a nearby ally does not release a strategic wave.
+        external.extend(local);
         groups
     }
 

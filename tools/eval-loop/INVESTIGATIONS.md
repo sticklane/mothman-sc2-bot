@@ -20,16 +20,50 @@ decisions. Historical Racket experiments are outside the active queue.
 
 ## Queue in decision order
 
-**Dec 27. Which local orders preserve the next exchange?**
-Trace the first changed order through the next two weapon cycles,
-including local support, movement, reacquisition and losses. Start
-with [the paired sites](combat-practice/paired.csv) and
-[the early window](combat-practice/early.csv). Compare all actors across
-the five matched matchups and use the remaining four as solo checks.
-Keep a proven improvement for the units it helps. Evaluate the other
-defenders separately when a shared change loses ground for them.
+**Dec 27. When should an escort leave a local fight?** Check the
+Terran mirror and Protoss versus Zerg sites where one seed lost ground.
+Compare the local shots and survival of the unit being covered before
+changing the release condition. Keep the Zerg mirror as a control.
 
 ## Earlier decisions
+
+**Dec 27. Keep idle escorts near an ally fighting a different target.**
+An idle unit on a distant route can cover an ally that is fighting a
+target the escort cannot hit. The escort needs a nearby enemy it can
+attack that also threatens its ally. This order cannot launch a wave.
+See the [live comparison](combat-practice/README.md#check-local-support-in-simultaneous-fights).
+
+On seeds 6029 and 8193 the integrated controller changed the first
+request at release in four of nine matchups on each seed. In those
+eight game pairs, 46 starting units received a distant attack order
+in the first 128 loops with the control and 15 with the change.
+Third observed cooldown rises went from 100 to 102 units. Across the
+24 sites in these games the record went from 12 wins, 9 losses and
+3 unresolved to 15 wins, 7 losses and 2 unresolved. Zerg mirror wins
+went from three to six. Across all 54 site comparisons, including the
+ten game pairs with unchanged requests on the control recordings, the
+record went from 20/23/11 to 22/20/12. Both seeds use the same 27
+training sites. Live outcomes also moved in unchanged controls.
+See `integration-1934/clean6029.csv`, `clean8193.csv` and `order-comparison/`.
+
+**Dec 27. Use Adept shades for screened worker raids.** The cast needs
+visible workers beyond an armed screen and a reachable landing outside
+weapon coverage. The parent can keep a confirmed retreat waypoint.
+Recheck the projected arrival and cancel a dangerous transfer when ready.
+In six pairs against four live opponents, worker kills rose from 24 to
+37, surviving Adepts from five to nine, and passes from three to four.
+All six pairs matched the seed, bot identities, map, spawn, Adept birth
+positions and starting rosters. Release times differed by up to 12 loops.
+The Terran raid gained five kills with all three Adepts alive. Against
+one Zerg controller the raid killed four fewer Drones and saved one more
+Adept. Both two-Adept starts still failed. See
+`integration-1934/gate/adept-check.json` and `adepts/`.
+
+**Dec 27. Leave the two-base learner off by default.** A previous Probe
+saving did not repeat against a live Zerg opponent. Against Zerglings and
+Roaches, three fresh pairs went from 32 to 44 Probe deaths, including
+one to twelve at the natural. Only the control passed once. Both versions
+passed the two Queen and Roach comparisons. See `pvz-learner-followup-1938`.
 
 **Dec 27. Keep earlier Baneling targeting for Marines.** On all three
 recorded Terran openings the first changed order came at loop 380.
@@ -92,8 +126,9 @@ experimental ranker withdrew its own choice during windup for ten of
 twelve credited challenger recipients. Discard those labels. Repeating
 eight training cases with the handoff fixed produced ten local
 comparisons where both policies fired. The Roach switch lost its
-initial advantage. The separate Adept experiment split the shade and
-body orders but improved neither worker kills nor survival. See
+initial advantage. That earlier Adept trial split the shade and
+body orders but improved neither worker kills nor survival. The later
+worker raid comparison above tested a different controller. See
 `choice-1629/report.md` and `choice-1629/fired/report.json`.
 
 **Dec 27. Keep the current controller.** The third update reused 38 older
@@ -116,7 +151,9 @@ every version. See `unlock-1514/report.md` and `compare/decisions.csv`.
 The 556-game sample largely predates the current ability paths. In the
 quiet native Protoss mirror Blink completed at loop 13,300 of 13,440.
 Terran could finish Stim in five of six private gas-reservation trials
-while keeping early Tank production. No build-order change was promoted.
+while keeping early Tank production. The explicit Stim path now protects
+gas for the next Tank. A free Factory or an unknown release time reserves
+the full gas cost. A busy Factory credits mining until the first release.
 Use `upgrade_practice.py` to separate spending, completion and use.
 See [battle comparisons](BATTLE-HISTOGRAMS.md) and `unlock-1514/compare/bridge.json`.
 

@@ -2,7 +2,7 @@
 
 These Dec 27 fixtures exercise every ordered matchup with training
 origins only. See the [results](../COMBAT-RESULTS.md) and the
-[historical action breakdown](roster.md). Keep these four sets separate.
+[historical action breakdown](roster.md). Keep these five sets separate.
 
 | File | What to measure |
 | --- | --- |
@@ -10,6 +10,7 @@ origins only. See the [results](../COMBAT-RESULTS.md) and the
 | [parallel.json](parallel.json) | Five simultaneous bundles using 16 of those fights. Compare each site against its solo version. A bundle reuses the solo origins. |
 | [related.json](related.json) | Seven additional rosters from previously used training games. Group them by replay when counting evidence. |
 | [support.json](support.json) | Survival of unarmed support under fire. Exclude this case from the army win rate. |
+| [transfer.json](transfer.json) | Nine simultaneous matchups with three sites each. The 27 training replays are distinct and exclude the earlier sets. No site needs a special research grant. |
 
 The [match results](results.csv) and [site results](fronts.csv) cover the Dec 27 runs.
 For a fairer comparison, use the [new solo controls](paired.csv)
@@ -76,6 +77,29 @@ rosters, upgrades and seed. A matching seed alone cannot fix differences
 in facing or release time. Inspect release snapshots before attributing
 a trade to a specific command. These are open fights. Keep them separate
 from the two-base trainer, which requires reconciled mining lines.
+
+## Check local support in simultaneous fights
+
+Use the same live rival and settings as above. Run one pair of games per
+matchup for each seed. The candidate must reproduce the observed spawn.
+
+```bash
+cases="$scripts/combat-practice/transfer.json"
+for seed in 6029 8193; do
+  opts=(--maps-dir "$arena/maps" --mode live --rival-arena "$rival" --seed "$seed" --jobs 3)
+  control="$work/support-base-$seed"
+  trial="$work/support-trial-$seed"
+  python3 -B "$scripts/micro_duels.py" run "$baseline" "$cases" "$control" "${opts[@]}"
+  python3 -B "$scripts/micro_duels.py" run "$candidate" "$cases" "$trial" "${opts[@]}" --start-from "$control"
+  python3 -B "$scripts/micro_cycles.py" "$cases" "$work/support-$seed.csv" --pair "$seed" "$control" "$trial"
+done
+```
+
+The first 128 loops measure each starting unit's weapon cooldown rises,
+departures and attack orders targeting more than 12 tiles from its site.
+A rise can indicate a shot. Missing cooldown samples leave gaps. The
+trade estimate uses the shorter game in each pair. Each site keeps its
+own verdict. The three sites in a game share the same controller.
 
 ## Compare the same fights alone and in parallel
 
