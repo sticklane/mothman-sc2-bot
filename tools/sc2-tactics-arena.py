@@ -159,6 +159,7 @@ UNIT_IDS: dict[str, int] = {
     "starport-flying": 44,
     "armory": 29,
     "sensor-tower": 25,
+    "ghost-academy": 26,
     # Protoss (30)
     "zealot": 73,
     "stalker": 74,
@@ -291,6 +292,7 @@ UNIT_VALUES: dict[int, float] = {
     44: 300.0,    # starport-flying
     29: 300.0,    # armory
     25: 275.0,    # sensor-tower
+    26: 225.0,    # ghost-academy
     # Protoss
     73: 100.0,    # zealot
     74: 200.0,    # stalker
@@ -1552,7 +1554,7 @@ def anchor_townhall_heal_commands(
 
 TOWNHALL_IDS = {18, 59, 86, 100, 101, 130, 132}
 STRUCTURE_IDS = {
-    31, 130, 132, 18, 23, 24, 19, 47, 21, 27, 28, 29, 25,
+    31, 130, 132, 18, 23, 24, 19, 47, 21, 27, 28, 29, 25, 26,
     59, 66, 60, 1910, 62, 133, 72, 69, 67, 71,
     86, 100, 101, 92, 90, 99, 98, 142, 95,
 }
@@ -1560,7 +1562,7 @@ STATIC_TRAP_IDS = {732, 137}  # oracle-stasis-trap, creep-tumor-burrowed (pathab
 STRUCTURE_FOOTPRINTS: dict[int, int] = {
     130: 5, 132: 5, 18: 5, 59: 5, 86: 5, 100: 5, 101: 5,
     23: 2, 66: 2, 99: 2, 98: 2, 60: 2, 1910: 2, 19: 2, 47: 2, 25: 2, 92: 2, 69: 2,
-    24: 3, 21: 3, 27: 3, 28: 3, 29: 3, 62: 3, 133: 3, 72: 3, 67: 3, 71: 3, 90: 3, 142: 3, 95: 3,
+    24: 3, 21: 3, 27: 3, 28: 3, 29: 3, 26: 3, 62: 3, 133: 3, 72: 3, 67: 3, 71: 3, 90: 3, 142: 3, 95: 3,
 }
 DETECTOR_IDS = {23, 66, 99, 82, 1911, 56, 129, 1912}  # missile-turret, photon-cannon, spore-crawler, observer/siege, raven, overseer/siege
 TRANSPORT_IDS = {54, 81, 893, 142, 95, 24}  # medivac, warp-prism, overlord-transport, nydus-canal, nydus-network, bunker
@@ -1638,7 +1640,7 @@ PURE_UNARMED_IDS = {
     54, 82, 1911, 81, 136, 129, 1912,  # medivac, observer/siege, warp-prism/phasing, overseer/siege
     60, 1910, 24, 732,                 # pylon, shield-battery, bunker (unless loaded), oracle-stasis-trap
     142, 95, 106, 893, 137,            # nydus-canal, nydus-network, overlord, overlord-transport, creep-tumor-burrowed
-    132, 18, 19, 47, 21, 27, 28, 29, 25,   # Terran unarmed structures
+    132, 18, 19, 47, 21, 27, 28, 29, 25, 26,   # Terran unarmed structures
     36, 43, 44, 46, 134,                   # Terran lifted structures
     59, 62, 133, 72, 69, 67, 71,       # Protoss unarmed structures
     86, 100, 101, 92, 90,              # Zerg unarmed structures
@@ -2498,6 +2500,8 @@ class SkirmishSpec:
     p2_pre_burrowed: list[str] = field(default_factory=list)
     p1_pre_cloaked: bool = False
     p2_pre_cloaked: bool = False
+    p1_pre_armed_nuke: int = 0
+    p2_pre_armed_nuke: int = 0
     pre_sieged: bool = False
     p1_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
     p2_loaded_transports: list[dict[str, Any]] = field(default_factory=list)
@@ -4721,6 +4725,7 @@ def defending_units(units, state, want_workers, mineral_defense):
         and u.tag not in state["orig_th_tags"]
         and not (state.get("dual") and u.unit_type in TOWNHALL_IDS)
         and u.tag not in state["p1_starter_bldg_tags"]
+        and u.tag not in state.get("nuke_silo_tags", ())
         and (u.unit_type in COMBAT_IDS or (
             want_workers and u.unit_type in WORKER_IDS
             and (state.get("dual") or u.tag in tracked or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
@@ -4736,6 +4741,7 @@ def attacking_units(units, state, want_workers, worker_rush, *, owner_view):
         if u.display_type == 1 and u.owner == 2
         and (owner_view or u.alliance == 4)
         and u.tag not in state["orig_th_tags"]
+        and u.tag not in state.get("nuke_silo_tags", ())
         and (u.unit_type in COMBAT_IDS or (
             want_workers and u.unit_type in WORKER_IDS
             and (worker_rush or math.hypot(u.pos.x - cx, u.pos.y - cy) < 35.0)
@@ -5309,6 +5315,8 @@ def load_scenarios(scenarios_path: str = "", repo_dir: Path | None = None) -> li
             p2_feint_loops=int(sc["p2_feint_loops"]) if "p2_feint_loops" in sc else None,
             p1_pre_cloaked=bool(sc.get("p1_pre_cloaked", False)),
             p2_pre_cloaked=bool(sc.get("p2_pre_cloaked", False)),
+            p1_pre_armed_nuke=(1 if sc.get("p1_pre_armed_nuke") is True else max(0, int(sc.get("p1_pre_armed_nuke", 0) or 0))),
+            p2_pre_armed_nuke=(1 if sc.get("p2_pre_armed_nuke") is True else max(0, int(sc.get("p2_pre_armed_nuke", 0) or 0))),
             pre_sieged=pre_s,
             p1_loaded_transports=p1_lt,
             p2_loaded_transports=p2_lt,
@@ -5406,6 +5414,14 @@ def validate_scenarios(specs: list[SkirmishSpec]) -> list[str]:
             errs.append(f"{s.id}: p1_minerals={s.p1_minerals} out of [0, 2000]")
         if s.p1_vespene < 0 or s.p1_vespene > 5000:
             errs.append(f"{s.id}: p1_vespene={s.p1_vespene} out of [0, 5000]")
+        if s.p1_pre_armed_nuke < 0 or s.p1_pre_armed_nuke > 4:
+            errs.append(f"{s.id}: p1_pre_armed_nuke={s.p1_pre_armed_nuke} out of [0, 4]")
+        elif s.p1_pre_armed_nuke > 0 and s.our_race != "Terran":
+            errs.append(f"{s.id}: p1_pre_armed_nuke requires our_race='Terran'")
+        if s.p2_pre_armed_nuke < 0 or s.p2_pre_armed_nuke > 4:
+            errs.append(f"{s.id}: p2_pre_armed_nuke={s.p2_pre_armed_nuke} out of [0, 4]")
+        elif s.p2_pre_armed_nuke > 0 and s.enemy_race != "Terran":
+            errs.append(f"{s.id}: p2_pre_armed_nuke requires enemy_race='Terran'")
         if s.turret_cover and (
             s.turret_cover not in ("mineral-line", "distant")
             or s.scoring_mode != "mineral-defense"
@@ -8750,7 +8766,7 @@ def evaluate_non_combat_objective(
 async def run_in_container(args: argparse.Namespace) -> int:
     import aiohttp
     from aiohttp import web
-    from s2clientprotocol import common_pb2, debug_pb2, raw_pb2, sc2api_pb2
+    from s2clientprotocol import common_pb2, debug_pb2, query_pb2, raw_pb2, sc2api_pb2
 
     if args.opening_trial:
         sys.path.insert(0, "/mothman-repo/tools")
@@ -8949,6 +8965,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         "carrier_fill_cheats_on": False,
                         "carrier_fill_issued_p1": False,
                         "carrier_fill_issued_p2": False,
+                        "nuke_silo_tags": set(),
+                        "nuke_arm_cheats_on": False,
+                        "nuke_arm_p1_issued": False,
+                        "nuke_arm_p2_issued": False,
+                        "nuke_arm_p1_ready": True,
+                        "nuke_arm_p2_ready": True,
+                        "nuke_arm_p1_issue_loop": -100,
+                        "nuke_arm_p2_issue_loop": -100,
                         "p2_disruptor_cd": {},
                         "p2_disruptor_next_global": 0,
                         "p1_bc_start_cnt": 0,
@@ -9373,6 +9397,37 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             elif not dstate["p2_preload_ready"] and obs.game_loop >= dstate["p2_preload_last_loop"] + 4:
                                 dstate["p2_preload_last_loop"] = int(obs.game_loop)
                                 dstate["p2_preload_ready"] = await _issue_preload_cmds(sc2_ws2, obs, scen_pl.p2_loaded_transports)
+                        elif phase == "nuke_arm_wait":
+                            scen_nk = scenarios[min(dstate["scen_idx"], len(scenarios) - 1)]
+                            if scen_nk.p2_pre_armed_nuke <= 0:
+                                dstate["nuke_arm_p2_ready"] = True
+                            elif obs.game_loop >= dstate["phase_start_loop"] + 2:
+                                p2_silos = [
+                                    u for u in obs.raw_data.units
+                                    if u.alliance == 1 and u.unit_type == 26 and u.build_progress >= 0.99
+                                ]
+                                for u_s in p2_silos:
+                                    dstate["nuke_silo_tags"].add(u_s.tag)
+                                if not dstate["nuke_arm_p2_issued"] and (
+                                    len(p2_silos) >= scen_nk.p2_pre_armed_nuke
+                                    or (p2_silos and obs.game_loop >= dstate["phase_start_loop"] + 16)
+                                ):
+                                    arm_a2 = [
+                                        sc2api_pb2.Action(
+                                            action_raw=raw_pb2.ActionRaw(
+                                                unit_command=raw_pb2.ActionRawUnitCommand(
+                                                    ability_id=710,
+                                                    unit_tags=[u_s.tag for u_s in p2_silos],
+                                                )
+                                            )
+                                        )
+                                    ]
+                                    await rpc(sc2_ws2, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=arm_a2)))
+                                    dstate["nuke_arm_p2_issued"] = True
+                                    dstate["nuke_arm_p2_issue_loop"] = int(obs.game_loop)
+                                elif dstate["nuke_arm_p2_issued"] and obs.game_loop >= dstate["nuke_arm_p2_issue_loop"] + 8:
+                                    if not any(len(u_s.orders) > 0 for u_s in p2_silos):
+                                        dstate["nuke_arm_p2_ready"] = True
                         elif phase == "fighting":
                             scen_hk = scenarios[min(dstate["scen_idx"], len(scenarios) - 1)]
                             want_w_hk = bool(
@@ -10573,6 +10628,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             rec["p1_fight_start_vespene"] = int(dstate.get("p1_fight_start_vespene", 0))
                         if scen.p1_starter_buildings:
                             rec["p1_starter_buildings_actual"] = list(dstate.get("pre_setup_info", []))
+                        if scen.p1_pre_armed_nuke > 0 or scen.p2_pre_armed_nuke > 0:
+                            rec["nuke_arm_debug"] = {
+                                "p1_result": dstate.get("nuke_arm_p1_result"),
+                                "p1_avail": dstate.get("nuke_arm_p1_avail"),
+                                "p2_result": dstate.get("nuke_arm_p2_result"),
+                            }
                         if econ_extra:
                             rec.update(econ_extra)
                         if opp_mode == "self":
@@ -10845,7 +10906,7 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                     def _advance_pipeline(after_stage: str, sc_n: SkirmishSpec, cur_gl: int, obs_n: Any) -> None:
                                         """Advance setup through the phases needed by this scenario."""
                                         order = ("clearing", "upgrade", "pre_setup", "pre_bank",
-                                                 "front_creep_warmup", "mine_warmup", "preload", "spawning")
+                                                 "front_creep_warmup", "mine_warmup", "preload", "nuke_arm", "spawning")
                                         start_i = order.index(after_stage) + 1
                                         cur_m_n = int(getattr(obs_n.player_common, "minerals", 50))
                                         for stg in order[start_i:]:
@@ -10901,6 +10962,18 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                     dstate["p2_preload_ready"] = not bool(sc_n.p2_loaded_transports)
                                                     dstate["p1_preload_last_loop"] = -100
                                                     dstate["p2_preload_last_loop"] = -100
+                                                    return
+                                            elif stg == "nuke_arm":
+                                                if sc_n.p1_pre_armed_nuke > 0 or sc_n.p2_pre_armed_nuke > 0:
+                                                    dstate["phase"] = "nuke_arm_spawn"
+                                                    dstate["phase_start_loop"] = cur_gl
+                                                    dstate["nuke_silo_tags"] = set()
+                                                    dstate["nuke_arm_p1_issued"] = False
+                                                    dstate["nuke_arm_p2_issued"] = False
+                                                    dstate["nuke_arm_p1_ready"] = sc_n.p1_pre_armed_nuke <= 0
+                                                    dstate["nuke_arm_p2_ready"] = sc_n.p2_pre_armed_nuke <= 0
+                                                    dstate["nuke_arm_p1_issue_loop"] = -100
+                                                    dstate["nuke_arm_p2_issue_loop"] = -100
                                                     return
                                             elif stg == "spawning":
                                                 dstate["phase"] = "spawning"
@@ -10986,6 +11059,11 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 dstate.pop("formation_check", None)
                                                 dstate["carrier_fill_issued_p1"] = False
                                                 dstate["carrier_fill_issued_p2"] = False
+                                                dstate["nuke_silo_tags"] = set()
+                                                dstate["nuke_arm_p1_issued"] = False
+                                                dstate["nuke_arm_p2_issued"] = False
+                                                dstate["nuke_arm_p1_ready"] = True
+                                                dstate["nuke_arm_p2_ready"] = True
                                                 dstate["p2_disruptor_cd"] = {}
                                                 dstate["p2_disruptor_next_global"] = 0
                                                 dstate["p1_bc_start_cnt"] = 0
@@ -11003,6 +11081,14 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                         ])
                                                     ))
                                                     dstate["carrier_fill_cheats_on"] = False
+                                                if dstate["nuke_arm_cheats_on"]:
+                                                    await rpc(sc2_ws, sc2api_pb2.Request(
+                                                        debug=sc2api_pb2.RequestDebug(debug=[
+                                                            debug_pb2.DebugCommand(game_state=debug_pb2.fast_build),
+                                                            debug_pb2.DebugCommand(game_state=debug_pb2.free),
+                                                        ])
+                                                    ))
+                                                    dstate["nuke_arm_cheats_on"] = False
                                                 # Restore starting TownHall HP/Shields if any prior main-base round chipped it
                                                 heal_th: list[Any] = []
                                                 for u in obs.raw_data.units:
@@ -11870,6 +11956,131 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                         wu_loops = mining_warmup_loops(scen)
                                         if gl >= dstate["phase_start_loop"] + wu_loops:
                                             _advance_pipeline("mine_warmup", scen, gl, obs)
+
+                                    elif dstate["phase"] == "nuke_arm_spawn" and gl >= dstate["phase_start_loop"] + 2:
+                                        scen = scenarios[dstate["scen_idx"]]
+                                        an = dstate["analyzer"]
+                                        site = _site_for_scen(scen)
+                                        dbg_nk: list[Any] = []
+                                        if not dstate["nuke_arm_cheats_on"]:
+                                            dbg_nk.extend([
+                                                debug_pb2.DebugCommand(game_state=debug_pb2.fast_build),
+                                                debug_pb2.DebugCommand(game_state=debug_pb2.free),
+                                            ])
+                                            dstate["nuke_arm_cheats_on"] = True
+                                        avoid_nk = [(site.cx, site.cy)]
+                                        avoid_th_nk = list(dstate["orig_th_positions"])
+                                        dstate["nuke_arm_temp_tags"] = set()
+                                        for owner_nk, cnt_nk, base_pos_nk in (
+                                            (1, scen.p1_pre_armed_nuke, dstate["p1_orig_th_pos"]),
+                                            (2, scen.p2_pre_armed_nuke, dstate["p2_orig_th_pos"]),
+                                        ):
+                                            if cnt_nk <= 0:
+                                                continue
+                                            bp_nk = base_pos_nk or (site.cx, site.cy)
+                                            spots_nk = (
+                                                an.find_buildable_spots(
+                                                    bp_nk[0], bp_nk[1], cnt_nk + 2,
+                                                    avoid=avoid_nk, with_addon=False, min_spacing=5.5,
+                                                    avoid_large=avoid_th_nk, large_radius=12.0,
+                                                )
+                                                if an is not None else []
+                                            )
+                                            for idx_nk in range(cnt_nk):
+                                                nx_nk, ny_nk = (
+                                                    spots_nk[idx_nk]
+                                                    if idx_nk < len(spots_nk)
+                                                    else (bp_nk[0] + 6.0 + 4.0 * idx_nk, bp_nk[1])
+                                                )
+                                                avoid_nk.append((nx_nk, ny_nk))
+                                                dbg_nk.append(debug_pb2.DebugCommand(
+                                                    create_unit=debug_pb2.DebugCreateUnit(
+                                                        unit_type=26, owner=owner_nk,
+                                                        pos=common_pb2.Point2D(x=nx_nk, y=ny_nk), quantity=1,
+                                                    )
+                                                ))
+                                            # Temporary Factory (27) + Barracks (21) satisfy ArmSiloWithNuke tech prereq
+                                            for pr_off, pr_uid in enumerate((21, 27)):
+                                                p_idx = cnt_nk + pr_off
+                                                px_nk, py_nk = (
+                                                    spots_nk[p_idx]
+                                                    if p_idx < len(spots_nk)
+                                                    else (bp_nk[0] + 6.0 + 4.0 * p_idx, bp_nk[1] + 4.0)
+                                                )
+                                                avoid_nk.append((px_nk, py_nk))
+                                                dbg_nk.append(debug_pb2.DebugCommand(
+                                                    create_unit=debug_pb2.DebugCreateUnit(
+                                                        unit_type=pr_uid, owner=owner_nk,
+                                                        pos=common_pb2.Point2D(x=px_nk, y=py_nk), quantity=1,
+                                                    )
+                                                ))
+                                        if dbg_nk:
+                                            await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg_nk)))
+                                        dstate["phase"] = "nuke_arm_wait"
+                                        dstate["phase_start_loop"] = gl
+
+                                    elif dstate["phase"] == "nuke_arm_wait" and gl >= dstate["phase_start_loop"] + 2:
+                                        scen = scenarios[dstate["scen_idx"]]
+                                        if scen.p1_pre_armed_nuke <= 0:
+                                            dstate["nuke_arm_p1_ready"] = True
+                                        else:
+                                            p1_silos = [
+                                                u for u in obs.raw_data.units
+                                                if u.alliance == 1 and u.unit_type == 26 and u.build_progress >= 0.99
+                                            ]
+                                            for u_s in p1_silos:
+                                                dstate["nuke_silo_tags"].add(u_s.tag)
+                                            if not dstate["nuke_arm_p1_issued"] and (
+                                                len(p1_silos) >= scen.p1_pre_armed_nuke
+                                                or (p1_silos and gl >= dstate["phase_start_loop"] + 16)
+                                            ):
+                                                arm_a1 = [
+                                                    sc2api_pb2.Action(
+                                                        action_raw=raw_pb2.ActionRaw(
+                                                            unit_command=raw_pb2.ActionRawUnitCommand(
+                                                                ability_id=710,
+                                                                unit_tags=[u_s.tag for u_s in p1_silos],
+                                                            )
+                                                        )
+                                                    )
+                                                ]
+                                                arm_resp1 = await rpc(sc2_ws, sc2api_pb2.Request(action=sc2api_pb2.RequestAction(actions=arm_a1)))
+                                                res1 = list(arm_resp1.action.result)
+                                                dstate["nuke_arm_p1_result"] = res1
+                                                if res1 and all(r == 1 for r in res1):
+                                                    dstate["nuke_arm_p1_issued"] = True
+                                                    dstate["nuke_arm_p1_issue_loop"] = gl
+                                                elif gl >= dstate["phase_start_loop"] + 20:
+                                                    # Probe available abilities once on failure for clear diagnostics
+                                                    q_ab = await rpc(sc2_ws, sc2api_pb2.Request(
+                                                        query=query_pb2.RequestQuery(
+                                                            abilities=[query_pb2.RequestQueryAvailableAbilities(unit_tag=u_s.tag) for u_s in p1_silos]
+                                                        )
+                                                    ))
+                                                    dstate["nuke_arm_p1_avail"] = [[int(a.ability_id) for a in item.abilities] for item in q_ab.query.abilities]
+                                                    dstate["nuke_arm_p1_issued"] = True
+                                                    dstate["nuke_arm_p1_issue_loop"] = gl
+                                            elif dstate["nuke_arm_p1_issued"] and gl >= dstate["nuke_arm_p1_issue_loop"] + 8:
+                                                if not any(len(u_s.orders) > 0 for u_s in p1_silos):
+                                                    dstate["nuke_arm_p1_ready"] = True
+                                        if (dstate["nuke_arm_p1_ready"] and dstate["nuke_arm_p2_ready"]) or gl >= dstate["phase_start_loop"] + 80:
+                                            dbg_nk_done: list[Any] = []
+                                            tmp_prereq_tags = [
+                                                u.tag for u in obs.raw_data.units
+                                                if u.alliance in (1, 4) and u.unit_type in (21, 27)
+                                                and u.tag not in dstate["orig_th_tags"]
+                                            ]
+                                            if tmp_prereq_tags:
+                                                dbg_nk_done.append(debug_pb2.DebugCommand(kill_unit=debug_pb2.DebugKillUnit(tag=tmp_prereq_tags)))
+                                            if dstate["nuke_arm_cheats_on"]:
+                                                dbg_nk_done.extend([
+                                                    debug_pb2.DebugCommand(game_state=debug_pb2.fast_build),
+                                                    debug_pb2.DebugCommand(game_state=debug_pb2.free),
+                                                ])
+                                                dstate["nuke_arm_cheats_on"] = False
+                                            if dbg_nk_done:
+                                                await rpc(sc2_ws, sc2api_pb2.Request(debug=sc2api_pb2.RequestDebug(debug=dbg_nk_done)))
+                                            _advance_pipeline("nuke_arm", scen, gl, obs)
 
                                     elif dstate["phase"] == "spawning" and gl >= dstate["phase_start_loop"] + (4 if (scenarios[dstate["scen_idx"]].p1_starter_buildings or scenarios[dstate["scen_idx"]].p1_minerals > 0) else 2):
                                         scen = scenarios[dstate["scen_idx"]]

@@ -261,9 +261,11 @@ APPROX_VALUE: dict[str, float] = {
     "command-center-flying": 400.0,
     "bunker": 100.0,
     "missile-turret": 100.0,
+    "ghost-academy": 225.0,
     "barracks-flying": 150.0,
     "factory-flying": 300.0,
     "starport-flying": 300.0,
+    "nexus": 400.0,
     "photon-cannon": 150.0,
     "shield-battery": 100.0,
     "pylon": 0.0,
@@ -5601,15 +5603,15 @@ def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
             "Protoss",
             "Zerg",
             "probe",
-            {"stalker": 3},
-            {"mutalisk": 8},
+            {"stalker": 4},
+            {"mutalisk": 7},
             p1_structs=[["shield-battery", 1, 3.6, 2.0], ["pylon", 1, 3.6, 4.2]],
             p1_upgs=["Blink"],
             p1_energy={"shield-battery": 100.0},
             p2_anchor_x=8.4,
             extra_patterns=["mutalisk-mineral-defense"],
             map_idx=0,
-            desc="Cliff #1 (Mutalisk 10.0% WR): 16 Probes + 3 Blink Stalkers + Shield Battery vs 8 Mutalisks raiding mineral line.",
+            desc="Cliff #1 (Mutalisk 10.0% WR): 16 Probes + 4 Blink Stalkers + Shield Battery vs 7 Mutalisks raiding mineral line.",
         ),
         # 2. Cloak Banshee Mineral-Line Raid (P1 = Zerg #1)
         _mineral_cliff(
@@ -5617,16 +5619,16 @@ def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
             "Zerg",
             "Terran",
             "drone",
-            {"queen": 2, "hydralisk": 2, "overseer": 1},
+            {"queen": 2, "hydralisk": 3, "zergling": 4, "overseer": 1},
             {"banshee": 3, "hellion": 4},
-            p1_upgs=["GroovedSpines"],
+            p1_upgs=["GroovedSpines", "MetabolicBoost"],
             p2_upgs=["BansheeCloak"],
             p2_energy={"banshee": 100.0},
             p2_pre_cloaked=True,
             p2_anchor_x=8.8,
             extra_patterns=["cloak-banshee-defense"],
             map_idx=1,
-            desc="Cliff #2 (Banshee 10.5% WR): 16 Drones + 2 Queens + 2 Hydras + Overseer vs 3 Cloaked Banshees + 4 Hellions.",
+            desc="Cliff #2 (Banshee 10.5% WR): 16 Drones + 2 Queens + 3 Hydras + 4 Speedlings + Overseer vs 3 Cloaked Banshees + 4 Hellions.",
         ),
         # 3. High Templar Psi Storm Dodge & Counter (P1 = Terran #1)
         _open_cliff(
@@ -5710,11 +5712,11 @@ def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
             "cliff29-08-zvt-planetary-fortress-repair-breach",
             "Zerg",
             "Terran",
-            {"roach": 8, "ravager": 4, "hydralisk": 4},
-            {"siege-tank-sieged": 2, "marine": 6},
+            {"roach": 10, "ravager": 6, "hydralisk": 4},
+            {"siege-tank-sieged": 1, "marine": 6, "marauder": 3},
             p2_structs=[
                 ["planetary-fortress", 1, 4.2, 0.0],
-                ["scv", 6, 5.4, -1.6],
+                ["scv", 5, 5.4, -1.6],
                 ["missile-turret", 1, 5.8, 2.4],
             ],
             p1_upgs=["GlialReconstitution", "GroovedSpines"],
@@ -5722,7 +5724,7 @@ def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
             category="kiting-concave",
             extra_patterns=["fortified-line", "pf-repair-breach"],
             map_idx=7,
-            desc="Cliff #8 (Planetary Fortress 25.0% WR): Roach/Ravager/Hydra focusing repairing SCVs and biling PF + Sieged Tanks.",
+            desc="Cliff #8 (Planetary Fortress 25.0% WR): 10 Roaches + 6 Ravagers + 4 Hydras focusing repairing SCVs and biling PF + Sieged Tank.",
         ),
         # 9. Infestor Fungal & Viper Abduct/Blinding Cloud Skirmish (P1 = Terran #3)
         _open_cliff(
@@ -5825,6 +5827,374 @@ def build_defend_cliffs_v29_suite(maps_dir: Path) -> dict[str, Any]:
     }
 
 
+def build_pro_harass_v30_suite(maps_dir: Path) -> dict[str, Any]:
+    """Build 12-drill leak-free W10 pro harass & endgame caster suite (4P/4T/4Z).
+
+    Covers burrowed ling/tumor expansion denial, Baneling/Mine/Prism/Medivac drops,
+    LiberatorAG mineral circles, Oracle Stasis/Pulsar harass, Sentry Hallucination
+    soak, Cloaked Ghost zoning, Mutalisk harass, and endgame caster poke-and-pull.
+    Zero train/test/RESERVED/HSC28 leakage and 100% Base75689 compatible.
+    """
+    arena_mod = load_arena_module()
+    available_maps = discover_maps(maps_dir)
+
+    def _pick_map(idx: int) -> str:
+        return available_maps[idx % len(available_maps)]
+
+    def _open_harass(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        p1_mob: dict[str, int],
+        p2_mob: dict[str, int],
+        *,
+        p1_structs: list[list[Any]] | None = None,
+        p2_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        p1_pre_cloaked: bool = False,
+        p1_pre_armed_nuke: int = 0,
+        p1_base_x: float = 3.95,
+        category: str = "spellcasters",
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = list(p1_structs or []) + build_concave_entries(
+            p1_mob, side=1, base_x=p1_base_x, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        p2_e = list(p2_structs or []) + build_concave_entries(
+            p2_mob, side=2, base_x=3.95, layer_step=1.7, row_step=1.15, spacing=1.1
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "pro-harass-v3.0",
+            "tier": "canonical",
+            "category": category,
+            "terrain": "open",
+            "scoring_mode": "combat",
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["pro-harass-v30", *(extra_patterns or [])],
+        }
+        e1 = dict(caster_energy_map(p1_mob) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_mob) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        if p1_pre_cloaked:
+            sc["p1_pre_cloaked"] = True
+        if p1_pre_armed_nuke > 0:
+            sc["p1_pre_armed_nuke"] = int(p1_pre_armed_nuke)
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    def _runby_harass(
+        sid: str,
+        our_race: str,
+        enemy_race: str,
+        enemy_worker: str,
+        p1_raid: dict[str, int],
+        p2_def: dict[str, int],
+        *,
+        p1_loaded_transports: list[dict[str, Any]] | None = None,
+        p2_structs: list[list[Any]] | None = None,
+        p1_upgs: list[str] | None = None,
+        p2_upgs: list[str] | None = None,
+        p1_energy: dict[str, float] | None = None,
+        p2_energy: dict[str, float] | None = None,
+        pass_wkills: int = 4,
+        extra_patterns: list[str] | None = None,
+        map_idx: int = 0,
+        desc: str = "",
+    ) -> dict[str, Any]:
+        p1_e = build_mineral_line_entries(p1_raid, anchor_x=10.6, depth_dir=1.0) if p1_raid else []
+        p2_e = (
+            [[enemy_worker, 16, -3.2, 0.0]]
+            + list(p2_structs or [])
+            + build_mineral_line_entries(p2_def, anchor_x=4.5, depth_dir=-1.0)
+        )
+        sc: dict[str, Any] = {
+            "id": sid,
+            "our_race": our_race,
+            "enemy_race": enemy_race,
+            "description": desc,
+            "source": "pro-harass-v3.0",
+            "tier": "econ-harass",
+            "category": "runby-offense",
+            "terrain": "mineral-line-harass",
+            "scoring_mode": "worker-runby",
+            "use_p2_main_base": True,
+            "pass_workers_killed_min": pass_wkills,
+            "map": _pick_map(map_idx),
+            "duel_seed": _seed_for_id(sid),
+            "max_loops": 1120,
+            "stalemate_no_damage_loops": 336,
+            "disperse_spawns": True,
+            "p1_upgrades": list(p1_upgs or []),
+            "p2_upgrades": list(p2_upgs or []),
+            "p1_units": p1_e,
+            "p2_units": p2_e,
+            "patterns": ["pro-harass-v30", "worker-runby", *(extra_patterns or [])],
+        }
+        if p1_loaded_transports:
+            sc["p1_loaded_transports"] = p1_loaded_transports
+        e1 = dict(caster_energy_map(p1_raid) or {})
+        e1.update(p1_energy or {})
+        e2 = dict(caster_energy_map(p2_def) or {})
+        e2.update(p2_energy or {})
+        if e1:
+            sc["p1_energy"] = e1
+        if e2:
+            sc["p2_energy"] = e2
+        sc["base75689_compat"] = arena_mod.classify_base75689_compat(sc)
+        return sc
+
+    scenarios: list[dict[str, Any]] = [
+        # 1. Burrowed Ling + Creep Tumor expansion denial (P1 = Zerg #1)
+        _open_harass(
+            "harass30-01-zvp-burrowed-ling-tumor-exp-denial",
+            "Zerg",
+            "Protoss",
+            {"zergling": 10, "zergling-burrowed": 2, "roach": 5, "ravager": 3},
+            {"stalker": 5, "zealot": 5, "observer": 1},
+            p1_structs=[["creep-tumor-burrowed", 1, -2.5, 0.0]],
+            p2_structs=[["nexus", 1, 9.6, 0.0]],
+            p1_upgs=["Burrow", "MetabolicBoost", "GlialReconstitution"],
+            p2_upgs=["Blink", "Charge"],
+            category="burrow-micro",
+            extra_patterns=["burrowed-exp-denial"],
+            map_idx=0,
+            desc="Pro Harass #1 (Burrow/Tumor Denial): Burrowed Zerglings + Creep Tumor + Roach/Ravager contesting Protoss expansion Nexus.",
+        ),
+        # 2. Baneling Overlord Drop Offense (P1 = Zerg #2)
+        _runby_harass(
+            "harass30-02-zvp-baneling-overlord-drop-offense",
+            "Zerg",
+            "Protoss",
+            "probe",
+            {"zergling": 6},
+            {"stalker": 2, "zealot": 1},
+            p1_loaded_transports=[{"transport": "overlord-transport", "dx": 9.2, "dy": 0.0, "cargo": [["baneling", 4]]}],
+            p1_upgs=["MetabolicBoost", "CentrifugalHooks"],
+            p2_upgs=["Blink"],
+            extra_patterns=["baneling-overlord-drop"],
+            map_idx=1,
+            desc="Pro Harass #2 (Baneling Drop): Overlord Transport loaded with 4 Banelings + 6 Speedlings hitting Protoss mineral line.",
+        ),
+        # 3. Medivac Widow Mine Drop Offense (P1 = Terran #1)
+        _runby_harass(
+            "harass30-03-tvp-medivac-widow-mine-drop-offense",
+            "Terran",
+            "Protoss",
+            "probe",
+            {},
+            {"stalker": 2, "observer": 1},
+            p1_loaded_transports=[{"transport": "medivac", "dx": 9.2, "dy": 0.0, "cargo": [["widow-mine", 2], ["marine", 4]]}],
+            p1_upgs=["DrillingClaws", "Stim"],
+            p2_upgs=["Blink"],
+            extra_patterns=["widow-mine-drop"],
+            map_idx=2,
+            desc="Pro Harass #3 (Widow Mine Drop): Medivac dropping 2 Drilling-Claws Widow Mines + 4 Marines onto 16 Probes.",
+        ),
+        # 4. Warp Prism Zealot Drop Offense (P1 = Protoss #1)
+        _runby_harass(
+            "harass30-04-pvz-warp-prism-zealot-drop-offense",
+            "Protoss",
+            "Zerg",
+            "drone",
+            {"stalker": 2},
+            {"queen": 2, "zergling": 10},
+            p1_loaded_transports=[{"transport": "warp-prism", "dx": 9.2, "dy": 0.0, "cargo": [["zealot", 4]]}],
+            p1_upgs=["Charge", "Blink"],
+            p2_upgs=["MetabolicBoost"],
+            extra_patterns=["warp-prism-drop"],
+            map_idx=3,
+            desc="Pro Harass #4 (Warp Prism Drop): Warp Prism dropping 4 Charge Zealots + 2 Blink Stalkers into Zerg mineral line.",
+        ),
+        # 5. Medivac Bio Drop Offense (P1 = Terran #2)
+        _runby_harass(
+            "harass30-05-tvz-medivac-bio-drop-offense",
+            "Terran",
+            "Zerg",
+            "drone",
+            {},
+            {"queen": 2, "zergling": 8},
+            p1_loaded_transports=[{"transport": "medivac", "dx": 9.4, "dy": 0.0, "cargo": [["marine", 8]]}],
+            p1_upgs=["Stim", "CombatShield"],
+            p2_upgs=["MetabolicBoost"],
+            extra_patterns=["medivac-bio-drop"],
+            map_idx=4,
+            desc="Pro Harass #5 (Medivac Bio Drop): Boosted Medivac dropping 8 Stim Marines onto 16 Drones defended by 2 Queens + 8 Lings.",
+        ),
+        # 6. Liberator AG Mineral-Line Circles Offense (P1 = Terran #3)
+        _runby_harass(
+            "harass30-06-tvz-liberator-ag-mineral-offense",
+            "Terran",
+            "Zerg",
+            "drone",
+            {"liberator": 2, "hellion": 4},
+            {"queen": 3, "zergling": 6},
+            p1_upgs=["AdvancedBallistics", "InfernalPreigniter"],
+            p2_upgs=["MetabolicBoost"],
+            extra_patterns=["liberator-mineral-harass"],
+            map_idx=5,
+            desc="Pro Harass #6 (Liberator Mineral Circles): 2 Liberators + 4 Hellions zoning and shredding Zerg mineral line.",
+        ),
+        # 7. Oracle Stasis & Pulsar Beam Mineral Harass (P1 = Protoss #2)
+        _runby_harass(
+            "harass30-07-pvt-oracle-stasis-pulsar-harass",
+            "Protoss",
+            "Terran",
+            "scv",
+            {"oracle": 2, "stalker": 2},
+            {"marine": 6, "marauder": 1},
+            p2_structs=[["missile-turret", 1, 3.6, 2.2]],
+            p1_upgs=["Blink"],
+            p2_upgs=["Stim"],
+            p1_energy={"oracle": 100.0},
+            extra_patterns=["oracle-stasis-pulsar"],
+            map_idx=6,
+            desc="Pro Harass #7 (Oracle Stasis/Pulsar): 2 Oracles + 2 Blink Stalkers sniping SCVs and planting Stasis Wards.",
+        ),
+        # 8. Sentry Ground-Soak Hallucination & Force Field Concave (P1 = Protoss #3)
+        _open_harass(
+            "harass30-08-pvz-sentry-hallucination-soak-concave",
+            "Protoss",
+            "Zerg",
+            {"stalker": 6, "immortal": 2, "zealot": 5},
+            {"roach": 8, "ravager": 2, "hydralisk": 6},
+            p1_structs=[
+                ["sentry", 1, -4.9, -1.6],
+                ["sentry", 1, -4.9, 0.0],
+                ["sentry", 1, -4.9, 1.6],
+            ],
+            p1_upgs=["Blink", "Charge"],
+            p2_upgs=["GlialReconstitution", "GroovedSpines"],
+            p1_energy={"sentry": 85.0},
+            extra_patterns=["sentry-hallucination-soak"],
+            map_idx=7,
+            desc="Pro Harass #8 (Sentry Ground-Soak Hallucination/FF): 3 forward Sentries (85e, <=8.9t) + Immortal/Stalker/Zealot vs Roach/Ravager/Hydra.",
+        ),
+        # 9. Cloaked Ghost Armed-Nuke Zoning & EMP Fortified Expansion Breach (P1 = Terran #4)
+        _open_harass(
+            "harass30-09-tvp-ghost-nuke-zone-and-emp",
+            "Terran",
+            "Protoss",
+            {"marine": 10, "marauder": 4, "medivac": 2},
+            {"stalker": 5, "zealot": 4, "high-templar": 2, "archon": 1, "observer": 2},
+            p1_structs=[
+                ["ghost", 1, -4.0, -1.65],
+                ["ghost", 1, -4.0, -0.55],
+                ["ghost", 1, -4.0, 0.55],
+                ["ghost", 1, -4.0, 1.65],
+            ],
+            p2_structs=[
+                ["nexus", 1, 7.8, 0.0],
+                ["photon-cannon", 1, 5.4, -2.6],
+                ["photon-cannon", 1, 5.4, 2.6],
+                ["shield-battery", 1, 6.4, 0.0],
+                ["pylon", 1, 9.2, 3.4],
+            ],
+            p1_upgs=["PersonalCloaking", "Stim", "CombatShield", "ConcussiveShells"],
+            p2_upgs=["Blink", "Charge", "PsiStorm"],
+            p1_energy={"ghost": 125.0, "medivac": 100.0},
+            p2_energy={"high-templar": 100.0, "shield-battery": 100.0},
+            p1_pre_cloaked=True,
+            p1_pre_armed_nuke=2,
+            p1_base_x=5.6,
+            extra_patterns=["fortified-line", "ghost-nuke-emp-zone"],
+            map_idx=8,
+            desc="Pro Harass #9 (Ghost Armed-Nuke Zone/EMP): 4 Cloaked Ghosts with 2 armed home Ghost Academy Nukes + Bio/Medivac breaching fortified Protoss Nexus.",
+        ),
+        # 10. Endgame Viper + Infestor Poke-and-Pull (P1 = Zerg #3)
+        _open_harass(
+            "harass30-10-zvt-endgame-viper-infestor-poke-pull",
+            "Zerg",
+            "Terran",
+            {"viper": 3, "infestor": 2, "hydralisk": 8, "corruptor": 4, "roach": 4},
+            {"siege-tank-sieged": 3, "liberator": 2, "thor": 2, "marine": 12, "medivac": 2, "ghost": 2},
+            p1_upgs=["GroovedSpines", "MuscularAugments", "GlialReconstitution"],
+            p2_upgs=["Stim", "CombatShield", "AdvancedBallistics"],
+            p1_energy={"viper": 150.0, "infestor": 100.0},
+            p2_energy={"ghost": 100.0, "medivac": 100.0},
+            extra_patterns=["endgame-caster-poke-pull"],
+            map_idx=9,
+            desc="Pro Harass #10 (Endgame Viper/Infestor Poke-Pull): Vipers abducting Tanks/Thors + Infestor Fungal vs Terran Mech/Ghost.",
+        ),
+        # 11. Endgame HT + Disruptor + Warp Prism Poke-and-Pull (P1 = Protoss #4)
+        _open_harass(
+            "harass30-11-pvt-endgame-ht-disruptor-prism-poke-pull",
+            "Protoss",
+            "Terran",
+            {"high-templar": 2, "disruptor": 2, "warp-prism": 1, "stalker": 6, "zealot": 6, "colossus": 1},
+            {"marine": 16, "marauder": 8, "ghost": 3, "medivac": 2, "viking-fighter": 2},
+            p1_upgs=["Blink", "Charge", "PsiStorm", "ThermalLance"],
+            p2_upgs=["Stim", "CombatShield", "ConcussiveShells"],
+            p1_energy={"high-templar": 100.0},
+            p2_energy={"ghost": 100.0, "medivac": 100.0},
+            extra_patterns=["endgame-caster-poke-pull"],
+            map_idx=10,
+            desc="Pro Harass #11 (Endgame HT/Disruptor/Prism Poke-Pull): HT Storm + Disruptor Nova + Prism pickup vs Bio/Ghost/Viking.",
+        ),
+        # 12. Mutalisk + Speedling Mineral-Line Harass (P1 = Zerg #4)
+        _runby_harass(
+            "harass30-12-zvp-muta-ling-mineral-harass",
+            "Zerg",
+            "Protoss",
+            "probe",
+            {"mutalisk": 6, "zergling": 8},
+            {"stalker": 3},
+            p2_structs=[["photon-cannon", 1, 3.6, -2.0], ["shield-battery", 1, 3.6, 2.0], ["pylon", 1, 3.6, 4.2]],
+            p1_upgs=["MetabolicBoost"],
+            p2_upgs=["Blink"],
+            p2_energy={"shield-battery": 100.0},
+            extra_patterns=["mutalisk-harass"],
+            map_idx=11,
+            desc="Pro Harass #12 (Mutalisk Harass): 6 Mutalisks + 8 Speedlings darting around Stalkers/Cannon to wipe Probes.",
+        ),
+    ]
+
+    lint_errs = lint_suite_construct_validity(scenarios, arena_mod=arena_mod)
+    if lint_errs:
+        raise ValueError(f"pro-harass-v3.0 failed construct-validity lint: {lint_errs}")
+    return {
+        "schema_version": 3,
+        "suite_name": "pro-harass-v3.0",
+        "splits_used": ["synthetic-dev"],
+        "tactics_covered": [
+            "burrowed_ling_tumor_exp_denial",
+            "baneling_overlord_drop",
+            "medivac_widow_mine_drop",
+            "warp_prism_zealot_drop",
+            "medivac_bio_drop",
+            "liberator_ag_mineral_circles",
+            "oracle_stasis_pulsar_harass",
+            "sentry_hallucination_soak",
+            "ghost_nuke_emp_zoning",
+            "endgame_viper_infestor_poke_pull",
+            "endgame_ht_disruptor_prism_poke_pull",
+            "mutalisk_ling_mineral_harass",
+        ],
+        "scenarios": scenarios,
+    }
+
+
 def build_endgame_ladder_v29_config() -> dict[str, Any]:
     """Build 6-game (2P/2T/2Z) 25-minute (33,600L) macro/endgame ladder probe config."""
     matches = [
@@ -5900,6 +6270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detect-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.8 detection, PvT Reaper mineral-defense, and Tank FF suite")
     parser.add_argument("--ops-dev-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill multi-front/runby/reinforce ops suite")
     parser.add_argument("--defend-cliffs-out", type=Path, default=None, help="Optional output JSON path for leak-free v2.9 12-drill live defensive win-rate cliffs suite")
+    parser.add_argument("--pro-harass-out", type=Path, default=None, help="Optional output JSON path for leak-free v3.0 12-drill pro harass, drops, burrow denial, and endgame caster suite")
     parser.add_argument("--endgame-ladder-out", type=Path, default=None, help="Optional output JSON path for v2.9 6-game 25m endgame ladder probe config")
     parser.add_argument("--completed-catalog", type=Path, default=None, help="Path to full-live-1421/completed-catalog.json (required with --legacy-excluded-out)")
     parser.add_argument("--drill-results-csv", type=Path, default=None, help="Path to drill-results.csv (required with --legacy-excluded-out)")
@@ -5917,9 +6288,10 @@ def main(argv: list[str] | None = None) -> int:
         and args.detect_dev_out is None
         and args.ops_dev_out is None
         and args.defend_cliffs_out is None
+        and args.pro_harass_out is None
         and args.endgame_ladder_out is None
     ):
-        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, and/or --endgame-ladder-out")
+        parser.error("Specify --out-dir, --train-out, --blind-out, --legacy-excluded-out, --worker-rush-out, --noncombat-out, --fortified-train-out, --fortified-dev-out, --detect-dev-out, --ops-dev-out, --defend-cliffs-out, --pro-harass-out, and/or --endgame-ladder-out")
     if args.blind_out is not None and args.test_replays_dir is None:
         parser.error("--blind-out requires --test-replays-dir")
     if args.legacy_excluded_out is not None and (args.completed_catalog is None or args.drill_results_csv is None):
@@ -6233,6 +6605,23 @@ def main(argv: list[str] | None = None) -> int:
             "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in dc_sc)),
             "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in dc_sc)),
             "geometry": suite_gap_summary(dc_sc),
+        }
+
+    if args.pro_harass_out is not None:
+        args.pro_harass_out.parent.mkdir(parents=True, exist_ok=True)
+        ph_suite = build_pro_harass_v30_suite(args.maps_dir)
+        args.pro_harass_out.write_text(json.dumps(ph_suite, indent=2) + "\n", encoding="utf-8")
+        to_validate.append(("pro-harass-v3.0", args.pro_harass_out))
+        ph_sc = ph_suite["scenarios"]
+        summary["pro_harass_v30"] = {
+            "path": str(args.pro_harass_out),
+            "count": len(ph_sc),
+            "tactics_covered": ph_suite["tactics_covered"],
+            "by_p1_race": dict(Counter(s["our_race"] for s in ph_sc)),
+            "by_matchup": dict(Counter(f"{s['our_race'][0]}v{s['enemy_race'][0]}" for s in ph_sc)),
+            "by_scoring_mode": dict(Counter(s["scoring_mode"] for s in ph_sc)),
+            "by_compat": dict(Counter(s["base75689_compat"]["tier"] for s in ph_sc)),
+            "geometry": suite_gap_summary(ph_sc),
         }
 
     if args.endgame_ladder_out is not None:

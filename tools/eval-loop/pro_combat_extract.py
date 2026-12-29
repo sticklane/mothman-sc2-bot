@@ -26,11 +26,16 @@ from typing import Any
 import numpy as np
 from clips import ReplayCueError, _streams, hallucinated
 from pro_combat_schema import (
+    ABILITIES,
+    ABILITY_BY_NAME,
     ACTION_FAMILIES,
     ACTION_TO_IDX,
     ACTOR_FEAT_DIM,
     ALLY_FEAT_DIM,
+    AOE_ABILITY_INDICES,
+    ARMED_STATIC_DEFENSE_IDS,
     ENEMY_FEAT_DIM,
+    ENEMY_FEAT_DIM_V3,
     ENGAGEMENT_RADIUS,
     K_ALLIES,
     K_ENEMIES,
@@ -42,8 +47,14 @@ from pro_combat_schema import (
     PREV_HISTORY_LEN,
     RACE_UPGRADE_IDS,
     RACES,
+    RARE_TACTICAL_UNIT_IDS,
     TIMELINE_TO_ABILITY,
+    UNIT_IDS,
+    UNIT_SPECS,
     UPGRADE_NAME_TO_ID,
+    V2_NUM_ABILITIES,
+    V2_UNIT_ID_SET,
+    V3_ABILITY_ACTOR_EXTRA_IDS,
     WORKER_ACTION_TO_IDX,
     WORKER_ACTIONS,
     WORKER_FEAT_DIM,
@@ -51,6 +62,8 @@ from pro_combat_schema import (
     WORKER_V2_ACTION_TO_IDX,
     WORKER_V2_ACTIONS,
     WORKER_V2_FEAT_DIM,
+    approx_max_ehp,
+    approx_shot_damage,
     classify_move_action,
     effective_reach,
     local_frame,
@@ -198,6 +211,10 @@ def build_combat_features(
     loops_since_order: int,
     upgrades: set[int],
     prior_target_tag: int | None,
+    *,
+    schema_version: int = 2,
+    planned_dmg_by_tag: dict[int, float] | None = None,
+    recent_aoe_pts: list[tuple[float, float]] | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -348,9 +365,10 @@ def build_combat_features(
     # Indices [37..42] stay 0.0 during Stage-1 s2protocol extraction.
 
     # Enemy entities (K_ENEMIES).
+    e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
     e_kind = np.zeros(K_ENEMIES, dtype=np.uint8)
     e_mask = np.zeros(K_ENEMIES, dtype=np.float32)
-    e_feats = np.zeros((K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32)
+    e_feats = np.zeros((K_ENEMIES, e_dim), dtype=np.float32)
     enemy_slot_tags: list[int] = []
     for slot, (d2, etag, e) in enumerate(near_enemies[:K_ENEMIES]):
         d = math.sqrt(d2)
@@ -376,7 +394,17 @@ def build_combat_features(
         e_feats[slot, 10] = min(es.value_k, 1.0)
         e_feats[slot, 11] = 1.0 if (prior_target_tag == etag) else 0.0
         e_feats[slot, 12] = 1.0 if (e.unit_id == nearest_e.unit_id) else 0.0
-        # Indices [13..16] stay 0.0 during Stage-1.
+        # Indices [13..16] stay 0.0 during Stage-1 (live HP/shield/energy).
+        if schema_version >= 3:
+            if planned_dmg_by_tag:
+                in_dmg = float(planned_dmg_by_tag.get(etag, 0.0))
+                if in_dmg > 0.0:
+                    e_feats[slot, 16] = min(2.0, in_dmg / max(1.0, approx_max_ehp(e.unit_id)))
+            if recent_aoe_pts and any(
+                (px - e.x) * (px - e.x) + (py - e.y) * (py - e.y) <= 6.25
+                for px, py in recent_aoe_pts
+            ):
+                e_feats[slot, 17] = 1.0
 
     # Ally entities (K_ALLIES).
     a_kind = np.zeros(K_ALLIES, dtype=np.uint8)
@@ -607,11 +635,38 @@ def build_worker_v2_features(
     return unit_idx(ne.unit_id), vec, is_mass_wvw, close_threats_4t
 
 
+def _v3_sample_weight(
+    weight: float,
+    actor_uid: int,
+    enemy_kind_idx: np.ndarray,
+    enemy_mask: np.ndarray,
+    ability_label: int,
+) -> float:
+    """Compute bounded stratified training weight for v3 rare units, buildings, and spells."""
+    has_rare = actor_uid in RARE_TACTICAL_UNIT_IDS
+    if not has_rare:
+        for s in range(K_ENEMIES):
+            if enemy_mask[s] > 0.5 and UNIT_IDS[int(enemy_kind_idx[s])] in RARE_TACTICAL_UNIT_IDS:
+                has_rare = True
+                break
+    if ability_label >= 0 and has_rare:
+        boost = 3.5
+    elif ability_label >= 0:
+        boost = 3.0
+    elif has_rare:
+        boost = 2.5
+    else:
+        boost = 1.0
+    return float(min(4.0 * weight, max(0.25 * weight, weight * boost)))
+
+
 def extract_game_events(
     tracker: list[dict[str, Any]],
     game_events: list[dict[str, Any]],
     build: int,
     game_idx: int,
+    *,
+    schema_version: int = 2,
 ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], dict[str, Any]]:
     """Strictly causal single-game extraction returning combat rows and worker rows."""
     if build not in {75689, *LINKS}:
@@ -693,8 +748,12 @@ def extract_game_events(
         kind = "other"
         abil_spec = None
         if code in abil_cat:
-            t_spec = TIMELINE_TO_ABILITY.get(abil_cat[code].name)
-            if t_spec is not None:
+            ab_name = abil_cat[code].name
+            if schema_version >= 3 and ab_name == "Unload All" and pt_xy is None:
+                t_spec = ABILITY_BY_NAME["TransportUnloadSelf"]
+            else:
+                t_spec = TIMELINE_TO_ABILITY.get(ab_name)
+            if t_spec is not None and (schema_version >= 3 or t_spec.index < V2_NUM_ABILITIES):
                 kind = "ability"
                 abil_spec = t_spec
         if kind == "other":
@@ -772,6 +831,22 @@ def extract_game_events(
     # Track commands issued in current 4-loop bucket to avoid conflicting NoOp labels.
     bucket_ordered_tags: dict[tuple[int, int], set[int]] = {}
     worker_bucket_tags: dict[tuple[int, int], set[int]] = {}
+    # Strictly causal v3 coordination buffers: recent allied DirectTarget focus (8L) & AoE casts (44L).
+    recent_focus: dict[int, list[tuple[int, int, float]]] = {1: [], 2: []}
+    recent_aoe: dict[int, list[tuple[int, float, float]]] = {1: [], 2: []}
+
+    def _causal_coord_state(side: int, now_tick: int) -> tuple[dict[int, float] | None, list[tuple[float, float]] | None]:
+        if schema_version < 3:
+            return None, None
+        rf = [r for r in recent_focus[side] if now_tick - 8 <= r[0] <= now_tick]
+        recent_focus[side] = rf
+        ra = [r for r in recent_aoe[side] if now_tick - 44 <= r[0] <= now_tick]
+        recent_aoe[side] = ra
+        dmg_map: dict[int, float] = {}
+        for _, vtag, dmg in rf:
+            dmg_map[vtag] = dmg_map.get(vtag, 0.0) + dmg
+        pts = [(px, py) for _, px, py in ra]
+        return dmg_map, pts
 
     # Pre-index which tags receive an unqueued combat order in each 4-loop bucket [t, t+4)
     # ONLY for determining the NoOp label at tick t (equivalent to labeling y_t = NoOp iff no cmd in [t, t+4)).
@@ -822,6 +897,7 @@ def extract_game_events(
         lt = last_order_tick.get((side, pick.tag), -9999)
         pt_rec = prior_target.get((side, pick.tag))
         pt_tag = pt_rec[1] if (pt_rec and b - pt_rec[0] <= PRIOR_TARGET_WINDOW) else None
+        dmg_map, aoe_pts = _causal_coord_state(side, b)
         feats = build_combat_features(
             pick,
             matchups[side],
@@ -835,33 +911,38 @@ def extract_game_events(
             b - lt,
             upgrades[side],
             pt_tag,
+            schema_version=schema_version,
+            planned_dmg_by_tag=dmg_map,
+            recent_aoe_pts=aoe_pts,
         )
         if feats is None:
             return
         af, ek, em, ef, ak, am, af2, _, _ = feats
-        combat_rows.append(
-            (
-                RACES.index(side_race[side]),
-                unit_idx(pick.unit_id),
-                tuple(hist),
-                af,
-                ek,
-                em,
-                ef,
-                ak,
-                am,
-                af2,
-                0,  # NoOp
-                (0.0, 0.0, 0.0),
-                0,  # move_mask
-                -1,  # target_slot
-                -1,  # ability_label
-                1.0,  # weight
-                game_idx,
-                b,
-                min(65535, max(0, b - pick.t_grid)),
-            )
+        row_tuple: tuple[Any, ...] = (
+            RACES.index(side_race[side]),
+            unit_idx(pick.unit_id),
+            tuple(hist),
+            af,
+            ek,
+            em,
+            ef,
+            ak,
+            am,
+            af2,
+            0,  # NoOp
+            (0.0, 0.0, 0.0),
+            0,  # move_mask
+            -1,  # target_slot
+            -1,  # ability_label
+            1.0,  # weight
+            game_idx,
+            b,
+            min(65535, max(0, b - pick.t_grid)),
         )
+        if schema_version >= 3:
+            sw = _v3_sample_weight(1.0, pick.unit_id, ek, em, -1)
+            row_tuple = (*row_tuple, sw)
+        combat_rows.append(row_tuple)
         stats["noop"] += 1
 
         # Also check causal worker ContinueMine on 16-loop cadence when workers near threat do not pull.
@@ -937,7 +1018,7 @@ def extract_game_events(
                     if ev_tick == 0 and pid not in start_hall:
                         start_hall[pid] = pos
                 uid = NAME_TO_UNIT_ID.get(nm.lower())
-                if uid is None:
+                if uid is None or (schema_version < 3 and uid not in V2_UNIT_ID_SET):
                     continue
                 active_by_index[e["m_unitTagIndex"]] = tg
                 live[tg] = UnitState(
@@ -957,7 +1038,7 @@ def extract_game_events(
                 if tg is not None and tg in live:
                     nm = _clean_name(e.get("m_unitTypeName"))
                     uid = NAME_TO_UNIT_ID.get(nm.lower())
-                    if uid is not None:
+                    if uid is not None and (schema_version >= 3 or uid in V2_UNIT_ID_SET):
                         live[tg].unit_id = uid
             elif ek in ("SUnitDiedEvent", "SUnitOwnerChangeEvent"):
                 tg = _unit_tag(e)
@@ -996,8 +1077,11 @@ def extract_game_events(
                 sel_combat = [
                     u
                     for u in sel_live
-                    if u.unit_id not in NON_COMBAT_ACTOR_IDS
-                    and not unit_spec(u.unit_id).is_structure
+                    if (
+                        (u.unit_id not in NON_COMBAT_ACTOR_IDS and not unit_spec(u.unit_id).is_structure)
+                        or (schema_version >= 3 and kind == "ability" and u.unit_id in V3_ABILITY_ACTOR_EXTRA_IDS)
+                        or (schema_version >= 3 and kind == "target" and u.unit_id in ARMED_STATIC_DEFENSE_IDS)
+                    )
                 ]
                 sel_workers = [u for u in sel_live if u.unit_id in WORKER_UNIT_IDS]
 
@@ -1041,6 +1125,7 @@ def extract_game_events(
                         emitted_act_idx: int | None = None
                         non_spam_actors: list[tuple[UnitState, int, tuple[float, float] | None]] = []
 
+                        dmg_map, aoe_pts = _causal_coord_state(side, when)
                         for u in sampled:
                             hist = prev_orders.get((side, u.tag), [0, 0, 0])
                             lt = last_order_tick.get((side, u.tag), -9999)
@@ -1063,6 +1148,9 @@ def extract_game_events(
                                 when - lt,
                                 upgrades[side],
                                 pt_tag,
+                                schema_version=schema_version,
+                                planned_dmg_by_tag=dmg_map,
+                                recent_aoe_pts=aoe_pts,
                             )
                             if feats is None:
                                 continue
@@ -1207,36 +1295,7 @@ def extract_game_events(
                                 if spam_noop_bucket.get((side, u.tag)) == cur_bucket:
                                     continue
                                 spam_noop_bucket[(side, u.tag)] = cur_bucket
-                                combat_rows.append(
-                                    (
-                                        RACES.index(side_race[side]),
-                                        unit_idx(u.unit_id),
-                                        tuple(hist),
-                                        af,
-                                        ek,
-                                        em,
-                                        ef,
-                                        ak,
-                                        am,
-                                        af2,
-                                        0,  # relabeled to NoOp
-                                        (0.0, 0.0, 0.0),
-                                        0,
-                                        -1,
-                                        -1,
-                                        weight,
-                                        game_idx,
-                                        when,
-                                        min(65535, max(0, when - u.t_grid)),
-                                    )
-                                )
-                                stats["noop"] += weight
-                                continue
-
-                            emitted_act_idx = act_idx
-                            non_spam_actors.append((u, act_idx, spatial_meta))
-                            combat_rows.append(
-                                (
+                                spam_row: tuple[Any, ...] = (
                                     RACES.index(side_race[side]),
                                     unit_idx(u.unit_id),
                                     tuple(hist),
@@ -1247,22 +1306,66 @@ def extract_game_events(
                                     ak,
                                     am,
                                     af2,
-                                    act_idx,
-                                    mv_tgt,
-                                    mv_msk,
-                                    t_slot,
-                                    ab_lbl,
+                                    0,  # relabeled to NoOp
+                                    (0.0, 0.0, 0.0),
+                                    0,
+                                    -1,
+                                    -1,
                                     weight,
                                     game_idx,
                                     when,
                                     min(65535, max(0, when - u.t_grid)),
                                 )
+                                if schema_version >= 3:
+                                    spam_row = (*spam_row, _v3_sample_weight(weight, u.unit_id, ek, em, -1))
+                                combat_rows.append(spam_row)
+                                stats["noop"] += weight
+                                continue
+
+                            emitted_act_idx = act_idx
+                            non_spam_actors.append((u, act_idx, spatial_meta))
+                            act_row: tuple[Any, ...] = (
+                                RACES.index(side_race[side]),
+                                unit_idx(u.unit_id),
+                                tuple(hist),
+                                af,
+                                ek,
+                                em,
+                                ef,
+                                ak,
+                                am,
+                                af2,
+                                act_idx,
+                                mv_tgt,
+                                mv_msk,
+                                t_slot,
+                                ab_lbl,
+                                weight,
+                                game_idx,
+                                when,
+                                min(65535, max(0, when - u.t_grid)),
                             )
+                            if schema_version >= 3:
+                                act_row = (*act_row, _v3_sample_weight(weight, u.unit_id, ek, em, ab_lbl))
+                            combat_rows.append(act_row)
                             stats[ACTION_FAMILIES[act_idx]] += weight
                             if ab_lbl >= 0:
                                 stats[f"abil:{abil_spec.name}"] += weight
                             if t_slot >= 0:
                                 stats["target_rank"] += weight
+
+                        # Update strictly causal coordination buffers AFTER this command's features.
+                        if schema_version >= 3 and emitted_act_idx is not None:
+                            if kind == "target" and victim is not None:
+                                tot_dmg = sum(approx_shot_damage(u.unit_id) for u in sel_combat)
+                                recent_focus[side].append((when, victim, tot_dmg))
+                            elif (
+                                kind == "ability"
+                                and abil_spec is not None
+                                and abil_spec.index in AOE_ABILITY_INDICES
+                                and pt_xy is not None
+                            ):
+                                recent_aoe[side].append((when, pt_xy[0], pt_xy[1]))
 
                         # Update causal order history ONLY for non-spam transitions.
                         if emitted_act_idx is not None:
@@ -1387,9 +1490,9 @@ def extract_game_events(
 
 
 def _worker_task(
-    task: tuple[str, str, int],
+    task: tuple[str, str, int, int],
 ) -> tuple[str, list[tuple[Any, ...]], list[tuple[Any, ...]], dict[str, Any]]:
-    sha, path_str, game_idx = task
+    sha, path_str, game_idx, schema_version = task
     path = Path(path_str)
     try:
         with _streams(path) as (archive, header, protocol):
@@ -1404,7 +1507,9 @@ def _worker_task(
                     archive.read_file("replay.game.events")
                 )
             )
-        c_rows, w_rows, stats = extract_game_events(tracker, game_events, build, game_idx)
+        c_rows, w_rows, stats = extract_game_events(
+            tracker, game_events, build, game_idx, schema_version=schema_version
+        )
         return sha, c_rows, w_rows, stats
     except (OSError, ValueError, KeyError, IndexError, EOFError, ReplayCueError) as exc:
         return sha, [], [], {"error": f"{type(exc).__name__}: {exc}"}
@@ -1441,16 +1546,21 @@ def load_reserved_origins(path: Path = RESERVED_PATH) -> set[str]:
 
 
 def save_combat_npz(
-    out_path: Path, rows: list[tuple[Any, ...]], game_shas: list[str]
+    out_path: Path,
+    rows: list[tuple[Any, ...]],
+    game_shas: list[str],
+    *,
+    schema_version: int = 2,
 ) -> dict[str, Any]:
     n = len(rows)
+    e_dim = ENEMY_FEAT_DIM_V3 if schema_version >= 3 else ENEMY_FEAT_DIM
     race_idx = np.empty(n, dtype=np.uint8)
     actor_kind_idx = np.empty(n, dtype=np.uint8)
     prev_orders = np.empty((n, PREV_HISTORY_LEN), dtype=np.uint8)
     actor_feats = np.empty((n, ACTOR_FEAT_DIM), dtype=np.float32)
     enemy_kind_idx = np.empty((n, K_ENEMIES), dtype=np.uint8)
     enemy_mask = np.empty((n, K_ENEMIES), dtype=np.float32)
-    enemy_feats = np.empty((n, K_ENEMIES, ENEMY_FEAT_DIM), dtype=np.float32)
+    enemy_feats = np.empty((n, K_ENEMIES, e_dim), dtype=np.float32)
     ally_kind_idx = np.empty((n, K_ALLIES), dtype=np.uint8)
     ally_mask = np.empty((n, K_ALLIES), dtype=np.float32)
     ally_feats = np.empty((n, K_ALLIES, ALLY_FEAT_DIM), dtype=np.float32)
@@ -1460,6 +1570,7 @@ def save_combat_npz(
     target_slot = np.empty(n, dtype=np.int8)
     ability_label = np.empty(n, dtype=np.int8)
     weight = np.empty(n, dtype=np.float32)
+    sample_weight = np.empty(n, dtype=np.float32) if schema_version >= 3 else None
     game_idx = np.empty(n, dtype=np.int32)
     tick = np.empty(n, dtype=np.int32)
     tracker_lag = np.empty(n, dtype=np.uint16)
@@ -1484,35 +1595,45 @@ def save_combat_npz(
         game_idx[i] = r[16]
         tick[i] = r[17]
         tracker_lag[i] = r[18]
+        if sample_weight is not None:
+            sample_weight[i] = r[19] if len(r) > 19 else r[15]
 
-    np.savez_compressed(
-        out_path,
-        race_idx=race_idx,
-        actor_kind_idx=actor_kind_idx,
-        prev_orders=prev_orders,
-        actor_feats=actor_feats,
-        enemy_kind_idx=enemy_kind_idx,
-        enemy_mask=enemy_mask,
-        enemy_feats=enemy_feats,
-        ally_kind_idx=ally_kind_idx,
-        ally_mask=ally_mask,
-        ally_feats=ally_feats,
-        action_label=action_label,
-        move_target=move_target,
-        move_mask=move_mask,
-        target_slot=target_slot,
-        ability_label=ability_label,
-        weight=weight,
-        game_idx=game_idx,
-        tick=tick,
-        tracker_lag=tracker_lag,
-        game_shas=np.asarray(game_shas),
-    )
+    save_kwargs: dict[str, Any] = {
+        "race_idx": race_idx,
+        "actor_kind_idx": actor_kind_idx,
+        "prev_orders": prev_orders,
+        "actor_feats": actor_feats,
+        "enemy_kind_idx": enemy_kind_idx,
+        "enemy_mask": enemy_mask,
+        "enemy_feats": enemy_feats,
+        "ally_kind_idx": ally_kind_idx,
+        "ally_mask": ally_mask,
+        "ally_feats": ally_feats,
+        "action_label": action_label,
+        "move_target": move_target,
+        "move_mask": move_mask,
+        "target_slot": target_slot,
+        "ability_label": ability_label,
+        "weight": weight,
+        "game_idx": game_idx,
+        "tick": tick,
+        "tracker_lag": tracker_lag,
+        "game_shas": np.asarray(game_shas),
+    }
+    if sample_weight is not None:
+        save_kwargs["sample_weight"] = sample_weight
+        save_kwargs["schema_version"] = np.int32(schema_version)
+        save_kwargs["unit_ids"] = np.asarray(UNIT_IDS, dtype=np.int32)
+        save_kwargs["ability_names"] = np.asarray([a.name for a in ABILITIES])
+    np.savez_compressed(out_path, **save_kwargs)
+
     act_counts = {
         ACTION_FAMILIES[a]: float(weight[action_label == a].sum())
         for a in range(NUM_ACTIONS)
     }
-    return {
+    summary: dict[str, Any] = {
+        "schema_version": schema_version,
+        "enemy_feat_dim": e_dim,
         "rows": n,
         "games": len(np.unique(game_idx)) if n else 0,
         "total_weight": float(weight.sum()),
@@ -1528,6 +1649,38 @@ def save_combat_npz(
             if int((ability_label == a).sum()) > 0
         },
     }
+    if schema_version >= 3 and n > 0:
+        valid_e = enemy_mask > 0.5
+        e_valid_kinds = enemy_kind_idx[valid_e]
+        a_vals, a_cnts = np.unique(actor_kind_idx, return_counts=True)
+        e_vals, e_cnts = np.unique(e_valid_kinds, return_counts=True)
+        actor_by_name = {UNIT_SPECS[int(v)].name: int(c) for v, c in zip(a_vals.tolist(), a_cnts.tolist())}
+        enemy_by_name = {UNIT_SPECS[int(v)].name: int(c) for v, c in zip(e_vals.tolist(), e_cnts.tolist())}
+        summary.update({
+            "finite_check": bool(
+                np.isfinite(actor_feats).all()
+                and np.isfinite(enemy_feats).all()
+                and np.isfinite(ally_feats).all()
+            ),
+            "unk_actor_rows": actor_by_name.get("Unknown", 0),
+            "unk_enemy_rows": enemy_by_name.get("Unknown", 0),
+            "planetary_fortress_actor_rows": actor_by_name.get("PlanetaryFortress", 0),
+            "planetary_fortress_enemy_rows": enemy_by_name.get("PlanetaryFortress", 0),
+            "distinct_actor_units": len(actor_by_name),
+            "distinct_enemy_units": len(enemy_by_name),
+            "distinct_abilities_seen": len(summary["ability_counts"]),
+            "slot16_nonzero_enemy_frac": round(float((enemy_feats[:, :, 16][valid_e] > 0.0).mean()), 5) if valid_e.any() else 0.0,
+            "slot17_nonzero_enemy_frac": round(float((enemy_feats[:, :, 17][valid_e] > 0.5).mean()), 5) if valid_e.any() else 0.0,
+            "sample_weight_mean": round(float(sample_weight.mean()), 4) if sample_weight is not None else 1.0,
+            "ability_counts_by_name": {
+                ABILITIES[a].name: int((ability_label == a).sum())
+                for a in range(NUM_ABILITIES)
+                if int((ability_label == a).sum()) > 0
+            },
+            "unit_actor_counts": actor_by_name,
+            "unit_enemy_counts": enemy_by_name,
+        })
+    return summary
 
 
 def save_worker_npz(
@@ -1584,6 +1737,7 @@ def extract_dataset(
     allow_test: bool = False,
     workers: int = 12,
     max_games_per_fold: int | None = None,
+    schema_version: int = 2,
 ) -> dict[str, Any]:
     if "test" in folds and not allow_test:
         raise ValueError("Refusing to extract held-out test fold without --allow-test")
@@ -1593,28 +1747,34 @@ def extract_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: dict[str, Any] = {
+        "schema_version": schema_version,
         "splits_sha256": hashlib.sha256(splits_path.read_bytes()).hexdigest(),
         "reserved_sha256": hashlib.sha256(reserved_path.read_bytes()).hexdigest(),
         "reserved_origins_count": len(reserved),
         "excluded_train_reserved": [],
+        "leakage_audit": {"test_origins": 0, "reserved_origins": 0, "hsc28_origins": 0},
         "folds": {},
     }
 
     for fold in folds:
         t0 = time.monotonic()
         fold_shas = sorted(sha for sha, sp in splits.items() if sp == fold)
-        excluded_res = []
+        excluded_res = sorted(sha for sha in fold_shas if sha in reserved)
         if fold == "train":
-            excluded_res = sorted(sha for sha in fold_shas if sha in reserved)
-            fold_shas = [sha for sha in fold_shas if sha not in reserved]
             manifest["excluded_train_reserved"] = excluded_res
+        if fold in ("train", "validation"):
+            fold_shas = [sha for sha in fold_shas if sha not in reserved]
 
         missing = [sha for sha in fold_shas if sha not in paths]
-        eligible = [sha for sha in fold_shas if sha in paths]
+        eligible = [
+            sha
+            for sha in fold_shas
+            if sha in paths and (allow_test or "HSC28" not in str(paths[sha]))
+        ]
         if max_games_per_fold is not None:
             eligible = eligible[:max_games_per_fold]
 
-        tasks = [(sha, str(paths[sha]), idx) for idx, sha in enumerate(eligible)]
+        tasks = [(sha, str(paths[sha]), idx, schema_version) for idx, sha in enumerate(eligible)]
         combat_all: list[tuple[Any, ...]] = []
         worker_all: list[tuple[Any, ...]] = []
         errors: dict[str, str] = {}
@@ -1629,33 +1789,37 @@ def extract_dataset(
                 else:
                     ok_games += 1
                     combat_all.extend(c_rows)
-                    worker_all.extend(w_rows)
+                    if schema_version < 3:
+                        worker_all.extend(w_rows)
                 if done % 100 == 0 or done == len(tasks):
                     print(
-                        f"[{fold}] {done}/{len(tasks)} games "
+                        f"[v{schema_version} {fold}] {done}/{len(tasks)} games "
                         f"combat_rows={len(combat_all)} worker_rows={len(worker_all)} "
                         f"elapsed={time.monotonic() - t0:.1f}s",
                         file=sys.stderr,
                         flush=True,
                     )
 
+        combat_fname = f"{fold}_combat_v3.npz" if schema_version >= 3 else f"{fold}_combat.npz"
         c_summary = save_combat_npz(
-            out_dir / f"{fold}_combat.npz", combat_all, eligible
+            out_dir / combat_fname, combat_all, eligible, schema_version=schema_version
         )
-        w_summary = save_worker_npz(
-            out_dir / f"{fold}_worker.npz", worker_all, eligible
-        )
-        manifest["folds"][fold] = {
+        fold_entry: dict[str, Any] = {
             "eligible_games": len(eligible),
             "extracted_games": ok_games,
             "missing_replays": len(missing),
             "errors": errors,
             "elapsed_sec": round(time.monotonic() - t0, 2),
             "combat": c_summary,
-            "worker": w_summary,
         }
+        if schema_version < 3:
+            fold_entry["worker"] = save_worker_npz(
+                out_dir / f"{fold}_worker.npz", worker_all, eligible
+            )
+        manifest["folds"][fold] = fold_entry
 
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_fname = "manifest_v3.json" if schema_version >= 3 else "manifest.json"
+    (out_dir / manifest_fname).write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
@@ -2223,7 +2387,7 @@ def extract_worker_v2_dataset(
     return summary
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--splits", type=Path, default=DEFAULT_SPLITS)
@@ -2234,13 +2398,14 @@ def main() -> None:
         "--folds", nargs="+", default=["train", "validation"], choices=["train", "validation", "test"]
     )
     parser.add_argument("--allow-test", action="store_true")
+    parser.add_argument("--schema-version", type=int, choices=(2, 3), default=2)
     parser.add_argument("--worker-v2-only", action="store_true")
     parser.add_argument("--extra-wvw-dirs", nargs="*", type=Path, default=[])
     parser.add_argument(
         "--workers", type=int, default=min(16, max(1, (os.cpu_count() or 4) // 2))
     )
     parser.add_argument("--max-games", type=int, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.worker_v2_only:
         result = extract_worker_v2_dataset(
             args.out_dir,
@@ -2263,6 +2428,7 @@ def main() -> None:
             allow_test=args.allow_test,
             workers=args.workers,
             max_games_per_fold=args.max_games,
+            schema_version=args.schema_version,
         )
     print(json.dumps(result, indent=2))
 

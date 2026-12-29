@@ -1647,6 +1647,43 @@ class TestFortifiedAndOutnumberedDrills(unittest.TestCase):
             cat_p.write_text(json.dumps(suite), encoding="utf-8")
             self.assertEqual(pdb.validate_catalog_file(cat_p), [])
 
+    def test_pro_harass_v30_suite_balanced_and_construct_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            maps_dir = Path(tmp) / "maps"
+            maps_dir.mkdir()
+            (maps_dir / "AcropolisAIE.SC2Map").write_bytes(b"")
+            suite = pdb.build_pro_harass_v30_suite(maps_dir)
+            scens = suite["scenarios"]
+            self.assertEqual(len(scens), 12)
+            self.assertEqual(len(suite["tactics_covered"]), 12)
+            by_race = {"Protoss": 0, "Terran": 0, "Zerg": 0}
+            by_id = {s["id"]: s for s in scens}
+            for s in scens:
+                by_race[s["our_race"]] += 1
+                self.assertNotIn("origin_match_id", s)
+                self.assertTrue(s["base75689_compat"]["compatible"])
+                self.assertFalse(s["base75689_compat"]["quarantine_pro_imitation"])
+            self.assertEqual(by_race, {"Protoss": 4, "Terran": 4, "Zerg": 4})
+            # Verify #444/#445 construct-validity polish invariants.
+            self.assertTrue(any(u[0] == "nexus" for u in by_id["harass30-01-zvp-burrowed-ling-tumor-exp-denial"]["p2_units"]))
+            s08 = by_id["harass30-08-pvz-sentry-hallucination-soak-concave"]
+            self.assertLess(s08["p1_energy"]["sentry"], 100.0)
+            self.assertGreaterEqual(s08["p1_energy"]["sentry"], 75.0)
+            s09 = by_id["harass30-09-tvp-ghost-nuke-zone-and-emp"]
+            self.assertGreaterEqual(s09.get("p1_pre_armed_nuke", 0), 1)
+            self.assertEqual(ARENA.UNIT_IDS["ghost-academy"], 26)
+            self.assertIn(26, ARENA.STRUCTURE_IDS)
+            self.assertIn(26, ARENA.PURE_UNARMED_IDS)
+            self.assertEqual(pdb.lint_suite_construct_validity(scens, arena_mod=ARENA), [])
+            cat_p = Path(tmp) / "pro-harass-v3.0.json"
+            cat_p.write_text(json.dumps(suite), encoding="utf-8")
+            self.assertEqual(pdb.validate_catalog_file(cat_p), [])
+            # Verify non-Terran pre-armed nuke validation error.
+            bad_nk = Path(tmp) / "bad_nuke.json"
+            bad_sc = dict(s09, id="bad-nuke-race", our_race="Protoss", p1_upgrades=[])
+            bad_nk.write_text(json.dumps({"schema_version": 3, "scenarios": [bad_sc]}), encoding="utf-8")
+            self.assertTrue(any("p1_pre_armed_nuke" in e for e in pdb.validate_catalog_file(bad_nk)))
+
 
 if __name__ == "__main__":
     unittest.main()

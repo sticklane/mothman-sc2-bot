@@ -440,7 +440,8 @@ class ProCombatV2Tests(unittest.TestCase):
     def test_v25_spell_thresholds_extended_abilities_and_worker_v2_contract(self) -> None:
         # 1. Verify extended 31 abilities & calibrated spell thresholds
         self.assertEqual(schema.LEGACY_NUM_ABILITIES, 28)
-        self.assertEqual(schema.NUM_ABILITIES, 31)
+        self.assertEqual(schema.V2_NUM_ABILITIES, 31)
+        self.assertGreaterEqual(schema.NUM_ABILITIES, 31)
         self.assertEqual(schema.ABILITIES[28].base75689_api_id, 2146)
         self.assertEqual(schema.ABILITIES[29].base75689_api_id, 249)
         self.assertEqual(schema.ABILITIES[30].base75689_api_id, 316)
@@ -553,7 +554,8 @@ class ProCombatV2Tests(unittest.TestCase):
     def test_v27_planetary_fortress_bunker_and_static_defense_combat_counts(self) -> None:
         # 1. Verify v2.7 schema additions and backward compatibility
         self.assertEqual(schema.LEGACY_UNIT_VOCAB_SIZE, 86)
-        self.assertEqual(schema.UNIT_VOCAB_SIZE, 87)
+        self.assertEqual(schema.V2_UNIT_VOCAB_SIZE, 87)
+        self.assertGreaterEqual(schema.UNIT_VOCAB_SIZE, 87)
         self.assertEqual(schema.unit_idx(130), 86)
         self.assertEqual(schema.NAME_TO_UNIT_ID["planetaryfortress"], 130)
         pf = schema.unit_spec(130)

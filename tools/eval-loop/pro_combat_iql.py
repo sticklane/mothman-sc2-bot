@@ -81,11 +81,24 @@ from train_pro_combat_v2 import (
     _batch_loss,
     _export_layernorm,
     _export_linear,
+    _round_list,
     calibrate_on_validation,
     evaluate_predictions,
     load_combat_tensors,
     predict_dataset,
     verify_zero_leakage,
+)
+from train_pro_combat_v3 import (
+    DEFAULT_FIXEDPT_EPS,
+    DEFAULT_KL_THRESH,
+    DEFAULT_MIN_LOOPS,
+    ProCombatV3Net,
+    build_v3_golden_vectors,
+    load_combat_v3_tensors,
+    load_v3_bundle,
+    load_v3_net_from_bundle,
+    reference_v3_q_critic_from_h2,
+    validate_v3_bundle,
 )
 
 HALL_TO_RACE_IDX: dict[str, int] = {
@@ -124,6 +137,7 @@ class IQLConfig:
     hidden_dim: int = Q_CRITIC_HIDDEN_DIM
     loop_steps: int = 1
     loop_mid_dim: int = 0
+    use_step_emb: bool = False
     teacher_hidden_dim: int = 0
     teacher_loop_mid_dim: int = 0
     expectile_tau: float = 0.70
@@ -213,18 +227,23 @@ def expectile_loss(diff: torch.Tensor, tau: float = 0.70) -> torch.Tensor:
 
 @torch.no_grad()
 def extract_h2_backbone(
-    net: ProCombatV2Net,
+    net: ProCombatV2Net | ProCombatV3Net,
     data: dict[str, torch.Tensor],
     device: torch.device,
     *,
     batch_size: int = 4096,
     return_action_logits: bool = False,
+    adaptive: bool = True,
+    fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
+    kl_thresh: float = DEFAULT_KL_THRESH,
+    min_loops: int = DEFAULT_MIN_LOOPS,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute exact post-ReLU h2 (128d) embeddings matching ProCombatV2Net.forward."""
+    """Compute exact post-ReLU h2 (128d) embeddings matching ProCombatV2Net or ProCombatV3Net."""
     net.eval()
     n = len(data["race_idx"])
     h2_chunks: list[torch.Tensor] = []
     act_chunks: list[torch.Tensor] = []
+    is_v3 = isinstance(net, ProCombatV3Net)
     for start in range(0, n, batch_size):
         sl = slice(start, min(n, start + batch_size))
         race = data["race_idx"][sl].to(device, non_blocking=True)
@@ -237,6 +256,29 @@ def extract_h2_backbone(
         fk = data["ally_kind_idx"][sl].to(device, non_blocking=True)
         fm = data["ally_mask"][sl].to(device, non_blocking=True)
         ff = data["ally_feats"][sl].to(device, non_blocking=True)
+
+        if is_v3:
+            assert isinstance(net, ProCombatV3Net)
+            out = net.forward_adaptive(
+                race,
+                ak,
+                prev,
+                af,
+                ek,
+                em,
+                ef,
+                fk,
+                fm,
+                ff,
+                adaptive=adaptive,
+                fixedpt_eps=fixedpt_eps,
+                kl_thresh=kl_thresh,
+                min_loops=min_loops,
+            )
+            h2_chunks.append(out["h2"].cpu())
+            if return_action_logits:
+                act_chunks.append(out["action_logits"].cpu())
+            continue
 
         e_emb = net.unit_emb(ek)
         e_in = torch.cat([e_emb, ef], dim=-1)
@@ -274,6 +316,14 @@ def extract_h2_backbone(
     return h2_all, act_all
 
 
+def _race_step_emb(
+    step_embs: nn.ParameterList, race_idx: torch.Tensor, step_idx: int
+) -> torch.Tensor:
+    """Zero-sync batched per-race step embedding slice for loop step `step_idx`."""
+    s = min(step_idx, step_embs[0].size(0) - 1)
+    return torch.stack([p[s] for p in step_embs], dim=0)[race_idx]
+
+
 def _race_linear(
     x: torch.Tensor, layers: nn.ModuleList, race_idx: torch.Tensor
 ) -> torch.Tensor:
@@ -296,7 +346,7 @@ def _race_layernorm(
 
 
 class DistributionalRaceQNet(nn.Module):
-    """Per-race distributional Q head over frozen 128d h2 (supports L=1 and looped C1_loop_L3)."""
+    """Per-race distributional Q head over frozen 128d h2 (supports L=1 and looped L>=1 + step_emb)."""
 
     def __init__(
         self,
@@ -305,12 +355,14 @@ class DistributionalRaceQNet(nn.Module):
         *,
         loop_steps: int = 1,
         loop_mid_dim: int = 0,
+        use_step_emb: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.n_bins = n_bins
         self.loop_steps = max(1, int(loop_steps))
         self.loop_mid_dim = max(0, int(loop_mid_dim))
+        self.use_step_emb = bool(use_step_emb) and self.loop_mid_dim > 0
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
         if self.loop_mid_dim > 0:
             self.loop_ln = nn.ModuleList(
@@ -325,10 +377,19 @@ class DistributionalRaceQNet(nn.Module):
             for m in self.loop_fc2:
                 nn.init.normal_(m.weight, 0.0, 0.02)
                 nn.init.zeros_(m.bias)
+            if self.use_step_emb:
+                self.step_emb: nn.ParameterList | None = nn.ParameterList(
+                    [nn.Parameter(torch.empty(self.loop_steps, hidden_dim)) for _ in range(3)]
+                )
+                for p in self.step_emb:
+                    nn.init.normal_(p, 0.0, 0.02)
+            else:
+                self.step_emb = None
         else:
             self.loop_ln = None
             self.loop_fc1 = None
             self.loop_fc2 = None
+            self.step_emb = None
         self.q_bins = nn.ModuleList(
             [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
         )
@@ -342,8 +403,11 @@ class DistributionalRaceQNet(nn.Module):
         assert self.loop_fc1 is not None and self.loop_fc2 is not None
         h = x_inj
         outs: list[torch.Tensor] = []
-        for _ in range(self.loop_steps):
-            u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+        for s in range(self.loop_steps):
+            u_in = h + x_inj
+            if self.step_emb is not None:
+                u_in = u_in + _race_step_emb(self.step_emb, race_idx, s)
+            u = _race_layernorm(u_in, self.loop_ln, race_idx)
             h = h + _race_linear(F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx)
             outs.append(_race_linear(h, self.q_bins, race_idx).view(-1, NUM_ACTIONS, self.n_bins))
         return outs
@@ -354,7 +418,7 @@ class DistributionalRaceQNet(nn.Module):
 
 
 class ScalarRaceVNet(nn.Module):
-    """Per-race scalar expectile V(s) head over frozen 128d h2 (supports L=1 and looped C1_loop_L3)."""
+    """Per-race scalar expectile V(s) head over frozen 128d h2 (supports L=1 and looped L>=1 + step_emb)."""
 
     def __init__(
         self,
@@ -362,11 +426,13 @@ class ScalarRaceVNet(nn.Module):
         *,
         loop_steps: int = 1,
         loop_mid_dim: int = 0,
+        use_step_emb: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.loop_steps = max(1, int(loop_steps))
         self.loop_mid_dim = max(0, int(loop_mid_dim))
+        self.use_step_emb = bool(use_step_emb) and self.loop_mid_dim > 0
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
         if self.loop_mid_dim > 0:
             self.loop_ln = nn.ModuleList(
@@ -381,10 +447,19 @@ class ScalarRaceVNet(nn.Module):
             for m in self.loop_fc2:
                 nn.init.normal_(m.weight, 0.0, 0.02)
                 nn.init.zeros_(m.bias)
+            if self.use_step_emb:
+                self.step_emb: nn.ParameterList | None = nn.ParameterList(
+                    [nn.Parameter(torch.empty(self.loop_steps, hidden_dim)) for _ in range(3)]
+                )
+                for p in self.step_emb:
+                    nn.init.normal_(p, 0.0, 0.02)
+            else:
+                self.step_emb = None
         else:
             self.loop_ln = None
             self.loop_fc1 = None
             self.loop_fc2 = None
+            self.step_emb = None
         self.out = nn.ModuleList([nn.Linear(hidden_dim, 1) for _ in range(3)])
 
     def forward_steps(
@@ -396,8 +471,11 @@ class ScalarRaceVNet(nn.Module):
         assert self.loop_fc1 is not None and self.loop_fc2 is not None
         h = x_inj
         outs: list[torch.Tensor] = []
-        for _ in range(self.loop_steps):
-            u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+        for s in range(self.loop_steps):
+            u_in = h + x_inj
+            if self.step_emb is not None:
+                u_in = u_in + _race_step_emb(self.step_emb, race_idx, s)
+            u = _race_layernorm(u_in, self.loop_ln, race_idx)
             h = h + _race_linear(F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx)
             outs.append(_race_linear(h, self.out, race_idx).squeeze(-1))
         return outs
@@ -407,7 +485,7 @@ class ScalarRaceVNet(nn.Module):
 
 
 class ExportQCriticNet(nn.Module):
-    """Exact #309/#313 + #367 Contract A exportable q_critic module (legacy L=1 & looped L>=1)."""
+    """Exact #309/#313 + #367 Contract A + #416 step_emb exportable q_critic module."""
 
     def __init__(
         self,
@@ -418,6 +496,7 @@ class ExportQCriticNet(nn.Module):
         v_max: float = 1.0,
         loop_steps: int = 1,
         loop_mid_dim: int = 0,
+        use_step_emb: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -426,6 +505,7 @@ class ExportQCriticNet(nn.Module):
         self.v_max = float(v_max)
         self.loop_steps = max(1, int(loop_steps))
         self.loop_mid_dim = max(0, int(loop_mid_dim))
+        self.use_step_emb = bool(use_step_emb) and self.loop_mid_dim > 0
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
         if self.loop_mid_dim > 0:
             self.loop_ln = nn.ModuleList(
@@ -440,10 +520,19 @@ class ExportQCriticNet(nn.Module):
             for m in self.loop_fc2:
                 nn.init.normal_(m.weight, 0.0, 0.02)
                 nn.init.zeros_(m.bias)
+            if self.use_step_emb:
+                self.step_emb: nn.ParameterList | None = nn.ParameterList(
+                    [nn.Parameter(torch.empty(self.loop_steps, hidden_dim)) for _ in range(3)]
+                )
+                for p in self.step_emb:
+                    nn.init.normal_(p, 0.0, 0.02)
+            else:
+                self.step_emb = None
         else:
             self.loop_ln = None
             self.loop_fc1 = None
             self.loop_fc2 = None
+            self.step_emb = None
         self.q_bins = nn.ModuleList(
             [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
         )
@@ -452,13 +541,16 @@ class ExportQCriticNet(nn.Module):
     def forward(
         self, h2: torch.Tensor, race_idx: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (q_values: (B, 14), v_value: (B,)) matching Rust pro_policy.rs bit-for-bit."""
+        """Return (q_values: (B, 14), v_value: (B,)) matching Rust pro_policy bit-for-bit."""
         x_inj = F.relu(_race_linear(h2, self.fc1, race_idx))
         h = x_inj
         if self.loop_mid_dim > 0 and self.loop_ln is not None:
             assert self.loop_fc1 is not None and self.loop_fc2 is not None
-            for _ in range(self.loop_steps):
-                u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+            for s in range(self.loop_steps):
+                u_in = h + x_inj
+                if self.step_emb is not None:
+                    u_in = u_in + _race_step_emb(self.step_emb, race_idx, s)
+                u = _race_layernorm(u_in, self.loop_ln, race_idx)
                 h = h + _race_linear(
                     F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx
                 )
@@ -476,7 +568,7 @@ class ExportQCriticNet(nn.Module):
         return q_out, v_out
 
     def export_dict(self) -> dict[str, Any]:
-        """Export exact #309/#313 + #367 Contract A JSON structure."""
+        """Export exact #309/#313 + #367 Contract A + optional #416 step_emb JSON structure."""
         out: dict[str, Any] = {
             "hidden_dim": self.hidden_dim,
             "n_bins": self.n_bins,
@@ -487,8 +579,9 @@ class ExportQCriticNet(nn.Module):
             assert self.loop_fc1 is not None and self.loop_fc2 is not None
             out["loop_steps"] = self.loop_steps
             out["loop_mid_dim"] = self.loop_mid_dim
-            out["heads"] = [
-                {
+            heads = []
+            for r in range(3):
+                hd: dict[str, Any] = {
                     "fc1": _export_linear(self.fc1[r]),
                     "loop_ln": _export_layernorm(self.loop_ln[r]),
                     "loop_fc1": _export_linear(self.loop_fc1[r]),
@@ -496,8 +589,10 @@ class ExportQCriticNet(nn.Module):
                     "q_bins": _export_linear(self.q_bins[r]),
                     "v_bins": _export_linear(self.v_bins[r]),
                 }
-                for r in range(3)
-            ]
+                if self.step_emb is not None:
+                    hd["step_emb"] = _round_list(self.step_emb[r].detach().cpu().numpy())
+                heads.append(hd)
+            out["heads"] = heads
         else:
             out["heads"] = [
                 {
@@ -511,10 +606,11 @@ class ExportQCriticNet(nn.Module):
 
 
 def load_q_critic_into_net(bundle: dict[str, Any]) -> ExportQCriticNet:
-    """Hydrate ExportQCriticNet from bundle['q_critic'] (supports legacy L=1 and looped L>=1)."""
+    """Hydrate ExportQCriticNet from bundle['q_critic'] (supports L=1, looped L>=1, and step_emb)."""
     qc = bundle["q_critic"]
     h0 = qc["heads"][0]
     has_loop = h0.get("loop_ln") is not None and h0.get("loop_fc1") is not None
+    has_se = has_loop and h0.get("step_emb") is not None
     loop_mid_dim = (
         int(qc.get("loop_mid_dim") or len(h0["loop_fc1"]["b"])) if has_loop else 0
     )
@@ -525,6 +621,7 @@ def load_q_critic_into_net(bundle: dict[str, Any]) -> ExportQCriticNet:
         v_max=float(qc["v_max"]),
         loop_steps=int(qc.get("loop_steps", 1)),
         loop_mid_dim=loop_mid_dim,
+        use_step_emb=has_se,
     )
     with torch.no_grad():
         for r in range(3):
@@ -539,6 +636,8 @@ def load_q_critic_into_net(bundle: dict[str, Any]) -> ExportQCriticNet:
                 net.loop_fc1[r].bias.copy_(torch.tensor(head["loop_fc1"]["b"], dtype=torch.float32))
                 net.loop_fc2[r].weight.copy_(torch.tensor(head["loop_fc2"]["w"], dtype=torch.float32))
                 net.loop_fc2[r].bias.copy_(torch.tensor(head["loop_fc2"]["b"], dtype=torch.float32))
+                if has_se and net.step_emb is not None:
+                    net.step_emb[r].copy_(torch.tensor(head["step_emb"], dtype=torch.float32))
             net.q_bins[r].weight.copy_(torch.tensor(head["q_bins"]["w"], dtype=torch.float32))
             net.q_bins[r].bias.copy_(torch.tensor(head["q_bins"]["b"], dtype=torch.float32))
             if head.get("v_bins") is not None:
@@ -620,7 +719,10 @@ def extract_offline_pro_returns(
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Extract causal H-loop local trade returns strictly for canonical train replays."""
     splits, reserved, split_meta = load_split_guard(splits_path, reserved_path)
-    tr = np.load(offline_data_dir / "train_combat.npz", allow_pickle=False)
+    tr_path = offline_data_dir / "train_combat_v3.npz"
+    if not tr_path.is_file():
+        tr_path = offline_data_dir / "train_combat.npz"
+    tr = np.load(tr_path, allow_pickle=False)
     game_shas = [str(s) for s in tr["game_shas"].tolist()]
     for sha in game_shas:
         if sha in reserved:
@@ -1133,10 +1235,18 @@ def train_iql_hl_gauss_critic(
     t_hid = cfg.teacher_hidden_dim if cfg.teacher_hidden_dim > 0 else cfg.hidden_dim
     t_mid = cfg.teacher_loop_mid_dim if cfg.teacher_loop_mid_dim > 0 else cfg.loop_mid_dim
     q1 = DistributionalRaceQNet(
-        t_hid, cfg.n_bins, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+        t_hid,
+        cfg.n_bins,
+        loop_steps=cfg.loop_steps,
+        loop_mid_dim=t_mid,
+        use_step_emb=cfg.use_step_emb,
     ).to(device)
     q2 = DistributionalRaceQNet(
-        t_hid, cfg.n_bins, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+        t_hid,
+        cfg.n_bins,
+        loop_steps=cfg.loop_steps,
+        loop_mid_dim=t_mid,
+        use_step_emb=cfg.use_step_emb,
     ).to(device)
     q1_tgt = copy.deepcopy(q1).to(device).eval()
     q2_tgt = copy.deepcopy(q2).to(device).eval()
@@ -1145,7 +1255,10 @@ def train_iql_hl_gauss_critic(
     for p in q2_tgt.parameters():
         p.requires_grad_(False)
     v_net = ScalarRaceVNet(
-        t_hid, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+        t_hid,
+        loop_steps=cfg.loop_steps,
+        loop_mid_dim=t_mid,
+        use_step_emb=cfg.use_step_emb,
     ).to(device)
 
     centers = hl_gauss_centers(
@@ -1519,6 +1632,7 @@ def distill_q_critic(
         v_max=cfg.v_max,
         loop_steps=cfg.loop_steps,
         loop_mid_dim=cfg.loop_mid_dim,
+        use_step_emb=cfg.use_step_emb,
     ).to(device)
     opt = torch.optim.AdamW(exp_net.parameters(), lr=cfg.distill_lr, weight_decay=1e-5)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1577,11 +1691,16 @@ def distill_q_critic(
 
 @torch.no_grad()
 def probe_q_critic_behavior(
-    actor_net: ProCombatV2Net,
+    actor_net: ProCombatV2Net | ProCombatV3Net,
     q_net: ExportQCriticNet,
     live_data: dict[str, torch.Tensor],
     device: torch.device,
     max_rows: int = 8192,
+    *,
+    adaptive: bool = True,
+    fixedpt_eps: float = DEFAULT_FIXEDPT_EPS,
+    kl_thresh: float = DEFAULT_KL_THRESH,
+    min_loops: int = DEFAULT_MIN_LOOPS,
 ) -> dict[str, float]:
     """Counterfactual checks verifying learned Q(s, a) prefers retreat when wounded/crushed and fire when ready."""
     actor_net.eval()
@@ -1595,7 +1714,16 @@ def probe_q_critic_behavior(
     def _eval_q(af_mod: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         d = dict(sub)
         d["actor_feats"] = af_mod
-        h2, _ = extract_h2_backbone(actor_net, d, device, batch_size=2048)
+        h2, _ = extract_h2_backbone(
+            actor_net,
+            d,
+            device,
+            batch_size=2048,
+            adaptive=adaptive,
+            fixedpt_eps=fixedpt_eps,
+            kl_thresh=kl_thresh,
+            min_loops=min_loops,
+        )
         qv, vv = q_net(h2.to(device), d["race_idx"].to(device))
         return qv.cpu(), vv.cpu()
 
@@ -1673,22 +1801,6 @@ def attach_q_golden_vectors(
     q_max_diff = 0.0
 
     for case in golden["combat_cases"]:
-        res = reference_q_forward(
-            bundle,
-            case["race_idx"],
-            case["actor_kind_idx"],
-            case["prev_orders"],
-            case["actor_feats"],
-            case["enemy_kind_idx"],
-            case["enemy_mask"],
-            case["enemy_feats"],
-            case["ally_kind_idx"],
-            case["ally_mask"],
-            case["ally_feats"],
-        )
-        assert res is not None
-        q_ref, v_ref = res
-
         single = {
             "race_idx": torch.tensor([case["race_idx"]], dtype=torch.int64),
             "actor_kind_idx": torch.tensor([case["actor_kind_idx"]], dtype=torch.int64),
@@ -1704,6 +1816,25 @@ def attach_q_golden_vectors(
         with torch.no_grad():
             h2, _ = extract_h2_backbone(b_net, single, torch.device("cpu"), batch_size=1)
             q_pt, v_pt = q_net(h2, single["race_idx"])
+        has_se = bundle["q_critic"]["heads"][0].get("step_emb") is not None
+        if has_se:
+            res = reference_v3_q_critic_from_h2(bundle, case["race_idx"], h2[0].numpy())
+        else:
+            res = reference_q_forward(
+                bundle,
+                case["race_idx"],
+                case["actor_kind_idx"],
+                case["prev_orders"],
+                case["actor_feats"],
+                case["enemy_kind_idx"],
+                case["enemy_mask"],
+                case["enemy_feats"],
+                case["ally_kind_idx"],
+                case["ally_mask"],
+                case["ally_feats"],
+            )
+        assert res is not None
+        q_ref, v_ref = res
         q_max_diff = max(q_max_diff, float(np.max(np.abs(np.asarray(q_ref) - q_pt[0].numpy()))))
         if v_ref is not None:
             q_max_diff = max(q_max_diff, abs(float(v_ref) - float(v_pt[0].item())))
@@ -1725,27 +1856,40 @@ def attach_q_golden_vectors(
 def _write_bundle_artifacts(
     out_dir: Path,
     bundle: dict[str, Any],
-    net: ProCombatV2Net,
+    net: ProCombatV2Net | ProCombatV3Net,
     val_off: dict[str, torch.Tensor],
     live_data: dict[str, torch.Tensor],
     offline_data_dir: Path,
     report_extra: dict[str, Any],
 ) -> dict[str, Any]:
-    validate_bundle(bundle)
+    is_v3 = bundle.get("schema") == 3
+    if is_v3:
+        validate_v3_bundle(bundle)
+    else:
+        validate_bundle(bundle)
     out_dir.mkdir(parents=True, exist_ok=True)
-    model_path = out_dir / "pro_combat_v2.json"
+    model_path = out_dir / ("pro_combat_v3.json" if is_v3 else "pro_combat_v2.json")
     model_bytes = (
         json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8")
     model_path.write_bytes(model_bytes)
 
-    golden = attach_q_golden_vectors(
-        bundle,
-        net,
-        val_off,
-        live_data=live_data,
-        val_worker=offline_data_dir / "validation_worker.npz",
-    )
+    if is_v3:
+        golden = build_v3_golden_vectors(
+            bundle,
+            val_off,
+            val_worker=offline_data_dir / "validation_worker.npz",
+            val_worker_v2=offline_data_dir / "validation_worker_v2.npz",
+        )
+    else:
+        assert isinstance(net, ProCombatV2Net)
+        golden = attach_q_golden_vectors(
+            bundle,
+            net,
+            val_off,
+            live_data=live_data,
+            val_worker=offline_data_dir / "validation_worker.npz",
+        )
     (out_dir / "golden_vectors.json").write_text(
         json.dumps(golden, indent=2, allow_nan=False) + "\n"
     )
@@ -1769,7 +1913,7 @@ def _write_bundle_artifacts(
         "model_sha256": hashlib.sha256(model_bytes).hexdigest(),
         "unit_vocab_size": len(bundle["unit_ids"]),
         "golden_parity_max_abs_diff": golden["pytorch_numpy_max_abs_diff"],
-        "q_critic_golden_max_abs_diff": golden.get("q_critic_pytorch_numpy_max_abs_diff", 0.0),
+        "q_critic_golden_max_abs_diff": golden.get("q_critic_pytorch_numpy_max_abs_diff", golden["pytorch_numpy_max_abs_diff"]),
         **report_extra,
     }
     (out_dir / "evaluation.json").write_text(
@@ -1827,13 +1971,32 @@ def run_iql_pipeline(
         flush=True,
     )
 
-    # 2. Load & verify offline Stage-1 train + validation sets.
-    train_off, train_shas = load_combat_tensors(offline_data_dir / "train_combat.npz")
-    val_off, val_shas = load_combat_tensors(offline_data_dir / "validation_combat.npz")
+    # 2. Detect v2 vs v3 base bundle & load verified offline Stage-1 train + validation sets.
+    raw_init_header = json.loads(init_weights_path.read_bytes())
+    is_v3_init = raw_init_header.get("schema") == 3
+    init_sha256 = _sha256_file(init_weights_path)
+    if is_v3_init:
+        init_bundle = load_v3_bundle(init_weights_path)
+        tr_off_path = (
+            offline_data_dir / "train_combat_v3.npz"
+            if (offline_data_dir / "train_combat_v3.npz").is_file()
+            else offline_data_dir / "train_combat.npz"
+        )
+        va_off_path = (
+            offline_data_dir / "validation_combat_v3.npz"
+            if (offline_data_dir / "validation_combat_v3.npz").is_file()
+            else offline_data_dir / "validation_combat.npz"
+        )
+        train_off, train_shas = load_combat_v3_tensors(tr_off_path)
+        val_off, val_shas = load_combat_v3_tensors(va_off_path)
+    else:
+        init_bundle = load_bundle(init_weights_path)
+        train_off, train_shas = load_combat_tensors(offline_data_dir / "train_combat.npz")
+        val_off, val_shas = load_combat_tensors(offline_data_dir / "validation_combat.npz")
     offline_audit = verify_zero_leakage(
         set(train_shas), set(val_shas), splits_path, reserved_path
     )
-    if cfg.align_offline_static_defenses:
+    if cfg.align_offline_static_defenses and not is_v3_init:
         train_off, _ = align_offline_static_defense_features(train_off)
         val_off, _ = align_offline_static_defense_features(val_off)
 
@@ -1868,28 +2031,45 @@ def run_iql_pipeline(
             flush=True,
         )
 
-    # 4. Load base init bundle (v2.7c) and Stage-1 KL anchor (v2.1).
-    init_bundle = load_bundle(init_weights_path)
-    init_sha256 = _sha256_file(init_weights_path)
+    # 4. Load base init net (v2 or v3) and optional Stage-1 KL anchor (for v2 AWR).
     n_u = len(init_bundle["unit_ids"])
+    ae_cfg = init_bundle.get("adaptive_exit") or {}
+    v3_eps = float(ae_cfg.get("fixedpt_eps", DEFAULT_FIXEDPT_EPS))
+    v3_kl = float(ae_cfg.get("kl_thresh", DEFAULT_KL_THRESH))
+    v3_minl = int(ae_cfg.get("min_loops", DEFAULT_MIN_LOOPS))
 
-    anchor_bundle = load_bundle(kl_anchor_path)
-    anchor_sha256 = _sha256_file(kl_anchor_path)
-    anchor_net, _, base_cal = load_bundle_into_net(
-        anchor_bundle, dropout=0.0, target_unit_vocab_size=n_u
-    )
-    anchor_net = anchor_net.to(device).eval()
-    for p in anchor_net.parameters():
-        p.requires_grad_(False)
+    anchor_sha256 = init_sha256
+    anchor_net: ProCombatV2Net | None = None
+    base_cal: dict[str, dict[str, float]] = init_bundle.get("calibration", {})
+    if is_v3_init:
+        base_net: ProCombatV2Net | ProCombatV3Net = load_v3_net_from_bundle(
+            init_bundle, dropout=0.0
+        ).to(device).eval()
+    else:
+        anchor_bundle = load_bundle(kl_anchor_path)
+        anchor_sha256 = _sha256_file(kl_anchor_path)
+        anchor_net, _, base_cal = load_bundle_into_net(
+            anchor_bundle, dropout=0.0, target_unit_vocab_size=n_u
+        )
+        anchor_net = anchor_net.to(device).eval()
+        for p in anchor_net.parameters():
+            p.requires_grad_(False)
 
-    base_net, _worker_net, _init_cal = load_bundle_into_net(
-        init_bundle, dropout=0.0, target_unit_vocab_size=n_u
-    )
-    base_net = base_net.to(device).eval()
+        base_net, _worker_net, _init_cal = load_bundle_into_net(
+            init_bundle, dropout=0.0, target_unit_vocab_size=n_u
+        )
+        base_net = base_net.to(device).eval()
 
     # 5. Precompute frozen h2 (128d) embeddings on live transitions + sampled offline pro rows.
     live_h2, live_act_logits = extract_h2_backbone(
-        base_net, live_trans, device, return_action_logits=True
+        base_net,
+        live_trans,
+        device,
+        return_action_logits=True,
+        adaptive=True,
+        fixedpt_eps=v3_eps,
+        kl_thresh=v3_kl,
+        min_loops=v3_minl,
     )
     assert live_act_logits is not None
 
@@ -1899,14 +2079,26 @@ def run_iql_pipeline(
     off_act_sub: torch.Tensor | None = None
     off_ret_sub: torch.Tensor | None = None
     off_val_sub: torch.Tensor | None = None
-    if pro_ret_t is not None and pro_val_t is not None and bool((pro_val_t > 0.0).any().item()):
+    if (
+        pro_ret_t is not None
+        and pro_val_t is not None
+        and len(pro_ret_t) == len(train_off["action_label"])
+        and bool((pro_val_t > 0.0).any().item())
+    ):
         valid_off_idx = torch.nonzero(pro_val_t > 0.0, as_tuple=False).squeeze(-1)
         max_off_critic = min(len(valid_off_idx), max(len(live_h2), 650_000))
         gen = torch.Generator().manual_seed(cfg.seed)
         sel = valid_off_idx[torch.randperm(len(valid_off_idx), generator=gen)[:max_off_critic]]
         off_sub = {k: v[sel] for k, v in train_off.items() if isinstance(v, torch.Tensor) and len(v) == len(pro_ret_t)}
         off_h2_sub, off_logits_sub = extract_h2_backbone(
-            base_net, off_sub, device, return_action_logits=True
+            base_net,
+            off_sub,
+            device,
+            return_action_logits=True,
+            adaptive=True,
+            fixedpt_eps=v3_eps,
+            kl_thresh=v3_kl,
+            min_loops=v3_minl,
         )
         off_race_sub = off_sub["race_idx"]
         off_act_sub = off_sub["action_label"]
@@ -1942,7 +2134,16 @@ def run_iql_pipeline(
     if off_h2_sub is not None and off_race_sub is not None:
         distill_sources.append((off_h2_sub, off_race_sub, off_logits_sub))
     q_export, distill_metrics = distill_q_critic(q1, q2, v_net, distill_sources, cfg, device)
-    q_probes = probe_q_critic_behavior(base_net, q_export, live_trans, device)
+    q_probes = probe_q_critic_behavior(
+        base_net,
+        q_export,
+        live_trans,
+        device,
+        adaptive=True,
+        fixedpt_eps=v3_eps,
+        kl_thresh=v3_kl,
+        min_loops=v3_minl,
+    )
     print(
         f"Distilled q_critic: sup_q_rmse={distill_metrics['supported_q_rmse']:.5f} "
         f"sup_adv_rmse={distill_metrics['supported_adv_rmse']:.5f} "
@@ -2016,7 +2217,8 @@ def run_iql_pipeline(
     )
 
     awr_report: dict[str, Any] | None = None
-    if awr_out_dir is not None:
+    if awr_out_dir is not None and not is_v3_init:
+        assert anchor_net is not None
         awr_report = _train_iql_awr_actor(
             init_bundle=init_bundle,
             init_weights_path=init_weights_path,
@@ -2479,6 +2681,7 @@ def main() -> None:
     parser.add_argument("--hidden-dim", type=int, default=Q_CRITIC_HIDDEN_DIM)
     parser.add_argument("--loop-steps", type=int, default=1)
     parser.add_argument("--loop-mid-dim", type=int, default=0)
+    parser.add_argument("--use-step-emb", action="store_true")
     parser.add_argument("--teacher-hidden-dim", type=int, default=0)
     parser.add_argument("--teacher-loop-mid-dim", type=int, default=0)
     parser.add_argument("--critic-epochs", type=int, default=25)
@@ -2509,6 +2712,7 @@ def main() -> None:
         hidden_dim=args.hidden_dim,
         loop_steps=args.loop_steps,
         loop_mid_dim=args.loop_mid_dim,
+        use_step_emb=args.use_step_emb,
         teacher_hidden_dim=args.teacher_hidden_dim,
         teacher_loop_mid_dim=args.teacher_loop_mid_dim,
         critic_epochs=args.critic_epochs,

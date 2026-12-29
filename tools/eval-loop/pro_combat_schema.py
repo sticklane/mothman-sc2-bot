@@ -17,6 +17,8 @@ import numpy as np
 
 SCHEMA_VERSION = 2
 SCHEMA_NAME = "pro-combat-v2"
+SCHEMA_VERSION_V3 = 3
+SCHEMA_NAME_V3 = "pro-combat-v3"
 
 RACES = ("T", "P", "Z")
 MATCHUPS = ("TvT", "TvP", "TvZ", "PvT", "PvP", "PvZ", "ZvT", "ZvP", "ZvZ")
@@ -103,12 +105,16 @@ WORKER_V2_HIDDEN2_DIM = 64
 # min(count_of_same_unit_id_within_16t_including_self, 20) / 20.0.
 ACTOR_FEAT_DIM = 42
 ENEMY_FEAT_DIM = 16
+ENEMY_FEAT_DIM_V3 = 18
 ALLY_FEAT_DIM = 9
 
 # Live-only feature column indices zeroed during Stage-1 s2protocol pretraining
 # so populating real HP/shield/energy/cooldown/elevation in Rust causes zero OOD drift.
+# In schema v3, enemy cols 16 (planned_incoming_dmg_frac) and 17 (already_aoe_marked)
+# carry strictly causal Stage-1 coordination signals matched 1:1 by live Rust execution.
 ACTOR_LIVE_COLS = (37, 38, 39, 40, 41)
 ENEMY_LIVE_COLS = (13, 14, 15)
+ENEMY_COORD_COLS_V3 = (16, 17)
 ALLY_LIVE_COLS = (8,)
 
 # Network architecture dimensions.
@@ -237,14 +243,84 @@ _RAW_UNIT_SPECS: tuple[UnitSpec, ...] = (
     UnitSpec(1912, "OverseerSiegeMode", 0.0, 0.0, 0.0, 0.20, True, False, False, False),
     # v2.7 appended at index 86 (keeping 0..85 identical for backward compatibility).
     UnitSpec(130, "PlanetaryFortress", 6.0, 0.0, 0.0, 0.70, False, False, True, True),
+    # v3.0 full-SC2 tactical structure, summon, and cocoon coverage (indices 87..116).
+    UnitSpec(8, "BanelingCocoon", 0.0, 0.0, 3.50, 0.087, False, False, True, False),
+    UnitSpec(12, "Changeling", 0.0, 0.0, 3.15, 0.01, False, False, False, False),
+    UnitSpec(13, "ChangelingZealot", 0.1, 0.0, 3.15, 0.01, False, False, False, False),
+    UnitSpec(15, "ChangelingMarine", 5.0, 5.0, 3.15, 0.01, False, False, False, False),
+    UnitSpec(17, "ChangelingZergling", 0.1, 0.0, 4.13, 0.01, False, False, False, False),
+    UnitSpec(18, "CommandCenter", 0.0, 0.0, 0.0, 0.40, False, False, False, True),
+    UnitSpec(19, "SupplyDepot", 0.0, 0.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(25, "SensorTower", 0.0, 0.0, 0.0, 0.175, False, False, True, True),
+    UnitSpec(47, "SupplyDepotLowered", 0.0, 0.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(58, "Nuke", 0.0, 0.0, 0.0, 0.25, False, False, True, False),
+    UnitSpec(59, "Nexus", 0.0, 0.0, 0.0, 0.40, False, False, True, True),
+    UnitSpec(60, "Pylon", 0.0, 0.0, 0.0, 0.10, False, False, False, True),
+    UnitSpec(86, "Hatchery", 0.0, 0.0, 0.0, 0.325, False, False, False, True),
+    UnitSpec(87, "CreepTumor", 0.0, 0.0, 0.0, 0.01, False, False, False, True),
+    UnitSpec(95, "NydusNetwork", 0.0, 0.0, 0.0, 0.425, False, False, True, True),
+    UnitSpec(100, "Lair", 0.0, 0.0, 0.0, 0.625, False, False, False, True),
+    UnitSpec(101, "Hive", 0.0, 0.0, 0.0, 1.05, False, False, False, True),
+    UnitSpec(113, "BroodLordCocoon", 0.0, 0.0, 1.97, 0.675, True, False, True, False),
+    UnitSpec(132, "OrbitalCommand", 0.0, 0.0, 0.0, 0.55, False, False, True, True),
+    UnitSpec(137, "CreepTumorBurrowed", 0.0, 0.0, 0.0, 0.01, False, False, False, True),
+    UnitSpec(138, "CreepTumorQueen", 0.0, 0.0, 0.0, 0.01, False, False, False, True),
+    UnitSpec(139, "SpineCrawlerUprooted", 0.0, 0.0, 1.40, 0.15, False, False, False, True),
+    UnitSpec(140, "SporeCrawlerUprooted", 0.0, 0.0, 1.40, 0.125, False, False, False, True),
+    UnitSpec(142, "NydusCanal", 0.0, 0.0, 0.0, 0.188, False, False, True, True),
+    UnitSpec(268, "MULE", 0.0, 0.0, 3.94, 0.05, False, True, False, False),
+    UnitSpec(493, "SwarmHostBurrowedMP", 0.0, 0.0, 0.0, 0.212, False, False, True, False),
+    UnitSpec(501, "LurkerMPEgg", 0.0, 0.0, 0.0, 0.30, False, False, True, False),
+    UnitSpec(687, "RavagerCocoon", 0.0, 0.0, 0.0, 0.20, False, False, True, False),
+    UnitSpec(732, "OracleStasisTrap", 0.0, 0.0, 0.0, 0.05, False, False, True, True),
+    UnitSpec(830, "KD8Charge", 0.0, 0.0, 0.0, 0.01, False, False, True, True),
 )
 
 UNIT_SPECS: tuple[UnitSpec, ...] = _RAW_UNIT_SPECS
 UNIT_IDS: tuple[int, ...] = tuple(u.unit_id for u in UNIT_SPECS)
 LEGACY_UNIT_VOCAB_SIZE = 86
+V2_UNIT_VOCAB_SIZE = 87
 UNIT_VOCAB_SIZE = len(UNIT_IDS)
+assert UNIT_VOCAB_SIZE == 117
 UNIT_ID_TO_IDX: dict[int, int] = {uid: i for i, uid in enumerate(UNIT_IDS)}
 UNIT_SPEC_BY_ID: dict[int, UnitSpec] = {u.unit_id: u for u in UNIT_SPECS}
+V2_UNIT_ID_SET: frozenset[int] = frozenset(UNIT_IDS[:V2_UNIT_VOCAB_SIZE])
+
+# Rare / high-leverage tactical units & buildings boosted during v3 Stage-1 training.
+RARE_TACTICAL_UNIT_IDS: frozenset[int] = frozenset({
+    24,    # Bunker
+    25,    # SensorTower
+    50,    # Ghost
+    52,    # Thor
+    55,    # Banshee
+    56,    # Raven
+    57,    # Battlecruiser
+    58,    # Nuke
+    76,    # DarkTemplar
+    79,    # Carrier
+    95,    # NydusNetwork
+    108,   # Mutalisk
+    111,   # Infestor
+    114,   # BroodLord
+    119,   # ZerglingBurrowed
+    130,   # PlanetaryFortress
+    136,   # WarpPrismPhasing
+    142,   # NydusCanal
+    496,   # Tempest
+    499,   # Viper
+    500,   # WidowMineBurrowed
+    503,   # LurkerMPBurrowed
+    691,   # ThorAP
+    732,   # OracleStasisTrap
+    734,   # LiberatorAG
+    893,   # OverlordTransport
+    1910,  # ShieldBattery
+})
+
+# Tactical structures & transports permitted as active actors in v3 ability/target extraction.
+V3_ABILITY_ACTOR_EXTRA_IDS: frozenset[int] = frozenset({
+    23, 24, 59, 66, 86, 95, 98, 99, 100, 101, 130, 132, 139, 140, 142, 893, 1910,
+})
 
 
 def is_armed_static_defense_spec(spec: UnitSpec) -> bool:
@@ -268,6 +344,8 @@ NAME_TO_UNIT_ID.update(
         "lurker": 502,
         "lurkerburrowed": 503,
         "ghostalternate": 50,
+        "stasisward": 732,
+        "stasistrap": 732,
     }
 )
 
@@ -322,7 +400,7 @@ ABILITIES: tuple[AbilitySpec, ...] = (
         "BurrowDown",
         "self",
         3661,
-        (498, 502, 110, 9, 111, 105, 107, 688),
+        (498, 502, 110, 9, 111, 105, 107, 688, 494, 126, 109),
         0.0,
         0,
         0,
@@ -333,7 +411,7 @@ ABILITIES: tuple[AbilitySpec, ...] = (
         "BurrowUp",
         "self",
         3662,
-        (500, 503, 118, 115, 127, 119, 117, 690),
+        (500, 503, 118, 115, 127, 119, 117, 690, 493, 125, 131),
         0.0,
         0,
         0,
@@ -412,13 +490,241 @@ ABILITIES: tuple[AbilitySpec, ...] = (
     AbilitySpec(
         30, "Repair", "unit_ally", 316, (45,), 1.0, 0, 0, ("Repair",)
     ),
+    # v3.0 full-SC2 transport, caster, morph, and tactical-structure abilities (indices 31..55).
+    AbilitySpec(
+        31,
+        "TransportLoad",
+        "unit_ally",
+        3668,
+        (54, 81, 893, 24, 95, 142),
+        6.0,
+        0,
+        0,
+        ("Load",),
+    ),
+    AbilitySpec(
+        32,
+        "TransportUnloadAllAt",
+        "point",
+        3669,
+        (54, 81, 893, 24, 95, 142),
+        6.0,
+        0,
+        0,
+        ("Unload All", "Unload"),
+    ),
+    AbilitySpec(
+        33,
+        "TransportUnloadSelf",
+        "self",
+        3664,
+        (54, 81, 893, 24, 95, 142),
+        0.0,
+        0,
+        0,
+        (),
+    ),
+    AbilitySpec(
+        34, "WarpPrismPhasing", "self", 1528, (81,), 0.0, 0, 0, ("Phasing Mode",)
+    ),
+    AbilitySpec(
+        35, "WarpPrismTransport", "self", 1530, (136,), 0.0, 0, 0, ("Transport Mode",)
+    ),
+    AbilitySpec(
+        36, "BunkerSalvage", "self", 32, (24,), 0.0, 0, 0, ("Salvage",)
+    ),
+    AbilitySpec(
+        37,
+        "InterferenceMatrix",
+        "unit_enemy",
+        3747,
+        (56,),
+        9.0,
+        75,
+        0,
+        ("Interference Matrix",),
+        "Base75689 drift",
+    ),
+    AbilitySpec(
+        38,
+        "AntiArmorMissile",
+        "unit_enemy",
+        3753,
+        (56,),
+        10.0,
+        75,
+        0,
+        ("Anti-Armor Missile",),
+        "Base75689 drift",
+    ),
+    AbilitySpec(
+        39, "AutoTurret", "point", 1764, (56,), 2.0, 50, 0, ("Auto-Turret",)
+    ),
+    AbilitySpec(
+        40, "TacNukeStrike", "point", 1622, (50,), 12.0, 0, 0, ("Nuclear Strike",)
+    ),
+    AbilitySpec(
+        41,
+        "HallucinateScout",
+        "self",
+        154,
+        (77,),
+        0.0,
+        75,
+        0,
+        (
+            "Hallucinate Phoenix",
+            "Hallucinate Oracle",
+            "Hallucinate Warp Prism",
+            "Hallucinate Probe",
+        ),
+    ),
+    AbilitySpec(
+        42,
+        "HallucinateCombat",
+        "self",
+        146,
+        (77,),
+        0.0,
+        75,
+        0,
+        (
+            "Hallucinate Archon",
+            "Hallucinate Colossus",
+            "Hallucinate Immortal",
+            "Hallucinate Stalker",
+            "Hallucinate Zealot",
+            "Hallucinate Void Ray",
+            "Hallucinate High Templar",
+            "Hallucinate Disruptor",
+            "Hallucinate Adept",
+        ),
+    ),
+    AbilitySpec(
+        43, "StasisWard", "point", 2503, (495,), 4.0, 50, 0, ("Stasis Ward",)
+    ),
+    AbilitySpec(
+        44,
+        "NexusRecall",
+        "point",
+        3757,
+        (59, 10),
+        500.0,
+        50,
+        0,
+        ("Strategic Recall", "Mass Recall"),
+    ),
+    AbilitySpec(
+        45,
+        "BatteryOvercharge",
+        "unit_ally",
+        4107,
+        (59,),
+        500.0,
+        50,
+        0,
+        ("Battery Overcharge",),
+        "Post-4.10 patch",
+    ),
+    AbilitySpec(
+        46, "ViperConsume", "unit_ally", 2073, (499,), 7.0, 0, 0, ("Consume",)
+    ),
+    AbilitySpec(
+        47, "VikingAssault", "self", 403, (35,), 0.0, 0, 0, ("Assault Mode",)
+    ),
+    AbilitySpec(
+        48, "VikingFighter", "self", 405, (34,), 0.0, 0, 0, ("Fighter Mode",)
+    ),
+    AbilitySpec(
+        49, "YamatoCannon", "unit_enemy", 401, (57,), 10.0, 0, 0, ("Yamato Cannon",)
+    ),
+    AbilitySpec(
+        50, "TacticalJump", "point", 2358, (57,), 500.0, 0, 0, ("Tactical Jump",)
+    ),
+    AbilitySpec(
+        51,
+        "PrismaticAlignment",
+        "self",
+        2393,
+        (80,),
+        0.0,
+        0,
+        0,
+        ("Prismatic Alignment",),
+    ),
+    AbilitySpec(
+        52, "CausticSpray", "unit_enemy", 2324, (112,), 6.0, 0, 0, ("Caustic Spray",)
+    ),
+    AbilitySpec(
+        53, "MergeArchon", "self", 1766, (75, 76), 0.0, 0, 0, ("Merge Archon",)
+    ),
+    AbilitySpec(
+        54,
+        "ThorModeToggle",
+        "self",
+        2362,
+        (52, 691),
+        0.0,
+        0,
+        0,
+        ("High Impact Payload", "Explosive Payload"),
+    ),
+    AbilitySpec(
+        55,
+        "SpawnLocusts",
+        "point",
+        2704,
+        (494, 493),
+        13.0,
+        0,
+        0,
+        ("Spawn Locusts",),
+    ),
 )
 LEGACY_NUM_ABILITIES = 28
+V2_NUM_ABILITIES = 31
 NUM_ABILITIES = len(ABILITIES)
+assert NUM_ABILITIES == 56
 ABILITY_BY_NAME: dict[str, AbilitySpec] = {a.name: a for a in ABILITIES}
 TIMELINE_TO_ABILITY: dict[str, AbilitySpec] = {
     tname: a for a in ABILITIES for tname in a.timeline_names
 }
+AOE_ABILITY_INDICES: frozenset[int] = frozenset({8, 11, 17, 19, 22, 24, 26, 38, 40, 43})
+
+# Approximate single-shot damage and max EHP (HP+shield) for causal v3 overkill slot 16.
+APPROX_SHOT_DAMAGE: dict[int, float] = {
+    4: 20.0, 9: 20.0, 23: 20.0, 24: 24.0, 31: 18.0, 32: 40.0, 33: 15.0,
+    34: 12.0, 35: 20.0, 45: 5.0, 48: 6.0, 49: 8.0, 50: 10.0, 51: 10.0,
+    52: 30.0, 53: 8.0, 55: 24.0, 57: 8.0, 66: 20.0, 73: 16.0, 74: 13.0,
+    75: 4.0, 76: 45.0, 77: 6.0, 78: 10.0, 79: 40.0, 80: 12.0, 83: 20.0,
+    84: 5.0, 98: 25.0, 99: 15.0, 104: 5.0, 105: 5.0, 107: 12.0, 108: 9.0,
+    109: 35.0, 110: 16.0, 112: 14.0, 114: 20.0, 126: 8.0, 130: 40.0,
+    141: 25.0, 311: 10.0, 484: 18.0, 495: 15.0, 496: 40.0, 500: 125.0,
+    503: 20.0, 688: 16.0, 689: 10.0, 691: 40.0, 692: 18.0, 734: 75.0,
+}
+APPROX_MAX_EHP: dict[int, float] = {
+    4: 350.0, 9: 30.0, 10: 700.0, 18: 1500.0, 19: 400.0, 23: 250.0, 24: 400.0,
+    25: 200.0, 31: 150.0, 32: 175.0, 33: 175.0, 34: 135.0, 35: 135.0, 45: 45.0,
+    47: 400.0, 48: 55.0, 49: 60.0, 50: 100.0, 51: 125.0, 52: 400.0, 53: 90.0,
+    54: 150.0, 55: 140.0, 56: 140.0, 57: 550.0, 59: 2000.0, 60: 400.0, 66: 300.0,
+    73: 150.0, 74: 160.0, 75: 80.0, 76: 120.0, 77: 80.0, 78: 180.0, 79: 450.0,
+    80: 250.0, 81: 180.0, 82: 60.0, 83: 300.0, 84: 40.0, 85: 80.0, 86: 1500.0,
+    95: 850.0, 98: 300.0, 99: 400.0, 100: 2000.0, 101: 2500.0, 104: 40.0,
+    105: 35.0, 106: 200.0, 107: 90.0, 108: 120.0, 109: 500.0, 110: 145.0,
+    111: 90.0, 112: 200.0, 114: 225.0, 126: 175.0, 129: 200.0, 130: 1500.0,
+    132: 1500.0, 136: 180.0, 141: 360.0, 142: 300.0, 311: 140.0, 484: 135.0,
+    489: 50.0, 494: 160.0, 495: 160.0, 496: 300.0, 498: 90.0, 499: 150.0,
+    500: 90.0, 502: 200.0, 503: 200.0, 688: 120.0, 689: 180.0, 691: 400.0,
+    692: 130.0, 694: 200.0, 732: 30.0, 734: 180.0, 893: 200.0, 1910: 300.0,
+}
+
+
+def approx_shot_damage(unit_id: int) -> float:
+    return APPROX_SHOT_DAMAGE.get(unit_id, 12.0)
+
+
+def approx_max_ehp(unit_id: int) -> float:
+    return APPROX_MAX_EHP.get(unit_id, 120.0)
 
 # Calibrated P(Cast | Act-13) thresholds keyed by canonical Base75689 API ability ID string.
 # Grounded in validation_combat.npz NoPrevCast quantiles and live .pb frame calibration so
@@ -455,6 +761,32 @@ DEFAULT_SPELL_THRESHOLDS: dict[str, float] = {
     "2146": 0.04,  # Revelation
     "249": 0.10,  # NeuralParasite
     "316": 0.05,  # Repair
+    # v3.0 extended spell/transport/morph thresholds
+    "3668": 0.12,  # TransportLoad
+    "3669": 0.12,  # TransportUnloadAllAt
+    "3664": 0.12,  # TransportUnloadSelf
+    "1528": 0.14,  # WarpPrismPhasing
+    "1530": 0.25,  # WarpPrismTransport
+    "32": 0.30,  # BunkerSalvage
+    "3747": 0.14,  # InterferenceMatrix
+    "3753": 0.14,  # AntiArmorMissile
+    "1764": 0.14,  # AutoTurret
+    "1622": 0.20,  # TacNukeStrike
+    "154": 0.10,  # HallucinateScout
+    "146": 0.12,  # HallucinateCombat
+    "2503": 0.12,  # StasisWard
+    "3757": 0.25,  # NexusRecall
+    "4107": 0.15,  # BatteryOvercharge
+    "2073": 0.15,  # ViperConsume
+    "403": 0.22,  # VikingAssault
+    "405": 0.22,  # VikingFighter
+    "401": 0.15,  # YamatoCannon
+    "2358": 0.25,  # TacticalJump
+    "2393": 0.10,  # PrismaticAlignment
+    "2324": 0.15,  # CausticSpray
+    "1766": 0.25,  # MergeArchon
+    "2362": 0.25,  # ThorModeToggle
+    "2704": 0.10,  # SpawnLocusts
 }
 
 
