@@ -29,4 +29,5 @@ steps:
         gcloud run services update mothman-film --region=us-central1 \
           --image="${_IMAGE}:$COMMIT_SHA" --min-instances=0 --max-instances=2 \
           --max=2 --cpu=1 --memory=512Mi --concurrency=12 --timeout=60 \
+          --iap --invoker-iam-check \
           --service-account=mothman-film@fooszone.iam.gserviceaccount.com --quiet

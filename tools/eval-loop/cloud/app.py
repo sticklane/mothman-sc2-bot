@@ -20,6 +20,16 @@ from objects import MEDIA, NOTES, Conflict, get, put, read
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32768
 ORIGIN = "https://mothman-film-329000244472.us-central1.run.app"
+ORIGINS = frozenset(
+    {
+        ORIGIN,
+        "https://mothman-film-uc2et4bdta-uc.a.run.app",
+    }
+)
+IAP_HEADER = "X-Goog-IAP-JWT-Assertion"
+IAP_ISSUER = "https://cloud.google.com/iap"
+IAP_AUDIENCE = "/projects/329000244472/locations/us-central1/services/mothman-film"
+IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 SITE = "https://run.googleapis.com/v2/projects/fooszone/locations/us-central1/services/site"
 COOKIE = "__Host-film"
 NONCE = "__Host-challenge"
@@ -127,6 +137,29 @@ def identity(token, challenge=None):
     return claims
 
 
+def iap_identity(assertion):
+    if not assertion or not isinstance(assertion, str) or len(assertion) > 8192:
+        return None
+    _, allowed = policy()
+    try:
+        claims = id_token.verify_token(
+            assertion,
+            certs,
+            audience=IAP_AUDIENCE,
+            certs_url=IAP_CERTS_URL,
+        )
+    except (ValueError, GoogleAuthError):
+        return None
+    if claims.get("iss") != IAP_ISSUER:
+        return None
+    email = claims.get("email", "").lower()
+    if email not in allowed:
+        return None
+    if not claims.get("sub") or claims.get("exp", 0) <= time.time():
+        return None
+    return claims
+
+
 @app.after_request
 def secure(r):
     r.headers["Cache-Control"] = "private, no-store"
@@ -149,12 +182,14 @@ def secure(r):
 def access():
     g.nonce = secrets.token_urlsafe(24)
     if request.method == "POST" and (
-        request.headers.get("Origin") != ORIGIN or not request.is_json
+        request.headers.get("Origin") not in ORIGINS or not request.is_json
     ):
         abort(403)
     if request.path in ("/health", "/login", "/logout"):
         return None
-    g.user = identity(request.cookies.get(COOKIE))
+    g.user = iap_identity(request.headers.get(IAP_HEADER)) or identity(
+        request.cookies.get(COOKIE)
+    )
     if not g.user:
         if request.path != "/":
             abort(401)

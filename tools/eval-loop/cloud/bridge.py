@@ -26,6 +26,13 @@ def merge(db, notes):
             "SELECT * FROM cloud_notes WHERE remote=?", (item["id"],)
         ).fetchone()
         if not link:
+            sec = film_feedback.screen_untrusted_text(item.get("body", ""))
+            if sec["flagged"]:
+                print(
+                    f"Quarantined flagged cloud feedback remote_id={item['id']} "
+                    f"reasons={','.join(sec['reasons'])}",
+                    flush=True,
+                )
             i = db.execute(
                 "INSERT INTO notes(clip,name,loop,body,created) VALUES(?,?,?,?,?)",
                 tuple(item[k] for k in ("clip", "name", "loop", "body", "created")),

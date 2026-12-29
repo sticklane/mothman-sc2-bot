@@ -65,7 +65,13 @@ class AccessTests(unittest.TestCase):
                     "put": self.save,
                 },
             ),
-            (app.id_token, {"verify_oauth2_token": self.verify}),
+            (
+                app.id_token,
+                {
+                    "verify_oauth2_token": self.verify,
+                    "verify_token": self.verify_iap,
+                },
+            ),
         ]:
             scope = patch.multiple(target, **kw)
             scope.start()
@@ -76,6 +82,13 @@ class AccessTests(unittest.TestCase):
             "text": "Move to the mineral line",
             "request_id": "a" * 36,
         }
+        self.iap_claims = {
+            "iss": app.IAP_ISSUER,
+            "aud": app.IAP_AUDIENCE,
+            "sub": "accounts.google.com:iap-one",
+            "exp": time.time() + 300,
+            "email": "a@example.com",
+        }
         self.headers = {"Origin": app.ORIGIN}
 
     def verify(self, token, request, audience):
@@ -83,6 +96,13 @@ class AccessTests(unittest.TestCase):
         if token != "good":
             raise ValueError
         return self.claims
+
+    def verify_iap(self, token, request, audience=None, certs_url=None):
+        self.assertEqual(audience, app.IAP_AUDIENCE)
+        self.assertEqual(certs_url, app.IAP_CERTS_URL)
+        if token != "good-iap":
+            raise ValueError
+        return self.iap_claims
 
     def save(self, session, bucket, name, gen, data):
         self.assertEqual(gen, "2")
@@ -170,6 +190,36 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.client.get("/atlas").status_code, 401)
             self.assertEqual(self.client.get("/elo.json").status_code, 401)
             self.assertEqual(self.client.get("/state.json").status_code, 401)
+
+    def test_iap_jwt_auth_and_both_cloud_run_origins(self):
+        iap_headers = {app.IAP_HEADER: "good-iap"}
+        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 200)
+        self.assertEqual(self.client.get("/elo.json", headers=iap_headers).status_code, 200)
+        self.assertEqual(self.client.get("/state.json", headers=iap_headers).status_code, 200)
+        home = self.client.get("/", headers=iap_headers)
+        self.assertEqual(home.status_code, 200)
+        self.assertIn(b"Save for review", home.data)
+        self.assertEqual(
+            self.client.get("/atlas", headers={app.IAP_HEADER: "bad-iap"}).status_code,
+            401,
+        )
+        alt_origin = "https://mothman-film-uc2et4bdta-uc.a.run.app"
+        res = self.client.post(
+            "/comment",
+            headers=iap_headers | {"Origin": alt_origin},
+            json=self.note,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json), 1)
+        self.assertTrue(res.json[0]["mine"])
+        self.iap_claims["email"] = "outsider@example.com"
+        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
+        self.iap_claims["email"] = "a@example.com"
+        self.iap_claims["iss"] = "https://evil.example"
+        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
+        self.iap_claims["iss"] = app.IAP_ISSUER
+        self.iap_claims["exp"] = time.time() - 5
+        self.assertEqual(self.client.get("/atlas", headers=iap_headers).status_code, 401)
 
     def test_revocation_and_expiration_apply_to_every_request(self):
         self.sign()
