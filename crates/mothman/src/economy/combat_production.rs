@@ -21,6 +21,7 @@ const FACTORY_TECH_LAB: u32 = 39;
 const MARAUDER: u32 = 51;
 const MEDIVAC: u32 = 54;
 const ROBOTICS_FACILITY: u32 = 71;
+pub const COLOSSUS: u32 = 4;
 const IMMORTAL: u32 = 83;
 pub const OBSERVER: u32 = 82;
 const OVERLORD: u32 = 106;
@@ -30,6 +31,10 @@ const HYDRALISK: u32 = 107;
 const ROACH: u32 = 110;
 const RAVAGER: u32 = 688;
 const RAVAGER_COCOON: u32 = 687;
+const LURKER_EGG: u32 = 501;
+pub const LURKER: u32 = 502;
+pub const LURKER_BURROWED: u32 = 503;
+const LURKER_DEN: u32 = 504;
 
 fn addon_parent(kind: u32) -> Option<u32> {
     match kind {
@@ -107,6 +112,92 @@ impl CombatProduction {
             ROBOTICS_FACILITY,
             WorkerRace::Protoss,
         )
+    }
+
+    pub fn observe_colossus(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(
+            world,
+            data,
+            COLOSSUS,
+            ROBOTICS_FACILITY,
+            WorkerRace::Protoss,
+        )
+    }
+
+    /// Morph a safe, completed Hydralisk (107) into a Lurker (502) once Lurker Den (504) is
+    /// complete, using the exact morph delta cost (`Lurker - Hydralisk = 50m / 100g / 1.0 supply`).
+    pub fn observe_lurker_morph(world: &World, data: &UnitData) -> Option<Self> {
+        let lurker = data.units.get(&LURKER)?;
+        let hydra = data.units.get(&HYDRALISK)?;
+        if lurker.ability == 0 || lurker.ability > i32::MAX as u32 {
+            return None;
+        }
+        let supply_delta = (lurker.food_required - hydra.food_required).max(0.0);
+        let price = Resources {
+            minerals: lurker.mineral_cost.saturating_sub(hydra.mineral_cost),
+            gas: lurker.vespene_cost.saturating_sub(hydra.vespene_cost),
+            supply_halves: (supply_delta * 2.0).round() as u32,
+        };
+        let mut prerequisites_ready = false;
+        let mut observed_pending = false;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        let mut enemies: Vec<(f32, f32)> = Vec::new();
+        for e in world.enemies.values() {
+            if e.health > 0.0 && !e.hallucination && !world.dead_units.contains(&e.tag) {
+                enemies.push((e.x, e.y));
+            }
+        }
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if unit.kind == LURKER_DEN && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if matches!(unit.kind, LURKER | LURKER_BURROWED) {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    observed_pending = true;
+                }
+            } else if unit.kind == LURKER_EGG {
+                observed_pending = true;
+            } else if unit.kind == HYDRALISK && complete(unit) {
+                if unit.orders.iter().any(|o| o.ability == lurker.ability) {
+                    observed_pending = true;
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.75
+                    && !enemies
+                        .iter()
+                        .any(|&(ex, ey)| (ex - unit.x).hypot(ey - unit.y) <= 10.0)
+                {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|slot| slot.producer.0);
+        occupied.sort_unstable_by_key(|tag| tag.0);
+        Some(Self {
+            kind: LURKER,
+            ability: lurker.ability,
+            price,
+            prerequisites_ready,
+            observed_pending,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     /// Morph a safe, completed Overlord (106) into a mobile detector Overseer (129) once Lair or
@@ -325,6 +416,7 @@ impl CombatProduction {
         }
         let price = command_price(kind, target)?;
         let tech_kind = match kind {
+            4 => 70,   // Robotics Bay (Colossus)
             74 => 72,  // Cybernetics Core
             110 => 97, // Roach Warren
             107 => 91, // Hydralisk Den
@@ -1275,6 +1367,69 @@ mod tests {
         assert_eq!(ovs.price().supply_halves, 0);
         assert_eq!(
             ovs.open_slots().map(|s| s.producer.0).collect::<Vec<_>>(),
+            vec![11]
+        );
+    }
+
+    #[test]
+    fn v28b_colossus_and_lurker_morph_production() {
+        let mut data = UnitData::default();
+        for &(id, ab, m, g, food, structure) in &[
+            (70u32, 892u32, 150u32, 150u32, 0.0f32, true),
+            (71, 885, 150, 100, 0.0, true),
+            (4, 978, 300, 200, 6.0, false),
+            (107, 1345, 100, 50, 2.0, false),
+            (504, 1163, 100, 150, 0.0, true),
+            (502, 2332, 150, 150, 3.0, false),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut wp = World::default();
+        let mut robo = unit(1, 71);
+        robo.powered = true;
+        let mut bay = unit(2, 70);
+        bay.powered = true;
+        wp.allies.insert(1, robo);
+        wp.allies.insert(2, bay);
+        let col = CombatProduction::observe_colossus(&wp, &data).unwrap();
+        assert!(col.prerequisites_ready());
+        assert_eq!(col.price().minerals, 300);
+        assert_eq!(col.price().gas, 200);
+        assert_eq!(col.price().supply_halves, 12);
+        assert_eq!(col.open_slots().count(), 1);
+
+        let mut wz = World::default();
+        wz.allies.insert(10, unit(10, 504)); // Lurker Den
+        let mut safe_hydra = unit(11, 107);
+        safe_hydra.x = 5.0;
+        safe_hydra.health = 90.0;
+        safe_hydra.health_max = 90.0;
+        let mut danger_hydra = unit(12, 107);
+        danger_hydra.x = 25.0;
+        danger_hydra.health = 90.0;
+        danger_hydra.health_max = 90.0;
+        let mut enemy = unit(99, 51);
+        enemy.x = 28.0;
+        wz.allies.insert(11, safe_hydra);
+        wz.allies.insert(12, danger_hydra);
+        wz.enemies.insert(99, enemy);
+        let lurk = CombatProduction::observe_lurker_morph(&wz, &data).unwrap();
+        assert!(lurk.prerequisites_ready());
+        assert_eq!(lurk.price().minerals, 50);
+        assert_eq!(lurk.price().gas, 100);
+        assert_eq!(lurk.price().supply_halves, 2);
+        assert_eq!(
+            lurk.open_slots().map(|s| s.producer.0).collect::<Vec<_>>(),
             vec![11]
         );
     }

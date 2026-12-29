@@ -132,18 +132,37 @@ class TestProCombatIQL(unittest.TestCase):
             }
             h2, _ = extract_h2_backbone(b_net, single, torch.device("cpu"), batch_size=1)
 
-            for n_bins in (1, 51):
-                torch.manual_seed(11 + n_bins)
-                q_net = ExportQCriticNet(hidden_dim=64, n_bins=n_bins, v_min=-1.0, v_max=1.0).eval()
+            for n_bins, h_dim, l_steps, l_mid in (
+                (1, 64, 1, 0),
+                (51, 64, 1, 0),
+                (1, 48, 3, 24),
+                (51, 48, 3, 24),
+            ):
+                torch.manual_seed(11 + n_bins + l_steps)
+                q_net = ExportQCriticNet(
+                    hidden_dim=h_dim,
+                    n_bins=n_bins,
+                    v_min=-1.0,
+                    v_max=1.0,
+                    loop_steps=l_steps,
+                    loop_mid_dim=l_mid,
+                ).eval()
                 bundle = copy.deepcopy(base)
                 bundle["q_critic"] = q_net.export_dict()
                 bundle["q_rerank"] = {
-                    "beta": 0.5,
+                    "beta": 3.0,
+                    "beta_by_race": [3.0, 3.0, 5.0],
                     "min_pro_prob": 0.03,
                     "q_clip": 1.0,
                     "active_only": True,
                 }
                 validate_bundle(bundle)
+                if l_mid > 0:
+                    self.assertEqual(bundle["q_critic"]["loop_steps"], l_steps)
+                    self.assertEqual(bundle["q_critic"]["loop_mid_dim"], l_mid)
+                    self.assertIn("loop_ln", bundle["q_critic"]["heads"][0])
+                else:
+                    self.assertNotIn("loop_ln", bundle["q_critic"]["heads"][0])
 
                 reloaded_q = load_q_critic_into_net(bundle).eval()
                 with torch.no_grad():
@@ -155,6 +174,15 @@ class TestProCombatIQL(unittest.TestCase):
                 self.assertEqual(len(q_ref), NUM_ACTIONS)
                 self.assertLess(float(np.max(np.abs(np.asarray(q_ref) - q_pt[0].numpy()))), 1e-5)
                 self.assertLess(abs(float(v_ref) - float(v_pt[0].item())), 1e-5)
+
+            # Partial looped head (missing loop_fc2) must be rejected
+            bad_loop = copy.deepcopy(base)
+            bad_loop["q_critic"] = ExportQCriticNet(
+                hidden_dim=48, n_bins=1, loop_steps=3, loop_mid_dim=24
+            ).export_dict()
+            del bad_loop["q_critic"]["heads"][0]["loop_fc2"]
+            with self.assertRaises(ValueError):
+                validate_bundle(bad_loop)
 
             # Optional per-race beta_by_race ([T, P, Z]) validation
             good_bbr = copy.deepcopy(base)

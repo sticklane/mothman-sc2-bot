@@ -519,19 +519,24 @@ class MemTests(unittest.TestCase):
     def test_live_repo_backfill_invariants(self):
         ok, errs, summary = mem.validate_repo(REPO_ROOT)
         self.assertTrue(ok, errs)
-        self.assertEqual(summary["live_wave"], "W07-v2.7c")
-        self.assertEqual(summary["active_wave"], "W08A-v2.8a")
+        self.assertTrue(summary["live_wave"])
         self.assertEqual(summary["sealed_budgets"]["hsc28_virgin_2026"]["initial"], 124)
-        self.assertEqual(summary["sealed_budgets"]["hsc28_virgin_2026"]["spent"], 115)
-        self.assertEqual(summary["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 9)
+        self.assertGreaterEqual(summary["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 0)
+        self.assertLessEqual(summary["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 9)
 
-        # Verify historical bitemporal projection at 2026-12-28T18:00:00Z
+        # Verify historical bitemporal projections remain stable across future waves
         decisions, waves, _ = mem.load_all_records(REPO_ROOT)
-        hist_state = mem.project_state(
+        hist_v24 = mem.project_state(
             decisions, waves, as_of=mem.parse_ts("2026-12-28T18:00:00Z")
         )
-        self.assertEqual(hist_state["live_production"]["wave_id"], "W04-v2.4")
-        self.assertEqual(hist_state["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 15)
+        self.assertEqual(hist_v24["live_production"]["wave_id"], "W04-v2.4")
+        self.assertEqual(hist_v24["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 15)
+
+        hist_v27c = mem.project_state(
+            decisions, waves, as_of=mem.parse_ts("2026-12-29T06:00:00Z")
+        )
+        self.assertEqual(hist_v27c["live_production"]["wave_id"], "W07-v2.7c")
+        self.assertEqual(hist_v27c["sealed_budgets"]["hsc28_virgin_2026"]["remaining"], 9)
 
 
 if __name__ == "__main__":

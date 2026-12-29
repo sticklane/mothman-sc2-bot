@@ -137,6 +137,61 @@ class TestProMacroExtract(unittest.TestCase):
         self.assertEqual(s1, s2)
         self.assertEqual(PME._aiarena_split_id("AnyBot", True), 1)
 
+    def test_tristate_natural_scouting_signal(self) -> None:
+        nat_col = PME.MACRO_FEATURE_NAMES.index("seen_nat_by_3m_flag")
+
+        # Case 1: 1-base opponent, scout arrives at enemy natural zone (25t from opp main) at tick 3800 (> 2:45).
+        units_1base = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 2, 0, None, "CommandCenter", 150.0, 150.0, []),
+            (10, 1, 0, None, "Probe", 32.0, 30.0, []),
+        ]
+        # Probe stays at home until tick 3800, then visits (130, 130) (~28.3t from enemy main <= 34.0)
+        X1, _, _, _, _, _ = PME._extract_perspective_rows(
+            units=units_1base,
+            pos_ticks_by_tag={10: [0, 3800]},
+            pos_xy_by_tag={10: [(32.0, 30.0), (130.0, 130.0)]},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="PvT",
+            outcome=1.0,
+            opp_posture_idx=0,
+            is_rush_profile=False,
+            end_tick=4480,
+        )
+        # Before scouting (tick 3696 -> idx 32): unscouted == 0.0
+        self.assertEqual(float(X1[32, nat_col]), 0.0)
+        # After scouting empty natural zone past 2:45 (tick 3808 -> idx 33): confirmed absent == -1.0
+        self.assertEqual(float(X1[33, nat_col]), -1.0)
+
+        # Case 2: 2-base opponent, scout sees ONLY enemy natural (126, 136, dist ~27.8t from main) at tick 3500
+        # without ever seeing the enemy main TownHall -> must still flip to +1.0!
+        units_2base = [
+            (1, 1, 0, None, "Nexus", 30.0, 30.0, []),
+            (2, 2, 0, None, "CommandCenter", 150.0, 150.0, []),
+            (3, 2, 2200, None, "CommandCenter", 126.0, 136.0, []),
+            (10, 1, 0, None, "Probe", 32.0, 30.0, []),
+        ]
+        X2, _, _, _, _, _ = PME._extract_perspective_rows(
+            units=units_2base,
+            pos_ticks_by_tag={10: [0, 3500]},
+            pos_xy_by_tag={10: [(32.0, 30.0), (124.0, 136.0)]},
+            econ_by_side={},
+            upgrades_by_side={},
+            our_side=1,
+            matchup="PvT",
+            outcome=1.0,
+            opp_posture_idx=1,
+            is_rush_profile=False,
+            end_tick=4480,
+        )
+        # Before scouting (tick 3360 -> idx 29): unscouted == 0.0
+        self.assertEqual(float(X2[29, nat_col]), 0.0)
+        # After scouting natural (tick 3584 -> idx 31): confirmed present == +1.0
+        self.assertEqual(float(X2[31, nat_col]), 1.0)
+        self.assertEqual(float(X2[-1, nat_col]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

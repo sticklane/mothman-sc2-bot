@@ -36,6 +36,7 @@ from pro_combat_schema import (
     ENGAGEMENT_RADIUS,
     HEAD_HIDDEN_DIM,
     K_ENEMIES,
+    LN_EPS,
     NUM_ACTIONS,
     Q_CRITIC_HIDDEN_DIM,
     UNIT_IDS,
@@ -78,6 +79,7 @@ from train_pro_combat_v2 import (
     RESERVED_PATH,
     ProCombatV2Net,
     _batch_loss,
+    _export_layernorm,
     _export_linear,
     calibrate_on_validation,
     evaluate_predictions,
@@ -120,6 +122,10 @@ class IQLConfig:
     v_max: float = 1.0
     hl_sigma_ratio: float = 0.75
     hidden_dim: int = Q_CRITIC_HIDDEN_DIM
+    loop_steps: int = 1
+    loop_mid_dim: int = 0
+    teacher_hidden_dim: int = 0
+    teacher_loop_mid_dim: int = 0
     expectile_tau: float = 0.70
     polyak: float = 0.005
     cql_ood_alpha: float = 0.02
@@ -140,6 +146,7 @@ class IQLConfig:
 
     # Test-time Rust Q-rerank config written into bundle["q_rerank"]
     rerank_beta: float = 0.50
+    rerank_beta_by_race: tuple[float, float, float] | None = None
     rerank_min_pro_prob: float = 0.03
     rerank_q_clip: float = 1.0
     rerank_active_only: bool = True
@@ -267,51 +274,140 @@ def extract_h2_backbone(
     return h2_all, act_all
 
 
-class DistributionalRaceQNet(nn.Module):
-    """Per-race 2-layer distributional Q head over frozen 128d h2 embeddings."""
+def _race_linear(
+    x: torch.Tensor, layers: nn.ModuleList, race_idx: torch.Tensor
+) -> torch.Tensor:
+    """Zero-sync batched per-race linear using native BLAS/rocBLAS GEMM."""
+    w_cat = torch.cat([m.weight for m in layers], dim=0)
+    b_cat = torch.cat([m.bias for m in layers], dim=0)
+    out_all = F.linear(x, w_cat, b_cat).view(x.size(0), 3, -1)
+    return out_all[torch.arange(x.size(0), device=x.device), race_idx]
 
-    def __init__(self, hidden_dim: int = 64, n_bins: int = 51) -> None:
+
+def _race_layernorm(
+    x: torch.Tensor, layers: nn.ModuleList, race_idx: torch.Tensor
+) -> torch.Tensor:
+    """Zero-sync batched per-race LayerNorm matching nn.LayerNorm(dim, eps=LN_EPS)."""
+    d = x.size(-1)
+    xn = F.layer_norm(x, (d,), eps=LN_EPS)
+    w_r = torch.stack([m.weight for m in layers], dim=0)[race_idx]
+    b_r = torch.stack([m.bias for m in layers], dim=0)[race_idx]
+    return xn * w_r + b_r
+
+
+class DistributionalRaceQNet(nn.Module):
+    """Per-race distributional Q head over frozen 128d h2 (supports L=1 and looped C1_loop_L3)."""
+
+    def __init__(
+        self,
+        hidden_dim: int = 64,
+        n_bins: int = 51,
+        *,
+        loop_steps: int = 1,
+        loop_mid_dim: int = 0,
+    ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.n_bins = n_bins
+        self.loop_steps = max(1, int(loop_steps))
+        self.loop_mid_dim = max(0, int(loop_mid_dim))
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        if self.loop_mid_dim > 0:
+            self.loop_ln = nn.ModuleList(
+                [nn.LayerNorm(hidden_dim, eps=LN_EPS) for _ in range(3)]
+            )
+            self.loop_fc1 = nn.ModuleList(
+                [nn.Linear(hidden_dim, self.loop_mid_dim) for _ in range(3)]
+            )
+            self.loop_fc2 = nn.ModuleList(
+                [nn.Linear(self.loop_mid_dim, hidden_dim) for _ in range(3)]
+            )
+            for m in self.loop_fc2:
+                nn.init.normal_(m.weight, 0.0, 0.02)
+                nn.init.zeros_(m.bias)
+        else:
+            self.loop_ln = None
+            self.loop_fc1 = None
+            self.loop_fc2 = None
         self.q_bins = nn.ModuleList(
             [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
         )
 
+    def forward_steps(
+        self, h2: torch.Tensor, race_idx: torch.Tensor
+    ) -> list[torch.Tensor]:
+        x_inj = F.relu(_race_linear(h2, self.fc1, race_idx))
+        if self.loop_mid_dim <= 0 or self.loop_ln is None:
+            return [_race_linear(x_inj, self.q_bins, race_idx).view(-1, NUM_ACTIONS, self.n_bins)]
+        assert self.loop_fc1 is not None and self.loop_fc2 is not None
+        h = x_inj
+        outs: list[torch.Tensor] = []
+        for _ in range(self.loop_steps):
+            u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+            h = h + _race_linear(F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx)
+            outs.append(_race_linear(h, self.q_bins, race_idx).view(-1, NUM_ACTIONS, self.n_bins))
+        return outs
+
     def forward(self, h2: torch.Tensor, race_idx: torch.Tensor) -> torch.Tensor:
-        """Return (B, NUM_ACTIONS, n_bins) distributional logits selected by race_idx."""
-        b = h2.size(0)
-        out = h2.new_empty((b, NUM_ACTIONS, self.n_bins))
-        for r in range(3):
-            m = race_idx == r
-            if m.any():
-                hq = F.relu(self.fc1[r](h2[m]))
-                out[m] = self.q_bins[r](hq).view(-1, NUM_ACTIONS, self.n_bins)
-        return out
+        """Return final-step (B, NUM_ACTIONS, n_bins) distributional logits selected by race_idx."""
+        return self.forward_steps(h2, race_idx)[-1]
 
 
 class ScalarRaceVNet(nn.Module):
-    """Per-race 2-layer scalar expectile V(s) head over frozen 128d h2 embeddings."""
+    """Per-race scalar expectile V(s) head over frozen 128d h2 (supports L=1 and looped C1_loop_L3)."""
 
-    def __init__(self, hidden_dim: int = 64) -> None:
+    def __init__(
+        self,
+        hidden_dim: int = 64,
+        *,
+        loop_steps: int = 1,
+        loop_mid_dim: int = 0,
+    ) -> None:
         super().__init__()
+        self.hidden_dim = hidden_dim
+        self.loop_steps = max(1, int(loop_steps))
+        self.loop_mid_dim = max(0, int(loop_mid_dim))
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        if self.loop_mid_dim > 0:
+            self.loop_ln = nn.ModuleList(
+                [nn.LayerNorm(hidden_dim, eps=LN_EPS) for _ in range(3)]
+            )
+            self.loop_fc1 = nn.ModuleList(
+                [nn.Linear(hidden_dim, self.loop_mid_dim) for _ in range(3)]
+            )
+            self.loop_fc2 = nn.ModuleList(
+                [nn.Linear(self.loop_mid_dim, hidden_dim) for _ in range(3)]
+            )
+            for m in self.loop_fc2:
+                nn.init.normal_(m.weight, 0.0, 0.02)
+                nn.init.zeros_(m.bias)
+        else:
+            self.loop_ln = None
+            self.loop_fc1 = None
+            self.loop_fc2 = None
         self.out = nn.ModuleList([nn.Linear(hidden_dim, 1) for _ in range(3)])
 
+    def forward_steps(
+        self, h2: torch.Tensor, race_idx: torch.Tensor
+    ) -> list[torch.Tensor]:
+        x_inj = F.relu(_race_linear(h2, self.fc1, race_idx))
+        if self.loop_mid_dim <= 0 or self.loop_ln is None:
+            return [_race_linear(x_inj, self.out, race_idx).squeeze(-1)]
+        assert self.loop_fc1 is not None and self.loop_fc2 is not None
+        h = x_inj
+        outs: list[torch.Tensor] = []
+        for _ in range(self.loop_steps):
+            u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+            h = h + _race_linear(F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx)
+            outs.append(_race_linear(h, self.out, race_idx).squeeze(-1))
+        return outs
+
     def forward(self, h2: torch.Tensor, race_idx: torch.Tensor) -> torch.Tensor:
-        b = h2.size(0)
-        out = h2.new_empty((b,))
-        for r in range(3):
-            m = race_idx == r
-            if m.any():
-                hq = F.relu(self.fc1[r](h2[m]))
-                out[m] = self.out[r](hq).squeeze(-1)
-        return out
+        return self.forward_steps(h2, race_idx)[-1]
 
 
 class ExportQCriticNet(nn.Module):
-    """Exact #309/#313 exportable q_critic module (per-race fc1 -> q_bins, v_bins)."""
+    """Exact #309/#313 + #367 Contract A exportable q_critic module (legacy L=1 & looped L>=1)."""
 
     def __init__(
         self,
@@ -320,13 +416,34 @@ class ExportQCriticNet(nn.Module):
         n_bins: int = 1,
         v_min: float = -1.0,
         v_max: float = 1.0,
+        loop_steps: int = 1,
+        loop_mid_dim: int = 0,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.n_bins = n_bins
         self.v_min = float(v_min)
         self.v_max = float(v_max)
+        self.loop_steps = max(1, int(loop_steps))
+        self.loop_mid_dim = max(0, int(loop_mid_dim))
         self.fc1 = nn.ModuleList([nn.Linear(HEAD_HIDDEN_DIM, hidden_dim) for _ in range(3)])
+        if self.loop_mid_dim > 0:
+            self.loop_ln = nn.ModuleList(
+                [nn.LayerNorm(hidden_dim, eps=LN_EPS) for _ in range(3)]
+            )
+            self.loop_fc1 = nn.ModuleList(
+                [nn.Linear(hidden_dim, self.loop_mid_dim) for _ in range(3)]
+            )
+            self.loop_fc2 = nn.ModuleList(
+                [nn.Linear(self.loop_mid_dim, hidden_dim) for _ in range(3)]
+            )
+            for m in self.loop_fc2:
+                nn.init.normal_(m.weight, 0.0, 0.02)
+                nn.init.zeros_(m.bias)
+        else:
+            self.loop_ln = None
+            self.loop_fc1 = None
+            self.loop_fc2 = None
         self.q_bins = nn.ModuleList(
             [nn.Linear(hidden_dim, NUM_ACTIONS * n_bins) for _ in range(3)]
         )
@@ -336,66 +453,92 @@ class ExportQCriticNet(nn.Module):
         self, h2: torch.Tensor, race_idx: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (q_values: (B, 14), v_value: (B,)) matching Rust pro_policy.rs bit-for-bit."""
-        b = h2.size(0)
-        q_out = h2.new_empty((b, NUM_ACTIONS))
-        v_out = h2.new_empty((b,))
-        z = (
-            hl_gauss_centers(
-                v_min=self.v_min, v_max=self.v_max, n_bins=self.n_bins, device=h2.device
-            )
-            if self.n_bins > 1
-            else None
+        x_inj = F.relu(_race_linear(h2, self.fc1, race_idx))
+        h = x_inj
+        if self.loop_mid_dim > 0 and self.loop_ln is not None:
+            assert self.loop_fc1 is not None and self.loop_fc2 is not None
+            for _ in range(self.loop_steps):
+                u = _race_layernorm(h + x_inj, self.loop_ln, race_idx)
+                h = h + _race_linear(
+                    F.relu(_race_linear(u, self.loop_fc1, race_idx)), self.loop_fc2, race_idx
+                )
+        qr = _race_linear(h, self.q_bins, race_idx)
+        vr = _race_linear(h, self.v_bins, race_idx)
+        if self.n_bins == 1:
+            return qr, vr.squeeze(-1)
+        z = hl_gauss_centers(
+            v_min=self.v_min, v_max=self.v_max, n_bins=self.n_bins, device=h2.device
         )
-        for r in range(3):
-            m = race_idx == r
-            if not m.any():
-                continue
-            hq = F.relu(self.fc1[r](h2[m]))
-            qr = self.q_bins[r](hq)
-            vr = self.v_bins[r](hq)
-            if self.n_bins == 1:
-                q_out[m] = qr
-                v_out[m] = vr.squeeze(-1)
-            else:
-                assert z is not None
-                qp = F.softmax(qr.view(-1, NUM_ACTIONS, self.n_bins), dim=-1)
-                q_out[m] = (qp * z.view(1, 1, -1)).sum(dim=-1)
-                vp = F.softmax(vr, dim=-1)
-                v_out[m] = (vp * z.view(1, -1)).sum(dim=-1)
+        qp = F.softmax(qr.view(-1, NUM_ACTIONS, self.n_bins), dim=-1)
+        q_out = (qp * z.view(1, 1, -1)).sum(dim=-1)
+        vp = F.softmax(vr, dim=-1)
+        v_out = (vp * z.view(1, -1)).sum(dim=-1)
         return q_out, v_out
 
     def export_dict(self) -> dict[str, Any]:
-        """Export exact #309/#313 JSON structure using existing LinearLayer {w, b} format."""
-        return {
+        """Export exact #309/#313 + #367 Contract A JSON structure."""
+        out: dict[str, Any] = {
             "hidden_dim": self.hidden_dim,
             "n_bins": self.n_bins,
             "v_min": self.v_min,
             "v_max": self.v_max,
-            "heads": [
+        }
+        if self.loop_mid_dim > 0 and self.loop_ln is not None:
+            assert self.loop_fc1 is not None and self.loop_fc2 is not None
+            out["loop_steps"] = self.loop_steps
+            out["loop_mid_dim"] = self.loop_mid_dim
+            out["heads"] = [
+                {
+                    "fc1": _export_linear(self.fc1[r]),
+                    "loop_ln": _export_layernorm(self.loop_ln[r]),
+                    "loop_fc1": _export_linear(self.loop_fc1[r]),
+                    "loop_fc2": _export_linear(self.loop_fc2[r]),
+                    "q_bins": _export_linear(self.q_bins[r]),
+                    "v_bins": _export_linear(self.v_bins[r]),
+                }
+                for r in range(3)
+            ]
+        else:
+            out["heads"] = [
                 {
                     "fc1": _export_linear(self.fc1[r]),
                     "q_bins": _export_linear(self.q_bins[r]),
                     "v_bins": _export_linear(self.v_bins[r]),
                 }
                 for r in range(3)
-            ],
-        }
+            ]
+        return out
 
 
 def load_q_critic_into_net(bundle: dict[str, Any]) -> ExportQCriticNet:
-    """Hydrate ExportQCriticNet from bundle['q_critic']."""
+    """Hydrate ExportQCriticNet from bundle['q_critic'] (supports legacy L=1 and looped L>=1)."""
     qc = bundle["q_critic"]
+    h0 = qc["heads"][0]
+    has_loop = h0.get("loop_ln") is not None and h0.get("loop_fc1") is not None
+    loop_mid_dim = (
+        int(qc.get("loop_mid_dim") or len(h0["loop_fc1"]["b"])) if has_loop else 0
+    )
     net = ExportQCriticNet(
         hidden_dim=int(qc["hidden_dim"]),
         n_bins=int(qc["n_bins"]),
         v_min=float(qc["v_min"]),
         v_max=float(qc["v_max"]),
+        loop_steps=int(qc.get("loop_steps", 1)),
+        loop_mid_dim=loop_mid_dim,
     )
     with torch.no_grad():
         for r in range(3):
             head = qc["heads"][r]
             net.fc1[r].weight.copy_(torch.tensor(head["fc1"]["w"], dtype=torch.float32))
             net.fc1[r].bias.copy_(torch.tensor(head["fc1"]["b"], dtype=torch.float32))
+            if has_loop and net.loop_ln is not None:
+                assert net.loop_fc1 is not None and net.loop_fc2 is not None
+                net.loop_ln[r].weight.copy_(torch.tensor(head["loop_ln"]["w"], dtype=torch.float32))
+                net.loop_ln[r].bias.copy_(torch.tensor(head["loop_ln"]["b"], dtype=torch.float32))
+                net.loop_fc1[r].weight.copy_(torch.tensor(head["loop_fc1"]["w"], dtype=torch.float32))
+                net.loop_fc1[r].bias.copy_(torch.tensor(head["loop_fc1"]["b"], dtype=torch.float32))
+                net.loop_fc2[r].weight.copy_(torch.tensor(head["loop_fc2"]["w"], dtype=torch.float32))
+                net.loop_fc2[r].bias.copy_(torch.tensor(head["loop_fc2"]["b"], dtype=torch.float32))
             net.q_bins[r].weight.copy_(torch.tensor(head["q_bins"]["w"], dtype=torch.float32))
             net.q_bins[r].bias.copy_(torch.tensor(head["q_bins"]["b"], dtype=torch.float32))
             if head.get("v_bins") is not None:
@@ -987,15 +1130,23 @@ def train_iql_hl_gauss_critic(
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
-    q1 = DistributionalRaceQNet(cfg.hidden_dim, cfg.n_bins).to(device)
-    q2 = DistributionalRaceQNet(cfg.hidden_dim, cfg.n_bins).to(device)
+    t_hid = cfg.teacher_hidden_dim if cfg.teacher_hidden_dim > 0 else cfg.hidden_dim
+    t_mid = cfg.teacher_loop_mid_dim if cfg.teacher_loop_mid_dim > 0 else cfg.loop_mid_dim
+    q1 = DistributionalRaceQNet(
+        t_hid, cfg.n_bins, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+    ).to(device)
+    q2 = DistributionalRaceQNet(
+        t_hid, cfg.n_bins, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+    ).to(device)
     q1_tgt = copy.deepcopy(q1).to(device).eval()
     q2_tgt = copy.deepcopy(q2).to(device).eval()
     for p in q1_tgt.parameters():
         p.requires_grad_(False)
     for p in q2_tgt.parameters():
         p.requires_grad_(False)
-    v_net = ScalarRaceVNet(cfg.hidden_dim).to(device)
+    v_net = ScalarRaceVNet(
+        t_hid, loop_steps=cfg.loop_steps, loop_mid_dim=t_mid
+    ).to(device)
 
     centers = hl_gauss_centers(
         v_min=cfg.v_min, v_max=cfg.v_max, n_bins=cfg.n_bins, device=device
@@ -1071,6 +1222,9 @@ def train_iql_hl_gauss_critic(
     def _expected_q(q_logits: torch.Tensor) -> torch.Tensor:
         return (F.softmax(q_logits, dim=-1) * centers.view(1, 1, -1)).sum(dim=-1)
 
+    n_ds = cfg.loop_steps if t_mid > 0 else 1
+    step_weights = [float(k + 1) / float(n_ds * (n_ds + 1) / 2) for k in range(n_ds)]
+
     for ep in range(1, cfg.critic_epochs + 1):
         q1.train()
         q2.train()
@@ -1090,13 +1244,17 @@ def train_iql_hl_gauss_critic(
             b_pi = pi_dev[b_idx]
             ar = torch.arange(len(b_idx), device=device)
 
-            # 1. V expectile update against twin target Q_min(s, a)
+            # 1. V expectile update against twin target Q_min(s, a) (deep-supervised across loop steps)
             with torch.no_grad():
                 qt1 = _expected_q(q1_tgt(b_h2, b_r))[ar, b_a]
                 qt2 = _expected_q(q2_tgt(b_h2, b_r))[ar, b_a]
                 q_targ_live = torch.minimum(qt1, qt2)
-            v_pred_live = v_net(b_h2, b_r)
-            loss_v = expectile_loss(q_targ_live - v_pred_live, tau=cfg.expectile_tau)
+            v_outs = v_net.forward_steps(b_h2, b_r)
+            v_pred_live = v_outs[-1]
+            loss_v = sum(
+                wk * expectile_loss(q_targ_live - vp, tau=cfg.expectile_tau)
+                for wk, vp in zip(step_weights, v_outs)
+            )
 
             # 2. Twin HL-Gauss Q update targeting r_t + gamma * (1 - done) * V(s_{t+1})
             with torch.no_grad():
@@ -1110,26 +1268,27 @@ def train_iql_hl_gauss_critic(
                     sigma_ratio=cfg.hl_sigma_ratio,
                 )
 
-            q1_all = q1(b_h2, b_r)
-            q2_all = q2(b_h2, b_r)
-            loss_q1 = -(p_live * F.log_softmax(q1_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
-            loss_q2 = -(p_live * F.log_softmax(q2_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
-            loss_q = loss_q1 + loss_q2
-
-            # Small OOD conservative safeguard on zero/tiny-support actions
-            if cfg.cql_ood_alpha > 0.0:
-                ood_m = b_pi < cfg.cql_ood_prob_thresh
-                if ood_m.any():
-                    q1_ev = _expected_q(q1_all)
-                    q2_ev = _expected_q(q2_all)
-                    v_floor = (v_pred_live.detach() - cfg.cql_ood_margin).clamp(
-                        cfg.v_min, cfg.v_max
-                    ).unsqueeze(-1)
-                    ood_pen = (
-                        F.relu(q1_ev - v_floor).square()[ood_m].mean()
-                        + F.relu(q2_ev - v_floor).square()[ood_m].mean()
+            q1_outs = q1.forward_steps(b_h2, b_r)
+            q2_outs = q2.forward_steps(b_h2, b_r)
+            loss_q = b_h2.new_zeros(())
+            ood_m = (b_pi < cfg.cql_ood_prob_thresh) if cfg.cql_ood_alpha > 0.0 else None
+            v_floor = (
+                (v_pred_live.detach() - cfg.cql_ood_margin).clamp(cfg.v_min, cfg.v_max).unsqueeze(-1)
+                if ood_m is not None
+                else None
+            )
+            for wk, q1_all, q2_all in zip(step_weights, q1_outs, q2_outs):
+                lq_step = (
+                    -(p_live * F.log_softmax(q1_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
+                    - (p_live * F.log_softmax(q2_all[ar, b_a], dim=-1)).sum(dim=-1).mean()
+                )
+                if ood_m is not None and ood_m.any():
+                    assert v_floor is not None
+                    lq_step = lq_step + cfg.cql_ood_alpha * (
+                        F.relu(_expected_q(q1_all) - v_floor).square()[ood_m].mean()
+                        + F.relu(_expected_q(q2_all) - v_floor).square()[ood_m].mean()
                     )
-                    loss_q = loss_q + cfg.cql_ood_alpha * ood_pen
+                loss_q = loss_q + wk * lq_step
 
             # 3. 50/50 Offline Pro MC regularizer (strictly train split)
             if has_off and cfg.offline_critic_weight > 0.0:
@@ -1161,16 +1320,31 @@ def train_iql_hl_gauss_critic(
                         n_bins=cfg.n_bins,
                         sigma_ratio=cfg.hl_sigma_ratio,
                     )
-                ov_pred = v_net(oh2, orace)
-                ov_diff = oqt - ov_pred
-                ov_w = torch.where(ov_diff < 0.0, 1.0 - cfg.expectile_tau, cfg.expectile_tau)
-                loss_v_off = (ov_w * ov_diff.square() * ow).sum() / ow_s
+                ov_outs = v_net.forward_steps(oh2, orace)
+                loss_v_off = sum(
+                    wk
+                    * (
+                        (
+                            torch.where(oqt - ovp < 0.0, 1.0 - cfg.expectile_tau, cfg.expectile_tau)
+                            * (oqt - ovp).square()
+                            * ow
+                        ).sum()
+                        / ow_s
+                    )
+                    for wk, ovp in zip(step_weights, ov_outs)
+                )
 
-                oq1 = q1(oh2, orace)[oar, oact]
-                oq2 = q2(oh2, orace)[oar, oact]
-                loss_q_off = (
-                    (-(p_off * F.log_softmax(oq1, dim=-1)).sum(dim=-1) * ow).sum() / ow_s
-                    + (-(p_off * F.log_softmax(oq2, dim=-1)).sum(dim=-1) * ow).sum() / ow_s
+                oq1_outs = q1.forward_steps(oh2, orace)
+                oq2_outs = q2.forward_steps(oh2, orace)
+                loss_q_off = sum(
+                    wk
+                    * (
+                        (-(p_off * F.log_softmax(oq1[oar, oact], dim=-1)).sum(dim=-1) * ow).sum()
+                        / ow_s
+                        - ((p_off * F.log_softmax(oq2[oar, oact], dim=-1)).sum(dim=-1) * ow).sum()
+                        / ow_s
+                    )
+                    for wk, oq1, oq2 in zip(step_weights, oq1_outs, oq2_outs)
                 )
                 loss_v = loss_v + cfg.offline_critic_weight * loss_v_off
                 loss_q = loss_q + cfg.offline_critic_weight * loss_q_off
@@ -1339,7 +1513,12 @@ def distill_q_critic(
 
     torch.manual_seed(cfg.seed + 17)
     exp_net = ExportQCriticNet(
-        hidden_dim=cfg.hidden_dim, n_bins=1, v_min=cfg.v_min, v_max=cfg.v_max
+        hidden_dim=cfg.hidden_dim,
+        n_bins=1,
+        v_min=cfg.v_min,
+        v_max=cfg.v_max,
+        loop_steps=cfg.loop_steps,
+        loop_mid_dim=cfg.loop_mid_dim,
     ).to(device)
     opt = torch.optim.AdamW(exp_net.parameters(), lr=cfg.distill_lr, weight_decay=1e-5)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1773,12 +1952,33 @@ def run_iql_pipeline(
         flush=True,
     )
 
-    q_rerank_cfg = {
+    q_rerank_cfg: dict[str, Any] = {
         "beta": float(cfg.rerank_beta),
         "min_pro_prob": float(cfg.rerank_min_pro_prob),
         "q_clip": float(cfg.rerank_q_clip),
         "active_only": bool(cfg.rerank_active_only),
     }
+    if cfg.rerank_beta_by_race is not None:
+        q_rerank_cfg["beta_by_race"] = [float(v) for v in cfg.rerank_beta_by_race]
+
+    # Also measure distilled student held-out corr(Q, MC) and corr(V, MC) on exact 85/15 duel split.
+    duel_np = live_trans["duel_id"].numpy()
+    uniq_duels = np.unique(duel_np)
+    rng_d = np.random.default_rng(cfg.seed)
+    perm_d = rng_d.permutation(uniq_duels)
+    n_vd = max(1, round(0.15 * len(uniq_duels))) if len(uniq_duels) >= 4 else 0
+    vmask = np.isin(duel_np, perm_d[:n_vd].tolist()) if n_vd > 0 else np.ones(len(duel_np), dtype=bool)
+    vi_np = np.flatnonzero(vmask)
+    q_export.eval()
+    with torch.no_grad():
+        dq, dv = q_export(live_h2[vi_np].to(device), live_trans["race_idx"][vi_np].to(device))
+        dq_tk = dq[torch.arange(len(vi_np), device=device), live_trans["action_label"][vi_np].to(device)].cpu().numpy()
+        dv_np = dv.cpu().numpy()
+        vmc_np = live_trans["mc_return"][vi_np].numpy()
+    if dq_tk.std() > 1e-8 and vmc_np.std() > 1e-8:
+        distill_metrics["distilled_val_corr_q_mc"] = round(float(np.corrcoef(dq_tk, vmc_np)[0, 1]), 5)
+    if dv_np.std() > 1e-8 and vmc_np.std() > 1e-8:
+        distill_metrics["distilled_val_corr_v_mc"] = round(float(np.corrcoef(dv_np, vmc_np)[0, 1]), 5)
 
     # 8. Export Candidate 1: v2.8a-qrerank (bit-for-bit v2.7c actor + q_critic + q_rerank).
     qrerank_bundle = copy.deepcopy(init_bundle)
@@ -2276,24 +2476,49 @@ def main() -> None:
     parser.add_argument("--n-step", type=int, default=8)
     parser.add_argument("--death-loss-share", type=float, default=0.50)
     parser.add_argument("--reward-scale", type=float, default=1.50)
+    parser.add_argument("--hidden-dim", type=int, default=Q_CRITIC_HIDDEN_DIM)
+    parser.add_argument("--loop-steps", type=int, default=1)
+    parser.add_argument("--loop-mid-dim", type=int, default=0)
+    parser.add_argument("--teacher-hidden-dim", type=int, default=0)
+    parser.add_argument("--teacher-loop-mid-dim", type=int, default=0)
     parser.add_argument("--critic-epochs", type=int, default=25)
+    parser.add_argument("--critic-batch-size", type=int, default=1024)
+    parser.add_argument("--critic-lr", type=float, default=1e-3)
     parser.add_argument("--distill-epochs", type=int, default=24)
+    parser.add_argument("--distill-lr", type=float, default=2e-3)
     parser.add_argument("--awr-epochs", type=int, default=5)
     parser.add_argument("--rerank-beta", type=float, default=0.50)
+    parser.add_argument("--rerank-beta-by-race", type=str, default=None)
     parser.add_argument("--expectile-tau", type=float, default=0.70)
     parser.add_argument("--offline-critic-weight", type=float, default=0.50)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
+    bbr: tuple[float, float, float] | None = None
+    if args.rerank_beta_by_race:
+        parts = [float(p.strip()) for p in args.rerank_beta_by_race.split(",")]
+        if len(parts) != 3:
+            raise ValueError(f"--rerank-beta-by-race must have 3 floats, got {args.rerank_beta_by_race!r}")
+        bbr = (parts[0], parts[1], parts[2])
+
     cfg = IQLConfig(
         n_step=args.n_step,
         death_loss_share=args.death_loss_share,
         reward_scale=args.reward_scale,
+        hidden_dim=args.hidden_dim,
+        loop_steps=args.loop_steps,
+        loop_mid_dim=args.loop_mid_dim,
+        teacher_hidden_dim=args.teacher_hidden_dim,
+        teacher_loop_mid_dim=args.teacher_loop_mid_dim,
         critic_epochs=args.critic_epochs,
+        critic_batch_size=args.critic_batch_size,
+        critic_lr=args.critic_lr,
         distill_epochs=args.distill_epochs,
+        distill_lr=args.distill_lr,
         awr_epochs=args.awr_epochs,
         rerank_beta=args.rerank_beta,
+        rerank_beta_by_race=bbr,
         expectile_tau=args.expectile_tau,
         offline_critic_weight=args.offline_critic_weight,
         seed=args.seed,

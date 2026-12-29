@@ -249,6 +249,7 @@ pub struct Frame {
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
     pub(super) extra_upgrade: Option<Step>,
+    pub(super) tech_upgrade: Option<Step>,
     pub(super) blink: Option<(Step, Resources)>,
     pub(super) roach_tech: Option<roach_tech::Plan>,
     pub(super) opening: Option<super::pool::Opening>,
@@ -259,11 +260,15 @@ pub struct Frame {
     pub support: Option<super::support_tech::Plan>,
     pub(super) medivac: Option<super::support_tech::Plan>,
     pub(super) hydra: Option<super::support_tech::Plan>,
+    pub(super) splash: Option<super::support_tech::Plan>,
     pub(super) ravager: Option<CombatProduction>,
     pub(super) detector: Option<CombatProduction>,
     pub(super) extra_lab: Option<CombatProduction>,
+    pub(super) extra_queens: u32,
+    pub(super) macro_tech_priority: bool,
     reaper_capped: bool,
     midgame: bool,
+    early_midgame: bool,
     builder_en_route: bool,
     incomplete_sites: u32,
     hunt: bool,
@@ -402,6 +407,10 @@ fn base_out_of_reach(bank: u32, provider: u32, receipts: u32, base: u32) -> bool
 mod opening_job_tests;
 
 impl Frame {
+    pub(super) fn trigger_air_warning(&mut self) {
+        self.air_warning = true;
+    }
+
     pub(super) fn hire_target(&self) -> u32 {
         self.workers_wanted.min(self.worker_limit)
     }
@@ -582,7 +591,11 @@ impl Frame {
             } else {
                 1
             };
-            if expand && world.tick >= super::rush::TRANSITION_TICK {
+            if expand
+                && (world.tick >= super::rush::TRANSITION_TICK
+                    || (race == WorkerRace::Terran
+                        && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK))
+            {
                 let inc = income::observe(world, race);
                 if inc.ready_bases >= 2
                     && inc.ready_geysers == 1
@@ -682,11 +695,15 @@ impl Frame {
             support: None,
             medivac: None,
             hydra: None,
+            splash: None,
             ravager: None,
             detector: None,
             extra_lab: None,
+            extra_queens: 0,
+            macro_tech_priority: false,
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
+            early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
             builder_en_route,
             incomplete_sites,
             hunt: false,
@@ -707,6 +724,7 @@ impl Frame {
             rush: None,
             mobility: None,
             extra_upgrade: None,
+            tech_upgrade: None,
             blink: None,
             roach_tech: None,
             natural,
@@ -897,6 +915,7 @@ impl Frame {
                 )
                 .chain(self.mobility.iter().flat_map(Step::slots))
                 .chain(self.extra_upgrade.iter().flat_map(Step::slots))
+                .chain(self.tech_upgrade.iter().flat_map(Step::slots))
                 .chain(self.blink.iter().flat_map(|(step, _)| step.slots()))
                 .chain(self.supply.open_slots())
                 .chain(self.building.open_slots())
@@ -937,6 +956,13 @@ impl Frame {
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::open_slots),
                 )
+                .chain(self.splash.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.splash
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::open_slots),
+                )
                 .chain(self.combat.open_slots())
                 .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
             self.workers
@@ -962,6 +988,12 @@ impl Frame {
                 )
                 .chain(
                     self.hydra
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.splash
                         .iter()
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::occupied_producers),
@@ -1685,9 +1717,9 @@ impl Frame {
             .map(|army| army.price().gas)
             .max()
             .unwrap_or_default();
-        if self.midgame {
-            // Past 6:00, mid-game tech (Lair, Hydra Den, Glial, Stim, Starport) requires >= 100 gas;
-            // do not wait for a full town-hall mineral escrow once gas_goal already approved a site.
+        if self.midgame || (self.early_midgame && self.race == WorkerRace::Terran) {
+            // Past 6:00 (or 5:00 for Terran 2nd Refinery / early Stim), mid-game tech requires
+            // >= 100 gas; do not wait for a full town-hall mineral escrow once gas_goal approved it.
             return bank.gas < next.max(100) && bank.minerals >= price.minerals + 150;
         }
         // A temporary gas shortage must not spend the next town hall's minerals.
@@ -2179,6 +2211,43 @@ impl Frame {
                 .support
                 .as_ref()
                 .is_some_and(|p| p.unit.completed_units() >= 2);
+        // Earlier Terran Stimpack & Combat Shield (~5:30-6:30, strictly past tick 6720 so all
+        // 24/24 certified 0-5m opening pairs remain untouched): relax Tank gas reserve once
+        // Factory/Tank production has committed.
+        let terran_early_stim = self.race == WorkerRace::Terran
+            && self.early_midgame
+            && self.support.as_ref().is_some_and(|p| p.committed());
+        // Protoss late-game splash priority: once Robotics Bay is complete and splash
+        // (Colossus) is active, let Colossus claim an idle Robotics Facility before
+        // Immortal snipes the slot (and hold gas briefly when almost funded).
+        if self.race == WorkerRace::Protoss
+            && !counter_air
+            && (!self.threatened || midgame_tech_ready)
+            && build_natural == super::natural::Action::Wait
+            && let Some(splash) = &self.splash
+            && splash.building.goal_already_complete()
+            && splash.unit.open_slots().next().is_some()
+        {
+            let s_cost = splash.unit.price();
+            if bank.minerals >= s_cost.minerals
+                && bank.gas >= s_cost.gas
+                && bank.supply_halves >= s_cost.supply_halves
+            {
+                return Ok(splash.unit.reserve_idle(ledger).map(PurchasePlan::Army));
+            }
+            if bank.minerals >= s_cost.minerals.saturating_sub(100)
+                && bank.gas >= s_cost.gas.saturating_sub(50)
+                && bank.supply_halves >= s_cost.supply_halves
+            {
+                floor = floor.max(s_cost.gas);
+                // Do not let Immortal snipe the open Robotics Facility while saving for Colossus.
+                if let Some(plan) = &self.support
+                    && plan.unit.kind() == 83
+                {
+                    return Ok(None);
+                }
+            }
+        }
         if let Some(plan) = &self.support
             && build_natural != super::natural::Action::Save
             && !need_first
@@ -2206,7 +2275,8 @@ impl Frame {
                 && let Some(step) = &self.mobility
                 && {
                     let mut research_bank = bank;
-                    if self.race == WorkerRace::Terran && !midgame_tech_ready {
+                    if self.race == WorkerRace::Terran && !midgame_tech_ready && !terran_early_stim
+                    {
                         research_bank.gas = research_bank
                             .gas
                             .saturating_sub(tank_gas_reserve(world, data, &plan.unit));
@@ -2358,7 +2428,7 @@ impl Frame {
             let warning = homes.is_some() && self.air_warning;
             // Training stays behind opening and supply commitments. Only
             // a post-opening warning may protect future mineral income.
-            let target = queen_goal(bases, pretrain, self.air_warning);
+            let target = queen_goal(bases, pretrain, self.air_warning).max(self.extra_queens);
             let pending = world
                 .allies
                 .values()
@@ -2381,9 +2451,14 @@ impl Frame {
             .unwrap_or((self.hire_target(), Resources::default()));
         let workers_due = self.workers.workers_including_orders() < target;
         // Only the final choice between a replacement Drone and a pair
-        // of Lings changes. All earlier purchases keep their priority.
+        // of Lings changes in openings; past 5:00 with >= 36 workers (2 saturated
+        // lines), MacroMeta ARMY_DEF / TIMING_PUSH may also bias army ahead of 3rd+
+        // base workers when combat production slots are open.
         let can_reinforce = self.prefer_army
-            && self.opening.is_some_and(|o| o.started < o.book.total_lings)
+            && (self.opening.is_some_and(|o| o.started < o.book.total_lings)
+                || (self.early_midgame
+                    && self.opening.is_none()
+                    && self.workers.workers_including_orders() >= 36))
             && self.combat.prerequisites_ready()
             && self.combat.open_slots().next().is_some()
             && bank.supply_halves >= self.combat.price().supply_halves
@@ -2571,6 +2646,7 @@ impl Frame {
             let mut upg_bank = ledger.available();
             if self.race == WorkerRace::Terran
                 && !midgame_tech_ready
+                && !terran_early_stim
                 && let Some(tank_plan) = &self.support
             {
                 upg_bank.gas =
@@ -2590,6 +2666,55 @@ impl Frame {
                     }
                     Step::Attach(_) => {}
                 }
+            }
+        }
+        // Independent +1/+2/+3 weapons/armor & Armory/Forge/Ebay/Hydra/Lance research slot.
+        if !counter_air
+            && (!self.threatened || midgame_tech_ready || self.macro_tech_priority)
+            && build_natural == super::natural::Action::Wait
+            && let Some(step) = &self.tech_upgrade
+        {
+            let upg_bank = ledger.available();
+            if step.funded(upg_bank) {
+                match step {
+                    Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                    Step::Build(kind, bld) => {
+                        if let Some(site) = production_site(game, world, data, bld, self.shelter)? {
+                            return Ok(bld
+                                .reserve(ledger, site)
+                                .map(|r| PurchasePlan::Building(*kind, r)));
+                        }
+                    }
+                    Step::Attach(_) => {}
+                }
+            }
+        }
+        // Late-game splash ceiling: Protoss Robotics Bay + Colossi, Zerg Lurker Den + Lurkers.
+        if !counter_air
+            && (!self.threatened || midgame_tech_ready)
+            && build_natural == super::natural::Action::Wait
+            && let Some(plan) = &self.splash
+        {
+            let s_bank = ledger.available();
+            use super::support_tech::Decision;
+            if let Decision::Train(product) =
+                plan.decide(game, world, data, s_bank, false, self.shelter)?
+            {
+                return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+            } else if !plan.building.goal_already_complete()
+                && !plan.building.observed_pending()
+                && plan.building.needs_site()
+                && plan.building.prerequisites_ready()
+                && plan.building.open_slots().next().is_some()
+                && s_bank.minerals >= plan.building.price().minerals
+                && s_bank.gas >= plan.building.price().gas
+                && let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+            {
+                return Ok(plan
+                    .building
+                    .reserve(ledger, site)
+                    .map(|r| PurchasePlan::Building(plan.kind(), r)));
             }
         }
         if !counter_air

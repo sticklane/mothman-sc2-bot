@@ -5,6 +5,7 @@ mod creep_layout;
 pub mod goals;
 pub mod horizon;
 pub mod income;
+pub mod macro_meta;
 pub mod mining;
 pub mod observation;
 pub mod production;

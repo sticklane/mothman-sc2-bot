@@ -8,12 +8,31 @@ use mothman::{
 
 pub const STIM: u32 = Upgrade::STIM;
 pub const COMBAT_SHIELD: u32 = 16;
+pub const TERRAN_INFANTRY_WEAPONS_1: u32 = 7;
+pub const TERRAN_INFANTRY_WEAPONS_2: u32 = 8;
+pub const TERRAN_INFANTRY_WEAPONS_3: u32 = 9;
+pub const TERRAN_INFANTRY_ARMOR_1: u32 = 11;
+pub const TERRAN_INFANTRY_ARMOR_2: u32 = 12;
+pub const TERRAN_INFANTRY_ARMOR_3: u32 = 13;
+pub const PROTOSS_GROUND_WEAPONS_1: u32 = 39;
+pub const PROTOSS_GROUND_WEAPONS_2: u32 = 40;
+pub const PROTOSS_GROUND_WEAPONS_3: u32 = 41;
+pub const PROTOSS_GROUND_ARMOR_1: u32 = 42;
+pub const PROTOSS_GROUND_ARMOR_2: u32 = 43;
+pub const PROTOSS_GROUND_ARMOR_3: u32 = 44;
+pub const EXTENDED_THERMAL_LANCE: u32 = 50;
 pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
 pub const METABOLIC_BOOST: u32 = 66;
 pub const GLIAL: u32 = 2;
 pub const ZERG_CARAPACE_1: u32 = 56;
+pub const ZERG_CARAPACE_2: u32 = 57;
+pub const ZERG_CARAPACE_3: u32 = 58;
 pub const ZERG_MISSILE_1: u32 = 59;
+pub const ZERG_MISSILE_2: u32 = 60;
+pub const ZERG_MISSILE_3: u32 = 61;
+pub const GROOVED_SPINES: u32 = 134;
+pub const MUSCULAR_AUGMENTS: u32 = 135;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Site {
@@ -51,7 +70,10 @@ impl Goal {
                     && !world.dead_units.contains(&u.tag)
                     && match self.facility {
                         Site::Structure(
-                            OpeningBuilding::TwilightCouncil | OpeningBuilding::CyberneticsCore,
+                            OpeningBuilding::TwilightCouncil
+                            | OpeningBuilding::CyberneticsCore
+                            | OpeningBuilding::Forge
+                            | OpeningBuilding::RoboticsBay,
                         ) => u.powered,
                         Site::BarracksLab => attached_to_barracks(world, u.tag),
                         _ => true,
@@ -154,6 +176,20 @@ impl Step {
         let investment = beneficiaries
             .completed_units()
             .saturating_mul(beneficiaries.price().minerals);
+        Self::observe_investment(goal, world, data, investment)
+    }
+
+    /// General upgrade observer using total mineral investment across a mixed army.
+    pub fn observe_investment(
+        goal: Goal,
+        world: &World,
+        data: &UnitData,
+        investment: u32,
+    ) -> Option<Self> {
+        let slot = goal.slot(world);
+        if goal.facility == Site::Structure(OpeningBuilding::SpawningPool) {
+            return slot.map(|s| Self::Study(goal, s));
+        }
         if investment < goal.upgrade.minerals {
             return None;
         }
@@ -178,6 +214,22 @@ impl Step {
             && lab.prerequisites_ready()
             && lab.open_slots().next().is_some())
         .then_some(Self::Build(building, lab))
+    }
+
+    /// Construct a prerequisite/extra upgrade structure (e.g. Armory for Terran +2/+3,
+    /// or a 2nd Engineering Bay on 3+ bases) when not yet built or in flight.
+    pub fn build_only(
+        building: OpeningBuilding,
+        world: &World,
+        data: &UnitData,
+        goal_count: u32,
+    ) -> Option<Self> {
+        let site = ProductionBuilding::observe_goal(world, data, building, goal_count)?;
+        (!site.goal_already_complete()
+            && !site.observed_pending()
+            && site.prerequisites_ready()
+            && site.open_slots().next().is_some())
+        .then_some(Self::Build(building, site))
     }
 
     pub fn slots(&self) -> impl Iterator<Item = ProductionSlot> + '_ {

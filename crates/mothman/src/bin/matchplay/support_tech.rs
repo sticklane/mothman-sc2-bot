@@ -128,6 +128,28 @@ impl Plan {
         })
     }
 
+    pub fn observe_colossus(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::RoboticsBay,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsBay)?,
+            unit: CombatProduction::observe_colossus(world, data)?,
+        })
+    }
+
+    pub fn observe_lurker(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::LurkerDen,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::LurkerDen)?,
+            unit: CombatProduction::observe_lurker_morph(world, data)?,
+        })
+    }
+
+    pub fn kind(&self) -> OpeningBuilding {
+        self.kind
+    }
+
     pub fn committed(&self) -> bool {
         self.unit.observed_pending() || self.unit.completed_units() > 0
     }

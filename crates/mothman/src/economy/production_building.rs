@@ -21,6 +21,7 @@ pub enum OpeningBuilding {
     Factory,
     Starport,
     EngineeringBay,
+    Armory,
     MissileTurret,
     Gateway,
     Forge,
@@ -36,6 +37,7 @@ pub enum OpeningBuilding {
     ShieldBattery,
     RoachWarren,
     HydraliskDen,
+    LurkerDen,
     Spire,
     SporeCrawler,
     CommandCenter,
@@ -78,6 +80,7 @@ impl OpeningBuilding {
             Self::Factory => 27,
             Self::Starport => 28,
             Self::EngineeringBay => 22,
+            Self::Armory => 29,
             Self::MissileTurret => 23,
             Self::Forge => 63,
             Self::Stargate => 67,
@@ -91,6 +94,7 @@ impl OpeningBuilding {
             Self::ShieldBattery => 1910,
             Self::RoachWarren => 97,
             Self::HydraliskDen => 91,
+            Self::LurkerDen => 504,
             Self::Spire => 92,
             Self::SporeCrawler => 99,
             Self::Hatchery => 86,
@@ -106,6 +110,7 @@ impl OpeningBuilding {
             | Self::Factory
             | Self::Starport
             | Self::EngineeringBay
+            | Self::Armory
             | Self::MissileTurret
             | Self::CommandCenter => 45,
             Self::Gateway
@@ -121,6 +126,7 @@ impl OpeningBuilding {
             | Self::SpawningPool
             | Self::RoachWarren
             | Self::HydraliskDen
+            | Self::LurkerDen
             | Self::Spire
             | Self::SporeCrawler
             | Self::EvolutionChamber
@@ -161,6 +167,7 @@ impl OpeningBuilding {
             Self::Factory => unit.kind == 21,
             Self::Starport => unit.kind == 27,
             Self::EngineeringBay => matches!(unit.kind, 18 | 130 | 132),
+            Self::Armory => unit.kind == 27,
             Self::MissileTurret => unit.kind == 22,
             Self::Forge | Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
@@ -168,6 +175,7 @@ impl OpeningBuilding {
             Self::RoboticsBay => unit.kind == 71 && unit.powered,
             Self::BanelingNest | Self::RoachWarren | Self::SporeCrawler => unit.kind == 89,
             Self::HydraliskDen | Self::Spire => matches!(unit.kind, 100 | 101),
+            Self::LurkerDen => unit.kind == 91,
             Self::Stargate
             | Self::RoboticsFacility
             | Self::TwilightCouncil

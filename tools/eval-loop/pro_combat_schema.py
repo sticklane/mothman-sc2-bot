@@ -726,9 +726,20 @@ def reference_q_critic_from_h2(
     n_bins = int(qc["n_bins"])
     v_min = float(qc["v_min"])
     v_max = float(qc["v_max"])
+    loop_steps = int(qc.get("loop_steps", 1))
     head = qc["heads"][race_idx]
 
-    h_q = _relu(_linear(h2, head["fc1"]))
+    x_inj = _relu(_linear(h2, head["fc1"]))
+    h_q = x_inj
+    if (
+        head.get("loop_ln") is not None
+        and head.get("loop_fc1") is not None
+        and head.get("loop_fc2") is not None
+        and loop_steps >= 1
+    ):
+        for _ in range(loop_steps):
+            u = _layernorm(h_q + x_inj, head["loop_ln"])
+            h_q = h_q + _linear(_relu(_linear(u, head["loop_fc1"])), head["loop_fc2"])
     q_raw = _linear(h_q, head["q_bins"]).astype(np.float32)
     if n_bins == 1:
         q_vals = q_raw.tolist()
@@ -912,6 +923,14 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
         heads = qc.get("heads", ())
         if len(heads) != 3:
             raise ValueError(f"q_critic.heads length {len(heads)} != 3")
+        loop_steps_raw = qc.get("loop_steps", 1)
+        if isinstance(loop_steps_raw, bool) or not isinstance(loop_steps_raw, int) or loop_steps_raw < 1:
+            raise ValueError(f"q_critic.loop_steps must be int >= 1, got {loop_steps_raw!r}")
+        loop_mid_raw = qc.get("loop_mid_dim")
+        if loop_mid_raw is not None and (
+            isinstance(loop_mid_raw, bool) or not isinstance(loop_mid_raw, int) or loop_mid_raw < 1
+        ):
+            raise ValueError(f"q_critic.loop_mid_dim must be int >= 1, got {loop_mid_raw!r}")
         for r_i, head in enumerate(heads):
             fc1_w = np.asarray(head["fc1"]["w"])
             fc1_b = np.asarray(head["fc1"]["b"])
@@ -926,6 +945,27 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
                 v_b = np.asarray(head["v_bins"]["b"])
                 if v_w.shape != (n_bins, h_dim) or v_b.shape != (n_bins,):
                     raise ValueError(f"q_critic.heads[{r_i}].v_bins shape {v_w.shape}/{v_b.shape}")
+            loop_parts = (head.get("loop_ln"), head.get("loop_fc1"), head.get("loop_fc2"))
+            if any(p is not None for p in loop_parts):
+                if not all(p is not None for p in loop_parts):
+                    raise ValueError(
+                        f"q_critic.heads[{r_i}] must define all of loop_ln, loop_fc1, loop_fc2"
+                    )
+                ln_w = np.asarray(head["loop_ln"]["w"])
+                ln_b = np.asarray(head["loop_ln"]["b"])
+                if ln_w.shape != (h_dim,) or ln_b.shape != (h_dim,):
+                    raise ValueError(f"q_critic.heads[{r_i}].loop_ln shape {ln_w.shape}/{ln_b.shape}")
+                l1_w = np.asarray(head["loop_fc1"]["w"])
+                l1_b = np.asarray(head["loop_fc1"]["b"])
+                l2_w = np.asarray(head["loop_fc2"]["w"])
+                l2_b = np.asarray(head["loop_fc2"]["b"])
+                mid_dim = int(loop_mid_raw) if loop_mid_raw is not None else int(l1_b.shape[0])
+                if mid_dim < 1:
+                    raise ValueError(f"q_critic.heads[{r_i}] loop mid_dim < 1")
+                if l1_w.shape != (mid_dim, h_dim) or l1_b.shape != (mid_dim,):
+                    raise ValueError(f"q_critic.heads[{r_i}].loop_fc1 shape {l1_w.shape}/{l1_b.shape}")
+                if l2_w.shape != (h_dim, mid_dim) or l2_b.shape != (h_dim,):
+                    raise ValueError(f"q_critic.heads[{r_i}].loop_fc2 shape {l2_w.shape}/{l2_b.shape}")
     if bundle.get("q_rerank") is not None:
         qr = bundle["q_rerank"]
         beta = float(qr["beta"])

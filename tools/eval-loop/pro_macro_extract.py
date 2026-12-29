@@ -38,6 +38,10 @@ THREAT_60S_LOOPS: int = 1344   # 60.0 seconds privileged ROA-Star lookahead
 MIN_GAME_LOOPS: int = 2688     # >= 2.0 minutes to carry meaningful macro decisions
 FOG_SIGHT_RADIUS: float = 11.5
 MOBILE_MEMORY_LOOPS: int = 672
+NAT_ABSENT_MIN_TICK: int = 3696       # 2:45 at 22.4 loops/sec
+NAT_PRESENT_MAX_TICK: int = 5376      # 4:00 (strictly below 4:30 1-base cutoff)
+NAT_OUTSIDE_MAIN_DIST: float = 10.0   # enemy TownHall >= 10t from opp main proves natural
+NAT_SCOUT_FALLBACK_RADIUS: float = 34.0  # covers [23, 32]t natural ring + 11.5t sight
 
 MACRO_FEATURE_NAMES: tuple[str, ...] = (
     # Matchup & profile (7: 0..6)
@@ -463,7 +467,14 @@ def _extract_perspective_rows(
         if o == opp_side and ut in TOWNHALL_TYPES
     ]
     home_x, home_y = (min(own_halls0)[1], min(own_halls0)[2]) if own_halls0 else (30.0, 30.0)
-    opp_x, opp_y = (min(opp_halls0)[1], min(opp_halls0)[2]) if opp_halls0 else (150.0, 150.0)
+    opp_halls0.sort()
+    opp_x, opp_y = (opp_halls0[0][1], opp_halls0[0][2]) if opp_halls0 else (150.0, 150.0)
+    opp_nat_xy: tuple[float, float] | None = None
+    for _, hx, hy in opp_halls0[1:]:
+        d_nat = math.hypot(hx - opp_x, hy - opp_y)
+        if NAT_OUTSIDE_MAIN_DIST <= d_nat <= 45.0:
+            opp_nat_xy = (hx, hy)
+            break
 
     # Pre-index economy stats ticks if available (from SPlayerStatsEvent on SC2Replays)
     econ_rows = econ_by_side.get(our_side) or []
@@ -474,7 +485,8 @@ def _extract_perspective_rows(
     seen_struct_tags: set[int] = set()
     seen_mobile_last: dict[int, tuple[int, str, float, float]] = {}
     last_scout_tick = -9999
-    seen_nat_by_3m = 0.0
+    seen_nat_present = False
+    scouted_nat_empty = False
     seen_third_by_6m = 0.0
     seen_cloak_ever = 0.0
 
@@ -598,12 +610,15 @@ def _extract_perspective_rows(
 
         # Seen structures (that haven't died)
         opp_live_map = {tag: (cur, ex, ey) for tag, cur, ex, ey, _ in opp_live}
+        seen_e_outside_main = False
         for stag in list(seen_struct_tags):
             if stag not in opp_live_map:
                 continue
             cur, ex, ey = opp_live_map[stag]
             if cur in TOWNHALL_TYPES:
                 seen_e_bases += 1
+                if math.hypot(ex - opp_x, ey - opp_y) >= NAT_OUTSIDE_MAIN_DIST:
+                    seen_e_outside_main = True
             if cur in STATIC_DEF_TYPES:
                 seen_e_static_val += COMBAT_UNIT_VALUE.get(cur, 100.0)
             if cur in AIR_COMBAT_TECH_TYPES:
@@ -629,9 +644,36 @@ def _extract_perspective_rows(
                 if dh <= 28.0:
                     home_threat_val += val
 
-        if tick <= 4032 and seen_e_bases >= 2:
-            seen_nat_by_3m = 1.0
-        if tick <= 8064 and seen_e_bases >= 3:
+        # Slot 35 tri-state natural scouting signal in {-1.0, 0.0, +1.0}:
+        #   +1.0: confirmed enemy expansion TownHall (>=10t from opp main or >=2 seen bases) by 4:00 (5376)
+        #   -1.0: scouted enemy natural zone past 2:45 (3696) with zero observed expansion TownHall
+        #    0.0: unscouted / unknown
+        if tick <= NAT_PRESENT_MAX_TICK and (seen_e_outside_main or seen_e_bases >= 2):
+            seen_nat_present = True
+        if not seen_nat_present and tick >= NAT_ABSENT_MIN_TICK:
+            if opp_nat_xy is not None:
+                nx, ny = opp_nat_xy
+                r2 = FOG_SIGHT_RADIUS * FOG_SIGHT_RADIUS
+                scouted_nat_zone = any(
+                    (ax - nx) * (ax - nx) + (ay - ny) * (ay - ny) <= r2
+                    for ax, ay in vis_pts
+                )
+            else:
+                r2 = NAT_SCOUT_FALLBACK_RADIUS * NAT_SCOUT_FALLBACK_RADIUS
+                scouted_nat_zone = any(
+                    (ax - opp_x) * (ax - opp_x) + (ay - opp_y) * (ay - opp_y) <= r2
+                    for ax, ay in vis_pts
+                )
+            if scouted_nat_zone:
+                scouted_nat_empty = True
+        seen_nat_by_3m = 1.0 if seen_nat_present else (-1.0 if scouted_nat_empty else 0.0)
+
+        if tick <= 8064 and (seen_e_bases >= 3 or (seen_e_bases >= 2 and seen_e_outside_main and len([
+            1 for stag in seen_struct_tags
+            if stag in opp_live_map
+            and opp_live_map[stag][0] in TOWNHALL_TYPES
+            and math.hypot(opp_live_map[stag][1] - opp_x, opp_live_map[stag][2] - opp_y) >= NAT_OUTSIDE_MAIN_DIST
+        ]) >= 2)):
             seen_third_by_6m = 1.0
 
         # Economy snapshot (exact SPlayerStatsEvent if available, else physical worker/base proxy)
@@ -1264,6 +1306,18 @@ def build_macro_dataset(
 
     tr_mask = split == 0
     va_mask = split == 1
+    s35 = X[:, MACRO_FEATURE_NAMES.index("seen_nat_by_3m_flag")]
+
+    def _nat_dist(mask: np.ndarray) -> dict[str, float]:
+        if not mask.any():
+            return {"present": 0.0, "unscouted": 0.0, "absent": 0.0}
+        vals = s35[mask]
+        return {
+            "present": round(float((vals > 0.5).mean()), 4),
+            "unscouted": round(float((np.abs(vals) <= 0.5).mean()), 4),
+            "absent": round(float((vals < -0.5).mean()), 4),
+        }
+
     summary: dict[str, Any] = {
         "out_npz": str(out_npz),
         "feature_dim": int(X.shape[1]),
@@ -1280,6 +1334,12 @@ def build_macro_dataset(
         "threat_pos_rate": {
             THREAT_NAMES[0]: round(float(y_threats[:, 0].mean()), 4),
             THREAT_NAMES[1]: round(float(y_threats[:, 1].mean()), 4),
+        },
+        "nat_signal_distribution": {
+            "pro_one_base": _nat_dist((source == 0) & (y_posture == 0)),
+            "pro_multi_base": _nat_dist((source == 0) & (y_posture != 0)),
+            "aiarena_one_base": _nat_dist((source == 1) & (y_posture == 0)),
+            "aiarena_multi_base": _nat_dist((source == 1) & (y_posture != 0)),
         },
         "intent_counts": {INTENT_NAMES[i]: int((y_intent == i).sum()) for i in range(len(INTENT_NAMES))},
         "finite_check": bool(np.isfinite(X).all() and np.isfinite(r_step).all()),

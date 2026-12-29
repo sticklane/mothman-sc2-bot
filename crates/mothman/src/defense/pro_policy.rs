@@ -1098,9 +1098,19 @@ struct WorkerPolicyV2Weights {
 #[derive(Clone, Debug, Deserialize)]
 struct QHeadWeights {
     fc1: LinearLayer,
+    #[serde(default)]
+    loop_ln: Option<LayerNormParams>,
+    #[serde(default)]
+    loop_fc1: Option<LinearLayer>,
+    #[serde(default)]
+    loop_fc2: Option<LinearLayer>,
     q_bins: LinearLayer,
     #[serde(default)]
     v_bins: Option<LinearLayer>,
+}
+
+fn default_one_usize() -> usize {
+    1
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1109,6 +1119,10 @@ struct QCriticWeights {
     n_bins: usize,
     v_min: f32,
     v_max: f32,
+    #[serde(default = "default_one_usize")]
+    loop_steps: usize,
+    #[serde(default)]
+    loop_mid_dim: Option<usize>,
     heads: [QHeadWeights; 3],
 }
 
@@ -1334,6 +1348,31 @@ impl ProCombatBundle {
                 {
                     return Err("q_critic v_bins shape mismatch".into());
                 }
+                let has_any_loop =
+                    head.loop_ln.is_some() || head.loop_fc1.is_some() || head.loop_fc2.is_some();
+                if has_any_loop {
+                    let (Some(ln), Some(lfc1), Some(lfc2)) =
+                        (&head.loop_ln, &head.loop_fc1, &head.loop_fc2)
+                    else {
+                        return Err(
+                            "q_critic loop head must supply all of loop_ln, loop_fc1, loop_fc2"
+                                .into(),
+                        );
+                    };
+                    let mid = qc.loop_mid_dim.unwrap_or(lfc1.w.len());
+                    if mid == 0
+                        || ln.w.len() != qc.hidden_dim
+                        || ln.b.len() != qc.hidden_dim
+                        || lfc1.w.len() != mid
+                        || lfc1.b.len() != mid
+                        || lfc1.w.iter().any(|r| r.len() != qc.hidden_dim)
+                        || lfc2.w.len() != qc.hidden_dim
+                        || lfc2.b.len() != qc.hidden_dim
+                        || lfc2.w.iter().any(|r| r.len() != mid)
+                    {
+                        return Err("q_critic looped head shape mismatch".into());
+                    }
+                }
             }
         }
         Ok(())
@@ -1535,9 +1574,30 @@ impl ProCombatBundle {
 
         let (q_values, v_value) = if let Some(qc) = &self.q_critic {
             let head = &qc.heads[race];
-            let mut qh = head.fc1.apply(&h2);
-            for v in &mut qh {
+            let mut x_inj = head.fc1.apply(&h2);
+            for v in &mut x_inj {
                 *v = v.max(0.0);
+            }
+            let mut qh = x_inj.clone();
+            if qc.loop_steps >= 1
+                && let (Some(ln), Some(lfc1), Some(lfc2)) =
+                    (&head.loop_ln, &head.loop_fc1, &head.loop_fc2)
+            {
+                let mut u = vec![0.0_f32; qh.len()];
+                for _ in 0..qc.loop_steps {
+                    for ((dst, &hv), &xv) in u.iter_mut().zip(&qh).zip(&x_inj) {
+                        *dst = hv + xv;
+                    }
+                    ln.apply_in_place(&mut u, 1e-5);
+                    let mut mid = lfc1.apply(&u);
+                    for v in &mut mid {
+                        *v = v.max(0.0);
+                    }
+                    let delta = lfc2.apply(&mid);
+                    for (hv, &dv) in qh.iter_mut().zip(&delta) {
+                        *hv += dv;
+                    }
+                }
             }
             let q_raw = head.q_bins.apply(&qh);
             let mut q_vals = [0.0_f32; NUM_ACTIONS];
@@ -3240,6 +3300,103 @@ impl ProPolicyState {
                         intent: Intent::Escape,
                         move_dir: None,
                     });
+                }
+
+                // (1b) Active ground-hazard step-out (incl. friendly & enemy Corrosive Bile
+                // Effect.id == 11, Psionic Storm, Nuke, Lurker Spines, Disruptor Nova): if a
+                // ground unit did not Blink out and is standing inside a live hazard, step cleanly
+                // outside its radius rather than continuing to attack inside falling AoE damage.
+                if maybe_decision.is_none()
+                    && in_hazard
+                    && !unit.flying
+                    && !immobile
+                    && let Some(hz) = hazards
+                        .iter()
+                        .filter(|h| {
+                            distance_sq(xy(unit), h.point)
+                                < (h.radius + f64::from(unit.radius)).powi(2)
+                        })
+                        .min_by(|a, b| {
+                            distance_sq(xy(unit), a.point)
+                                .total_cmp(&distance_sq(xy(unit), b.point))
+                        })
+                {
+                    let start = xy(unit);
+                    let dist_c = distance_sq(start, hz.point).sqrt();
+                    let esc_angle = if dist_c > 0.15 {
+                        direction(hz.point, start)
+                    } else if let Some((hx, hy)) = home_pos {
+                        direction(start, (f64::from(hx), f64::from(hy)))
+                    } else {
+                        direction(xy(nearest_enemy), start)
+                    };
+                    let step_len =
+                        (hz.radius + f64::from(unit.radius) + 1.25 - dist_c).clamp(2.2, 5.0);
+                    if let Some((rx, ry)) = resolve_move_destination(
+                        world, data, map, unit, esc_angle, step_len, hazards,
+                    )
+                    .or_else(|| {
+                        let fallback_angle = esc_angle + std::f64::consts::FRAC_PI_2;
+                        resolve_move_destination(
+                            world,
+                            data,
+                            map,
+                            unit,
+                            fallback_angle,
+                            step_len,
+                            hazards,
+                        )
+                    }) {
+                        let target = Target::Point {
+                            x: rx as f32,
+                            y: ry as f32,
+                        };
+                        if !has_equivalent_active_order(unit, MOVE, target) {
+                            chosen = 5;
+                            maybe_decision = Some(UnitDecision {
+                                tag,
+                                kind: unit.kind,
+                                ability: MOVE,
+                                target,
+                                intent: Intent::Escape,
+                                move_dir: Some((esc_angle.cos(), esc_angle.sin())),
+                            });
+                        }
+                    }
+                }
+
+                // (1c) Medivac static-AA suicide avoidance: peel immediately out of enemy
+                // Missile Turret (23), Photon Cannon (66), or Spore Crawler (99) firing radius.
+                if maybe_decision.is_none()
+                    && unit.kind == 54
+                    && let Some(&(aa, aa_reach)) =
+                        nearest_static_aa_threat(xy(unit), &front_ctx.enemy_aa_threats, 1.25)
+                {
+                    let start = xy(unit);
+                    let away = direction(xy(aa), start);
+                    let desired = step(xy(aa), away, aa_reach + 2.5);
+                    let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                    let gx = desired
+                        .0
+                        .clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+                    let gy = desired
+                        .1
+                        .clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+                    let target = Target::Point {
+                        x: gx as f32,
+                        y: gy as f32,
+                    };
+                    if !has_equivalent_active_order(unit, MOVE, target) {
+                        chosen = 5;
+                        maybe_decision = Some(UnitDecision {
+                            tag,
+                            kind: unit.kind,
+                            ability: MOVE,
+                            target,
+                            intent: Intent::Escape,
+                            move_dir: unit_direction_vec(start, (gx, gy)),
+                        });
+                    }
                 }
 
                 // (2) Prevent suicidal forward Blink into melee/short-range threats (<= 3.5t range,
@@ -5704,6 +5861,22 @@ struct FrontContext<'a> {
     reserved_aoe_points: Vec<Point>,
 }
 
+fn nearest_static_aa_threat<'a, 'b>(
+    pos: Point,
+    threats: &'b [(&'a Unit, f64)],
+    margin: f64,
+) -> Option<&'b (&'a Unit, f64)> {
+    threats
+        .iter()
+        .filter(|&&(aa, r)| {
+            matches!(aa.kind, 23 | 66 | 99)
+                && aa.progress >= 1.0
+                && !aa.lifted()
+                && distance_sq(pos, xy(aa)) < (r + margin).powi(2)
+        })
+        .min_by(|a, b| distance_sq(pos, xy(a.0)).total_cmp(&distance_sq(pos, xy(b.0))))
+}
+
 fn build_front_context<'a>(
     world: &World,
     data: &UnitData,
@@ -6762,6 +6935,16 @@ fn execute_action(
             };
             let (mut x, mut y) =
                 resolve_move_destination(world, data, map, unit, angle, step_len, hazards)?;
+            if unit.kind == 54
+                && let Some(&(aa, aa_reach)) =
+                    nearest_static_aa_threat((x, y), &front_ctx.enemy_aa_threats, 1.5)
+            {
+                let away = direction(xy(aa), (x, y));
+                let safe = step(xy(aa), away, aa_reach + 2.5);
+                let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+                x = safe.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+                y = safe.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+            }
             if unit.flying && matches!(chosen, 5 | 6) {
                 let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
                 if hi_x.saturating_sub(lo_x) >= 20 && hi_y.saturating_sub(lo_y) >= 20 {
@@ -11233,6 +11416,186 @@ mod tests {
         assert!(
             !sieged_tank_friendly_splash_unsafe(&w_ff, &data_ff, &tank, &ling, &[], &[&ling]),
             "SiegeTankSieged should target isolated Zergling freely"
+        );
+    }
+
+    #[test]
+    fn v28b_looped_q_critic_allied_bile_dodge_and_medivac_static_aa_peel() {
+        // 1. Contract A looped QCriticWeights (loop_steps=3) changes output vs legacy loop_ln=None
+        //    and validates cleanly.
+        let mut bundle = synthetic_test_bundle([0.0; NUM_ACTIONS], None);
+        let mk_head = |looped: bool| QHeadWeights {
+            fc1: LinearLayer {
+                w: vec![vec![0.02; HEAD_HIDDEN_DIM]; 4],
+                b: vec![0.1, 0.2, 0.3, 0.4],
+            },
+            loop_ln: looped.then(|| LayerNormParams {
+                w: vec![1.0; 4],
+                b: vec![0.0; 4],
+            }),
+            loop_fc1: looped.then(|| LinearLayer {
+                w: vec![vec![0.15; 4]; 3],
+                b: vec![0.05; 3],
+            }),
+            loop_fc2: looped.then(|| LinearLayer {
+                w: vec![vec![0.2; 3]; 4],
+                b: vec![0.02; 4],
+            }),
+            q_bins: LinearLayer {
+                w: vec![vec![0.25; 4]; NUM_ACTIONS],
+                b: (0..NUM_ACTIONS).map(|i| i as f32 * 0.01).collect(),
+            },
+            v_bins: Some(LinearLayer {
+                w: vec![vec![0.2; 4]],
+                b: vec![0.05],
+            }),
+        };
+        let input = ForwardInput {
+            race_idx: 0,
+            actor_kind_idx: 1,
+            prev_orders: [0; PREV_HISTORY_LEN],
+            actor_feats: [0.2; ACTOR_FEAT_DIM],
+            enemy_kind_idx: [0; K_ENEMIES],
+            enemy_mask: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            enemy_feats: [[0.1; ENEMY_FEAT_DIM]; K_ENEMIES],
+            ally_kind_idx: [0; K_ALLIES],
+            ally_mask: [0.0; K_ALLIES],
+            ally_feats: [[0.0; ALLY_FEAT_DIM]; K_ALLIES],
+        };
+        bundle.q_critic = Some(QCriticWeights {
+            hidden_dim: 4,
+            n_bins: 1,
+            v_min: -1.0,
+            v_max: 1.0,
+            loop_steps: 1,
+            loop_mid_dim: None,
+            heads: [mk_head(false), mk_head(false), mk_head(false)],
+        });
+        bundle.validate().expect("legacy q_critic valid");
+        let out_legacy = bundle.forward(&input, false);
+
+        bundle.q_critic = Some(QCriticWeights {
+            hidden_dim: 4,
+            n_bins: 1,
+            v_min: -1.0,
+            v_max: 1.0,
+            loop_steps: 3,
+            loop_mid_dim: Some(3),
+            heads: [mk_head(true), mk_head(true), mk_head(true)],
+        });
+        bundle.validate().expect("looped q_critic valid");
+        let out_loop3 = bundle.forward(&input, false);
+        assert!(
+            (out_loop3.v_value.unwrap() - out_legacy.v_value.unwrap()).abs() > 1e-3,
+            "looped Q-critic residual steps must refine V(s)"
+        );
+
+        // 2. Melee ally standing inside a friendly Corrosive Bile (Effect.id == 11, alliance == 1)
+        //    steps cleanly out (Intent::Escape, MOVE) even when policy prefers DirectTarget.
+        let mut atk_bias = [-10.0_f32; NUM_ACTIONS];
+        atk_bias[3] = 8.0; // strong DirectTarget bias
+        let mut st_bile =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
+        let mut data = UnitData::default();
+        data.units.insert(
+            105,
+            UnitType {
+                ground_range: 0.1,
+                movement_speed: 4.13,
+                mineral_cost: 25,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            54,
+            UnitType {
+                movement_speed: 3.5,
+                mineral_cost: 100,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            23,
+            UnitType {
+                structure: true,
+                air_range: 7.0,
+                mineral_cost: 100,
+                ..Default::default()
+            },
+        );
+        let map = test_map([0xff; 32]);
+        let mut w_bile = World {
+            tick: 240,
+            ..Default::default()
+        };
+        let mut ling = unit(10, 105, 8.0, 8.0);
+        ling.radius = 0.375;
+        w_bile.allies.insert(10, ling);
+        w_bile.enemies.insert(200, unit(200, 48, 9.0, 8.0));
+        w_bile.effects.push(crate::world::Effect {
+            id: 11,
+            alliance: 1, // friendly Corrosive Bile!
+            positions: vec![(8.2, 8.0)],
+            radius: 1.5,
+            owner: 1,
+        });
+        st_bile.observe(&w_bile);
+        let hz = crate::defense::hazards(&w_bile);
+        let bile_props = st_bile.plan_front(
+            &FramePerception::new(&w_bile),
+            &data,
+            &map,
+            &[10],
+            &hz,
+            true,
+        );
+        assert!(
+            bile_props
+                .iter()
+                .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape),
+            "melee Zergling inside friendly Corrosive Bile must step out, got {bile_props:?}"
+        );
+
+        // 3. Medivac (54) inside enemy Missile Turret (23) static-AA range peels outside AA reach.
+        let mut noop_bias = [-10.0_f32; NUM_ACTIONS];
+        noop_bias[0] = 8.0; // policy prefers NoOp
+        let mut st_med =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, noop_bias, None);
+        let mut w_med = World {
+            tick: 240,
+            ..Default::default()
+        };
+        let mut med = unit(30, 54, 7.0, 8.0);
+        med.flying = true;
+        med.radius = 0.75;
+        let mut turret = unit(300, 23, 12.0, 8.0);
+        turret.progress = 1.0;
+        turret.radius = 0.75;
+        w_med.allies.insert(30, med);
+        w_med.enemies.insert(300, turret);
+        st_med.observe(&w_med);
+        let med_props =
+            st_med.plan_front(&FramePerception::new(&w_med), &data, &map, &[30], &[], true);
+        assert!(
+            med_props.iter().any(|p| {
+                p.order.ability == MOVE
+                    && p.intent == Intent::Escape
+                    && p.order
+                        .point
+                        .is_some_and(|(x, y)| (x - 12.0).hypot(y - 8.0) >= 9.0)
+            }),
+            "Medivac inside Missile Turret AA range must peel cleanly outside turret range, got {med_props:?}"
         );
     }
 }
