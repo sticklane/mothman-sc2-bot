@@ -10,6 +10,7 @@ use crate::{
 use std::error::Error;
 
 const WARP_GATE: u32 = 133;
+const WARP_PRISM_PHASING: u32 = 136;
 
 fn online(world: &World, u: &Unit) -> bool {
     u.tag != 0
@@ -22,33 +23,125 @@ fn online(world: &World, u: &Unit) -> bool {
         && !world.dead_units.contains(&u.tag)
 }
 
-fn sites(world: &World, data: &UnitData, history: &EnemyStructureHistory) -> Vec<(f32, f32)> {
-    let mut pylons = world
+fn online_prism(world: &World, u: &Unit) -> bool {
+    u.tag != 0
+        && u.kind == WARP_PRISM_PHASING
+        && u.progress >= 1.
+        && u.progress.is_finite()
+        && u.health > 0.
+        && u.health.is_finite()
+        && !u.hallucination
+        && !world.dead_units.contains(&u.tag)
+}
+
+fn is_fast_warp_pylon(world: &World, pylon: &Unit) -> bool {
+    world.allies.values().any(|u| {
+        matches!(u.kind, 59 | 62 | 133)
+            && online(world, u)
+            && (u.x - pylon.x).hypot(u.y - pylon.y) <= 6.5
+    })
+}
+
+fn sites(
+    world: &World,
+    data: &UnitData,
+    history: &EnemyStructureHistory,
+    focus: Option<(f32, f32)>,
+) -> Vec<(f32, f32)> {
+    // 1. Check if any friendly Nexus is under active local threat -> defensive fast-warp first!
+    let threatened_base: Option<(f32, f32)> = world
+        .allies
+        .values()
+        .filter(|u| u.kind == 59 && online(world, u))
+        .find(|base| {
+            world.enemies.values().any(|e| {
+                e.health > 0.
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && (e.x - base.x).hypot(e.y - base.y) <= 16.0
+                    && data
+                        .units
+                        .get(&e.kind)
+                        .is_some_and(|k| !k.structure && (k.ground_range > 0. || k.air_range > 0.))
+            })
+        })
+        .map(|b| (b.x, b.y));
+
+    let home = super::building::home_hall(world).map(|h| (h.x, h.y));
+    let mut sources: Vec<(u8, u32, u64, f32, f32, bool)> = Vec::new();
+
+    // Tier 0 (defensive fast-warp) & Tier 2 (safe fast-warp forward/home Pylons).
+    for p in world
         .allies
         .values()
         .filter(|u| matches!(u.kind, 60 | 894) && online(world, u) && !history.under_fire(data, u))
-        .collect::<Vec<_>>();
-    // The closest home Pylons usually give short, safe reinforcement paths.
-    let home = super::building::home_hall(world);
-    pylons.sort_by_key(|u| {
-        (
-            home.map_or(0, |h| (h.x - u.x).hypot(h.y - u.y) as u32),
-            u.tag,
-        )
-    });
+    {
+        let fast = is_fast_warp_pylon(world, p);
+        let (tier, dist_score) = if let Some((bx, by)) = threatened_base
+            && (p.x - bx).hypot(p.y - by) <= 14.5
+        {
+            (if fast { 0 } else { 1 }, (p.x - bx).hypot(p.y - by) as u32)
+        } else if let Some((fx, fy)) = focus {
+            (if fast { 3 } else { 4 }, (p.x - fx).hypot(p.y - fy) as u32)
+        } else {
+            (
+                if fast { 3 } else { 4 },
+                home.map_or(0, |(hx, hy)| (hx - p.x).hypot(hy - p.y) as u32),
+            )
+        };
+        sources.push((tier, dist_score, p.tag, p.x, p.y, false));
+    }
+
+    // Tier 1/2: Safe phased Warp Prism (136) gives 4-second fast forward warp-ins anywhere!
+    for prism in world.allies.values().filter(|u| online_prism(world, u)) {
+        let under_aa = world.enemies.values().any(|e| {
+            e.health > 0.
+                && !e.hallucination
+                && !world.dead_units.contains(&e.tag)
+                && data.units.get(&e.kind).is_some_and(|k| {
+                    k.air_range > 0.
+                        && (e.x - prism.x).hypot(e.y - prism.y) <= k.air_range + e.radius + 1.5
+                })
+        });
+        if under_aa {
+            continue;
+        }
+        let tier = if threatened_base.is_some() { 2 } else { 1 };
+        let dist_score = focus
+            .or(home)
+            .map_or(0, |(fx, fy)| (prism.x - fx).hypot(prism.y - fy) as u32);
+        sources.push((tier, dist_score, prism.tag, prism.x, prism.y, true));
+    }
+
+    sources.sort_by_key(|&(tier, d, tag, _, _, _)| (tier, d, tag));
+
     let mut points = Vec::new();
-    for p in pylons {
-        for (a, b) in [
-            (3., 0.),
-            (-3., 0.),
-            (0., 3.),
-            (0., -3.),
-            (2., 2.),
-            (-2., 2.),
-            (2., -2.),
-            (-2., -2.),
-        ] {
-            let (x, y) = (p.x + a, p.y + b);
+    for (_, _, _, sx, sy, is_prism) in sources {
+        let offsets: &[(f32, f32)] = if is_prism {
+            &[
+                (2.2, 0.),
+                (-2.2, 0.),
+                (0., 2.2),
+                (0., -2.2),
+                (1.6, 1.6),
+                (-1.6, 1.6),
+                (1.6, -1.6),
+                (-1.6, -1.6),
+            ]
+        } else {
+            &[
+                (3., 0.),
+                (-3., 0.),
+                (0., 3.),
+                (0., -3.),
+                (2., 2.),
+                (-2., 2.),
+                (2., -2.),
+                (-2., -2.),
+            ]
+        };
+        for &(a, b) in offsets {
+            let (x, y) = (sx + a, sy + b);
             // Warp placement queries can accept occupied ground. Leave room
             // for a full-sized ground unit, including around mineral lines.
             if world
@@ -92,6 +185,17 @@ pub fn prepare<'a>(
     history: &EnemyStructureHistory,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
+    prepare_with_focus(game, world, data, history, None, lines)
+}
+
+pub fn prepare_with_focus<'a>(
+    game: &mut LocalGame,
+    world: &World,
+    data: &UnitData,
+    history: &EnemyStructureHistory,
+    focus: Option<(f32, f32)>,
+    lines: impl Iterator<Item = &'a mut CombatProduction>,
+) -> Result<(), Box<dyn Error>> {
     let mut gates: Vec<_> = world
         .allies
         .values()
@@ -123,7 +227,7 @@ pub fn prepare<'a>(
             .collect();
         let Some(first) = slots.first() else { continue };
         let mut points = points
-            .get_or_insert_with(|| sites(world, data, history))
+            .get_or_insert_with(|| sites(world, data, history, focus))
             .clone();
         world.placement_failures.exclude(ability, &mut points);
         let valid = game.placements(ability, first.producer.0, &points)?;
@@ -161,12 +265,12 @@ mod tests {
         let history = EnemyStructureHistory::default();
         let p = unit(1, 60);
         w.allies.insert(1, p);
-        let first = sites(&w, &data, &history)[0];
+        let first = sites(&w, &data, &history, None)[0];
         let mut blocker = unit(2, 341);
         blocker.x = first.0;
         blocker.y = first.1;
         w.neutral.insert(2, blocker);
-        assert!(!sites(&w, &data, &history).contains(&first));
+        assert!(!sites(&w, &data, &history, None).contains(&first));
         w.neutral.clear();
         data.units.insert(
             48,
@@ -176,10 +280,29 @@ mod tests {
             },
         );
         w.enemies.insert(3, unit(3, 48));
-        assert!(sites(&w, &data, &history).is_empty());
+        assert!(sites(&w, &data, &history, None).is_empty());
         w.enemies.clear();
         w.dead_units.push(1);
-        assert!(sites(&w, &data, &history).is_empty());
+        assert!(sites(&w, &data, &history, None).is_empty());
+
+        // Phased Warp Prism (136) unlocks forward warp points ahead of distant home Pylons.
+        let mut w2 = World::default();
+        let mut pylon = unit(10, 60);
+        pylon.x = 10.0;
+        pylon.y = 10.0;
+        let mut prism = unit(11, WARP_PRISM_PHASING);
+        prism.flying = true;
+        prism.x = 70.0;
+        prism.y = 70.0;
+        w2.allies.insert(10, pylon);
+        w2.allies.insert(11, prism);
+        let pts = sites(&w2, &data, &history, Some((75.0, 75.0)));
+        assert!(!pts.is_empty());
+        assert!(
+            (pts[0].0 - 70.0).hypot(pts[0].1 - 70.0) <= 3.5,
+            "phased Warp Prism should rank first for forward warp-ins, got {:?}",
+            pts[0]
+        );
     }
 
     #[test]

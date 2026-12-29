@@ -226,6 +226,7 @@ impl SupplyOpening {
 pub(super) struct Decision {
     pub placement: Option<bool>,
     pub book: Option<&'static str>,
+    pub anchor_failed: Option<(u64, u32)>,
 }
 
 pub struct Frame {
@@ -245,6 +246,7 @@ pub struct Frame {
     pub(super) orbital_pending: bool,
     pub(super) battery: Option<super::battery::Support>,
     air_site: Option<super::air_site::Plan>,
+    pub(super) anchor_site: Option<super::air_site::Plan>,
     pub(super) shelter: bool,
     pub(super) prefer_army: bool,
     pub(super) mobility: Option<Step>,
@@ -261,11 +263,14 @@ pub struct Frame {
     pub(super) medivac: Option<super::support_tech::Plan>,
     pub(super) hydra: Option<super::support_tech::Plan>,
     pub(super) splash: Option<super::support_tech::Plan>,
+    pub(super) comp_unit: Option<super::support_tech::Plan>,
     pub(super) ravager: Option<CombatProduction>,
     pub(super) detector: Option<CombatProduction>,
     pub(super) extra_lab: Option<CombatProduction>,
     pub(super) extra_queens: u32,
     pub(super) macro_tech_priority: bool,
+    pub(super) trim_workers: bool,
+    pub(super) remax_infra: bool,
     reaper_capped: bool,
     midgame: bool,
     early_midgame: bool,
@@ -412,7 +417,22 @@ impl Frame {
     }
 
     pub(super) fn hire_target(&self) -> u32 {
-        self.workers_wanted.min(self.worker_limit)
+        let mut cap = self.workers_wanted.min(self.worker_limit);
+        if self.early_midgame {
+            let pro_cap = match self.race {
+                WorkerRace::Terran => 64,
+                WorkerRace::Protoss | WorkerRace::Zerg => 72,
+            };
+            cap = cap.min(pro_cap);
+            if self.trim_workers {
+                let endgame_cap = match self.race {
+                    WorkerRace::Terran => 42,
+                    WorkerRace::Protoss | WorkerRace::Zerg => 56,
+                };
+                cap = cap.min(endgame_cap);
+            }
+        }
+        cap
     }
 
     // A free town hall can train workers for the planned geyser while the
@@ -533,12 +553,19 @@ impl Frame {
         let goal = if race == WorkerRace::Zerg {
             1
         } else if expand {
-            // Grow beyond the opening roughly once per half mineral line plus mineral-bank overflow
-            // so 4-6 base Terran/Protoss economies never float 5k-15k minerals without exhausting
-            // main-base placement space.
+            // Grow beyond the opening roughly once per half mineral line plus mineral-bank overflow.
+            // Past 5:00 when banked or high supply, unlock full pro remax infrastructure (up to 18
+            // Gateways for Protoss, 14 Barracks for Terran) while preserving 0-5m openings verbatim.
+            let max_sites = if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                && (world.minerals >= 1500 || world.food_used >= 175)
+            {
+                if race == WorkerRace::Protoss { 18 } else { 14 }
+            } else {
+                10
+            };
             (workers.workers_including_orders().saturating_add(hidden) / 8)
                 .saturating_add(world.minerals / 750)
-                .clamp(3, 10)
+                .clamp(3, max_sites)
         } else {
             3
         };
@@ -603,6 +630,12 @@ impl Frame {
                     && inc.gas_workers >= GasProduction::WORKERS_PER_SITE
                 {
                     target = target.max(2);
+                }
+                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                    && inc.ready_bases >= 3
+                    && inc.mineral_workers >= 34
+                {
+                    target = target.max(inc.ready_bases.min(4));
                 }
             }
             let gas = GasProduction::observe_goal(world, data, race, target, |site| {
@@ -696,11 +729,14 @@ impl Frame {
             medivac: None,
             hydra: None,
             splash: None,
+            comp_unit: None,
             ravager: None,
             detector: None,
             extra_lab: None,
             extra_queens: 0,
             macro_tech_priority: false,
+            trim_workers: false,
+            remax_infra: false,
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
             early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
@@ -718,6 +754,7 @@ impl Frame {
             orbital_pending: false,
             battery: None,
             air_site: None,
+            anchor_site: None,
             shelter: mothman::local::building::exposed_home(world, data),
             prefer_army: false,
             opening: None,
@@ -921,6 +958,11 @@ impl Frame {
                 .chain(self.building.open_slots())
                 .chain(self.battery.iter().flat_map(|s| s.building.open_slots()))
                 .chain(self.air_site.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.anchor_site
+                        .iter()
+                        .flat_map(|s| s.building.open_slots()),
+                )
                 .chain(self.natural.iter().flat_map(ProductionBuilding::open_slots))
                 .chain(self.gas.iter().flat_map(GasProduction::open_slots))
                 .chain(self.research.iter().flat_map(|(_, b)| b.open_slots()))
@@ -963,6 +1005,13 @@ impl Frame {
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::open_slots),
                 )
+                .chain(self.comp_unit.iter().flat_map(|s| s.building.open_slots()))
+                .chain(
+                    self.comp_unit
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::open_slots),
+                )
                 .chain(self.combat.open_slots())
                 .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
             self.workers
@@ -994,6 +1043,12 @@ impl Frame {
                 )
                 .chain(
                     self.splash
+                        .iter()
+                        .flat_map(|s| s.products())
+                        .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.comp_unit
                         .iter()
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::occupied_producers),
@@ -1333,9 +1388,14 @@ impl Frame {
         };
         let pending = self.supply.started_count();
         let capacity = self.supply.capacity() * pending;
+        let cap_target = if self.early_midgame && self.remax_infra {
+            216
+        } else {
+            200
+        };
         if (pending == 0 && urgent == 1)
             || !self.supply.can_start(pending + 1)
-            || world.food_cap + capacity >= 200
+            || world.food_cap + capacity >= cap_target
             || self.opening.is_some()
             || self.shelter
             || self.worker_raid
@@ -1719,8 +1779,14 @@ impl Frame {
             .unwrap_or_default();
         if self.midgame || (self.early_midgame && self.race == WorkerRace::Terran) {
             // Past 6:00 (or 5:00 for Terran 2nd Refinery / early Stim), mid-game tech requires
-            // >= 100 gas; do not wait for a full town-hall mineral escrow once gas_goal approved it.
-            return bank.gas < next.max(100) && bank.minerals >= price.minerals + 150;
+            // >= 100 gas (and 3rd/4th geyser on 3+ bases when gas < 250); do not wait for a
+            // full town-hall mineral escrow once gas_goal approved it.
+            let gas_thresh = if self.race == WorkerRace::Zerg {
+                next.max(220)
+            } else {
+                next.max(150)
+            };
+            return bank.gas < gas_thresh && bank.minerals >= price.minerals + 150;
         }
         // A temporary gas shortage must not spend the next town hall's minerals.
         bank.gas < next
@@ -2355,6 +2421,40 @@ impl Frame {
                     .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Orbital)));
             }
         }
+        if self.rush.is_none()
+            && let Some((ability, price, candidates)) =
+                self.planetary_fortress_purchase(world, data, bank, build_natural)
+        {
+            let purchase = Purchase {
+                price,
+                count: 1,
+                candidates: &candidates,
+                claim: Claim::Producer,
+                upgrade: None,
+            };
+            if !ledger.preview(purchase).is_empty() {
+                return Ok(ledger
+                    .reserve(purchase)
+                    .map(|r| PurchasePlan::Morph(r, ability, HallMorph::PlanetaryFortress)));
+            }
+        }
+        if self.rush.is_none()
+            && let Some((ability, price, candidates)) =
+                self.hive_purchase(world, data, bank, build_natural)
+        {
+            let purchase = Purchase {
+                price,
+                count: 1,
+                candidates: &candidates,
+                claim: Claim::Producer,
+                upgrade: None,
+            };
+            if !ledger.preview(purchase).is_empty() {
+                return Ok(ledger
+                    .reserve(purchase)
+                    .map(|r| PurchasePlan::Morph(r, ability, HallMorph::Hive)));
+            }
+        }
         let next_unit = self.next_defender(bank);
         let expand = build_natural != super::natural::Action::Save
             && !(self.pair_due && can_train_pair)
@@ -2717,6 +2817,51 @@ impl Frame {
                     .map(|r| PurchasePlan::Building(plan.kind(), r)));
             }
         }
+        // Pro composition counter units (Ghost, Viking, Widow Mine, High Templar, Warp Prism,
+        // Baneling, Corruptor, Viper, Ultralisk) driven by MacroMeta v3 comp head + army gaps.
+        if !counter_air
+            && (!self.threatened || midgame_tech_ready || self.macro_tech_priority)
+            && build_natural == super::natural::Action::Wait
+            && let Some(plan) = &self.comp_unit
+        {
+            let c_bank = ledger.available();
+            use super::support_tech::Decision;
+            if let Decision::Train(product) =
+                plan.decide(game, world, data, c_bank, false, self.shelter)?
+            {
+                return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+            } else if !plan.building.goal_already_complete()
+                && !plan.building.observed_pending()
+                && plan.building.needs_site()
+                && plan.building.prerequisites_ready()
+                && plan.building.open_slots().next().is_some()
+                && c_bank.minerals >= plan.building.price().minerals
+                && c_bank.gas >= plan.building.price().gas
+                && let Some(site) =
+                    production_site(game, world, data, &plan.building, self.shelter)?
+            {
+                return Ok(plan
+                    .building
+                    .reserve(ledger, site)
+                    .map(|r| PurchasePlan::Building(plan.kind(), r)));
+            }
+        }
+        // 0-supply static defense anchors (Nat/3rd Shield Batteries, outer Cannons, Bunkers,
+        // Sensor Towers, outer Turrets, Spine/Spore forests) strictly past 5:00.
+        if self.early_midgame
+            && build_natural == super::natural::Action::Wait
+            && let Some(plan) = &self.anchor_site
+            && ledger.available().minerals >= plan.building.price().minerals
+            && ledger.available().gas >= plan.building.price().gas
+        {
+            if let Some(site) = plan.target(game, world, data)? {
+                return Ok(plan
+                    .building
+                    .reserve(ledger, site)
+                    .map(|r| PurchasePlan::Building(plan.kind, r)));
+            }
+            decision.anchor_failed = Some((plan.base_tag().unwrap_or(0), plan.kind.kind()));
+        }
         if !counter_air
             && (!self.threatened || midgame_tech_ready)
             && build_natural == super::natural::Action::Wait
@@ -2760,6 +2905,31 @@ impl Frame {
             && let Some(site) = &self.natural
         {
             ledger.protect(site.price());
+        }
+        // Protoss gas-heavy army preference: when floating gas (>= 350g) with low minerals
+        // (< 300m) and a gas-spending line (Stalker/Immortal/Colossus/HT) has an idle slot,
+        // briefly defer pure-mineral Zealots so minerals fund Stalkers/Immortals/Colossi/HTs.
+        if self.race == WorkerRace::Protoss
+            && self.early_midgame
+            && !self.threatened
+            && ledger.available().gas >= 350
+            && ledger.available().minerals < 300
+        {
+            let has_gas_line_ready = self
+                .advanced
+                .iter()
+                .chain(self.support.iter().map(|s| &s.unit))
+                .chain(self.splash.iter().map(|s| &s.unit))
+                .chain(self.comp_unit.iter().map(|s| &s.unit))
+                .any(|p| {
+                    p.prerequisites_ready()
+                        && p.price().gas > 0
+                        && p.open_slots().next().is_some()
+                        && bank.supply_halves >= p.price().supply_halves
+                });
+            if has_gas_line_ready {
+                return Ok(None);
+            }
         }
         Ok(self.combat.reserve_idle(ledger).map(PurchasePlan::Army))
     }

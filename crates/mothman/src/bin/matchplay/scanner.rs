@@ -144,7 +144,7 @@ fn cloak_scan_target<'a>(world: &'a World, data: &UnitData) -> Option<&'a Unit> 
                     a.health > 0.0
                         && !a.hallucination
                         && !world.dead_units.contains(&a.tag)
-                        && (a.x - e.x).hypot(a.y - e.y) <= 14.0
+                        && (a.x - e.x).hypot(a.y - e.y) <= 24.0
                         && (mothman::perception::town_hall(a, world)
                             || data.units.get(&a.kind).is_some_and(|k| {
                                 !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)

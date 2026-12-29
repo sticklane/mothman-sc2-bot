@@ -8,29 +8,43 @@ use mothman::{
 
 pub const STIM: u32 = Upgrade::STIM;
 pub const COMBAT_SHIELD: u32 = 16;
+pub const CONCUSSIVE_SHELLS: u32 = 17;
+pub const PERSONAL_CLOAKING: u32 = 25;
+pub const DRILLING_CLAWS: u32 = 122;
 pub const TERRAN_INFANTRY_WEAPONS_1: u32 = 7;
 pub const TERRAN_INFANTRY_WEAPONS_2: u32 = 8;
 pub const TERRAN_INFANTRY_WEAPONS_3: u32 = 9;
 pub const TERRAN_INFANTRY_ARMOR_1: u32 = 11;
 pub const TERRAN_INFANTRY_ARMOR_2: u32 = 12;
 pub const TERRAN_INFANTRY_ARMOR_3: u32 = 13;
+pub const WARP_GATE_RESEARCH: u32 = 84;
 pub const PROTOSS_GROUND_WEAPONS_1: u32 = 39;
 pub const PROTOSS_GROUND_WEAPONS_2: u32 = 40;
 pub const PROTOSS_GROUND_WEAPONS_3: u32 = 41;
 pub const PROTOSS_GROUND_ARMOR_1: u32 = 42;
 pub const PROTOSS_GROUND_ARMOR_2: u32 = 43;
 pub const PROTOSS_GROUND_ARMOR_3: u32 = 44;
+pub const PROTOSS_SHIELDS_1: u32 = 45;
+pub const PROTOSS_SHIELDS_2: u32 = 46;
+pub const PROTOSS_SHIELDS_3: u32 = 47;
 pub const EXTENDED_THERMAL_LANCE: u32 = 50;
+pub const PSI_STORM: u32 = 52;
 pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
+pub const ADRENAL_GLANDS: u32 = 65;
 pub const METABOLIC_BOOST: u32 = 66;
+pub const CENTRIFUGAL_HOOKS: u32 = 75;
 pub const GLIAL: u32 = 2;
+pub const CHITINOUS_PLATING: u32 = 4;
+pub const ANABOLIC_SYNTHESIS: u32 = 88;
 pub const ZERG_CARAPACE_1: u32 = 56;
 pub const ZERG_CARAPACE_2: u32 = 57;
 pub const ZERG_CARAPACE_3: u32 = 58;
 pub const ZERG_MISSILE_1: u32 = 59;
 pub const ZERG_MISSILE_2: u32 = 60;
 pub const ZERG_MISSILE_3: u32 = 61;
+pub const LURKER_RANGE: u32 = 127;
+pub const ADAPTIVE_TALONS: u32 = 293;
 pub const GROOVED_SPINES: u32 = 134;
 pub const MUSCULAR_AUGMENTS: u32 = 135;
 
@@ -38,6 +52,7 @@ pub const MUSCULAR_AUGMENTS: u32 = 135;
 pub enum Site {
     Structure(OpeningBuilding),
     BarracksLab,
+    FactoryLab,
 }
 
 impl Site {
@@ -45,8 +60,22 @@ impl Site {
         match self {
             Self::Structure(building) => building.kind(),
             Self::BarracksLab => BARRACKS_TECH_LAB,
+            Self::FactoryLab => 39,
         }
     }
+}
+
+fn attached_to_factory(world: &World, lab: u64) -> bool {
+    lab != 0
+        && world.allies.values().any(|u| {
+            u.kind == OpeningBuilding::Factory.kind()
+                && u.add_on_tag == lab
+                && u.health > 0.
+                && u.progress >= 1.
+                && !u.flying
+                && !u.hallucination
+                && !world.dead_units.contains(&u.tag)
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -73,9 +102,11 @@ impl Goal {
                             OpeningBuilding::TwilightCouncil
                             | OpeningBuilding::CyberneticsCore
                             | OpeningBuilding::Forge
-                            | OpeningBuilding::RoboticsBay,
+                            | OpeningBuilding::RoboticsBay
+                            | OpeningBuilding::TemplarArchive,
                         ) => u.powered,
                         Site::BarracksLab => attached_to_barracks(world, u.tag),
+                        Site::FactoryLab => attached_to_factory(world, u.tag),
                         _ => true,
                     }
             })
@@ -197,6 +228,9 @@ impl Step {
             return Some(Self::Study(goal, slot));
         }
         let Site::Structure(building) = goal.facility else {
+            if goal.facility == Site::FactoryLab {
+                return None;
+            }
             let lab = CombatProduction::observe_barracks_lab(world, data)?;
             return (investment >= lab.price().minerals.saturating_add(goal.upgrade.minerals)
                 && !lab.observed_pending()

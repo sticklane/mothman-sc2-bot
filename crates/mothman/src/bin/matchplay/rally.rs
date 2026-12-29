@@ -8,11 +8,18 @@ use mothman::{
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const RALLY: u32 = 3673;
+const RALLY_UNITS_HATCH: u32 = 3673;
 const BARRACKS: u32 = 21;
 const FACTORY: u32 = 27;
+const STARPORT: u32 = 28;
 const LOWERED_DEPOT: u32 = 47;
 const GATEWAY: u32 = 62;
+const STARGATE: u32 = 67;
 const ROBOTICS_FACILITY: u32 = 71;
+const EGG: u32 = 103;
+const DRONE_TRAIN_ABILITY: u32 = 1342;
+const OVERLORD_TRAIN_ABILITY: u32 = 1344;
+const MIN_DYNAMIC_RALLY_TICK: u32 = 6720;
 const FACES: [(f32, f32); 4] = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
 // Leave room for a large ground unit next to a three-tile building.
 const CLEARANCE: f32 = 0.75;
@@ -132,6 +139,82 @@ impl Rallies {
             }
         }
     }
+    /// Past 5:00 (`tick >= 6720`), dynamically rally completed production buildings and
+    /// Zerg combat eggs (103, excluding Drone/Overlord eggs) to the safe `rally_hub`
+    /// chosen by `OpsPointer` / `MapGraph`, keeping `0..5m` openings 100% untouched.
+    pub fn propose_dynamic_hub(
+        &self,
+        world: &World,
+        hub: (f32, f32),
+        external: &mut Vec<Candidate>,
+    ) {
+        if world.tick < MIN_DYNAMIC_RALLY_TICK {
+            return;
+        }
+        let target = Target::Point { x: hub.0, y: hub.1 };
+        let mut sites: Vec<u64> = world
+            .allies
+            .values()
+            .filter(|u| {
+                matches!(
+                    u.kind,
+                    BARRACKS | FACTORY | STARPORT | GATEWAY | ROBOTICS_FACILITY | STARGATE
+                ) && u.health > 0.
+                    && !u.hallucination
+                    && !u.flying
+                    && u.progress >= 1.
+                    && !world.dead_units.contains(&u.tag)
+                    && !external.iter().any(|c| c.tags.contains(&u.tag))
+                    && self.0.get(&u.tag).is_none_or(|prev| match *prev {
+                        Target::Point { x, y } => (x - hub.0).hypot(y - hub.1) > 4.0,
+                        _ => true,
+                    })
+            })
+            .map(|u| u.tag)
+            .collect();
+        sites.sort_unstable();
+        if !sites.is_empty() {
+            external.push(Candidate {
+                source: 3,
+                intent: Intent::Routine,
+                ability: RALLY,
+                tags: sites,
+                target,
+                value: 1,
+                events: NonZeroU32::MIN,
+            });
+        }
+        // Zerg combat Egg (103) rally split: route offensive eggs to `hub`, keeping Drone &
+        // Overlord eggs untouched on Hatchery worker rally.
+        let mut eggs: Vec<u64> = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == EGG
+                    && u.health > 0.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && u.orders.first().is_some_and(|o| {
+                        !matches!(o.ability, DRONE_TRAIN_ABILITY | OVERLORD_TRAIN_ABILITY)
+                    })
+                    && !self.0.contains_key(&u.tag)
+            })
+            .map(|u| u.tag)
+            .collect();
+        eggs.sort_unstable();
+        if !eggs.is_empty() {
+            external.push(Candidate {
+                source: 3,
+                intent: Intent::Routine,
+                ability: RALLY_UNITS_HATCH,
+                tags: eggs,
+                target,
+                value: 1,
+                events: NonZeroU32::MIN,
+            });
+        }
+    }
+
     // Budget omissions and rejections must not consume a proposal.
     pub fn record(&mut self, action: &Action) {
         if let Action::UnitCommand {

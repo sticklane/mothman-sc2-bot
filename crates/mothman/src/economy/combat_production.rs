@@ -17,18 +17,34 @@ const FACTORY: u32 = 27;
 const STARPORT: u32 = 28;
 const SIEGED_TANK: u32 = 32;
 const SIEGE_TANK: u32 = 33;
+const VIKING_ASSAULT: u32 = 34;
+pub const VIKING_FIGHTER: u32 = 35;
 const FACTORY_TECH_LAB: u32 = 39;
+pub const GHOST: u32 = 50;
 const MARAUDER: u32 = 51;
 const MEDIVAC: u32 = 54;
+pub const WIDOW_MINE: u32 = 498;
+const WIDOW_MINE_BURROWED: u32 = 500;
 const ROBOTICS_FACILITY: u32 = 71;
 pub const COLOSSUS: u32 = 4;
+pub const HIGH_TEMPLAR: u32 = 75;
+pub const WARP_PRISM: u32 = 81;
+pub const WARP_PRISM_PHASING: u32 = 136;
 const IMMORTAL: u32 = 83;
 pub const OBSERVER: u32 = 82;
+const BANELING_COCOON: u32 = 8;
+pub const BANELING: u32 = 9;
+const BANELING_BURROWED: u32 = 115;
+const ZERGLING: u32 = 105;
 const OVERLORD: u32 = 106;
 const OVERLORD_COCOON: u32 = 128;
 pub const OVERSEER: u32 = 129;
 const HYDRALISK: u32 = 107;
+pub const ULTRALISK: u32 = 109;
+const ULTRALISK_BURROWED: u32 = 131;
 const ROACH: u32 = 110;
+pub const CORRUPTOR: u32 = 112;
+pub const VIPER: u32 = 499;
 const RAVAGER: u32 = 688;
 const RAVAGER_COCOON: u32 = 687;
 const LURKER_EGG: u32 = 501;
@@ -52,6 +68,7 @@ pub struct CombatProduction {
     price: Resources,
     prerequisites_ready: bool,
     observed_pending: bool,
+    pending_count: u32,
     completed_tags: Vec<u64>,
     producers: Vec<ProductionSlot>,
     occupied: Vec<ProducerTag>,
@@ -100,8 +117,134 @@ impl CombatProduction {
         Self::observe_unit(world, data, MEDIVAC, STARPORT, WorkerRace::Terran)
     }
 
+    pub fn observe_ghost(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, GHOST, BARRACKS, WorkerRace::Terran)
+    }
+
+    pub fn observe_viking(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, VIKING_FIGHTER, STARPORT, WorkerRace::Terran)
+    }
+
+    pub fn observe_widow_mine(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, WIDOW_MINE, FACTORY, WorkerRace::Terran)
+    }
+
+    pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, HIGH_TEMPLAR, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_warp_prism(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(
+            world,
+            data,
+            WARP_PRISM,
+            ROBOTICS_FACILITY,
+            WorkerRace::Protoss,
+        )
+    }
+
     pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, HYDRALISK, 151, WorkerRace::Zerg)
+    }
+
+    pub fn observe_corruptor(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, CORRUPTOR, 151, WorkerRace::Zerg)
+    }
+
+    pub fn observe_viper(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, VIPER, 151, WorkerRace::Zerg)
+    }
+
+    pub fn observe_ultralisk(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, ULTRALISK, 151, WorkerRace::Zerg)
+    }
+
+    /// Morph a safe, completed Zergling (105) into a Baneling (9) once Baneling Nest (96) is
+    /// complete, using the exact morph delta cost (`25m / 25g / 0 supply`) and the real
+    /// Base75689 Zergling->Baneling morph ability (`4121`, NOT `data.pb`'s generic `80` which
+    /// SC2 rejects with `ActionResult(2) = NotSupported`).
+    pub fn observe_baneling_morph(world: &World, data: &UnitData) -> Option<Self> {
+        const MORPH_BANELING: u32 = 4121;
+        let bane = data.units.get(&BANELING)?;
+        let ling = data.units.get(&ZERGLING)?;
+        // Base75689 lists one Zergling at 25m / 0.5 supply (pair catalogs list 50m / 1.0 supply);
+        // Baneling total is 50m / 25g => morph delta is 25m / 25g / 0 supply.
+        let ling_single_minerals = if ling.food_required >= 0.9 {
+            ling.mineral_cost / 2
+        } else {
+            ling.mineral_cost
+        };
+        let price = Resources {
+            minerals: bane.mineral_cost.saturating_sub(ling_single_minerals),
+            gas: bane.vespene_cost,
+            supply_halves: 0,
+        };
+        let mut prerequisites_ready = false;
+        let mut pending_count = 0u32;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        let mut enemies: Vec<(f32, f32)> = Vec::new();
+        for e in world.enemies.values() {
+            if e.health > 0.0 && !e.hallucination && !world.dead_units.contains(&e.tag) {
+                enemies.push((e.x, e.y));
+            }
+        }
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if unit.kind == 96 && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if matches!(unit.kind, BANELING | BANELING_BURROWED) {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    pending_count = pending_count.saturating_add(1);
+                }
+            } else if unit.kind == BANELING_COCOON {
+                pending_count = pending_count.saturating_add(1);
+            } else if unit.kind == ZERGLING && complete(unit) && !unit.is_burrowed && !unit.lifted()
+            {
+                if unit
+                    .orders
+                    .iter()
+                    .any(|o| o.ability == MORPH_BANELING || o.ability == bane.ability)
+                {
+                    pending_count = pending_count.saturating_add(1);
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.70
+                    && !enemies
+                        .iter()
+                        .any(|&(ex, ey)| (ex - unit.x).hypot(ey - unit.y) <= 8.0)
+                {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|slot| slot.producer.0);
+        occupied.sort_unstable_by_key(|tag| tag.0);
+        Some(Self {
+            kind: BANELING,
+            ability: MORPH_BANELING,
+            price,
+            prerequisites_ready,
+            observed_pending: pending_count > 0,
+            pending_count,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     pub fn observe_observer(world: &World, data: &UnitData) -> Option<Self> {
@@ -139,7 +282,7 @@ impl CombatProduction {
             supply_halves: (supply_delta * 2.0).round() as u32,
         };
         let mut prerequisites_ready = false;
-        let mut observed_pending = false;
+        let mut pending_count = 0u32;
         let mut completed_tags = Vec::new();
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
@@ -160,13 +303,13 @@ impl CombatProduction {
                 if complete(unit) {
                     completed_tags.push(tag);
                 } else {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                 }
             } else if unit.kind == LURKER_EGG {
-                observed_pending = true;
+                pending_count = pending_count.saturating_add(1);
             } else if unit.kind == HYDRALISK && complete(unit) {
                 if unit.orders.iter().any(|o| o.ability == lurker.ability) {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                     occupied.push(ProducerTag(tag));
                 } else if unit.health >= unit.health_max * 0.75
                     && !enemies
@@ -191,7 +334,8 @@ impl CombatProduction {
             ability: lurker.ability,
             price,
             prerequisites_ready,
-            observed_pending,
+            observed_pending: pending_count > 0,
+            pending_count,
             completed_tags,
             producers,
             occupied,
@@ -214,7 +358,7 @@ impl CombatProduction {
             supply_halves: 0,
         };
         let mut prerequisites_ready = false;
-        let mut observed_pending = false;
+        let mut pending_count = 0u32;
         let mut completed_tags = Vec::new();
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
@@ -231,17 +375,17 @@ impl CombatProduction {
             if matches!(unit.kind, 100 | 101) && complete(unit) {
                 prerequisites_ready = true;
             }
-            if unit.kind == OVERSEER {
+            if matches!(unit.kind, OVERSEER | 1912) {
                 if complete(unit) {
                     completed_tags.push(tag);
                 } else {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                 }
             } else if unit.kind == OVERLORD_COCOON {
-                observed_pending = true;
+                pending_count = pending_count.saturating_add(1);
             } else if unit.kind == OVERLORD && complete(unit) {
                 if unit.orders.iter().any(|o| o.ability == overseer.ability) {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                     occupied.push(ProducerTag(tag));
                 } else if unit.health >= unit.health_max * 0.75
                     && !enemies
@@ -266,7 +410,8 @@ impl CombatProduction {
             ability: overseer.ability,
             price,
             prerequisites_ready,
-            observed_pending,
+            observed_pending: pending_count > 0,
+            pending_count,
             completed_tags,
             producers,
             occupied,
@@ -290,7 +435,7 @@ impl CombatProduction {
             supply_halves: (supply_delta * 2.0).round() as u32,
         };
         let mut prerequisites_ready = false;
-        let mut observed_pending = false;
+        let mut pending_count = 0u32;
         let mut completed_tags = Vec::new();
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
@@ -311,13 +456,13 @@ impl CombatProduction {
                 if complete(unit) {
                     completed_tags.push(tag);
                 } else {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                 }
             } else if unit.kind == RAVAGER_COCOON {
-                observed_pending = true;
+                pending_count = pending_count.saturating_add(1);
             } else if unit.kind == ROACH && complete(unit) && !unit.is_burrowed && !unit.lifted() {
                 if unit.orders.iter().any(|o| o.ability == ravager.ability) {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                     occupied.push(ProducerTag(tag));
                 } else if unit.health >= unit.health_max * 0.75
                     && !enemies
@@ -342,7 +487,8 @@ impl CombatProduction {
             ability: ravager.ability,
             price,
             prerequisites_ready,
-            observed_pending,
+            observed_pending: pending_count > 0,
+            pending_count,
             completed_tags,
             producers,
             occupied,
@@ -416,16 +562,21 @@ impl CombatProduction {
         }
         let price = command_price(kind, target)?;
         let tech_kind = match kind {
-            4 => 70,   // Robotics Bay (Colossus)
-            74 => 72,  // Cybernetics Core
-            110 => 97, // Roach Warren
-            107 => 91, // Hydralisk Den
-            112 => 92, // Spire
+            COLOSSUS => 70,     // Robotics Bay
+            GHOST => 26,        // Ghost Academy
+            HIGH_TEMPLAR => 68, // Templar Archives
+            74 => 72,           // Cybernetics Core
+            110 => 97,          // Roach Warren
+            HYDRALISK => 91,    // Hydralisk Den
+            CORRUPTOR => 92,    // Spire
+            VIPER => 101,       // Hive
+            ULTRALISK => 93,    // Ultralisk Cavern
             _ if race == WorkerRace::Zerg => 89,
             _ => producer_kind,
         };
-        let mut prerequisites_ready = false;
-        let mut observed_pending = false;
+        let mut tech_building_ready = false;
+        let mut tech_lab_producer_ready = false;
+        let mut pending_count = 0u32;
         let mut completed_tags = Vec::new();
         let mut producers = Vec::new();
         let mut occupied = Vec::new();
@@ -434,11 +585,18 @@ impl CombatProduction {
                 continue;
             }
             let completed = complete(unit);
-            if unit.kind == kind || (kind == SIEGE_TANK && unit.kind == SIEGED_TANK) {
+            let same_unit = unit.kind == kind
+                || (kind == SIEGE_TANK && unit.kind == SIEGED_TANK)
+                || (kind == VIKING_FIGHTER && unit.kind == VIKING_ASSAULT)
+                || (kind == WIDOW_MINE && unit.kind == WIDOW_MINE_BURROWED)
+                || (kind == WARP_PRISM && unit.kind == WARP_PRISM_PHASING)
+                || (kind == OBSERVER && unit.kind == 1911)
+                || (kind == ULTRALISK && unit.kind == ULTRALISK_BURROWED);
+            if same_unit {
                 if completed {
                     completed_tags.push(tag);
                 } else {
-                    observed_pending = true;
+                    pending_count = pending_count.saturating_add(1);
                 }
             }
             if !matches!(kind, SIEGE_TANK | MARAUDER)
@@ -447,7 +605,7 @@ impl CombatProduction {
                 && completed
                 && !unit.flying
             {
-                prerequisites_ready |= race != WorkerRace::Protoss || unit.powered;
+                tech_building_ready |= race != WorkerRace::Protoss || unit.powered;
             }
 
             let is_producer = if kind == 126 {
@@ -459,21 +617,23 @@ impl CombatProduction {
             if !is_producer && !is_egg {
                 continue;
             }
-            observed_pending |= unit
+            let queued = unit
                 .orders
                 .iter()
-                .any(|order| order.ability == target.ability);
+                .filter(|order| order.ability == target.ability)
+                .count() as u32;
+            pending_count = pending_count.saturating_add(queued);
             if !is_producer {
                 continue;
             }
             let ready = completed && !unit.flying && (race != WorkerRace::Protoss || unit.powered);
             let has_required_addon = match kind {
-                SIEGE_TANK | MARAUDER => has_tech_lab(world, unit),
+                SIEGE_TANK | MARAUDER | GHOST => has_tech_lab(world, unit),
                 _ if is_addon => unit.add_on_tag == 0,
                 _ => true,
             };
-            if matches!(kind, SIEGE_TANK | MARAUDER) && ready && has_required_addon {
-                prerequisites_ready = true;
+            if matches!(kind, SIEGE_TANK | MARAUDER | GHOST) && ready && has_required_addon {
+                tech_lab_producer_ready = true;
             }
             let producer = ProducerTag(tag);
             if unit.contaminated() || !unit.orders.is_empty() {
@@ -482,6 +642,11 @@ impl CombatProduction {
                 producers.push(ProductionSlot { producer, index: 0 });
             }
         }
+        let prerequisites_ready = match kind {
+            SIEGE_TANK | MARAUDER => tech_lab_producer_ready,
+            GHOST => tech_building_ready && tech_lab_producer_ready,
+            _ => tech_building_ready,
+        };
         if !prerequisites_ready {
             producers.clear();
         }
@@ -493,7 +658,8 @@ impl CombatProduction {
             ability: target.ability,
             price,
             prerequisites_ready,
-            observed_pending,
+            observed_pending: pending_count > 0,
+            pending_count,
             completed_tags,
             producers,
             occupied,
@@ -584,6 +750,15 @@ impl CombatProduction {
 
     pub fn observed_pending(&self) -> bool {
         self.observed_pending
+    }
+
+    /// Exact count of morphing cocoons/eggs, incomplete units, and queued orders of this type.
+    pub fn pending_count(&self) -> u32 {
+        self.pending_count
+    }
+
+    pub fn total_units(&self) -> u32 {
+        self.completed_units().saturating_add(self.pending_count)
     }
 
     pub fn completed_units(&self) -> u32 {
@@ -1432,5 +1607,129 @@ mod tests {
             lurk.open_slots().map(|s| s.producer.0).collect::<Vec<_>>(),
             vec![11]
         );
+    }
+
+    #[test]
+    fn w09_pending_count_total_units_and_pro_unit_observers() {
+        let mut data = UnitData::default();
+        for &(id, ab, m, g, food, structure) in &[
+            (21u32, 321u32, 150u32, 0u32, 0.0f32, true),
+            (26, 327, 150, 50, 0.0, true),
+            (27, 328, 150, 100, 0.0, true),
+            (28, 329, 150, 100, 0.0, true),
+            (35, 624, 150, 75, 2.0, false),
+            (37, 421, 50, 25, 0.0, true),
+            (50, 562, 150, 125, 2.0, false),
+            (498, 614, 75, 25, 2.0, false),
+            (62, 883, 150, 0, 0.0, true),
+            (68, 890, 150, 200, 0.0, true),
+            (71, 885, 150, 100, 0.0, true),
+            (75, 919, 50, 150, 2.0, false),
+            (81, 976, 250, 0, 2.0, false),
+            (9, 80, 50, 25, 0.5, false),
+            (92, 1158, 200, 200, 0.0, true),
+            (93, 1159, 150, 200, 0.0, true),
+            (96, 1162, 100, 50, 0.0, true),
+            (100, 1216, 500, 100, 0.0, true),
+            (101, 1218, 500, 150, 0.0, true),
+            (105, 1343, 25, 0, 0.5, false),
+            (106, 1344, 100, 0, 0.0, false),
+            (109, 1348, 275, 200, 6.0, false),
+            (112, 1353, 150, 100, 2.0, false),
+            (129, 1448, 150, 50, 0.0, false),
+            (499, 1354, 100, 200, 3.0, false),
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ability: ab,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    structure,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Exact pending_count fixes the W08B 8-Overseer over-morph bug:
+        // 2 parallel OverlordCocoons (128) + 1 completed Overseer (129) => total_units == 3.
+        let mut wz_ov = World::default();
+        wz_ov.allies.insert(1, unit(1, 100)); // Lair
+        wz_ov.allies.insert(2, unit(2, 129)); // 1 completed Overseer
+        wz_ov.allies.insert(3, unit(3, 128)); // cocoon 1
+        wz_ov.allies.insert(4, unit(4, 128)); // cocoon 2
+        wz_ov.allies.insert(5, unit(5, 106)); // idle Overlord
+        let ovs = CombatProduction::observe_overseer_morph(&wz_ov, &data).unwrap();
+        assert_eq!(ovs.completed_units(), 1);
+        assert_eq!(ovs.pending_count(), 2);
+        assert_eq!(ovs.total_units(), 3);
+        assert!(ovs.observed_pending());
+
+        // Terran W09 units: Ghost (requires GhostAcademy + Barracks TechLab), Viking, WidowMine.
+        let mut wt = World::default();
+        let mut rax = unit(10, 21);
+        rax.add_on_tag = 11;
+        wt.allies.insert(10, rax);
+        wt.allies.insert(11, unit(11, 37));
+        wt.allies.insert(12, unit(12, 26)); // GhostAcademy
+        wt.allies.insert(13, unit(13, 27)); // Factory
+        wt.allies.insert(14, unit(14, 28)); // Starport
+        wt.allies.insert(15, unit(15, 34)); // VikingAssault counted with VikingFighter
+        wt.allies.insert(16, unit(16, 500)); // WidowMineBurrowed counted with WidowMine
+        let ghost = CombatProduction::observe_ghost(&wt, &data).unwrap();
+        assert!(ghost.prerequisites_ready());
+        assert_eq!(ghost.open_slots().count(), 1);
+        let viking = CombatProduction::observe_viking(&wt, &data).unwrap();
+        assert!(viking.prerequisites_ready());
+        assert_eq!(viking.completed_units(), 1);
+        let mine = CombatProduction::observe_widow_mine(&wt, &data).unwrap();
+        assert!(mine.prerequisites_ready());
+        assert_eq!(mine.completed_units(), 1);
+
+        // Protoss W09 units: High Templar (powered Archive + Gateway) & Warp Prism (Phasing counts).
+        let mut wp = World::default();
+        for &(tag, kind) in &[(20u64, 62u32), (21, 68), (22, 71), (23, 136)] {
+            let mut u = unit(tag, kind);
+            u.powered = true;
+            wp.allies.insert(tag, u);
+        }
+        let ht = CombatProduction::observe_high_templar(&wp, &data).unwrap();
+        assert!(ht.prerequisites_ready());
+        assert_eq!(ht.open_slots().count(), 1);
+        let prism = CombatProduction::observe_warp_prism(&wp, &data).unwrap();
+        assert!(prism.prerequisites_ready());
+        assert_eq!(prism.completed_units(), 1);
+
+        // Zerg W09 units: Baneling morph (delta 25/25/0), Corruptor, Viper (Hive), Ultralisk.
+        let mut wz = World::default();
+        wz.allies.insert(30, unit(30, 89)); // SpawningPool
+        wz.allies.insert(31, unit(31, 96)); // BanelingNest
+        wz.allies.insert(32, unit(32, 92)); // Spire
+        wz.allies.insert(33, unit(33, 101)); // Hive
+        wz.allies.insert(34, unit(34, 93)); // UltraliskCavern
+        wz.allies.insert(35, unit(35, 151)); // Larva
+        let mut ling = unit(36, 105);
+        ling.x = 5.0;
+        wz.allies.insert(36, ling);
+        wz.allies.insert(37, unit(37, 8)); // BanelingCocoon
+        let bane = CombatProduction::observe_baneling_morph(&wz, &data).unwrap();
+        assert!(bane.prerequisites_ready());
+        assert_eq!(
+            bane.ability(),
+            4121,
+            "must use real Base75689 morph-baneling 4121, not 80"
+        );
+        assert_eq!(bane.price().minerals, 25);
+        assert_eq!(bane.price().gas, 25);
+        assert_eq!(bane.price().supply_halves, 0);
+        assert_eq!(bane.pending_count(), 1);
+        assert_eq!(bane.open_slots().count(), 1);
+        let cor = CombatProduction::observe_corruptor(&wz, &data).unwrap();
+        assert!(cor.prerequisites_ready());
+        let vip = CombatProduction::observe_viper(&wz, &data).unwrap();
+        assert!(vip.prerequisites_ready());
+        let ult = CombatProduction::observe_ultralisk(&wz, &data).unwrap();
+        assert!(ult.prerequisites_ready());
     }
 }

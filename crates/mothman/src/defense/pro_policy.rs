@@ -478,7 +478,7 @@ fn is_unarmed_structure(unit: &Unit, data: &UnitData) -> bool {
         k.structure
             && k.ground_range <= 0.0
             && k.air_range <= 0.0
-            && !matches!(unit.kind, 24 | 1910)
+            && !matches!(unit.kind, 24 | 25 | 95 | 142 | 491 | 732 | 1910)
     })
 }
 
@@ -2148,6 +2148,59 @@ impl ProPolicyState {
 
         for w in workers {
             let wp = xy(w);
+            // (w1) Ground-hazard evacuation (Nuke 7, Storm 1, Liberator AG 8/9, Bile 11,
+            // Lurker 12, Disruptor Nova 733, Stasis Trap 732): runs BEFORE visible_enemies check
+            // so workers immediately evacuate cloaked Ghost Nukes or out-of-10t Liberator zones.
+            if !w.flying
+                && overlapping(w, hazards)
+                && !already_exiting_hazard(w, hazards)
+                && let Some(hz) = hazards
+                    .iter()
+                    .filter(|h| distance_sq(wp, h.point) < (h.radius + f64::from(w.radius)).powi(2))
+                    .min_by(|a, b| distance_sq(wp, a.point).total_cmp(&distance_sq(wp, b.point)))
+            {
+                let dist_c = distance_sq(wp, hz.point).sqrt();
+                let esc_angle = if dist_c > 0.15 {
+                    direction(hz.point, wp)
+                } else {
+                    0.0
+                };
+                let step_len = (hz.radius + f64::from(w.radius) + 1.5 - dist_c).clamp(
+                    2.5,
+                    (hz.radius + f64::from(w.radius) + 2.0).clamp(5.0, 11.5),
+                );
+                if let Some((rx, ry)) =
+                    resolve_move_destination(world, data, map, w, esc_angle, step_len, hazards)
+                        .or_else(|| {
+                            resolve_move_destination(
+                                world,
+                                data,
+                                map,
+                                w,
+                                esc_angle + std::f64::consts::FRAC_PI_2,
+                                step_len,
+                                hazards,
+                            )
+                        })
+                {
+                    let target = Target::Point {
+                        x: rx as f32,
+                        y: ry as f32,
+                    };
+                    if !has_equivalent_active_order(w, MOVE, target) {
+                        decisions.push(UnitDecision {
+                            tag: w.tag,
+                            kind: w.kind,
+                            ability: MOVE,
+                            target,
+                            intent: Intent::Escape,
+                            move_dir: Some((esc_angle.cos(), esc_angle.sin())),
+                        });
+                    }
+                    continue;
+                }
+            }
+
             // Priority SCV defensive structure repair (sc2-ab-t11/t12): evaluate BEFORE the local
             // 10t enemy radius filter so SCVs standing behind a damaged Bunker/PF/Hall start
             // repairing immediately even when attacking Ravagers/Roaches/Tanks sit 11-15t out.
@@ -2177,6 +2230,95 @@ impl ProPolicyState {
                     continue;
                 }
             }
+
+            // (w2) Unfightable mineral-line threat evacuation (Cloak Banshee/Ghost/DT/Burrowed
+            // Mine in world.hidden_enemies, or visible Mutalisk/Banshee/Oracle/LiberatorAG/VoidRay/
+            // Battlecruiser/WidowMine): pull home miners away instead of dying at the mineral line.
+            let near_home = home_halls.is_empty()
+                || home_halls.iter().any(|&(hx, hy)| {
+                    distance_sq(wp, (f64::from(hx), f64::from(hy))) <= 14.0_f64.powi(2)
+                });
+            if near_home {
+                let unfightable_threat: Option<&Unit> = world
+                    .hidden_enemies
+                    .values()
+                    .filter(|e| {
+                        !e.hallucination
+                            && !world.dead_units.contains(&e.tag)
+                            && distance_sq(wp, xy(e)) <= 8.5_f64.powi(2)
+                    })
+                    .min_by(|a, b| super::by_distance(wp, a, b))
+                    .or_else(|| {
+                        visible_enemies
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                let d2 = distance_sq(wp, xy(e));
+                                (matches!(e.kind, 55 | 57 | 80 | 108 | 495 | 734)
+                                    && d2 <= 8.5_f64.powi(2))
+                                    || (matches!(e.kind, 498 | 500) && d2 <= 6.5_f64.powi(2))
+                            })
+                            .min_by(|a, b| super::by_distance(wp, a, b))
+                    });
+                if let Some(threat) = unfightable_threat {
+                    let ally_aa_cover = world.allies.values().any(|a| {
+                        a.tag != w.tag
+                            && a.health > 0.0
+                            && !a.hallucination
+                            && !worker(a)
+                            && !world.dead_units.contains(&a.tag)
+                            && distance_sq(xy(a), xy(threat)) <= 10.0_f64.powi(2)
+                            && data.units.get(&a.kind).is_some_and(|k| {
+                                if threat.flying {
+                                    k.air_range > 0.0
+                                } else {
+                                    k.ground_range > 0.0
+                                }
+                            })
+                    });
+                    let w_damaged = (w.health + w.shield) < (w.health_max + w.shield_max) * 0.99;
+                    let is_cloaked = threat.cloak == 1
+                        || world.hidden_enemies.contains_key(&threat.tag)
+                        || matches!(threat.kind, 498 | 500);
+                    if !ally_aa_cover || w_damaged || is_cloaked {
+                        if let Some(patch) =
+                            super::mineral_escape::escape_patch(world, data, w, threat)
+                            && !w.orders.first().is_some_and(|o| o.target == patch)
+                        {
+                            decisions.push(UnitDecision {
+                                tag: w.tag,
+                                kind: w.kind,
+                                ability: GATHER_ABILITY,
+                                target: Target::Unit(patch),
+                                intent: Intent::Escape,
+                                move_dir: None,
+                            });
+                            continue;
+                        }
+                        let away = direction(xy(threat), wp);
+                        if let Some((rx, ry)) =
+                            resolve_move_destination(world, data, map, w, away, 7.0, hazards)
+                        {
+                            let target = Target::Point {
+                                x: rx as f32,
+                                y: ry as f32,
+                            };
+                            if !has_equivalent_active_order(w, MOVE, target) {
+                                decisions.push(UnitDecision {
+                                    tag: w.tag,
+                                    kind: w.kind,
+                                    ability: MOVE,
+                                    target,
+                                    intent: Intent::Escape,
+                                    move_dir: Some((away.cos(), away.sin())),
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             if visible_enemies.is_empty() {
                 continue;
             }
@@ -2630,8 +2772,66 @@ impl ProPolicyState {
             })
             .collect();
         visible_enemies.sort_unstable_by_key(|e| e.tag);
+
+        // Mobile detector illumination (Observer 82, Overseer 129, Raven 56): steer toward any
+        // nearby undetected cloaked/burrowed enemy in `world.hidden_enemies` (within 28t) so
+        // Cloaked Ghosts, Cloaked Banshees, Burrowed Lurkers, and Widow Mines get revealed even
+        // when `visible_enemies` is empty.
+        let mut detector_decisions = Vec::new();
+        let mut detector_seen = BTreeSet::new();
+        if !world.hidden_enemies.is_empty() {
+            let ((lo_x, lo_y), (hi_x, hi_y)) = map.playable;
+            let hidden_list: Vec<&Unit> = world
+                .hidden_enemies
+                .values()
+                .filter(|e| !e.hallucination && !world.dead_units.contains(&e.tag))
+                .collect();
+            if !hidden_list.is_empty() {
+                for &tag in &sorted_tags {
+                    let Some(u) = world.allies.get(&tag) else {
+                        continue;
+                    };
+                    if !matches!(u.kind, 56 | 82 | 129)
+                        || u.health <= 0.0
+                        || u.hallucination
+                        || world.dead_units.contains(&tag)
+                    {
+                        continue;
+                    }
+                    let up = xy(u);
+                    if let Some(&he) = hidden_list
+                        .iter()
+                        .filter(|e| distance_sq(up, xy(e)) <= 28.0_f64.powi(2))
+                        .min_by(|a, b| super::by_distance(up, a, b))
+                    {
+                        let d = distance_sq(up, xy(he)).sqrt();
+                        if d > 6.5 {
+                            let approach = direction(xy(he), up);
+                            let pt = step(xy(he), approach, 5.0);
+                            let gx = pt.0.clamp(f64::from(lo_x) + 1.0, f64::from(hi_x) - 1.0);
+                            let gy = pt.1.clamp(f64::from(lo_y) + 1.0, f64::from(hi_y) - 1.0);
+                            let target = Target::Point {
+                                x: gx as f32,
+                                y: gy as f32,
+                            };
+                            detector_seen.insert(tag);
+                            if !has_equivalent_active_order(u, MOVE, target) {
+                                detector_decisions.push(UnitDecision {
+                                    tag,
+                                    kind: u.kind,
+                                    ability: MOVE,
+                                    target,
+                                    intent: Intent::Routine,
+                                    move_dir: unit_direction_vec(up, (gx, gy)),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if visible_enemies.is_empty() {
-            return Vec::new();
+            return batch_proposals(world, map, detector_decisions);
         }
 
         let Some(bundle) = &self.model else {
@@ -2667,8 +2867,8 @@ impl ProPolicyState {
             front_ctx.reserved_aoe_points.push(h.point);
         }
 
-        let mut decisions = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut decisions = detector_decisions;
+        let mut seen = detector_seen;
 
         // Full-game away-from-home severely-outnumbered disengage gate:
         // ONLY active in full-game macro context (live friendly Town Hall + >= 12 workers, NEVER
@@ -2911,6 +3111,23 @@ impl ProPolicyState {
             {
                 local_enemies
                     .retain(|e| !is_unarmed_structure(e, data) && !is_passive_non_threat(e));
+            }
+            // Only deprioritize/filter 15-mineral Interceptors (85) when a real non-Interceptor
+            // target is actually in weapon reach (or for flying anti-capital AA diving Carriers
+            // within +4t), so ground AA (Hydralisk/Marine/Stalker) keeps shooting reachable
+            // Interceptors/VoidRays instead of marching dry toward out-of-range Carriers.
+            let has_reachable_non_interceptor = local_enemies.iter().any(|e| {
+                e.kind != 85
+                    && targetable(e)
+                    && (in_reach(unit, kind, e)
+                        || (matches!(unit.kind, 35 | 80 | 112)
+                            && weapon_range(kind, e) > 0.0
+                            && distance_sq(xy(unit), xy(e))
+                                <= f64::from(weapon_range(kind, e) + unit.radius + e.radius + 4.0)
+                                    .powi(2)))
+            });
+            if has_reachable_non_interceptor {
+                local_enemies.retain(|e| e.kind != 85);
             }
             local_enemies.sort_by(|a, b| super::by_distance(xy(unit), a, b));
             let nearest_enemy = local_enemies[0];
@@ -3330,8 +3547,10 @@ impl ProPolicyState {
                     } else {
                         direction(xy(nearest_enemy), start)
                     };
-                    let step_len =
-                        (hz.radius + f64::from(unit.radius) + 1.25 - dist_c).clamp(2.2, 5.0);
+                    let step_len = (hz.radius + f64::from(unit.radius) + 1.25 - dist_c).clamp(
+                        2.2,
+                        (hz.radius + f64::from(unit.radius) + 1.75).clamp(5.0, 11.5),
+                    );
                     if let Some((rx, ry)) = resolve_move_destination(
                         world, data, map, unit, esc_angle, step_len, hazards,
                     )
@@ -3365,10 +3584,11 @@ impl ProPolicyState {
                     }
                 }
 
-                // (1c) Medivac static-AA suicide avoidance: peel immediately out of enemy
-                // Missile Turret (23), Photon Cannon (66), or Spore Crawler (99) firing radius.
+                // (1c) Unarmed flying transport/detector static-AA suicide avoidance: peel
+                // Medivac (54), Warp Prism (81), Observer (82), and Overseer (129) immediately
+                // out of enemy Missile Turret (23), Photon Cannon (66), or Spore Crawler (99).
                 if maybe_decision.is_none()
-                    && unit.kind == 54
+                    && matches!(unit.kind, 54 | 81 | 82 | 129)
                     && let Some(&(aa, aa_reach)) =
                         nearest_static_aa_threat(xy(unit), &front_ctx.enemy_aa_threats, 1.25)
                 {
@@ -3396,6 +3616,213 @@ impl ProPolicyState {
                             intent: Intent::Escape,
                             move_dir: unit_direction_vec(start, (gx, gy)),
                         });
+                    }
+                }
+
+                // (1d) High-priority tactical focus-fire (#386/#393/#398):
+                // 1: Emerging/active Nydus Worm (142/491)
+                // 2: Phasing Warp Prism (136) or active Medivac/WarpPrism drop near base (54/81)
+                // 3: Deployed LiberatorAG (734) for AA units
+                // 4: Repairing SCV (45) next to enemy Planetary Fortress (130) or Bunker (24)
+                // 5: High-threat spellcasters (HighTemplar 75, Infestor 111, Viper 499, Ghost 50)
+                // 6: Non-overcharged active ShieldBattery (1910) when no enemy unit is in melee
+                // 7: OracleStasisTrap (732) for ranged units safely outside 4.5t detonation radius
+                if maybe_decision.is_none()
+                    && !immobile
+                    && !zero_weapon
+                    && !in_hazard
+                    && unit.cooldown <= 0.5
+                {
+                    let has_enemy_pf_or_bunker = local_enemies
+                        .iter()
+                        .any(|e| matches!(e.kind, 24 | 130) && e.health > 0.0);
+                    let close_unit_threat = local_enemies.iter().any(|e| {
+                        !data.units.get(&e.kind).is_some_and(|k| k.structure)
+                            && distance_sq(xy(unit), xy(e)) <= 3.5_f64.powi(2)
+                    });
+                    let priority_target = local_enemies
+                        .iter()
+                        .copied()
+                        .filter_map(|e| {
+                            if !targetable(e) {
+                                return None;
+                            }
+                            let wr = weapon_range(kind, e);
+                            if wr <= 0.0 {
+                                return None;
+                            }
+                            let d = distance_sq(xy(unit), xy(e)).sqrt();
+                            let edge_reach = f64::from(wr + unit.radius + e.radius);
+                            let tier: u8 = if matches!(e.kind, 142 | 491) && d <= edge_reach + 2.5 {
+                                1
+                            } else if (e.kind == 136
+                                || (matches!(e.kind, 54 | 81)
+                                    && (defending_mineral_line || e.cargo_space_taken > 0)))
+                                && d <= edge_reach + 1.5
+                            {
+                                2
+                            } else if e.kind == 734 && d <= edge_reach + 1.5 {
+                                3
+                            } else if e.kind == 45
+                                && has_enemy_pf_or_bunker
+                                && d <= edge_reach + 1.5
+                                && local_enemies.iter().any(|f| {
+                                    matches!(f.kind, 24 | 130)
+                                        && distance_sq(xy(e), xy(f)) <= 5.5_f64.powi(2)
+                                })
+                            {
+                                4
+                            } else if (matches!(e.kind, 50 | 75 | 111 | 499)
+                                && d <= edge_reach + 0.5)
+                                || (matches!(e.kind, 57 | 79 | 114 | 496)
+                                    && ((matches!(unit.kind, 35 | 80 | 112)
+                                        && d <= edge_reach + 2.5)
+                                        || (matches!(unit.kind, 74 | 107) && d <= edge_reach)))
+                            {
+                                5
+                            } else if e.kind == 1910
+                                && !e.buffs.contains(&301)
+                                && e.energy >= 10.0
+                                && !close_unit_threat
+                                && d <= edge_reach + 0.5
+                            {
+                                6
+                            } else if e.kind == 732
+                                && !unit.flying
+                                && kind.ground_range >= 4.0
+                                && d > 4.5
+                                && d <= edge_reach + 0.25
+                            {
+                                7
+                            } else {
+                                return None;
+                            };
+                            Some((tier, d, e))
+                        })
+                        .min_by(|a, b| {
+                            a.0.cmp(&b.0)
+                                .then_with(|| a.1.total_cmp(&b.1))
+                                .then(a.2.tag.cmp(&b.2.tag))
+                        })
+                        .map(|(_, _, e)| e);
+                    if let Some(ptgt) = priority_target
+                        && !already_attacking(world, &[tag], ptgt.tag)
+                    {
+                        chosen = 3;
+                        maybe_decision = Some(UnitDecision {
+                            tag,
+                            kind: unit.kind,
+                            ability: ATTACK,
+                            target: Target::Unit(ptgt.tag),
+                            intent: Intent::ReadyShot,
+                            move_dir: None,
+                        });
+                    }
+                }
+
+                // (1e) Overcharged ShieldBattery (buff 301) & pure-melee Fortification respect:
+                // - Pull back out of an Overcharged ShieldBattery (1910 + buff 301) unless
+                //   overwhelmingly ahead (>= 2.5x) or defending home workers.
+                // - Do not feed unsupported pure melee into a Planetary Fortress (130), Bunker (24),
+                //   or dense Spine Crawler (98) wall without siege/anti-fort firepower.
+                if maybe_decision.is_none()
+                    && !immobile
+                    && !zero_weapon
+                    && !in_hazard
+                    && !defending_mineral_line
+                {
+                    let overcharged_bat = local_enemies.iter().copied().find(|e| {
+                        e.kind == 1910
+                            && e.buffs.contains(&301)
+                            && distance_sq(xy(unit), xy(e)) <= 9.0_f64.powi(2)
+                    });
+                    let mut ally_v = bundle.unit_prop(unit.kind)[3];
+                    let mut has_anti_fort = matches!(
+                        unit.kind,
+                        4 | 9 | 32 | 33 | 83 | 109 | 114 | 496 | 502 | 503 | 688
+                    );
+                    for a in &local_allies {
+                        if !worker(a) {
+                            ally_v += bundle.unit_prop(a.kind)[3];
+                            if matches!(
+                                a.kind,
+                                4 | 9 | 32 | 33 | 83 | 109 | 114 | 496 | 502 | 503 | 688
+                            ) {
+                                has_anti_fort = true;
+                            }
+                        }
+                    }
+                    let mut enemy_v = 0.0_f32;
+                    for e in &local_enemies {
+                        if !worker(e) {
+                            enemy_v += bundle.unit_prop(e.kind)[3];
+                        }
+                    }
+                    let retreat_from: Option<&Unit> = if let Some(bat) = overcharged_bat {
+                        (ally_v < (enemy_v + 0.6) * 2.5).then_some(bat)
+                    } else if !unit.flying
+                        && kind.ground_range > 0.0
+                        && kind.ground_range <= 2.0
+                        && !has_anti_fort
+                    {
+                        let close_army_enemy = local_enemies.iter().any(|e| {
+                            !worker(e)
+                                && !data.units.get(&e.kind).is_some_and(|k| k.structure)
+                                && distance_sq(xy(unit), xy(e)) <= 4.5_f64.powi(2)
+                        });
+                        if close_army_enemy {
+                            None
+                        } else {
+                            let spine_cnt = local_enemies
+                                .iter()
+                                .filter(|e| {
+                                    e.kind == 98 && distance_sq(xy(unit), xy(e)) <= 8.0_f64.powi(2)
+                                })
+                                .count();
+                            let fort = local_enemies.iter().copied().find(|e| {
+                                distance_sq(xy(unit), xy(e)) <= 7.5_f64.powi(2)
+                                    && ((e.kind == 130 && e.health > e.health_max * 0.40)
+                                        || e.kind == 24
+                                        || (e.kind == 98 && spine_cnt >= 2))
+                            });
+                            let fort_v: f32 = local_enemies
+                                .iter()
+                                .filter(|e| matches!(e.kind, 24 | 98 | 130))
+                                .map(|e| match e.kind {
+                                    130 => 1.2,
+                                    24 => 0.7,
+                                    _ => 0.35,
+                                })
+                                .sum();
+                            fort.filter(|_| ally_v < (enemy_v + fort_v) * 2.4)
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(anchor) = retreat_from
+                        && !escape_cooldown_blocks(world, unit, track)
+                    {
+                        let start = xy(unit);
+                        let away = direction(xy(anchor), start);
+                        if let Some((rx, ry)) =
+                            resolve_move_destination(world, data, map, unit, away, 6.0, hazards)
+                        {
+                            let target = Target::Point {
+                                x: rx as f32,
+                                y: ry as f32,
+                            };
+                            if !has_equivalent_active_order(unit, MOVE, target) {
+                                chosen = 6;
+                                maybe_decision = Some(UnitDecision {
+                                    tag,
+                                    kind: unit.kind,
+                                    ability: MOVE,
+                                    target,
+                                    intent: Intent::Escape,
+                                    move_dir: Some((away.cos(), away.sin())),
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -5248,7 +5675,10 @@ fn hazard_escape_vector(unit: &Unit, nearest_enemy: &Unit, hazards: &[Hazard]) -
                 } else {
                     direction(xy(nearest_enemy), pos)
                 };
-                let dist = (h.radius + f64::from(unit.radius) + 0.8).clamp(2.0, 3.5);
+                let dist = (h.radius + f64::from(unit.radius) + 1.2).clamp(
+                    2.2,
+                    (h.radius + f64::from(unit.radius) + 1.5).clamp(3.5, 11.5),
+                );
                 (dir, dist)
             },
         )
@@ -11596,6 +12026,385 @@ mod tests {
                         .is_some_and(|(x, y)| (x - 12.0).hypot(y - 8.0) >= 9.0)
             }),
             "Medivac inside Missile Turret AA range must peel cleanly outside turret range, got {med_props:?}"
+        );
+    }
+
+    #[test]
+    fn w09_nydus_worm_and_tactical_structures_seed_and_focus_priority() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            48,
+            UnitType {
+                ground_range: 5.0,
+                air_range: 5.0,
+                movement_speed: 3.15,
+                mineral_cost: 50,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            142,
+            UnitType {
+                structure: true,
+                mineral_cost: 100,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            25,
+            UnitType {
+                structure: true,
+                mineral_cost: 125,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        let worm = unit(500, 142, 10.0, 8.0);
+        let sensor = unit(501, 25, 11.0, 8.0);
+        assert!(is_hybrid_combat_seed_enemy(&worm, &data));
+        assert!(is_hybrid_combat_seed_enemy(&sensor, &data));
+
+        let map = test_map([0xff; 32]);
+        let mut noop_bias = [-10.0_f32; NUM_ACTIONS];
+        noop_bias[0] = 8.0; // even if policy prefers NoOp, emerging Nydus Worm gets focus-fired!
+        let mut st = state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, noop_bias, None);
+        let mut w = World {
+            tick: 240,
+            ..Default::default()
+        };
+        w.allies.insert(1, unit(1, 48, 7.0, 8.0));
+        w.enemies.insert(500, worm);
+        st.observe(&w);
+        let props = st.plan_front(&FramePerception::new(&w), &data, &map, &[1], &[], true);
+        assert!(
+            props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 500),
+            "Marine near emerging Nydus Worm must immediately focus-fire it, got {props:?}"
+        );
+    }
+
+    #[test]
+    fn w09_defensive_cliffs_nuke_cloak_fort_battery_prism_stasis_hallucination() {
+        let mut data = UnitData::default();
+        for &(id, gr, ar, spd, m, g, st) in &[
+            (45u32, 0.1f32, 0.0f32, 3.94f32, 50u32, 0u32, false), // SCV
+            (48, 5.0, 5.0, 3.15, 50, 0, false),                   // Marine
+            (55, 6.0, 0.0, 3.85, 150, 100, false),                // Banshee
+            (73, 0.1, 0.0, 3.15, 100, 0, false),                  // Zealot
+            (130, 6.0, 0.0, 0.0, 550, 150, true),                 // PlanetaryFortress
+            (136, 0.0, 0.0, 0.0, 250, 0, false),                  // WarpPrismPhasing
+            (732, 0.0, 0.0, 0.0, 0, 0, true),                     // OracleStasisTrap
+            (734, 5.0, 0.0, 0.0, 150, 150, false),                // LiberatorAG
+            (1910, 0.0, 0.0, 0.0, 100, 0, true),                  // ShieldBattery
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    structure: st,
+                    ..Default::default()
+                },
+            );
+        }
+        let map = test_map([0xff; 32]);
+        let mut noop_bias = [-10.0_f32; NUM_ACTIONS];
+        noop_bias[0] = 8.0;
+
+        // 1. Tactical Nuke (Effect 7, data.pb dot radius 0.5 -> real 9.0t blast floor):
+        //    both workers (even with 0 visible enemies!) and combat units evacuate cleanly!
+        let st_nuke =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, noop_bias, None);
+        let mut w_nuke = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_nuke.allies.insert(1, unit(1, 45, 10.0, 10.0));
+        w_nuke.effects.push(crate::world::Effect {
+            id: 7,
+            alliance: 4,
+            positions: vec![(14.0, 10.0)],
+            radius: 0.5, // exact Base75689 data.pb dot radius!
+            owner: 2,
+        });
+        assert!(
+            w_nuke.effects[0].ground_hazard_radius().unwrap() >= 8.0,
+            "Nuke ground_hazard_radius must floor to >= 8.0t despite 0.5t dot radius"
+        );
+        let hz_nuke = crate::defense::hazards(&w_nuke);
+        let w_props = st_nuke.plan_workers(&w_nuke, &data, &map, &hz_nuke);
+        assert!(
+            w_props
+                .iter()
+                .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape),
+            "worker 4t from Nuke dot must evacuate even with 0 visible enemies, got {w_props:?}"
+        );
+
+        // 2. Cloaked Banshee in world.hidden_enemies -> worker evacuates immediately!
+        let mut w_cloak = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_cloak.allies.insert(2, unit(2, 45, 10.0, 10.0));
+        let mut cloak_ban = unit(200, 55, 13.0, 10.0);
+        cloak_ban.flying = true;
+        cloak_ban.cloak = 1;
+        w_cloak.hidden_enemies.insert(200, cloak_ban);
+        let cloak_props = st_nuke.plan_workers(&w_cloak, &data, &map, &[]);
+        assert!(
+            cloak_props.iter().any(|p| p.intent == Intent::Escape),
+            "worker under cloaked Banshee must evacuate, got {cloak_props:?}"
+        );
+
+        // 3. Repairing SCV next to Planetary Fortress gets focus-fired by ranged unit,
+        //    while unsupported melee Zealot pulls back from PF instead of suiciding!
+        let mut st_pf =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, noop_bias, None);
+        let mut w_pf = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_pf.allies.insert(10, unit(10, 48, 8.0, 10.0)); // Marine
+        let mut pf = unit(300, 130, 14.0, 10.0);
+        pf.health = 1400.0;
+        pf.health_max = 1500.0;
+        w_pf.enemies.insert(300, pf.clone());
+        w_pf.enemies.insert(301, unit(301, 45, 12.0, 10.0)); // Repairing SCV
+        st_pf.observe(&w_pf);
+        let pf_props =
+            st_pf.plan_front(&FramePerception::new(&w_pf), &data, &map, &[10], &[], true);
+        assert!(
+            pf_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 301),
+            "Marine should focus-fire repairing SCV next to PF, got {pf_props:?}"
+        );
+
+        let mut w_pf_melee = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_pf_melee.allies.insert(11, unit(11, 73, 10.0, 10.0)); // lone Zealot
+        w_pf_melee.enemies.insert(300, pf);
+        let mut atk_bias = [-10.0_f32; NUM_ACTIONS];
+        atk_bias[1] = 8.0; // policy wants to attack-point
+        let mut st_melee =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, atk_bias, None);
+        st_melee.observe(&w_pf_melee);
+        let melee_props = st_melee.plan_front(
+            &FramePerception::new(&w_pf_melee),
+            &data,
+            &map,
+            &[11],
+            &[],
+            true,
+        );
+        assert!(
+            melee_props
+                .iter()
+                .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape),
+            "lone Zealot should pull back from healthy Planetary Fortress, got {melee_props:?}"
+        );
+
+        // 4. Overcharged ShieldBattery (1910 + buff 301) triggers pull-back,
+        //    and detected Hallucinations are completely ignored!
+        let mut w_bat = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_bat.allies.insert(20, unit(20, 48, 8.0, 10.0));
+        let mut bat = unit(400, 1910, 13.0, 10.0);
+        bat.buffs.push(301); // BatteryOvercharge
+        bat.energy = 100.0;
+        let mut hallu = unit(401, 73, 10.0, 10.0);
+        hallu.hallucination = true;
+        w_bat.enemies.insert(400, bat);
+        w_bat.enemies.insert(401, hallu);
+        st_melee.observe(&w_bat);
+        let bat_props =
+            st_melee.plan_front(&FramePerception::new(&w_bat), &data, &map, &[20], &[], true);
+        assert!(
+            bat_props
+                .iter()
+                .any(|p| p.order.ability == MOVE && p.intent == Intent::Escape)
+                && !bat_props.iter().any(|p| p.order.target == 401),
+            "should pull back from Overcharged Battery and ignore Hallucination, got {bat_props:?}"
+        );
+
+        // 5. Phasing Warp Prism (136) gets top-priority AA focus-fire!
+        let mut w_prism = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_prism.allies.insert(30, unit(30, 48, 8.0, 10.0));
+        let mut prism = unit(500, 136, 12.0, 10.0);
+        prism.flying = true;
+        w_prism.enemies.insert(500, prism);
+        st_pf.observe(&w_prism);
+        let prism_props = st_pf.plan_front(
+            &FramePerception::new(&w_prism),
+            &data,
+            &map,
+            &[30],
+            &[],
+            true,
+        );
+        assert!(
+            prism_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 500),
+            "Marine must immediately AA focus-fire phasing Warp Prism (136), got {prism_props:?}"
+        );
+
+        // 6. Corruptor ignores Interceptors (85) and focuses Carrier (79),
+        //    and Overseer (129) steers directly toward hidden Cloaked Ghost even with 0 visible enemies!
+        data.units.insert(
+            112,
+            UnitType {
+                air_range: 6.0,
+                movement_speed: 4.725,
+                mineral_cost: 150,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            79,
+            UnitType {
+                mineral_cost: 350,
+                vespene_cost: 250,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            85,
+            UnitType {
+                ground_range: 2.0,
+                air_range: 2.0,
+                mineral_cost: 15,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            129,
+            UnitType {
+                movement_speed: 2.62,
+                mineral_cost: 150,
+                vespene_cost: 50,
+                ..Default::default()
+            },
+        );
+        let mut w_air = World {
+            tick: 400,
+            ..Default::default()
+        };
+        let mut cor = unit(40, 112, 8.0, 10.0);
+        cor.flying = true;
+        let mut inter = unit(600, 85, 10.0, 10.0);
+        inter.flying = true;
+        let mut carrier = unit(601, 79, 14.0, 10.0);
+        carrier.flying = true;
+        w_air.allies.insert(40, cor);
+        w_air.enemies.insert(600, inter);
+        w_air.enemies.insert(601, carrier);
+        st_pf.observe(&w_air);
+        let air_props =
+            st_pf.plan_front(&FramePerception::new(&w_air), &data, &map, &[40], &[], true);
+        assert!(
+            air_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 601),
+            "Corruptor must ignore Interceptor (85) and focus Carrier (79), got {air_props:?}"
+        );
+
+        // Ground Hydralisk (107) shoots reachable Interceptor (85) when Carrier (79) is out of
+        // weapon range (11t), but focuses Carrier when Carrier is in weapon range (5t).
+        data.units.insert(
+            107,
+            UnitType {
+                ground_range: 6.0,
+                air_range: 6.0,
+                movement_speed: 3.15,
+                mineral_cost: 100,
+                vespene_cost: 50,
+                ..Default::default()
+            },
+        );
+        let mut dir_bias = [-10.0_f32; NUM_ACTIONS];
+        dir_bias[3] = 8.0; // prefer DirectTarget
+        let mut st_hydra =
+            state_with_synthetic_bundle(CombatPolicy::ProHybrid, 1, None, dir_bias, None);
+        let mut w_far = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_far.allies.insert(41, unit(41, 107, 4.0, 10.0));
+        let mut inter_near = unit(602, 85, 8.0, 10.0);
+        inter_near.flying = true;
+        let mut carrier_far = unit(603, 79, 15.0, 10.0);
+        carrier_far.flying = true;
+        w_far.enemies.insert(602, inter_near.clone());
+        w_far.enemies.insert(603, carrier_far);
+        st_hydra.observe(&w_far);
+        let hydra_far_props =
+            st_hydra.plan_front(&FramePerception::new(&w_far), &data, &map, &[41], &[], true);
+        assert!(
+            hydra_far_props.iter().any(|p| {
+                p.order.ability == ATTACK
+                    && p.order.target != 603
+                    && (p.order.target == 602
+                        || p.order
+                            .point
+                            .is_some_and(|(x, y)| (x - 8.0).hypot(y - 10.0) <= 1.5))
+            }),
+            "Hydralisk with out-of-range Carrier (11t) must attack reachable Interceptor (4t) instead of chasing Carrier, got {hydra_far_props:?}"
+        );
+
+        let mut w_near = World {
+            tick: 400,
+            ..Default::default()
+        };
+        w_near.allies.insert(42, unit(42, 107, 4.0, 10.0));
+        let mut carrier_near = unit(604, 79, 9.0, 10.0);
+        carrier_near.flying = true;
+        w_near.enemies.insert(602, inter_near);
+        w_near.enemies.insert(604, carrier_near);
+        st_hydra.observe(&w_near);
+        let hydra_near_props = st_hydra.plan_front(
+            &FramePerception::new(&w_near),
+            &data,
+            &map,
+            &[42],
+            &[],
+            true,
+        );
+        assert!(
+            hydra_near_props
+                .iter()
+                .any(|p| p.order.ability == ATTACK && p.order.target == 604),
+            "Hydralisk with in-range Carrier (5t) must focus Carrier over Interceptor, got {hydra_near_props:?}"
+        );
+
+        let mut w_ov = World {
+            tick: 400,
+            ..Default::default()
+        };
+        let mut ov = unit(50, 129, 4.0, 10.0);
+        ov.flying = true;
+        let mut ghost = unit(700, 50, 16.0, 10.0);
+        ghost.cloak = 1;
+        w_ov.allies.insert(50, ov);
+        w_ov.hidden_enemies.insert(700, ghost);
+        let ov_props =
+            st_pf.plan_front(&FramePerception::new(&w_ov), &data, &map, &[50], &[], true);
+        assert!(
+            ov_props.iter().any(|p| p.order.ability == MOVE),
+            "Overseer must move to illuminate hidden Cloaked Ghost when visible_enemies is empty, got {ov_props:?}"
         );
     }
 }

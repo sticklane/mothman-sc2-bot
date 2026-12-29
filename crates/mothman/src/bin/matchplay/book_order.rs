@@ -523,14 +523,17 @@ impl Frame {
         world: &World,
         data: &UnitData,
         structures: &mothman::owm::EnemyStructureHistory,
+        focus: Option<(f32, f32)>,
     ) -> Result<(), Box<dyn Error>> {
-        mothman::local::warp::prepare(
+        mothman::local::warp::prepare_with_focus(
             game,
             world,
             data,
             structures,
+            focus,
             std::iter::once(&mut self.combat)
                 .chain(&mut self.advanced)
+                .chain(self.comp_unit.as_mut().map(|p| &mut p.unit))
                 .chain(&mut self.book_product)
                 .chain(&mut self.continuation),
         )

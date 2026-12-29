@@ -1685,7 +1685,17 @@ fn hazards(world: &World) -> Vec<Hazard> {
             point: xy(unit),
             radius: 2.0,
         });
-    zones.chain(novas).chain(charges).collect()
+    let stasis = world
+        .enemies
+        .values()
+        .filter(|unit| {
+            unit.kind == 732 && unit.health > 0.0 && !world.dead_units.contains(&unit.tag)
+        })
+        .map(|unit| Hazard {
+            point: xy(unit),
+            radius: 4.5,
+        });
+    zones.chain(novas).chain(charges).chain(stasis).collect()
 }
 
 /// A unit leaving a dangerous position should not be held to cover a teammate.

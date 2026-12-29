@@ -22,11 +22,16 @@ pub enum OpeningBuilding {
     Starport,
     EngineeringBay,
     Armory,
+    GhostAcademy,
+    Bunker,
     MissileTurret,
+    SensorTower,
     Gateway,
     Forge,
     Stargate,
     RoboticsBay,
+    TemplarArchive,
+    PhotonCannon,
     Hatchery,
     EvolutionChamber,
     BanelingNest,
@@ -38,7 +43,10 @@ pub enum OpeningBuilding {
     RoachWarren,
     HydraliskDen,
     LurkerDen,
+    InfestationPit,
+    UltraliskCavern,
     Spire,
+    SpineCrawler,
     SporeCrawler,
     CommandCenter,
     Nexus,
@@ -81,10 +89,15 @@ impl OpeningBuilding {
             Self::Starport => 28,
             Self::EngineeringBay => 22,
             Self::Armory => 29,
+            Self::GhostAcademy => 26,
+            Self::Bunker => 24,
             Self::MissileTurret => 23,
+            Self::SensorTower => 25,
             Self::Forge => 63,
             Self::Stargate => 67,
             Self::RoboticsBay => 70,
+            Self::TemplarArchive => 68,
+            Self::PhotonCannon => 66,
             Self::EvolutionChamber => 90,
             Self::BanelingNest => 96,
             Self::Gateway => 62,
@@ -95,7 +108,10 @@ impl OpeningBuilding {
             Self::RoachWarren => 97,
             Self::HydraliskDen => 91,
             Self::LurkerDen => 504,
+            Self::InfestationPit => 94,
+            Self::UltraliskCavern => 93,
             Self::Spire => 92,
+            Self::SpineCrawler => 98,
             Self::SporeCrawler => 99,
             Self::Hatchery => 86,
             Self::SpawningPool => 89,
@@ -111,12 +127,17 @@ impl OpeningBuilding {
             | Self::Starport
             | Self::EngineeringBay
             | Self::Armory
+            | Self::GhostAcademy
+            | Self::Bunker
             | Self::MissileTurret
+            | Self::SensorTower
             | Self::CommandCenter => 45,
             Self::Gateway
             | Self::Forge
             | Self::Stargate
             | Self::RoboticsBay
+            | Self::TemplarArchive
+            | Self::PhotonCannon
             | Self::CyberneticsCore
             | Self::TwilightCouncil
             | Self::RoboticsFacility
@@ -127,7 +148,10 @@ impl OpeningBuilding {
             | Self::RoachWarren
             | Self::HydraliskDen
             | Self::LurkerDen
+            | Self::InfestationPit
+            | Self::UltraliskCavern
             | Self::Spire
+            | Self::SpineCrawler
             | Self::SporeCrawler
             | Self::EvolutionChamber
             | Self::BanelingNest => 104,
@@ -164,18 +188,25 @@ impl OpeningBuilding {
     fn prerequisite(self, unit: &Unit) -> bool {
         match self {
             Self::Barracks => matches!(unit.kind, 19 | 47), // Depot, either mode
-            Self::Factory => unit.kind == 21,
+            Self::Factory | Self::GhostAcademy | Self::Bunker => unit.kind == 21,
             Self::Starport => unit.kind == 27,
             Self::EngineeringBay => matches!(unit.kind, 18 | 130 | 132),
             Self::Armory => unit.kind == 27,
-            Self::MissileTurret => unit.kind == 22,
+            Self::MissileTurret | Self::SensorTower => unit.kind == 22,
             Self::Forge | Self::Gateway => matches!(unit.kind, 60 | 894), // Pylon or overcharged Pylon
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoboticsBay => unit.kind == 71 && unit.powered,
-            Self::BanelingNest | Self::RoachWarren | Self::SporeCrawler => unit.kind == 89,
-            Self::HydraliskDen | Self::Spire => matches!(unit.kind, 100 | 101),
+            Self::TemplarArchive => unit.kind == 65 && unit.powered,
+            Self::PhotonCannon => unit.kind == 63 && unit.powered,
+            Self::BanelingNest | Self::RoachWarren | Self::SpineCrawler | Self::SporeCrawler => {
+                unit.kind == 89
+            }
+            Self::HydraliskDen | Self::Spire | Self::InfestationPit => {
+                matches!(unit.kind, 100 | 101)
+            }
             Self::LurkerDen => unit.kind == 91,
+            Self::UltraliskCavern => unit.kind == 101,
             Self::Stargate
             | Self::RoboticsFacility
             | Self::TwilightCouncil

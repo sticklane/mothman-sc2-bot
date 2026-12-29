@@ -146,6 +146,87 @@ impl Plan {
         })
     }
 
+    pub fn observe_ghost(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::GhostAcademy,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::GhostAcademy)?,
+            unit: CombatProduction::observe_ghost(world, data)?,
+        })
+    }
+
+    pub fn observe_viking(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Starport,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            unit: CombatProduction::observe_viking(world, data)?,
+        })
+    }
+
+    pub fn observe_widow_mine(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Factory,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Factory)?,
+            unit: CombatProduction::observe_widow_mine(world, data)?,
+        })
+    }
+
+    pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::TemplarArchive,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::TemplarArchive)?,
+            unit: CombatProduction::observe_high_templar(world, data)?,
+        })
+    }
+
+    pub fn observe_warp_prism(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::RoboticsFacility,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::RoboticsFacility)?,
+            unit: CombatProduction::observe_warp_prism(world, data)?,
+        })
+    }
+
+    pub fn observe_baneling(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::BanelingNest,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::BanelingNest)?,
+            unit: CombatProduction::observe_baneling_morph(world, data)?,
+        })
+    }
+
+    pub fn observe_corruptor(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Spire,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Spire)?,
+            unit: CombatProduction::observe_corruptor(world, data)?,
+        })
+    }
+
+    pub fn observe_ultralisk(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::UltraliskCavern,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::UltraliskCavern)?,
+            unit: CombatProduction::observe_ultralisk(world, data)?,
+        })
+    }
+
+    pub fn observe_viper(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::InfestationPit,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::InfestationPit)?,
+            unit: CombatProduction::observe_viper(world, data)?,
+        })
+    }
+
     pub fn kind(&self) -> OpeningBuilding {
         self.kind
     }

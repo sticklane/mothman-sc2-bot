@@ -3,7 +3,12 @@
 use super::*;
 
 const BARRACKS: u32 = 21;
+const ENGINEERING_BAY: u32 = 22;
+const PLANETARY_FORTRESS: u32 = 130;
 const ORBITAL_FLYING: u32 = 134;
+const INFESTATION_PIT: u32 = 94;
+const LAIR: u32 = 100;
+const HIVE: u32 = 101;
 
 impl Frame {
     pub(super) fn orbital_purchase(
@@ -110,6 +115,174 @@ impl Frame {
             .collect();
         (!candidates.is_empty()).then_some((
             orbital.ability,
+            Resources {
+                minerals,
+                gas,
+                supply_halves: 0,
+            },
+            candidates,
+        ))
+    }
+
+    /// Upgrade an outer 4th+ bare Command Center (18) to a 0-supply Planetary Fortress (130)
+    /// once Engineering Bay (22) is complete and >= 2 Orbitals are already online (strictly
+    /// past 5:00 so certified openings stay untouched).
+    pub(super) fn planetary_fortress_purchase(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        natural: super::super::natural::Action,
+    ) -> Option<(u32, Resources, Vec<ProductionSlot>)> {
+        if self.race != WorkerRace::Terran
+            || !self.early_midgame
+            || self.orbital_pending
+            || matches!(
+                natural,
+                super::super::natural::Action::Build | super::super::natural::Action::Save
+            )
+        {
+            return None;
+        }
+        let live = |u: &mothman::world::Unit| {
+            u.tag != 0 && u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+        };
+        let ready =
+            |u: &mothman::world::Unit| live(u) && u.progress >= 1. && !u.flying && !u.lifted();
+        if !world
+            .allies
+            .values()
+            .any(|u| u.kind == ENGINEERING_BAY && ready(u))
+        {
+            return None;
+        }
+        let orbitals = world
+            .allies
+            .values()
+            .filter(|u| live(u) && matches!(u.kind, ORBITAL | ORBITAL_FLYING))
+            .count();
+        let total_halls = world
+            .allies
+            .values()
+            .filter(|u| {
+                live(u)
+                    && matches!(
+                        u.kind,
+                        COMMAND_CENTER | ORBITAL | ORBITAL_FLYING | PLANETARY_FORTRESS
+                    )
+            })
+            .count();
+        if orbitals < 2 || total_halls < 4 {
+            return None;
+        }
+        let base = data.units.get(&COMMAND_CENTER)?;
+        let pf = data.units.get(&PLANETARY_FORTRESS)?;
+        let minerals = pf.mineral_cost.checked_sub(base.mineral_cost)?;
+        let gas = pf.vespene_cost.checked_sub(base.vespene_cost)?;
+        if pf.ability == 0
+            || pf.ability > i32::MAX as u32
+            || bank.minerals < minerals
+            || bank.gas < gas
+        {
+            return None;
+        }
+        let home = mothman::local::building::home_hall(world).map(|h| (h.x, h.y));
+        // Pick the outermost idle bare Command Center (farthest from home main).
+        let mut candidates: Vec<_> = self
+            .workers
+            .physical_slots()
+            .filter(|slot| {
+                world.allies.get(&slot.producer.0).is_some_and(|u| {
+                    u.kind == COMMAND_CENTER
+                        && ready(u)
+                        && u.orders.is_empty()
+                        && home.is_none_or(|(hx, hy)| (u.x - hx).hypot(u.y - hy) > 36.0)
+                })
+            })
+            .collect();
+        if let Some((hx, hy)) = home {
+            candidates.sort_by(|a, b| {
+                let ua = &world.allies[&a.producer.0];
+                let ub = &world.allies[&b.producer.0];
+                (ub.x - hx)
+                    .hypot(ub.y - hy)
+                    .total_cmp(&(ua.x - hx).hypot(ua.y - hy))
+                    .then(a.producer.0.cmp(&b.producer.0))
+            });
+        }
+        (!candidates.is_empty()).then_some((
+            pf.ability,
+            Resources {
+                minerals,
+                gas,
+                supply_halves: 0,
+            },
+            candidates,
+        ))
+    }
+
+    /// Morph a completed Lair (100) into a Hive (101) once Infestation Pit (94) completes
+    /// (unlocks Zerg +3 upgrades, Vipers, and Ultralisks; strictly past 5:00).
+    pub(super) fn hive_purchase(
+        &self,
+        world: &World,
+        data: &UnitData,
+        bank: Resources,
+        natural: super::super::natural::Action,
+    ) -> Option<(u32, Resources, Vec<ProductionSlot>)> {
+        if self.race != WorkerRace::Zerg
+            || !self.early_midgame
+            || self.threatened
+            || matches!(
+                natural,
+                super::super::natural::Action::Build | super::super::natural::Action::Save
+            )
+        {
+            return None;
+        }
+        let live = |u: &mothman::world::Unit| {
+            u.tag != 0 && u.health > 0. && !u.hallucination && !world.dead_units.contains(&u.tag)
+        };
+        let ready = |u: &mothman::world::Unit| live(u) && u.progress >= 1.;
+        if !world
+            .allies
+            .values()
+            .any(|u| u.kind == INFESTATION_PIT && ready(u))
+        {
+            return None;
+        }
+        let lair_ty = data.units.get(&LAIR)?;
+        let hive_ty = data.units.get(&HIVE)?;
+        if hive_ty.ability == 0 || hive_ty.ability > i32::MAX as u32 {
+            return None;
+        }
+        // Only morph 1 Hive; stop if Hive already exists or Lair is morphing.
+        let already_hive = world.allies.values().any(|u| {
+            live(u)
+                && (u.kind == HIVE
+                    || (u.kind == LAIR && u.orders.iter().any(|o| o.ability == hive_ty.ability)))
+        });
+        if already_hive {
+            return None;
+        }
+        let minerals = hive_ty.mineral_cost.saturating_sub(lair_ty.mineral_cost);
+        let gas = hive_ty.vespene_cost.saturating_sub(lair_ty.vespene_cost);
+        if bank.minerals < minerals || bank.gas < gas {
+            return None;
+        }
+        let candidates: Vec<_> = self
+            .queen
+            .as_ref()?
+            .open_slots()
+            .filter(|slot| {
+                world
+                    .allies
+                    .get(&slot.producer.0)
+                    .is_some_and(|u| u.kind == LAIR && ready(u) && u.orders.is_empty())
+            })
+            .collect();
+        (!candidates.is_empty()).then_some((
+            hive_ty.ability,
             Resources {
                 minerals,
                 gas,

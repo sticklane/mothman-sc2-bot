@@ -82,6 +82,71 @@ impl Plan {
         })
     }
 
+    /// Observe an outer/expansion static-defense anchor (Shield Battery, Photon Cannon,
+    /// Bunker, Missile Turret, Sensor Tower, Spine Crawler, or Spore Crawler) placed
+    /// strictly past 5:00 at a working base that has fewer than `per_base` copies of `kind`.
+    pub fn observe_anchor(
+        world: &World,
+        data: &UnitData,
+        kind: OpeningBuilding,
+        per_base: u32,
+        total_cap: u32,
+        outer_only: bool,
+    ) -> Option<Self> {
+        let home = mothman::local::building::home_hall(world).map(point);
+        let mut halls: Vec<&Unit> = world
+            .allies
+            .values()
+            .filter(|u| town_hall(u, world) && u.progress >= 1.)
+            .collect();
+        if halls.len() < 2 {
+            return None;
+        }
+        let goal_total = ((halls.len() as u32).saturating_mul(per_base)).min(total_cap);
+        let building = ProductionBuilding::observe_goal(world, data, kind, goal_total)?;
+        if !building.needs_site()
+            || !building.prerequisites_ready()
+            || building.open_slots().next().is_none()
+        {
+            return None;
+        }
+        // Sort outermost bases first so forward expansions (nat/3rd/4th) get fortified first.
+        halls.sort_by(|a, b| {
+            let da = home.map_or(0.0_f32, |h| distance(h, point(a)));
+            let db = home.map_or(0.0_f32, |h| distance(h, point(b)));
+            db.total_cmp(&da).then(a.tag.cmp(&b.tag))
+        });
+        let base = halls.into_iter().find(|b| {
+            if outer_only && home.is_some_and(|h| distance(h, point(b)) < 12.0) {
+                return false;
+            }
+            if sites(world, data, b, kind).is_empty() {
+                return false;
+            }
+            let existing = world
+                .allies
+                .values()
+                .filter(|s| {
+                    s.kind == kind.kind()
+                        && s.health > 0.
+                        && !world.dead_units.contains(&s.tag)
+                        && !s.hallucination
+                        && distance(point(b), point(s)) <= LINE_RADIUS + 2.0
+                })
+                .count() as u32;
+            existing < per_base
+        })?;
+        Some(Self {
+            building,
+            kind,
+            base: Some(base.tag),
+        })
+    }
+
+    pub fn base_tag(&self) -> Option<u64> {
+        self.base
+    }
+
     pub fn target(
         &self,
         game: &mut LocalGame,
@@ -149,11 +214,23 @@ fn lane_distance(site: Point, start: Point, end: Point) -> f32 {
 }
 
 fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) -> Vec<(f32, f32)> {
-    let Some(range) = data.units.get(&defense.kind()).map(|kind| kind.air_range) else {
-        return Vec::new();
+    let range = match defense {
+        OpeningBuilding::ShieldBattery | OpeningBuilding::Bunker | OpeningBuilding::SensorTower => {
+            6.5
+        }
+        _ => {
+            let Some(kind) = data.units.get(&defense.kind()) else {
+                return Vec::new();
+            };
+            let r = kind.air_range.max(kind.ground_range);
+            if r <= 0.0 {
+                return Vec::new();
+            }
+            r
+        }
     };
     let home = point(base);
-    if !range.is_finite() || range <= 0. || !home.0.is_finite() || !home.1.is_finite() {
+    if !range.is_finite() || !home.0.is_finite() || !home.1.is_finite() {
         return Vec::new();
     }
     let near = |unit: &Unit| distance(home, point(unit)) <= LINE_RADIUS;
@@ -225,6 +302,23 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
     let inside = |site: Point, u: &Unit, half: f32| {
         (site.0 - u.x).abs().max((site.1 - u.y).abs()) < HALF_WIDTH + half
     };
+    let needs_power = matches!(
+        defense,
+        OpeningBuilding::ShieldBattery | OpeningBuilding::PhotonCannon
+    );
+    let pylons: Vec<Point> = if needs_power {
+        world
+            .allies
+            .values()
+            .filter(|p| matches!(p.kind, 60 | 894) && p.progress >= 1. && active(p))
+            .map(point)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if needs_power && pylons.is_empty() {
+        return Vec::new();
+    }
     let reaches = |site, target| distance(site, target) <= range;
     let mut ranked = Vec::new();
     for dx in -10..=10 {
@@ -232,6 +326,7 @@ fn sites(world: &World, data: &UnitData, base: &Unit, defense: OpeningBuilding) 
             // A 2x2 footprint has an integer center.
             let site = (home.0.round() + dx as f32, home.1.round() + dy as f32);
             if distance(home, site) > LINE_RADIUS
+                || (needs_power && !pylons.iter().any(|&p| distance(site, p) <= 6.0))
                 || inside(site, base, 2.5)
                 || world
                     .wall
@@ -462,6 +557,70 @@ mod tests {
                 OpeningBuilding::SporeCrawler
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn protoss_anchor_requires_pylon_within_power_radius_of_candidate_sites() {
+        let mut world = World::default();
+        let data = UnitData::default();
+        let base = Unit {
+            tag: 1,
+            kind: 59,
+            x: 30.,
+            y: 30.,
+            health: 1000.,
+            progress: 1.,
+            ..Default::default()
+        };
+        world.allies.insert(1, base.clone());
+        // Mineral line on the west side of the Nexus (x=23, y=30).
+        world.neutral.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: 341,
+                x: 23.,
+                y: 30.,
+                mineral_contents: 900,
+                ..Default::default()
+            },
+        );
+        // Pylon 10t away on the EAST side (x=40, y=30): cannot power the mineral line -> 0 sites!
+        world.allies.insert(
+            3,
+            Unit {
+                tag: 3,
+                kind: 60,
+                x: 40.,
+                y: 30.,
+                health: 200.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(
+            sites(&world, &data, &base, OpeningBuilding::ShieldBattery).is_empty(),
+            "distant Pylon 10t away must not produce unpowered ShieldBattery sites"
+        );
+        // Pylon right next to the mineral line (x=26, y=32) -> produces powered sites within <= 6t!
+        world.allies.insert(
+            4,
+            Unit {
+                tag: 4,
+                kind: 60,
+                x: 26.,
+                y: 32.,
+                health: 200.,
+                progress: 1.,
+                ..Default::default()
+            },
+        );
+        let powered = sites(&world, &data, &base, OpeningBuilding::ShieldBattery);
+        assert!(!powered.is_empty());
+        assert!(
+            powered.iter().all(|&p| distance(p, (26., 32.)) <= 6.0),
+            "every ShieldBattery candidate must lie strictly inside 6.0t Pylon power radius"
         );
     }
 }

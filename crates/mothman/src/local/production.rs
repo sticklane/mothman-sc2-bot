@@ -277,7 +277,9 @@ pub fn receipts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HallMorph {
     Orbital,
+    PlanetaryFortress,
     Lair,
+    Hive,
 }
 
 pub enum PurchasePlan<'a> {
