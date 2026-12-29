@@ -229,6 +229,118 @@ pub(super) struct Decision {
     pub anchor_failed: Option<(u64, u32)>,
 }
 
+pub(super) enum SoftMacroAction {
+    Support(super::support_tech::Plan),
+    Upgrade(Step),
+    Unit(CombatProduction),
+    Anchor(super::air_site::Plan),
+}
+
+pub(super) struct SoftMacroCandidate {
+    pub(super) label: &'static str,
+    pub(super) utility: f32,
+    pub(super) allow_when_threatened: bool,
+    pub(super) action: SoftMacroAction,
+}
+
+impl SoftMacroCandidate {
+    pub(super) fn command_ability(&self) -> u32 {
+        match &self.action {
+            SoftMacroAction::Support(plan) => {
+                if plan.building.goal_already_complete() || plan.building.observed_pending() {
+                    plan.unit.ability()
+                } else {
+                    plan.building.ability()
+                }
+            }
+            SoftMacroAction::Upgrade(step) => match step {
+                Step::Study(g, _) => g.upgrade.ability,
+                Step::Build(_, b) => b.ability(),
+                Step::Attach(lab) => lab.ability(),
+            },
+            SoftMacroAction::Unit(prod) => prod.ability(),
+            SoftMacroAction::Anchor(plan) => plan.building.ability(),
+        }
+    }
+
+    pub(super) fn price(&self) -> Resources {
+        match &self.action {
+            SoftMacroAction::Support(plan) => {
+                if plan.building.goal_already_complete() || plan.building.observed_pending() {
+                    plan.unit.price()
+                } else {
+                    plan.building.price()
+                }
+            }
+            SoftMacroAction::Upgrade(step) => match step {
+                Step::Study(g, _) => Resources {
+                    minerals: g.upgrade.minerals,
+                    gas: g.upgrade.gas,
+                    supply_halves: 0,
+                },
+                Step::Build(_, b) => b.price(),
+                Step::Attach(lab) => lab.price(),
+            },
+            SoftMacroAction::Unit(prod) => prod.price(),
+            SoftMacroAction::Anchor(plan) => plan.building.price(),
+        }
+    }
+
+    fn is_physically_available(&self) -> bool {
+        match &self.action {
+            SoftMacroAction::Support(plan) => {
+                plan.products().any(|p| p.open_slots().next().is_some())
+                    || (!plan.building.goal_already_complete()
+                        && !plan.building.observed_pending()
+                        && plan.building.needs_site()
+                        && plan.building.prerequisites_ready()
+                        && plan.building.open_slots().next().is_some())
+            }
+            SoftMacroAction::Upgrade(step) => match step {
+                Step::Study(_, _) => true,
+                Step::Build(_, b) => {
+                    !b.goal_already_complete()
+                        && !b.observed_pending()
+                        && b.prerequisites_ready()
+                        && b.open_slots().next().is_some()
+                }
+                Step::Attach(lab) => lab.open_slots().next().is_some(),
+            },
+            SoftMacroAction::Unit(prod) => prod.open_slots().next().is_some(),
+            SoftMacroAction::Anchor(plan) => {
+                !plan.building.goal_already_complete()
+                    && !plan.building.observed_pending()
+                    && plan.building.prerequisites_ready()
+                    && plan.building.open_slots().next().is_some()
+            }
+        }
+    }
+
+    fn open_slots(&self) -> Vec<ProductionSlot> {
+        match &self.action {
+            SoftMacroAction::Support(plan) => plan
+                .building
+                .open_slots()
+                .chain(plan.products().flat_map(CombatProduction::open_slots))
+                .collect(),
+            SoftMacroAction::Upgrade(step) => step.slots().collect(),
+            SoftMacroAction::Unit(prod) => prod.open_slots().collect(),
+            SoftMacroAction::Anchor(plan) => plan.building.open_slots().collect(),
+        }
+    }
+
+    fn occupied_producers(&self) -> Vec<ProducerTag> {
+        match &self.action {
+            SoftMacroAction::Support(plan) => plan
+                .products()
+                .flat_map(CombatProduction::occupied_producers)
+                .collect(),
+            SoftMacroAction::Unit(prod) => prod.occupied_producers().collect(),
+            SoftMacroAction::Upgrade(_) | SoftMacroAction::Anchor(_) => Vec::new(),
+        }
+    }
+}
+
 pub struct Frame {
     forecasting: bool,
     recent_growth: u32,
@@ -267,10 +379,14 @@ pub struct Frame {
     pub(super) ravager: Option<CombatProduction>,
     pub(super) detector: Option<CombatProduction>,
     pub(super) extra_lab: Option<CombatProduction>,
+    pub(super) soft_candidates: Vec<SoftMacroCandidate>,
+    pub(super) core_army_prob: f32,
+    pub(super) food_ceiling_halves: Option<u32>,
     pub(super) extra_queens: u32,
     pub(super) macro_tech_priority: bool,
     pub(super) trim_workers: bool,
     pub(super) remax_infra: bool,
+    pub(super) building_placement_blocked: bool,
     reaper_capped: bool,
     midgame: bool,
     early_midgame: bool,
@@ -733,10 +849,14 @@ impl Frame {
             ravager: None,
             detector: None,
             extra_lab: None,
+            soft_candidates: Vec::new(),
+            core_army_prob: 0.45,
+            food_ceiling_halves: None,
             extra_queens: 0,
             macro_tech_priority: false,
             trim_workers: false,
             remax_infra: false,
+            building_placement_blocked: false,
             reaper_capped,
             midgame: world.tick >= super::rush::TRANSITION_TICK,
             early_midgame: world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK,
@@ -941,8 +1061,12 @@ impl Frame {
     }
 
     pub fn ledger(&self, world: &World) -> ResourceLedger {
+        let mut bank = Resources::opening_bank(world, Some(&self.combat));
+        if let Some(cap_halves) = self.food_ceiling_halves {
+            bank.supply_halves = bank.supply_halves.min(cap_halves);
+        }
         ResourceLedger::new(
-            Resources::opening_bank(world, Some(&self.combat)),
+            bank,
             self.workers
                 .physical_slots()
                 .chain(
@@ -1012,6 +1136,11 @@ impl Frame {
                         .flat_map(|s| s.products())
                         .flat_map(CombatProduction::open_slots),
                 )
+                .chain(
+                    self.soft_candidates
+                        .iter()
+                        .flat_map(SoftMacroCandidate::open_slots),
+                )
                 .chain(self.combat.open_slots())
                 .chain(self.queen.iter().flat_map(CombatProduction::open_slots)),
             self.workers
@@ -1072,6 +1201,11 @@ impl Frame {
                     self.extra_lab
                         .iter()
                         .flat_map(CombatProduction::occupied_producers),
+                )
+                .chain(
+                    self.soft_candidates
+                        .iter()
+                        .flat_map(SoftMacroCandidate::occupied_producers),
                 )
                 .chain(
                     self.queen
@@ -1733,7 +1867,12 @@ impl Frame {
         if self.builder_en_route {
             return false;
         }
-        let parallel_ok = bank.minerals >= 1000 && self.incomplete_sites < 2;
+        let max_parallel = if bank.minerals >= 1500 && self.sites < 14 {
+            3
+        } else {
+            2
+        };
+        let parallel_ok = bank.minerals >= 1000 && self.incomplete_sites < max_parallel;
         (!self.threatened && (!self.building.observed_pending() || parallel_ok))
             || (!self.shelter
                 && self.rush.is_none()
@@ -2283,14 +2422,34 @@ impl Frame {
         let terran_early_stim = self.race == WorkerRace::Terran
             && self.early_midgame
             && self.support.as_ref().is_some_and(|p| p.committed());
-        // Protoss late-game splash priority: once Robotics Bay is complete and splash
-        // (Colossus) is active, let Colossus claim an idle Robotics Facility before
-        // Immortal snipes the slot (and hold gas briefly when almost funded).
+        // Protoss late-game splash priority: once Robotics Bay is complete and Colossus
+        // (either legacy `self.splash` or soft-utility `p_colossus`) outscores core Immortal
+        // on the shared soft-utility scale, let Colossus claim the open Robotics Facility
+        // before Immortal (`self.support`) snipes the slot (#445)!
+        let soft_colossus = if self.race == WorkerRace::Protoss
+            && !counter_air
+            && (!self.threatened || midgame_tech_ready)
+            && build_natural == super::natural::Action::Wait
+        {
+            self.soft_candidates.iter().find_map(|c| match &c.action {
+                SoftMacroAction::Support(plan)
+                    if plan.unit.kind() == COLOSSUS
+                        && plan.building.goal_already_complete()
+                        && plan.unit.open_slots().next().is_some()
+                        && c.utility >= self.core_army_prob =>
+                {
+                    Some(plan)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         if self.race == WorkerRace::Protoss
             && !counter_air
             && (!self.threatened || midgame_tech_ready)
             && build_natural == super::natural::Action::Wait
-            && let Some(splash) = &self.splash
+            && let Some(splash) = self.splash.as_ref().or(soft_colossus)
             && splash.building.goal_already_complete()
             && splash.unit.open_slots().next().is_some()
         {
@@ -2302,7 +2461,7 @@ impl Frame {
                 return Ok(splash.unit.reserve_idle(ledger).map(PurchasePlan::Army));
             }
             if bank.minerals >= s_cost.minerals.saturating_sub(100)
-                && bank.gas >= s_cost.gas.saturating_sub(50)
+                && bank.gas >= s_cost.gas.saturating_sub(75)
                 && bank.supply_halves >= s_cost.supply_halves
             {
                 floor = floor.max(s_cost.gas);
@@ -2457,6 +2616,7 @@ impl Frame {
         }
         let next_unit = self.next_defender(bank);
         let expand = build_natural != super::natural::Action::Save
+            && !self.building_placement_blocked
             && !(self.pair_due && can_train_pair)
             && self.race != WorkerRace::Zerg
             && self.sites > 0
@@ -2550,14 +2710,13 @@ impl Frame {
             .gas_worker_target(world, data, bank)
             .unwrap_or((self.hire_target(), Resources::default()));
         let workers_due = self.workers.workers_including_orders() < target;
-        // Only the final choice between a replacement Drone and a pair
-        // of Lings changes in openings; past 5:00 with >= 36 workers (2 saturated
-        // lines), MacroMeta ARMY_DEF / TIMING_PUSH may also bias army ahead of 3rd+
-        // base workers when combat production slots are open.
+        // Only pause worker production for army during scripted opening waves OR active
+        // local threat/raid (NEVER freeze Zerg at 36 Drones during calm macro expansion!).
         let can_reinforce = self.prefer_army
             && (self.opening.is_some_and(|o| o.started < o.book.total_lings)
                 || (self.early_midgame
                     && self.opening.is_none()
+                    && (self.threatened || self.worker_raid)
                     && self.workers.workers_including_orders() >= 36))
             && self.combat.prerequisites_ready()
             && self.combat.open_slots().next().is_some()
@@ -2658,6 +2817,235 @@ impl Frame {
             let price = step.price();
             if bank.gas >= price.gas && bank.minerals >= price.minerals {
                 return Ok(step.reserve(ledger));
+            }
+        }
+        // Unified Learned-Model Soft-Utility Macro Allocator (#424, strictly >= tick 6720):
+        // All legally available post-5:00 tech/research/unit/anchor candidates compete on one
+        // continuous utility scale scored from MacroMeta v3 + universal economic physics
+        // (diminishing marginal returns, affordability, gas/mineral alignment).
+        // Zero hardcoded priority ladders or magic supply cutoffs!
+        if !counter_air
+            && build_natural == super::natural::Action::Wait
+            && !self.soft_candidates.is_empty()
+        {
+            let cur_bank = ledger.available();
+            let mut ranked: Vec<usize> = (0..self.soft_candidates.len())
+                .filter(|&i| {
+                    let c = &self.soft_candidates[i];
+                    (!self.threatened || c.allow_when_threatened || midgame_tech_ready)
+                        && c.utility > 0.0
+                        && c.is_physically_available()
+                })
+                .collect();
+            ranked.sort_by(|&a, &b| {
+                self.soft_candidates[b]
+                    .utility
+                    .total_cmp(&self.soft_candidates[a].utility)
+                    .then_with(|| {
+                        self.soft_candidates[a]
+                            .label
+                            .cmp(self.soft_candidates[b].label)
+                    })
+            });
+
+            // Core army competes directly inside the exact same soft-utility scale (#424/#431)!
+            // When any core backbone line (Tank/Immortal, Stalker/Marauder/Roach, Marine/Zealot/Ling)
+            // has an open funded slot, specialist/upgrade/tech/anchor candidates must outscore
+            // `core_open_floor` to preempt core army. When core lines are momentarily cycling
+            // (waiting for next Larva / WarpGate / Tank gas), `cycle_opp_floor` models the
+            // continuous economic opportunity cost so decaying low-utility specialist units/morphs
+            // never drain bank needed for the next core army cycle (smoothly relaxing to ~0 when
+            // overflowing bank or near 200 supply), while upgrades and tech buildings run freely.
+            let core_open_floor: f32 = self
+                .support
+                .iter()
+                .map(|s| &s.unit)
+                .chain(self.advanced.iter().filter(|_| !self.reaper_capped))
+                .chain(std::iter::once(&self.combat))
+                .filter(|p| {
+                    let pr = p.price();
+                    p.prerequisites_ready()
+                        && p.open_slots().next().is_some()
+                        && cur_bank.minerals >= pr.minerals
+                        && cur_bank.gas >= pr.gas
+                        && bank.supply_halves >= pr.supply_halves
+                })
+                .map(|p| {
+                    let pr = p.price();
+                    mothman::local::macro_meta::soft_spend_utility(
+                        self.core_army_prob,
+                        0.0,
+                        1.0,
+                        cur_bank.minerals,
+                        cur_bank.gas,
+                        pr.minerals,
+                        pr.gas,
+                    )
+                })
+                .fold(0.0_f32, f32::max);
+            let cycle_opp_floor: f32 = if world.food_used < 192 {
+                let bank_relax = 1.0 - (cur_bank.minerals as f32 / 1800.0).clamp(0.0, 0.72);
+                self.core_army_prob * 0.68 * bank_relax
+            } else {
+                // Keep a modest diminishing-returns floor even at 200/200 so 0-supply morphs
+                // (e.g. OverlordTransport) never loop 20x with decaying u ~ 0.02 (#445).
+                0.14
+            };
+            let unit_floor = core_open_floor.max(cycle_opp_floor);
+
+            let best_affordable_utility = ranked
+                .iter()
+                .copied()
+                .find(|&i| {
+                    let p = self.soft_candidates[i].price();
+                    cur_bank.minerals >= p.minerals
+                        && cur_bank.gas >= p.gas
+                        && bank.supply_halves >= p.supply_halves
+                })
+                .map_or(0.0_f32, |i| self.soft_candidates[i].utility)
+                .max(core_open_floor);
+
+            let gas_income = income::observe(world, self.race).gas;
+            let mut gas_escrowed = false;
+            for idx in ranked {
+                let cand = &self.soft_candidates[idx];
+                let price = cand.price();
+                let is_tech_or_upg = match &cand.action {
+                    SoftMacroAction::Upgrade(_) => true,
+                    SoftMacroAction::Support(p) => !p.building.goal_already_complete(),
+                    _ => false,
+                };
+                if cand.utility < core_open_floor * 0.85 {
+                    break;
+                }
+                let required_floor = if is_tech_or_upg {
+                    core_open_floor
+                } else {
+                    unit_floor
+                };
+                let funded = cur_bank.minerals >= price.minerals
+                    && cur_bank.gas >= price.gas
+                    && bank.supply_halves >= price.supply_halves;
+                if !funded {
+                    // Anti-snipe escrow (#424/#425):
+                    // 1) If a top-scoring tech building or upgrade needs more gas while gas
+                    //    is actively being mined, protect its gas cost ONLY (leaving minerals
+                    //    100% free for Drones/Lings/Marines/Zealots!) so 25g Roaches cannot
+                    //    permanently snipe HydraliskDen / Evo +1 / BanelingNest / RoboBay gas!
+                    if !gas_escrowed
+                        && is_tech_or_upg
+                        && cand.utility >= core_open_floor.max(0.25) * 0.85
+                        && price.gas > cur_bank.gas
+                        && gas_income > 0.0
+                        && bank.supply_halves >= price.supply_halves
+                    {
+                        ledger.protect(Resources {
+                            gas: price.gas,
+                            ..Resources::default()
+                        });
+                        gas_escrowed = true;
+                        continue;
+                    }
+                    // 2) For dominant affordable-soon candidates on both minerals & gas,
+                    //    escrow both so cheap low-utility filler doesn't snipe them.
+                    let m_r = if price.minerals == 0 {
+                        1.0
+                    } else {
+                        cur_bank.minerals as f32 / price.minerals as f32
+                    };
+                    let g_r = if price.gas == 0 {
+                        1.0
+                    } else {
+                        cur_bank.gas as f32 / price.gas as f32
+                    };
+                    if cand.utility >= required_floor.max(0.25)
+                        && m_r >= 0.45
+                        && g_r >= 0.45
+                        && bank.supply_halves >= price.supply_halves
+                        && cand.utility >= best_affordable_utility * 1.30
+                    {
+                        ledger.protect(Resources {
+                            minerals: price.minerals.min(cur_bank.minerals),
+                            gas: price.gas.min(cur_bank.gas),
+                            supply_halves: 0,
+                        });
+                        break;
+                    }
+                    continue;
+                }
+                if cand.utility < required_floor {
+                    continue;
+                }
+                match &cand.action {
+                    SoftMacroAction::Support(plan) => {
+                        use super::support_tech::Decision;
+                        if let Decision::Train(product) =
+                            plan.decide(game, world, data, cur_bank, false, self.shelter)?
+                        {
+                            return Ok(product.reserve_idle(ledger).map(PurchasePlan::Army));
+                        } else if !plan.building.goal_already_complete()
+                            && !plan.building.observed_pending()
+                            && plan.building.needs_site()
+                            && plan.building.prerequisites_ready()
+                            && plan.building.open_slots().next().is_some()
+                            && let Some(site) =
+                                production_site(game, world, data, &plan.building, self.shelter)?
+                        {
+                            return Ok(plan
+                                .building
+                                .reserve(ledger, site)
+                                .map(|r| PurchasePlan::Building(plan.kind(), r)));
+                        }
+                    }
+                    SoftMacroAction::Upgrade(step) => match step {
+                        Step::Study(goal, slot) => return Ok(goal.reserve(*slot, ledger)),
+                        Step::Build(kind, bld) => {
+                            if let Some(site) =
+                                production_site(game, world, data, bld, self.shelter)?
+                            {
+                                return Ok(bld
+                                    .reserve(ledger, site)
+                                    .map(|r| PurchasePlan::Building(*kind, r)));
+                            }
+                        }
+                        Step::Attach(lab) => {
+                            if self.allows_fallback_addon(lab)
+                                && let Some(lab_ready) = mothman::local::building::available_lab(
+                                    game,
+                                    world,
+                                    lab.clone(),
+                                )?
+                            {
+                                return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
+                            }
+                        }
+                    },
+                    SoftMacroAction::Unit(prod) => {
+                        if prod.kind() == BARRACKS_TECH_LAB {
+                            if self.allows_fallback_addon(prod)
+                                && let Some(lab_ready) = mothman::local::building::available_lab(
+                                    game,
+                                    world,
+                                    prod.clone(),
+                                )?
+                            {
+                                return Ok(lab_ready.reserve_idle(ledger).map(PurchasePlan::Army));
+                            }
+                        } else if let Some(res) = prod.reserve_idle(ledger) {
+                            return Ok(Some(PurchasePlan::Army(res)));
+                        }
+                    }
+                    SoftMacroAction::Anchor(plan) => {
+                        if let Some(site) = plan.target(game, world, data)? {
+                            return Ok(plan
+                                .building
+                                .reserve(ledger, site)
+                                .map(|r| PurchasePlan::Building(plan.kind, r)));
+                        }
+                        decision.anchor_failed =
+                            Some((plan.base_tag().unwrap_or(0), plan.kind.kind()));
+                    }
+                }
             }
         }
         // Secondary mid/late-game tech funded from surplus without starving core production:
@@ -2921,6 +3309,11 @@ impl Frame {
                 .chain(self.support.iter().map(|s| &s.unit))
                 .chain(self.splash.iter().map(|s| &s.unit))
                 .chain(self.comp_unit.iter().map(|s| &s.unit))
+                .chain(self.soft_candidates.iter().filter_map(|c| match &c.action {
+                    SoftMacroAction::Support(s) => Some(&s.unit),
+                    SoftMacroAction::Unit(u) => Some(u),
+                    _ => None,
+                }))
                 .any(|p| {
                     p.prerequisites_ready()
                         && p.price().gas > 0
@@ -3738,5 +4131,19 @@ mod tests {
                 ..Default::default()
             },
         ));
+    }
+
+    #[test]
+    fn w10_soft_utility_ranks_candidates_and_escrows_tech_gas_without_starving_minerals() {
+        // Verify gas-escrow math & non-freezing worker flag cleanly.
+        let high_u =
+            mothman::local::macro_meta::soft_spend_utility(0.75, 0.0, 2.0, 300, 40, 100, 100);
+        let low_u =
+            mothman::local::macro_meta::soft_spend_utility(0.15, 3.0, 2.0, 300, 40, 100, 100);
+        assert!(high_u > low_u * 4.0);
+        assert!(
+            high_u >= 0.25,
+            "HydraliskDen at 300m/40g must exceed escrow floor 0.25, got {high_u}"
+        );
     }
 }

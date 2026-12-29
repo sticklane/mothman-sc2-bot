@@ -24,9 +24,11 @@ pub const SQUAD_SOURCE: u32 = 9;
 const SMART: u32 = 1;
 const MOVE: u32 = 16;
 const ATTACK: u32 = 23;
+const HALLUCINATE_PHOENIX: u32 = 154;
 const MORPH_WARP_GATE: u32 = 1518;
 const MORPH_ARCHON: u32 = 1766;
 const VIPER_CONSUME: u32 = 2073;
+const BURROW_DOWN: u32 = 3661;
 const BATTERY_OVERCHARGE: u32 = 4107;
 const MIN_DYNAMIC_SQUAD_TICK: u32 = 6720; // 5:00 - strict opening neutrality (< 5:00 untouched)
 
@@ -39,6 +41,8 @@ pub enum SquadRole {
     LocalDefend,
     Spot,
     Cleanup,
+    BurrowBlock,
+    LiberatorHarass,
 }
 
 #[derive(Clone, Debug)]
@@ -54,13 +58,25 @@ pub struct Squad {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpsDirectives {
     pub main_push: Option<Point>,
+    pub p_main_push: f32,
     pub flank_backstab: Option<Point>,
+    pub p_flank: f32,
     pub runby_target: Option<Point>,
+    pub p_runby: f32,
     pub rally_hub: Option<Point>,
     pub defend_anchor: Option<Point>,
+    pub p_defend: f32,
     pub spot_target: Option<Point>,
+    pub p_spot: f32,
+    pub cleanup_target: Option<Point>,
     /// 0 = stream, 1 = batch_hold, 2 = divert_home
     pub reinforce_mode: u8,
+}
+
+/// Continuous force-balance opportunity cost `[0.10, 0.95]` of diverting `squad_val`
+/// from the main army given current spare mobile force value (zero magic supply cutoffs!).
+pub fn squad_opportunity_cost(squad_val: f32, spare_val: f32) -> f32 {
+    (squad_val / (spare_val.max(0.0) + 180.0)).clamp(0.10, 0.95)
 }
 
 #[derive(Default)]
@@ -70,6 +86,7 @@ pub struct SquadManager {
     last_overcharge_tick: u32,
     last_consume_tick: BTreeMap<u64, u32>,
     last_archon_tick: u32,
+    last_halluc_tick: u32,
 }
 
 fn dist(a: Point, b: Point) -> f32 {
@@ -166,6 +183,7 @@ impl SquadManager {
             data,
             active_front_tags,
             transport_owned,
+            directives,
             &mut owned,
             external,
         );
@@ -177,11 +195,13 @@ impl SquadManager {
                     alive(world, u)
                         && !is_immobile_unit(u, data)
                         && !is_support_caster(u.kind)
-                        && (sq.role == SquadRole::Spot
-                            || data
-                                .units
-                                .get(&u.kind)
-                                .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0))
+                        && (matches!(
+                            sq.role,
+                            SquadRole::Spot | SquadRole::BurrowBlock | SquadRole::LiberatorHarass
+                        ) || data
+                            .units
+                            .get(&u.kind)
+                            .is_some_and(|k| k.ground_range > 0.0 || k.air_range > 0.0))
                 })
             });
         }
@@ -189,8 +209,18 @@ impl SquadManager {
             !sq.members.is_empty()
                 && match sq.role {
                     SquadRole::LocalDefend => now.saturating_sub(sq.created_tick) <= 336,
-                    SquadRole::PreStagedRunby | SquadRole::FlankBackstab => {
-                        now.saturating_sub(sq.created_tick) <= 1008
+                    SquadRole::PreStagedRunby
+                    | SquadRole::FlankBackstab
+                    | SquadRole::LiberatorHarass => now.saturating_sub(sq.created_tick) <= 1008,
+                    SquadRole::Cleanup => {
+                        let cleared = world.visibility(sq.goal.0, sq.goal.1) == Some(2)
+                            && !world.enemies.values().any(|e| {
+                                e.health > 0.0
+                                    && !e.hallucination
+                                    && !world.dead_units.contains(&e.tag)
+                                    && dist((e.x, e.y), sq.goal) <= 14.0
+                            });
+                        !cleared && now.saturating_sub(sq.created_tick) <= 1120
                     }
                     _ => true,
                 }
@@ -213,12 +243,40 @@ impl SquadManager {
             .iter()
             .flat_map(|s| s.members.iter().copied())
             .collect();
-        let total_army_supply: f32 = all_combat_tags
+        // Force-balanced army value calculation (replaces all hardcoded supply thresholds!).
+        let own_mobile_val: f32 = all_combat_tags
             .iter()
             .filter_map(|t| world.allies.get(t))
             .filter(|u| alive(world, u) && !worker(u))
-            .map(|u| data.units.get(&u.kind).map_or(1.0, |k| k.food_required))
+            .map(|u| unit_val(u.kind, data))
             .sum();
+        let seen_enemy_val: f32 = visible_enemies
+            .iter()
+            .filter(|e| {
+                !worker(e)
+                    && data.units.get(&e.kind).is_some_and(|k| {
+                        !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                    })
+            })
+            .map(|e| unit_val(e.kind, data))
+            .sum();
+        let baseline_enemy_val = seen_enemy_val.max(own_mobile_val * 0.45);
+        let main_reserve_factor = 0.85
+            + 0.15
+                * directives
+                    .p_main_push
+                    .max(directives.p_defend)
+                    .clamp(0.0, 1.0);
+        let mut spare_val = (own_mobile_val - baseline_enemy_val * main_reserve_factor).max(0.0);
+        let active_side_val: f32 = self
+            .squads
+            .iter()
+            .filter(|s| s.role != SquadRole::LocalDefend)
+            .flat_map(|s| s.members.iter())
+            .filter_map(|t| world.allies.get(t))
+            .map(|u| unit_val(u.kind, data))
+            .sum();
+        spare_val = (spare_val - active_side_val).max(0.0);
 
         // 1. Proportionate Counter-Runby LocalDefend (0..N squads, one per raided friendly base!):
         //    Includes emerging/active Nydus Worms (142/491) as top-priority base defense triggers.
@@ -326,14 +384,21 @@ impl SquadManager {
             }
         }
 
-        // 2. Proactive PreStagedRunby Squad when enemy outer base is exposed and army >= 85 supply
-        //    (strictly fast raiders only, never stripping core Bio/Tank/Stalker/Hydra army!).
+        // 2. Force-Balanced PreStagedRunby Squad driven by OpsPointer `p_runby` vs opportunity cost
+        //    (prioritizes Dark Templars (76) & fast raiders; zero hardcoded supply cutoffs!).
         let has_runby = self
             .squads
             .iter()
             .any(|s| s.role == SquadRole::PreStagedRunby);
+        let p_runby = if directives.p_runby > 0.0 {
+            directives.p_runby
+        } else if directives.runby_target.is_some() {
+            0.35
+        } else {
+            0.0
+        };
         if !has_runby
-            && total_army_supply >= 85.0
+            && p_runby > 0.0
             && let Some(rgoal) = directives.runby_target
         {
             let mut raiders: Vec<&Unit> = all_combat_tags
@@ -349,22 +414,29 @@ impl SquadManager {
                         && !in_squad.contains(&u.tag)
                 })
                 .collect();
+            // Prefer cloaked Dark Templars (76) first for mineral-line runbys, then nearest fast raiders.
             raiders.sort_by(|a, b| {
-                dist((a.x, a.y), rgoal)
-                    .total_cmp(&dist((b.x, b.y), rgoal))
-                    .then(a.tag.cmp(&b.tag))
+                u8::from(a.kind != 76)
+                    .cmp(&u8::from(b.kind != 76))
+                    .then_with(|| {
+                        dist((a.x, a.y), rgoal)
+                            .total_cmp(&dist((b.x, b.y), rgoal))
+                            .then(a.tag.cmp(&b.tag))
+                    })
             });
+            let max_budget = (spare_val * 0.45).min(600.0);
             let mut picked = Vec::new();
-            let mut sup = 0.0_f32;
+            let mut val = 0.0_f32;
             for u in raiders {
-                let f = data.units.get(&u.kind).map_or(1.0, |k| k.food_required);
-                if sup + f > 12.0 {
+                let uv = unit_val(u.kind, data);
+                if val + uv > max_budget && !picked.is_empty() {
                     break;
                 }
                 picked.push(u.tag);
-                sup += f;
+                val += uv;
             }
-            if sup >= 5.0 {
+            let opp = squad_opportunity_cost(val, spare_val);
+            if !picked.is_empty() && val >= 200.0 && p_runby >= opp {
                 let start = world
                     .allies
                     .get(&picked[0])
@@ -373,6 +445,7 @@ impl SquadManager {
                 for &t in &picked {
                     in_squad.insert(t);
                 }
+                spare_val = (spare_val - val).max(0.0);
                 let id = self.alloc_id();
                 self.squads.push(Squad {
                     id,
@@ -385,14 +458,98 @@ impl SquadManager {
             }
         }
 
-        // 3. FlankBackstab 180-deg pincer squad when flank_backstab is distinct from main_push
-        //    and army >= 115 supply (keep mid-game Bio+Tank/core army 100% cohesive!).
+        // 2b. Terran Liberator (689) mineral-line harass squad when `p_runby` beats opportunity cost.
+        let has_lib_harass = self
+            .squads
+            .iter()
+            .any(|s| s.role == SquadRole::LiberatorHarass);
+        if !has_lib_harass
+            && p_runby > 0.0
+            && let Some(rgoal) = directives.runby_target
+            && let Some(lib) = all_combat_tags
+                .iter()
+                .filter_map(|t| world.allies.get(t))
+                .filter(|u| {
+                    u.kind == 689
+                        && alive(world, u)
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                        && !in_squad.contains(&u.tag)
+                })
+                .min_by_key(|u| u.tag)
+        {
+            let lib_val = unit_val(689, data);
+            if p_runby >= squad_opportunity_cost(lib_val, spare_val) {
+                let wp = off_axis_waypoint(map, (lib.x, lib.y), rgoal, 1.0);
+                in_squad.insert(lib.tag);
+                spare_val = (spare_val - lib_val).max(0.0);
+                let id = self.alloc_id();
+                self.squads.push(Squad {
+                    id,
+                    role: SquadRole::LiberatorHarass,
+                    goal: rgoal,
+                    waypoint: Some(wp),
+                    members: vec![lib.tag],
+                    created_tick: now,
+                });
+            }
+        }
+
+        // 2c. Zerg Burrow expansion-blocking Zergling (when Burrow 64 researched & pad clear).
+        if world.upgrades.contains(&64)
+            && !self.squads.iter().any(|s| s.role == SquadRole::BurrowBlock)
+            && let Some(bgoal) = directives.runby_target.or(directives.spot_target)
+            && !visible_enemies
+                .iter()
+                .any(|e| dist((e.x, e.y), bgoal) <= 10.0)
+            && let Some(ling) = all_combat_tags
+                .iter()
+                .filter_map(|t| world.allies.get(t))
+                .filter(|u| {
+                    u.kind == 105
+                        && alive(world, u)
+                        && !u.is_burrowed
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                        && !in_squad.contains(&u.tag)
+                })
+                .min_by(|a, b| {
+                    dist((a.x, a.y), bgoal)
+                        .total_cmp(&dist((b.x, b.y), bgoal))
+                        .then(a.tag.cmp(&b.tag))
+                })
+        {
+            let p_blk = p_runby.max(directives.p_spot).max(0.25);
+            if p_blk >= squad_opportunity_cost(unit_val(105, data), spare_val) {
+                in_squad.insert(ling.tag);
+                let id = self.alloc_id();
+                self.squads.push(Squad {
+                    id,
+                    role: SquadRole::BurrowBlock,
+                    goal: bgoal,
+                    waypoint: None,
+                    members: vec![ling.tag],
+                    created_tick: now,
+                });
+            }
+        }
+
+        // 3. Force-Balanced FlankBackstab pincer squad driven by OpsPointer `p_flank` vs opportunity cost.
         let has_flank = self
             .squads
             .iter()
             .any(|s| s.role == SquadRole::FlankBackstab);
+        let p_flank = if directives.p_flank > 0.0 {
+            directives.p_flank
+        } else if directives.flank_backstab.is_some() {
+            0.35
+        } else {
+            0.0
+        };
         if !has_flank
-            && total_army_supply >= 115.0
+            && p_flank > 0.0
             && let Some(fgoal) = directives.flank_backstab
             && directives
                 .main_push
@@ -419,18 +576,19 @@ impl SquadManager {
                     .total_cmp(&dist((b.x, b.y), fgoal))
                     .then(a.tag.cmp(&b.tag))
             });
-            let budget = (total_army_supply * 0.16).clamp(12.0, 18.0);
+            let budget = (spare_val * 0.50).min(1100.0);
             let mut picked = Vec::new();
-            let mut sup = 0.0_f32;
+            let mut val = 0.0_f32;
             for u in flankers {
-                let f = data.units.get(&u.kind).map_or(1.0, |k| k.food_required);
-                if sup + f > budget {
+                let uv = unit_val(u.kind, data);
+                if val + uv > budget && !picked.is_empty() {
                     break;
                 }
                 picked.push(u.tag);
-                sup += f;
+                val += uv;
             }
-            if sup >= 10.0 {
+            let opp = squad_opportunity_cost(val, spare_val);
+            if !picked.is_empty() && val >= 450.0 && p_flank >= opp {
                 let start = world
                     .allies
                     .get(&picked[0])
@@ -439,6 +597,7 @@ impl SquadManager {
                 for &t in &picked {
                     in_squad.insert(t);
                 }
+                spare_val = (spare_val - val).max(0.0);
                 let id = self.alloc_id();
                 self.squads.push(Squad {
                     id,
@@ -451,8 +610,15 @@ impl SquadManager {
             }
         }
 
-        // 4. Xel'Naga / Expansion Spotter (1 cheap unit when army >= 30 supply).
-        if total_army_supply >= 30.0
+        // 4. Force-Balanced Xel'Naga / Expansion Spotter driven by OpsPointer `p_spot`.
+        let p_spot = if directives.p_spot > 0.0 {
+            directives.p_spot
+        } else if directives.spot_target.is_some() {
+            0.30
+        } else {
+            0.0
+        };
+        if p_spot > 0.0
             && let Some(sgoal) = directives.spot_target
             && !self
                 .squads
@@ -480,6 +646,7 @@ impl SquadManager {
                         .total_cmp(&dist((b.x, b.y), sgoal))
                         .then(a.tag.cmp(&b.tag))
                 })
+            && p_spot >= squad_opportunity_cost(unit_val(spotter.kind, data), spare_val)
         {
             in_squad.insert(spotter.tag);
             let id = self.alloc_id();
@@ -533,6 +700,54 @@ impl SquadManager {
             }
         }
 
+        // 5b. Victory-Cleanup Sweep (#445): when we hold a crushing army lead with no active
+        //     combat front, sweep remaining known enemy bases AND stalest unscouted MapGraph
+        //     expansion nodes instead of stalling at 200/200 while hidden bases survive!
+        if active_front_tags.is_empty()
+            && own_mobile_val >= 2200.0
+            && seen_enemy_val * 2.5 <= own_mobile_val
+            && !self.squads.iter().any(|s| s.role == SquadRole::Cleanup)
+            && let Some(cgoal) = directives.cleanup_target
+        {
+            let mut sweepers: Vec<&Unit> = all_combat_tags
+                .iter()
+                .filter_map(|t| world.allies.get(t))
+                .filter(|u| {
+                    alive(world, u)
+                        && !is_immobile_unit(u, data)
+                        && !is_support_caster(u.kind)
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                        && !in_squad.contains(&u.tag)
+                        && data.units.get(&u.kind).is_some_and(|k| {
+                            !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                        })
+                })
+                .collect();
+            sweepers.sort_by(|a, b| {
+                dist((a.x, a.y), cgoal)
+                    .total_cmp(&dist((b.x, b.y), cgoal))
+                    .then(a.tag.cmp(&b.tag))
+            });
+            let take_n = (sweepers.len() * 2 / 5).clamp(6, 24).min(sweepers.len());
+            if take_n >= 4 {
+                let picked: Vec<u64> = sweepers.into_iter().take(take_n).map(|u| u.tag).collect();
+                for &t in &picked {
+                    in_squad.insert(t);
+                }
+                let id = self.alloc_id();
+                self.squads.push(Squad {
+                    id,
+                    role: SquadRole::Cleanup,
+                    goal: cgoal,
+                    waypoint: None,
+                    members: picked,
+                    created_tick: now,
+                });
+            }
+        }
+
         // 6. Reinforce batch_hold for slow/fragile units near home when OpsPointer signals
         //    batch_hold (mode == 1) and a safe rally_hub exists.
         if directives.reinforce_mode == 1
@@ -543,6 +758,7 @@ impl SquadManager {
                     continue;
                 };
                 if !alive(world, u)
+                    || is_immobile_unit(u, data)
                     || !is_fragile_or_slow_reinf(u.kind)
                     || active_front_tags.contains(&tag)
                     || transport_owned.contains(&tag)
@@ -617,8 +833,8 @@ impl SquadManager {
                     continue;
                 };
                 if alive(world, u)
+                    && !is_immobile_unit(u, data)
                     && matches!(u.kind, 54 | 56 | 75 | 111 | 498 | 499 | 502 | 694)
-                    && !u.is_burrowed
                 {
                     owned.insert(t);
                     if dist((u.x, u.y), escort_pt) > 5.0
@@ -682,9 +898,44 @@ impl SquadManager {
                     sq.waypoint = None;
                 }
             }
+            if sq.role == SquadRole::BurrowBlock {
+                if let Some(&ltag) = free_members.first()
+                    && let Some(ling) = world.allies.get(&ltag)
+                    && ling.kind == 105
+                    && !is_immobile_unit(ling, data)
+                {
+                    if dist((ling.x, ling.y), sq.goal) <= 2.5 {
+                        external.push(Candidate {
+                            source: SQUAD_SOURCE,
+                            intent: Intent::Routine,
+                            ability: BURROW_DOWN,
+                            tags: vec![ltag],
+                            target: Target::None,
+                            value: 2,
+                            events: NonZeroU32::MIN,
+                        });
+                    } else if ling.orders.first().is_none_or(|o| {
+                        o.ability != MOVE || o.point.is_none_or(|p| dist(p, sq.goal) > 2.5)
+                    }) {
+                        external.push(Candidate {
+                            source: SQUAD_SOURCE,
+                            intent: Intent::Routine,
+                            ability: MOVE,
+                            tags: vec![ltag],
+                            target: Target::Point {
+                                x: sq.goal.0,
+                                y: sq.goal.1,
+                            },
+                            value: 2,
+                            events: NonZeroU32::MIN,
+                        });
+                    }
+                }
+                continue;
+            }
             let (ability, target_pt) = if let Some(wp) = sq.waypoint {
                 (MOVE, wp)
-            } else if sq.role == SquadRole::Spot {
+            } else if matches!(sq.role, SquadRole::Spot | SquadRole::LiberatorHarass) {
                 (MOVE, sq.goal)
             } else {
                 (ATTACK, sq.goal)
@@ -778,12 +1029,14 @@ impl SquadManager {
         owned
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn propose_utilities(
         &mut self,
         world: &World,
         data: &UnitData,
         active_front_tags: &BTreeSet<u64>,
         transport_owned: &BTreeSet<u64>,
+        directives: OpsDirectives,
         owned: &mut BTreeSet<u64>,
         external: &mut Vec<Candidate>,
     ) {
@@ -980,6 +1233,75 @@ impl SquadManager {
                     tags: loaders,
                     target: Target::Unit(bunker.tag),
                     value: 2,
+                    events: NonZeroU32::MIN,
+                });
+            }
+        }
+
+        // (f) Protoss Sentry (77) out-of-combat Hallucinate Phoenix (154) scout & steering.
+        let mut scout_phx: Vec<&Unit> = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.kind == 78
+                    && u.hallucination
+                    && u.health > 0.0
+                    && !world.dead_units.contains(&u.tag)
+            })
+            .collect();
+        scout_phx.sort_unstable_by_key(|u| u.tag);
+        if scout_phx.is_empty()
+            && now.saturating_sub(self.last_halluc_tick) >= 672
+            && let Some(sentry) = world
+                .allies
+                .values()
+                .filter(|u| {
+                    u.kind == 77
+                        && alive(world, u)
+                        && u.energy >= 100.0
+                        && !active_front_tags.contains(&u.tag)
+                        && !transport_owned.contains(&u.tag)
+                        && !owned.contains(&u.tag)
+                })
+                .min_by_key(|u| u.tag)
+        {
+            self.last_halluc_tick = now;
+            external.push(Candidate {
+                source: SQUAD_SOURCE,
+                intent: Intent::Routine,
+                ability: HALLUCINATE_PHOENIX,
+                tags: vec![sentry.tag],
+                target: Target::None,
+                value: 2,
+                events: NonZeroU32::MIN,
+            });
+        } else if !scout_phx.is_empty()
+            && let Some(goal) = directives
+                .spot_target
+                .or(directives.runby_target)
+                .or(directives.main_push)
+        {
+            let tags: Vec<u64> = scout_phx
+                .into_iter()
+                .filter(|p| {
+                    dist((p.x, p.y), goal) > 5.0
+                        && p.orders.first().is_none_or(|o| {
+                            o.ability != MOVE || o.point.is_none_or(|pt| dist(pt, goal) > 5.0)
+                        })
+                })
+                .map(|p| p.tag)
+                .collect();
+            if !tags.is_empty() {
+                external.push(Candidate {
+                    source: SQUAD_SOURCE,
+                    intent: Intent::Routine,
+                    ability: MOVE,
+                    tags,
+                    target: Target::Point {
+                        x: goal.0,
+                        y: goal.1,
+                    },
+                    value: 1,
                     events: NonZeroU32::MIN,
                 });
             }
@@ -1182,6 +1504,112 @@ mod tests {
             !ext.iter()
                 .any(|c| c.ability == ATTACK && (c.tags.contains(&10) || c.tags.contains(&11))),
             "Sieged Tank (32) and Medivac (54) must NEVER receive point-targeted ATTACK (23), got {ext:?}"
+        );
+    }
+
+    #[test]
+    fn w10_force_balanced_ops_pointer_runby_burrow_liberator_and_sentry_scout() {
+        let map = open_map();
+        let mut data = UnitData::default();
+        for &(id, m, g, food, gr, ar, spd) in &[
+            (76u32, 125u32, 125u32, 2.0f32, 0.1f32, 0.0f32, 3.94f32), // DarkTemplar
+            (74, 125, 50, 2.0, 6.0, 6.0, 4.13),                       // Stalker
+            (77, 50, 100, 2.0, 5.0, 5.0, 3.15),                       // Sentry
+            (105, 50, 0, 0.5, 0.1, 0.0, 4.13),                        // Zergling
+            (689, 150, 125, 3.0, 0.0, 5.0, 4.725),                    // Liberator
+        ] {
+            data.units.insert(
+                id,
+                UnitType {
+                    mineral_cost: m,
+                    vespene_cost: g,
+                    food_required: food,
+                    ground_range: gr,
+                    air_range: ar,
+                    movement_speed: spd,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1. Dark Templar runby spawns dynamically below 85 supply when OpsPointer p_runby beats opp_cost,
+        //    plus Sentry (energy >= 100) fires Hallucinate Phoenix (154).
+        let mut wp = World {
+            tick: 7000,
+            ..Default::default()
+        };
+        wp.allies.insert(1, unit(1, 76, 10.0, 10.0)); // DT
+        wp.allies.insert(2, unit(2, 76, 11.0, 10.0)); // DT
+        for t in 10..24 {
+            wp.allies.insert(t, unit(t, 74, 12.0, 12.0)); // 14 Stalkers (~28 supply, well below old 85 wall!)
+        }
+        let mut sen = unit(30, 77, 10.0, 12.0);
+        sen.energy = 120.0;
+        wp.allies.insert(30, sen);
+        let tags_p: Vec<u64> = wp.allies.keys().copied().collect();
+        let mut mgr_p = SquadManager::default();
+        let mut ext = Vec::new();
+        let dirs = OpsDirectives {
+            runby_target: Some((14.0, 14.0)),
+            p_runby: 0.65,
+            ..Default::default()
+        };
+        let owned_p = mgr_p.plan(
+            &wp,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags_p,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            dirs,
+            &mut ext,
+        );
+        assert!(
+            owned_p.contains(&1)
+                && mgr_p
+                    .squads
+                    .iter()
+                    .any(|s| s.role == SquadRole::PreStagedRunby && s.members.contains(&1)),
+            "DT runby must spawn dynamically via force-balanced OpsPointer probability"
+        );
+        assert!(
+            ext.iter().any(|c| c.ability == HALLUCINATE_PHOENIX),
+            "idle Sentry with >= 100 energy must cast Hallucinate Phoenix scout"
+        );
+
+        // 2. Zerg Burrow (64) dispatches 1 Zergling onto clear expansion pad and issues BURROW_DOWN (3661).
+        let mut wz = World {
+            tick: 7000,
+            upgrades: [64].into_iter().collect(),
+            ..Default::default()
+        };
+        wz.allies.insert(50, unit(50, 105, 13.5, 13.5)); // right on pad (14, 14)
+        for t in 60..72 {
+            wz.allies.insert(t, unit(t, 74, 4.0, 4.0));
+        }
+        let tags_z: Vec<u64> = wz.allies.keys().copied().collect();
+        let mut mgr_z = SquadManager::default();
+        ext.clear();
+        mgr_z.plan(
+            &wz,
+            &data,
+            &map,
+            Some((4.0, 4.0)),
+            &tags_z,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            OpsDirectives {
+                spot_target: Some((14.0, 14.0)),
+                p_spot: 0.50,
+                ..Default::default()
+            },
+            &mut ext,
+        );
+        assert!(
+            ext.iter()
+                .any(|c| c.ability == BURROW_DOWN && c.tags == vec![50]),
+            "Zergling on clear expansion pad with Burrow must issue BURROW_DOWN, got {ext:?}"
         );
     }
 }

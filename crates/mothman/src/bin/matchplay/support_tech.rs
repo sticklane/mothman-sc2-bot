@@ -87,11 +87,18 @@ impl Plan {
                             .any(|ty| ty.structure && ty.ability == o.ability)
                 })
         });
+        let has_robo_bay = race == WorkerRace::Protoss
+            && world.allies.values().any(|u| {
+                u.kind == 70
+                    && u.health > 0.
+                    && u.progress >= 1.
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            });
         let goal = if matches!(race, WorkerRace::Terran | WorkerRace::Protoss)
             && !worker_placing
-            && unit.completed_units() >= 2
-            && world.minerals >= 1000
-            && world.vespene >= 350
+            && ((unit.completed_units() >= 2 && world.minerals >= 1000 && world.vespene >= 350)
+                || (has_robo_bay && world.minerals >= 600 && world.vespene >= 250))
         {
             2
         } else {
@@ -173,12 +180,57 @@ impl Plan {
         })
     }
 
+    pub fn observe_liberator(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Starport,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Starport)?,
+            unit: CombatProduction::observe_liberator(world, data)?,
+        })
+    }
+
     pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
         Some(Self {
             kind: OpeningBuilding::TemplarArchive,
             lab: None,
             building: ProductionBuilding::observe(world, data, OpeningBuilding::TemplarArchive)?,
             unit: CombatProduction::observe_high_templar(world, data)?,
+        })
+    }
+
+    pub fn observe_dark_templar(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::DarkShrine,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::DarkShrine)?,
+            unit: CombatProduction::observe_dark_templar(world, data)?,
+        })
+    }
+
+    pub fn observe_sentry(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::CyberneticsCore,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::CyberneticsCore)?,
+            unit: CombatProduction::observe_sentry(world, data)?,
+        })
+    }
+
+    pub fn observe_oracle(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Stargate,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Stargate)?,
+            unit: CombatProduction::observe_oracle(world, data)?,
+        })
+    }
+
+    pub fn observe_overlord_transport(world: &World, data: &UnitData) -> Option<Self> {
+        Some(Self {
+            kind: OpeningBuilding::Hatchery,
+            lab: None,
+            building: ProductionBuilding::observe(world, data, OpeningBuilding::Hatchery)?,
+            unit: CombatProduction::observe_overlord_transport(world, data)?,
         })
     }
 

@@ -524,6 +524,7 @@ impl Frame {
         data: &UnitData,
         structures: &mothman::owm::EnemyStructureHistory,
         focus: Option<(f32, f32)>,
+        cooldown_until: &mut u32,
     ) -> Result<(), Box<dyn Error>> {
         mothman::local::warp::prepare_with_focus(
             game,
@@ -531,9 +532,19 @@ impl Frame {
             data,
             structures,
             focus,
+            cooldown_until,
             std::iter::once(&mut self.combat)
                 .chain(&mut self.advanced)
                 .chain(self.comp_unit.as_mut().map(|p| &mut p.unit))
+                .chain(
+                    self.soft_candidates
+                        .iter_mut()
+                        .filter_map(|c| match &mut c.action {
+                            super::SoftMacroAction::Support(p) => Some(&mut p.unit),
+                            super::SoftMacroAction::Unit(u) => Some(u),
+                            _ => None,
+                        }),
+                )
                 .chain(&mut self.book_product)
                 .chain(&mut self.continuation),
         )

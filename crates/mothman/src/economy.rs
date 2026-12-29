@@ -35,15 +35,44 @@ impl Resources {
     /// queued batches and Queens use whole points. After a casualty the
     /// surviving combat units can also occupy half of the last point.
     pub fn opening_bank(world: &crate::world::World, combat: Option<&CombatProduction>) -> Self {
-        let half_used = combat.map_or(0, |plan| {
-            let per_unit = plan.price().supply_halves / plan.units_per_command();
-            (per_unit & 1) * (plan.completed_units() & 1)
-        });
+        // Count every live 0.5-supply Zerg unit (Zergling 105/119, Baneling 9/115, BanelingCocoon 8)
+        // so SC2's truncated integer `food_used` (e.g. 199.5 reported as 199) never tricks the
+        // ledger into thinking 1.0 full supply is free when only 0.5 remains (#430).
+        let live_half_units = world
+            .allies
+            .values()
+            .filter(|u| {
+                u.health > 0.0
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+                    && matches!(u.kind, 8 | 9 | 105 | 115 | 119)
+            })
+            .count() as u32;
+        // Loaded OverlordTransports (893) hide embarked Zerglings/Banelings from `world.allies`,
+        // which can mask a 0.5-supply remainder near 200/200 and trigger FoodUsageImpossible (#445).
+        let loaded_zerg_drop = world.food_used >= 196
+            && world.allies.values().any(|u| {
+                u.kind == 893
+                    && u.health > 0.0
+                    && u.cargo_space_taken > 0
+                    && !world.dead_units.contains(&u.tag)
+            });
+        let half_used = if live_half_units > 0 {
+            (live_half_units & 1).max(u32::from(loaded_zerg_drop))
+        } else if loaded_zerg_drop {
+            1
+        } else {
+            combat.map_or(0, |plan| {
+                let per_unit = plan.price().supply_halves / plan.units_per_command();
+                (per_unit & 1) * (plan.completed_units() & 1)
+            })
+        };
         Self {
             minerals: world.minerals,
             gas: world.vespene,
             supply_halves: world
                 .food_cap
+                .min(200)
                 .saturating_sub(world.food_used)
                 .saturating_mul(2)
                 .saturating_sub(half_used),
@@ -437,5 +466,45 @@ impl ResourceLedger {
         if let Some(upgrade) = upgrade {
             self.upgrades.insert(upgrade);
         }
+    }
+}
+
+#[cfg(test)]
+mod opening_bank_tests {
+    use super::*;
+    use crate::world::{Unit, World};
+
+    fn zerg_unit(tag: u64, kind: u32) -> Unit {
+        Unit {
+            tag,
+            kind,
+            health: 30.0,
+            health_max: 35.0,
+            progress: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn opening_bank_counts_banelings_and_burrowed_lings_for_half_supply_and_caps_200() {
+        let mut world = World {
+            minerals: 500,
+            vespene: 200,
+            food_used: 199,
+            food_cap: 208,
+            ..Default::default()
+        };
+        // Odd count of 0.5-supply Baneling (9) => 199.5 used, only 0.5 (1 half) free.
+        world.allies.insert(1, zerg_unit(1, 9));
+        let bank = Resources::opening_bank(&world, None);
+        assert_eq!(bank.supply_halves, 1);
+
+        // Adding a Burrowed Zergling (119) makes 2 half-supply units => 199.0 used, 1.0 (2 halves) free.
+        world.allies.insert(2, zerg_unit(2, 119));
+        assert_eq!(Resources::opening_bank(&world, None).supply_halves, 2);
+
+        // Adding a BanelingCocoon (8) makes 3 half-supply units => 199.5 used, 0.5 (1 half) free.
+        world.allies.insert(3, zerg_unit(3, 8));
+        assert_eq!(Resources::opening_bank(&world, None).supply_halves, 1);
     }
 }

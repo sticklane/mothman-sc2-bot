@@ -534,6 +534,14 @@ pub fn play(
     let mut seen_cloak_burrow = false;
     let mut anchor_probe_cooldown: std::collections::BTreeMap<(u64, u32), u32> =
         std::collections::BTreeMap::new();
+    let mut rejected_ability_cooldown: std::collections::BTreeMap<u32, u32> =
+        std::collections::BTreeMap::new();
+    let mut nuke_armed_academies: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+    let mut last_nuke_probe_tick: u32 = 0;
+    let mut warp_query_cooldown_until: u32 = 0;
+    let mut food_ceiling: Option<(u32, u32)> = None;
+    let mut building_placement_cooldown_until: u32 = 0;
     let (result, end_tick, results) = loop {
         let mut world = match game.observe_match()? {
             MatchObservation::Playing(w) => w,
@@ -631,6 +639,9 @@ pub fn play(
                             research::Site::Structure(OpeningBuilding::SpawningPool),
                             u,
                         ));
+                    }
+                    if let Ok(u) = game.upgrade(research::BURROW) {
+                        special_upgrades.push(research::Project::new(research::Site::ZergHall, u));
                     }
                     for id in [research::LURKER_RANGE, research::ADAPTIVE_TALONS] {
                         if let Ok(u) = game.upgrade(id) {
@@ -791,8 +802,13 @@ pub fn play(
             .as_ref()
             .is_some_and(|s| s.plan_transition(race, use_gas, world.tick));
         let support_tech = support_tech || rush_transition;
+        let enemy_lurker_spines = world
+            .effects
+            .iter()
+            .any(|ef| ef.id == 12 && ef.alliance != 1 && !ef.positions.is_empty());
         if !seen_cloak_burrow
-            && (!world.hidden_enemies.is_empty()
+            && (enemy_lurker_spines
+                || !world.hidden_enemies.is_empty()
                 || world.enemies.values().any(|e| {
                     !e.hallucination
                         && !world.dead_units.contains(&e.tag)
@@ -911,6 +927,11 @@ pub fn play(
             contacts.observe(&world, &data);
         }
         let occupancy = mining.gas_occupancy(&world);
+        if let Some((used_at_cap, _)) = food_ceiling
+            && world.food_used != used_at_cap
+        {
+            food_ceiling = None;
+        }
         let mut frame = macro_plan::Frame::observe(
             &world,
             &data,
@@ -920,6 +941,11 @@ pub fn play(
             occupancy.hidden,
             &structures,
         )?;
+        if let Some((used_at_cap, max_halves)) = food_ceiling
+            && world.food_used == used_at_cap
+        {
+            frame.food_ceiling_halves = Some(max_halves);
+        }
         frame.cap_reapers(
             stats.army_by_kind.get(&49).copied().unwrap_or(0),
             world.tick,
@@ -993,14 +1019,32 @@ pub fn play(
                     |opt: Option<usize>| opt.and_then(|i| mg.nodes().get(i)).map(|n| n.pos);
                 ops_directives = operations::squads::OpsDirectives {
                     main_push: node_pos(ops_adv.main_push_node),
+                    p_main_push: ops_adv.main_push_prob,
                     flank_backstab: node_pos(ops_adv.flank_backstab_node),
+                    p_flank: ops_adv.flank_backstab_prob,
                     runby_target: node_pos(ops_adv.runby_target_node)
                         .or_else(|| mg.best_exposed_runby_node(&nf).map(|(_, p)| p)),
+                    p_runby: if ops_adv.runby_target_prob > 0.0 {
+                        ops_adv.runby_target_prob
+                    } else if mg.best_exposed_runby_node(&nf).is_some() {
+                        0.28
+                    } else {
+                        0.0
+                    },
                     rally_hub: node_pos(ops_adv.rally_hub_node)
                         .or_else(|| Some(mg.safe_rally_hub(&nf, threatened))),
                     defend_anchor: node_pos(ops_adv.defend_anchor_node),
+                    p_defend: ops_adv.defend_anchor_prob,
                     spot_target: node_pos(ops_adv.spot_target_node)
                         .or_else(|| mg.unheld_spot_nodes(&nf).first().map(|&(_, p)| p)),
+                    p_spot: if ops_adv.spot_target_prob > 0.0 {
+                        ops_adv.spot_target_prob
+                    } else if !mg.unheld_spot_nodes(&nf).is_empty() {
+                        0.26
+                    } else {
+                        0.0
+                    },
+                    cleanup_target: mg.cleanup_sweep_target(&nf, world.tick).map(|(_, p)| p),
                     reinforce_mode: if threatened {
                         mothman::local::ops_pointer::REINFORCE_DIVERT_HOME
                     } else {
@@ -1016,6 +1060,13 @@ pub fn play(
         if meta_adv.prefer_army {
             frame.prefer_army = true;
         }
+        frame.core_army_prob = if meta_adv.active {
+            meta_adv.intent_probs[mothman::local::macro_meta::INTENT_ARMY_DEF]
+                .max(meta_adv.intent_probs[mothman::local::macro_meta::INTENT_TIMING_PUSH])
+                .max(0.45)
+        } else {
+            0.45
+        };
         if meta_adv.tech_priority {
             frame.macro_tech_priority = true;
         }
@@ -1115,16 +1166,174 @@ pub fn play(
             } else {
                 (Vec::new(), std::collections::BTreeSet::new(), Vec::new())
             };
+        // Throttled Ghost Academy silo check (every 112L, only when unarmed & Ghost alive & funded)
+        // so SC2 explicitly confirms 710 (ArmSiloWithNuke) is ready before entering soft_candidates (#430).
+        if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+            && world.tick < limit
+            && race == WorkerRace::Terran
+            && world.minerals >= 100
+            && world.vespene >= 100
+            && world.tick.saturating_sub(last_nuke_probe_tick) >= 112
+            && !rejected_ability_cooldown
+                .get(&710)
+                .is_some_and(|&until| world.tick < until)
+        {
+            let has_ghost = world.allies.values().any(|u| {
+                u.kind == 50
+                    && u.health > 0.0
+                    && u.progress >= 1.0
+                    && !u.hallucination
+                    && !world.dead_units.contains(&u.tag)
+            });
+            if has_ghost {
+                let acad_tags: Vec<u64> = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 26
+                            && u.health > 0.0
+                            && u.progress >= 1.0
+                            && u.orders.is_empty()
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                            && !nuke_armed_academies.contains(&u.tag)
+                    })
+                    .map(|u| u.tag)
+                    .collect();
+                if !acad_tags.is_empty() {
+                    last_nuke_probe_tick = world.tick;
+                    let ready = game.available_abilities(&acad_tags, false)?;
+                    let mut saw_unarmed = std::collections::BTreeSet::new();
+                    for (tag, ids) in ready {
+                        if ids.contains(&710) {
+                            saw_unarmed.insert(tag);
+                        }
+                        if let Some(u) = world.allies.get_mut(&tag) {
+                            u.ready = Some(ids);
+                        }
+                    }
+                    for tag in acad_tags {
+                        if !saw_unarmed.contains(&tag) {
+                            nuke_armed_academies.insert(tag);
+                        }
+                    }
+                }
+            }
+        }
         if rush_commit.is_none() && support_tech && race != WorkerRace::Zerg {
+            use mothman::local::macro_meta::{self as mm, soft_spend_utility};
             let tech = support_tech::Plan::observe(&world, &data, race)
                 .ok_or("missing support tech data")?;
             tech_stats.observe(world.tick, &tech);
             frame.threatened = threatened;
+            let past_opening = world.tick >= mm::MACRO_META_MIN_TICK;
+            // Pace concurrent new tech structures (prevents Protoss/Terran sinking 1500m into
+            // 4 simultaneous tech buildings while starving Nexus/Gateway scaling, #425).
+            let tech_building_in_progress = world.allies.values().any(|u| {
+                matches!(
+                    u.kind,
+                    26 | 29 | 68 | 69 | 70 | 91 | 92 | 93 | 94 | 96 | 504
+                ) && u.health > 0.
+                    && u.progress < 1.0
+                    && !world.dead_units.contains(&u.tag)
+            });
+            let surplus_anchor_scale = (world.minerals as f32 / 1000.0).clamp(0.0, 1.0);
+            let push_soft = |frame: &mut macro_plan::Frame,
+                             label: &'static str,
+                             prob: f32,
+                             existing: f32,
+                             scale: f32,
+                             allow_when_threatened: bool,
+                             action: macro_plan::SoftMacroAction| {
+                let is_new_tech_bld = matches!(
+                    &action,
+                    macro_plan::SoftMacroAction::Support(p)
+                        if !p.building.goal_already_complete()
+                            && matches!(
+                                p.kind(),
+                                OpeningBuilding::GhostAcademy
+                                    | OpeningBuilding::RoboticsBay
+                                    | OpeningBuilding::TemplarArchive
+                                    | OpeningBuilding::DarkShrine
+                                    | OpeningBuilding::HydraliskDen
+                                    | OpeningBuilding::LurkerDen
+                                    | OpeningBuilding::BanelingNest
+                                    | OpeningBuilding::Spire
+                                    | OpeningBuilding::InfestationPit
+                                    | OpeningBuilding::UltraliskCavern
+                            )
+                );
+                let paced_prob = if is_new_tech_bld && tech_building_in_progress {
+                    prob * 0.30
+                } else {
+                    prob
+                };
+                let cand = macro_plan::SoftMacroCandidate {
+                    label,
+                    utility: 0.0,
+                    allow_when_threatened,
+                    action,
+                };
+                let cost = cand.price();
+                let u = soft_spend_utility(
+                    paced_prob,
+                    existing,
+                    scale,
+                    world.minerals,
+                    world.vespene,
+                    cost.minerals,
+                    cost.gas,
+                );
+                if u > 0.01 {
+                    frame
+                        .soft_candidates
+                        .push(macro_plan::SoftMacroCandidate { utility: u, ..cand });
+                }
+            };
+
             if race == WorkerRace::Terran {
-                // Terran mid-game Starport -> Medivacs (54) once >= 1 Tank is completed.
-                if tech.unit.completed_units() >= 1
-                    && let Some(med) = support_tech::Plan::observe_medivac(&world, &data)
-                {
+                // Pre-5:00 opening-compatible Terran Starport/Medivac + Combat Shield.
+                if !past_opening {
+                    if tech.unit.completed_units() >= 1
+                        && let Some(med) = support_tech::Plan::observe_medivac(&world, &data)
+                    {
+                        let bio_count = world
+                            .allies
+                            .values()
+                            .filter(|u| {
+                                matches!(u.kind, 48 | 51)
+                                    && u.health > 0.
+                                    && !u.hallucination
+                                    && !world.dead_units.contains(&u.tag)
+                            })
+                            .count() as u32;
+                        let med_target = (bio_count / 6).clamp(2, 6);
+                        if med.unit.total_units() < med_target {
+                            frame.medivac = Some(med);
+                        }
+                    }
+                    if (world.upgrades.contains(&research::STIM) || stats.stim_order.is_some())
+                        && let Some(project) = combat_shield.as_mut()
+                        && project.observe(&world, &mut stats) == research::Status::Available
+                    {
+                        frame.extra_upgrade =
+                            research::Step::observe(project.goal, &world, &data, &frame.combat);
+                    }
+                } else {
+                    // Unified Soft-Utility Terran Allocator (>= 5:00, ZERO hardcoded priority ladders!).
+                    let enemy_air_cnt = world
+                        .enemies
+                        .values()
+                        .filter(|e| {
+                            !e.hallucination
+                                && !world.dead_units.contains(&e.tag)
+                                && matches!(
+                                    e.kind,
+                                    4 | 55 | 57 | 79 | 80 | 108 | 114 | 495 | 496 | 689 | 734
+                                )
+                        })
+                        .count();
+                    let enemy_colossus_or_heavy_air = enemy_air_cnt > 0;
                     let bio_count = world
                         .allies
                         .values()
@@ -1134,137 +1343,7 @@ pub fn play(
                                 && !u.hallucination
                                 && !world.dead_units.contains(&u.tag)
                         })
-                        .count() as u32;
-                    let med_target = (bio_count / 6).clamp(2, 6);
-                    let med_total = med.unit.total_units();
-                    if med_total < med_target {
-                        frame.medivac = Some(med);
-                    }
-                }
-                // W09 Terran pro-unit composition counters (strictly >= 5:00):
-                // VikingFighter (35), Ghost (50) + PersonalCloaking (25), WidowMine (498).
-                let terran_halls = world
-                    .allies
-                    .values()
-                    .filter(|u| {
-                        matches!(u.kind, 18 | 130 | 132)
-                            && u.health > 0.
-                            && u.progress >= 1.
-                            && !u.hallucination
-                            && !world.dead_units.contains(&u.tag)
-                    })
-                    .count();
-                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                    && terran_halls >= 2
-                {
-                    let enemy_colossus_or_heavy_air = world.enemies.values().any(|e| {
-                        !e.hallucination
-                            && !world.dead_units.contains(&e.tag)
-                            && matches!(
-                                e.kind,
-                                4 | 55 | 57 | 79 | 80 | 108 | 114 | 495 | 496 | 689 | 734
-                            )
-                    });
-                    let aa_tech_signal = meta_adv.need_aa
-                        || enemy_colossus_or_heavy_air
-                        || meta_adv.research_probs[mothman::local::macro_meta::RES_AIR_AA_TECH]
-                            >= 0.45;
-                    if (aa_tech_signal
-                        || meta_adv.comp_probs[mothman::local::macro_meta::COMP_VIKING_AA] >= 0.40)
-                        && let Some(vik) = support_tech::Plan::observe_viking(&world, &data)
-                        && vik.unit.total_units() < 8
-                    {
-                        frame.comp_unit = Some(vik);
-                    } else if (meta_adv.comp_probs[mothman::local::macro_meta::COMP_GHOST_EMP]
-                        >= 0.35
-                        || (opponent != Some(mothman::transport::game::Sc2Race::Terran)
-                            && terran_halls >= 3
-                            && world.tick >= 10752))
-                        && let Some(gh) = support_tech::Plan::observe_ghost(&world, &data)
-                        && gh.unit.total_units() < 6
-                    {
-                        frame.comp_unit = Some(gh);
-                    } else if meta_adv.comp_probs[mothman::local::macro_meta::COMP_WIDOW_MINE]
-                        >= 0.42
-                        && let Some(wm) = support_tech::Plan::observe_widow_mine(&world, &data)
-                        && wm.unit.total_units() < 6
-                    {
-                        frame.comp_unit = Some(wm);
-                    }
-                    // 0-supply static anchors: Sensor Tower (25), mineral-line Missile Turrets (23), or Bunker (24).
-                    if terran_halls >= 3 && world.tick >= 10752 && world.vespene >= 200 {
-                        frame.anchor_site = air_site::Plan::observe_anchor(
-                            &world,
-                            &data,
-                            OpeningBuilding::SensorTower,
-                            1,
-                            2,
-                            true,
-                        );
-                    }
-                    if frame.anchor_site.is_none()
-                        && (aa_tech_signal
-                            || detect_alert
-                            || (terran_halls >= 3
-                                && (world.minerals >= 1200 || meta_adv.want_static_anchor)))
-                    {
-                        frame.anchor_site = air_site::Plan::observe_anchor(
-                            &world,
-                            &data,
-                            OpeningBuilding::MissileTurret,
-                            1,
-                            6,
-                            false,
-                        );
-                    }
-                    if frame.anchor_site.is_none() && (threatened || meta_adv.want_static_anchor) {
-                        frame.anchor_site = air_site::Plan::observe_anchor(
-                            &world,
-                            &data,
-                            OpeningBuilding::Bunker,
-                            1,
-                            1,
-                            true,
-                        );
-                    }
-                }
-                // Combat Shield (16) on Barracks Tech Lab once Stim is started/complete
-                // (starts immediately if a 2nd Tech Lab is free, otherwise right after Stim).
-                if (world.upgrades.contains(&research::STIM) || stats.stim_order.is_some())
-                    && let Some(project) = combat_shield.as_mut()
-                    && project.observe(&world, &mut stats) == research::Status::Available
-                {
-                    frame.extra_upgrade =
-                        research::Step::observe(project.goal, &world, &data, &frame.combat);
-                }
-                if frame.extra_upgrade.is_none()
-                    && world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                {
-                    let has_ghost_acad = world.allies.values().any(|u| {
-                        u.kind == 26
-                            && u.health > 0.
-                            && u.progress >= 1.
-                            && !u.hallucination
-                            && !world.dead_units.contains(&u.tag)
-                    });
-                    let has_armory = world.allies.values().any(|u| {
-                        u.kind == 29
-                            && u.health > 0.
-                            && u.progress >= 1.
-                            && !u.hallucination
-                            && !world.dead_units.contains(&u.tag)
-                    });
-                    let mine_count = world
-                        .allies
-                        .values()
-                        .filter(|u| {
-                            matches!(u.kind, 498 | 500)
-                                && u.health > 0.
-                                && u.progress >= 1.
-                                && !u.hallucination
-                                && !world.dead_units.contains(&u.tag)
-                        })
-                        .count();
+                        .count() as f32;
                     let marauder_count = world
                         .allies
                         .values()
@@ -1276,37 +1355,24 @@ pub fn play(
                                 && !world.dead_units.contains(&u.tag)
                         })
                         .count();
-                    let stim_and_shield = world.upgrades.contains(&research::STIM)
-                        && (world.upgrades.contains(&research::COMBAT_SHIELD)
-                            || stats.stim_order.is_some());
-                    for project in &mut special_upgrades {
-                        if project.observe(&world, &mut stats) != research::Status::Available {
-                            continue;
-                        }
-                        let eligible = match project.goal.upgrade.id {
-                            research::CONCUSSIVE_SHELLS => stim_and_shield && marauder_count >= 2,
-                            research::PERSONAL_CLOAKING => has_ghost_acad,
-                            research::DRILLING_CLAWS => has_armory && mine_count >= 2,
-                            _ => false,
-                        };
-                        if eligible {
-                            frame.extra_upgrade = research::Step::observe_investment(
-                                project.goal,
-                                &world,
-                                &data,
-                                300,
-                            );
-                            if frame.extra_upgrade.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // Automatic Terran +1/+2/+3 Infantry Weapons & Armor via Engineering Bay(s) + Armory
-                // strictly past tick 6720 (5:00) on >= 2 bases so 24/24 opening pairs stay untouched.
-                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                    && terran_halls >= 2
-                {
+                    let mine_count = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 498 | 500)
+                                && u.health > 0.
+                                && u.progress >= 1.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count();
+                    let has_ghost_acad = world.allies.values().any(|u| {
+                        u.kind == 26
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
                     let has_armory = world.allies.values().any(|u| {
                         u.kind == 29
                             && u.health > 0.
@@ -1329,7 +1395,209 @@ pub fn play(
                             _ => 0,
                         })
                         .sum();
-                    frame.tech_upgrade = pick_upgrade_chain_step(
+
+                    if let Some(med) = support_tech::Plan::observe_medivac(&world, &data) {
+                        let existing = med.unit.total_units() as f32;
+                        let bio_scale = (bio_count / 6.0).clamp(1.5, 4.5);
+                        let p = if meta_adv.active {
+                            meta_adv.intent_probs[mm::INTENT_ARMY_DEF]
+                                .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH])
+                                .max(0.75)
+                        } else {
+                            0.75
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_medivac",
+                            p,
+                            existing,
+                            bio_scale,
+                            true,
+                            macro_plan::SoftMacroAction::Support(med),
+                        );
+                    }
+                    if let Some(vik) = support_tech::Plan::observe_viking(&world, &data) {
+                        let existing = vik.unit.total_units() as f32;
+                        let meta_aa = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_VIKING_AA]
+                                .max(meta_adv.air_tech_prob)
+                                .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
+                        } else {
+                            0.0
+                        };
+                        // Scale Viking count proportionally to observed enemy air/Colossus threats
+                        // so Terran never spams 26 Vikings into ground armies (#425/#430).
+                        let (p, scale) = if enemy_air_cnt > 0 {
+                            (
+                                meta_aa.max(0.88),
+                                (enemy_air_cnt as f32 * 0.9).clamp(1.0, 3.5),
+                            )
+                        } else if meta_aa >= 0.72 {
+                            (meta_aa * 0.65, 0.8)
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_viking",
+                            p,
+                            existing,
+                            scale,
+                            true,
+                            macro_plan::SoftMacroAction::Support(vik),
+                        );
+                    }
+                    if let Some(gh) = support_tech::Plan::observe_ghost(&world, &data) {
+                        let existing = gh.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_GHOST_EMP]
+                                .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.70)
+                        } else if opponent != Some(mothman::transport::game::Sc2Race::Terran) {
+                            0.22
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_ghost",
+                            p,
+                            existing,
+                            2.0,
+                            false,
+                            macro_plan::SoftMacroAction::Support(gh),
+                        );
+                    }
+                    if let Some(wm) = support_tech::Plan::observe_widow_mine(&world, &data) {
+                        let existing = wm.unit.total_units() as f32;
+                        let wm_scale = (bio_count / 14.0).clamp(1.0, 2.2);
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_WIDOW_MINE]
+                        } else {
+                            0.22
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_widow_mine",
+                            p,
+                            existing,
+                            wm_scale,
+                            true,
+                            macro_plan::SoftMacroAction::Support(wm),
+                        );
+                    }
+                    if let Some(lib) = support_tech::Plan::observe_liberator(&world, &data) {
+                        let existing = lib.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
+                                .max(meta_adv.endgame_probs[mm::EG_TECH_SWITCH] * 0.85)
+                                .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] * 0.65)
+                                * 0.85
+                        } else {
+                            0.35
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_liberator",
+                            p,
+                            existing,
+                            0.9,
+                            false,
+                            macro_plan::SoftMacroAction::Support(lib),
+                        );
+                    }
+                    if has_ghost_acad
+                        && let Some(nuke) =
+                            mothman::economy::CombatProduction::observe_nuke_arm(&world, &data)
+                        && !nuke.observed_pending()
+                        && nuke.open_slots().next().is_some()
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
+                                .max(meta_adv.comp_probs[mm::COMP_GHOST_EMP] * 0.75)
+                        } else {
+                            0.22
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_nuke_arm",
+                            p,
+                            0.0,
+                            1.0,
+                            false,
+                            macro_plan::SoftMacroAction::Unit(nuke),
+                        );
+                    }
+                    if (world.upgrades.contains(&research::STIM) || stats.stim_order.is_some())
+                        && let Some(project) = combat_shield.as_mut()
+                        && project.observe(&world, &mut stats) == research::Status::Available
+                        && let Some(step) =
+                            research::Step::observe(project.goal, &world, &data, &frame.combat)
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.65)
+                        } else {
+                            0.70
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_combat_shield",
+                            p,
+                            0.0,
+                            1.0,
+                            true,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                    for project in &mut special_upgrades {
+                        if project.observe(&world, &mut stats) != research::Status::Available {
+                            continue;
+                        }
+                        let (eligible, label, p) = match project.goal.upgrade.id {
+                            research::CONCUSSIVE_SHELLS => (
+                                marauder_count >= 1,
+                                "t_concussive",
+                                if meta_adv.active {
+                                    meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.35)
+                                } else {
+                                    0.40
+                                },
+                            ),
+                            research::PERSONAL_CLOAKING => (
+                                has_ghost_acad,
+                                "t_cloak",
+                                if meta_adv.active {
+                                    meta_adv.comp_probs[mm::COMP_GHOST_EMP].max(0.40)
+                                } else {
+                                    0.40
+                                },
+                            ),
+                            research::DRILLING_CLAWS => (
+                                has_armory && mine_count >= 1,
+                                "t_drill_claws",
+                                if meta_adv.active {
+                                    meta_adv.comp_probs[mm::COMP_WIDOW_MINE].max(0.40)
+                                } else {
+                                    0.35
+                                },
+                            ),
+                            _ => (false, "", 0.0),
+                        };
+                        if eligible
+                            && let Some(step) =
+                                research::Step::observe_investment(project.goal, &world, &data, 300)
+                        {
+                            push_soft(
+                                &mut frame,
+                                label,
+                                p,
+                                0.0,
+                                1.0,
+                                false,
+                                macro_plan::SoftMacroAction::Upgrade(step),
+                            );
+                        }
+                    }
+                    if let Some(step) = pick_upgrade_chain_step(
                         &mut weapons_chain,
                         &mut armor_chain,
                         &world,
@@ -1337,8 +1605,26 @@ pub fn play(
                         &mut stats,
                         has_armory,
                         has_armory,
-                        bio_invest,
-                    );
+                        bio_invest.max(300),
+                    ) {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                                .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                                .max(0.60)
+                        } else {
+                            0.62
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_inf_upg",
+                            p,
+                            0.0,
+                            1.0,
+                            true,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
                     let any_t1_started_or_done = world
                         .upgrades
                         .contains(&research::TERRAN_INFANTRY_WEAPONS_1)
@@ -1348,96 +1634,214 @@ pub fn play(
                                 && !u.orders.is_empty()
                                 && !world.dead_units.contains(&u.tag)
                         });
-                    if frame.tech_upgrade.is_none()
-                        && !has_armory
+                    if !has_armory
                         && any_t1_started_or_done
-                        && world.tick >= 8064
+                        && let Some(step) =
+                            research::Step::build_only(OpeningBuilding::Armory, &world, &data, 1)
                     {
-                        frame.tech_upgrade =
-                            research::Step::build_only(OpeningBuilding::Armory, &world, &data, 1);
-                    } else if frame.tech_upgrade.is_none()
-                        && has_armory
-                        && terran_halls >= 3
-                        && world.minerals >= 400
-                        && world.vespene >= 200
-                    {
-                        frame.tech_upgrade = research::Step::build_only(
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_2_3].max(0.58)
+                        } else {
+                            0.58
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_armory",
+                            p,
+                            0.0,
+                            1.0,
+                            false,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                    if has_armory
+                        && let Some(step) = research::Step::build_only(
                             OpeningBuilding::EngineeringBay,
                             &world,
                             &data,
                             2,
+                        )
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_2_3]
+                                .max(meta_adv.endgame_probs[mm::EG_REMAX_INFRA])
+                        } else {
+                            0.30
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_ebay2",
+                            p,
+                            1.0,
+                            1.5,
+                            false,
+                            macro_plan::SoftMacroAction::Upgrade(step),
                         );
                     }
-                }
-                // Add a 2nd Barracks Tech Lab once >= 5 Barracks and Stim is started/complete
-                // so Terran trains Marauders in parallel alongside Marines.
-                let rax_labs = world
-                    .allies
-                    .values()
-                    .filter(|u| {
-                        u.kind == mothman::economy::BARRACKS_TECH_LAB
-                            && u.health > 0.
-                            && !u.hallucination
-                            && !world.dead_units.contains(&u.tag)
-                    })
-                    .count();
-                if frame.sites >= 5
-                    && rax_labs == 1
-                    && (stats.stim_order.is_some() || world.upgrades.contains(&research::STIM))
-                    && world.vespene >= 200
-                {
-                    frame.extra_lab =
-                        mothman::economy::CombatProduction::observe_barracks_lab(&world, &data);
-                }
-            } else if race == WorkerRace::Protoss {
-                if detect_alert
-                    && let Some(obs) =
-                        mothman::economy::CombatProduction::observe_observer(&world, &data)
-                    && obs.total_units() < 2
-                {
-                    frame.detector = Some(obs);
-                }
-                let protoss_halls = world
-                    .allies
-                    .values()
-                    .filter(|u| {
-                        u.kind == 59
-                            && u.health > 0.
-                            && u.progress >= 1.
-                            && !u.hallucination
-                            && !world.dead_units.contains(&u.tag)
-                    })
-                    .count();
-                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK {
-                    // Unlock WarpGateResearch (84) at Cybernetics Core strictly past 5:00
-                    // so 24/24 opening pairs stay untouched while full games get 4s fast warp-ins!
-                    if let Some(wg) = warp_gate_research.as_mut()
-                        && wg.observe(&world, &mut stats) == research::Status::Available
-                    {
-                        frame.extra_upgrade =
-                            research::Step::observe_investment(wg.goal, &world, &data, 200);
-                    }
-                }
-                if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                    && protoss_halls >= 2
-                {
-                    let protoss_army_supply: f32 = world
+                    // Static anchors (Sensor Tower, Missile Turret, Bunker) via learned probability +
+                    // strict observed-threat / high-confidence (>= 0.65) & surplus-income budgeting (#425).
+                    let turret_cnt = world
                         .allies
                         .values()
                         .filter(|u| {
-                            u.health > 0.
-                                && u.progress >= 1.
+                            u.kind == 23 && u.health > 0. && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as f32;
+                    if let Some(tur) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::MissileTurret,
+                        1,
+                        6,
+                        false,
+                    ) {
+                        let urgent = enemy_colossus_or_heavy_air || detect_alert;
+                        let meta_p = if meta_adv.active {
+                            meta_adv.air_tech_prob.max(meta_adv.cloak_or_burrow_prob)
+                        } else {
+                            0.0
+                        };
+                        let p = if urgent {
+                            meta_p.max(0.75)
+                        } else if meta_p >= 0.65 {
+                            meta_p * surplus_anchor_scale
+                        } else if meta_adv.active
+                            && meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.65
+                        {
+                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                * surplus_anchor_scale
+                                * 0.65
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_turret",
+                            p,
+                            turret_cnt,
+                            0.9,
+                            urgent,
+                            macro_plan::SoftMacroAction::Anchor(tur),
+                        );
+                    }
+                    let sensor_cnt = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 25 && u.health > 0. && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as f32;
+                    if let Some(st) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::SensorTower,
+                        1,
+                        2,
+                        true,
+                    ) {
+                        let meta_s = if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT])
+                        } else {
+                            0.0
+                        };
+                        let p = if meta_s >= 0.65 {
+                            meta_s * surplus_anchor_scale * 0.60
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_sensor",
+                            p,
+                            sensor_cnt,
+                            0.5,
+                            false,
+                            macro_plan::SoftMacroAction::Anchor(st),
+                        );
+                    }
+                    let bunker_cnt = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 24 && u.health > 0. && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as f32;
+                    if let Some(bk) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::Bunker,
+                        1,
+                        1,
+                        true,
+                    ) {
+                        let p = if threatened {
+                            0.45
+                        } else if meta_adv.active
+                            && meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.65
+                        {
+                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                * surplus_anchor_scale
+                                * 0.55
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_bunker",
+                            p,
+                            bunker_cnt,
+                            0.5,
+                            threatened,
+                            macro_plan::SoftMacroAction::Anchor(bk),
+                        );
+                    }
+                    let rax_labs = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == mothman::economy::BARRACKS_TECH_LAB
+                                && u.health > 0.
                                 && !u.hallucination
-                                && !mothman::perception::worker(u)
                                 && !world.dead_units.contains(&u.tag)
                         })
-                        .map(|u| {
-                            data.units
-                                .get(&u.kind)
-                                .map_or(0.0, |k| if k.structure { 0.0 } else { k.food_required })
-                        })
-                        .sum();
-                    // Nat/3rd Shield Batteries (1910) + mineral-line Photon Cannons (66) on AA/detect/late-game.
+                        .count();
+                    if frame.sites >= 3
+                        && rax_labs < 2
+                        && let Some(lab) =
+                            mothman::economy::CombatProduction::observe_barracks_lab(&world, &data)
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_REMAX_INFRA]
+                                .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF] * 0.65)
+                        } else {
+                            0.32
+                        };
+                        push_soft(
+                            &mut frame,
+                            "t_rax_lab2",
+                            p,
+                            rax_labs as f32,
+                            1.0,
+                            false,
+                            macro_plan::SoftMacroAction::Unit(lab),
+                        );
+                    }
+                }
+            } else if race == WorkerRace::Protoss {
+                let active_cloak_or_lurker =
+                    !world.hidden_enemies.is_empty() || enemy_lurker_spines;
+                let obs_cap = if active_cloak_or_lurker { 2 } else { 1 };
+                if detect_alert
+                    && let Some(obs) =
+                        mothman::economy::CombatProduction::observe_observer(&world, &data)
+                    && obs.total_units() < obs_cap
+                    && !obs.observed_pending()
+                {
+                    frame.detector = Some(obs);
+                }
+                if past_opening {
+                    // Unified Soft-Utility Protoss Allocator (>= 5:00, ZERO hardcoded supply walls/ladders!).
                     let protoss_air_threat = world.enemies.values().any(|e| {
                         !e.hallucination
                             && !world.dead_units.contains(&e.tag)
@@ -1446,31 +1850,6 @@ pub fn play(
                                 55 | 57 | 79 | 80 | 108 | 114 | 495 | 496 | 689 | 734
                             )
                     });
-                    frame.anchor_site = air_site::Plan::observe_anchor(
-                        &world,
-                        &data,
-                        OpeningBuilding::ShieldBattery,
-                        1,
-                        2,
-                        true,
-                    );
-                    if frame.anchor_site.is_none()
-                        && (protoss_air_threat
-                            || detect_alert
-                            || (protoss_halls >= 3
-                                && protoss_army_supply >= 40.0
-                                && (world.minerals >= 1200 || meta_adv.want_static_anchor)))
-                    {
-                        frame.anchor_site = air_site::Plan::observe_anchor(
-                            &world,
-                            &data,
-                            OpeningBuilding::PhotonCannon,
-                            1,
-                            6,
-                            !(protoss_air_threat || detect_alert),
-                        );
-                    }
-                    // Automatic Protoss +1/+2/+3 Ground Weapons & Armor via Forge (+ Twilight for +2/+3).
                     let has_twilight = world.allies.values().any(|u| {
                         u.kind == 65
                             && u.health > 0.
@@ -1478,48 +1857,20 @@ pub fn play(
                             && !u.hallucination
                             && !world.dead_units.contains(&u.tag)
                     });
-                    let ground_invest: u32 = world
-                        .allies
-                        .values()
-                        .filter(|u| {
-                            u.health > 0.
-                                && u.progress >= 1.
-                                && !u.hallucination
-                                && !world.dead_units.contains(&u.tag)
-                        })
-                        .map(|u| match u.kind {
-                            73 | 311 => 100,
-                            74 => 125,
-                            75 => 150,
-                            77 => 50,
-                            83 => 275,
-                            4 => 300,
-                            141 => 300,
-                            _ => 0,
-                        })
-                        .sum();
-                    frame.tech_upgrade = pick_upgrade_chain_step(
-                        &mut weapons_chain,
-                        &mut armor_chain,
-                        &world,
-                        &data,
-                        &mut stats,
-                        has_twilight,
-                        has_twilight,
-                        ground_invest,
-                    );
-                    if frame.tech_upgrade.is_none()
-                        && has_twilight
-                        && protoss_halls >= 3
-                        && protoss_army_supply >= 40.0
-                        && world.minerals >= 400
-                        && world.vespene >= 200
-                    {
-                        frame.tech_upgrade =
-                            research::Step::build_only(OpeningBuilding::Forge, &world, &data, 2);
-                    }
-                    // Protoss late-game splash: Robotics Bay (70) + 3-4 Colossi (4) + Extended Thermal Lance (50)
-                    // once Robotics Facility is live and (>= 3 bases or >= 7:00).
+                    let has_stargate = world.allies.values().any(|u| {
+                        u.kind == 67
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
+                    let has_dark_shrine = world.allies.values().any(|u| {
+                        u.kind == 69
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !u.hallucination
+                            && !world.dead_units.contains(&u.tag)
+                    });
                     let has_robo = world.allies.values().any(|u| {
                         u.kind == 71
                             && u.health > 0.
@@ -1541,69 +1892,344 @@ pub fn play(
                             && !u.hallucination
                             && !world.dead_units.contains(&u.tag)
                     });
+                    let ground_invest: u32 = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.health > 0.
+                                && u.progress >= 1.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .map(|u| match u.kind {
+                            73 | 311 => 100,
+                            74 => 125,
+                            75 | 76 => 150,
+                            77 => 50,
+                            83 => 275,
+                            4 => 300,
+                            141 => 300,
+                            _ => 0,
+                        })
+                        .sum();
+
+                    if let Some(wg) = warp_gate_research.as_mut()
+                        && wg.observe(&world, &mut stats) == research::Status::Available
+                        && let Some(step) =
+                            research::Step::observe_investment(wg.goal, &world, &data, 200)
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.75)
+                        } else {
+                            0.80
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_warpgate",
+                            p,
+                            0.0,
+                            1.0,
+                            true,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                    if let Some(step) = pick_upgrade_chain_step(
+                        &mut weapons_chain,
+                        &mut armor_chain,
+                        &world,
+                        &data,
+                        &mut stats,
+                        has_twilight,
+                        has_twilight,
+                        ground_invest.max(300),
+                    ) {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                                .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                                .max(0.58)
+                        } else {
+                            0.60
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_ground_upg",
+                            p,
+                            0.0,
+                            1.0,
+                            true,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                    if has_twilight
+                        && let Some(step) =
+                            research::Step::build_only(OpeningBuilding::Forge, &world, &data, 2)
+                    {
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_ATK_ARM_2_3]
+                                .max(meta_adv.endgame_probs[mm::EG_REMAX_INFRA] * 0.85)
+                        } else {
+                            0.28
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_forge2",
+                            p,
+                            1.0,
+                            1.5,
+                            false,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
                     if has_robo
-                        && (protoss_halls >= 3 || world.tick >= 9408)
                         && let Some(col) = support_tech::Plan::observe_colossus(&world, &data)
                     {
-                        let col_total = col.unit.total_units();
-                        let imm_total = tech.unit.total_units();
-                        if col_total < 4
-                            && (!col.building.goal_already_complete() || imm_total >= 2)
-                        {
-                            frame.splash = Some(col);
+                        let existing = col.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.research_probs[mm::RES_SPLASH_TECH]
+                                .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.85)
+                                .max(0.72)
+                        } else {
+                            0.72
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_colossus",
+                            p,
+                            existing,
+                            2.5,
+                            true,
+                            macro_plan::SoftMacroAction::Support(col),
+                        );
+                    }
+                    if has_robo
+                        && world.upgrades.contains(&research::WARP_GATE_RESEARCH)
+                        && let Some(wp) = support_tech::Plan::observe_warp_prism(&world, &data)
+                        && wp.unit.total_units() < 2
+                    {
+                        let existing = wp.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.comp_probs[mm::COMP_WARP_PRISM]
+                                .max(meta_adv.intent_probs[mm::INTENT_TIMING_PUSH] * 0.80)
+                                .max(0.58)
+                        } else {
+                            0.58
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_warp_prism",
+                            p,
+                            existing,
+                            0.5,
+                            false,
+                            macro_plan::SoftMacroAction::Support(wp),
+                        );
+                    }
+                    if has_twilight
+                        && let Some(ht) = support_tech::Plan::observe_high_templar(&world, &data)
+                    {
+                        let existing = ht.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            (meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON] * 1.25)
+                                .min(0.95)
+                                .max(meta_adv.research_probs[mm::RES_SPLASH_TECH] * 0.85)
+                        } else {
+                            0.55
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_high_templar",
+                            p,
+                            existing,
+                            2.2,
+                            true,
+                            macro_plan::SoftMacroAction::Support(ht),
+                        );
+                    }
+                    if let Some(sen) = support_tech::Plan::observe_sentry(&world, &data) {
+                        let existing = sen.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.intent_probs[mm::INTENT_ARMY_DEF]
+                                .max(meta_adv.research_probs[mm::RES_CORE_UNIT] * 0.75)
+                                .max(0.56)
+                        } else {
+                            0.56
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_sentry",
+                            p,
+                            existing,
+                            0.65,
+                            true,
+                            macro_plan::SoftMacroAction::Support(sen),
+                        );
+                    }
+                    if has_stargate
+                        && let Some(ora) = support_tech::Plan::observe_oracle(&world, &data)
+                    {
+                        let existing = ora.unit.total_units() as f32;
+                        let p = if meta_adv.active {
+                            meta_adv.intent_probs[mm::INTENT_TIMING_PUSH]
+                                .max(meta_adv.cloak_or_burrow_prob)
+                                .max(0.45)
+                        } else {
+                            0.45
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_oracle",
+                            p,
+                            existing,
+                            0.8,
+                            true,
+                            macro_plan::SoftMacroAction::Support(ora),
+                        );
+                    }
+                    if has_twilight
+                        && let Some(dt) = support_tech::Plan::observe_dark_templar(&world, &data)
+                    {
+                        let existing = dt.unit.total_units() as f32;
+                        let p = if has_dark_shrine {
+                            0.58
+                        } else if meta_adv.active {
+                            meta_adv.endgame_probs[mm::EG_TECH_SWITCH]
+                                .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT])
+                        } else {
+                            0.18
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_dark_templar",
+                            p,
+                            existing,
+                            0.85,
+                            false,
+                            macro_plan::SoftMacroAction::Support(dt),
+                        );
+                    }
+                    for project in &mut special_upgrades {
+                        if project.observe(&world, &mut stats) != research::Status::Available {
+                            continue;
                         }
-                        if frame.extra_upgrade.is_none()
-                            && has_robo_bay
-                            && (col_total >= 1 || world.vespene >= 200)
-                            && let Some(project) = special_upgrades
-                                .iter_mut()
-                                .find(|p| p.goal.upgrade.id == research::EXTENDED_THERMAL_LANCE)
-                            && project.observe(&world, &mut stats) == research::Status::Available
-                        {
-                            frame.extra_upgrade = research::Step::observe_investment(
+                        let (eligible, label, p) = match project.goal.upgrade.id {
+                            research::EXTENDED_THERMAL_LANCE => (
+                                has_robo_bay,
+                                "p_lance",
+                                if meta_adv.active {
+                                    meta_adv.research_probs[mm::RES_SPLASH_TECH].max(0.55)
+                                } else {
+                                    0.60
+                                },
+                            ),
+                            research::PSI_STORM => (
+                                has_templar_arch,
+                                "p_storm",
+                                if meta_adv.active {
+                                    meta_adv.comp_probs[mm::COMP_HT_STORM_ARCHON].max(0.60)
+                                } else {
+                                    0.60
+                                },
+                            ),
+                            _ => (false, "", 0.0),
+                        };
+                        if eligible
+                            && let Some(step) = research::Step::observe_investment(
                                 project.goal,
                                 &world,
                                 &data,
                                 ground_invest.max(300),
+                            )
+                        {
+                            push_soft(
+                                &mut frame,
+                                label,
+                                p,
+                                0.0,
+                                1.0,
+                                true,
+                                macro_plan::SoftMacroAction::Upgrade(step),
                             );
                         }
                     }
-                    // W09 Protoss pro units: Warp Prism (81/136) for 4s forward warps +
-                    // High Templar (75) + Psi Storm (52) + Archon Morph (gated on >= 40 army supply)!
-                    if has_robo
-                        && protoss_army_supply >= 40.0
-                        && world.upgrades.contains(&research::WARP_GATE_RESEARCH)
-                        && (protoss_halls >= 3
-                            || meta_adv.comp_probs[mothman::local::macro_meta::COMP_WARP_PRISM]
-                                >= 0.35)
-                        && let Some(wp) = support_tech::Plan::observe_warp_prism(&world, &data)
-                        && wp.unit.total_units() < 1
-                    {
-                        frame.comp_unit = Some(wp);
-                    } else if has_twilight
-                        && protoss_army_supply >= 40.0
-                        && (protoss_halls >= 3
-                            || world.tick >= 10080
-                            || meta_adv.comp_probs
-                                [mothman::local::macro_meta::COMP_HT_STORM_ARCHON]
-                                >= 0.35)
-                        && let Some(ht) = support_tech::Plan::observe_high_templar(&world, &data)
-                        && ht.unit.total_units() < 6
-                    {
-                        frame.comp_unit = Some(ht);
+                    let bat_cnt = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 1910 && u.health > 0. && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as f32;
+                    if let Some(bat) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::ShieldBattery,
+                        1,
+                        2,
+                        true,
+                    ) {
+                        let p = if threatened {
+                            0.55
+                        } else if meta_adv.active
+                            && meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.65
+                        {
+                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                * surplus_anchor_scale
+                                * 0.65
+                        } else {
+                            0.25 * surplus_anchor_scale
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_battery",
+                            p,
+                            bat_cnt,
+                            0.8,
+                            threatened,
+                            macro_plan::SoftMacroAction::Anchor(bat),
+                        );
                     }
-                    if frame.extra_upgrade.is_none()
-                        && has_templar_arch
-                        && let Some(project) = special_upgrades
-                            .iter_mut()
-                            .find(|p| p.goal.upgrade.id == research::PSI_STORM)
-                        && project.observe(&world, &mut stats) == research::Status::Available
-                    {
-                        frame.extra_upgrade = research::Step::observe_investment(
-                            project.goal,
-                            &world,
-                            &data,
-                            ground_invest.max(300),
+                    let can_cnt = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == 66 && u.health > 0. && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as f32;
+                    if let Some(can) = air_site::Plan::observe_anchor(
+                        &world,
+                        &data,
+                        OpeningBuilding::PhotonCannon,
+                        1,
+                        6,
+                        !(protoss_air_threat || detect_alert),
+                    ) {
+                        let urgent = protoss_air_threat || detect_alert;
+                        let meta_p = if meta_adv.active {
+                            meta_adv.air_tech_prob.max(meta_adv.cloak_or_burrow_prob)
+                        } else {
+                            0.0
+                        };
+                        let p = if urgent {
+                            meta_p.max(0.72)
+                        } else if meta_p >= 0.65 {
+                            meta_p * surplus_anchor_scale
+                        } else if meta_adv.active
+                            && meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.65
+                        {
+                            meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR]
+                                * surplus_anchor_scale
+                                * 0.60
+                        } else {
+                            0.0
+                        };
+                        push_soft(
+                            &mut frame,
+                            "p_cannon",
+                            p,
+                            can_cnt,
+                            0.9,
+                            urgent,
+                            macro_plan::SoftMacroAction::Anchor(can),
                         );
                     }
                 }
@@ -1616,7 +2242,9 @@ pub fn play(
             && frame.opening.is_none()
             && (!rush_goal || world.tick >= rush::TRANSITION_TICK)
         {
+            use mothman::local::macro_meta::{self as mm, soft_spend_utility};
             frame.threatened = threatened;
+            let past_opening = world.tick >= mm::MACRO_META_MIN_TICK;
             let zerg_halls = world
                 .allies
                 .values()
@@ -1628,10 +2256,8 @@ pub fn play(
                         && !world.dead_units.contains(&u.tag)
                 })
                 .count();
-            // Zerg 5-6 Queens on 2-3 bases (ZvP early-pressure anti-Adept post-contact, and
-            // mid-game past 5:00 across all matchups; strictly 0 change before 5:00 w/o contact).
             if zerg_halls >= 2
-                && (world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
+                && (past_opening
                     || (!world.enemies.is_empty()
                         && opponent == Some(mothman::transport::game::Sc2Race::Protoss)))
             {
@@ -1644,8 +2270,6 @@ pub fn play(
                 };
                 frame.extra_queens = frame.extra_queens.max(q_target);
             }
-            // Zerg Hydralisk Den (91) -> Hydralisks (107) once Lair/Hive completes (unless
-            // counter_air already requested Spire/Corruptors).
             let has_lair = world.allies.values().any(|u| {
                 matches!(u.kind, 100 | 101)
                     && u.health > 0.
@@ -1665,7 +2289,6 @@ pub fn play(
                     && let Some(ovs) =
                         mothman::economy::CombatProduction::observe_overseer_morph(&world, &data)
                 {
-                    // Exact completed + pending_count cap <= 2 (fixes #380 8-Overseer over-morph!)
                     if ovs.total_units() < 2 {
                         frame.detector = Some(ovs);
                     }
@@ -1681,13 +2304,126 @@ pub fn play(
                     && !u.hallucination
                     && !world.dead_units.contains(&u.tag)
             });
-            let mut hydra_total = 0u32;
-            if has_lair
-                && frame.support.is_none()
-                && let Some(hydra) = support_tech::Plan::observe_hydralisk(&world, &data)
-            {
-                hydra_total = hydra.unit.total_units();
-                let roach_rav_total = world
+            if !past_opening {
+                // Pre-5:00 opening-compatible Zerg Lair->Hydra/Ravager progression.
+                let mut hydra_total = 0u32;
+                if has_lair
+                    && frame.support.is_none()
+                    && let Some(hydra) = support_tech::Plan::observe_hydralisk(&world, &data)
+                {
+                    hydra_total = hydra.unit.total_units();
+                    let roach_rav_total = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            matches!(u.kind, 110 | 688 | 687)
+                                && u.health > 0.
+                                && !u.hallucination
+                                && !world.dead_units.contains(&u.tag)
+                        })
+                        .count() as u32;
+                    if !hydra.building.goal_already_complete()
+                        || hydra_total < roach_rav_total.max(4)
+                    {
+                        frame.hydra = Some(hydra);
+                    }
+                }
+                let glial_ready =
+                    world.upgrades.contains(&research::GLIAL) || stats.glial_order.is_some();
+                if has_lair
+                    && has_hydra_den
+                    && glial_ready
+                    && (hydra_total >= 4 || world.vespene >= 200)
+                    && let Some(rav) =
+                        mothman::economy::CombatProduction::observe_ravager_morph(&world, &data)
+                {
+                    let roaches = frame
+                        .advanced
+                        .as_ref()
+                        .filter(|a| a.kind() == 110)
+                        .map_or(0, |a| a.completed_units());
+                    let rav_total = rav.total_units();
+                    if roaches >= 4
+                        && rav_total < 4
+                        && rav_total.saturating_mul(4) < roaches.saturating_add(rav_total)
+                    {
+                        frame.ravager = Some(rav);
+                    }
+                }
+            } else {
+                // Unified Soft-Utility Zerg Allocator (>= 5:00, ZERO hardcoded tech ladders!):
+                // Banelings naturally win vs Ling/Marine while Hydras/Corruptors win vs Air/Roach!
+                let tech_building_in_progress = world.allies.values().any(|u| {
+                    matches!(u.kind, 91 | 92 | 93 | 94 | 96 | 504)
+                        && u.health > 0.
+                        && u.progress < 1.0
+                        && !world.dead_units.contains(&u.tag)
+                });
+                let surplus_anchor_scale = (world.minerals as f32 / 1000.0).clamp(0.0, 1.0);
+                let push_soft =
+                    |frame: &mut macro_plan::Frame,
+                     label: &'static str,
+                     prob: f32,
+                     existing: f32,
+                     scale: f32,
+                     allow_when_threatened: bool,
+                     action: macro_plan::SoftMacroAction| {
+                        let is_new_tech_bld = matches!(
+                            &action,
+                            macro_plan::SoftMacroAction::Support(p)
+                                if !p.building.goal_already_complete()
+                                    && matches!(
+                                        p.kind(),
+                                        OpeningBuilding::HydraliskDen
+                                            | OpeningBuilding::LurkerDen
+                                            | OpeningBuilding::BanelingNest
+                                            | OpeningBuilding::Spire
+                                            | OpeningBuilding::InfestationPit
+                                            | OpeningBuilding::UltraliskCavern
+                                    )
+                        );
+                        let paced_prob = if is_new_tech_bld && tech_building_in_progress {
+                            prob * 0.30
+                        } else {
+                            prob
+                        };
+                        let cand = macro_plan::SoftMacroCandidate {
+                            label,
+                            utility: 0.0,
+                            allow_when_threatened,
+                            action,
+                        };
+                        let cost = cand.price();
+                        let u = soft_spend_utility(
+                            paced_prob,
+                            existing,
+                            scale,
+                            world.minerals,
+                            world.vespene,
+                            cost.minerals,
+                            cost.gas,
+                        );
+                        if u > 0.01 {
+                            frame
+                                .soft_candidates
+                                .push(macro_plan::SoftMacroCandidate { utility: u, ..cand });
+                        }
+                    };
+
+                let enemy_air_cnt = world
+                    .enemies
+                    .values()
+                    .filter(|e| {
+                        !e.hallucination
+                            && !world.dead_units.contains(&e.tag)
+                            && matches!(
+                                e.kind,
+                                4 | 55 | 57 | 79 | 80 | 108 | 114 | 495 | 496 | 689 | 734
+                            )
+                    })
+                    .count();
+                let enemy_colossus_or_air = enemy_air_cnt > 0;
+                let roach_cnt = world
                     .allies
                     .values()
                     .filter(|u| {
@@ -1696,98 +2432,27 @@ pub fn play(
                             && !u.hallucination
                             && !world.dead_units.contains(&u.tag)
                     })
-                    .count() as u32;
-                if !hydra.building.goal_already_complete() || hydra_total < roach_rav_total.max(4) {
-                    frame.hydra = Some(hydra);
-                }
-            }
-            // Hydralisk, Baneling, Lurker & Ultralisk special upgrades when their facilities exist.
-            if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK {
-                for project in &mut special_upgrades {
-                    if project.observe(&world, &mut stats) != research::Status::Available {
-                        continue;
-                    }
-                    let id = project.goal.upgrade.id;
-                    let eligible = match id {
-                        research::GROOVED_SPINES | research::MUSCULAR_AUGMENTS => {
-                            has_hydra_den && hydra_total >= 2
-                        }
-                        research::CENTRIFUGAL_HOOKS => {
-                            has_lair
-                                && world.allies.values().any(|u| {
-                                    u.kind == 96
-                                        && u.progress >= 1.
-                                        && u.health > 0.
-                                        && !world.dead_units.contains(&u.tag)
-                                })
-                        }
-                        research::ADRENAL_GLANDS => has_hive,
-                        research::LURKER_RANGE | research::ADAPTIVE_TALONS => {
-                            has_hive
-                                && world.allies.values().any(|u| {
-                                    u.kind == 504
-                                        && u.progress >= 1.
-                                        && u.health > 0.
-                                        && !world.dead_units.contains(&u.tag)
-                                })
-                        }
-                        research::CHITINOUS_PLATING | research::ANABOLIC_SYNTHESIS => {
-                            has_hive
-                                && world.allies.values().any(|u| {
-                                    u.kind == 93
-                                        && u.progress >= 1.
-                                        && u.health > 0.
-                                        && !world.dead_units.contains(&u.tag)
-                                })
-                        }
-                        _ => false,
-                    };
-                    if eligible {
-                        frame.extra_upgrade = research::Step::observe_investment(
-                            project.goal,
-                            &world,
-                            &data,
-                            hydra_total.saturating_mul(100).max(300),
-                        );
-                        if frame.extra_upgrade.is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-            // Zerg Ravager (688) morphs: gated strictly AFTER Lair + Glial (started/complete) +
-            // Hydralisk Den + initial Hydra backbone (>= 4 Hydras or >= 200 gas), capped at <= 4
-            // alive and <= 25% of Roach+Ravager so Ravagers never starve Hydralisks or upgrades.
-            let glial_ready =
-                world.upgrades.contains(&research::GLIAL) || stats.glial_order.is_some();
-            if has_lair
-                && has_hydra_den
-                && glial_ready
-                && (hydra_total >= 4 || world.vespene >= 200)
-                && let Some(rav) =
-                    mothman::economy::CombatProduction::observe_ravager_morph(&world, &data)
-            {
-                let roaches = frame
-                    .advanced
-                    .as_ref()
-                    .filter(|a| a.kind() == 110)
-                    .map_or(0, |a| a.completed_units());
-                let rav_total = rav.total_units();
-                if roaches >= 4
-                    && rav_total < 4
-                    && rav_total.saturating_mul(4) < roaches.saturating_add(rav_total)
-                {
-                    frame.ravager = Some(rav);
-                }
-            }
-            // Zerg Evo Chamber +1/+2/+3 Missile & Carapace strictly >= 5:00 AFTER Lair
-            // (keeping Lair -> Glial -> HydraliskDen strictly ahead so Lair never starves!),
-            // plus a 2nd Evolution Chamber on >= 3 bases once Hydra Den is live.
-            if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK
-                && has_lair
-                && zerg_halls >= 2
-                && (has_hydra_den || world.vespene >= 250)
-            {
+                    .count();
+                let live_lings = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == 105
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
+                let live_banelings = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        matches!(u.kind, 9 | 115)
+                            && u.health > 0.
+                            && u.progress >= 1.
+                            && !world.dead_units.contains(&u.tag)
+                    })
+                    .count();
                 let zerg_invest: u32 = world
                     .allies
                     .values()
@@ -1806,7 +2471,292 @@ pub fn play(
                         _ => 0,
                     })
                     .sum();
-                frame.tech_upgrade = pick_upgrade_chain_step(
+
+                let mut hydra_total = 0u32;
+                if has_lair
+                    && let Some(hydra) = support_tech::Plan::observe_hydralisk(&world, &data)
+                {
+                    hydra_total = hydra.unit.total_units();
+                    let hydra_scale = (roach_cnt as f32 * 0.85).clamp(4.0, 10.0);
+                    let p = if meta_adv.active {
+                        meta_adv.research_probs[mm::RES_CORE_UNIT]
+                            .max(meta_adv.intent_probs[mm::INTENT_ARMY_DEF])
+                            .max(meta_adv.air_tech_prob * 0.85)
+                            .max(0.72)
+                    } else {
+                        0.72
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_hydralisk",
+                        p,
+                        hydra_total as f32,
+                        hydra_scale,
+                        true,
+                        macro_plan::SoftMacroAction::Support(hydra),
+                    );
+                }
+                let backbone_supply = 2.0 * (roach_cnt as f32 + hydra_total as f32);
+                if live_lings >= 2
+                    && let Some(bane) = support_tech::Plan::observe_baneling(&world, &data)
+                {
+                    // Anchor Baneling share to live Roach/Hydra backbone supply so Zerg
+                    // never morphs 190 Banelings when its ranged core is depleted (#430).
+                    let existing = bane.unit.total_units() as f32;
+                    let existing_eff =
+                        existing + 5.0 * (1.0 - (backbone_supply / 24.0).clamp(0.0, 1.0));
+                    let bane_scale = (backbone_supply / 6.0).clamp(1.2, 4.0);
+                    let p = if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_BANELING]
+                    } else if opponent == Some(mothman::transport::game::Sc2Race::Terran) {
+                        0.45
+                    } else {
+                        0.20
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_baneling",
+                        p,
+                        existing_eff,
+                        bane_scale,
+                        true,
+                        macro_plan::SoftMacroAction::Support(bane),
+                    );
+                }
+                if has_lair && let Some(cor) = support_tech::Plan::observe_corruptor(&world, &data)
+                {
+                    let existing = cor.unit.total_units() as f32;
+                    let meta_aa = if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_CORRUPTOR_AA]
+                            .max(meta_adv.air_tech_prob)
+                            .max(meta_adv.research_probs[mm::RES_AIR_AA_TECH])
+                    } else {
+                        0.0
+                    };
+                    let (p, scale) = if enemy_air_cnt > 0 {
+                        (
+                            meta_aa.max(0.88),
+                            (enemy_air_cnt as f32 * 1.0).clamp(1.0, 4.0),
+                        )
+                    } else if meta_aa >= 0.72 {
+                        (meta_aa * 0.65, 1.0)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_corruptor",
+                        p,
+                        existing,
+                        scale,
+                        true,
+                        macro_plan::SoftMacroAction::Support(cor),
+                    );
+                }
+                if has_lair
+                    && has_hydra_den
+                    && let Some(lurk) = support_tech::Plan::observe_lurker(&world, &data)
+                {
+                    let existing = lurk.unit.total_units() as f32;
+                    let p = if meta_adv.active {
+                        meta_adv.research_probs[mm::RES_SPLASH_TECH]
+                            .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG] * 0.75)
+                            .max(0.62)
+                    } else {
+                        0.62
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_lurker",
+                        p,
+                        existing,
+                        2.5,
+                        true,
+                        macro_plan::SoftMacroAction::Support(lurk),
+                    );
+                }
+                if has_lair && let Some(vip) = support_tech::Plan::observe_viper(&world, &data) {
+                    let existing = vip.unit.total_units() as f32;
+                    let p = if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_VIPER_ULTRA]
+                            .max(meta_adv.research_probs[mm::RES_HIVE_T3_TECH] * 0.85)
+                    } else {
+                        0.22
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_viper",
+                        p,
+                        existing,
+                        1.5,
+                        false,
+                        macro_plan::SoftMacroAction::Support(vip),
+                    );
+                }
+                if has_hive && let Some(ult) = support_tech::Plan::observe_ultralisk(&world, &data)
+                {
+                    let existing = ult.unit.total_units() as f32;
+                    let p = if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_VIPER_ULTRA]
+                            .max(meta_adv.research_probs[mm::RES_HIVE_T3_TECH])
+                    } else {
+                        0.30
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_ultralisk",
+                        p,
+                        existing,
+                        2.0,
+                        true,
+                        macro_plan::SoftMacroAction::Support(ult),
+                    );
+                }
+                if let Some(rav) =
+                    mothman::economy::CombatProduction::observe_ravager_morph(&world, &data)
+                {
+                    let existing = rav.total_units() as f32;
+                    let p = if meta_adv.active {
+                        meta_adv.intent_probs[mm::INTENT_TIMING_PUSH]
+                            .max(meta_adv.research_probs[mm::RES_CORE_UNIT] * 0.70)
+                    } else {
+                        0.32
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_ravager",
+                        p,
+                        existing,
+                        1.8,
+                        true,
+                        macro_plan::SoftMacroAction::Unit(rav),
+                    );
+                }
+                if has_lair
+                    && live_banelings >= 2
+                    && let Some(ovt) = support_tech::Plan::observe_overlord_transport(&world, &data)
+                    && ovt.unit.total_units() < 2
+                {
+                    let existing = ovt.unit.total_units() as f32;
+                    let p = if meta_adv.active {
+                        meta_adv.comp_probs[mm::COMP_BANELING]
+                            .max(meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT])
+                            .max(0.56)
+                    } else {
+                        0.56
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_overlord_transport",
+                        p,
+                        existing,
+                        0.5,
+                        false,
+                        macro_plan::SoftMacroAction::Support(ovt),
+                    );
+                }
+                for project in &mut special_upgrades {
+                    if project.observe(&world, &mut stats) != research::Status::Available {
+                        continue;
+                    }
+                    let id = project.goal.upgrade.id;
+                    let (eligible, label, p) = match id {
+                        research::GROOVED_SPINES | research::MUSCULAR_AUGMENTS => (
+                            has_hydra_den && hydra_total >= 1,
+                            "z_hydra_upg",
+                            if meta_adv.active {
+                                meta_adv.research_probs[mm::RES_CORE_UNIT].max(0.62)
+                            } else {
+                                0.62
+                            },
+                        ),
+                        research::CENTRIFUGAL_HOOKS => (
+                            has_lair
+                                && world.allies.values().any(|u| {
+                                    u.kind == 96
+                                        && u.progress >= 1.
+                                        && u.health > 0.
+                                        && !world.dead_units.contains(&u.tag)
+                                }),
+                            "z_bane_speed",
+                            if meta_adv.active {
+                                meta_adv.comp_probs[mm::COMP_BANELING].max(0.55)
+                            } else {
+                                0.55
+                            },
+                        ),
+                        research::BURROW => (
+                            has_lair,
+                            "z_burrow",
+                            if meta_adv.active {
+                                meta_adv.endgame_probs[mm::EG_STARVE_MAP_SPLIT]
+                                    .max(meta_adv.research_probs[mm::RES_CORE_UNIT] * 0.55)
+                                    .max(0.52)
+                            } else {
+                                0.52
+                            },
+                        ),
+                        research::ADRENAL_GLANDS => (
+                            has_hive,
+                            "z_adrenal",
+                            if meta_adv.active {
+                                meta_adv.research_probs[mm::RES_HIVE_T3_TECH].max(0.62)
+                            } else {
+                                0.62
+                            },
+                        ),
+                        research::LURKER_RANGE | research::ADAPTIVE_TALONS => (
+                            has_hive
+                                && world.allies.values().any(|u| {
+                                    u.kind == 504
+                                        && u.progress >= 1.
+                                        && u.health > 0.
+                                        && !world.dead_units.contains(&u.tag)
+                                }),
+                            "z_lurker_upg",
+                            if meta_adv.active {
+                                meta_adv.research_probs[mm::RES_SPLASH_TECH].max(0.62)
+                            } else {
+                                0.62
+                            },
+                        ),
+                        research::CHITINOUS_PLATING | research::ANABOLIC_SYNTHESIS => (
+                            has_hive
+                                && world.allies.values().any(|u| {
+                                    u.kind == 93
+                                        && u.progress >= 1.
+                                        && u.health > 0.
+                                        && !world.dead_units.contains(&u.tag)
+                                }),
+                            "z_ultra_upg",
+                            if meta_adv.active {
+                                meta_adv.comp_probs[mm::COMP_VIPER_ULTRA].max(0.62)
+                            } else {
+                                0.62
+                            },
+                        ),
+                        _ => (false, "", 0.0),
+                    };
+                    if eligible
+                        && let Some(step) = research::Step::observe_investment(
+                            project.goal,
+                            &world,
+                            &data,
+                            zerg_invest.max(300),
+                        )
+                    {
+                        push_soft(
+                            &mut frame,
+                            label,
+                            p,
+                            0.0,
+                            1.0,
+                            false,
+                            macro_plan::SoftMacroAction::Upgrade(step),
+                        );
+                    }
+                }
+                if let Some(step) = pick_upgrade_chain_step(
                     &mut weapons_chain,
                     &mut armor_chain,
                     &world,
@@ -1814,128 +2764,116 @@ pub fn play(
                     &mut stats,
                     has_lair,
                     has_hive,
-                    zerg_invest,
-                );
-                if frame.tech_upgrade.is_none()
-                    && has_lair
-                    && has_hydra_den
-                    && zerg_halls >= 3
-                    && world.minerals >= 350
-                    && world.vespene >= 200
-                {
-                    frame.tech_upgrade = research::Step::build_only(
+                    zerg_invest.max(300),
+                ) {
+                    let p = if meta_adv.active {
+                        meta_adv.research_probs[mm::RES_ATK_ARM_1]
+                            .max(meta_adv.research_probs[mm::RES_ATK_ARM_2_3])
+                            .max(meta_adv.intent_probs[mm::INTENT_TECH_UPG])
+                            .max(0.62)
+                    } else {
+                        0.62
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_evo_upg",
+                        p,
+                        0.0,
+                        1.0,
+                        false,
+                        macro_plan::SoftMacroAction::Upgrade(step),
+                    );
+                }
+                if has_lair
+                    && let Some(step) = research::Step::build_only(
                         OpeningBuilding::EvolutionChamber,
                         &world,
                         &data,
                         2,
+                    )
+                {
+                    let p = if meta_adv.active {
+                        meta_adv.research_probs[mm::RES_ATK_ARM_2_3]
+                            .max(meta_adv.endgame_probs[mm::EG_REMAX_INFRA] * 0.85)
+                    } else {
+                        0.28
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_evo2",
+                        p,
+                        1.0,
+                        1.5,
+                        false,
+                        macro_plan::SoftMacroAction::Upgrade(step),
                     );
                 }
-            }
-            // Zerg late-game splash: Lurker Den (504) + 4-5 Lurkers (502) once Lair + Hydra Den +
-            // Glial + >= 3 bases + >= 7:00 + >= 6 Hydralisks.
-            if has_lair
-                && has_hydra_den
-                && glial_ready
-                && zerg_halls >= 3
-                && world.tick >= 9408
-                && hydra_total >= 6
-                && let Some(lurk) = support_tech::Plan::observe_lurker(&world, &data)
-                && lurk.unit.total_units() < 5
-            {
-                frame.splash = Some(lurk);
-            }
-            // W09 Zerg pro composition counters (strictly >= 5:00):
-            // Keep Lair -> Glial -> HydraliskDen -> >= 4 Hydralisks strictly ahead of optional
-            // BanelingNest / InfestationPit / Spire (except urgent observed Colossus/Capital Air).
-            if world.tick >= mothman::local::macro_meta::MACRO_META_MIN_TICK {
-                let enemy_colossus_or_air = world.enemies.values().any(|e| {
-                    !e.hallucination
-                        && !world.dead_units.contains(&e.tag)
-                        && matches!(
-                            e.kind,
-                            4 | 55 | 57 | 79 | 80 | 108 | 114 | 495 | 496 | 689 | 734
-                        )
-                });
-                let hydra_backbone_ready = has_lair && has_hydra_den && hydra_total >= 4;
-                let live_lings = world
+                let spore_cnt = world
                     .allies
                     .values()
-                    .filter(|u| {
-                        u.kind == 105
-                            && u.health > 0.
-                            && u.progress >= 1.
-                            && !world.dead_units.contains(&u.tag)
-                    })
-                    .count();
-                if has_lair
-                    && (enemy_colossus_or_air
-                        || (hydra_backbone_ready
-                            && meta_adv.comp_probs[mothman::local::macro_meta::COMP_CORRUPTOR_AA]
-                                >= 0.40))
-                    && let Some(cor) = support_tech::Plan::observe_corruptor(&world, &data)
-                    && cor.unit.total_units() < 10
-                {
-                    frame.comp_unit = Some(cor);
-                } else if hydra_backbone_ready
-                    && zerg_halls >= 4
-                    && (world.tick >= 12096
-                        || meta_adv.comp_probs[mothman::local::macro_meta::COMP_VIPER_ULTRA]
-                            >= 0.35
-                        || meta_adv.research_probs[mothman::local::macro_meta::RES_HIVE_T3_TECH]
-                            >= 0.45)
-                {
-                    if has_hive
-                        && let Some(vip) = support_tech::Plan::observe_viper(&world, &data)
-                        && vip.unit.total_units() < 3
-                    {
-                        frame.comp_unit = Some(vip);
-                    } else if has_hive
-                        && let Some(ult) = support_tech::Plan::observe_ultralisk(&world, &data)
-                        && ult.unit.total_units() < 4
-                    {
-                        frame.comp_unit = Some(ult);
-                    } else if !has_hive
-                        && let Some(pit_plan) = support_tech::Plan::observe_viper(&world, &data)
-                        && !pit_plan.building.goal_already_complete()
-                    {
-                        frame.comp_unit = Some(pit_plan);
-                    }
-                } else if hydra_backbone_ready
-                    && live_lings >= 6
-                    && (meta_adv.comp_probs[mothman::local::macro_meta::COMP_BANELING] >= 0.38
-                        || (opponent == Some(mothman::transport::game::Sc2Race::Terran)
-                            && zerg_halls >= 3
-                            && world.tick >= 8064))
-                    && let Some(bane) = support_tech::Plan::observe_baneling(&world, &data)
-                    && bane.unit.total_units() < 10
-                {
-                    frame.comp_unit = Some(bane);
-                }
-                // Proactive Zerg mineral-line Spore Crawler (99) ONLY on observed air/cloak
-                // threat (never starving pre-Lair economy!), plus outer Spine Crawler (98) anchors
-                // when banked/trimming Drones past Lair.
-                if zerg_halls >= 2 && (enemy_colossus_or_air || (has_lair && detect_alert)) {
-                    frame.anchor_site = air_site::Plan::observe_anchor(
-                        &world,
-                        &data,
-                        OpeningBuilding::SporeCrawler,
-                        1,
-                        6,
-                        false,
+                    .filter(|u| u.kind == 99 && u.health > 0. && !world.dead_units.contains(&u.tag))
+                    .count() as f32;
+                if let Some(sp) = air_site::Plan::observe_anchor(
+                    &world,
+                    &data,
+                    OpeningBuilding::SporeCrawler,
+                    1,
+                    6,
+                    false,
+                ) {
+                    let urgent = enemy_colossus_or_air || detect_alert;
+                    let meta_p = if meta_adv.active {
+                        meta_adv.air_tech_prob.max(meta_adv.cloak_or_burrow_prob)
+                    } else {
+                        0.0
+                    };
+                    let p = if urgent {
+                        meta_p.max(0.75)
+                    } else if meta_p >= 0.65 {
+                        meta_p * surplus_anchor_scale
+                    } else {
+                        0.0
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_spore",
+                        p,
+                        spore_cnt,
+                        0.9,
+                        urgent,
+                        macro_plan::SoftMacroAction::Anchor(sp),
                     );
                 }
-                if frame.anchor_site.is_none()
-                    && has_lair
-                    && zerg_halls >= 3
-                    && (world.minerals >= 1200 || frame.trim_workers)
-                {
-                    frame.anchor_site = air_site::Plan::observe_anchor(
-                        &world,
-                        &data,
-                        OpeningBuilding::SpineCrawler,
-                        1,
-                        6,
-                        true,
+                let spine_cnt = world
+                    .allies
+                    .values()
+                    .filter(|u| u.kind == 98 && u.health > 0. && !world.dead_units.contains(&u.tag))
+                    .count() as f32;
+                if let Some(spn) = air_site::Plan::observe_anchor(
+                    &world,
+                    &data,
+                    OpeningBuilding::SpineCrawler,
+                    1,
+                    6,
+                    true,
+                ) {
+                    let p = if frame.trim_workers {
+                        0.50 * surplus_anchor_scale
+                    } else if meta_adv.active
+                        && meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] >= 0.65
+                    {
+                        meta_adv.endgame_probs[mm::EG_STATIC_ANCHOR] * surplus_anchor_scale * 0.60
+                    } else {
+                        0.0
+                    };
+                    push_soft(
+                        &mut frame,
+                        "z_spine",
+                        p,
+                        spine_cnt,
+                        1.0,
+                        false,
+                        macro_plan::SoftMacroAction::Anchor(spn),
                     );
                 }
             }
@@ -1951,7 +2889,7 @@ pub fn play(
                 stats.first_gas_income.get_or_insert(world.tick);
             }
         }
-        if play_book && study_start.is_some_and(|start| world.tick >= start) {
+        if play_book && world.tick < limit && study_start.is_some_and(|start| world.tick >= start) {
             let job = books.as_ref().and_then(|trace| trace.next);
             if let Some(trace) = &books {
                 script.check_branch(trace.active_id());
@@ -1962,13 +2900,14 @@ pub fn play(
         if rush_commit.is_none() && (rush.is_some() || !threatened) {
             natural::prepare_workers(&world, &data, &mut frame, rush.is_some());
         }
-        if race == WorkerRace::Protoss {
+        if race == WorkerRace::Protoss && world.tick < limit {
             frame.prepare_warps(
                 &mut game,
                 &world,
                 &data,
                 &structures,
                 ops_directives.rally_hub,
+                &mut warp_query_cooldown_until,
             )?;
         }
         if operations.seek_flight(&structures) && !threatened {
@@ -2180,6 +3119,24 @@ pub fn play(
                 frame.anchor_site = None;
             }
         }
+        frame.soft_candidates.retain(|c| {
+            let cooled = rejected_ability_cooldown
+                .get(&c.command_ability())
+                .is_some_and(|&until| world.tick < until);
+            if cooled {
+                return false;
+            }
+            match &c.action {
+                macro_plan::SoftMacroAction::Anchor(anchor) => {
+                    let key = (anchor.base_tag().unwrap_or(0), anchor.kind.kind());
+                    !anchor_probe_cooldown
+                        .get(&key)
+                        .is_some_and(|&until| world.tick < until)
+                }
+                _ => true,
+            }
+        });
+        frame.building_placement_blocked = world.tick < building_placement_cooldown_until;
         let mut decision = macro_plan::Decision::default();
         let plan = frame.reserve(
             &mut game,
@@ -2189,6 +3146,9 @@ pub fn play(
             &mut decision,
             (build_natural, &mut expansion),
         )?;
+        if decision.placement == Some(false) {
+            building_placement_cooldown_until = world.tick.saturating_add(64);
+        }
         if let Some(key) = decision.anchor_failed {
             anchor_probe_cooldown.insert(key, world.tick.saturating_add(96));
         }
@@ -2437,7 +3397,8 @@ pub fn play(
                 excluded.binary_search(tag).is_err() || active_front_tags.contains(tag)
             });
         } else if race == WorkerRace::Terran
-            && (!world.hidden_enemies.is_empty()
+            && (enemy_lurker_spines
+                || !world.hidden_enemies.is_empty()
                 || world
                     .enemies
                     .values()
@@ -2459,14 +3420,12 @@ pub fn play(
                 &data,
                 occupancy.assigned > 0 || occupancy.hidden > 0,
             );
-        if pro_policy.policy.is_active() {
-            army.retain(|tag| {
-                world
-                    .allies
-                    .get(tag)
-                    .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
-            });
-        }
+        army.retain(|tag| {
+            world
+                .allies
+                .get(tag)
+                .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
+        });
         let home_pt = mothman::local::building::home_hall(&world).map(|h| (h.x, h.y));
         let push_anchor = front_clusters
             .first()
@@ -2474,6 +3433,7 @@ pub fn play(
             .or(ops_directives.main_push);
         let transport_owned =
             if active && world.tick >= mothman::local::ops_pointer::OPS_POINTER_MIN_TICK {
+                let p_drop = ops_directives.p_runby.max(ops_directives.p_flank);
                 transport_ctrl.plan(
                     &world,
                     &data,
@@ -2481,6 +3441,7 @@ pub fn play(
                     home_pt,
                     push_anchor,
                     ops_directives.runby_target,
+                    p_drop,
                     &active_front_tags,
                     &mut external,
                 )
@@ -2640,6 +3601,16 @@ pub fn play(
                     })
                     .map(|e| (e.x, e.y))
                     .collect();
+                // Undetected Burrowed Lurkers (503) appear ONLY as EffectId == 12 (LurkerSpines)
+                // where positions[0] is the burrowed Lurker's origin: fly mobile detectors there (#445).
+                for ef in &world.effects {
+                    if ef.id == 12
+                        && ef.alliance != 1
+                        && let Some(&(lx, ly)) = ef.positions.first()
+                    {
+                        hidden_threats.push((lx, ly));
+                    }
+                }
                 // If an expansion pad was just refused (e.g. burrowed Ling / hidden Creep Tumor),
                 // dispatch the nearest detector directly to illuminate the blocked pad!
                 if let Some(pad) = refused_pad
@@ -2896,17 +3867,6 @@ pub fn play(
                     });
                 }
             }
-            // Guard: never let any external MOVE order touch an immobile/burrowed/sieged unit.
-            for order in &mut external {
-                if matches!(order.ability, 16 | 3794) {
-                    order.tags.retain(|t| {
-                        world.allies.get(t).is_some_and(|u| {
-                            !mothman::defense::pro_policy::is_immobile_unit(u, &data)
-                        })
-                    });
-                }
-            }
-            external.retain(|c| !c.tags.is_empty());
             attach_front_clusters(
                 &mut groups,
                 &mut directives,
@@ -2915,6 +3875,19 @@ pub fn play(
                 front_directive,
             );
         }
+        // Universal physics guard: never let any external MOVE order touch an immobile,
+        // morphing, cocoon, or burrowed unit (eliminates Zerg `16/2` NotSupported, #430).
+        for order in &mut external {
+            if matches!(order.ability, 16 | 3794) {
+                order.tags.retain(|t| {
+                    world
+                        .allies
+                        .get(t)
+                        .is_some_and(|u| !mothman::defense::pro_policy::is_immobile_unit(u, &data))
+                });
+            }
+        }
+        external.retain(|c| !c.tags.is_empty());
         let input = FrameInput {
             world: &world,
             data: &data,
@@ -3048,23 +4021,62 @@ pub fn play(
                     let army = origin.is_some_and(|o| o.source == operations::ARMY);
                     routes.accepted(&world, action, army);
                     operations.record(action, army);
+                    if let Action::UnitCommand { tags, ability, .. } = action {
+                        if *ability == 710 {
+                            nuke_armed_academies.extend(tags.iter().copied());
+                        } else if *ability == 1622 {
+                            nuke_armed_academies.clear();
+                        }
+                    }
                 }
                 if !result.accepted() {
                     stats.rejection(&world, action, origin.map(|o| o.source), result.0);
-                    if origin.is_some_and(|o| o.source == 1)
-                        && let Action::UnitCommand {
-                            tags,
-                            ability,
-                            target,
-                            ..
-                        } = action
+                    if let Action::UnitCommand {
+                        tags,
+                        ability,
+                        target,
+                        ..
+                    } = action
                     {
-                        if let Some(point) = world.placement_point(*target) {
-                            world
-                                .placement_failures
-                                .record(world.tick, *ability, point, *result);
+                        if matches!(result.0, 2 | 13 | 14) {
+                            rejected_ability_cooldown
+                                .insert(*ability, world.tick.saturating_add(160));
+                            if *ability == 710 {
+                                nuke_armed_academies.extend(tags.iter().copied());
+                            }
+                            // On FoodUsageImpossible (14), clamp remaining free supply halves
+                            // strictly below the rejected command's food cost until food_used
+                            // changes so 200/200 Zerg eggs/cargo never loop 14 rejects (#445).
+                            if result.0 == 14 {
+                                let req_halves = data
+                                    .units
+                                    .values()
+                                    .find(|u| u.ability == *ability)
+                                    .map_or(2, |u| {
+                                        let h = (u.food_required * 2.0).round() as u32;
+                                        if *ability == 1343 { 2 } else { h.max(2) }
+                                    });
+                                let cap_h = req_halves.saturating_sub(1);
+                                food_ceiling = Some((
+                                    world.food_used,
+                                    food_ceiling.map_or(cap_h, |(prev_u, prev_c)| {
+                                        if prev_u == world.food_used {
+                                            prev_c.min(cap_h)
+                                        } else {
+                                            cap_h
+                                        }
+                                    }),
+                                ));
+                            }
                         }
-                        admitted.retain(|s| !tags.contains(&s.producer.0));
+                        if origin.is_some_and(|o| o.source == 1) {
+                            if let Some(point) = world.placement_point(*target) {
+                                world
+                                    .placement_failures
+                                    .record(world.tick, *ability, point, *result);
+                            }
+                            admitted.retain(|s| !tags.contains(&s.producer.0));
+                        }
                     }
                 } else if origin.is_none() {
                     stats.camera_moves += 1

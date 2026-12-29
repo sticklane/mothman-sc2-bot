@@ -15,6 +15,7 @@ const BARRACKS: u32 = 21;
 pub const BARRACKS_TECH_LAB: u32 = 37;
 const FACTORY: u32 = 27;
 const STARPORT: u32 = 28;
+const GHOST_ACADEMY: u32 = 26;
 const SIEGED_TANK: u32 = 32;
 const SIEGE_TANK: u32 = 33;
 const VIKING_ASSAULT: u32 = 34;
@@ -23,11 +24,18 @@ const FACTORY_TECH_LAB: u32 = 39;
 pub const GHOST: u32 = 50;
 const MARAUDER: u32 = 51;
 const MEDIVAC: u32 = 54;
+const NUKE_UNIT: u32 = 58;
+pub const LIBERATOR: u32 = 689;
+const LIBERATOR_AG: u32 = 734;
 pub const WIDOW_MINE: u32 = 498;
 const WIDOW_MINE_BURROWED: u32 = 500;
+const STARGATE: u32 = 67;
 const ROBOTICS_FACILITY: u32 = 71;
 pub const COLOSSUS: u32 = 4;
 pub const HIGH_TEMPLAR: u32 = 75;
+pub const DARK_TEMPLAR: u32 = 76;
+pub const SENTRY: u32 = 77;
+pub const ORACLE: u32 = 495;
 pub const WARP_PRISM: u32 = 81;
 pub const WARP_PRISM_PHASING: u32 = 136;
 const IMMORTAL: u32 = 83;
@@ -39,6 +47,8 @@ const ZERGLING: u32 = 105;
 const OVERLORD: u32 = 106;
 const OVERLORD_COCOON: u32 = 128;
 pub const OVERSEER: u32 = 129;
+const OVERLORD_TRANSPORT_COCOON: u32 = 892;
+pub const OVERLORD_TRANSPORT: u32 = 893;
 const HYDRALISK: u32 = 107;
 pub const ULTRALISK: u32 = 109;
 const ULTRALISK_BURROWED: u32 = 131;
@@ -129,8 +139,81 @@ impl CombatProduction {
         Self::observe_unit(world, data, WIDOW_MINE, FACTORY, WorkerRace::Terran)
     }
 
+    pub fn observe_liberator(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, LIBERATOR, STARPORT, WorkerRace::Terran)
+    }
+
+    /// Arm an idle completed Ghost Academy (26) with a Tactical Nuke (`710`, `100m/100g/0 supply`)
+    /// through `ResourceLedger` when at least one Ghost (50) is alive.
+    pub fn observe_nuke_arm(world: &World, data: &UnitData) -> Option<Self> {
+        const ARM_SILO_WITH_NUKE: u32 = 710;
+        let nuke = data.units.get(&NUKE_UNIT);
+        let price = Resources {
+            minerals: nuke.map_or(100, |k| k.mineral_cost.max(100)),
+            gas: nuke.map_or(100, |k| k.vespene_cost.max(100)),
+            supply_halves: 0,
+        };
+        let has_ghost = world
+            .allies
+            .iter()
+            .any(|(&tag, u)| alive(world, tag, u) && u.kind == GHOST && complete(u));
+        let mut pending_count = 0u32;
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) || unit.kind != GHOST_ACADEMY || !complete(unit) {
+                continue;
+            }
+            if unit.orders.iter().any(|o| o.ability == ARM_SILO_WITH_NUKE) {
+                pending_count = pending_count.saturating_add(1);
+                occupied.push(ProducerTag(tag));
+            } else if unit.orders.is_empty()
+                && unit
+                    .ready
+                    .as_ref()
+                    .is_some_and(|r| r.contains(&ARM_SILO_WITH_NUKE))
+            {
+                producers.push(ProductionSlot {
+                    producer: ProducerTag(tag),
+                    index: 0,
+                });
+            }
+        }
+        let prerequisites_ready = has_ghost && (!producers.is_empty() || pending_count > 0);
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        producers.sort_unstable_by_key(|s| s.producer.0);
+        occupied.sort_unstable_by_key(|t| t.0);
+        Some(Self {
+            kind: NUKE_UNIT,
+            ability: ARM_SILO_WITH_NUKE,
+            price,
+            prerequisites_ready,
+            observed_pending: pending_count > 0,
+            pending_count,
+            completed_tags: Vec::new(),
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
+    }
+
     pub fn observe_high_templar(world: &World, data: &UnitData) -> Option<Self> {
         Self::observe_unit(world, data, HIGH_TEMPLAR, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_dark_templar(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, DARK_TEMPLAR, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_sentry(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, SENTRY, 62, WorkerRace::Protoss)
+    }
+
+    pub fn observe_oracle(world: &World, data: &UnitData) -> Option<Self> {
+        Self::observe_unit(world, data, ORACLE, STARGATE, WorkerRace::Protoss)
     }
 
     pub fn observe_warp_prism(world: &World, data: &UnitData) -> Option<Self> {
@@ -141,6 +224,72 @@ impl CombatProduction {
             ROBOTICS_FACILITY,
             WorkerRace::Protoss,
         )
+    }
+
+    /// Morph one safe idle Overlord (106) into an Overlord Transport (893) via Base75689
+    /// `2708` (`MorphToTransportOverlord`, `25m / 25g / 0 supply`) once Lair/Hive is complete.
+    pub fn observe_overlord_transport(world: &World, _data: &UnitData) -> Option<Self> {
+        const MORPH_OVERLORD_TRANSPORT: u32 = 2708;
+        let price = Resources {
+            minerals: 25,
+            gas: 25,
+            supply_halves: 0,
+        };
+        let mut prerequisites_ready = false;
+        let mut pending_count = 0u32;
+        let mut completed_tags = Vec::new();
+        let mut producers = Vec::new();
+        let mut occupied = Vec::new();
+        for (&tag, unit) in &world.allies {
+            if !alive(world, tag, unit) {
+                continue;
+            }
+            if matches!(unit.kind, 100 | 101) && complete(unit) {
+                prerequisites_ready = true;
+            }
+            if unit.kind == OVERLORD_TRANSPORT {
+                if complete(unit) {
+                    completed_tags.push(tag);
+                } else {
+                    pending_count = pending_count.saturating_add(1);
+                }
+            } else if unit.kind == OVERLORD_TRANSPORT_COCOON {
+                pending_count = pending_count.saturating_add(1);
+            } else if unit.kind == OVERLORD && complete(unit) {
+                if unit
+                    .orders
+                    .iter()
+                    .any(|o| o.ability == MORPH_OVERLORD_TRANSPORT)
+                {
+                    pending_count = pending_count.saturating_add(1);
+                    occupied.push(ProducerTag(tag));
+                } else if unit.health >= unit.health_max * 0.80 {
+                    producers.push(ProductionSlot {
+                        producer: ProducerTag(tag),
+                        index: 0,
+                    });
+                }
+            }
+        }
+        if !prerequisites_ready {
+            producers.clear();
+        }
+        completed_tags.sort_unstable();
+        producers.sort_unstable_by_key(|s| s.producer.0);
+        occupied.sort_unstable_by_key(|t| t.0);
+        Some(Self {
+            kind: OVERLORD_TRANSPORT,
+            ability: MORPH_OVERLORD_TRANSPORT,
+            price,
+            prerequisites_ready,
+            observed_pending: pending_count > 0,
+            pending_count,
+            completed_tags,
+            producers,
+            occupied,
+            warp: None,
+            claim: Claim::Producer,
+        })
     }
 
     pub fn observe_hydralisk(world: &World, data: &UnitData) -> Option<Self> {
@@ -268,13 +417,13 @@ impl CombatProduction {
     }
 
     /// Morph a safe, completed Hydralisk (107) into a Lurker (502) once Lurker Den (504) is
-    /// complete, using the exact morph delta cost (`Lurker - Hydralisk = 50m / 100g / 1.0 supply`).
+    /// complete, using the exact morph delta cost (`Lurker - Hydralisk = 50m / 100g / 1.0 supply`)
+    /// and the real Base75689 `MorphToLurker` ability (`2332`, NOT `data.pb`'s `2104` which SC2
+    /// rejects with `ActionResult(2) = NotSupported`, #445).
     pub fn observe_lurker_morph(world: &World, data: &UnitData) -> Option<Self> {
+        const MORPH_LURKER: u32 = 2332;
         let lurker = data.units.get(&LURKER)?;
         let hydra = data.units.get(&HYDRALISK)?;
-        if lurker.ability == 0 || lurker.ability > i32::MAX as u32 {
-            return None;
-        }
         let supply_delta = (lurker.food_required - hydra.food_required).max(0.0);
         let price = Resources {
             minerals: lurker.mineral_cost.saturating_sub(hydra.mineral_cost),
@@ -307,8 +456,16 @@ impl CombatProduction {
                 }
             } else if unit.kind == LURKER_EGG {
                 pending_count = pending_count.saturating_add(1);
-            } else if unit.kind == HYDRALISK && complete(unit) {
-                if unit.orders.iter().any(|o| o.ability == lurker.ability) {
+            } else if unit.kind == HYDRALISK
+                && complete(unit)
+                && !unit.is_burrowed
+                && !unit.lifted()
+            {
+                if unit
+                    .orders
+                    .iter()
+                    .any(|o| o.ability == MORPH_LURKER || o.ability == lurker.ability)
+                {
                     pending_count = pending_count.saturating_add(1);
                     occupied.push(ProducerTag(tag));
                 } else if unit.health >= unit.health_max * 0.75
@@ -331,7 +488,7 @@ impl CombatProduction {
         occupied.sort_unstable_by_key(|tag| tag.0);
         Some(Self {
             kind: LURKER,
-            ability: lurker.ability,
+            ability: MORPH_LURKER,
             price,
             prerequisites_ready,
             observed_pending: pending_count > 0,
@@ -565,7 +722,9 @@ impl CombatProduction {
             COLOSSUS => 70,     // Robotics Bay
             GHOST => 26,        // Ghost Academy
             HIGH_TEMPLAR => 68, // Templar Archives
-            74 => 72,           // Cybernetics Core
+            DARK_TEMPLAR => 69, // Dark Shrine
+            SENTRY | 74 => 72,  // Cybernetics Core
+            ORACLE => 67,       // Stargate
             110 => 97,          // Roach Warren
             HYDRALISK => 91,    // Hydralisk Den
             CORRUPTOR => 92,    // Spire
@@ -588,6 +747,7 @@ impl CombatProduction {
             let same_unit = unit.kind == kind
                 || (kind == SIEGE_TANK && unit.kind == SIEGED_TANK)
                 || (kind == VIKING_FIGHTER && unit.kind == VIKING_ASSAULT)
+                || (kind == LIBERATOR && unit.kind == LIBERATOR_AG)
                 || (kind == WIDOW_MINE && unit.kind == WIDOW_MINE_BURROWED)
                 || (kind == WARP_PRISM && unit.kind == WARP_PRISM_PHASING)
                 || (kind == OBSERVER && unit.kind == 1911)
@@ -1731,5 +1891,109 @@ mod tests {
         assert!(vip.prerequisites_ready());
         let ult = CombatProduction::observe_ultralisk(&wz, &data).unwrap();
         assert!(ult.prerequisites_ready());
+    }
+
+    #[test]
+    fn observe_nuke_arm_requires_sc2_ready_ability_710() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            NUKE_UNIT,
+            UnitType {
+                mineral_cost: 100,
+                vespene_cost: 100,
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        let ghost = Unit {
+            tag: 1,
+            kind: GHOST,
+            health: 100.0,
+            health_max: 100.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        let mut acad = Unit {
+            tag: 2,
+            kind: GHOST_ACADEMY,
+            health: 1250.0,
+            health_max: 1250.0,
+            progress: 1.0,
+            ..Default::default()
+        };
+        world.allies.insert(1, ghost);
+        world.allies.insert(2, acad.clone());
+
+        // Without SC2 ready-ability confirmation, observe_nuke_arm yields zero slots.
+        let unprobed = CombatProduction::observe_nuke_arm(&world, &data).unwrap();
+        assert_eq!(unprobed.open_slots().count(), 0);
+
+        // Armed academy (ready list lacks 710) yields zero slots.
+        acad.ready = Some(vec![16, 17]);
+        world.allies.insert(2, acad.clone());
+        let armed = CombatProduction::observe_nuke_arm(&world, &data).unwrap();
+        assert_eq!(armed.open_slots().count(), 0);
+
+        // Unarmed academy (ready list includes 710) exposes 1 producer slot.
+        acad.ready = Some(vec![710]);
+        world.allies.insert(2, acad);
+        let unarmed = CombatProduction::observe_nuke_arm(&world, &data).unwrap();
+        assert!(unarmed.prerequisites_ready());
+        assert_eq!(unarmed.open_slots().count(), 1);
+    }
+
+    #[test]
+    fn observe_lurker_morph_uses_base75689_ability_2332() {
+        let mut data = UnitData::default();
+        data.units.insert(
+            HYDRALISK,
+            UnitType {
+                mineral_cost: 100,
+                vespene_cost: 50,
+                food_required: 2.0,
+                ability: 1345,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            LURKER,
+            UnitType {
+                mineral_cost: 150,
+                vespene_cost: 150,
+                food_required: 3.0,
+                ability: 2104, // data.pb generic id rejected by SC2 with code 2
+                ..Default::default()
+            },
+        );
+        let mut world = World::default();
+        world.allies.insert(
+            1,
+            Unit {
+                tag: 1,
+                kind: LURKER_DEN,
+                health: 850.0,
+                health_max: 850.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        world.allies.insert(
+            2,
+            Unit {
+                tag: 2,
+                kind: HYDRALISK,
+                health: 90.0,
+                health_max: 90.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        let lurk = CombatProduction::observe_lurker_morph(&world, &data).unwrap();
+        assert!(lurk.prerequisites_ready());
+        assert_eq!(lurk.ability(), 2332);
+        assert_eq!(lurk.price().minerals, 50);
+        assert_eq!(lurk.price().gas, 100);
+        assert_eq!(lurk.price().supply_halves, 2);
+        assert_eq!(lurk.open_slots().count(), 1);
     }
 }

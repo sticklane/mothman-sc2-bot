@@ -483,11 +483,16 @@ impl OpsPointerBundle {
 pub struct OpsPointerAdvice {
     pub active: bool,
     pub main_push_node: Option<usize>,
+    pub main_push_prob: f32,
     pub flank_backstab_node: Option<usize>,
+    pub flank_backstab_prob: f32,
     pub runby_target_node: Option<usize>,
+    pub runby_target_prob: f32,
     pub rally_hub_node: Option<usize>,
     pub defend_anchor_node: Option<usize>,
+    pub defend_anchor_prob: f32,
     pub spot_target_node: Option<usize>,
+    pub spot_target_prob: f32,
     pub reinforce_mode: u8,
 }
 
@@ -499,17 +504,17 @@ pub struct OpsPointerController {
     current: OpsPointerAdvice,
 }
 
-fn best_node(
+fn best_node_with_prob(
     probs: &[f32; MAX_MAP_NODES],
     mask: &[f32; MAX_MAP_NODES],
     min_prob: f32,
-) -> Option<usize> {
+) -> (Option<usize>, f32) {
     probs
         .iter()
         .enumerate()
         .filter(|&(i, &p)| mask[i] > 0.5 && p >= min_prob)
         .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then(ib.cmp(ia)))
-        .map(|(i, _)| i)
+        .map_or((None, 0.0), |(i, &p)| (Some(i), p))
 }
 
 impl OpsPointerController {
@@ -586,14 +591,32 @@ impl OpsPointerController {
                 .map_or(REINFORCE_STREAM, |(idx, _)| idx as u8)
         };
 
+        let (main_push_node, main_push_prob) =
+            best_node_with_prob(&out.node_probs[TASK_MAIN_PUSH], node_mask, 0.15);
+        let (flank_backstab_node, flank_backstab_prob) =
+            best_node_with_prob(&out.node_probs[TASK_FLANK_BACKSTAB], node_mask, 0.15);
+        let (runby_target_node, runby_target_prob) =
+            best_node_with_prob(&out.node_probs[TASK_RUNBY_TARGET], node_mask, 0.15);
+        let (rally_hub_node, _) =
+            best_node_with_prob(&out.node_probs[TASK_RALLY_HUB], node_mask, 0.15);
+        let (defend_anchor_node, defend_anchor_prob) =
+            best_node_with_prob(&out.node_probs[TASK_DEFEND_ANCHOR], node_mask, 0.15);
+        let (spot_target_node, spot_target_prob) =
+            best_node_with_prob(&out.node_probs[TASK_SPOT_TARGET], node_mask, 0.15);
+
         self.current = OpsPointerAdvice {
             active: true,
-            main_push_node: best_node(&out.node_probs[TASK_MAIN_PUSH], node_mask, 0.15),
-            flank_backstab_node: best_node(&out.node_probs[TASK_FLANK_BACKSTAB], node_mask, 0.20),
-            runby_target_node: best_node(&out.node_probs[TASK_RUNBY_TARGET], node_mask, 0.22),
-            rally_hub_node: best_node(&out.node_probs[TASK_RALLY_HUB], node_mask, 0.15),
-            defend_anchor_node: best_node(&out.node_probs[TASK_DEFEND_ANCHOR], node_mask, 0.20),
-            spot_target_node: best_node(&out.node_probs[TASK_SPOT_TARGET], node_mask, 0.20),
+            main_push_node,
+            main_push_prob,
+            flank_backstab_node,
+            flank_backstab_prob,
+            runby_target_node,
+            runby_target_prob,
+            rally_hub_node,
+            defend_anchor_node,
+            defend_anchor_prob,
+            spot_target_node,
+            spot_target_prob,
             reinforce_mode,
         };
         self.current

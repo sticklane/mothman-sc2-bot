@@ -31,6 +31,7 @@ pub enum OpeningBuilding {
     Stargate,
     RoboticsBay,
     TemplarArchive,
+    DarkShrine,
     PhotonCannon,
     Hatchery,
     EvolutionChamber,
@@ -97,6 +98,7 @@ impl OpeningBuilding {
             Self::Stargate => 67,
             Self::RoboticsBay => 70,
             Self::TemplarArchive => 68,
+            Self::DarkShrine => 69,
             Self::PhotonCannon => 66,
             Self::EvolutionChamber => 90,
             Self::BanelingNest => 96,
@@ -137,6 +139,7 @@ impl OpeningBuilding {
             | Self::Stargate
             | Self::RoboticsBay
             | Self::TemplarArchive
+            | Self::DarkShrine
             | Self::PhotonCannon
             | Self::CyberneticsCore
             | Self::TwilightCouncil
@@ -197,7 +200,7 @@ impl OpeningBuilding {
             Self::Hatchery | Self::CommandCenter | Self::Nexus => true,
             Self::CyberneticsCore => matches!(unit.kind, 62 | 133) && unit.powered,
             Self::RoboticsBay => unit.kind == 71 && unit.powered,
-            Self::TemplarArchive => unit.kind == 65 && unit.powered,
+            Self::TemplarArchive | Self::DarkShrine => unit.kind == 65 && unit.powered,
             Self::PhotonCannon => unit.kind == 63 && unit.powered,
             Self::BanelingNest | Self::RoachWarren | Self::SpineCrawler | Self::SporeCrawler => {
                 unit.kind == 89

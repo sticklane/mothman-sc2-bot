@@ -1,6 +1,9 @@
-//! Tactical transport controller for Terran Medivacs (54) and Protoss Warp Prisms (81/136).
+//! Tactical transport controller for Terran Medivacs (54), Zerg Overlord Transports (893),
+//! and Protoss Warp Prisms (81/136).
 //! Enforces Invariant #1 (Single Unit Owner Per Tick) by reporting every unit tag currently
-//! controlled by an active transport mission so Operations/Squads/ProCombatV2 do not conflict.
+//! controlled by an active transport mission so Operations/Squads/ProCombat do not conflict.
+//! Uses force-balance opportunity cost against OpsPointer drop probability (zero hardcoded
+//! army-supply cutoffs or Medivac-count walls).
 
 use crate::{
     actions::Target,
@@ -18,11 +21,15 @@ pub const TRANSPORT_SOURCE: u32 = 8;
 pub const MEDIVAC: u32 = 54;
 pub const WARP_PRISM: u32 = 81;
 pub const WARP_PRISM_PHASING: u32 = 136;
+pub const OVERLORD_TRANSPORT: u32 = 893;
+const WIDOW_MINE: u32 = 498;
+const BANELING: u32 = 9;
 
 const SMART: u32 = 1;
 const MOVE: u32 = 16;
 const MEDIVAC_UNLOAD_ALL_AT: u32 = 396;
 const WARP_PRISM_UNLOAD_ALL_AT: u32 = 913;
+const OVERLORD_UNLOAD_ALL_AT: u32 = 1408;
 const WARP_PRISM_PHASING_MODE: u32 = 1528;
 const WARP_PRISM_TRANSPORT_MODE: u32 = 1530;
 const MEDIVAC_BOOST: u32 = 2116;
@@ -39,12 +46,37 @@ enum DropPhase {
 
 #[derive(Clone, Debug)]
 struct DropMission {
+    ship_kind: u32,
     cargo: Vec<u64>,
     waypoint: Point,
     target: Point,
     phase: DropPhase,
     started_tick: u32,
     boosted_tick: Option<u32>,
+}
+
+fn unload_ability_for_ship(ship_kind: u32) -> u32 {
+    match ship_kind {
+        OVERLORD_TRANSPORT => OVERLORD_UNLOAD_ALL_AT,
+        WARP_PRISM => WARP_PRISM_UNLOAD_ALL_AT,
+        _ => MEDIVAC_UNLOAD_ALL_AT,
+    }
+}
+
+fn combat_unit_value(kind: u32, data: &UnitData) -> f32 {
+    data.units.get(&kind).map_or(75.0, |k| {
+        let mut m = k.mineral_cost as f32;
+        if kind == 105 {
+            m *= 0.5;
+        }
+        (m + k.vespene_cost as f32).max(25.0)
+    })
+}
+
+/// Continuous force-balance opportunity cost `[0.12, 0.95]` of diverting `cargo_val`
+/// into an off-axis drop given current spare mobile army value.
+pub fn drop_opportunity_cost(cargo_val: f32, spare_army_val: f32) -> f32 {
+    (cargo_val / (spare_army_val.max(0.0) + 250.0)).clamp(0.12, 0.95)
 }
 
 #[derive(Default)]
@@ -154,7 +186,8 @@ fn peel_point(map: &MapInfo, pos: Point, threat: Point, safe_dist: f32) -> Point
 }
 
 impl TransportController {
-    /// Plan Medivac drops/rescues and Warp Prism forward-warp/rescue actions.
+    /// Plan Medivac (Widow Mine / Bio) drops, Overlord Transport Baneling drops, and Warp Prism
+    /// forward-warp/rescue actions using continuous force-balance opportunity cost vs `p_drop`.
     /// Returns the set of unit tags exclusively owned by active transport missions this tick.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
@@ -165,6 +198,7 @@ impl TransportController {
         home: Option<Point>,
         push_anchor: Option<Point>,
         drop_target: Option<Point>,
+        p_drop: f32,
         active_front_tags: &BTreeSet<u64>,
         external: &mut Vec<Candidate>,
     ) -> BTreeSet<u64> {
@@ -228,6 +262,7 @@ impl TransportController {
                         for &ctag in &mission.cargo {
                             if let Some(cu) = world.allies.get(&ctag)
                                 && alive(world, cu)
+                                && !crate::defense::pro_policy::is_immobile_unit(cu, data)
                             {
                                 owned.insert(ctag);
                                 if cu.orders.first().is_none_or(|o| o.target != ship_tag) {
@@ -293,7 +328,7 @@ impl TransportController {
                         external.push(Candidate {
                             source: TRANSPORT_SOURCE,
                             intent: Intent::Routine,
-                            ability: MEDIVAC_UNLOAD_ALL_AT,
+                            ability: unload_ability_for_ship(mission.ship_kind),
                             tags: vec![ship_tag],
                             target: Target::Point {
                                 x: mission.target.0,
@@ -303,9 +338,10 @@ impl TransportController {
                             events: NonZeroU32::MIN,
                         });
                     } else {
-                        if mission
-                            .boosted_tick
-                            .is_none_or(|t| now.saturating_sub(t) >= 314)
+                        if mission.ship_kind == MEDIVAC
+                            && mission
+                                .boosted_tick
+                                .is_none_or(|t| now.saturating_sub(t) >= 314)
                             && dist(ship_pos, mission.target) <= 34.0
                         {
                             mission.boosted_tick = Some(now);
@@ -338,17 +374,14 @@ impl TransportController {
                     }
                 }
                 DropPhase::Unloading => {
+                    let unload_ab = unload_ability_for_ship(mission.ship_kind);
                     if ship.cargo_space_taken <= 0 {
                         finished_ships.push(ship_tag);
-                    } else if ship
-                        .orders
-                        .first()
-                        .is_none_or(|o| o.ability != MEDIVAC_UNLOAD_ALL_AT)
-                    {
+                    } else if ship.orders.first().is_none_or(|o| o.ability != unload_ab) {
                         external.push(Candidate {
                             source: TRANSPORT_SOURCE,
                             intent: Intent::Routine,
-                            ability: MEDIVAC_UNLOAD_ALL_AT,
+                            ability: unload_ab,
                             tags: vec![ship_tag],
                             target: Target::Point {
                                 x: mission.target.0,
@@ -365,25 +398,48 @@ impl TransportController {
             self.drops.remove(&s);
         }
 
-        // 2. Launch at most 1 new Medivac drop when >= 3 healthy Medivacs and >= 90 army supply
-        //    exist past 5:00 (so drops never strip healing from a mid-game Bio+Tank push) and
-        //    an exposed enemy outer base drop_target is clear of heavy static AA.
-        let total_army_supply: f32 = world
+        // 2. Launch at most 1 new drop mission past 5:00 when OpsPointer's calibrated drop signal
+        //    `p_drop` exceeds continuous force-balance opportunity cost (zero magic supply cutoffs!):
+        //    - Terran Medivac (54): Widow Mine drop (2-4 Widow Mines 498) OR Bio drop (48/51),
+        //      retaining healing Medivacs proportional to bio army need via opportunity cost.
+        //    - Zerg Overlord Transport (893): Baneling drop (3-4 Banelings 9).
+        let own_mobile_val: f32 = world
             .allies
             .values()
-            .filter(|u| alive(world, u) && !matches!(u.kind, 45 | 84 | 104))
-            .map(|u| {
-                data.units
-                    .get(&u.kind)
-                    .map_or(0.0, |k| if k.structure { 0.0 } else { k.food_required })
+            .filter(|u| {
+                alive(world, u)
+                    && !matches!(u.kind, 45 | 84 | 104)
+                    && data.units.get(&u.kind).is_some_and(|k| {
+                        !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                    })
             })
+            .map(|u| combat_unit_value(u.kind, data))
             .sum();
+        let seen_enemy_val: f32 = world
+            .enemies
+            .values()
+            .filter(|e| {
+                e.health > 0.0
+                    && !e.hallucination
+                    && !world.dead_units.contains(&e.tag)
+                    && !matches!(e.kind, 45 | 84 | 104)
+                    && data.units.get(&e.kind).is_some_and(|k| {
+                        !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                    })
+            })
+            .map(|e| combat_unit_value(e.kind, data))
+            .sum();
+        let baseline_enemy = seen_enemy_val.max(own_mobile_val * 0.45);
+        let spare_army_val = (own_mobile_val - baseline_enemy * 0.85).max(0.0);
+        let effective_p_drop = p_drop.clamp(0.0, 1.0);
+
         if now >= 6720
             && self.drops.is_empty()
-            && total_army_supply >= 90.0
+            && effective_p_drop > 0.0
             && let Some(target) = drop_target
             && static_aa_danger(world, data, target, 2.0).is_none()
         {
+            // (2a) Terran Medivac drop: Widow Mine drop (preferred when mines idle) or Bio drop.
             let mut free_meds: Vec<&Unit> = world
                 .allies
                 .values()
@@ -397,9 +453,27 @@ impl TransportController {
                 })
                 .collect();
             free_meds.sort_unstable_by_key(|u| u.tag);
-            if free_meds.len() >= 3 {
+            if !free_meds.is_empty() {
                 let ship = free_meds[0];
-                let mut candidates: Vec<&Unit> = world
+                let mut mines: Vec<&Unit> = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == WIDOW_MINE
+                            && alive(world, u)
+                            && !u.is_burrowed
+                            && !owned.contains(&u.tag)
+                            && !active_front_tags.contains(&u.tag)
+                            && u.health >= u.health_max * 0.75
+                            && dist((u.x, u.y), (ship.x, ship.y)) <= 18.0
+                    })
+                    .collect();
+                mines.sort_by(|a, b| {
+                    dist((a.x, a.y), (ship.x, ship.y))
+                        .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
+                        .then(a.tag.cmp(&b.tag))
+                });
+                let mut bio: Vec<&Unit> = world
                     .allies
                     .values()
                     .filter(|u| {
@@ -411,22 +485,40 @@ impl TransportController {
                             && dist((u.x, u.y), (ship.x, ship.y)) <= 16.0
                     })
                     .collect();
-                candidates.sort_by(|a, b| {
+                bio.sort_by(|a, b| {
                     dist((a.x, a.y), (ship.x, ship.y))
                         .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
                         .then(a.tag.cmp(&b.tag))
                 });
+
+                let max_space = ship.cargo_space_max.max(8);
                 let mut cargo = Vec::new();
                 let mut space = 0i32;
-                let max_space = ship.cargo_space_max.max(8);
-                for u in candidates {
-                    let size = if u.kind == 51 { 2 } else { 1 };
-                    if space + size <= max_space {
-                        cargo.push(u.tag);
-                        space += size;
+                let mut cargo_val = 0.0_f32;
+                let is_mine_drop = mines.len() >= 2;
+                if is_mine_drop {
+                    for u in mines {
+                        if space + 2 <= max_space {
+                            cargo.push(u.tag);
+                            space += 2;
+                            cargo_val += combat_unit_value(u.kind, data);
+                        }
+                    }
+                } else if free_meds.len() >= 2 {
+                    for u in bio {
+                        let size = if u.kind == 51 { 2 } else { 1 };
+                        if space + size <= max_space {
+                            cargo.push(u.tag);
+                            space += size;
+                            cargo_val += combat_unit_value(u.kind, data);
+                        }
                     }
                 }
-                if space >= 6 {
+                // Include opportunity cost of taking the Medivac itself off frontline healing.
+                let ship_heal_penalty = if free_meds.len() == 1 { 250.0 } else { 100.0 };
+                let opp_cost = drop_opportunity_cost(cargo_val + ship_heal_penalty, spare_army_val);
+                let min_space = if is_mine_drop { 4 } else { 6 };
+                if space >= min_space && effective_p_drop >= opp_cost {
                     let waypoint = perimeter_waypoint(map, (ship.x, ship.y), target);
                     owned.insert(ship.tag);
                     for &ctag in &cargo {
@@ -444,6 +536,7 @@ impl TransportController {
                     self.drops.insert(
                         ship.tag,
                         DropMission {
+                            ship_kind: MEDIVAC,
                             cargo,
                             waypoint,
                             target,
@@ -452,6 +545,82 @@ impl TransportController {
                             boosted_tick: None,
                         },
                     );
+                }
+            }
+
+            // (2b) Zerg Overlord Transport (893) Baneling drop when drop slot still free.
+            if self.drops.is_empty() {
+                let mut free_ovs: Vec<&Unit> = world
+                    .allies
+                    .values()
+                    .filter(|u| {
+                        u.kind == OVERLORD_TRANSPORT
+                            && alive(world, u)
+                            && !owned.contains(&u.tag)
+                            && !active_front_tags.contains(&u.tag)
+                            && u.health >= u.health_max * 0.80
+                            && u.cargo_space_taken == 0
+                    })
+                    .collect();
+                free_ovs.sort_unstable_by_key(|u| u.tag);
+                if let Some(&ship) = free_ovs.first() {
+                    let mut banes: Vec<&Unit> = world
+                        .allies
+                        .values()
+                        .filter(|u| {
+                            u.kind == BANELING
+                                && alive(world, u)
+                                && !u.is_burrowed
+                                && !owned.contains(&u.tag)
+                                && !active_front_tags.contains(&u.tag)
+                                && dist((u.x, u.y), (ship.x, ship.y)) <= 20.0
+                        })
+                        .collect();
+                    banes.sort_by(|a, b| {
+                        dist((a.x, a.y), (ship.x, ship.y))
+                            .total_cmp(&dist((b.x, b.y), (ship.x, ship.y)))
+                            .then(a.tag.cmp(&b.tag))
+                    });
+                    let max_space = ship.cargo_space_max.max(8);
+                    let mut cargo = Vec::new();
+                    let mut space = 0i32;
+                    let mut cargo_val = 0.0_f32;
+                    for u in banes {
+                        if space + 2 <= max_space {
+                            cargo.push(u.tag);
+                            space += 2;
+                            cargo_val += combat_unit_value(u.kind, data);
+                        }
+                    }
+                    let opp_cost = drop_opportunity_cost(cargo_val + 75.0, spare_army_val);
+                    if space >= 6 && effective_p_drop >= opp_cost {
+                        let waypoint = perimeter_waypoint(map, (ship.x, ship.y), target);
+                        owned.insert(ship.tag);
+                        for &ctag in &cargo {
+                            owned.insert(ctag);
+                            external.push(Candidate {
+                                source: TRANSPORT_SOURCE,
+                                intent: Intent::Routine,
+                                ability: SMART,
+                                tags: vec![ctag],
+                                target: Target::Unit(ship.tag),
+                                value: 2,
+                                events: NonZeroU32::MIN,
+                            });
+                        }
+                        self.drops.insert(
+                            ship.tag,
+                            DropMission {
+                                ship_kind: OVERLORD_TRANSPORT,
+                                cargo,
+                                waypoint,
+                                target,
+                                phase: DropPhase::Boarding,
+                                started_tick: now,
+                                boosted_tick: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -671,6 +840,7 @@ mod tests {
             Some((2.0, 8.0)),
             Some((14.0, 8.0)),
             None,
+            0.35,
             &BTreeSet::new(),
             &mut ext,
         );
@@ -692,6 +862,7 @@ mod tests {
             Some((2.0, 8.0)),
             Some((14.0, 8.0)),
             None,
+            0.35,
             &BTreeSet::new(),
             &mut ext,
         );
@@ -709,6 +880,8 @@ mod tests {
             48,
             UnitType {
                 food_required: 1.0,
+                mineral_cost: 50,
+                ground_range: 5.0,
                 ..Default::default()
             },
         );
@@ -716,6 +889,8 @@ mod tests {
             MEDIVAC,
             UnitType {
                 food_required: 2.0,
+                mineral_cost: 100,
+                vespene_cost: 100,
                 ..Default::default()
             },
         );
@@ -724,13 +899,13 @@ mod tests {
             tick: 7000,
             ..Default::default()
         };
-        for (tag, x) in [(1u64, 4.0f32), (2, 6.0), (3, 7.0)] {
+        for (tag, x) in [(1u64, 4.0f32), (2, 6.0)] {
             let mut m = unit(tag, MEDIVAC, x, 4.0);
             m.flying = true;
             w.allies.insert(tag, m);
         }
-        // 88 Marines + 3 Medivacs = 94 army supply (>= 90 threshold)
-        for t in 10..98 {
+        // 30 Marines (= 1500 army value) with high OpsPointer drop probability -> launches dynamically without 90-supply wall!
+        for t in 10..40 {
             w.allies.insert(t, unit(t, 48, 5.0, 5.0));
         }
         let mut ext = Vec::new();
@@ -741,6 +916,7 @@ mod tests {
             Some((3.0, 3.0)),
             None,
             Some((13.0, 13.0)),
+            0.55,
             &BTreeSet::new(),
             &mut ext,
         );
@@ -756,6 +932,113 @@ mod tests {
         assert!(
             ext.iter()
                 .any(|c| c.ability == SMART && c.target == Target::Unit(1))
+        );
+    }
+
+    #[test]
+    fn widow_mine_and_overlord_baneling_drops_use_force_balance_opportunity_cost() {
+        let map = open_map();
+        let mut data = UnitData::default();
+        data.units.insert(
+            WIDOW_MINE,
+            UnitType {
+                food_required: 2.0,
+                mineral_cost: 75,
+                vespene_cost: 25,
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            48,
+            UnitType {
+                food_required: 1.0,
+                mineral_cost: 50,
+                ground_range: 5.0,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            BANELING,
+            UnitType {
+                food_required: 0.5,
+                mineral_cost: 50,
+                vespene_cost: 25,
+                ground_range: 0.25,
+                ..Default::default()
+            },
+        );
+        data.units.insert(
+            107,
+            UnitType {
+                food_required: 2.0,
+                mineral_cost: 100,
+                vespene_cost: 50,
+                ground_range: 6.0,
+                ..Default::default()
+            },
+        );
+
+        // 1. Terran Widow Mine drop with 1 Medivac + 2 Mines + modest Bio support.
+        let mut ctrl_t = TransportController::default();
+        let mut wt = World {
+            tick: 7000,
+            ..Default::default()
+        };
+        let mut med = unit(1, MEDIVAC, 4.0, 4.0);
+        med.flying = true;
+        wt.allies.insert(1, med);
+        wt.allies.insert(2, unit(2, WIDOW_MINE, 5.0, 4.0));
+        wt.allies.insert(3, unit(3, WIDOW_MINE, 5.5, 4.0));
+        for t in 10..30 {
+            wt.allies.insert(t, unit(t, 48, 5.0, 5.0));
+        }
+        let mut ext = Vec::new();
+        let owned_t = ctrl_t.plan(
+            &wt,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.60,
+            &BTreeSet::new(),
+            &mut ext,
+        );
+        assert!(owned_t.contains(&1) && owned_t.contains(&2) && owned_t.contains(&3));
+
+        // 2. Zerg Overlord Transport (893) Baneling drop boards 4 Banelings and unloads via 1408.
+        let mut ctrl_z = TransportController::default();
+        let mut wz = World {
+            tick: 7000,
+            ..Default::default()
+        };
+        let mut ov = unit(50, OVERLORD_TRANSPORT, 4.0, 4.0);
+        ov.flying = true;
+        wz.allies.insert(50, ov);
+        for t in 51..55 {
+            wz.allies.insert(t, unit(t, BANELING, 5.0, 4.0));
+        }
+        for t in 60..75 {
+            wz.allies.insert(t, unit(t, 107, 6.0, 6.0));
+        }
+        ext.clear();
+        let owned_z = ctrl_z.plan(
+            &wz,
+            &data,
+            &map,
+            Some((3.0, 3.0)),
+            None,
+            Some((13.0, 13.0)),
+            0.55,
+            &BTreeSet::new(),
+            &mut ext,
+        );
+        assert!(owned_z.contains(&50));
+        assert!(owned_z.contains(&51) && owned_z.contains(&54));
+        assert_eq!(
+            unload_ability_for_ship(OVERLORD_TRANSPORT),
+            OVERLORD_UNLOAD_ALL_AT
         );
     }
 }

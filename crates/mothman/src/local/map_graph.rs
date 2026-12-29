@@ -764,6 +764,47 @@ impl MapGraph {
         }
         out
     }
+
+    /// Best victory-cleanup target when ahead: known enemy base first, else the stalest
+    /// non-owned expansion/enemy-main node (unscouted `None` first, else oldest scout tick)
+    /// so crushing endgame leads actively sweep and finish remaining enemy bases (#445).
+    pub fn cleanup_sweep_target(
+        &self,
+        nf: &[[f32; OPS_NODE_FEAT_DIM]; MAX_MAP_NODES],
+        now: u32,
+    ) -> Option<(usize, (f32, f32))> {
+        if let Some(n) = self
+            .nodes
+            .iter()
+            .filter(|n| n.index != 0 && n.index != 1 && nf[n.index][7] > 0.5)
+            .min_by(|a, b| {
+                a.dist_own_main
+                    .total_cmp(&b.dist_own_main)
+                    .then(a.index.cmp(&b.index))
+            })
+        {
+            return Some((n.index, n.pos));
+        }
+        self.nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::EnemyMainNat | NodeKind::Expansion)
+                    && nf[n.index][6] < 0.5
+                    && n.last_scouted_tick
+                        .is_none_or(|t| now.saturating_sub(t) >= 336)
+            })
+            .min_by(|a, b| {
+                let ta = a.last_scouted_tick.unwrap_or(0);
+                let tb = b.last_scouted_tick.unwrap_or(0);
+                a.last_scouted_tick
+                    .is_some()
+                    .cmp(&b.last_scouted_tick.is_some())
+                    .then(ta.cmp(&tb))
+                    .then_with(|| a.dist_enemy_main.total_cmp(&b.dist_enemy_main))
+                    .then(a.index.cmp(&b.index))
+            })
+            .map(|n| (n.index, n.pos))
+    }
 }
 
 #[cfg(test)]
@@ -889,5 +930,35 @@ mod tests {
         assert_eq!(nf[1][25], 1.0, "emerging Nydus Worm must light slot 25");
         assert_eq!(gf[0], 1.0, "own Protoss flag");
         assert_eq!(gf[5], 1.0, "opp Zerg flag");
+
+        // Cleanup sweep selects stalest unscouted enemy/expansion node when no enemy base is known,
+        // and prioritizes known enemy bases first once observed (#445).
+        let (idx_stale, _) = g
+            .cleanup_sweep_target(&nf, 7000)
+            .expect("stale expansion sweep target");
+        assert!(matches!(
+            g.nodes()[idx_stale].kind,
+            NodeKind::EnemyMainNat | NodeKind::Expansion
+        ));
+        let (ex, ey) = g.nodes()[2].pos;
+        w.enemies.insert(
+            501,
+            Unit {
+                tag: 501,
+                kind: 86,
+                x: ex,
+                y: ey,
+                health: 1500.0,
+                progress: 1.0,
+                ..Default::default()
+            },
+        );
+        g.observe(&w, &data, &structures);
+        let (nf2, _, _) = g.extract_ops_features(&w, &data, &structures);
+        let (idx_base, pos_base) = g
+            .cleanup_sweep_target(&nf2, 7000)
+            .expect("known enemy base cleanup target");
+        assert!(nf2[idx_base][7] > 0.5);
+        assert!((pos_base.0 - ex).hypot(pos_base.1 - ey) < 1.0);
     }
 }

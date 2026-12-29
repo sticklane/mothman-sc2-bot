@@ -115,8 +115,11 @@ fn sites(
 
     sources.sort_by_key(|&(tier, d, tag, _, _, _)| (tier, d, tag));
 
-    let mut points = Vec::new();
+    let mut per_source_pts: Vec<Vec<(f32, f32)>> = Vec::new();
     for (_, _, _, sx, sy, is_prism) in sources {
+        // Sample both inner (r=3.0) and outer (r=4.6) power-field offsets; round-robin up to 2
+        // points per Pylon/Prism first so up to 12 distinct Pylons across ALL bases are covered
+        // while still capping total query points <= 24 to prevent SC2 query storms (#445).
         let offsets: &[(f32, f32)] = if is_prism {
             &[
                 (2.2, 0.),
@@ -131,15 +134,20 @@ fn sites(
         } else {
             &[
                 (3., 0.),
+                (0., 4.6),
                 (-3., 0.),
+                (0., -4.6),
                 (0., 3.),
+                (4.6, 0.),
                 (0., -3.),
-                (2., 2.),
-                (-2., 2.),
-                (2., -2.),
-                (-2., -2.),
+                (-4.6, 0.),
+                (2.5, 2.5),
+                (-2.5, -2.5),
+                (-2.5, 2.5),
+                (2.5, -2.5),
             ]
         };
+        let mut src_pts = Vec::new();
         for &(a, b) in offsets {
             let (x, y) = (sx + a, sy + b);
             // Warp placement queries can accept occupied ground. Leave room
@@ -165,9 +173,28 @@ fn sites(
             }) {
                 continue;
             }
-            points.push((x, y));
+            src_pts.push((x, y));
         }
-        if points.len() >= 32 {
+        if !src_pts.is_empty() {
+            per_source_pts.push(src_pts);
+        }
+        if per_source_pts.len() >= 12 {
+            break;
+        }
+    }
+    let mut points = Vec::with_capacity(24);
+    for round in 0..8 {
+        let mut progressed = false;
+        for src_pts in &per_source_pts {
+            if let Some(&pt) = src_pts.get(round) {
+                points.push(pt);
+                progressed = true;
+                if points.len() >= 24 {
+                    return points;
+                }
+            }
+        }
+        if !progressed {
             break;
         }
     }
@@ -185,7 +212,8 @@ pub fn prepare<'a>(
     history: &EnemyStructureHistory,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
-    prepare_with_focus(game, world, data, history, None, lines)
+    let mut cooldown_until = 0u32;
+    prepare_with_focus(game, world, data, history, None, &mut cooldown_until, lines)
 }
 
 pub fn prepare_with_focus<'a>(
@@ -194,8 +222,43 @@ pub fn prepare_with_focus<'a>(
     data: &UnitData,
     history: &EnemyStructureHistory,
     focus: Option<(f32, f32)>,
+    cooldown_until: &mut u32,
     lines: impl Iterator<Item = &'a mut CombatProduction>,
 ) -> Result<(), Box<dyn Error>> {
+    // Fast-path skip (#425/#430): never query SC2 when on gate-reload throttle, supply-capped
+    // (< 2 free supply), or when no Warp-In line is actually affordable right now.
+    if world.tick < *cooldown_until {
+        return Ok(());
+    }
+    let free_supply_halves = world
+        .food_cap
+        .min(200)
+        .saturating_sub(world.food_used)
+        .saturating_mul(2);
+    if free_supply_halves < 2 {
+        return Ok(());
+    }
+    let mut eligible: Vec<(&mut CombatProduction, u32)> = Vec::new();
+    for line in lines {
+        if !line.prerequisites_ready() || line.open_slots().next().is_some() {
+            continue;
+        }
+        let price = line.price();
+        if world.minerals < price.minerals
+            || world.vespene < price.gas
+            || free_supply_halves < price.supply_halves
+        {
+            continue;
+        }
+        let Some(ability) = symbols::unit(line.kind()).and_then(symbols::warp_in_command) else {
+            continue;
+        };
+        eligible.push((line, ability));
+    }
+    if eligible.is_empty() {
+        return Ok(());
+    }
+
     let mut gates: Vec<_> = world
         .allies
         .values()
@@ -208,14 +271,11 @@ pub fn prepare_with_focus<'a>(
     gates.sort_unstable();
     // Ignoring resources also ignores charges on reloading Warp Gates.
     let ready = game.available_abilities(&gates, false)?;
+    let mut any_gate_ready = false;
     let mut points = None;
-    for line in lines {
-        if !line.prerequisites_ready() || line.open_slots().next().is_some() {
-            continue;
-        }
-        let Some(ability) = symbols::unit(line.kind()).and_then(symbols::warp_in_command) else {
-            continue;
-        };
+    // Share ONE verified warp point across identical-footprint ground warp lines this tick!
+    let mut shared_valid_point: Option<(f32, f32)> = None;
+    for (line, ability) in eligible {
         let slots: Vec<_> = gates
             .iter()
             .copied()
@@ -226,14 +286,30 @@ pub fn prepare_with_focus<'a>(
             })
             .collect();
         let Some(first) = slots.first() else { continue };
-        let mut points = points
+        any_gate_ready = true;
+        if let Some(pt) = shared_valid_point {
+            let mut probe = vec![pt];
+            world.placement_failures.exclude(ability, &mut probe);
+            if !probe.is_empty() {
+                line.use_warp_gates(ability, pt, slots);
+                continue;
+            }
+        }
+        let mut pts = points
             .get_or_insert_with(|| sites(world, data, history, focus))
             .clone();
-        world.placement_failures.exclude(ability, &mut points);
-        let valid = game.placements(ability, first.producer.0, &points)?;
-        if let Some(i) = valid.iter().position(|v| *v) {
-            line.use_warp_gates(ability, points[i], slots);
+        world.placement_failures.exclude(ability, &mut pts);
+        if pts.is_empty() {
+            continue;
         }
+        let valid = game.placements(ability, first.producer.0, &pts)?;
+        if let Some(i) = valid.iter().position(|v| *v) {
+            shared_valid_point = Some(pts[i]);
+            line.use_warp_gates(ability, pts[i], slots);
+        }
+    }
+    if !any_gate_ready {
+        *cooldown_until = world.tick.saturating_add(16);
     }
     Ok(())
 }
@@ -367,5 +443,25 @@ mod tests {
                 queue: false
             }
         );
+    }
+
+    #[test]
+    fn w10_warp_sites_capped_at_24_even_with_many_pylons() {
+        let mut w = World::default();
+        let data = UnitData::default();
+        let history = EnemyStructureHistory::default();
+        for i in 1..=20 {
+            let mut p = unit(i, 60);
+            p.x = (i as f32) * 8.0;
+            p.y = 10.0;
+            w.allies.insert(i, p);
+        }
+        let pts = sites(&w, &data, &history, Some((40.0, 10.0)));
+        assert!(
+            pts.len() <= 24,
+            "warp candidate points must be capped <= 24 to prevent SC2 query storms, got {}",
+            pts.len()
+        );
+        assert!(!pts.is_empty());
     }
 }

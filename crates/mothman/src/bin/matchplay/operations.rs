@@ -705,7 +705,7 @@ impl Operations {
                     })
                     .map(|u| xy(u))
             })
-            .or_else(|| self.scout_target(world, map, &force, origin, ground_force));
+            .or_else(|| self.scout_target(world, data, map, &force, origin, ground_force));
         // Max-out drills still launch real waves so rush goals release normally.
         // Stage them on our side instead of killing the passive opponent.
         let target = if self.stage_only {
@@ -899,6 +899,7 @@ impl Operations {
     fn scout_target(
         &mut self,
         world: &World,
+        data: &UnitData,
         map: &MapInfo,
         force: &[&Unit],
         home: Point,
@@ -928,11 +929,15 @@ impl Operations {
         // Check plausible expansions before sweeping empty terrain. A line
         // is only a destination for scouting, never evidence of occupation.
         let origin = self.objective.unwrap_or(home);
-        let choose = |points: &mut dyn Iterator<Item = Point>| {
+        // A scout can see a site before reaching its center. Keep it
+        // cleared when it returns to fog during this sweep.
+        self.resource_lines
+            .retain(|&(x, y)| world.visibility(x, y) != Some(2));
+        let pick_from = |visited: &[Point], points: &mut dyn Iterator<Item = Point>| {
             points
                 .filter(|&point| {
                     distance(home, point) > ARRIVAL_RADIUS * 2.0
-                        && !self.visited.contains(&point)
+                        && !visited.contains(&point)
                         && approach(map, point, ground).is_some()
                 })
                 .min_by(|&a, &b| {
@@ -943,14 +948,22 @@ impl Operations {
                         .then_with(|| a.1.total_cmp(&b.1))
                 })
         };
-        // A scout can see a site before reaching its center. Keep it
-        // cleared when it returns to fog during this sweep.
+        let mut lines = self.resource_lines.iter().copied();
+        if let Some(pt) = pick_from(&self.visited, &mut starts)
+            .or_else(|| pick_from(&self.visited, &mut lines))
+            .or_else(|| pick_from(&self.visited, &mut sweep))
+        {
+            return Some(pt);
+        }
+        // All expansion & sweep sites were cleared in an earlier pass: refresh resource
+        // lines and reset visited so late-game hidden enemy expansions are re-swept (#445).
+        self.visited.clear();
+        self.resource_lines = mothman::local::building::starting_resource_lines(world, data);
         self.resource_lines
             .retain(|&(x, y)| world.visibility(x, y) != Some(2));
-        let mut lines = self.resource_lines.iter().copied();
-        choose(&mut starts)
-            .or_else(|| choose(&mut lines))
-            .or_else(|| choose(&mut sweep))
+        let mut starts2 = map.start_locations.iter().copied();
+        let mut lines2 = self.resource_lines.iter().copied();
+        pick_from(&self.visited, &mut starts2).or_else(|| pick_from(&self.visited, &mut lines2))
     }
 }
 
@@ -3443,14 +3456,14 @@ mod tests {
 
     #[test]
     fn clear_the_start_then_search_nearby_resource_lines_before_empty_terrain() {
-        let (mut world, _, map) = fixture();
+        let (mut world, data, map) = fixture();
         let mut ops = Operations {
             resource_lines: vec![(2., 11.), (14., 9.)],
             ..Default::default()
         };
         let home = (1., 1.);
         let next = |ops: &mut Operations, w: &World| {
-            ops.scout_target(w, &map, &[&w.allies[&2]], home, true)
+            ops.scout_target(w, &data, &map, &[&w.allies[&2]], home, true)
         };
         let start = next(&mut ops, &world);
         assert_eq!(start, Some((14., 14.)));

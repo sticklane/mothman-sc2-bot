@@ -37,15 +37,8 @@ pub(super) fn propose_with_cloak(
         return;
     };
     let (ability, target, value) =
-        if !recent_scan && let Some(enemy) = cloak_scan_target(world, data) {
-            (
-                SCAN,
-                Target::Point {
-                    x: enemy.x,
-                    y: enemy.y,
-                },
-                3,
-            )
+        if !recent_scan && let Some((x, y)) = cloak_scan_point(world, data) {
+            (SCAN, Target::Point { x, y }, 3)
         } else if let Some(enemy) = scan_target(world, previous, data) {
             (
                 SCAN,
@@ -85,7 +78,7 @@ pub(super) fn propose_cloak_scan_only(
     let Some(orbital) = ready_orbital(world, external) else {
         return;
     };
-    let Some(enemy) = cloak_scan_target(world, data) else {
+    let Some((x, y)) = cloak_scan_point(world, data) else {
         return;
     };
     external.push(Candidate {
@@ -93,10 +86,7 @@ pub(super) fn propose_cloak_scan_only(
         intent: Intent::Routine,
         ability: SCAN,
         tags: vec![orbital.tag],
-        target: Target::Point {
-            x: enemy.x,
-            y: enemy.y,
-        },
+        target: Target::Point { x, y },
         value: 3,
         events: NonZeroU32::MIN,
     });
@@ -118,6 +108,60 @@ fn ready_orbital<'a>(world: &'a World, external: &[Candidate]) -> Option<&'a Uni
                 && !external.iter().any(|c| c.tags.contains(&u.tag))
         })
         .max_by(|a, b| a.energy.total_cmp(&b.energy).then(b.tag.cmp(&a.tag)))
+}
+
+fn cloak_scan_point(world: &World, data: &UnitData) -> Option<(f32, f32)> {
+    if let Some(enemy) = cloak_scan_target(world, data) {
+        return Some((enemy.x, enemy.y));
+    }
+    // SC2 omits undetected LurkerMPBurrowed (503) completely from raw_data.units and only
+    // emits EffectId == 12 (LurkerSpines) where positions[0] is the burrowed Lurker origin (#445).
+    for eff in &world.effects {
+        if eff.id != 12 || eff.alliance == 1 {
+            continue;
+        }
+        let Some(&(lx, ly)) = eff.positions.first() else {
+            continue;
+        };
+        let covered_by_scan = world.effects.iter().any(|s| {
+            s.id == 6
+                && s.positions
+                    .iter()
+                    .any(|&(sx, sy)| (sx - lx).hypot(sy - ly) <= 10.0)
+        });
+        if covered_by_scan {
+            continue;
+        }
+        let covered_by_detector = world.allies.values().any(|a| {
+            matches!(a.kind, 23 | 56 | 66 | 82 | 99 | 129 | 1911 | 1912)
+                && a.health > 0.0
+                && a.progress >= 1.0
+                && !a.hallucination
+                && !world.dead_units.contains(&a.tag)
+                && (a.x - lx).hypot(a.y - ly) <= 10.5
+        });
+        if covered_by_detector {
+            continue;
+        }
+        let threatens_ally = world.allies.values().any(|a| {
+            a.health > 0.0
+                && !a.hallucination
+                && !world.dead_units.contains(&a.tag)
+                && (eff
+                    .positions
+                    .iter()
+                    .any(|&(px, py)| (a.x - px).hypot(a.y - py) <= 14.0)
+                    || ((a.x - lx).hypot(a.y - ly) <= 24.0
+                        && (mothman::perception::town_hall(a, world)
+                            || data.units.get(&a.kind).is_some_and(|k| {
+                                !k.structure && (k.ground_range > 0.0 || k.air_range > 0.0)
+                            }))))
+        });
+        if threatens_ally {
+            return Some((lx, ly));
+        }
+    }
+    None
 }
 
 fn cloak_scan_target<'a>(world: &'a World, data: &UnitData) -> Option<&'a Unit> {
@@ -548,5 +592,33 @@ mod tests {
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].ability, SCAN);
         assert_eq!(orders[0].target, Target::Point { x: 20.0, y: 11.0 });
+
+        // 3. Undetected Burrowed Lurker (503) omitted from both enemies and hidden_enemies:
+        //    Orbital Command (100 energy) MUST scan EffectId == 12 (LurkerSpines) positions[0] (#445)!
+        let mut w_lurk = World::default();
+        let mut oc = unit(1, ORBITAL, 10.0);
+        oc.y = 10.0;
+        oc.energy = 100.0;
+        w_lurk.allies.insert(1, oc);
+        w_lurk.effects.push(mothman::world::Effect {
+            id: 12,
+            positions: vec![(16.5, 12.0), (14.5, 11.2), (12.0, 10.5)],
+            owner: 2,
+            alliance: 4,
+            radius: 0.5,
+        });
+        assert!(w_lurk.enemies.is_empty());
+        assert!(w_lurk.hidden_enemies.is_empty());
+        orders.clear();
+        propose_with_cloak(&w_lurk, None, &data, false, false, &mut orders);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].ability, SCAN);
+        assert_eq!(orders[0].target, Target::Point { x: 16.5, y: 12.0 });
+
+        // Friendly Lurker spines (alliance == 1) must NEVER trigger a scan.
+        w_lurk.effects[0].alliance = 1;
+        orders.clear();
+        propose_with_cloak(&w_lurk, None, &data, false, false, &mut orders);
+        assert!(orders.is_empty());
     }
 }

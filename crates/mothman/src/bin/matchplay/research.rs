@@ -32,6 +32,7 @@ pub const PSI_STORM: u32 = 52;
 pub const CHARGE: u32 = 86;
 pub const BLINK: u32 = 87;
 pub const ADRENAL_GLANDS: u32 = 65;
+pub const BURROW: u32 = 64;
 pub const METABOLIC_BOOST: u32 = 66;
 pub const CENTRIFUGAL_HOOKS: u32 = 75;
 pub const GLIAL: u32 = 2;
@@ -53,6 +54,7 @@ pub enum Site {
     Structure(OpeningBuilding),
     BarracksLab,
     FactoryLab,
+    ZergHall,
 }
 
 impl Site {
@@ -61,6 +63,14 @@ impl Site {
             Self::Structure(building) => building.kind(),
             Self::BarracksLab => BARRACKS_TECH_LAB,
             Self::FactoryLab => 39,
+            Self::ZergHall => OpeningBuilding::Hatchery.kind(),
+        }
+    }
+
+    fn matches_unit(self, kind: u32) -> bool {
+        match self {
+            Self::ZergHall => matches!(kind, 86 | 100 | 101),
+            _ => kind == self.kind(),
         }
     }
 }
@@ -89,7 +99,7 @@ impl Goal {
             .allies
             .values()
             .filter(|u| {
-                u.kind == self.facility.kind()
+                self.facility.matches_unit(u.kind)
                     && u.health > 0.
                     && u.progress >= 1.
                     && u.orders.is_empty()
@@ -103,7 +113,8 @@ impl Goal {
                             | OpeningBuilding::CyberneticsCore
                             | OpeningBuilding::Forge
                             | OpeningBuilding::RoboticsBay
-                            | OpeningBuilding::TemplarArchive,
+                            | OpeningBuilding::TemplarArchive
+                            | OpeningBuilding::DarkShrine,
                         ) => u.powered,
                         Site::BarracksLab => attached_to_barracks(world, u.tag),
                         Site::FactoryLab => attached_to_factory(world, u.tag),
@@ -228,7 +239,7 @@ impl Step {
             return Some(Self::Study(goal, slot));
         }
         let Site::Structure(building) = goal.facility else {
-            if goal.facility == Site::FactoryLab {
+            if matches!(goal.facility, Site::FactoryLab | Site::ZergHall) {
                 return None;
             }
             let lab = CombatProduction::observe_barracks_lab(world, data)?;
@@ -337,7 +348,7 @@ impl Project {
             return Status::Complete;
         }
         let researching = w.allies.values().any(|u| {
-            u.kind == self.goal.facility.kind()
+            self.goal.facility.matches_unit(u.kind)
                 && u.orders
                     .iter()
                     .any(|o| o.ability == self.goal.upgrade.ability)

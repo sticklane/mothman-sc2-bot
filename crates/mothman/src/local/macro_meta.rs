@@ -569,6 +569,7 @@ pub struct MacroMetaAdvice {
     pub prefer_army: bool,
     pub tech_priority: bool,
     pub allow_rush_transition: bool,
+    pub intent_probs: [f32; NUM_INTENTS],
     pub research_probs: [f32; NUM_RESEARCH],
     pub comp_probs: [f32; NUM_COMP],
     pub endgame_probs: [f32; NUM_ENDGAME],
@@ -577,6 +578,45 @@ pub struct MacroMetaAdvice {
     pub want_static_anchor: bool,
     pub want_tech_switch: bool,
     pub want_starve_map_split: bool,
+}
+
+/// General economic-physics soft-utility scorer for post-5:00 macro/tech/unit allocation (#424).
+/// Maps a calibrated learned probability `model_prob` into a comparable spend utility using ONLY
+/// universal economic physics (zero hardcoded priority ladders or magic supply cutoffs):
+/// - diminishing marginal returns: `1 / (1 + existing_count / count_scale)`
+/// - smooth affordability: `0.25 + 0.75 * min(bank_m/cost_m, bank_g/cost_g)`
+/// - gas/mineral bank balance alignment: `[0.75, 1.20]`
+pub fn soft_spend_utility(
+    model_prob: f32,
+    existing_count: f32,
+    count_scale: f32,
+    bank_minerals: u32,
+    bank_gas: u32,
+    cost_minerals: u32,
+    cost_gas: u32,
+) -> f32 {
+    let base = model_prob.clamp(0.0, 1.0);
+    if !base.is_finite() || base <= 0.0 {
+        return 0.0;
+    }
+    let dim = 1.0 / (1.0 + existing_count.max(0.0) / count_scale.max(0.5));
+    let m_ratio = if cost_minerals == 0 {
+        1.0
+    } else {
+        (bank_minerals as f32 / cost_minerals as f32).clamp(0.0, 1.0)
+    };
+    let g_ratio = if cost_gas == 0 {
+        1.0
+    } else {
+        (bank_gas as f32 / cost_gas as f32).clamp(0.0, 1.0)
+    };
+    let afford = 0.25 + 0.75 * m_ratio.min(g_ratio);
+    let bank_tot = (bank_minerals.saturating_add(bank_gas)).max(1) as f32;
+    let bank_gas_share = bank_gas as f32 / bank_tot;
+    let cost_tot = (cost_minerals.saturating_add(cost_gas)).max(1) as f32;
+    let cost_gas_share = cost_gas as f32 / cost_tot;
+    let balance = (1.15 - 0.55 * (bank_gas_share - cost_gas_share).abs()).clamp(0.75, 1.20);
+    base * dim * afford * balance
 }
 
 #[derive(Default)]
@@ -721,6 +761,7 @@ impl MacroMetaController {
                 || research_probs[RES_ATK_ARM_1] >= 0.55
                 || research_probs[RES_ATK_ARM_2_3] >= 0.55,
             allow_rush_transition: next_intent == INTENT_RUSH_TRANSITION,
+            intent_probs: out.reranked_intent_probs,
             research_probs,
             comp_probs,
             endgame_probs,
@@ -2034,5 +2075,22 @@ mod tests {
             golden.cases.len(),
             max_diff
         );
+    }
+
+    #[test]
+    fn w10_soft_spend_utility_physics_diminishing_and_balance() {
+        assert_eq!(soft_spend_utility(0.0, 0.0, 2.0, 500, 500, 100, 100), 0.0);
+        // Higher learned probability beats lower learned probability at identical count & cost.
+        let u_high = soft_spend_utility(0.75, 0.0, 3.0, 400, 200, 100, 50);
+        let u_low = soft_spend_utility(0.20, 0.0, 3.0, 400, 200, 100, 50);
+        assert!(u_high > u_low * 3.0);
+        // Diminishing marginal returns reduce utility cleanly as existing count grows.
+        let u_first = soft_spend_utility(0.60, 0.0, 2.0, 400, 200, 100, 100);
+        let u_fourth = soft_spend_utility(0.60, 4.0, 2.0, 400, 200, 100, 100);
+        assert!(u_first > u_fourth * 2.5);
+        // Gas-heavy bank boosts gas-heavy tech relative to mineral-only spend.
+        let u_gas_tech = soft_spend_utility(0.50, 0.0, 2.0, 200, 600, 50, 150);
+        let u_min_only = soft_spend_utility(0.50, 0.0, 2.0, 200, 600, 150, 0);
+        assert!(u_gas_tech > u_min_only);
     }
 }
