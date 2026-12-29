@@ -34,12 +34,25 @@ class AccessTests(unittest.TestCase):
             "email": "a@example.com",
             "nonce": "test",
         }
+        self.elo = {
+            "at": "2026-12-29T03:23:44Z",
+            "target": 1700,
+            "bots": [{"name": "Mothman-P", "elo": 1620, "updated": "2026-12-28T00:00:00Z", "engine": "rust"}],
+            "rolling": {"Mothman-P": {"count": 25, "scores": {"25": 1610}}},
+            "rolling_matchups": {
+                "windows": [15, 25, 50],
+                "bot_windows": [15, 25],
+                "cohorts": {"rust": {"PvZ": {"count": 25, "scores": {"15": 1627, "25": 1631, "all": 1525}}}},
+                "by_bot": {"Mothman-P": {"Z": {"count": 15, "scores": {"15": 1620}}}},
+            },
+        }
         for target, kw in [
             (
                 app,
                 {
                     "api": lambda: None,
                     "library": lambda: self.library,
+                    "elo_snapshot": lambda: copy.deepcopy(self.elo),
                     "policy": lambda: ("web-id", {"a@example.com"}),
                     "read": lambda *_: (copy.deepcopy(self.data), "2"),
                     "put": self.save,
@@ -75,11 +88,13 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.client.get("/health").data, b"ok")
         landing = self.client.get("/")
         self.assertIn(b"accounts.google.com/gsi/client", landing.data)
-        self.assertNotIn(b"Queue feedback", landing.data)
+        self.assertNotIn(b"Save for review", landing.data)
         for path in [
             "/index",
             "/state",
             "/comments.json",
+            "/atlas",
+            "/elo.json",
             "/media/demo.jpg",
             "/media/demo.mp4",
             "/media/demo.SC2Replay",
@@ -87,11 +102,50 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(self.client.get(path).status_code, 401)
         self.sign()
         self.assertEqual(self.client.get("/media/other.mp4").status_code, 404)
-        self.assertIn(b"Queue feedback", self.client.get("/").data)
+        home = self.client.get("/")
+        self.assertIn(b"Save for review", home.data)
+        self.assertIn(b'href="/atlas"', home.data)
         self.claims["email"] = "outsider@example.com"
         self.assertEqual(self.client.get("/index").status_code, 401)
+        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        self.assertEqual(self.client.get("/elo.json").status_code, 401)
         self.claims.update(email="a@example.com", email_verified=False)
         self.assertEqual(self.client.get("/state").status_code, 401)
+        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        self.assertEqual(self.client.get("/elo.json").status_code, 401)
+
+    def test_atlas_and_elo_auth_strict_csp_and_zero_external_cdns(self):
+        import re
+
+        self.assertEqual(self.client.get("/atlas").status_code, 401)
+        self.assertEqual(self.client.get("/elo.json").status_code, 401)
+        self.sign()
+        res = self.client.get("/atlas")
+        self.assertEqual(res.status_code, 200)
+        csp = res.headers["Content-Security-Policy"]
+        self.assertIn("default-src 'self'", csp)
+        m = re.search(r"script-src 'nonce-([^']+)'", csp)
+        self.assertIsNotNone(m)
+        nonce = m.group(1)
+        body = res.data.decode("utf-8")
+        self.assertIn(f'<script nonce="{nonce}">', body)
+        self.assertNotIn("@NONCE@", body)
+        self.assertNotIn("https://", body)
+        self.assertNotIn("http://", body)
+        self.assertIn('href="/"', body)
+
+        elo_res = self.client.get("/elo.json")
+        self.assertEqual(elo_res.status_code, 200)
+        self.assertEqual(elo_res.json["rolling_matchups"]["cohorts"]["rust"]["PvZ"]["scores"]["25"], 1631)
+
+        with patch.object(app, "elo_snapshot", return_value={}):
+            empty_res = self.client.get("/elo.json")
+            self.assertEqual(empty_res.status_code, 200)
+            self.assertEqual(empty_res.json, {})
+
+        with patch.object(app, "policy", return_value=("web-id", {"other@example.com"})):
+            self.assertEqual(self.client.get("/atlas").status_code, 401)
+            self.assertEqual(self.client.get("/elo.json").status_code, 401)
 
     def test_revocation_and_expiration_apply_to_every_request(self):
         self.sign()

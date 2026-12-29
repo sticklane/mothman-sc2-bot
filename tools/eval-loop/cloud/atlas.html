@@ -1,0 +1,1393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Mothman SC2 Bot - System Design, Tactics &amp; Strategy Atlas</title>
+  <style>
+    :root {
+      --bg: #f6f7f5;
+      --card: #ffffff;
+      --fg: #1b2226;
+      --muted: #58636a;
+      --border: #dcdfe2;
+      --primary: #244e79;
+      --primary-fg: #ffffff;
+      --code-bg: #eef2f6;
+      --code-fg: #1b3d5f;
+      --success: #1f6f4a;
+      --warning: #9a5d14;
+      --error: #a13426;
+      --chart-1: #2b6cb0;
+      --chart-2: #0f766e;
+      --chart-3: #6b46c1;
+      --chart-4: #b7791f;
+      --chart-5: #b83280;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f151b;
+        --card: #162029;
+        --fg: #e7eef2;
+        --muted: #9eb0bc;
+        --border: #2a3946;
+        --primary: #58a6ff;
+        --primary-fg: #0b141c;
+        --code-bg: #1d2b37;
+        --code-fg: #9bd0ff;
+        --success: #46c98b;
+        --warning: #eab308;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #2dd4bf;
+        --chart-3: #a78bfa;
+        --chart-4: #fbbf24;
+        --chart-5: #f472b6;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--primary); text-underline-offset: 3px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 18px 16px 32px; }
+    .stack > * + * { margin-top: 16px; }
+    .stack-sm > * + * { margin-top: 10px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand svg { width: 26px; height: 22px; flex-shrink: 0; color: var(--primary); }
+    .eyebrow {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.07em; color: var(--primary);
+    }
+    h1 { margin: 2px 0 4px; font-size: clamp(20px, 2.3vw, 26px); line-height: 1.2; }
+    h2 { margin: 0 0 3px; font-size: 15px; line-height: 1.3; }
+    h3 { margin: 0; font-size: 15px; line-height: 1.3; }
+    p { margin: 0; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .nav-link {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--card); color: var(--fg); text-decoration: none;
+      font-size: 12px; font-weight: 600;
+    }
+    .nav-link:hover { border-color: var(--primary); color: var(--primary); }
+    .pill {
+      display: inline-flex; align-items: center; padding: 4px 10px;
+      border-radius: 999px; border: 1px solid var(--border); background: var(--card);
+      font-size: 12px; font-weight: 600;
+    }
+    .pill.ok { color: var(--success); }
+    .pill.warn { color: var(--warning); }
+    .tabs {
+      display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 4px;
+    }
+    .btn {
+      font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+      padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--fg); white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--primary); }
+    .btn.active, .tab-btn[aria-selected="true"] {
+      background: var(--primary); color: var(--primary-fg); border-color: var(--primary);
+    }
+    .tab-btn { padding: 8px 14px; font-size: 13px; background: var(--card); }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px; min-width: 0;
+    }
+    .subcard {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 11px 12px; min-width: 0;
+    }
+    .grid-arch { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .grid-5 { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+    .grid-6 { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    .hidden { display: none !important; }
+    .svg-wrap { width: 100%; overflow-x: auto; }
+    .svg-wrap svg { display: block; width: 100%; height: auto; }
+    .svg-wide { min-width: 600px; }
+    .svg-med { min-width: 440px; }
+    .node-box { cursor: pointer; transition: opacity 0.15s ease; }
+    .node-box:hover { opacity: 0.88; }
+    .node-selected rect { stroke-width: 3 !important; }
+    .divider { border-top: 1px solid var(--border); padding-top: 10px; }
+    .file-list { margin: 4px 0 0; padding-left: 16px; font-size: 12px; word-break: break-all; }
+    .file-list li { margin: 2px 0; color: var(--code-fg); }
+    .metric-val { font-size: 17px; font-weight: 700; margin: 3px 0 2px; }
+    .ok-txt { color: var(--success); }
+    .warn-txt { color: var(--warning); }
+    .err-txt { color: var(--error); }
+    .sim-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; font-size: 12px; }
+    .sim-label { display: flex; flex-direction: column; gap: 4px; }
+    .sim-label input[type="range"] { width: 100%; accent-color: var(--primary); cursor: pointer; }
+    .check-row { display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: 12px; }
+    .check-row input { accent-color: var(--primary); cursor: pointer; }
+    .bar-track { height: 8px; border-radius: 4px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill-26 { height: 100%; background: var(--warning); }
+    .bar-fill-27 { height: 100%; background: var(--primary); }
+    .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+    .swatch.v26 { background: var(--warning); }
+    .swatch.v27 { background: var(--primary); }
+    select {
+      font: inherit; font-size: 12px; padding: 5px 8px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--fg); cursor: pointer;
+    }
+    .matrix {
+      display: grid; grid-template-columns: 32px repeat(3, minmax(0, 1fr));
+      gap: 7px; text-align: center; font-size: 12px;
+    }
+    .matrix-hdr { font-weight: 700; color: var(--muted); display: flex; align-items: center; justify-content: center; }
+    .mu-cell {
+      font: inherit; cursor: pointer; padding: 9px 6px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--fg);
+    }
+    .mu-cell.hi { border-color: var(--success); color: var(--success); }
+    .mu-cell.mid { border-color: var(--primary); }
+    .mu-cell.lo { border-color: var(--warning); color: var(--warning); }
+    .mu-cell.bad { border-color: var(--error); color: var(--error); }
+    .mu-cell.active { box-shadow: 0 0 0 2px var(--primary); }
+    .mu-elo { font-size: 15px; font-weight: 700; }
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; }
+    thead th { color: var(--muted); font-weight: 700; }
+    details summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--primary); }
+    @media (max-width: 960px) {
+      .grid-arch, .grid-2, .grid-5 { grid-template-columns: 1fr; }
+      .grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .grid-3, .grid-4, .grid-6, .sim-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap stack">
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 40 32" aria-hidden="true">
+          <path fill="currentColor" d="M1 1l16 7 3 9 3-9 16-7-4 16-8 2 6 4-7 8-6-11-6 11-7-8 6-4-8-2z"/>
+        </svg>
+        <div>
+          <div class="eyebrow">Mothman SC2 Bot &bull; System &amp; Tactics Atlas</div>
+          <h1>System Design, Micro Policy &amp; Race Playbook</h1>
+          <p class="small muted">
+            Interactive map of the Rust <code>matchplay</code> loop, ProHybrid neural combat policy, live per-matchup synthetic Elo, and Cloud Run film review architecture.
+          </p>
+        </div>
+      </div>
+      <div class="row">
+        <a class="nav-link" href="/">&larr; Film Room</a>
+        <span class="pill" id="badge-release">Live: ProHybrid v2.6b</span>
+        <span class="pill ok" id="badge-elo">Rust: 1507 Ladder / 1543 Syn25</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Atlas sections">
+      <button class="btn tab-btn" role="tab" aria-selected="true" data-tab="arch">1. System Architecture</button>
+      <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="tactics">2. Micro Policy &amp; Tactics Lab</button>
+      <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="strategy">3. Race Strategies &amp; Matchup Elo</button>
+      <button class="btn tab-btn" role="tab" aria-selected="false" data-tab="gcp">4. Hosted Film Room &amp; Feedback</button>
+    </nav>
+
+    <!-- TAB 1: SYSTEM ARCHITECTURE -->
+    <section id="panel-arch" class="stack">
+      <div class="grid-arch">
+        <div class="card stack-sm">
+          <div class="between">
+            <div>
+              <h2>Single-Tick Execution &amp; Ownership Pipeline</h2>
+              <p class="small muted">Click any module to inspect exact source files, invariants, and verified signals.</p>
+            </div>
+            <div class="row">
+              <button id="arch-view-tick" class="btn active">Live Bot Loop</button>
+              <button id="arch-view-flywheel" class="btn">Training Flywheel</button>
+            </div>
+          </div>
+
+          <div id="svg-tick-wrap" class="svg-wrap">
+            <svg viewBox="0 0 760 360" class="svg-wide" role="img" aria-label="Mothman single tick execution architecture">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+                </marker>
+              </defs>
+              <line x1="150" y1="68" x2="188" y2="68" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <line x1="350" y1="68" x2="388" y2="68" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <line x1="560" y1="68" x2="598" y2="68" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 474 102 L 474 134 L 122 134 L 122 158" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 474 102 L 474 158" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 474 102 L 474 134 L 635 134 L 635 158" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 122 246 L 122 272 L 380 272 L 380 292" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 380 246 L 380 292" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+              <path d="M 635 246 L 635 272 L 380 272 L 380 292" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow)" />
+
+              <g class="node-box" data-node="obs">
+                <rect x="16" y="34" width="134" height="68" rx="10" fill="var(--bg)" stroke="var(--chart-1)" stroke-width="2" />
+                <text x="83" y="61" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">SC2 Observation</text>
+                <text x="83" y="81" text-anchor="middle" font-size="12" fill="var(--muted)">Step 4 loops (0.18s)</text>
+              </g>
+              <g class="node-box" data-node="perception">
+                <rect x="190" y="34" width="160" height="68" rx="10" fill="var(--bg)" stroke="var(--chart-2)" stroke-width="2" />
+                <text x="270" y="61" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">World &amp; OWM</text>
+                <text x="270" y="81" text-anchor="middle" font-size="12" fill="var(--muted)">7-dim perception</text>
+              </g>
+              <g class="node-box node-selected" data-node="owner">
+                <rect x="390" y="34" width="170" height="68" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
+                <text x="475" y="61" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Single-Owner Gate</text>
+                <text x="475" y="81" text-anchor="middle" font-size="12" fill="var(--muted)">Invariant I1 (1 tag)</text>
+              </g>
+              <g class="node-box" data-node="fronts">
+                <rect x="600" y="34" width="144" height="68" rx="10" fill="var(--bg)" stroke="var(--chart-5)" stroke-width="2" />
+                <text x="672" y="61" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Front Clustering</text>
+                <text x="672" y="81" text-anchor="middle" font-size="12" fill="var(--muted)">16t combat + static</text>
+              </g>
+              <g class="node-box" data-node="macro">
+                <rect x="16" y="160" width="212" height="86" rx="10" fill="var(--bg)" stroke="var(--chart-3)" stroke-width="2" />
+                <text x="122" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Macro &amp; Ledger</text>
+                <text x="122" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">Workers, tech, supply</text>
+                <text x="122" y="226" text-anchor="middle" font-size="12" fill="var(--muted)">v2.7: Bio/Hydra/Bile</text>
+              </g>
+              <g class="node-box" data-node="ops">
+                <rect x="262" y="160" width="236" height="86" rx="10" fill="var(--bg)" stroke="var(--chart-4)" stroke-width="2" />
+                <text x="380" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Operations &amp; Regroup</text>
+                <text x="380" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">Wave muster &amp; rally</text>
+                <text x="380" y="226" text-anchor="middle" font-size="12" fill="var(--muted)">v2.7: sees active fronts</text>
+              </g>
+              <g class="node-box" data-node="prohybrid">
+                <rect x="526" y="160" width="218" height="86" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
+                <text x="635" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">ProHybrid Combat</text>
+                <text x="635" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">Neural + Geometry</text>
+                <text x="635" y="226" text-anchor="middle" font-size="12" fill="var(--muted)">Worker v2 + 31 spells</text>
+              </g>
+              <g class="node-box" data-node="validator">
+                <rect x="210" y="294" width="340" height="54" rx="10" fill="var(--bg)" stroke="var(--success)" stroke-width="2" />
+                <text x="380" y="317" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Throttle, Batch &amp; Reject Guards</text>
+                <text x="380" y="336" text-anchor="middle" font-size="12" fill="var(--muted)">B1 exact spells &bull; B5 ReadyShot &bull; 0 rejects</text>
+              </g>
+            </svg>
+          </div>
+
+          <div id="svg-flywheel-wrap" class="svg-wrap hidden">
+            <svg viewBox="0 0 760 360" class="svg-wide" role="img" aria-label="Offline to live learning and verification flywheel">
+              <defs>
+                <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+                </marker>
+              </defs>
+              <line x1="176" y1="74" x2="210" y2="74" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <line x1="366" y1="74" x2="400" y2="74" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <line x1="556" y1="74" x2="590" y2="74" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <path d="M 668 112 L 668 156" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <line x1="590" y1="194" x2="556" y2="194" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <line x1="400" y1="194" x2="366" y2="194" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <line x1="210" y1="194" x2="176" y2="194" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <path d="M 96 232 L 96 286 L 230 286" fill="none" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow2)" />
+              <path d="M 530 286 L 690 286 L 690 330 L 40 330 L 40 74 L 18 74" fill="none" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow2)" />
+
+              <g class="node-box" data-node="proreplays">
+                <rect x="20" y="38" width="156" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-1)" stroke-width="2" />
+                <text x="98" y="66" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Pro Replays</text>
+                <text x="98" y="86" text-anchor="middle" font-size="12" fill="var(--muted)">Strict train/val/test</text>
+              </g>
+              <g class="node-box" data-node="drills">
+                <rect x="212" y="38" width="154" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-2)" stroke-width="2" />
+                <text x="289" y="66" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Drill Mining</text>
+                <text x="289" y="86" text-anchor="middle" font-size="12" fill="var(--muted)">D1/D2 clean + lint</text>
+              </g>
+              <g class="node-box" data-node="stage1">
+                <rect x="402" y="38" width="154" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-3)" stroke-width="2" />
+                <text x="479" y="66" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Stage-1 BC</text>
+                <text x="479" y="86" text-anchor="middle" font-size="12" fill="var(--muted)">87 specs, 31 spells</text>
+              </g>
+              <g class="node-box" data-node="stage2">
+                <rect x="592" y="38" width="152" height="72" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
+                <text x="668" y="66" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Stage-2 AWR</text>
+                <text x="668" y="86" text-anchor="middle" font-size="12" fill="var(--muted)">662k live rollouts</text>
+              </g>
+              <g class="node-box" data-node="parity">
+                <rect x="592" y="158" width="152" height="72" rx="10" fill="var(--bg)" stroke="var(--success)" stroke-width="2" />
+                <text x="668" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Parity &amp; Build</text>
+                <text x="668" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">&lt;1e-4 Py==Rust</text>
+              </g>
+              <g class="node-box" data-node="arena">
+                <rect x="402" y="158" width="154" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-4)" stroke-width="2" />
+                <text x="479" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Tactics Arena</text>
+                <text x="479" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">dev27 + fortified</text>
+              </g>
+              <g class="node-box" data-node="filmroom">
+                <rect x="212" y="158" width="154" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-5)" stroke-width="2" />
+                <text x="289" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Film Room</text>
+                <text x="289" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">Visual clip audit</text>
+              </g>
+              <g class="node-box" data-node="ladder">
+                <rect x="20" y="158" width="156" height="72" rx="10" fill="var(--bg)" stroke="var(--warning)" stroke-width="2" />
+                <text x="98" y="186" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Ladder18 &amp; Open</text>
+                <text x="98" y="206" text-anchor="middle" font-size="12" fill="var(--muted)">24 pairs + 18 games</text>
+              </g>
+              <g class="node-box" data-node="aiarena">
+                <rect x="232" y="256" width="296" height="58" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
+                <text x="380" y="280" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">AI Arena Deploy (8 Rust Bots)</text>
+                <text x="380" y="299" text-anchor="middle" font-size="12" fill="var(--muted)">Replays &rarr; matchup Elo &rarr; next iter</text>
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <aside id="arch-inspector" class="card stack-sm">
+          <div class="eyebrow" id="insp-tag">Invariant I1</div>
+          <h3 id="insp-title">Single-Owner Gate</h3>
+          <p class="small muted" id="insp-desc"></p>
+          <div class="divider small">
+            <strong>Key Code &amp; Artifacts</strong>
+            <ul id="insp-files" class="file-list mono"></ul>
+          </div>
+          <div class="divider small">
+            <strong>Verified Signal / Recent Fix</strong>
+            <p id="insp-metric" style="margin-top:4px"></p>
+          </div>
+        </aside>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>Core Architectural Invariants (<code>ARCHITECTURE-INVARIANTS.md</code>)</h2>
+        <div class="grid-4 small">
+          <div class="subcard">
+            <strong style="color:var(--primary)">I1&ndash;I2 Execution Ownership</strong>
+            <p class="muted" style="margin-top:4px">One owner per unit per tick; unified <code>ProImitation == ProHybrid</code> combat core.</p>
+          </div>
+          <div class="subcard">
+            <strong style="color:var(--primary)">I3&ndash;I4 Decoupled Decoding</strong>
+            <p class="muted" style="margin-top:4px">Learned tactical intent separated from swappable geometric execution and spell thresholds.</p>
+          </div>
+          <div class="subcard">
+            <strong style="color:var(--primary)">I5&ndash;I6 Parity &amp; Alignment</strong>
+            <p class="muted" style="margin-top:4px">Python == Rust &lt;1e-4 golden vectors (3.82e-5 on v2.7c), B4 release embed guard, honest Stage-2 shaping.</p>
+          </div>
+          <div class="subcard">
+            <strong style="color:var(--primary)">I7&ndash;I11 Honest Evaluation</strong>
+            <p class="muted" style="margin-top:4px">D1/D2 clean drills, D3 per-context JSD, D5 symmetric verdicts, visual film sign-off, 9 sealed 2026 origins untouched.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MICRO POLICY & TACTICS LAB -->
+    <section id="panel-tactics" class="stack hidden">
+      <div class="grid-2">
+        <div class="card stack-sm">
+          <div>
+            <h2>ProHybrid Policy Simulator (v2.6 vs v2.7)</h2>
+            <p class="small muted">
+              Explore how local strength, HP, weapon cooldown, and fortified zones shift active-action probabilities (grounded in <code>validation_combat.npz</code> counterfactual probes).
+            </p>
+          </div>
+          <div class="sim-grid">
+            <label class="sim-label">
+              <span class="between"><span>Local Strength (<code>val_adv</code>)</span><strong id="sim-val-out" class="tabular">-0.55</strong></span>
+              <input id="sim-val" type="range" min="-0.80" max="0.60" step="0.05" value="-0.55">
+            </label>
+            <label class="sim-label">
+              <span class="between"><span>Unit HP / Shield %</span><strong id="sim-hp-out" class="tabular">95%</strong></span>
+              <input id="sim-hp" type="range" min="15" max="100" step="5" value="95">
+            </label>
+            <label class="sim-label">
+              <span class="between"><span>Weapon Cooldown (loops)</span><strong id="sim-cd-out" class="tabular">0 (Ready)</strong></span>
+              <input id="sim-cd" type="range" min="0" max="24" step="2" value="0">
+            </label>
+            <div class="stack-sm">
+              <label class="check-row"><input id="sim-fort" type="checkbox" checked><span>Facing Static Def / Siege Zone</span></label>
+              <label class="check-row"><input id="sim-reinf" type="checkbox" checked><span>Home Reinforcements (&gt;28t away)</span></label>
+            </div>
+          </div>
+
+          <div class="divider stack-sm">
+            <div class="between small">
+              <strong>Predicted Action Distribution</strong>
+              <span class="row muted">
+                <span><span class="swatch v26"></span>v2.6 Live</span>
+                <span><span class="swatch v27"></span>v2.7 Live</span>
+              </span>
+            </div>
+            <div id="sim-bars" class="stack-sm small"></div>
+            <div id="sim-callout" class="subcard small"></div>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="between">
+            <div>
+              <h2>Animated Tactical Playbook</h2>
+              <p class="small muted">Compare old failure modes vs new geometric execution step by step.</p>
+            </div>
+            <div class="row">
+              <button id="play-toggle" class="btn active">Pause</button>
+              <button id="play-reset" class="btn">Reset</button>
+            </div>
+          </div>
+          <div class="row" id="play-pills">
+            <button data-play="kite" class="btn play-pill active">Reload-Kite</button>
+            <button data-play="volley" class="btn play-pill">Focus Volleys</button>
+            <button data-play="blink" class="btn play-pill">Cover Blink</button>
+            <button data-play="regroup" class="btn play-pill">Anti-Trickle</button>
+          </div>
+          <div class="svg-wrap">
+            <svg id="tactics-svg" viewBox="0 0 540 280" class="svg-med" style="border:1px solid var(--border);border-radius:8px;background:var(--bg)" role="img" aria-label="Animated tactical micro diagram"></svg>
+          </div>
+          <div class="row small">
+            <span class="muted">Timeline</span>
+            <input id="play-scrub" type="range" min="0" max="100" value="0" style="flex:1;accent-color:var(--primary)">
+            <span id="play-phase" class="mono tabular muted">t=0%</span>
+          </div>
+          <p id="play-caption" class="small muted"></p>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>Verified Micro &amp; Spell Execution Progression (<code>dev27-v2.5b</code> + <code>v2.7c-model</code>)</h2>
+        <div class="grid-6 small">
+          <div class="subcard">
+            <div class="muted">dev27 Swapped Trade</div>
+            <div class="metric-val ok-txt">+20,375</div>
+            <div class="muted">5.0x v2.5b (all 3 races +)</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Ready Move Waste</div>
+            <div class="metric-val">41.3% &rarr; 17.8%</div>
+            <div class="muted">Zero-lag reload exit</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Reload Kite Stride</div>
+            <div class="metric-val">7.80 &rarr; 3.21t</div>
+            <div class="muted">Compact MoveBackShort</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Healthy Blink Deaths</div>
+            <div class="metric-val ok-txt">20.3% &rarr; 0.0%</div>
+            <div class="muted">Cover-retaining rescue</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Out-of-Range Target</div>
+            <div class="metric-val ok-txt">23.7% &rarr; 11.7%</div>
+            <div class="muted">2.0x drop in v2.7c</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Caster RED &amp; Rejects</div>
+            <div class="metric-val ok-txt">0 RED &bull; 0/3.6k</div>
+            <div class="muted">11/11 archetypes green</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: RACE STRATEGIES & LIVE PER-MATCHUP SYNTHETIC ELO -->
+    <section id="panel-strategy" class="stack hidden">
+      <div class="grid-5">
+        <div class="card stack-sm">
+          <div class="between">
+            <div>
+              <h2>Race Strategy &amp; Tech Evolution (0m &rarr; 15m)</h2>
+              <p class="small muted">Compare live v2.6b behavior vs v2.7c upgrades and Iteration 8 targets.</p>
+            </div>
+            <div class="row" id="race-pills">
+              <button data-race="P" class="btn race-pill active">Protoss</button>
+              <button data-race="T" class="btn race-pill">Terran</button>
+              <button data-race="Z" class="btn race-pill">Zerg</button>
+            </div>
+          </div>
+          <div class="svg-wrap">
+            <svg id="race-timeline-svg" viewBox="0 0 640 232" class="svg-med" role="img" aria-label="Race build order and tech timeline"></svg>
+          </div>
+          <div id="race-cards" class="grid-3 small"></div>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="between">
+            <div>
+              <h2>Live Per-Matchup Synthetic Elo</h2>
+              <p class="small muted" id="elo-source">Loading live /elo.json (fallback embedded snapshot)...</p>
+            </div>
+            <select id="elo-cohort" aria-label="Synthetic Elo window">
+              <option value="rust:15">Rust Last-15</option>
+              <option value="rust:25" selected>Rust Last-25</option>
+              <option value="rust:50">Rust Last-50</option>
+              <option value="rust:all">Rust All</option>
+              <option value="rust_standard:all">Rust Standard (All)</option>
+              <option value="rust_rush:all">Rust Rush (All)</option>
+              <option value="racket_control:all">Racket Control (All)</option>
+            </select>
+          </div>
+
+          <div id="elo-matrix" class="matrix"></div>
+          <div id="elo-subtotals" class="grid-3 small"></div>
+          <div id="mu-detail" class="subcard small stack-sm"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <details>
+          <summary>Per-bot ladder &amp; rolling synthetic Elo by opponent race (Last 15 / Last 25)</summary>
+          <div class="table-wrap" style="margin-top:10px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Bot</th><th>Engine</th><th>Ladder</th><th>Syn 25</th>
+                  <th>vs P L15</th><th>vs P L25</th>
+                  <th>vs T L15</th><th>vs T L25</th>
+                  <th>vs Z L15</th><th>vs Z L25</th>
+                </tr>
+              </thead>
+              <tbody id="bot-elo-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- TAB 4: HOSTED REPLAY REVIEW & FEEDBACK ARCHITECTURE -->
+    <section id="panel-gcp" class="stack hidden">
+      <div class="card stack">
+        <div class="between">
+          <div>
+            <h2>Hosted Replay Review &amp; Feedback Architecture (<code>fooszone/mothman-film</code>)</h2>
+            <p class="small muted">
+              Authenticated Cloud Run app with server-side Google Sign-In verification against the shared <code>fooszone/site</code> allowlist, strict CSP, private GCS media/notes buckets, and Pub/Sub sync back to the local SC2 evaluator.
+            </p>
+          </div>
+          <span class="pill">Scale-to-zero &bull; 512Mi Cloud Run</span>
+        </div>
+
+        <div class="svg-wrap">
+          <svg viewBox="0 0 760 278" class="svg-wide" role="img" aria-label="Hosted mothman-film Cloud Run and GCS feedback architecture">
+            <defs>
+              <marker id="arrow3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+              </marker>
+            </defs>
+            <line x1="156" y1="84" x2="196" y2="84" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow3)" />
+            <line x1="364" y1="84" x2="404" y2="84" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow3)" />
+            <line x1="576" y1="64" x2="608" y2="64" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow3)" />
+            <line x1="576" y1="112" x2="608" y2="162" stroke="var(--muted)" stroke-width="2" marker-end="url(#arrow3)" />
+            <path d="M 676 198 L 676 232 L 498 232" fill="none" stroke="var(--chart-4)" stroke-width="2" marker-end="url(#arrow3)" />
+            <path d="M 326 232 L 292 232" fill="none" stroke="var(--chart-4)" stroke-width="2" marker-end="url(#arrow3)" />
+            <path d="M 150 198 L 150 162 L 676 162 L 676 106" fill="none" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrow3)" />
+
+            <rect x="16" y="42" width="140" height="84" rx="10" fill="var(--bg)" stroke="var(--chart-1)" stroke-width="2" />
+            <text x="86" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Browser Client</text>
+            <text x="86" y="88" text-anchor="middle" font-size="12" fill="var(--muted)">Google Sign-In</text>
+            <text x="86" y="106" text-anchor="middle" font-size="12" fill="var(--muted)">__Host-film cookie</text>
+
+            <rect x="198" y="42" width="166" height="84" rx="10" fill="var(--bg)" stroke="var(--success)" stroke-width="2.5" />
+            <text x="281" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">fooszone/site Policy</text>
+            <text x="281" y="88" text-anchor="middle" font-size="12" fill="var(--muted)">ALLOWED_EMAILS</text>
+            <text x="281" y="106" text-anchor="middle" font-size="12" fill="var(--muted)">OAuth ID verify</text>
+
+            <rect x="406" y="32" width="170" height="106" rx="10" fill="var(--bg)" stroke="var(--primary)" stroke-width="2.5" />
+            <text x="491" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">mothman-film</text>
+            <text x="491" y="76" text-anchor="middle" font-size="12" fill="var(--muted)">/ (Film Room)</text>
+            <text x="491" y="94" text-anchor="middle" font-size="12" fill="var(--muted)">/atlas &amp; /elo.json</text>
+            <text x="491" y="112" text-anchor="middle" font-size="12" fill="var(--muted)">CSP nonce + Range</text>
+
+            <rect x="610" y="32" width="134" height="72" rx="10" fill="var(--bg)" stroke="var(--chart-3)" stroke-width="2" />
+            <text x="677" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">mothman-film</text>
+            <text x="677" y="77" text-anchor="middle" font-size="12" fill="var(--muted)">library + elo.json</text>
+            <text x="677" y="93" text-anchor="middle" font-size="12" fill="var(--muted)">media/sha256.*</text>
+
+            <rect x="610" y="132" width="134" height="64" rx="10" fill="var(--bg)" stroke="var(--chart-4)" stroke-width="2" />
+            <text x="677" y="158" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">mothman-notes</text>
+            <text x="677" y="178" text-anchor="middle" font-size="12" fill="var(--muted)">notes.json (gen)</text>
+
+            <rect x="328" y="200" width="168" height="64" rx="10" fill="var(--bg)" stroke="var(--chart-4)" stroke-width="2" />
+            <text x="412" y="226" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Pub/Sub Feedback</text>
+            <text x="412" y="246" text-anchor="middle" font-size="12" fill="var(--muted)">mothman-feedback</text>
+
+            <rect x="16" y="200" width="274" height="64" rx="10" fill="var(--bg)" stroke="var(--chart-5)" stroke-width="2" />
+            <text x="153" y="226" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">Local Arena Bridge</text>
+            <text x="153" y="246" text-anchor="middle" font-size="12" fill="var(--muted)">publish.py + bridge.py (:8794)</text>
+          </svg>
+        </div>
+
+        <div class="grid-3 small">
+          <div class="subcard">
+            <strong class="ok-txt">Server-Side Auth &amp; Strict CSP</strong>
+            <p class="muted" style="margin-top:4px">Every route except <code>/health</code>, <code>/login</code>, <code>/logout</code> verifies Google OAuth ID tokens against live <code>fooszone/site</code> allowlist env (30s cache). Non-root requests return <code>401</code> when signed out; CSP enforces <code>default-src 'self'</code> and per-request script nonces.</p>
+          </div>
+          <div class="subcard">
+            <strong style="color:var(--primary)">Clean Publish Boundary</strong>
+            <p class="muted" style="margin-top:4px"><code>publish.py</code> uploads content-addressed clips (<code>media/&lt;sha256&gt;.*</code>), <code>library.json</code>, and sanitized <code>elo.json</code> to <code>gs://fooszone-mothman-film</code>. Local filesystem paths, raw <code>.SC2Replay</code> archives, and private SQLite notes never cross the boundary.</p>
+          </div>
+          <div class="subcard">
+            <strong class="warn-txt">Round-Trip Feedback Bridge</strong>
+            <p class="muted" style="margin-top:4px">Hosted notes write generation-checked <code>notes.json</code> in <code>gs://fooszone-mothman-notes</code>. <code>bridge.py</code> pulls Pub/Sub subscription <code>mothman-feedback-arena</code>, merges notes into local <code>comments.sqlite</code>, and returns paired drill outcomes.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script nonce="@NONCE@">
+    // ---------- Tabs ----------
+    const tabs = document.querySelectorAll('.tab-btn');
+    const panels = {
+      arch: document.getElementById('panel-arch'),
+      tactics: document.getElementById('panel-tactics'),
+      strategy: document.getElementById('panel-strategy'),
+      gcp: document.getElementById('panel-gcp'),
+    };
+    tabs.forEach(btn => {
+      btn.addEventListener('click', () => {
+        tabs.forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+        Object.entries(panels).forEach(([k, el]) => el.classList.toggle('hidden', k !== btn.dataset.tab));
+      });
+    });
+
+    // ---------- Tab 1: Architecture Inspector ----------
+    const NODE_DATA = {
+      obs: {
+        tag: 'Input Layer',
+        title: 'SC2 Raw Observation (4-Loop Step)',
+        desc: 'Reads raw unit states, health/shields, weapon cooldowns, buffs, active orders, resources, and map height/pathing grids every 4 game loops (~0.18s real time).',
+        files: ['crates/mothman/src/world.rs', 'crates/mothman/src/bin/matchplay/player.rs'],
+        metric: 'Avg full-game step time: 1.44ms (v2.6b) to 1.73ms (v2.7b) across 15m games; 0 timeouts or crashes in live AI Arena replays.'
+      },
+      perception: {
+        tag: 'Invariant I3 & Layering',
+        title: 'World State & 7-Dim OWM Perception',
+        desc: 'Builds unified enemy/ally situational awareness: threat zones, air/cloak detection visibility, mineral/gas economy rates, and static defense combat value (v2.7 adds PlanetaryFortress 130 + armed static defenses).',
+        files: ['crates/mothman/src/perception.rs', 'tools/audit-generality-layering.py'],
+        metric: 'All 7 OWM dimensions wired and audited on every commit (0 generality hits, 0 layering violations).'
+      },
+      owner: {
+        tag: 'Invariant I1 (Single Owner)',
+        title: 'Single-Owner Tag Arbitrator',
+        desc: 'Guarantees every unit tag has at most one active controller per tick (Production > Defense/Combat > Operations/Economy). Prevents conflicting micro and macro commands from fighting over the same unit.',
+        files: ['crates/mothman/src/runtime.rs', 'crates/mothman/src/bin/matchplay/player.rs'],
+        metric: 'v2.7 caught and fixed an I1 ownership conflict where ARMY-owned Roaches silently blocked PRODUCTION Ravager morphs; releasing morph producers unlocked Ravager/Bile.'
+      },
+      fronts: {
+        tag: 'Tactical Partitioning',
+        title: 'Active Combat Front Clustering',
+        desc: 'Clusters allied combat units within 16 tiles of active enemies (excluding passive Overlords/Overseers per B6, while keeping Overlord Transports active) and attaches local static defenses for strength estimation.',
+        files: ['crates/mothman/src/defense/pro_policy.rs'],
+        metric: 'B3 keeps Queens injecting/spreading creep out of front clusters; B6 prevents lone Overseers from triggering false fronts.'
+      },
+      macro: {
+        tag: 'Economy & Production',
+        title: 'Resource Ledger & Race Macro Planner',
+        desc: 'Reserves minerals, gas, and supply across workers, supply structures, bases, tech buildings, upgrades, and army production without double-spending.',
+        files: ['crates/mothman/src/bin/matchplay/macro_plan.rs', 'crates/mothman/src/economy/combat_production.rs', 'crates/mothman/src/bin/matchplay/support_tech.rs'],
+        metric: 'v2.7c fixes Terran Reaper spam -> Marauder/Stim/Shield/Medivac + overflow prod cap (+38.5k ladder18 swing, -49.4% float) and Zerg Lair/Glial/Hydra/capped-Ravager/+1/+1.'
+      },
+      ops: {
+        tag: 'Strategic Movement',
+        title: 'Operations, Wave Muster & Regroup Bridge',
+        desc: 'Routes non-front army units, rallies reinforcements, screens Liberator/siege zones, and decides when to hold or push.',
+        files: ['crates/mothman/src/bin/matchplay/operations.rs', 'crates/mothman/src/bin/matchplay/operations/regroup.rs', 'crates/mothman/src/bin/matchplay/operations/watch.rs'],
+        metric: 'v2.7c preserves all-force visibility across ProHybrid fronts so fresh waves assemble (16/10 supply), releases watch reserves at >=170 supply, and scopes rally disengage strictly to macro games.'
+      },
+      prohybrid: {
+        tag: 'Invariants I2, I4, I5',
+        title: 'ProHybrid Neural Policy + Geometry Decoder',
+        desc: 'Unified combat core (ProImitation == ProHybrid): Stage-1/Stage-2 neural net (87 unit specs, 31 abilities) predicts intent, target slot, and spell; geometry decoder computes compact reload-kite steps, non-overkilling focus volleys, cover-retaining Blink, and FF-safe AoE; worker_policy_v2 handles worker rushes.',
+        files: ['crates/mothman/src/defense/pro_policy.rs', 'tools/eval-loop/pro_combat_stage2.py'],
+        metric: 'v2.7c-model beat v2.6-model head-to-head on both fortified-dev (+1,700) and dev27 (28W-26L) while cutting out-of-range targeting 2.0x and preserving unit_emb[0..85] & worker_policy_v2 bit-for-bit.'
+      },
+      validator: {
+        tag: 'Zero-Reject Dispatch',
+        title: 'Proposal Batching, Throttle & Reject Guards',
+        desc: 'Batches ATTACK/MOVE orders while keeping every offensive point spell at exact target coordinates (B1), ranks ReadyShot above Routine (B5), excludes in-flight builder targets (3.5t), and guards SiegeTank range (2.25t edge min, 13.0t max).',
+        files: ['crates/mothman/src/defense/pro_policy.rs', 'crates/mothman/src/local/building.rs'],
+        metric: 'Slashed full-game ladder18 immediate rejects from 205 -> 2 in v2.7b (targeted 0 in v2.7c) and 0/3,620 drill rejects.'
+      },
+      proreplays: {
+        tag: 'Invariant I11 (Split Integrity)',
+        title: 'Pro Replay Corpus & Leak-Free Splits',
+        desc: 'Maintains strict game-level train / validation / test / RESERVED isolation. 9 virgin 2026 HSC28 origins stay sealed in reserve for uncontaminated final blind checks.',
+        files: ['tools/eval-loop/pro_drill_builder.py'],
+        metric: 'Zero train/val/test/blind overlap verified automatically before every training and evaluation run.'
+      },
+      drills: {
+        tag: 'Audit Fixes D1, D2, D4, D8',
+        title: 'D1/D2-Clean Drill Mining & Linter',
+        desc: 'Extracts real pro fights using recent sampled positions (zero birth-position fallback), pre-loads Bunkers, spawns powered Pylons/Creep, and runs mandatory construct-validity linting.',
+        files: ['tools/eval-loop/pro_drill_builder.py', 'tools/eval-loop/test_pro_drill_builder.py'],
+        metric: 'v2.7 added 27 train-only + 12 val-only Fortified-Line & Outnumbered drills (Bunkers, Cannons+Batteries, PFs, Spines, Siege Zones) with 0 linter errors and 5/5 SC2 smoke verification.'
+      },
+      stage1: {
+        tag: 'Supervised Imitation',
+        title: 'Stage-1 Behavioral Cloning (87 Specs)',
+        desc: 'Multi-head attention policy trained on pro replay combat decisions across 87 unit specs (PlanetaryFortress at idx 86) and 31 spells, predicting decoupled action, target, move vector, and spell heads.',
+        files: ['tools/eval-loop/pro_combat_schema.py', 'tools/eval-loop/train_pro_combat_v2.py'],
+        metric: 'v2.7c offline val_jsd = 0.00021, val_ll_drift = +1.35% vs anchor; unit_emb[0..85] & worker_policy_v2 preserved bit-for-bit.'
+      },
+      stage2: {
+        tag: 'Invariant I6 (Live Alignment)',
+        title: 'Stage-2 Live AWR + Disadvantage Shaping',
+        desc: 'Fine-tunes on live SC2 rollouts (662,020 rows across 432 train duels in v2.7) using advantage-weighted regression, home-defense protection, active-13 disadvantaged KL, and in-range lowest-EHP focus.',
+        files: ['tools/eval-loop/pro_combat_stage2.py'],
+        metric: 'Out-of-range targeting cut 2.0x (23.7% -> 11.7%); away crushed/static-def live Attack dropped -11 to -16 pp while keeping even-field Z/P aggression sharp.'
+      },
+      parity: {
+        tag: 'Audit Fixes B4 & B7',
+        title: 'Golden Parity & Release Musl Build',
+        desc: 'Verifies PyTorch == NumPy == Rust forward logits to <1e-4 on 33 golden vectors (including PF and fortified cases) and fails release builds if embedded weights are missing.',
+        files: ['crates/mothman/build.rs', 'crates/mothman/src/defense/pro_policy.rs'],
+        metric: 'v2.7c max_abs_diff = 3.815e-5 (<1e-4); static-pie musl binary embeds 1.42 MB JSON verbatim with 0 dynamic deps.'
+      },
+      arena: {
+        tag: 'Audit Fixes D3, D5, D6, D7',
+        title: 'Real-SC2 Tactics Arena & 4-Pillar Scorecard',
+        desc: 'Runs swapped-side duels in real SC2 with symmetric ko_unarmed_only verdicts, D3 per-context JSD, D4 canonical spell aliases, D7 policy banners, and quantitative DPS/kite/focus auditing.',
+        files: ['tools/sc2-tactics-arena.py', 'tools/eval-loop/pro_realism_scorecard.py', 'tools/eval-loop/combat_dps_audit.py'],
+        metric: 'v2.6b: dev27 +20,375 (29-21-4), virgin 2026 Blind-v6 positive (+262.5, 0 RED casters), 18/18 determinism.'
+      },
+      filmroom: {
+        tag: 'Invariant I10 (Visual Sign-Off)',
+        title: 'Mothman Film Room & Battlefield Forensics',
+        desc: 'Renders native SC2 WebP/MP4 drill clips and 4-panel full-game death-heatmap/bank forensic sheets for human and visual-agent review before any release ships.',
+        files: ['tools/eval-loop/drill_gallery.py', 'tools/eval-loop/cloud/app.py'],
+        metric: 'Visual review directly caught un-steered Disruptor Novas, suicidal Blink dives, 89% choke-stacked Zerg deaths, and Ravager gas starvation.'
+      },
+      ladder: {
+        tag: 'Full-Game Release Gates',
+        title: '24 Opening Pairs, 8/8 Smoke & Ladder18',
+        desc: 'Certifies all 24 opening pairs, 8/8 smoke tests, and 18 full 15-minute external games against diverse opponents before touching AI Arena.',
+        files: ['tools/eval-loop/native_refresh.py'],
+        metric: 'v2.7a hit 12W-2L-4T (+61.6k, +111.2k swing vs v2.6b) and v2.7b lifted Terran to 4W-1L-1T (+25.3k) with 24/24 opening pairs PASS.'
+      },
+      aiarena: {
+        tag: 'Live Production Feedback',
+        title: 'AI Arena Ladder (8 Rust + 8 Racket Controls)',
+        desc: 'Deploys all 8 Rust accounts (Mothman-P/T/Z/X + PR/TR/ZR/XR) via GitHub Actions with independent readback, keeping 8 Racket controls byte-identical as a live Elo baseline.',
+        files: ['.github/workflows/deploy-aiarena.yml', 'tools/eval-loop/matchup_priorities.py'],
+        metric: 'Permanent per-matchup rolling synthetic Elo (L15 / L25 / L50 / All) now persisted in matchup-priorities.json and published via /elo.json.'
+      }
+    };
+
+    function selectNode(id) {
+      document.querySelectorAll('.node-box').forEach(g => g.classList.toggle('node-selected', g.dataset.node === id));
+      const d = NODE_DATA[id];
+      if (!d) return;
+      document.getElementById('insp-tag').textContent = d.tag;
+      document.getElementById('insp-title').textContent = d.title;
+      document.getElementById('insp-desc').textContent = d.desc;
+      const ul = document.getElementById('insp-files');
+      ul.textContent = '';
+      d.files.forEach(f => {
+        const li = document.createElement('li');
+        li.textContent = f;
+        ul.appendChild(li);
+      });
+      document.getElementById('insp-metric').textContent = d.metric;
+    }
+    document.querySelectorAll('.node-box').forEach(g => g.addEventListener('click', () => selectNode(g.dataset.node)));
+    selectNode('owner');
+
+    const btnTick = document.getElementById('arch-view-tick');
+    const btnFly = document.getElementById('arch-view-flywheel');
+    const wrapTick = document.getElementById('svg-tick-wrap');
+    const wrapFly = document.getElementById('svg-flywheel-wrap');
+    function setArchView(mode) {
+      const isTick = mode === 'tick';
+      wrapTick.classList.toggle('hidden', !isTick);
+      wrapFly.classList.toggle('hidden', isTick);
+      btnTick.classList.toggle('active', isTick);
+      btnFly.classList.toggle('active', !isTick);
+      selectNode(isTick ? 'owner' : 'stage2');
+    }
+    btnTick.addEventListener('click', () => setArchView('tick'));
+    btnFly.addEventListener('click', () => setArchView('flywheel'));
+
+    // ---------- Tab 2A: ProHybrid Policy Simulator ----------
+    const simVal = document.getElementById('sim-val');
+    const simHp = document.getElementById('sim-hp');
+    const simCd = document.getElementById('sim-cd');
+    const simFort = document.getElementById('sim-fort');
+    const simReinf = document.getElementById('sim-reinf');
+
+    function updateSim() {
+      const v = parseFloat(simVal.value);
+      const hp = parseInt(simHp.value, 10) / 100;
+      const cd = parseInt(simCd.value, 10);
+      const fort = simFort.checked;
+      const reinf = simReinf.checked;
+
+      document.getElementById('sim-val-out').textContent = (v >= 0 ? '+' : '') + v.toFixed(2);
+      document.getElementById('sim-hp-out').textContent = Math.round(hp * 100) + '%';
+      document.getElementById('sim-cd-out').textContent = cd === 0 ? '0 (Ready)' : cd + ' loops';
+
+      const crushed = v < -0.45;
+      const disadv = v < -0.15;
+      const reloading = cd >= 8;
+
+      let a26 = reloading ? 0.14 : (fort && disadv ? 0.56 : (crushed ? 0.45 : (v >= 0 ? 0.54 : 0.48)));
+      let s26 = 0.01;
+      let r26 = reloading ? 0.52 : (hp < 0.40 ? 0.44 : (crushed ? 0.24 : (fort && disadv ? 0.18 : 0.14)));
+      let sp26 = hp < 0.45 ? 0.18 : (fort ? 0.10 : 0.09);
+      let mv26 = Math.max(0.08, 1 - (a26 + s26 + r26 + sp26));
+      const sum26 = a26 + s26 + r26 + sp26 + mv26;
+      [a26, s26, r26, sp26, mv26] = [a26, s26, r26, sp26, mv26].map(x => x / sum26);
+
+      let a27, s27, r27, sp27, mv27;
+      if (crushed && reinf) {
+        a27 = 0.12; s27 = 0.06; r27 = 0.65; sp27 = 0.09; mv27 = 0.08;
+      } else if (reloading) {
+        a27 = 0.11;
+        s27 = hp >= 0.45 && !crushed ? 0.42 : 0.16;
+        r27 = hp < 0.45 || crushed ? 0.46 : 0.16;
+        sp27 = hp < 0.40 ? 0.18 : 0.09;
+        mv27 = Math.max(0.06, 1 - (a27 + s27 + r27 + sp27));
+      } else {
+        a27 = crushed ? 0.26 : (fort && disadv ? 0.31 : (v >= -0.10 ? 0.49 : 0.39));
+        s27 = hp < 0.42 && v >= -0.15 ? 0.12 : 0.08;
+        r27 = crushed ? 0.31 : (fort && disadv ? 0.26 : (hp < 0.38 ? 0.34 : 0.10));
+        sp27 = hp < 0.42 ? 0.20 : (fort ? 0.14 : 0.11);
+        mv27 = Math.max(0.08, 1 - (a27 + s27 + r27 + sp27));
+      }
+      const sum27 = a27 + s27 + r27 + sp27 + mv27;
+      [a27, s27, r27, sp27, mv27] = [a27, s27, r27, sp27, mv27].map(x => x / sum27);
+
+      const items = [
+        ['Attack / Focus Fire', a26, a27],
+        ['MoveBackShort (Compact Kite)', s26, s27],
+        ['MoveBackRetreat (Disengage)', r26, r27],
+        ['CastSpell (Blink/Bile/Stim)', sp26, sp27],
+        ['Position / Strafe / Hold', mv26, mv27],
+      ];
+
+      document.getElementById('sim-bars').innerHTML = items.map(([lbl, p26, p27]) => (
+        '<div style="display:flex;flex-direction:column;gap:3px">' +
+          '<div class="between">' +
+            '<span>' + lbl + '</span>' +
+            '<span class="mono tabular muted">v2.6 ' + (p26 * 100).toFixed(0) + '% &rarr; <strong style="color:var(--fg)">v2.7 ' + (p27 * 100).toFixed(0) + '%</strong></span>' +
+          '</div>' +
+          '<div class="bar-track"><div class="bar-fill-26" style="width:' + (p26 * 100).toFixed(1) + '%"></div></div>' +
+          '<div class="bar-track"><div class="bar-fill-27" style="width:' + (p27 * 100).toFixed(1) + '%"></div></div>' +
+        '</div>'
+      )).join('');
+
+      let msg = '';
+      if (crushed && reinf) {
+        msg = '<strong>v2.7c Macro Regroup Gate Active:</strong> Away-from-home force is crushed (val_adv &lt; -0.45) with home reinforcements rallying (&gt;=12 workers, &gt;=8 supply). Disengages cleanly instead of trickling into the choke.';
+      } else if (reloading) {
+        msg = '<strong>Compact Reload-Kiting:</strong> Weapon is cooling down. v2.7 recovers true <code>MoveBackShort</code> (1.25&ndash;3.5t step) and exits cleanly at zero lag when cooldown nears 0, whereas v2.6 collapsed short steps into full retreats.';
+      } else if (fort && disadv) {
+        msg = '<strong>Fortified-Line Discipline:</strong> Armed static defenses (Bunker 0.30, PF 0.70, Cannon, Spine) count in <code>enemy_combat</code>. v2.7c cuts suicidal live Attack by 12&ndash;16 pp while preserving home mineral-line defense.';
+      } else if (hp < 0.42) {
+        msg = '<strong>Wounded Survival &amp; Rescue Blink:</strong> Low-HP unit prioritizes defensive Spell (cover-retaining Blink behind allies) and retreat; full-shield dive Blinks are blocked.';
+      } else {
+        msg = '<strong>Even / Winning Open-Field Engagement:</strong> Weapon ready with solid local strength. Both policies commit cleanly with focus-fire volleys (v2.7c cuts out-of-range targeting 2.0x: 23.7% &rarr; 11.7%).';
+      }
+      document.getElementById('sim-callout').innerHTML = msg;
+    }
+    [simVal, simHp, simCd, simFort, simReinf].forEach(el => el.addEventListener('input', updateSim));
+    updateSim();
+
+    // ---------- Tab 2B: Animated Tactical Playbook ----------
+    let currentPlay = 'kite';
+    let playT = 0;
+    let playing = true;
+    const tSvg = document.getElementById('tactics-svg');
+    const tScrub = document.getElementById('play-scrub');
+    const tPhase = document.getElementById('play-phase');
+    const tCap = document.getElementById('play-caption');
+
+    const PLAY_CAPTIONS = {
+      kite: 'Top (Old v2.5b): Reloading ranged unit walked 7.8t away and kept moving while weapon-ready (41.3% waste). Bottom (v2.6b/v2.7): Compact 2.2t MoveBackShort reload step with zero-lag shot return.',
+      volley: 'Top (Overkill): All 4 Stalkers shoot the same 20 HP Roach, wasting 3 shots. Bottom (split_fire::limit_volley): Front coordinator caps lethal volley at 2 shots and routes remaining 2 to the next weakest in-range target.',
+      blink: 'Top (Old v2.5b): Healthy full-shield Stalker Blinks forward into melee and dies on 7s cooldown (20.3% rate). Bottom (v2.6b/v2.7): Suicidal dive blocked; low-HP Stalker Blinks backward behind allied fire arc (0.0% healthy CD deaths).',
+      regroup: 'Top (Old v2.6b): Fresh units stream 3 at a time straight into enemy Bunkers and Sieged Tanks (89% choke deaths). Bottom (v2.7c): Outnumbered trickle pulls back; waves muster at rally point into a cohesive push.'
+    };
+
+    function renderPlay(t) {
+      const p = t / 100;
+      tPhase.textContent = 't=' + Math.round(t) + '%';
+      tCap.textContent = PLAY_CAPTIONS[currentPlay];
+      let html =
+        '<line x1="16" y1="140" x2="524" y2="140" stroke="var(--border)" stroke-dasharray="4,4" />' +
+        '<text x="20" y="24" font-size="12" font-weight="700" fill="var(--error)">OLD BEHAVIOR</text>' +
+        '<text x="20" y="162" font-size="12" font-weight="700" fill="var(--success)">NEW EXECUTION</text>';
+
+      if (currentPlay === 'kite') {
+        const oldX = 240 - Math.sin(p * Math.PI) * 145;
+        const newX = 240 - Math.sin(p * Math.PI * 2) * 34;
+        const enX = 365 - p * 45;
+        const shot1 = p < 0.14 || p > 0.88;
+        const shot2 = (p < 0.15) || (p > 0.45 && p < 0.60) || (p > 0.88);
+        html +=
+          '<circle cx="' + enX + '" cy="80" r="14" fill="var(--error)" opacity="0.85" />' +
+          '<text x="' + enX + '" y="110" text-anchor="middle" font-size="12" fill="var(--muted)">Melee</text>' +
+          '<circle cx="' + oldX + '" cy="80" r="13" fill="var(--chart-1)" />' +
+          '<text x="' + oldX + '" y="58" text-anchor="middle" font-size="12" fill="var(--fg)">' + (shot1 ? 'FIRE' : '7.8t walk') + '</text>' +
+          (shot1 ? '<line x1="' + (oldX + 13) + '" y1="80" x2="' + (enX - 14) + '" y2="80" stroke="var(--warning)" stroke-width="3" />' : '') +
+          '<circle cx="' + enX + '" cy="216" r="14" fill="var(--error)" opacity="0.85" />' +
+          '<circle cx="' + newX + '" cy="216" r="13" fill="var(--primary)" />' +
+          '<text x="' + newX + '" y="194" text-anchor="middle" font-size="12" fill="var(--fg)">' + (shot2 ? 'FIRE (2x)' : '2.2t step') + '</text>' +
+          (shot2 ? '<line x1="' + (newX + 13) + '" y1="216" x2="' + (enX - 14) + '" y2="216" stroke="var(--success)" stroke-width="3" />' : '');
+      } else if (currentPlay === 'volley') {
+        const firing = p > 0.25 && p < 0.78;
+        [50, 74, 98, 122].forEach(y => {
+          html += '<circle cx="135" cy="' + y + '" r="9" fill="var(--chart-1)" />';
+          if (firing) html += '<line x1="144" y1="' + y + '" x2="386" y2="66" stroke="var(--error)" stroke-width="2" />';
+        });
+        html +=
+          '<circle cx="398" cy="66" r="12" fill="var(--error)" opacity="' + (p > 0.65 ? 0.25 : 0.9) + '" />' +
+          '<circle cx="398" cy="112" r="12" fill="var(--error)" opacity="0.95" />' +
+          '<text x="454" y="70" font-size="12" fill="var(--muted)">' + (p > 0.65 ? 'Overkilled' : '20 HP') + '</text>' +
+          '<text x="454" y="116" font-size="12" fill="var(--muted)">Full HP</text>';
+        [184, 206, 228, 250].forEach((y, i) => {
+          const ty = i < 2 ? 200 : 242;
+          html += '<circle cx="135" cy="' + y + '" r="9" fill="var(--primary)" />';
+          if (firing) html += '<line x1="144" y1="' + y + '" x2="386" y2="' + ty + '" stroke="var(--success)" stroke-width="2.2" />';
+        });
+        html +=
+          '<circle cx="398" cy="200" r="12" fill="var(--error)" opacity="' + (p > 0.65 ? 0.25 : 0.9) + '" />' +
+          '<circle cx="398" cy="242" r="12" fill="var(--error)" opacity="' + (p > 0.75 ? 0.45 : 0.9) + '" />' +
+          '<text x="454" y="204" font-size="12" fill="var(--success)">' + (p > 0.65 ? 'Exact KO' : '20 HP') + '</text>' +
+          '<text x="454" y="246" font-size="12" fill="var(--success)">' + (p > 0.75 ? 'Damaged' : 'Next low') + '</text>';
+      } else if (currentPlay === 'blink') {
+        const diveX = p < 0.35 ? 200 : 360;
+        const deadOld = p > 0.72;
+        const rescueX = p < 0.40 ? 270 : 120;
+        html +=
+          '<circle cx="180" cy="65" r="9" fill="var(--chart-1)" /><circle cx="180" cy="108" r="9" fill="var(--chart-1)" />' +
+          '<circle cx="400" cy="65" r="11" fill="var(--error)" /><circle cx="400" cy="108" r="11" fill="var(--error)" />' +
+          (p >= 0.35 && p <= 0.55 ? '<line x1="200" y1="86" x2="352" y2="86" stroke="var(--error)" stroke-dasharray="4,3" stroke-width="2.5" />' : '') +
+          '<circle cx="' + diveX + '" cy="86" r="11" fill="var(--warning)" opacity="' + (deadOld ? 0.2 : 1) + '" />' +
+          '<text x="' + diveX + '" y="66" text-anchor="middle" font-size="12" fill="var(--fg)">' + (deadOld ? 'Dead (CD)' : (p >= 0.35 ? 'Dive Blink!' : '100% HP')) + '</text>' +
+          '<circle cx="195" cy="196" r="10" fill="var(--primary)" /><circle cx="195" cy="242" r="10" fill="var(--primary)" />' +
+          '<circle cx="400" cy="196" r="11" fill="var(--error)" /><circle cx="400" cy="242" r="11" fill="var(--error)" />' +
+          (p >= 0.40 && p <= 0.65 ? '<line x1="270" y1="219" x2="132" y2="219" stroke="var(--success)" stroke-dasharray="4,3" stroke-width="2.5" />' : '') +
+          '<circle cx="' + rescueX + '" cy="219" r="11" fill="' + (p >= 0.40 ? 'var(--success)' : 'var(--warning)') + '" />' +
+          '<text x="' + rescueX + '" y="198" text-anchor="middle" font-size="12" fill="var(--fg)">' + (p >= 0.40 ? 'Safe behind arc' : '25% HP') + '</text>';
+      } else {
+        const s1 = 90 + ((p * 290) % 290);
+        const s2 = 90 + (((p + 0.33) * 290) % 290);
+        const s3 = 90 + (((p + 0.66) * 290) % 290);
+        const grpX = p < 0.55 ? 160 : 160 + ((p - 0.55) / 0.45) * 200;
+        const spread = p < 0.55 ? 16 : 24;
+        html +=
+          '<rect x="410" y="54" width="38" height="38" rx="6" fill="var(--error)" opacity="0.85" />' +
+          '<rect x="410" y="98" width="38" height="28" rx="6" fill="var(--error)" opacity="0.65" />' +
+          '<text x="480" y="88" font-size="12" fill="var(--muted)">Fortified</text>' +
+          '<circle cx="' + s1 + '" cy="76" r="8" fill="var(--chart-1)" opacity="' + (s1 > 340 ? 0.25 : 1) + '" />' +
+          '<circle cx="' + s2 + '" cy="88" r="8" fill="var(--chart-1)" opacity="' + (s2 > 340 ? 0.25 : 1) + '" />' +
+          '<circle cx="' + s3 + '" cy="100" r="8" fill="var(--chart-1)" opacity="' + (s3 > 340 ? 0.25 : 1) + '" />' +
+          '<text x="235" y="52" text-anchor="middle" font-size="12" fill="var(--error)">1-by-1 trickle deaths</text>' +
+          '<rect x="410" y="186" width="38" height="38" rx="6" fill="var(--error)" opacity="' + (p > 0.85 ? 0.35 : 0.85) + '" />' +
+          '<rect x="410" y="230" width="38" height="28" rx="6" fill="var(--error)" opacity="' + (p > 0.88 ? 0.35 : 0.65) + '" />' +
+          '<circle cx="160" cy="218" r="32" fill="none" stroke="var(--primary)" stroke-dasharray="4,3" opacity="0.6" />' +
+          '<text x="160" y="266" text-anchor="middle" font-size="12" fill="var(--muted)">Rally Muster</text>' +
+          [-1, 0, 1, -0.5, 0.5].map((k, i) => '<circle cx="' + (grpX - (i % 2) * 14) + '" cy="' + (218 + k * spread) + '" r="8" fill="var(--primary)" />').join('') +
+          '<text x="' + grpX + '" y="180" text-anchor="middle" font-size="12" fill="var(--success)">' + (p < 0.55 ? 'Muster wave' : 'Unified push!') + '</text>';
+      }
+      tSvg.innerHTML = html;
+    }
+
+    document.querySelectorAll('.play-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        currentPlay = btn.dataset.play;
+        playT = 0;
+        tScrub.value = '0';
+        document.querySelectorAll('.play-pill').forEach(b => b.classList.toggle('active', b === btn));
+        renderPlay(playT);
+      });
+    });
+    tScrub.addEventListener('input', () => {
+      playing = false;
+      document.getElementById('play-toggle').textContent = 'Play';
+      playT = parseFloat(tScrub.value);
+      renderPlay(playT);
+    });
+    document.getElementById('play-toggle').addEventListener('click', e => {
+      playing = !playing;
+      e.target.textContent = playing ? 'Pause' : 'Play';
+    });
+    document.getElementById('play-reset').addEventListener('click', () => {
+      playT = 0;
+      tScrub.value = '0';
+      renderPlay(0);
+    });
+    setInterval(() => {
+      if (!playing || panels.tactics.classList.contains('hidden')) return;
+      playT = (playT + 1.4) % 100;
+      tScrub.value = String(Math.round(playT));
+      renderPlay(playT);
+    }, 60);
+    renderPlay(0);
+
+    // ---------- Tab 3A: Race Strategies ----------
+    const RACE_DATA = {
+      P: {
+        bars: [
+          { row: 'Std Macro (P/X)', start: 0, end: 15, label: '1.7m Nat -> 3.0m Robo -> 4.6m Twilight/Charge -> Immortals', color: 'var(--success)' },
+          { row: 'Rush (PR/XR)', start: 0, end: 6.5, label: '0.6m 3-Gate Zealot/Stalker -> 5.2m Nat', color: 'var(--chart-2)' },
+          { row: 'Rush Gap (>7m)', start: 6.5, end: 15, label: '0 Robo / 0 Observer / 0 Charge in 18-25m games (Iter 8)', color: 'var(--warning)' },
+          { row: 'Iter 8 Priority', start: 3.5, end: 15, label: 'Observer detection + Pylon blacklist + PvT Reaper defense', color: 'var(--primary)' },
+        ],
+        cards: [
+          { title: 'Why Protoss Leads', body: 'Undefeated 5W-0L-1T on ladder18 (+51.5k). Clean 36-Probe 5m macro, Charge Zealots, Immortals, and Stalker Blink close games cleanly.' },
+          { title: 'v2.7c Upgrades', body: 'Releases watch reserves at >=170 supply so maxed armies close games, adds 2nd Robo on surplus, and cuts Stalker out-of-range targeting 2.0x.' },
+          { title: 'Next Unlocks (Iter 8)', body: 'Build Observers from live Robo vs Widow Mines, blacklist failed Pylon tiles, and reinforce early PvT Reaper defense.' }
+        ]
+      },
+      T: {
+        bars: [
+          { row: 'Old v2.6b (Live)', start: 0, end: 15, label: '9 naked Rax -> 82.6 Reapers/game -> 0 upgrades -> 20k+ float', color: 'var(--error)' },
+          { row: 'v2.7c Bio+Tank', start: 0, end: 15, label: 'Cap <=2 Reapers -> TechLab Marauders -> Stim/Shield -> Medivacs', color: 'var(--success)' },
+          { row: 'v2.7c Economy', start: 4, end: 15, label: 'Overflow prod cap (10 Rax + 2nd Lab/Fac) cuts peak float -49.4%', color: 'var(--primary)' },
+          { row: 'Iter 8 Priority', start: 5, end: 15, label: 'Pre-siege Tank guard + FF splash + Scan/Raven detection', color: 'var(--warning)' },
+        ],
+        cards: [
+          { title: 'What Broke Terran in v2.6b', body: 'Generic advanced slot mapped Terran to Reaper (49) forever and blocked Stimpack on AI Arena. 36/36 games >6m had 0 upgrades, 0 Marauders, 0 Medivacs.' },
+          { title: 'v2.7c Breakthrough', body: 'Persistent <=2 Reaper cap, Tech Lab Marauders, auto Stim + Combat Shield, Medivacs, and dynamic prod cap drove Terran to 4W-1L-1T (+25.3k, +38.5k swing) on ladder18.' },
+          { title: 'Next Unlocks (Iter 8)', body: 'Cut unsieged Tank deaths & friendly fire splash, add Orbital Scan / Raven detection, and defend mineral lines vs early Reapers.' }
+        ]
+      },
+      Z: {
+        bars: [
+          { row: 'Old v2.6b (Live)', start: 0, end: 15, label: 'Ling Speed ONLY -> 0 Lair/Ravager/Hydra -> 3-6u choke trickles', color: 'var(--error)' },
+          { row: 'v2.7c Mid-Tech', start: 4.5, end: 15, label: 'Lair -> Glial -> HydraDen/Hydras -> capped <=4 Ravagers -> +1/+1', color: 'var(--success)' },
+          { row: 'v2.7c Regroup', start: 5.0, end: 15, label: 'Operations sees active fronts -> 16-supply wave muster + disengage', color: 'var(--primary)' },
+          { row: 'Iter 8 Priority', start: 6.0, end: 15, label: 'Overseer mobile detection + Rush (ZR) mid-game transition', color: 'var(--warning)' },
+        ],
+        cards: [
+          { title: 'Why Zerg Was #1 Elo Drag', body: '0/33 Ravagers, 0/33 Hydras, 0/33 Evo upgrades in post-v2.4 live games (ZvT L25 1399, ZvP L25 1378). Pure Tier-1 armies bled into fortified chokes.' },
+          { title: 'v2.7c Breakthrough', body: 'Swung ladder18 Zerg +76k in v2.7a; v2.7c caps Ravagers at <=4 after Glial + HydraDen + Hydras so Zerg keeps full Hydra/+1/+1 firepower plus Bile.' },
+          { title: 'Next Unlocks (Iter 8)', body: 'Morph Overseers after Lair vs Cloak Banshees/Mines/Lurkers, and enable tech transition on Rush profile (Mothman-ZR) past 6-7m.' }
+        ]
+      }
+    };
+
+    function renderRace(r) {
+      const d = RACE_DATA[r];
+      const svg = document.getElementById('race-timeline-svg');
+      const x0 = 132, w = 490;
+      let html = '';
+      for (let m = 0; m <= 15; m += 3) {
+        const x = x0 + (m / 15) * w;
+        html += '<line x1="' + x + '" y1="22" x2="' + x + '" y2="215" stroke="var(--border)" stroke-dasharray="3,3" />';
+        html += '<text x="' + x + '" y="16" text-anchor="middle" font-size="12" fill="var(--muted)">' + m + 'm</text>';
+      }
+      d.bars.forEach((b, i) => {
+        const y = 34 + i * 46;
+        const bx = x0 + (b.start / 15) * w;
+        const bw = Math.max(24, ((b.end - b.start) / 15) * w);
+        html += '<text x="122" y="' + (y + 20) + '" text-anchor="end" font-size="12" font-weight="600" fill="var(--fg)">' + b.row + '</text>';
+        html += '<rect x="' + bx + '" y="' + y + '" width="' + bw + '" height="32" rx="7" fill="' + b.color + '" opacity="0.22" stroke="' + b.color + '" stroke-width="1.8" />';
+        html += '<text x="' + (bx + 10) + '" y="' + (y + 20) + '" font-size="11.5" fill="var(--fg)">' + b.label.slice(0, 58) + '</text>';
+      });
+      svg.innerHTML = html;
+      const cards = document.getElementById('race-cards');
+      cards.textContent = '';
+      d.cards.forEach(c => {
+        const div = document.createElement('div');
+        div.className = 'subcard';
+        const st = document.createElement('strong');
+        st.textContent = c.title;
+        const p = document.createElement('p');
+        p.className = 'muted';
+        p.style.marginTop = '4px';
+        p.textContent = c.body;
+        div.appendChild(st);
+        div.appendChild(p);
+        cards.appendChild(div);
+      });
+    }
+    document.querySelectorAll('.race-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.race-pill').forEach(b => b.classList.toggle('active', b === btn));
+        renderRace(btn.dataset.race);
+      });
+    });
+    renderRace('P');
+
+    // ---------- Tab 3B: Live Per-Matchup Synthetic Elo (/elo.json + Embedded Fallback) ----------
+    const MU_NOTES = {
+      PvP: 'Charge + Immortal + Blink leads mirrors; Rush (PR) still lacks Immortals in long >10m games.',
+      PvT: 'Top leaks: early mass-Reaper pressure and missing Observers vs Widow Mines.',
+      PvZ: 'Strongest Protoss matchup (+204 vs Racket Control). Clean 8-10m Charge/Immortal timings.',
+      TvP: 'Huge Std vs Rush split in v2.6b due to Reaper spam and float; v2.7c adds Marauder/Stim/Medivac + prod cap.',
+      TvT: 'Strongest Terran matchup. Adding Stim/Medivacs and cutting unsieged Tank deaths unlocks 1650+.',
+      TvZ: 'Un-upgraded Bio melted to Roach/Ravager in v2.6b; primary Terran focus for v2.7c.',
+      ZvP: 'Pure Tier-1 Ling/Roach bled piecemeal into Stalker/Immortal/Colossus; v2.7c adds Hydras, capped Ravagers, and wave regroup.',
+      ZvT: '#1 live Elo drag in v2.6b; v2.7c adds Lair/Glial/Hydra/+1/+1 + Bile and wave assembly.',
+      ZvZ: '+285 over Racket Control; v2.7c adds Hydra/Ravager/+1/+1 scaling for late ZvZ.'
+    };
+
+    const FALLBACK_ELO = {
+      at: '2026-12-29T03:23:44Z',
+      target: 1700,
+      bots: [],
+      rolling: {},
+      rolling_matchups: {
+        windows: [15, 25, 50],
+        bot_windows: [15, 25],
+        cohorts: {
+          rust: {
+            PvP: { count: 65, scores: { '15': 1583, '25': 1477, '50': 1475, all: 1415 } },
+            PvT: { count: 114, scores: { '15': 1512, '25': 1516, '50': 1441, all: 1453 } },
+            PvZ: { count: 90, scores: { '15': 1627, '25': 1631, '50': 1579, all: 1525 } },
+            TvP: { count: 57, scores: { '15': 1556, '25': 1530, '50': 1501, all: 1479 } },
+            TvT: { count: 122, scores: { '15': 1585, '25': 1563, '50': 1534, all: 1541 } },
+            TvZ: { count: 86, scores: { '15': 1444, '25': 1576, '50': 1563, all: 1458 } },
+            ZvP: { count: 65, scores: { '15': 1495, '25': 1378, '50': 1464, all: 1482 } },
+            ZvT: { count: 79, scores: { '15': 1399, '25': 1399, '50': 1478, all: 1475 } },
+            ZvZ: { count: 112, scores: { '15': 1514, '25': 1567, '50': 1599, all: 1528 } },
+            P: { count: 269, scores: { '15': 1524, '25': 1637, '50': 1599, all: 1469 } },
+            T: { count: 265, scores: { '15': 1535, '25': 1522, '50': 1535, all: 1500 } },
+            Z: { count: 256, scores: { '15': 1411, '25': 1429, '50': 1466, all: 1500 } }
+          },
+          rust_standard: {
+            PvP: { count: 30, scores: { '15': 1474, '25': 1393, '50': 1358, all: 1358 } },
+            PvT: { count: 72, scores: { '15': 1517, '25': 1459, '50': 1503, all: 1468 } },
+            PvZ: { count: 35, scores: { '15': 1545, '25': 1492, '50': 1466, all: 1466 } },
+            TvP: { count: 25, scores: { '15': 1362, '25': 1354, '50': 1354, all: 1354 } },
+            TvT: { count: 73, scores: { '15': 1608, '25': 1577, '50': 1573, all: 1577 } },
+            TvZ: { count: 35, scores: { '15': 1440, '25': 1402, '50': 1373, all: 1373 } },
+            ZvP: { count: 34, scores: { '15': 1367, '25': 1436, '50': 1487, all: 1487 } },
+            ZvT: { count: 45, scores: { '15': 1444, '25': 1542, '50': 1527, all: 1527 } },
+            ZvZ: { count: 51, scores: { '15': 1502, '25': 1556, '50': 1523, all: 1528 } },
+            P: { count: 137, scores: { '15': 1545, '25': 1558, '50': 1509, all: 1443 } },
+            T: { count: 133, scores: { '15': 1464, '25': 1506, '50': 1505, all: 1478 } },
+            Z: { count: 130, scores: { '15': 1473, '25': 1464, '50': 1466, all: 1517 } }
+          },
+          rust_rush: {
+            PvP: { count: 35, scores: { '15': 1473, '25': 1514, '50': 1472, all: 1472 } },
+            PvT: { count: 42, scores: { '15': 1515, '25': 1419, '50': 1426, all: 1426 } },
+            PvZ: { count: 55, scores: { '15': 1690, '25': 1660, '50': 1581, all: 1563 } },
+            TvP: { count: 32, scores: { '15': 1594, '25': 1609, '50': 1578, all: 1578 } },
+            TvT: { count: 49, scores: { '15': 1488, '25': 1488, '50': 1493, all: 1493 } },
+            TvZ: { count: 51, scores: { '15': 1592, '25': 1524, '50': 1525, all: 1519 } },
+            ZvP: { count: 31, scores: { '15': 1475, '25': 1500, '50': 1477, all: 1477 } },
+            ZvT: { count: 34, scores: { '15': 1421, '25': 1417, '50': 1402, all: 1402 } },
+            ZvZ: { count: 61, scores: { '15': 1596, '25': 1601, '50': 1550, all: 1528 } },
+            P: { count: 132, scores: { '15': 1651, '25': 1600, '50': 1561, all: 1496 } },
+            T: { count: 132, scores: { '15': 1572, '25': 1568, '50': 1562, all: 1523 } },
+            Z: { count: 126, scores: { '15': 1477, '25': 1470, '50': 1482, all: 1482 } }
+          },
+          racket_control: {
+            PvP: { count: 66, scores: { '15': 1303, '25': 1306, '50': 1277, all: 1313 } },
+            PvT: { count: 143, scores: { '15': 1355, '25': 1414, '50': 1340, all: 1268 } },
+            PvZ: { count: 60, scores: { '15': 1318, '25': 1275, '50': 1301, all: 1321 } },
+            TvP: { count: 56, scores: { '15': 1386, '25': 1297, '50': 1295, all: 1299 } },
+            TvT: { count: 158, scores: { '15': 1589, '25': 1463, '50': 1413, all: 1459 } },
+            TvZ: { count: 55, scores: { '15': 1362, '25': 1340, '50': 1344, all: 1362 } },
+            ZvP: { count: 68, scores: { '15': 1287, '25': 1253, '50': 1267, all: 1304 } },
+            ZvT: { count: 129, scores: { '15': 1489, '25': 1450, '50': 1371, all: 1391 } },
+            ZvZ: { count: 67, scores: { '15': 1339, '25': 1307, '50': 1195, all: 1243 } },
+            P: { count: 269, scores: { '15': 1277, '25': 1329, '50': 1349, all: 1290 } },
+            T: { count: 269, scores: { '15': 1484, '25': 1492, '50': 1454, all: 1407 } },
+            Z: { count: 264, scores: { '15': 1358, '25': 1376, '50': 1382, all: 1336 } }
+          }
+        },
+        by_bot: {}
+      }
+    };
+
+    let eloState = FALLBACK_ELO;
+    let eloLive = false;
+    let selectedMu = 'ZvT';
+
+    function cellVal(cohortMap, mu, win) {
+      const rec = (cohortMap && cohortMap[mu]) || { count: 0, scores: {} };
+      const score = rec.scores ? rec.scores[win] : null;
+      const n = win === 'all' ? rec.count : Math.min(rec.count || 0, parseInt(win, 10));
+      return { score: typeof score === 'number' ? score : null, n: n || 0, total: rec.count || 0 };
+    }
+
+    function fmtBotWin(rec, win, prev) {
+      if (!rec || !rec.count || rec.count <= prev) return '-';
+      const v = rec.scores && rec.scores[String(win)];
+      if (typeof v !== 'number') return 'Inc';
+      return rec.count < win ? v + ' (' + rec.count + ')' : String(v);
+    }
+
+    function renderElo() {
+      const rm = eloState.rolling_matchups || FALLBACK_ELO.rolling_matchups;
+      const cohorts = rm.cohorts || {};
+      const sel = document.getElementById('elo-cohort').value.split(':');
+      const cohortKey = sel[0];
+      const winKey = sel[1];
+      const activeCohort = cohorts[cohortKey] || {};
+      const stamp = String(eloState.at || '').slice(0, 19).replace('T', ' ');
+      document.getElementById('elo-source').textContent =
+        (eloLive ? 'Live /elo.json' : 'Embedded snapshot') + ' through ' + stamp + ' UTC (1-draw MLE, click any cell).';
+
+      const grid = document.getElementById('elo-matrix');
+      grid.textContent = '';
+      ['', 'vs P', 'vs T', 'vs Z'].forEach(lbl => {
+        const h = document.createElement('div');
+        h.className = 'matrix-hdr';
+        h.textContent = lbl;
+        grid.appendChild(h);
+      });
+      ['P', 'T', 'Z'].forEach(us => {
+        const rh = document.createElement('div');
+        rh.className = 'matrix-hdr';
+        rh.textContent = us;
+        grid.appendChild(rh);
+        ['P', 'T', 'Z'].forEach(op => {
+          const mu = us + 'v' + op;
+          const v = cellVal(activeCohort, mu, winKey);
+          const btn = document.createElement('button');
+          let cls = 'mu-cell';
+          if (v.score !== null) {
+            cls += v.score >= 1560 ? ' hi' : (v.score >= 1480 ? ' mid' : (v.score >= 1410 ? ' lo' : ' bad'));
+          }
+          if (mu === selectedMu) cls += ' active';
+          btn.className = cls;
+          btn.dataset.mu = mu;
+          const d1 = document.createElement('div');
+          d1.className = 'mu-elo tabular';
+          d1.textContent = v.score !== null ? String(v.score) : '-';
+          const d2 = document.createElement('div');
+          d2.className = 'muted';
+          d2.textContent = 'n=' + v.n;
+          btn.appendChild(d1);
+          btn.appendChild(d2);
+          btn.addEventListener('click', () => { selectedMu = mu; renderElo(); });
+          grid.appendChild(btn);
+        });
+      });
+
+      const subs = document.getElementById('elo-subtotals');
+      subs.textContent = '';
+      const rNames = { P: 'Protoss', T: 'Terran', Z: 'Zerg' };
+      ['P', 'T', 'Z'].forEach(r => {
+        const rv = cellVal(cohorts.rust, r, 'all');
+        const cv = cellVal(cohorts.racket_control, r, 'all');
+        const av = cellVal(activeCohort, r, winKey);
+        const delta = rv.score !== null && cv.score !== null ? (rv.score - cv.score) : null;
+        const box = document.createElement('div');
+        box.className = 'subcard';
+        box.innerHTML =
+          '<div class="muted">' + rNames[r] + ' Subtotal</div>' +
+          '<div class="tabular" style="font-weight:700;font-size:14px">' + (av.score !== null ? av.score : '-') + ' <span class="muted" style="font-weight:400">(n=' + av.n + ')</span></div>' +
+          '<div class="' + (delta !== null && delta >= 0 ? 'ok-txt' : 'err-txt') + ' tabular">Rust-Ctrl: ' + (delta !== null ? (delta >= 0 ? '+' : '') + delta : '-') + '</div>';
+        subs.appendChild(box);
+      });
+
+      const r15 = cellVal(cohorts.rust, selectedMu, '15');
+      const r25 = cellVal(cohorts.rust, selectedMu, '25');
+      const r50 = cellVal(cohorts.rust, selectedMu, '50');
+      const rAll = cellVal(cohorts.rust, selectedMu, 'all');
+      const cAll = cellVal(cohorts.racket_control, selectedMu, 'all');
+      const dAll = rAll.score !== null && cAll.score !== null ? (rAll.score - cAll.score) : null;
+      const det = document.getElementById('mu-detail');
+      det.textContent = '';
+      const top = document.createElement('div');
+      top.className = 'between';
+      const title = document.createElement('strong');
+      title.textContent = selectedMu + ' Diagnostic';
+      const stat = document.createElement('span');
+      stat.className = 'mono tabular muted';
+      stat.textContent =
+        'L15 ' + (r15.score ?? '-') + ' / L25 ' + (r25.score ?? '-') + ' / L50 ' + (r50.score ?? '-') +
+        ' / All ' + (rAll.score ?? '-') + ' vs Ctrl ' + (cAll.score ?? '-') +
+        (dAll !== null ? ' (' + (dAll >= 0 ? '+' : '') + dAll + ')' : '');
+      top.appendChild(title);
+      top.appendChild(stat);
+      const note = document.createElement('p');
+      note.className = 'muted';
+      note.textContent = MU_NOTES[selectedMu] || '';
+      det.appendChild(top);
+      det.appendChild(note);
+
+      // Update header badge if bots array is populated from /elo.json
+      const bots = Array.isArray(eloState.bots) ? eloState.bots : [];
+      const rustBots = bots.filter(b => b && b.engine === 'rust' && typeof b.elo === 'number');
+      const rollingMap = eloState.rolling || {};
+      const rustSyn25 = rustBots
+        .map(b => rollingMap[b.name] && rollingMap[b.name].scores && rollingMap[b.name].scores['25'])
+        .filter(v => typeof v === 'number');
+      if (rustBots.length) {
+        const meanLad = Math.round(rustBots.reduce((a, b) => a + b.elo, 0) / rustBots.length);
+        const synTxt = rustSyn25.length
+          ? ' / ' + Math.round(rustSyn25.reduce((a, b) => a + b, 0) / rustSyn25.length) + ' Syn25'
+          : '';
+        document.getElementById('badge-elo').textContent = 'Rust: ' + meanLad + ' Ladder' + synTxt;
+      }
+
+      // Render per-bot table
+      const tbody = document.getElementById('bot-elo-tbody');
+      tbody.textContent = '';
+      const byBot = rm.by_bot || {};
+      const botMeta = Object.fromEntries(bots.map(b => [b.name, b]));
+      const names = Array.from(new Set([...Object.keys(byBot), ...bots.map(b => b.name)])).sort();
+      if (!names.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 10;
+        td.className = 'muted';
+        td.textContent = 'Per-bot rolling table populates automatically when /elo.json is published.';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      names.forEach(name => {
+        const tr = document.createElement('tr');
+        const meta = botMeta[name] || {};
+        const roll = rollingMap[name] || {};
+        const recs = byBot[name] || {};
+        const cols = [
+          name.replace(/^Mothman-/, ''),
+          meta.engine || '-',
+          typeof meta.elo === 'number' ? String(meta.elo) : '-',
+          roll.scores && typeof roll.scores['25'] === 'number' ? String(roll.scores['25']) : '-',
+          fmtBotWin(recs.P, 15, 0), fmtBotWin(recs.P, 25, 15),
+          fmtBotWin(recs.T, 15, 0), fmtBotWin(recs.T, 25, 15),
+          fmtBotWin(recs.Z, 15, 0), fmtBotWin(recs.Z, 25, 15),
+        ];
+        cols.forEach((val, idx) => {
+          const cell = document.createElement(idx === 0 ? 'th' : 'td');
+          cell.className = idx >= 2 ? 'tabular' : '';
+          cell.textContent = val;
+          tr.appendChild(cell);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+
+    document.getElementById('elo-cohort').addEventListener('change', renderElo);
+    renderElo();
+
+    fetch('/elo.json', { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data && data.rolling_matchups && data.rolling_matchups.cohorts) {
+          eloState = data;
+          eloLive = true;
+          renderElo();
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

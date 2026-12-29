@@ -8,6 +8,6 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r requireme
  && python -c "import pathlib, shutil, sysconfig; shutil.rmtree(pathlib.Path(sysconfig.get_path('stdlib')) / 'ensurepip')"
 COPY arena-scenarios.json /app/
 COPY eval-loop/film_feedback.py eval-loop/drill_gallery.html /app/eval-loop/
-COPY eval-loop/cloud/app.py eval-loop/cloud/objects.py eval-loop/cloud/login.html ./
+COPY eval-loop/cloud/app.py eval-loop/cloud/objects.py eval-loop/cloud/login.html eval-loop/cloud/atlas.html ./
 USER 65532:65532
 CMD ["gunicorn","--bind=0.0.0.0:8080","--workers=1","--threads=12","--timeout=65","--worker-tmp-dir=/tmp","app:app"]

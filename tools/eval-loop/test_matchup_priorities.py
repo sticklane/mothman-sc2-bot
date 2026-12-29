@@ -254,8 +254,131 @@ class MatchupTests(unittest.TestCase):
             report = priority.current_report(scorecard.replay_snapshot(root))
             self.assertEqual(report["entries"], {})
             self.assertEqual(report["rolling"]["Mothman-XR"]["count"], 1)
-            self.assertIn("Synthetic Elo across releases", scorecard.ladder(runtime))
+            self.assertEqual(
+                report["rolling_matchups"]["cohorts"]["rust"]["PvT"]["count"], 1
+            )
+            self.assertEqual(
+                report["rolling_matchups"]["by_bot"]["Mothman-XR"]["T"]["count"], 1
+            )
+            ladder_html = scorecard.ladder(runtime)
+            self.assertIn("Synthetic Elo across releases", ladder_html)
+            self.assertIn("Synthetic Elo by matchup across releases", ladder_html)
+            self.assertIn("Per-bot rolling synthetic Elo by opponent race", ladder_html)
             current.unlink()
             page = scorecard.ladder(runtime)
             self.assertIn("0 of 16 entries", page)
             self.assertIn("Rust cheese", page)
+
+    def test_rolling_matchups_cohorts_windows_and_missing_pregame_ratings(self):
+        rows = []
+        # 30 Mothman-P PvT games (newest 15 wins, older 15 losses) + 10 Mothman-PR PvT wins
+        # + 5 Mothman-X games rolled as PvZ + 20 Mothman-P2 PvT losses (racket control).
+        for i in range(30):
+            rows.append(
+                game(
+                    100 + i,
+                    mu="PvT",
+                    elo=1600,
+                    result="win" if i >= 15 else "loss",
+                )
+                | {
+                    "bot": "Mothman-P",
+                    "at": f"2026-12-20T00:{i:02d}:00Z",
+                    "after_upload": False,
+                }
+            )
+        for i in range(10):
+            rows.append(
+                game(200 + i, mu="PvT", elo=1600, result="win")
+                | {
+                    "bot": "Mothman-PR",
+                    "at": f"2026-12-20T01:{i:02d}:00Z",
+                    "after_upload": i == 9,
+                }
+            )
+        for i in range(5):
+            rows.append(
+                game(300 + i, mu="PvZ", elo=1550, result="win")
+                | {
+                    "bot": "Mothman-X",
+                    "at": f"2026-12-20T02:{i:02d}:00Z",
+                    "after_upload": False,
+                }
+            )
+        for i in range(20):
+            rows.append(
+                game(400 + i, mu="PvT", elo=1600, result="loss")
+                | {
+                    "bot": "Mothman-P2",
+                    "at": f"2026-12-20T00:{i:02d}:00Z",
+                    "after_upload": False,
+                }
+            )
+        rated = {str(g["id"]): g for g in rows}
+        rm = priority.rolling_matchups(rows, rated)
+
+        # Cohort counts and Random played-race attribution
+        self.assertEqual(rm["cohorts"]["rust"]["PvT"]["count"], 40)
+        self.assertEqual(rm["cohorts"]["rust_standard"]["PvT"]["count"], 30)
+        self.assertEqual(rm["cohorts"]["rust_rush"]["PvT"]["count"], 10)
+        self.assertEqual(rm["cohorts"]["racket_control"]["PvT"]["count"], 20)
+        self.assertEqual(rm["cohorts"]["rust"]["PvZ"]["count"], 5)
+        self.assertEqual(rm["cohorts"]["rust"]["P"]["count"], 45)
+        self.assertEqual(rm["cohorts"]["rust_standard"]["P"]["count"], 35)
+
+        # Exact MLE parity with estimate() on ordered slices
+        rust_pvt = sorted(
+            [g for g in rows if g["bot"] in ("Mothman-P", "Mothman-PR") and g["mu"] == "PvT"],
+            key=lambda g: (g["at"], g["id"]),
+            reverse=True,
+        )
+        for n in (15, 25, 50):
+            self.assertEqual(
+                rm["cohorts"]["rust"]["PvT"]["scores"][str(n)],
+                priority.estimate(rust_pvt[:n])["elo"],
+            )
+        self.assertEqual(
+            rm["cohorts"]["rust"]["PvT"]["scores"]["all"],
+            priority.estimate(rust_pvt)["elo"],
+        )
+        # Rust PvT outperforms Racket control PvT
+        self.assertGreater(
+            rm["cohorts"]["rust"]["PvT"]["scores"]["all"],
+            rm["cohorts"]["racket_control"]["PvT"]["scores"]["all"],
+        )
+
+        # Per-bot rolling survives after_upload=False
+        p_vs_t = rm["by_bot"]["Mothman-P"]["T"]
+        self.assertEqual(p_vs_t["count"], 30)
+        self.assertGreater(p_vs_t["scores"]["15"], p_vs_t["scores"]["25"])
+        self.assertEqual(rm["by_bot"]["Mothman-X"]["Z"]["count"], 5)
+
+        # Never skip missing pregame ratings: remove 20th newest rust PvT game (index 19)
+        missing_id = str(rust_pvt[19]["id"])
+        rated_gap = {k: v for k, v in rated.items() if k != missing_id}
+        rm_gap = priority.rolling_matchups(rows, rated_gap)
+        pvt_scores = rm_gap["cohorts"]["rust"]["PvT"]["scores"]
+        self.assertIn("15", pvt_scores)
+        self.assertNotIn("25", pvt_scores)
+        self.assertNotIn("50", pvt_scores)
+        self.assertNotIn("all", pvt_scores)
+
+        # Panel rendering and backward compatibility
+        self.assertEqual(priority.matchup_rolling_panel({"at": "2026-12-20T03:00:00Z"}), "")
+        html_ok = priority.matchup_rolling_panel(
+            {"at": "2026-12-20T03:00:00Z", "rolling_matchups": rm}
+        )
+        self.assertIn("Synthetic Elo by matchup across releases", html_ok)
+        self.assertIn("Protoss (P)", html_ok)
+        self.assertIn("Rust-Ctrl", html_ok)
+        self.assertIn("Per-bot rolling synthetic Elo by opponent race", html_ok)
+        delta = (
+            rm["cohorts"]["rust"]["PvT"]["scores"]["all"]
+            - rm["cohorts"]["racket_control"]["PvT"]["scores"]["all"]
+        )
+        self.assertIn(f"<td>{delta:+d}</td>", html_ok)
+
+        html_gap = priority.matchup_rolling_panel(
+            {"at": "2026-12-20T03:00:00Z", "rolling_matchups": rm_gap}
+        )
+        self.assertIn("Incomplete", html_gap)

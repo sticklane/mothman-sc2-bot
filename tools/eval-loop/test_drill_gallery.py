@@ -199,3 +199,116 @@ class GalleryTests(TestCase):
         self.assertLess(w, 640)
         self.assertEqual(w * 3, h * 4)
         self.assertFalse((media / "fight.json").exists())
+
+    def test_local_atlas_elo_routes_and_sanitized_cloud_publish(self):
+        import json
+        import sys
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+
+        import scorecard
+
+        stamp = "2026-12-29T03:00:00+00:00"
+        arena_root = self.root / "arena"
+        review = arena_root / "replay-review-demo"
+        review.mkdir(parents=True)
+        roster = {
+            name: {
+                "version": version,
+                "active": True,
+                "elo": 1520,
+                "uploaded_at": stamp,
+            }
+            for name, version in scorecard.REPLAY_ENTRIES.items()
+        }
+        (review / "coverage.json").write_text(
+            json.dumps({"bots": roster, "updated_at": stamp})
+        )
+        rated_game = {
+            "id": 42,
+            "bot": "Mothman-P",
+            "opp": "PrivateOpp",
+            "at": "2026-12-29T02:00:00+00:00",
+            "mu": "PvZ",
+            "result": "win",
+            "delta": 4,
+            "after_upload": True,
+            "elo": 1600,
+        }
+        (review / "matchup-priorities.json").write_text(
+            json.dumps(
+                {
+                    "at": stamp,
+                    "target": 1700,
+                    "uploads": {name: stamp for name in scorecard.REPLAY_ENTRIES},
+                    "games": {"42": rated_game},
+                    "entries": {},
+                    "rolling": {"Mothman-P": {"count": 1, "scores": {"25": 1680}}},
+                    "private_path": "/secret/local/path",
+                }
+            )
+        )
+
+        # Verify sanitized snapshot computes rolling_matchups and strips private fields/games.
+        snap = gallery.elo_snapshot(arena_root)
+        self.assertEqual(snap["at"], stamp)
+        self.assertEqual(len(snap["bots"]), len(scorecard.REPLAY_ENTRIES))
+        self.assertNotIn("games", snap)
+        self.assertNotIn("private_path", snap)
+        self.assertNotIn("PrivateOpp", json.dumps(snap))
+        self.assertEqual(
+            snap["rolling_matchups"]["cohorts"]["rust"]["PvZ"]["count"], 1
+        )
+        self.assertEqual(
+            snap["rolling_matchups"]["by_bot"]["Mothman-P"]["Z"]["count"], 1
+        )
+
+        # Spin up local loopback server and verify /, /atlas, and /elo.json.
+        gal_root = self.root / "gal"
+        gal_root.mkdir()
+        (gal_root / "index.json").write_text(json.dumps({"clips": [], "missing": []}))
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), gallery.handler(gal_root, arena_root=arena_root)
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{port}"
+        home_html = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
+        self.assertIn('href="/atlas"', home_html)
+        atlas_html = urllib.request.urlopen(base + "/atlas", timeout=5).read().decode("utf-8")
+        self.assertIn("System Design, Micro Policy", atlas_html)
+        self.assertNotIn("@NONCE@", atlas_html)
+        self.assertNotIn("https://", atlas_html)
+        elo_body = json.loads(urllib.request.urlopen(base + "/elo.json", timeout=5).read())
+        self.assertEqual(elo_body, snap)
+
+        # Verify cloud/publish.py publish_elo uploads sanitized elo.json idempotently.
+        cloud_dir = str(Path(gallery.__file__).with_name("cloud"))
+        if cloud_dir not in sys.path:
+            sys.path.insert(0, cloud_dir)
+        import publish as cloud_publish
+
+        uploaded = []
+        with (
+            patch.object(cloud_publish, "read", return_value=({}, "0")),
+            patch.object(
+                cloud_publish,
+                "put",
+                side_effect=lambda s, b, name, gen, data: uploaded.append((b, name, gen, data)),
+            ),
+        ):
+            self.assertTrue(cloud_publish.publish_elo(session=object(), arena_root=arena_root))
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0][1], "elo.json")
+        self.assertEqual(uploaded[0][3], snap)
+        with (
+            patch.object(cloud_publish, "read", return_value=(snap, "7")),
+            patch.object(cloud_publish, "put") as put_mock,
+        ):
+            self.assertTrue(cloud_publish.publish_elo(session=object(), arena_root=arena_root))
+            put_mock.assert_not_called()

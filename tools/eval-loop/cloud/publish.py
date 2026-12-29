@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import json
 import subprocess
 import threading
 import time
@@ -14,6 +15,7 @@ from objects import API, MEDIA, Conflict, put, read
 
 LOCAL = "http://127.0.0.1:8794"
 LIMIT = 30 * 1024**3
+ELO_LIMIT = 256 * 1024
 LOCK = threading.Lock()
 TOKEN = ["", 0]
 
@@ -64,7 +66,54 @@ def choose(index, state, mode):
         yield row
 
 
+def build_elo_snapshot(arena_root=None, *, use_local=False):
+    """Build a compact, allowlisted elo.json snapshot with zero private paths or notes."""
+    import sys
+
+    parent = str(Path(__file__).resolve().parent.parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    import drill_gallery
+
+    if use_local:
+        try:
+            data = drill_gallery.sanitize_elo_snapshot(local("/elo.json").json())
+            if data:
+                return data
+        except (requests.RequestException, ValueError):
+            pass
+    target = drill_gallery.ARENA if arena_root is None else Path(arena_root)
+    return drill_gallery.elo_snapshot(target)
+
+
+def publish_elo(session=None, *, arena_root=None, use_local=False):
+    """Upload sanitized live ladder and per-matchup synthetic Elo to MEDIA/elo.json."""
+    data = build_elo_snapshot(arena_root=arena_root, use_local=use_local)
+    if not data:
+        print("No verified Elo snapshot available; skipping elo.json publish")
+        return False
+    encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+    if len(encoded) > ELO_LIMIT:
+        raise ValueError(f"Elo snapshot too large ({len(encoded)} bytes)")
+    s = client() if session is None else session
+    for _ in range(5):
+        existing, gen = read(s, MEDIA, "elo.json", {})
+        if existing == data:
+            print(f"elo.json already up to date ({len(encoded)} bytes)")
+            return True
+        try:
+            put(s, MEDIA, "elo.json", gen, data)
+            print(f"Published elo.json ({len(encoded)} bytes, {len(data.get('bots', []))} bots)")
+            return True
+        except Conflict:
+            continue
+    raise RuntimeError("Concurrent elo.json updates. Will retry.")
+
+
 def publish(mode, jobs, limit=LIMIT, *, pairs=None):
+    if mode == "elo":
+        publish_elo(client(), use_local=True)
+        return set()
     index = local("/index").json()
     state = local("/state").json()
     s = client()
@@ -151,12 +200,14 @@ def publish(mode, jobs, limit=LIMIT, *, pairs=None):
     print(
         f"Published {len(merged)} clips, {len(paths)} files checked, {written} bytes uploaded"
     )
+    if mode in ("playlist", "all"):
+        publish_elo(client(), use_local=True)
     return {row["key"] for row in rows}
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("selection", choices=("playlist", "all", "followup"))
+    p.add_argument("selection", choices=("playlist", "all", "followup", "elo"))
     p.add_argument("--jobs", type=int, choices=range(1, 17), default=6)
     args = p.parse_args()
     publish(args.selection, args.jobs)

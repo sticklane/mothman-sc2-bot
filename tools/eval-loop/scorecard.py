@@ -346,13 +346,20 @@ def latest_report(root, target):
     latest = standings(root)
     if not latest:
         return None
-    from matchup_priorities import TARGET, current_report, panel, rolling_panel
+    from matchup_priorities import (
+        TARGET,
+        current_report,
+        matchup_rolling_panel,
+        panel,
+        rolling_panel,
+    )
 
     priorities = ""
     if target == TARGET:
         snapshot = replay_snapshot(root.resolve().parent.parent)
         report = current_report(snapshot)
         priorities = rolling_panel(report, latest["bots"])
+        priorities += matchup_rolling_panel(report)
         if snapshot and snapshot[0] == utc_time(latest["at"]):
             priorities += panel(report.get("entries", {}))
     bots = latest["bots"]

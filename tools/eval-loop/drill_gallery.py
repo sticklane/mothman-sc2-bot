@@ -636,7 +636,118 @@ class FilmRequests:
             return dict(self.jobs)
 
 
-def handler(root):
+def sanitize_elo_snapshot(raw):
+    """Allowlist only public-safe ladder and rolling synthetic Elo fields."""
+    if not isinstance(raw, dict):
+        return {}
+    at = raw.get("at")
+    if not isinstance(at, str) or not at:
+        return {}
+
+    def _clean_record(rec):
+        if not isinstance(rec, dict):
+            return {"count": 0, "scores": {}}
+        count = rec.get("count")
+        scores_raw = rec.get("scores")
+        scores = {}
+        if isinstance(scores_raw, dict):
+            for k, v in scores_raw.items():
+                if isinstance(k, str) and type(v) is int:
+                    scores[k] = v
+        return {
+            "count": count if type(count) is int and count >= 0 else 0,
+            "scores": scores,
+        }
+
+    bots = []
+    for b in raw.get("bots") or ():
+        if not isinstance(b, dict) or not isinstance(b.get("name"), str):
+            continue
+        elo = b.get("elo")
+        bots.append(
+            {
+                "name": b["name"],
+                "elo": elo if type(elo) is int and elo > 0 else None,
+                "updated": b["updated"] if isinstance(b.get("updated"), str) else None,
+                "engine": b["engine"] if isinstance(b.get("engine"), str) else None,
+            }
+        )
+    rolling = {}
+    if isinstance(raw.get("rolling"), dict):
+        for bot, rec in sorted(raw["rolling"].items()):
+            if isinstance(bot, str):
+                rolling[bot] = _clean_record(rec)
+    rm_raw = raw.get("rolling_matchups")
+    rm = {}
+    if isinstance(rm_raw, dict):
+        cohorts = {}
+        if isinstance(rm_raw.get("cohorts"), dict):
+            for cohort, table in rm_raw["cohorts"].items():
+                if isinstance(cohort, str) and isinstance(table, dict):
+                    cohorts[cohort] = {
+                        k: _clean_record(v)
+                        for k, v in table.items()
+                        if isinstance(k, str)
+                    }
+        by_bot = {}
+        if isinstance(rm_raw.get("by_bot"), dict):
+            for bot, races in sorted(rm_raw["by_bot"].items()):
+                if isinstance(bot, str) and isinstance(races, dict):
+                    by_bot[bot] = {
+                        r: _clean_record(v)
+                        for r, v in races.items()
+                        if r in ("P", "T", "Z")
+                    }
+        rm = {
+            "windows": [w for w in (rm_raw.get("windows") or ()) if type(w) is int],
+            "bot_windows": [
+                w for w in (rm_raw.get("bot_windows") or ()) if type(w) is int
+            ],
+            "cohorts": cohorts,
+            "by_bot": by_bot,
+        }
+    target = raw.get("target")
+    return {
+        "at": at,
+        "target": target if type(target) is int else 1700,
+        "bots": sorted(bots, key=lambda b: b["name"]),
+        "rolling": rolling,
+        "rolling_matchups": rm,
+    }
+
+
+def elo_snapshot(arena_root=ARENA):
+    """Build a sanitized live ladder and per-matchup synthetic Elo snapshot."""
+    import matchup_priorities
+    import scorecard
+
+    snapshot = scorecard.replay_snapshot(Path(arena_root))
+    if not snapshot:
+        return {}
+    at, _, bots, _ = snapshot
+    report = matchup_priorities.current_report(snapshot)
+    if not report:
+        return {}
+    rolling_mu = report.get("rolling_matchups")
+    if not rolling_mu and isinstance(report.get("games"), dict) and report["games"]:
+        rolling_mu = matchup_priorities.rolling_matchups(
+            list(report["games"].values()), report["games"]
+        )
+    return sanitize_elo_snapshot(
+        {
+            "at": report.get("at") or at.isoformat(),
+            "target": report.get("target", matchup_priorities.TARGET),
+            "bots": [
+                dict(b, engine=scorecard.ENGINES.get(b["name"]))
+                for b in bots
+            ],
+            "rolling": report.get("rolling") or {},
+            "rolling_matchups": rolling_mu or {},
+        }
+    )
+
+
+def handler(root, arena_root=ARENA):
     requests = FilmRequests(root)
     index = json.loads((root / "index.json").read_text())
     rows = film_media.library(root, index)
@@ -744,6 +855,18 @@ def handler(root):
                     Path(__file__).with_name("drill_gallery.html").read_bytes(),
                     "text/html; charset=utf-8",
                 )
+            if url == "/atlas":
+                atlas_file = Path(__file__).with_name("cloud") / "atlas.html"
+                if not atlas_file.is_file():
+                    return self.send_error(404)
+                return self.send(
+                    atlas_file.read_text(encoding="utf-8")
+                    .replace(' nonce="@NONCE@"', "")
+                    .encode("utf-8"),
+                    "text/html; charset=utf-8",
+                )
+            if url == "/elo.json":
+                return self.send(elo_snapshot(arena_root))
             if url == "/index":
                 refresh()
                 return self.send(

@@ -24,6 +24,7 @@ COOKIE = "__Host-film"
 NONCE = "__Host-challenge"
 HOME = Path(__file__).parent
 LOGIN = (HOME / "login.html").read_text()
+ATLAS = (HOME / "atlas.html").read_text()
 PLAYER = (HOME.parent / "drill_gallery.html").read_text()
 CATALOG = film_feedback.catalog()
 certs = Request(session=cachecontrol.CacheControl(requests.Session()))
@@ -72,6 +73,10 @@ def policy():
 
 def library():
     return cached("library", 30, lambda: read(api(), MEDIA, "library.json")[0])
+
+
+def elo_snapshot():
+    return cached("elo", 30, lambda: read(api(), MEDIA, "elo.json", {})[0])
 
 
 def identity(token, challenge=None):
@@ -182,6 +187,17 @@ def player():
         .replace("<body>", '<body data-cloud="true">')
         .replace("<header>", '<header data-cloud="true">')
     )
+
+
+@app.get("/atlas")
+def atlas():
+    return ATLAS.replace("@NONCE@", g.nonce)
+
+
+@app.get("/elo.json")
+def elo():
+    data = elo_snapshot()
+    return jsonify(data if isinstance(data, dict) else {})
 
 
 @app.get("/index")

@@ -222,6 +222,19 @@ def join(session, games, cache, *, cached_only=False):
 
 
 WINDOWS = (25, 50, 100)
+MATCHUP_WINDOWS = (15, 25, 50)
+BOT_MATCHUP_WINDOWS = (15, 25)
+MATCHUPS = ("PvP", "PvT", "PvZ", "TvP", "TvT", "TvZ", "ZvP", "ZvT", "ZvZ")
+RACE_SUBTOTALS = ("P", "T", "Z")
+RACE_LABELS = {"P": "Protoss (P)", "T": "Terran (T)", "Z": "Zerg (Z)"}
+COHORT_BOTS = {
+    "rust": frozenset(f"Mothman-{r}{s}" for r in "PTZX" for s in ("", "R")),
+    "rust_standard": frozenset(f"Mothman-{r}" for r in "PTZX"),
+    "rust_rush": frozenset(f"Mothman-{r}R" for r in "PTZX"),
+    "racket_control": frozenset(
+        f"Mothman-{r}{s}" for r in "PTZX" for s in ("2", "C")
+    ),
+}
 
 
 def windows(games):
@@ -238,6 +251,35 @@ def windows(games):
     }
 
 
+def _horizon_games(games):
+    """Select the exact per-bot refresh horizon (newest max(WINDOWS) plus after_upload)."""
+    grouped = defaultdict(list)
+    for g in games:
+        grouped[g["bot"]].append(g)
+    selected = []
+    for rows in grouped.values():
+        ordered = sorted(rows, key=lambda g: (g["at"], g["id"]), reverse=True)
+        after_cnt = sum(1 for g in ordered if g.get("after_upload"))
+        selected.extend(ordered[: max(max(WINDOWS), after_cnt)])
+    return selected
+
+
+def _window_scores(rows, rated, win_sizes, *, include_all=False):
+    ordered = sorted(rows, key=lambda g: (g["at"], g["id"]), reverse=True)
+    scores = {}
+    if not ordered:
+        return {"count": 0, "scores": scores}
+    for n in win_sizes:
+        sample = [rated.get(str(g["id"])) for g in ordered[:n]]
+        if None not in sample:
+            scores[str(n)] = estimate(sample)["elo"]
+    if include_all:
+        sample = [rated.get(str(g["id"])) for g in ordered]
+        if None not in sample:
+            scores["all"] = estimate(sample)["elo"]
+    return {"count": len(ordered), "scores": scores}
+
+
 def rolling(games, rated):
     report = {}
     for name, rows in windows(games).items():
@@ -248,6 +290,156 @@ def rolling(games, rated):
                 scores[str(n)] = estimate(sample)["elo"]
         report[name] = {"count": len(rows), "scores": scores}
     return report
+
+
+def rolling_matchups(games, rated):
+    """Compute rolling opponent-pregame synthetic Elo by cohort x matchup and bot x opp race."""
+    pool = _horizon_games(games)
+    cohorts = {}
+    for cohort, members in COHORT_BOTS.items():
+        by_key = defaultdict(list)
+        for g in pool:
+            if g["bot"] not in members:
+                continue
+            mu = g.get("mu", "")
+            if mu in MATCHUPS:
+                by_key[mu].append(g)
+                by_key[mu[0]].append(g)
+        cohorts[cohort] = {
+            key: _window_scores(
+                by_key[key], rated, MATCHUP_WINDOWS, include_all=True
+            )
+            for key in (*MATCHUPS, *RACE_SUBTOTALS)
+        }
+
+    by_bot_raw = defaultdict(lambda: defaultdict(list))
+    for g in pool:
+        mu = g.get("mu", "")
+        if len(mu) == 3 and mu[2] in RACE_SUBTOTALS:
+            by_bot_raw[g["bot"]][mu[2]].append(g)
+    by_bot = {
+        bot: {
+            opp_race: _window_scores(
+                by_bot_raw[bot][opp_race],
+                rated,
+                BOT_MATCHUP_WINDOWS,
+                include_all=True,
+            )
+            for opp_race in RACE_SUBTOTALS
+        }
+        for bot in sorted(by_bot_raw)
+    }
+    return {
+        "windows": list(MATCHUP_WINDOWS),
+        "bot_windows": list(BOT_MATCHUP_WINDOWS),
+        "cohorts": cohorts,
+        "by_bot": by_bot,
+    }
+
+
+def _fmt_window_cells(record, win_sizes):
+    count = record.get("count", 0)
+    scores = record.get("scores", {})
+    cells = []
+    previous = 0
+    for n in win_sizes:
+        rating = scores.get(str(n))
+        if count <= previous:
+            value = "&mdash;"
+        elif rating is None:
+            value = "Incomplete"
+        elif count < n:
+            value = f"{rating} ({count})"
+        else:
+            value = str(rating)
+        previous = n
+        cells.append(f"<td>{value}</td>")
+    return "".join(cells)
+
+
+def _fmt_all_cell(record):
+    count = record.get("count", 0)
+    if count <= 0:
+        return "<td>&mdash;</td>"
+    rating = record.get("scores", {}).get("all")
+    if rating is None:
+        return "<td>Incomplete</td>"
+    return f"<td>{rating} ({count})</td>"
+
+
+def matchup_rolling_panel(report):
+    from html import escape
+
+    rm = report.get("rolling_matchups")
+    if not isinstance(rm, dict) or not rm.get("cohorts"):
+        return ""
+    cohorts = rm["cohorts"]
+    rust = cohorts.get("rust", {})
+    rust_std = cohorts.get("rust_standard", {})
+    rust_rush = cohorts.get("rust_rush", {})
+    racket_ctrl = cohorts.get("racket_control", {})
+
+    rows = []
+    for key in (*MATCHUPS, *RACE_SUBTOTALS):
+        label = RACE_LABELS.get(key, key)
+        if key in RACE_SUBTOTALS:
+            label_html = f"<strong>{escape(label)}</strong>"
+        else:
+            label_html = escape(label)
+        r_rec = rust.get(key, {})
+        rs_rec = rust_std.get(key, {})
+        rr_rec = rust_rush.get(key, {})
+        rc_rec = racket_ctrl.get(key, {})
+        r_all = r_rec.get("scores", {}).get("all")
+        rc_all = rc_rec.get("scores", {}).get("all")
+        delta_cell = (
+            f"<td>{r_all - rc_all:+d}</td>"
+            if isinstance(r_all, int) and isinstance(rc_all, int)
+            else "<td>&mdash;</td>"
+        )
+        rows.append(
+            f"<tr><th>{label_html}</th>"
+            f"{_fmt_window_cells(r_rec, MATCHUP_WINDOWS)}"
+            f"{_fmt_all_cell(r_rec)}"
+            f"{_fmt_all_cell(rs_rec)}"
+            f"{_fmt_all_cell(rr_rec)}"
+            f"{_fmt_all_cell(rc_rec)}"
+            f"{delta_cell}</tr>"
+        )
+
+    bot_section = ""
+    by_bot = rm.get("by_bot") or {}
+    if by_bot:
+        bot_rows = []
+        for bot in sorted(by_bot):
+            recs = by_bot[bot]
+            cells = "".join(
+                _fmt_window_cells(recs.get(opp, {}), BOT_MATCHUP_WINDOWS)
+                for opp in RACE_SUBTOTALS
+            )
+            bot_rows.append(
+                f"<tr><th>{escape(bot.removeprefix('Mothman-'))}</th>{cells}</tr>"
+            )
+        bot_section = (
+            '<details><summary>Per-bot rolling synthetic Elo by opponent race (Last 15 / Last 25)</summary>'
+            '<div style="overflow-x:auto"><table><thead><tr>'
+            "<th>Bot</th><th>vs P L15</th><th>vs P L25</th>"
+            "<th>vs T L15</th><th>vs T L25</th>"
+            "<th>vs Z L15</th><th>vs Z L25</th>"
+            f"</tr></thead><tbody>{''.join(bot_rows)}</tbody></table></div></details>"
+        )
+
+    date = escape(str(report.get("at", ""))[:19].replace("T", " "))
+    return (
+        f'<details open><summary>Synthetic Elo by matchup across releases</summary>'
+        f"<p>External games through {date} UTC, ordered by start time. Regularized opponent-pregame synthetic Elo by played matchup and race subtotal across the active rolling horizon (parentheses show sample size).</p>"
+        f'<div style="overflow-x:auto"><table><thead><tr>'
+        f"<th>Matchup</th><th>Rust L15</th><th>Rust L25</th><th>Rust L50</th>"
+        f"<th>Rust All</th><th>Rust Std</th><th>Rust Rush</th>"
+        f"<th>Racket Control</th><th>Rust-Ctrl</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        f"{bot_section}</details>"
+    )
 
 
 def rolling_panel(report, bots):
@@ -333,6 +525,7 @@ def refresh(root, session, write):
         "games": games,
         "entries": priorities(games.values()),
         "rolling": rolling(data["games"], games),
+        "rolling_matchups": rolling_matchups(data["games"], games),
     }
     write(path, report)
     print(f"Matchup priorities from {len(games)} rated external games")
